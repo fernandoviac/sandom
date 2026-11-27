@@ -1,0 +1,829 @@
+  ;; The context menu of a text field (design/interaction.md, "Context
+  ;; menu"). As the suggestion popup (datalist-popup.watpart), the menu is
+  ;; drawn by Sandom inside the page's canvas, in the field's closed
+  ;; user-agent shadow root, and the page sees no event at it:
+  ;;
+  ;;   <div role=menu hidden>
+  ;;     <div role=menuitem><b>receive</b></div>     a suggestion
+  ;;     <div role=separator></div>
+  ;;     <div role=menuitem><span>Undo</span><kbd>⌘Z</kbd></div>
+  ;;     <div role=menuitem aria-disabled=true>...    an unavailable command
+  ;;
+  ;; A secondary press on a text field (input-pointer.watpart phase 19), the
+  ;; ContextMenu key and Shift-F10 (input-keyboard.watpart) fire contextmenu
+  ;; at the field; when no listener cancels it, the menu opens. A press on a
+  ;; misspelled word selects the word, and the menu leads with the host's
+  ;; suggestions for it (spellcheck.watpart). The rows: the suggestions, then
+  ;; undo, redo, cut, copy, paste and select all, each with its shortcut on
+  ;; the document's editing platform, in the labels that the host gives
+  ;; (context_menu_label_set) or English.
+  ;;
+  ;; The chosen row runs as a host editing command (input action 24, effect
+  ;; 7, src/dom/field-menu.js): the core decides the command and its range;
+  ;; the host runs the edit and, for cut, copy and paste, its clipboard.
+  ;; Cut, copy and paste are available only when the host gives a clipboard
+  ;; (context_menu_clipboard_set).
+  ;;
+  ;; One menu shows at a time. Input operations change the state; the frame
+  ;; applies it (datalist_popup_prepare and datalist_popup_place call
+  ;; $fieldMenuPrepare and $fieldMenuPlace).
+  (global $menuField (mut i64) (i64.const 0))
+  ;; Where the menu opens: the pointer's client point, or the field's
+  ;; bottom left for a key ($menuFromKey 1).
+  (global $menuX (mut f64) (f64.const 0))
+  (global $menuY (mut f64) (f64.const 0))
+  (global $menuFromKey (mut i32) (i32.const 0))
+  (global $menuActive (mut i32) (i32.const -1))
+  (global $menuPhase (mut i32) (i32.const 0))
+  (global $menuShown (mut i64) (i64.const 0))
+  (global $menuSignature (mut i32) (i32.const 0))
+  (global $menuStyleSignature (mut i32) (i32.const 0))
+  (global $menuLeft (mut f64) (f64.const 0))
+  (global $menuTop (mut f64) (f64.const 0))
+  (global $menuFieldX (mut f64) (f64.const 0))
+  (global $menuFieldY (mut f64) (f64.const 0))
+  ;; The misspelled word the menu offers suggestions for (UTF-16 offsets
+  ;; in the field's value, -1 for none), the suggestions (an owned block of
+  ;; u32 length and UTF-8 bytes each), their count, the revision of the
+  ;; request for them, and 1 while the request waits for the host.
+  (global $menuWordStart (mut i32) (i32.const -1))
+  (global $menuWordEnd (mut i32) (i32.const -1))
+  (global $menuWord (mut i32) (i32.const 0))
+  (global $menuWordLength (mut i32) (i32.const 0))
+  (global $menuSuggestions (mut i32) (i32.const 0))
+  (global $menuSuggestionCount (mut i32) (i32.const 0))
+  (global $menuSuggestRevision (mut i32) (i32.const 0))
+  (global $menuSuggestQueued (mut i32) (i32.const 0))
+  ;; The text of the chosen suggestion, for the host's edit (effect 7).
+  (global $menuChosen (mut i32) (i32.const 0))
+  (global $menuChosenLength (mut i32) (i32.const 0))
+  ;; A secondary press waits for its contextmenu event
+  ;; (input-pointer.watpart phases 19 and 60): its field and word.
+  (global $menuPendingField (mut i64) (i64.const 0))
+  (global $menuPendingWordStart (mut i32) (i32.const -1))
+  (global $menuPendingWordEnd (mut i32) (i32.const -1))
+  ;; The rows: codes 1 undo, 2 redo, 3 cut, 4 copy, 5 paste, 6 select all,
+  ;; 100 + n suggestion n, 0 a separator.
+  (global $menuRows (mut i32) (i32.const 0))
+  (global $FIELD_MENU_UNDO i32 (i32.const 1))
+  (global $FIELD_MENU_REDO i32 (i32.const 2))
+  (global $FIELD_MENU_CUT i32 (i32.const 3))
+  (global $FIELD_MENU_COPY i32 (i32.const 4))
+  (global $FIELD_MENU_PASTE i32 (i32.const 5))
+  (global $FIELD_MENU_SELECT_ALL i32 (i32.const 6))
+  ;; The host command of a chosen suggestion: replace the word.
+  (global $FIELD_MENU_REPLACE i32 (i32.const 7))
+  (global $FIELD_MENU_SUGGESTIONS_MAX i32 (i32.const 5))
+  ;; Per document: its handle (i64) at 0, 1 at 8 when its host gives a
+  ;; clipboard, and the host's labels of codes 1 to 6 (owned UTF-8, pointer
+  ;; and length) from 12.
+  (global $FIELD_MENU_HOST_SIZE i32 (i32.const 64))
+  (global $menuHosts (mut i32) (i32.const 0))
+  (global $menuHostCount (mut i32) (i32.const 0))
+  (global $menuHostCapacity (mut i32) (i32.const 0))
+
+  (data (i32.const 0x036f9240) "menu\00menuitem\00separator\00aria-disabled\00kbd\00")
+  (data (i32.const 0x036f9280) "Undo\00Redo\00Cut\00Copy\00Paste\00Select All\00")
+  (data (i32.const 0x036f92c0) "\e2\8c\98Z\e2\87\a7\e2\8c\98Z\e2\8c\98X\e2\8c\98C\e2\8c\98V\e2\8c\98A")
+  (data (i32.const 0x036f92e0) "Ctrl+ZCtrl+YCtrl+XCtrl+CCtrl+VCtrl+ACtrl+Shift+Z")
+  (data (i32.const 0x036f9310) "field menu label: the command is not 1 (undo) to 6 (select all)")
+
+  ;; The host settings of document $document, or 0; with $create a new
+  ;; entry when it has none.
+  (func $fieldMenuHost (param $document i64) (param $create i32) (result i32)
+    (local $index i32) (local $entry i32) (local $grown i32)
+    (block $done (loop $hosts
+      (br_if $done (i32.ge_u (local.get $index) (global.get $menuHostCount)))
+      (local.set $entry (i32.add (global.get $menuHosts) (i32.mul (local.get $index) (global.get $FIELD_MENU_HOST_SIZE))))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $document)) (then (return (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $hosts)))
+    (if (i32.eqz (local.get $create)) (then (return (i32.const 0))))
+    (if (i32.eq (global.get $menuHostCount) (global.get $menuHostCapacity))
+      (then
+        (global.set $menuHostCapacity (select (i32.const 4) (i32.shl (global.get $menuHostCapacity) (i32.const 1))
+          (i32.eqz (global.get $menuHostCapacity))))
+        (local.set $grown (call $allocate (i32.mul (global.get $menuHostCapacity) (global.get $FIELD_MENU_HOST_SIZE))))
+        (memory.copy (local.get $grown) (global.get $menuHosts) (i32.mul (global.get $menuHostCount) (global.get $FIELD_MENU_HOST_SIZE)))
+        (call $free (global.get $menuHosts))
+        (global.set $menuHosts (local.get $grown))))
+    (local.set $entry (i32.add (global.get $menuHosts) (i32.mul (global.get $menuHostCount) (global.get $FIELD_MENU_HOST_SIZE))))
+    (global.set $menuHostCount (i32.add (global.get $menuHostCount) (i32.const 1)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $FIELD_MENU_HOST_SIZE))
+    (i64.store (local.get $entry) (local.get $document))
+    (local.get $entry))
+
+  ;; The label of command $code (1 to 6) in document $document: the host's,
+  ;; else English. Its length is in $fieldMenuTextLength.
+  (global $fieldMenuTextLength (mut i32) (i32.const 0))
+  (func $fieldMenuLabel (param $document i64) (param $code i32) (result i32)
+    (local $host i32) (local $slot i32)
+    (local.set $host (call $fieldMenuHost (local.get $document) (i32.const 0)))
+    (if (local.get $host)
+      (then
+        (local.set $slot (i32.add (local.get $host) (i32.add (i32.const 4) (i32.shl (local.get $code) (i32.const 3)))))
+        (if (i32.load offset=4 (local.get $slot))
+          (then
+            (global.set $fieldMenuTextLength (i32.load offset=4 (local.get $slot)))
+            (return (i32.load (local.get $slot)))))))
+    (global.set $fieldMenuTextLength (i32.load8_u (i32.add (i32.const 0x036f9360) (local.get $code))))
+    (i32.add (i32.const 0x036f9280) (i32.load8_u (i32.add (i32.const 0x036f9368) (local.get $code)))))
+  ;; Lengths and offsets of the English labels, by code (index 0 unused).
+  (data (i32.const 0x036f9360) "\00\04\04\03\04\05\0a")
+  (data (i32.const 0x036f9368) "\00\00\05\0a\0e\13\19")
+
+  ;; The shortcut of command $code on the editing platform of document
+  ;; $document: ⌘ keys on macOS, Ctrl keys elsewhere, as the keys that run
+  ;; the command (input-keyboard.watpart). Its length is in
+  ;; $fieldMenuTextLength.
+  (func $fieldMenuShortcut (param $document i64) (param $code i32) (result i32)
+    (if (i32.eqz (call $inputDocumentPlatform (call $slotNode (i32.wrap_i64 (local.get $document)))))
+      (then
+        (global.set $fieldMenuTextLength (i32.load8_u (i32.add (i32.const 0x036f9370) (local.get $code))))
+        (return (i32.add (i32.const 0x036f92c0) (i32.load8_u (i32.add (i32.const 0x036f9378) (local.get $code)))))))
+    ;; Linux redoes with Ctrl+Shift+Z, Windows with Ctrl+Y.
+    (if (i32.and (i32.eq (local.get $code) (global.get $FIELD_MENU_REDO))
+          (i32.eq (call $inputDocumentPlatform (call $slotNode (i32.wrap_i64 (local.get $document)))) (i32.const 2)))
+      (then (global.set $fieldMenuTextLength (i32.const 12)) (return (i32.const 0x036f9304))))
+    (global.set $fieldMenuTextLength (i32.const 6))
+    (i32.add (i32.const 0x036f92e0) (i32.mul (i32.sub (local.get $code) (i32.const 1)) (i32.const 6))))
+  (data (i32.const 0x036f9370) "\00\04\07\04\04\04\04")
+  (data (i32.const 0x036f9378) "\00\00\04\0b\0f\13\17")
+
+  ;; The document of field $index.
+  (func $fieldMenuDocument (param $index i32) (result i64)
+    (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $index)))))
+
+  ;; Whether command $code is available for field $index: undo and redo
+  ;; when the document has a step; cut and copy a selection outside a
+  ;; password field; cut and paste in a field the user can edit; the
+  ;; clipboard commands only with the host's clipboard; select all when the
+  ;; value is not all selected already.
+  (func $fieldMenuEnabled (param $index i32) (param $code i32) (result i32)
+    (local $start f64) (local $end f64) (local $length f64) (local $clipboard i32) (local $host i32)
+    (if (i32.ge_u (local.get $code) (i32.const 100)) (then (return (i32.const 1))))
+    (if (i32.le_u (local.get $code) (global.get $FIELD_MENU_REDO))
+      (then (return (call $editHistoryHas (i32.load offset=12 (call $slotNode (local.get $index)))
+        (i32.eq (local.get $code) (global.get $FIELD_MENU_REDO))))))
+    (local.set $length (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+    (local.set $start (call $inputControlSelectionGet (local.get $index) (i32.const 0)))
+    (local.set $end (call $inputControlSelectionGet (local.get $index) (i32.const 1)))
+    (if (i32.eq (local.get $code) (global.get $FIELD_MENU_SELECT_ALL))
+      (then (return (i32.and (f64.gt (local.get $length) (f64.const 0))
+        (i32.or (f64.ne (local.get $start) (f64.const 0)) (f64.ne (local.get $end) (local.get $length)))))))
+    (local.set $host (call $fieldMenuHost (call $fieldMenuDocument (local.get $index)) (i32.const 0)))
+    (local.set $clipboard (i32.and (i32.ne (local.get $host) (i32.const 0)) (i32.ne (i32.load offset=8 (local.get $host)) (i32.const 0))))
+    (if (i32.eqz (local.get $clipboard)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $code) (global.get $FIELD_MENU_PASTE)) (then (return (call $inputEditable (local.get $index)))))
+    (if (f64.eq (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eq (call $inputControlType (local.get $index)) (i32.const 6)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $code) (global.get $FIELD_MENU_CUT)) (then (return (call $inputEditable (local.get $index)))))
+    (i32.const 1))
+
+  ;; The rows of the open menu in $menuRows; their count.
+  (func $fieldMenuRowsBuild (result i32)
+    (local $count i32) (local $index i32) (local $suggestions i32)
+    (if (i32.eqz (global.get $menuRows)) (then (global.set $menuRows (call $allocate (i32.const 64)))))
+    (local.set $suggestions (select (global.get $FIELD_MENU_SUGGESTIONS_MAX) (global.get $menuSuggestionCount)
+      (i32.gt_u (global.get $menuSuggestionCount) (global.get $FIELD_MENU_SUGGESTIONS_MAX))))
+    (block $done (loop $words
+      (br_if $done (i32.ge_u (local.get $index) (local.get $suggestions)))
+      (call $fieldMenuRowAdd (local.get $count) (i32.add (i32.const 100) (local.get $index)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $words)))
+    (if (local.get $suggestions)
+      (then (call $fieldMenuRowAdd (local.get $count) (i32.const 0)) (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+    (call $fieldMenuRowAdd (local.get $count) (global.get $FIELD_MENU_UNDO))
+    (call $fieldMenuRowAdd (i32.add (local.get $count) (i32.const 1)) (global.get $FIELD_MENU_REDO))
+    (call $fieldMenuRowAdd (i32.add (local.get $count) (i32.const 2)) (i32.const 0))
+    (call $fieldMenuRowAdd (i32.add (local.get $count) (i32.const 3)) (global.get $FIELD_MENU_CUT))
+    (call $fieldMenuRowAdd (i32.add (local.get $count) (i32.const 4)) (global.get $FIELD_MENU_COPY))
+    (call $fieldMenuRowAdd (i32.add (local.get $count) (i32.const 5)) (global.get $FIELD_MENU_PASTE))
+    (call $fieldMenuRowAdd (i32.add (local.get $count) (i32.const 6)) (i32.const 0))
+    (call $fieldMenuRowAdd (i32.add (local.get $count) (i32.const 7)) (global.get $FIELD_MENU_SELECT_ALL))
+    (i32.add (local.get $count) (i32.const 8)))
+  (func $fieldMenuRowAdd (param $position i32) (param $code i32)
+    (i32.store (i32.add (global.get $menuRows) (i32.shl (local.get $position) (i32.const 2))) (local.get $code)))
+  (func $fieldMenuRowCode (param $position i32) (result i32)
+    (i32.load (i32.add (global.get $menuRows) (i32.shl (local.get $position) (i32.const 2)))))
+
+  ;; Suggestion $n: its UTF-8 bytes; the length in $fieldMenuTextLength.
+  (func $fieldMenuSuggestion (param $n i32) (result i32)
+    (local $at i32)
+    (local.set $at (global.get $menuSuggestions))
+    (block $found (loop $skip
+      (br_if $found (i32.eqz (local.get $n)))
+      (local.set $at (i32.add (local.get $at) (i32.add (i32.const 4) (i32.load (local.get $at)))))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br $skip)))
+    (global.set $fieldMenuTextLength (i32.load (local.get $at)))
+    (i32.add (local.get $at) (i32.const 4)))
+
+  (func $fieldMenuSuggestionsDrop
+    (call $free (global.get $menuSuggestions))
+    (global.set $menuSuggestions (i32.const 0))
+    (global.set $menuSuggestionCount (i32.const 0))
+    (global.set $menuSuggestQueued (i32.const 0))
+    (call $free (global.get $menuWord))
+    (global.set $menuWord (i32.const 0))
+    (global.set $menuWordLength (i32.const 0)))
+
+  ;; The UTF-8 byte offset of UTF-16 offset $units in [$pointer, $pointer +
+  ;; $length).
+  (func $fieldMenuByteOffset (param $pointer i32) (param $length i32) (param $units i32) (result i32)
+    (local $offset i32) (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.or (i32.ge_u (local.get $offset) (local.get $length)) (i32.le_s (local.get $units) (i32.const 0))))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $offset))))
+      (local.set $units (i32.sub (local.get $units) (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 0xf0)))))
+      (local.set $offset (i32.add (local.get $offset)
+        (select (i32.const 4) (select (i32.const 3) (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 0xc0)))
+          (i32.ge_u (local.get $byte) (i32.const 0xe0))) (i32.ge_u (local.get $byte) (i32.const 0xf0)))))
+      (br $bytes)))
+    (local.get $offset))
+
+  ;; Opens the menu of field $handle at client point $x, $y ($key 0) or at
+  ;; the field ($key 1), with the misspelled word [$wordStart, $wordEnd)
+  ;; (-1 for none), whose suggestions the host is asked for. The field's
+  ;; suggestion popup closes.
+  (func $fieldMenuOpen (param $handle i64) (param $x f64) (param $y f64) (param $key i32) (param $wordStart i32) (param $wordEnd i32)
+    (local $index i32) (local $value i32) (local $valueLength i32) (local $start i32) (local $end i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (call $datalistClose (global.get $datalistField))
+    (call $fieldMenuSuggestionsDrop)
+    (global.set $menuField (local.get $handle))
+    (global.set $menuX (local.get $x))
+    (global.set $menuY (local.get $y))
+    (global.set $menuFromKey (local.get $key))
+    (global.set $menuActive (i32.const -1))
+    (global.set $menuPhase (global.get $DATALIST_PHASE_MEASURING))
+    (global.set $menuWordStart (local.get $wordStart))
+    (global.set $menuWordEnd (local.get $wordEnd))
+    (if (i32.ge_s (local.get $wordStart) (i32.const 0))
+      (then
+        (drop (call $inputControlValue (local.get $index)))
+        (local.set $value (global.get $outputPointer))
+        (local.set $valueLength (global.get $outputLength))
+        (local.set $start (call $fieldMenuByteOffset (local.get $value) (local.get $valueLength) (local.get $wordStart)))
+        (local.set $end (call $fieldMenuByteOffset (local.get $value) (local.get $valueLength) (local.get $wordEnd)))
+        (global.set $menuWord (call $copyString (i32.add (local.get $value) (local.get $start)) (i32.sub (local.get $end) (local.get $start)) (i32.const 0)))
+        (global.set $menuWordLength (i32.sub (local.get $end) (local.get $start)))
+        (global.set $menuSuggestRevision (i32.add (global.get $menuSuggestRevision) (i32.const 1)))
+        (global.set $menuSuggestQueued (i32.const 1)))))
+
+  ;; Closes the menu of field $handle, when it is open.
+  (func $fieldMenuClose (param $handle i64)
+    (if (i64.eqz (local.get $handle)) (then (return)))
+    (if (i64.ne (global.get $menuField) (local.get $handle)) (then (return)))
+    (global.set $menuField (i64.const 0))
+    (global.set $menuActive (i32.const -1))
+    (global.set $menuPhase (global.get $DATALIST_PHASE_CLOSED))
+    (call $fieldMenuSuggestionsDrop))
+
+  ;; The menu state of document index $documentIndex ends
+  ;; (popups_release_document): the menu of one of its fields closes, and
+  ;; a menu of it that shows leaves the top layer with $hide, or is
+  ;; forgotten without it (a disposed document).
+  (func $fieldMenuReleaseDocument (param $documentIndex i32) (param $hide i32)
+    (if (call $popupHostDisposed (global.get $menuField) (local.get $documentIndex))
+      (then (call $fieldMenuClose (global.get $menuField))))
+    (if (call $popupHostDisposed (global.get $menuShown) (local.get $documentIndex))
+      (then
+        (if (local.get $hide) (then (call $datalistHide (global.get $menuShown))))
+        (global.set $menuShown (i64.const 0))
+        (global.set $menuSignature (i32.const 0))
+        (global.set $menuStyleSignature (i32.const 0)))))
+
+  ;; Whether the menu is open in document $document.
+  (func $fieldMenuOpenInDocument (param $document i64) (result i32)
+    (if (i64.eqz (global.get $menuField)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (global.get $menuField))) (then (return (i32.const 0))))
+    (i64.eq (call $inputActivationDocument (i32.wrap_i64 (global.get $menuField))) (local.get $document)))
+
+  ;; The position of the row of the shown menu that holds $target, -1 in the
+  ;; menu outside a row, -2 outside the menu.
+  (func $fieldMenuRowOf (param $target i64) (result i32)
+    (if (i64.eqz (global.get $menuShown)) (then (return (i32.const -2))))
+    (call $popupRowOf (global.get $menuShown) (local.get $target)))
+
+  ;; The UTF-16 range of the spelling error of field $index at offset
+  ;; $offset into $menuPendingWordStart/End, or -1 for none.
+  (func $fieldMenuWordAt (param $handle i64) (param $offset i32)
+    (global.set $menuPendingWordStart (i32.const -1))
+    (global.set $menuPendingWordEnd (i32.const -1))
+    (if (call $spellcheckErrorAt (local.get $handle) (local.get $offset))
+      (then
+        (global.set $menuPendingWordStart (global.get $spellcheckFoundStart))
+        (global.set $menuPendingWordEnd (global.get $spellcheckFoundEnd)))))
+
+  ;; A secondary press at record $record on $target in batch $batch
+  ;; (input-pointer.watpart phase 19): on a text field, it focuses the
+  ;; field, selects the misspelled word under the pointer or puts the caret
+  ;; there when the pointer is outside the selection, as Chrome does, and
+  ;; fires contextmenu. Returns 1 when contextmenu fires.
+  (func $fieldMenuSecondaryPress (param $batch i32) (param $target i64) (param $record i32) (result i32)
+    (local $field i64) (local $index i32) (local $offset f64) (local $start f64) (local $end f64)
+    (local.set $field (call $fieldMenuFieldOf (local.get $target)))
+    (if (i64.eqz (local.get $field)) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $field)))
+    (call $inputPointerAction (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (i32.const 0) (local.get $field) (f64.const 0) (f64.const 0) (f64.const 0))
+    (local.set $offset (call $inputPointerControlCaret (local.get $batch) (local.get $field) (local.get $record)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (f64.eq (local.get $offset) (local.get $offset))
+      (then (call $fieldMenuWordAt (local.get $field) (i32.trunc_f64_u (local.get $offset))))
+      (else (call $fieldMenuWordAt (local.get $field) (i32.const -1))))
+    (local.set $start (call $inputControlSelectionGet (local.get $index) (i32.const 0)))
+    (local.set $end (call $inputControlSelectionGet (local.get $index) (i32.const 1)))
+    (if (i32.ge_s (global.get $menuPendingWordStart) (i32.const 0))
+      (then
+        (call $inputPointerAction (local.get $batch) (global.get $INPUT_ACTION_SELECTION_RANGE) (i32.const 0) (local.get $field)
+          (f64.convert_i32_u (global.get $menuPendingWordStart)) (f64.convert_i32_u (global.get $menuPendingWordEnd)) (f64.const 0)))
+      (else
+        (if (i32.and (f64.eq (local.get $offset) (local.get $offset))
+              (i32.or (f64.lt (local.get $offset) (local.get $start)) (f64.gt (local.get $offset) (local.get $end))))
+          (then (call $inputPointerAction (local.get $batch) (global.get $INPUT_ACTION_SELECTION_RANGE) (i32.const 0) (local.get $field)
+            (local.get $offset) (local.get $offset) (f64.const 0))))))
+    (global.set $menuPendingField (local.get $field))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_EVENT) (global.get $INPUT_EVENT_CONTEXTMENU) (i32.const 7)
+      (i32.const 0) (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (i32.const 1))
+
+  ;; The text field or textarea of $target: the control itself; 0 for
+  ;; another node.
+  (func $fieldMenuFieldOf (param $target i64) (result i64)
+    (local $index i32)
+    (local.set $index (call $slotLiveIndexForHandle (local.get $target)))
+    (if (i32.eqz (local.get $index)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $inputPointerTextControl (local.get $target))) (then (return (i64.const 0))))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8)) (then (return (local.get $target))))
+    (if (i32.eq (call $inputControlType (local.get $index)) (i32.const 0)) (then (return (i64.const 0))))
+    (local.get $target))
+
+  ;; After the contextmenu event of a secondary press (input-pointer.watpart
+  ;; phase 60): unless a listener canceled it ($canceled 1), the menu of the
+  ;; pressed field opens at the pointer.
+  (func $fieldMenuAfterPress (param $batch i32) (param $record i32) (param $canceled i32)
+    (local $field i64)
+    (local.set $field (global.get $menuPendingField))
+    (global.set $menuPendingField (i64.const 0))
+    (if (i32.or (local.get $canceled) (i64.eqz (local.get $field))) (then (return)))
+    (call $fieldMenuOpen (local.get $field) (f64.load offset=24 (local.get $record)) (f64.load offset=32 (local.get $record))
+      (i32.const 0) (global.get $menuPendingWordStart) (global.get $menuPendingWordEnd))
+    (call $datalistNotify (local.get $batch) (local.get $field)))
+
+  ;; The ContextMenu key, or Shift-F10, on field $index ($target) after a
+  ;; keydown that no listener canceled (input-keyboard.watpart): fires
+  ;; contextmenu at the field. Returns 1 when it fired.
+  (func $fieldMenuKeyFires (param $batch i32) (param $index i32) (param $target i64) (param $key i32) (param $flags i32) (result i32)
+    (local $offset i32)
+    (if (i32.eqz (i32.or (i32.and (i32.eq (local.get $key) (i32.const 15)) (i32.eqz (i32.and (local.get $flags) (i32.const 30))))
+          (i32.and (i32.eq (local.get $key) (i32.const 16)) (i32.eq (i32.and (local.get $flags) (i32.const 30)) (i32.const 2)))))
+      (then (return (i32.const 0))))
+    (if (i64.eqz (call $fieldMenuFieldOf (local.get $target))) (then (return (i32.const 0))))
+    (local.set $offset (i32.trunc_f64_u (call $inputControlSelectionGet (local.get $index) (i32.const 0))))
+    (call $fieldMenuWordAt (local.get $target) (local.get $offset))
+    (global.set $menuPendingField (local.get $target))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_EVENT) (global.get $INPUT_EVENT_CONTEXTMENU) (i32.const 7)
+      (i32.const 10) (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (i32.const 1))
+
+  ;; After the contextmenu event of a key (input-keyboard.watpart phase
+  ;; 62): unless a listener canceled it, the menu opens at the field.
+  (func $fieldMenuAfterKey (param $batch i32) (param $canceled i32)
+    (local $field i64)
+    (local.set $field (global.get $menuPendingField))
+    (global.set $menuPendingField (i64.const 0))
+    (if (i32.or (local.get $canceled) (i64.eqz (local.get $field))) (then (return)))
+    (call $fieldMenuOpen (local.get $field) (f64.const 0) (f64.const 0) (i32.const 1)
+      (global.get $menuPendingWordStart) (global.get $menuPendingWordEnd))
+    (call $datalistNotify (local.get $batch) (local.get $field)))
+
+  ;; The next available row after $position in direction $step (1 or
+  ;; -1), wrapping; -1 for none. $position -1 starts before the first row,
+  ;; and for $step -1 after the last.
+  (func $fieldMenuNextRow (param $position i32) (param $step i32) (result i32)
+    (local $count i32) (local $tries i32) (local $code i32) (local $index i32)
+    (local.set $count (call $fieldMenuRowsBuild))
+    (local.set $index (i32.wrap_i64 (global.get $menuField)))
+    (if (i32.and (i32.lt_s (local.get $position) (i32.const 0)) (i32.lt_s (local.get $step) (i32.const 0)))
+      (then (local.set $position (local.get $count))))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $tries) (local.get $count)))
+      (local.set $position (i32.add (local.get $position) (local.get $step)))
+      (if (i32.lt_s (local.get $position) (i32.const 0)) (then (local.set $position (i32.sub (local.get $count) (i32.const 1)))))
+      (if (i32.ge_s (local.get $position) (local.get $count)) (then (local.set $position (i32.const 0))))
+      (local.set $code (call $fieldMenuRowCode (local.get $position)))
+      (if (i32.and (i32.ne (local.get $code) (i32.const 0)) (call $fieldMenuEnabled (local.get $index) (local.get $code)))
+        (then (return (local.get $position))))
+      (local.set $tries (i32.add (local.get $tries) (i32.const 1)))
+      (br $rows)))
+    (i32.const -1))
+
+  ;; Runs row $position of the open menu in batch $batch, when it is
+  ;; available, and closes the menu. A suggestion selects its word first.
+  ;; Returns 1 when the row ran.
+  (func $fieldMenuChoose (param $batch i32) (param $position i32) (result i32)
+    (local $field i64) (local $index i32) (local $code i32) (local $text i32)
+    (local.set $field (global.get $menuField))
+    (local.set $index (i32.wrap_i64 (local.get $field)))
+    (if (i32.ge_u (local.get $position) (call $fieldMenuRowsBuild)) (then (return (i32.const 0))))
+    (local.set $code (call $fieldMenuRowCode (local.get $position)))
+    (if (i32.eqz (local.get $code)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $fieldMenuEnabled (local.get $index) (local.get $code))) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $code) (i32.const 100))
+      (then
+        (local.set $text (call $fieldMenuSuggestion (i32.sub (local.get $code) (i32.const 100))))
+        (call $free (global.get $menuChosen))
+        (global.set $menuChosen (call $copyString (local.get $text) (global.get $fieldMenuTextLength) (i32.const 0)))
+        (global.set $menuChosenLength (global.get $fieldMenuTextLength))
+        (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_SELECTION_RANGE) (i32.const 0) (i32.const 0) (i32.const 0)
+          (local.get $field) (i64.const 0) (f64.convert_i32_u (global.get $menuWordStart)) (f64.convert_i32_u (global.get $menuWordEnd))
+          (f64.const 0) (f64.const 0))
+        (local.set $code (global.get $FIELD_MENU_REPLACE))))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_FIELD_MENU) (i32.const 0) (i32.const 0) (local.get $code)
+      (local.get $field) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (call $fieldMenuClose (local.get $field))
+    (call $datalistNotify (local.get $batch) (local.get $field))
+    (i32.const 1))
+
+  ;; A keydown $key with modifiers $flags while the menu is open in the
+  ;; document: the menu takes every key, as a browser's does, and the page
+  ;; sees none. Arrows move the active row over the available rows, Enter
+  ;; runs it, Escape and Tab close the menu.
+  (func $fieldMenuKey (param $batch i32) (param $key i32) (param $flags i32)
+    (local $field i64) (local $next i32)
+    (local.set $field (global.get $menuField))
+    (if (i32.or (i32.eq (local.get $key) (i32.const 3)) (i32.eq (local.get $key) (i32.const 4)))
+      (then
+        (local.set $next (call $fieldMenuNextRow (global.get $menuActive)
+          (select (i32.const -1) (i32.const 1) (i32.eq (local.get $key) (i32.const 3)))))
+        (global.set $menuActive (local.get $next))
+        (call $datalistNotify (local.get $batch) (local.get $field))
+        (return)))
+    (if (i32.eq (local.get $key) (i32.const 11))
+      (then
+        (if (i32.ge_s (global.get $menuActive) (i32.const 0))
+          (then (drop (call $fieldMenuChoose (local.get $batch) (global.get $menuActive)))))
+        (return)))
+    (if (i32.or (i32.eq (local.get $key) (i32.const 14)) (i32.eq (local.get $key) (i32.const 10)))
+      (then
+        (call $fieldMenuClose (local.get $field))
+        (call $datalistNotify (local.get $batch) (local.get $field)))))
+
+  ;; Pointer event $event at $target in batch $batch: the menu is not part
+  ;; of the page, so the page sees no event at it (returns 1). A pointer
+  ;; over an available row makes it the active row.
+  (func $fieldMenuPointerEvent (param $batch i32) (param $event i32) (param $target i64) (result i32)
+    (local $position i32) (local $code i32)
+    (local.set $position (call $fieldMenuRowOf (local.get $target)))
+    (if (i32.eq (local.get $position) (i32.const -2)) (then (return (i32.const 0))))
+    (if (i32.and (i32.or (i32.eq (local.get $event) (i32.const 3)) (i32.eq (local.get $event) (i32.const 11)))
+          (i32.and (i32.ge_s (local.get $position) (i32.const 0)) (i32.ne (local.get $position) (global.get $menuActive))))
+      (then
+        (drop (call $fieldMenuRowsBuild))
+        (local.set $code (call $fieldMenuRowCode (local.get $position)))
+        (if (i32.and (i32.ne (local.get $code) (i32.const 0))
+              (call $fieldMenuEnabled (i32.wrap_i64 (global.get $menuField)) (local.get $code)))
+          (then
+            (global.set $menuActive (local.get $position))
+            (call $datalistNotify (local.get $batch) (global.get $menuField))))))
+    (i32.const 1))
+
+  ;; A primary press on $target in batch $batch while the menu is open: on
+  ;; an available row it runs the row; elsewhere in the menu it does
+  ;; nothing; outside the menu it closes the menu and acts as usual.
+  ;; Returns 1 when the menu took the press.
+  (func $fieldMenuPress (param $batch i32) (param $target i64) (result i32)
+    (local $position i32)
+    (if (i64.eqz (global.get $menuField)) (then (return (i32.const 0))))
+    (local.set $position (call $fieldMenuRowOf (local.get $target)))
+    (if (i32.eq (local.get $position) (i32.const -2))
+      (then
+        (call $datalistNotify (local.get $batch) (global.get $menuField))
+        (call $fieldMenuClose (global.get $menuField))
+        (return (i32.const 0))))
+    (if (i32.ge_s (local.get $position) (i32.const 0)) (then (drop (call $fieldMenuChoose (local.get $batch) (local.get $position)))))
+    (i32.const 1))
+
+  ;; The menu element of field $index: the child of its user-agent root
+  ;; with role menu, which this creates on first use. 0 with the error.
+  (func $fieldMenuElementOf (param $index i32) (result i64)
+    (local $rootIndex i32) (local $menu i64) (local $child i32)
+    (call $inputAttachUserAgentRoot (local.get $index))
+    (local.set $rootIndex (call $inputUserAgentRoot (local.get $index)))
+    (if (i32.eqz (local.get $rootIndex)) (then (return (i64.const 0))))
+    (local.set $child (call $userAgentRootChildWithRole (local.get $rootIndex) (i32.const 0x036f9240) (i32.const 4)))
+    (if (local.get $child) (then (return (call $handleForIndex (local.get $child)))))
+    (local.set $menu (call $datalistAppendElement (call $fieldMenuDocument (local.get $index))
+      (call $handleForIndex (local.get $rootIndex)) (i32.const 0x036ffc00) (i32.const 3)))
+    (if (i64.eqz (local.get $menu)) (then (return (i64.const 0))))
+    (call $datalistSetAttribute (local.get $menu) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036f9240) (i32.const 4))
+    (call $datalistSetAttribute (local.get $menu) (i32.const 0x036ffc38) (i32.const 6) (i32.const 0) (i32.const 0))
+    (local.get $menu))
+
+  ;; Rebuilds the rows of $menu from $count rows in $menuRows.
+  (func $fieldMenuBuildRows (param $menu i64) (param $count i32)
+    (local $document i64) (local $position i32) (local $code i32) (local $row i64) (local $part i64)
+    (local $index i32) (local $text i32)
+    (local.set $document (call $handleForIndex (i32.load offset=12 (call $slotNode (i32.wrap_i64 (local.get $menu))))))
+    (local.set $index (i32.wrap_i64 (global.get $menuField)))
+    (call $datalistClear (local.get $menu))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $position) (local.get $count)))
+      (local.set $code (call $fieldMenuRowCode (local.get $position)))
+      (local.set $row (call $datalistAppendElement (local.get $document) (local.get $menu) (i32.const 0x036ffc00) (i32.const 3)))
+      (if (i64.eqz (local.get $row)) (then (return)))
+      (if (i32.eqz (local.get $code))
+        (then (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036f924e) (i32.const 9)))
+        (else
+          (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036f9245) (i32.const 8))
+          (if (i32.eqz (call $fieldMenuEnabled (local.get $index) (local.get $code)))
+            (then (call $datalistSetAttribute (local.get $row) (i32.const 0x036f9258) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4))))
+          (if (i32.eq (local.get $position) (global.get $menuActive))
+            (then (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc1f) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4))))
+          (if (i32.ge_u (local.get $code) (i32.const 100))
+            (then
+              ;; A suggestion, in weight 650.
+              (local.set $part (call $datalistAppendElement (local.get $document) (local.get $row) (i32.const 0x036ffc09) (i32.const 1)))
+              (local.set $text (call $fieldMenuSuggestion (i32.sub (local.get $code) (i32.const 100))))
+              (call $datalistAppendText (local.get $document) (local.get $part) (local.get $text) (global.get $fieldMenuTextLength)))
+            (else
+              (local.set $part (call $datalistAppendElement (local.get $document) (local.get $row) (i32.const 0x036ffc04) (i32.const 4)))
+              (local.set $text (call $fieldMenuLabel (local.get $document) (local.get $code)))
+              (call $datalistAppendText (local.get $document) (local.get $part) (local.get $text) (global.get $fieldMenuTextLength))
+              ;; The row's accessible name is its label without the shortcut.
+              (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc45) (i32.const 10) (local.get $text) (global.get $fieldMenuTextLength))
+              (local.set $part (call $datalistAppendElement (local.get $document) (local.get $row) (i32.const 0x036f9266) (i32.const 3)))
+              (local.set $text (call $fieldMenuShortcut (local.get $document) (local.get $code)))
+              (call $datalistAppendText (local.get $document) (local.get $part) (local.get $text) (global.get $fieldMenuTextLength))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $rows))))
+
+  ;; The signature of the rows: their codes, availability, labels,
+  ;; suggestions, the platform and the active row.
+  (func $fieldMenuRowsSignature (param $count i32) (result i32)
+    (local $hash i32) (local $position i32) (local $code i32) (local $index i32) (local $document i64) (local $text i32)
+    (local.set $index (i32.wrap_i64 (global.get $menuField)))
+    (local.set $document (call $fieldMenuDocument (local.get $index)))
+    (local.set $hash (i32.add (i32.const -2128831035) (global.get $menuActive)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $position) (local.get $count)))
+      (local.set $code (call $fieldMenuRowCode (local.get $position)))
+      (local.set $hash (i32.mul (i32.xor (local.get $hash)
+        (i32.add (i32.shl (local.get $code) (i32.const 1)) (call $fieldMenuEnabled (local.get $index) (local.get $code))))
+        (i32.const 16777619)))
+      (if (i32.ge_u (local.get $code) (i32.const 100))
+        (then
+          (local.set $text (call $fieldMenuSuggestion (i32.sub (local.get $code) (i32.const 100))))
+          (local.set $hash (call $datalistHash (local.get $hash) (local.get $text) (global.get $fieldMenuTextLength)))))
+      (if (i32.and (i32.ne (local.get $code) (i32.const 0)) (i32.lt_u (local.get $code) (i32.const 100)))
+        (then
+          (local.set $text (call $fieldMenuLabel (local.get $document) (local.get $code)))
+          (local.set $hash (call $datalistHash (local.get $hash) (local.get $text) (global.get $fieldMenuTextLength)))
+          (local.set $text (call $fieldMenuShortcut (local.get $document) (local.get $code)))
+          (local.set $hash (call $datalistHash (local.get $hash) (local.get $text) (global.get $fieldMenuTextLength)))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $rows)))
+    (local.get $hash))
+
+  ;; The menu's inline style: its placement, and visibility: hidden while
+  ;; it is measured.
+  (func $fieldMenuPlacementStyle (param $menu i64)
+    (local $signature i32)
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036fff00))
+    (call $textAppendNumber (global.get $menuLeft))
+    (call $textAppendPiece (i32.const 0x036fff07))
+    (call $textAppendNumber (global.get $menuTop))
+    (call $textAppendPiece (i32.const 0x036f9380))
+    (if (i32.eq (global.get $menuPhase) (global.get $DATALIST_PHASE_MEASURING))
+      (then (call $textAppendPiece (i32.const 0x036f9383))))
+    (local.set $signature (call $datalistHash (i32.const -2128831035) (global.get $textBuffer) (global.get $textLength)))
+    (if (i32.eq (local.get $signature) (global.get $menuStyleSignature)) (then (return)))
+    (global.set $menuStyleSignature (local.get $signature))
+    (call $datalistSetAttribute (local.get $menu) (i32.const 0x036ffc32) (i32.const 5)
+      (global.get $textBuffer) (global.get $textLength)))
+  ;; The ends of the placement style: "px", then "; visibility: hidden"
+  ;; while the menu is measured.
+  (data (i32.const 0x036f9380) "px\00; visibility: hidden\00")
+
+  ;; Applies the menu state to the document of $root at the start of a
+  ;; frame (datalist_popup_prepare): an open menu holds its rows and is in
+  ;; the top layer; a closed one is hidden. Returns 1 when the tree
+  ;; changed.
+  (func $fieldMenuPrepare (param $root i64) (result i32)
+    (local $field i64) (local $index i32) (local $menu i64) (local $count i32) (local $signature i32)
+    (local $changed i32) (local $record i32)
+    (local.set $field (global.get $menuField))
+    (if (i64.ne (local.get $field) (i64.const 0))
+      (then
+        ;; Only a live field's node is read (i32.or would evaluate both).
+        (if (if (result i32) (call $datalistLive (local.get $field))
+              (then (i64.eqz (call $fieldMenuFieldOf (local.get $field))))
+              (else (i32.const 1)))
+          (then (call $fieldMenuClose (local.get $field)) (local.set $field (i64.const 0))))))
+    (if (i64.ne (local.get $field) (i64.const 0))
+      (then
+        (if (i64.ne (call $inputActivationDocument (i32.wrap_i64 (local.get $field)))
+              (call $inputActivationDocument (i32.wrap_i64 (local.get $root))))
+          (then (return (i32.const 0))))))
+    (if (i64.ne (global.get $menuShown) (i64.const 0))
+      (then
+        (local.set $menu (i64.const 0))
+        (if (i64.ne (local.get $field) (i64.const 0))
+          (then (local.set $menu (call $fieldMenuElementOf (i32.wrap_i64 (local.get $field))))))
+        (if (i64.ne (global.get $menuShown) (local.get $menu))
+          (then
+            (call $datalistHide (global.get $menuShown))
+            (global.set $menuShown (i64.const 0))
+            (global.set $menuSignature (i32.const 0))
+            (global.set $menuStyleSignature (i32.const 0))
+            (local.set $changed (i32.const 1))))))
+    (if (i64.eqz (local.get $field)) (then (return (local.get $changed))))
+    (local.set $index (i32.wrap_i64 (local.get $field)))
+    (local.set $menu (call $fieldMenuElementOf (local.get $index)))
+    (if (i64.eqz (local.get $menu)) (then (return (i32.const 0))))
+    (local.set $count (call $fieldMenuRowsBuild))
+    (local.set $signature (call $fieldMenuRowsSignature (local.get $count)))
+    (if (i32.or (i32.ne (local.get $signature) (global.get $menuSignature)) (i64.eqz (global.get $menuShown)))
+      (then
+        (call $fieldMenuBuildRows (local.get $menu) (local.get $count))
+        (global.set $menuSignature (local.get $signature))
+        (local.set $changed (i32.const 1))))
+    (call $fieldMenuPlacementStyle (local.get $menu))
+    (if (i64.eqz (global.get $menuShown))
+      (then
+        (drop (call $removeElementAttribute (local.get $menu) (i32.const 0x036ffc38) (i32.const 6)))
+        (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 1)))
+        (call $topLayerAdd (local.get $record) (local.get $menu))
+        (global.set $menuShown (local.get $menu))
+        (local.set $changed (i32.const 1))))
+    (local.get $changed))
+
+  ;; The bottom left of the caret of the selection's end in textarea
+  ;; $field over presented geometry $snapshot, as text-control-scroll.watpart
+  ;; $textReveal reads it, kept inside the field's box: 1 with the point in
+  ;; $fieldMenuCaretX and $fieldMenuCaretY, 0 when no caret stop is
+  ;; published there.
+  (global $fieldMenuCaretX (mut f64) (f64.const 0))
+  (global $fieldMenuCaretY (mut f64) (f64.const 0))
+  (func $fieldMenuCaretBottom (param $snapshot i64) (param $field i64) (result i32)
+    (local $s i32) (local $r i32) (local $focus f64) (local $top f64) (local $boxTop f64)
+    (local.set $s (call $geometryRequire (local.get $snapshot)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (local.set $focus (call $inputControlSelectionGet (i32.wrap_i64 (local.get $field)) (i32.const 1)))
+    (local.set $r (call $geometryCaretStop (local.get $s) (local.get $field) (local.get $focus)
+      (call $inputCaretUpstreamAt (local.get $field) (local.get $focus))))
+    (if (i32.eqz (local.get $r)) (then (return (i32.const 0))))
+    (global.set $fieldMenuCaretX (f64.add (f64.load offset=16 (local.get $r))
+      (call $geometryTextTranslation (local.get $s) (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r))
+        (i32.load offset=40 (local.get $r)) (i32.const 0))))
+    (local.set $top (f64.add (f64.load offset=24 (local.get $r))
+      (call $geometryTextTranslation (local.get $s) (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r))
+        (i32.load offset=40 (local.get $r)) (i32.const 1))))
+    (local.set $boxTop (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOX_Y)))
+    (global.set $fieldMenuCaretY (f64.min
+      (f64.max (f64.add (local.get $top) (f64.sub (f64.load offset=32 (local.get $r)) (f64.load offset=24 (local.get $r))))
+        (local.get $boxTop))
+      (f64.add (local.get $boxTop) (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_OFFSET_HEIGHT)))))
+    (i32.const 1))
+
+  ;; Places the open menu over presented geometry $snapshot
+  ;; (datalist_popup_place): its top left at the point it opened at, or
+  ;; for a key under the field, or under the caret's line in a textarea;
+  ;; over the point when it does not fit under
+  ;; it; at least 4px from the viewport's right edge. A measured menu
+  ;; shows; a scroll that moves the field closes it. Returns 1 when the
+  ;; placement changed.
+  (func $fieldMenuPlace (param $snapshot i64) (result i32)
+    (local $field i64) (local $menu i64) (local $x f64) (local $y f64) (local $width f64) (local $height f64)
+    (local $fieldX f64) (local $fieldY f64) (local $viewportWidth f64) (local $viewportHeight f64)
+    (local $scrollLeft f64) (local $scrollTop f64) (local $left f64) (local $top f64) (local $changed i32)
+    (local.set $field (global.get $menuField))
+    (if (i64.eqz (local.get $field)) (then (return (i32.const 0))))
+    (local.set $menu (global.get $menuShown))
+    (if (i64.eqz (local.get $menu)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $field))) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $field)) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $menu)) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $fieldX (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_X)))
+    (local.set $fieldY (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_Y)))
+    (if (i32.and (i32.eq (global.get $menuPhase) (global.get $DATALIST_PHASE_SHOWN))
+          (i32.or (f64.ne (local.get $fieldX) (global.get $menuFieldX)) (f64.ne (local.get $fieldY) (global.get $menuFieldY))))
+      (then
+        (call $fieldMenuClose (local.get $field))
+        (return (i32.const 1))))
+    (global.set $menuFieldX (local.get $fieldX))
+    (global.set $menuFieldY (local.get $fieldY))
+    (local.set $x (global.get $menuX))
+    (local.set $y (global.get $menuY))
+    (if (global.get $menuFromKey)
+      (then
+        (local.set $x (local.get $fieldX))
+        (local.set $y (f64.add (local.get $fieldY)
+          (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_HEIGHT))))
+        ;; In a textarea the menu sits under the caret's line (M1).
+        (if (call $inputControlTag (i32.wrap_i64 (local.get $field)) (i32.const 0x036e5814) (i32.const 8))
+          (then (if (call $fieldMenuCaretBottom (local.get $snapshot) (local.get $field))
+            (then
+              (local.set $x (global.get $fieldMenuCaretX))
+              (local.set $y (global.get $fieldMenuCaretY))))))))
+    (local.set $width (call $geometry_value (local.get $snapshot) (local.get $menu) (global.get $GEOMETRY_OFFSET_WIDTH)))
+    (local.set $height (call $geometry_value (local.get $snapshot) (local.get $menu) (global.get $GEOMETRY_OFFSET_HEIGHT)))
+    (local.set $viewportWidth (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_CLIENT_WIDTH)))
+    (local.set $viewportHeight (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_CLIENT_HEIGHT)))
+    (local.set $scrollLeft (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_LEFT)))
+    (local.set $scrollTop (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_TOP)))
+    (if (f64.gt (f64.add (local.get $y) (local.get $height)) (f64.sub (local.get $viewportHeight) (f64.const 4)))
+      (then (local.set $y (f64.max (f64.const 4) (f64.sub (local.get $y) (local.get $height))))))
+    (local.set $x (f64.max (f64.const 4) (f64.min (local.get $x) (f64.sub (f64.sub (local.get $viewportWidth) (local.get $width)) (f64.const 4)))))
+    (local.set $left (f64.add (local.get $x) (local.get $scrollLeft)))
+    (local.set $top (f64.add (local.get $y) (local.get $scrollTop)))
+    (local.set $changed (i32.or (f64.ne (local.get $left) (global.get $menuLeft)) (f64.ne (local.get $top) (global.get $menuTop))))
+    (global.set $menuLeft (local.get $left))
+    (global.set $menuTop (local.get $top))
+    (if (i32.and (i32.eq (global.get $menuPhase) (global.get $DATALIST_PHASE_MEASURING)) (i32.eqz (local.get $changed)))
+      (then
+        (global.set $menuPhase (global.get $DATALIST_PHASE_SHOWN))
+        (local.set $changed (i32.const 1))))
+    (local.get $changed))
+
+  ;; Sets the label of command $code (1 to 6) in document $document to
+  ;; [$pointer, $pointer + $length): the host's language. An empty label
+  ;; takes English back.
+  (func (export "context_menu_label_set") (param $document i64) (param $code i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $slot i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $document))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $code) (i32.const 1)) (i32.gt_s (local.get $code) (i32.const 6)))
+      (then (call $setError (i32.const 2) (i32.const 0x036f9310) (i32.const 63) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (call $continuationError) (return (i32.const 0))))
+    (local.set $slot (i32.add (call $fieldMenuHost (local.get $document) (i32.const 1))
+      (i32.add (i32.const 4) (i32.shl (local.get $code) (i32.const 3)))))
+    (call $free (i32.load (local.get $slot)))
+    (i32.store (local.get $slot) (select (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)) (i32.const 0) (local.get $length)))
+    (i32.store offset=4 (local.get $slot) (local.get $length))
+    (i32.const 1))
+
+  ;; The host of document $document gives a clipboard ($enabled 1) or none:
+  ;; cut, copy and paste are available only with one.
+  (func (export "context_menu_clipboard_set") (param $document i64) (param $enabled i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $document))) (then (return (i32.const 0))))
+    (i32.store offset=8 (call $fieldMenuHost (local.get $document) (i32.const 1)) (i32.ne (local.get $enabled) (i32.const 0)))
+    (i32.const 1))
+
+  ;; The queued request for the suggestions of the open menu's word, when
+  ;; the menu is open in document $document: 1 with a SPELL_REQUEST_SIZE
+  ;; row in standard output (the field, the revision, the word and the
+  ;; language, borrowed until the next operation), else 0. The request
+  ;; leaves the queue.
+  (func (export "spellcheck_suggest_take") (param $document i64) (result i32)
+    (local $out i32) (local $index i32) (local $language i32) (local $languageLength i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $document))) (then (return (i32.const 0))))
+    (if (i32.eqz (global.get $menuSuggestQueued)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (global.get $menuField))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (global.get $menuField)))
+    (if (i64.ne (call $inputActivationDocument (local.get $index)) (local.get $document)) (then (return (i32.const 0))))
+    (global.set $menuSuggestQueued (i32.const 0))
+    (local.set $out (call $allocateTransient (global.get $SPELL_REQUEST_SIZE)))
+    (i64.store (local.get $out) (global.get $menuField))
+    (i32.store offset=8 (local.get $out) (global.get $menuSuggestRevision))
+    (i32.store offset=12 (local.get $out) (global.get $menuWord))
+    (i32.store offset=16 (local.get $out) (global.get $menuWordLength))
+    (call $contentLanguageTag (call $selectionNode (local.get $index)))
+    (local.set $languageLength)
+    (local.set $language)
+    (i32.store offset=20 (local.get $out) (local.get $language))
+    (i32.store offset=24 (local.get $out) (local.get $languageLength))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $SPELL_REQUEST_SIZE))
+    (i32.const 1))
+
+  ;; The host's suggestions for revision $revision of the open menu of
+  ;; field $handle: $count entries at $block, each a u32 length and its
+  ;; UTF-8 bytes, $bytes in all. Returns 1 when the menu takes them, 0 for
+  ;; an older revision or a closed menu, and -1 when the block does not
+  ;; hold $count entries.
+  (func (export "spellcheck_suggestions_set") (param $handle i64) (param $revision i32) (param $block i32) (param $bytes i32) (param $count i32) (result i32)
+    (local $at i32) (local $index i32) (local $end i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $block) (local.get $bytes))) (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.or (i64.ne (global.get $menuField) (local.get $handle)) (i32.ne (global.get $menuSuggestRevision) (local.get $revision)))
+      (then (return (i32.const 0))))
+    (local.set $at (local.get $block))
+    (local.set $end (i32.add (local.get $block) (local.get $bytes)))
+    (block $checked (loop $entries
+      (br_if $checked (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.gt_u (i32.add (local.get $at) (i32.const 4)) (local.get $end)) (then (return (i32.const -1))))
+      (local.set $at (i32.add (local.get $at) (i32.add (i32.const 4) (i32.load (local.get $at)))))
+      (if (i32.gt_u (local.get $at) (local.get $end)) (then (return (i32.const -1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.ne (local.get $at) (local.get $end)) (then (return (i32.const -1))))
+    (call $free (global.get $menuSuggestions))
+    (global.set $menuSuggestions (call $copyString (local.get $block) (local.get $bytes) (i32.const 0)))
+    (global.set $menuSuggestionCount (local.get $count))
+    (i32.const 1))

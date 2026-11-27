@@ -15,8 +15,8 @@
 // (browser font fetches, images, and SVG-path module initialization) throw
 // clearly rather than blocking or returning guessed geometry.
 
-import { attachKnownScrollState, elementScrollSource, elementScrollsViewport, isQuirksMode, scrollIntoViewCore } from "./scroll-core.js";
-import { buildGeometry, geometryCaretPosition, geometryClientRects, geometryHits, geometryRect, layoutRootOf } from "./geometry.js";
+import { attachKnownScrollState, elementScrollSource, scrollIntoViewCore } from "./scroll-core.js";
+import { buildGeometry, geometryCaretPosition, geometryClientRects, geometryRect, layoutRootOf } from "./geometry.js";
 import { withLiveGeometry } from "./live-geometry.js";
 import { pageOfPoint } from "./page-stack.js";
 import { SDCaretPosition } from "./selection.js";
@@ -28,20 +28,8 @@ import { nodeMember } from "./node-members.js";
 
 // The codes that this file passes to or reads from WAT, by the names of
 // their WAT globals.
-const GEOMETRY_OFFSET_WIDTH = layoutConstant("GEOMETRY_OFFSET_WIDTH");
-const GEOMETRY_OFFSET_HEIGHT = layoutConstant("GEOMETRY_OFFSET_HEIGHT");
 const GEOMETRY_SCROLL_LEFT = layoutConstant("GEOMETRY_SCROLL_LEFT");
 const GEOMETRY_SCROLL_TOP = layoutConstant("GEOMETRY_SCROLL_TOP");
-const GEOMETRY_SCROLL_WIDTH = layoutConstant("GEOMETRY_SCROLL_WIDTH");
-const GEOMETRY_SCROLL_HEIGHT = layoutConstant("GEOMETRY_SCROLL_HEIGHT");
-const GEOMETRY_CLIENT_WIDTH = layoutConstant("GEOMETRY_CLIENT_WIDTH");
-const GEOMETRY_CLIENT_HEIGHT = layoutConstant("GEOMETRY_CLIENT_HEIGHT");
-const GEOMETRY_OFFSET_LEFT = layoutConstant("GEOMETRY_OFFSET_LEFT");
-const GEOMETRY_OFFSET_TOP = layoutConstant("GEOMETRY_OFFSET_TOP");
-const GEOMETRY_CLIENT_LEFT = layoutConstant("GEOMETRY_CLIENT_LEFT");
-const GEOMETRY_CLIENT_TOP = layoutConstant("GEOMETRY_CLIENT_TOP");
-const GEOMETRY_BORDER_RIGHT = layoutConstant("GEOMETRY_BORDER_RIGHT");
-const GEOMETRY_BORDER_BOTTOM = layoutConstant("GEOMETRY_BORDER_BOTTOM");
 const RENDERED_STATE_NO_BOX = layoutConstant("RENDERED_STATE_NO_BOX");
 const RENDERED_STATE_ANCESTOR_SKIPS = layoutConstant("RENDERED_STATE_ANCESTOR_SKIPS");
 const RENDERED_STATE_INVISIBLE = layoutConstant("RENDERED_STATE_INVISIBLE");
@@ -79,102 +67,28 @@ export function getBoundingClientRectFromLayout(node, layout) {
   }
 }
 
-// offsetWidth/offsetHeight: border-box dimensions (content + padding +
-// border, no margin) — exactly the box buffer's own border-box fields.
-// scrollLeft and scrollTop read the scroller the element's scroll position
-// belongs to (elementScrollSource): the viewport's for the root element,
-// whose overflow the viewport takes, and 0 for none.
-// CSSOM View gives the element whose scroll position is the viewport's
-// (the root element in standards mode, the body in quirks mode while it
-// is not potentially scrollable) the viewport's client size and the
-// viewport scrolling area, at least the viewport, as its scroll size. The
-// root element of a quirks-mode document reports its own boxes: its
-// client size is its padding box, not the viewport's.
+// The offset, client and scroll reads: the core decides each
+// (geometry_element_read) from the live layout of the element's document,
+// which lays out in its viewport whether a surface presents it or not. A
+// surface that presents the document gives its scroll owner, whose
+// current scroll positions a scroll position read takes. A scroll
+// position read attaches the scroller's known scroll state first.
 function liveValue(node, options, field) {
-  let target = node._coreHandle;
-  const source = elementScrollSource(node);
-  const viewportOwned = source !== null && source !== node;
-  const scrollSize = field === GEOMETRY_SCROLL_WIDTH || field === GEOMETRY_SCROLL_HEIGHT;
-  const clientSize = field === GEOMETRY_CLIENT_WIDTH || field === GEOMETRY_CLIENT_HEIGHT;
   if (field === GEOMETRY_SCROLL_LEFT || field === GEOMETRY_SCROLL_TOP) {
-    if (source === null) return 0;
-    attachKnownScrollState(source);
-    if (viewportOwned) target = source._coreHandle ?? 0n;
-    const surface = node._renderSurface;
-    if (surface?._scrollOwner) {
-      const value = node._domCore.status("scroll_current_value", surface._scrollOwner, target,
-        field === GEOMETRY_SCROLL_TOP ? 1 : 0, surface.viewport.width, surface.viewport.height);
-      if (!Number.isNaN(value)) return value;
-    }
+    const source = elementScrollSource(node);
+    if (source !== null) attachKnownScrollState(source);
   }
-  if (viewportOwned && (scrollSize || clientSize)) {
-    target = source._coreHandle ?? 0n;
-  }
-  // Without a surface the viewport is the layout's: the document's or the
-  // caller's viewport size.
-  const unsurfacedViewport = source === null && (scrollSize || clientSize) && elementScrollsViewport(node);
-  const document = nodeMember(node, "ownerDocument");
-  const viewportSize = unsurfacedViewport
-    ? (field === GEOMETRY_CLIENT_WIDTH || field === GEOMETRY_SCROLL_WIDTH
-      ? options?.viewportW ?? document._viewport.width
-      : options?.viewportH ?? document._viewport.height)
-    : 0;
-  if (unsurfacedViewport && clientSize) return Math.round(viewportSize);
-  const quirksRoot = node === document?.documentElement && isQuirksMode(document);
-  return withLiveGeometry(node, options, ({ core, handle }) => {
-    if (OFFSET_FIELDS.has(field)) return offsetValue(core, handle, node, field);
-    const value = (valueField) => core.status("geometry_value", handle, target, valueField);
-    // Client and scroll sizes are whole pixels (geometry_css_value).
-    const cssValue = (valueField) => core.status("geometry_css_value", handle, target, valueField);
-    if (unsurfacedViewport) return Math.max(cssValue(field), Math.round(viewportSize));
-    if (viewportOwned && scrollSize) {
-      return Math.max(cssValue(field),
-        cssValue(field === GEOMETRY_SCROLL_WIDTH ? GEOMETRY_CLIENT_WIDTH : GEOMETRY_CLIENT_HEIGHT));
-    }
-    if (quirksRoot && clientSize) {
-      // The padding box: the border box less clientLeft or clientTop and
-      // the right or bottom border.
-      return field === GEOMETRY_CLIENT_WIDTH
-        ? value(GEOMETRY_OFFSET_WIDTH) - value(GEOMETRY_CLIENT_LEFT) - value(GEOMETRY_BORDER_RIGHT)
-        : value(GEOMETRY_OFFSET_HEIGHT) - value(GEOMETRY_CLIENT_TOP) - value(GEOMETRY_BORDER_BOTTOM);
-    }
-    return cssValue(field);
-  });
+  const surface = node._renderSurface;
+  return withLiveGeometry(node, options, ({ core, handle }) =>
+    core.status("geometry_element_read", handle, node._coreHandle, field, surface?._scrollOwner ?? 0n,
+      surface?.viewport.width ?? 0, surface?.viewport.height ?? 0));
 }
 
-// The offset getters (CSSOM View): zero for an element without a box, and
-// offsetLeft and offsetTop zero for the body. Chrome gives whole pixels in
-// the element's unzoomed CSS pixels (geometry_css_value): offsetLeft and
-// offsetTop rounded, offsetWidth and offsetHeight snapped to the rounded
-// edges from the offset parent.
-const OFFSET_FIELDS = new Set([GEOMETRY_OFFSET_WIDTH, GEOMETRY_OFFSET_HEIGHT, GEOMETRY_OFFSET_LEFT, GEOMETRY_OFFSET_TOP]);
-function offsetValue(core, handle, node, field) {
-  if (!elementHasBox(core, handle, node)) return 0;
-  if ((field === GEOMETRY_OFFSET_LEFT || field === GEOMETRY_OFFSET_TOP) && node === nodeMember(node, "ownerDocument").body) return 0;
-  return core.status("geometry_css_value", handle, node._coreHandle, field);
-}
-
-function elementHasBox(core, handle, node) {
-  return (core.status("element_rendered_state", node._coreHandle) & RENDERED_STATE_NO_BOX) === 0 &&
-    core.status("geometry_index", handle, node._coreHandle) >= 0;
-}
-
-// offsetParent (CSSOM View, as Chrome's LayoutObject::OffsetParent): null
-// for the root and body elements and an element without a box; else the
-// record that offsetLeft and offsetTop measure from
-// (geometry_offset_parent), and the body when that is the root. A fixed
-// element has a parent only when an ancestor contains fixed boxes.
+// offsetParent (CSSOM View, as Chrome's LayoutObject::OffsetParent;
+// geometry_element_offset_parent).
 export function offsetParent(node, options) {
-  const document = nodeMember(node, "ownerDocument");
-  if (node === document.documentElement || node === document.body || !nodeMember(node, "isConnected")) return null;
-  return withLiveGeometry(node, options, ({ core, handle }) => {
-    if (!elementHasBox(core, handle, node)) return null;
-    const container = core.wrapperFor(core.status("geometry_offset_parent", handle, node._coreHandle));
-    if (container === null || container === document.documentElement) {
-      return document.getComputedStyle(node).position === "fixed" ? null : document.body;
-    }
-    return container;
-  });
+  return withLiveGeometry(node, options, ({ core, handle }) =>
+    core.wrapperFor(core.status("geometry_element_offset_parent", handle, node._coreHandle)));
 }
 
 // checkVisibility (CSSOM View): false for an element without a box or in
@@ -210,19 +124,23 @@ export function scrollIntoView(node, options = {}, layoutOptions) {
 // shadow tree retargets to the document tree (node_retarget), so a
 // control's user-agent parts answer as the control.
 function queryHit(root, x, y, options) {
-  return withLiveGeometry(root, options, ({ core, handle }) => {
-    const hit = core.status("geometry_hit_test", handle, x, y);
-    return core.wrapperFor(hit === 0n ? hit : core.status("node_retarget", hit, 0n));
-  });
+  return withLiveGeometry(root, options, ({ core, handle }) =>
+    core.wrapperFor(core.status("geometry_element_at_point", handle, x, y)));
 }
 
 // elementsFromPoint: the same geometry as elementFromPoint, every element
 // at the point, topmost first, the root element last; each retargets to
-// the document tree, once.
+// the document tree, once (geometry_elements_at_point).
 function queryHits(root, x, y, options) {
-  return withLiveGeometry(root, options, ({ core, handle }) =>
-    [...new Set(geometryHits(core, handle, x, y).map((element) =>
-      core.wrapperFor(core.status("node_retarget", element._coreHandle, 0n))))]);
+  return withLiveGeometry(root, options, ({ core, handle }) => {
+    const count = core.status("geometry_elements_at_point", handle, x, y);
+    if (count === 0) return [];
+    // The handles are copied out before any wrapper is made, since making
+    // one can run another core operation.
+    const view = core.output("geometry_elements_at_point");
+    const handles = Array.from({ length: count }, (_, index) => view.getBigUint64(index * 8, true));
+    return handles.map((element) => core.wrapperFor(element));
+  });
 }
 
 // The element that a host's pointer at (x, y) addresses: the topmost

@@ -1,0 +1,328 @@
+  ;; Same-device compositor (src/gpu-compositor.js). Renderer-core owns
+  ;; layer uniforms, instance packing, glyph quad geometry, instance-buffer
+  ;; capacity, bind-group reuse, and the composition pass.
+  ;;
+  ;; Compositor state: stream0, image pipeline4, text pipeline8, texture
+  ;; sampler12. Text reads its atlas entries by hand (text.wgsl) and binds
+  ;; no sampler.
+  ;; Layer: kind0 (0 texture, 1 text), compositor4, uniform buffer8,
+  ;; instance buffer12, instance-buffer capacity16, bind group20, bound
+  ;; source handle24, instance count28, uniform byte length32, instance
+  ;; scratch36, instance scratch capacity40, uniforms48..719.
+  (func (export "gpu_compositor_create") (param $stream i32) (result i32)
+    (local $state i32) (local $handle i32)
+    (local.set $state (call $gpuAllocate (i32.const 16)))
+    (i32.store (local.get $state) (local.get $stream))
+    ;; Shared pipeline identities 4 (image) and 1 (text).
+    (local.set $handle (call $gpuHandle))
+    (i32.store offset=4 (local.get $state) (local.get $handle))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 17) (local.get $handle) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (local.set $handle (call $gpuHandle))
+    (i32.store offset=8 (local.get $state) (local.get $handle))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 17) (local.get $handle) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+    ;; Texture layers filter mip levels linearly.
+    (i32.store offset=12 (local.get $state)
+      (call $gpuSampler (local.get $stream) (i32.const 4) (f32.const 0) (f32.const 32)))
+    (local.get $state))
+
+  (func (export "gpu_compositor_destroy") (param $state i32)
+    (local $stream i32)
+    (local.set $stream (i32.load (local.get $state)))
+    (call $gpuDestroy (local.get $stream) (i32.load offset=12 (local.get $state)))
+    (call $free (local.get $state)))
+
+  ;; The layer kinds of gpu_compositor_layer_create.
+  (global $COMPOSITOR_LAYER_TEXTURE i32 (i32.const 0))
+  (global $COMPOSITOR_LAYER_TEXT i32 (i32.const 1))
+  (func (export "gpu_compositor_layer_create") (param $state i32) (param $kind i32) (result i32)
+    (local $layer i32) (local $stream i32)
+    (if (i32.gt_u (local.get $kind) (i32.const 1)) (then (unreachable)))
+    (local.set $stream (i32.load (local.get $state)))
+    (local.set $layer (call $gpuAllocate (i32.const 720)))
+    (i32.store (local.get $layer) (local.get $kind))
+    (i32.store offset=4 (local.get $layer) (local.get $state))
+    (i32.store offset=32 (local.get $layer) (select (i32.const 672) (i32.const 656) (local.get $kind)))
+    (i32.store offset=8 (local.get $layer)
+      (call $gpuBuffer (local.get $stream) (i32.load offset=32 (local.get $layer)) (i32.const 72)))
+    ;; A texture layer holds one 72-byte instance; a text layer grows its
+    ;; buffer to the exact byte length of its largest run.
+    (i32.store offset=16 (local.get $layer) (select (i32.const 4) (i32.const 72) (local.get $kind)))
+    (i32.store offset=12 (local.get $layer)
+      (call $gpuBuffer (local.get $stream) (i32.load offset=16 (local.get $layer)) (i32.const 40)))
+    (local.get $layer))
+
+  (func (export "gpu_compositor_layer_destroy") (param $layer i32)
+    (local $stream i32)
+    (local.set $stream (i32.load (i32.load offset=4 (local.get $layer))))
+    (call $gpuDestroy (local.get $stream) (i32.load offset=8 (local.get $layer)))
+    (call $gpuDestroy (local.get $stream) (i32.load offset=12 (local.get $layer)))
+    (call $gpuDestroy (local.get $stream) (i32.load offset=20 (local.get $layer)))
+    (call $free (i32.load offset=36 (local.get $layer)))
+    (call $free (local.get $layer)))
+
+  ;; Ensures $length bytes of instance scratch.
+  (func $gpuCompositorScratch (param $layer i32) (param $length i32) (result i32)
+    (if (i32.gt_u (local.get $length) (i32.load offset=40 (local.get $layer))) (then
+      (call $free (i32.load offset=36 (local.get $layer)))
+      (i32.store offset=36 (local.get $layer) (call $gpuAllocate (local.get $length)))
+      (i32.store offset=40 (local.get $layer) (local.get $length))))
+    (i32.load offset=36 (local.get $layer)))
+
+  ;; Packs the shader clip tail: eight five-vec4f entries. A present clip
+  ;; is one axis-aligned target-space rectangle. Input: flag0, x8, y16,
+  ;; width24, height32, as f64. Returns the entry count.
+  (func $gpuCompositorClip (param $output i32) (param $input i32) (result i32)
+    (memory.fill (local.get $output) (i32.const 0) (i32.const 640))
+    (if (f64.eq (f64.load (local.get $input)) (f64.const 0)) (then (return (i32.const 0))))
+    (f32.store (local.get $output) (f32.demote_f64 (f64.load offset=8 (local.get $input))))
+    (f32.store offset=4 (local.get $output) (f32.demote_f64 (f64.load offset=16 (local.get $input))))
+    (f32.store offset=8 (local.get $output) (f32.demote_f64
+      (f64.add (f64.load offset=8 (local.get $input)) (f64.load offset=24 (local.get $input)))))
+    (f32.store offset=12 (local.get $output) (f32.demote_f64
+      (f64.add (f64.load offset=16 (local.get $input)) (f64.load offset=32 (local.get $input)))))
+    (f32.store offset=48 (local.get $output) (f32.const 1))
+    (f32.store offset=60 (local.get $output) (f32.const 1))
+    (f32.store offset=72 (local.get $output) (f32.const 1))
+    (f32.store offset=76 (local.get $output) (f32.const 3))
+    (i32.const 1))
+
+  ;; Stores the six affine fields from $input as f32 at $output.
+  (func $gpuCompositorTransform (param $output i32) (param $input i32)
+    (f32.store (local.get $output) (f32.demote_f64 (f64.load (local.get $input))))
+    (f32.store offset=4 (local.get $output) (f32.demote_f64 (f64.load offset=8 (local.get $input))))
+    (f32.store offset=8 (local.get $output) (f32.demote_f64 (f64.load offset=16 (local.get $input))))
+    (f32.store offset=12 (local.get $output) (f32.demote_f64 (f64.load offset=24 (local.get $input))))
+    (f32.store offset=16 (local.get $output) (f32.demote_f64 (f64.load offset=32 (local.get $input))))
+    (f32.store offset=20 (local.get $output) (f32.demote_f64 (f64.load offset=40 (local.get $input)))))
+
+  ;; The host input records (COMPOSITOR_*). A transform is six f64 a..f; a
+  ;; clip is an f64 flag then x, y, width, height.
+  (global $COMPOSITOR_TRANSFORM_A i32 (i32.const 0))
+  (global $COMPOSITOR_TRANSFORM_B i32 (i32.const 8))
+  (global $COMPOSITOR_TRANSFORM_C i32 (i32.const 16))
+  (global $COMPOSITOR_TRANSFORM_D i32 (i32.const 24))
+  (global $COMPOSITOR_TRANSFORM_E i32 (i32.const 32))
+  (global $COMPOSITOR_TRANSFORM_F i32 (i32.const 40))
+  (global $COMPOSITOR_CLIP_FLAG i32 (i32.const 0))
+  (global $COMPOSITOR_CLIP_X i32 (i32.const 8))
+  (global $COMPOSITOR_CLIP_Y i32 (i32.const 16))
+  (global $COMPOSITOR_CLIP_WIDTH i32 (i32.const 24))
+  (global $COMPOSITOR_CLIP_HEIGHT i32 (i32.const 32))
+  (global $COMPOSITOR_TEXTURE_SIZE i32 (i32.const 128))
+  (global $COMPOSITOR_TEXTURE_X i32 (i32.const 0))
+  (global $COMPOSITOR_TEXTURE_Y i32 (i32.const 8))
+  (global $COMPOSITOR_TEXTURE_WIDTH i32 (i32.const 16))
+  (global $COMPOSITOR_TEXTURE_HEIGHT i32 (i32.const 24))
+  (global $COMPOSITOR_TEXTURE_OPACITY i32 (i32.const 32))
+  (global $COMPOSITOR_TEXTURE_TRANSFORM i32 (i32.const 40))
+  (global $COMPOSITOR_TEXTURE_CLIP i32 (i32.const 88))
+  (global $COMPOSITOR_TEXT_SIZE i32 (i32.const 168))
+  (global $COMPOSITOR_TEXT_FONT_SIZE i32 (i32.const 0))
+  (global $COMPOSITOR_TEXT_UNITS_PER_EM i32 (i32.const 8))
+  (global $COMPOSITOR_TEXT_BASELINE_X i32 (i32.const 16))
+  (global $COMPOSITOR_TEXT_BASELINE_Y i32 (i32.const 24))
+  (global $COMPOSITOR_TEXT_LETTER_SPACING i32 (i32.const 32))
+  (global $COMPOSITOR_TEXT_COLOR i32 (i32.const 40))
+  (global $COMPOSITOR_TEXT_OPACITY i32 (i32.const 72))
+  (global $COMPOSITOR_TEXT_TRANSFORM i32 (i32.const 80))
+  (global $COMPOSITOR_TEXT_CLIP i32 (i32.const 128))
+  (global $COMPOSITOR_GLYPH_SIZE i32 (i32.const 120))
+  (global $COMPOSITOR_GLYPH_PRESENT i32 (i32.const 0))
+  (global $COMPOSITOR_GLYPH_WIDTH i32 (i32.const 8))
+  (global $COMPOSITOR_GLYPH_HEIGHT i32 (i32.const 16))
+  (global $COMPOSITOR_GLYPH_U i32 (i32.const 24))
+  (global $COMPOSITOR_GLYPH_V i32 (i32.const 32))
+  (global $COMPOSITOR_GLYPH_U_EXTENT i32 (i32.const 40))
+  (global $COMPOSITOR_GLYPH_V_EXTENT i32 (i32.const 48))
+  (global $COMPOSITOR_GLYPH_X_MINIMUM i32 (i32.const 56))
+  (global $COMPOSITOR_GLYPH_X_MAXIMUM i32 (i32.const 64))
+  (global $COMPOSITOR_GLYPH_Y_MINIMUM i32 (i32.const 72))
+  (global $COMPOSITOR_GLYPH_Y_MAXIMUM i32 (i32.const 80))
+  (global $COMPOSITOR_GLYPH_OFFSET_X i32 (i32.const 88))
+  (global $COMPOSITOR_GLYPH_OFFSET_Y i32 (i32.const 96))
+  (global $COMPOSITOR_GLYPH_ADVANCE_X i32 (i32.const 104))
+  (global $COMPOSITOR_GLYPH_ADVANCE_Y i32 (i32.const 112))
+  (global $COMPOSITOR_COMPOSE_TARGET i32 (i32.const 0))
+  (global $COMPOSITOR_COMPOSE_WIDTH i32 (i32.const 4))
+  (global $COMPOSITOR_COMPOSE_HEIGHT i32 (i32.const 8))
+  (global $COMPOSITOR_COMPOSE_LAYER_COUNT i32 (i32.const 12))
+  (global $COMPOSITOR_COMPOSE_QUAD_BUFFER i32 (i32.const 16))
+  (global $COMPOSITOR_COMPOSE_CLEAR_COLOR i32 (i32.const 24))
+  (global $COMPOSITOR_COMPOSE_LAYERS i32 (i32.const 56))
+  (global $COMPOSITOR_COMPOSE_LAYER_SIZE i32 (i32.const 8))
+  (global $COMPOSITOR_COMPOSE_LAYER_HANDLE i32 (i32.const 0))
+  (global $COMPOSITOR_COMPOSE_LAYER_SOURCE i32 (i32.const 4))
+  ;; Texture layer input, as f64: x0, y8, width16, height24, opacity32,
+  ;; transform a40 b48 c56 d64 e72 f80, clip flag88, clip x96, y104,
+  ;; width112, height120.
+  (func (export "gpu_compositor_texture_layer_set") (param $layer i32) (param $input i32)
+    (local $instance i32) (local $uniforms i32)
+    (if (i32.load (local.get $layer)) (then (unreachable)))
+    (local.set $instance (call $gpuCompositorScratch (local.get $layer) (i32.const 72)))
+    (memory.fill (local.get $instance) (i32.const 0) (i32.const 72))
+    (f32.store (local.get $instance) (f32.demote_f64 (f64.load (local.get $input))))
+    (f32.store offset=4 (local.get $instance) (f32.demote_f64 (f64.load offset=8 (local.get $input))))
+    (f32.store offset=8 (local.get $instance) (f32.demote_f64 (f64.load offset=16 (local.get $input))))
+    (f32.store offset=12 (local.get $instance) (f32.demote_f64 (f64.load offset=24 (local.get $input))))
+    (f32.store offset=24 (local.get $instance) (f32.const 1))
+    (f32.store offset=28 (local.get $instance) (f32.const 1))
+    (call $gpuCompositorTransform (i32.add (local.get $instance) (i32.const 32)) (i32.add (local.get $input) (i32.const 40)))
+    (i32.store offset=28 (local.get $layer) (i32.const 1))
+    (local.set $uniforms (i32.add (local.get $layer) (i32.const 48)))
+    (f32.store offset=8 (local.get $uniforms) (f32.convert_i32_u
+      (call $gpuCompositorClip (i32.add (local.get $uniforms) (i32.const 16)) (i32.add (local.get $input) (i32.const 88)))))
+    (f32.store offset=12 (local.get $uniforms) (f32.demote_f64 (f64.load offset=32 (local.get $input)))))
+
+  ;; Text layer input header, as f64: font size0, units per em8, baseline
+  ;; x16 y24, letter spacing32, color r40 g48 b56 a64, opacity72, transform
+  ;; a80 b88 c96 d104 e112 f120, clip flag128, clip x136 y144 width152
+  ;; height160. Each of $count glyphs follows at 168 in 120 bytes: atlas
+  ;; entry present0, texel width8, height16, u24, v32, u extent40, v
+  ;; extent48, bounding x minimum56, x maximum64, y minimum72, y
+  ;; maximum80, offset x88 y96, advance x104 y112. A present glyph has an
+  ;; atlas entry with a nonzero texel extent.
+  (func (export "gpu_compositor_text_layer_set") (param $layer i32) (param $input i32) (param $count i32)
+    (local $uniforms i32) (local $instances i32) (local $output i32) (local $glyph i32) (local $index i32)
+    (local $fontScale f64) (local $penX f64) (local $penY f64) (local $width f64) (local $height f64)
+    (local $shrinkage f64) (local $glyphX f64) (local $glyphBaseline f64)
+    (local $x0 f64) (local $x1 f64) (local $y0 f64) (local $y1 f64) (local $instanceCount i32)
+    (local $stream i32) (local $bytes i32)
+    (if (i32.eqz (i32.load (local.get $layer))) (then (unreachable)))
+    (local.set $uniforms (i32.add (local.get $layer) (i32.const 48)))
+    (memory.fill (local.get $uniforms) (i32.const 0) (i32.const 672))
+    (f32.store offset=8 (local.get $uniforms) (f32.convert_i32_u
+      (call $gpuCompositorClip (i32.add (local.get $uniforms) (i32.const 32)) (i32.add (local.get $input) (i32.const 128)))))
+    (f32.store offset=20 (local.get $uniforms) (f32.const 1))
+    (local.set $instances (call $gpuCompositorScratch (local.get $layer) (i32.mul (local.get $count) (i32.const 80))))
+    (local.set $fontScale (f64.div (f64.load (local.get $input)) (f64.load offset=8 (local.get $input))))
+    (local.set $glyph (i32.add (local.get $input) (i32.const 168)))
+    (local.set $output (local.get $instances))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (f64.ne (f64.load (local.get $glyph)) (f64.const 0)) (then
+        (local.set $width (f64.load offset=8 (local.get $glyph)))
+        (local.set $height (f64.load offset=16 (local.get $glyph)))
+        (local.set $shrinkage (f64.div
+          (f64.max
+            (f64.sub (f64.load offset=64 (local.get $glyph)) (f64.load offset=56 (local.get $glyph)))
+            (f64.sub (f64.load offset=80 (local.get $glyph)) (f64.load offset=72 (local.get $glyph))))
+          (f64.sub (f64.max (local.get $width) (local.get $height)) (f64.const 12))))
+        (local.set $glyphX (f64.add
+          (f64.add (f64.load offset=16 (local.get $input))
+            (f64.mul (f64.add (local.get $penX) (f64.load offset=88 (local.get $glyph))) (local.get $fontScale)))
+          (f64.mul (f64.convert_i32_u (local.get $index)) (f64.load offset=32 (local.get $input)))))
+        (local.set $glyphBaseline (f64.sub (f64.load offset=24 (local.get $input))
+          (f64.mul (f64.add (local.get $penY) (f64.load offset=96 (local.get $glyph))) (local.get $fontScale))))
+        (local.set $x0 (f64.add (local.get $glyphX) (f64.mul
+          (f64.sub (f64.load offset=56 (local.get $glyph)) (f64.mul (f64.const 6) (local.get $shrinkage)))
+          (local.get $fontScale))))
+        (local.set $x1 (f64.add (local.get $glyphX) (f64.mul
+          (f64.add (f64.load offset=56 (local.get $glyph))
+            (f64.mul (f64.sub (local.get $width) (f64.const 6)) (local.get $shrinkage)))
+          (local.get $fontScale))))
+        (local.set $y0 (f64.sub (local.get $glyphBaseline) (f64.mul
+          (f64.add (f64.load offset=72 (local.get $glyph))
+            (f64.mul (f64.sub (local.get $height) (f64.const 6)) (local.get $shrinkage)))
+          (local.get $fontScale))))
+        (local.set $y1 (f64.sub (local.get $glyphBaseline) (f64.mul
+          (f64.sub (f64.load offset=72 (local.get $glyph)) (f64.mul (f64.const 6) (local.get $shrinkage)))
+          (local.get $fontScale))))
+        (f32.store (local.get $output) (f32.demote_f64 (local.get $x0)))
+        (f32.store offset=4 (local.get $output) (f32.demote_f64 (local.get $y0)))
+        (f32.store offset=8 (local.get $output) (f32.demote_f64 (f64.sub (local.get $x1) (local.get $x0))))
+        (f32.store offset=12 (local.get $output) (f32.demote_f64 (f64.sub (local.get $y1) (local.get $y0))))
+        (f32.store offset=16 (local.get $output) (f32.demote_f64 (f64.load offset=24 (local.get $glyph))))
+        (f32.store offset=20 (local.get $output) (f32.demote_f64 (f64.load offset=32 (local.get $glyph))))
+        (f32.store offset=24 (local.get $output) (f32.demote_f64 (f64.load offset=40 (local.get $glyph))))
+        (f32.store offset=28 (local.get $output) (f32.demote_f64 (f64.load offset=48 (local.get $glyph))))
+        (f32.store offset=32 (local.get $output) (f32.demote_f64 (f64.load offset=40 (local.get $input))))
+        (f32.store offset=36 (local.get $output) (f32.demote_f64 (f64.load offset=48 (local.get $input))))
+        (f32.store offset=40 (local.get $output) (f32.demote_f64 (f64.load offset=56 (local.get $input))))
+        (f32.store offset=44 (local.get $output) (f32.demote_f64
+          (f64.mul (f64.load offset=64 (local.get $input)) (f64.load offset=72 (local.get $input)))))
+        (f32.store offset=48 (local.get $output) (f32.demote_f64 (f64.mul (f64.const 6)
+          (f64.div
+            (f64.max (f64.sub (local.get $x1) (local.get $x0)) (f64.sub (local.get $y1) (local.get $y0)))
+            (f64.max (local.get $width) (local.get $height))))))
+        (f32.store offset=52 (local.get $output) (f32.const 0))
+        (call $gpuCompositorTransform (i32.add (local.get $output) (i32.const 56)) (i32.add (local.get $input) (i32.const 80)))
+        (local.set $output (i32.add (local.get $output) (i32.const 80)))
+        (local.set $instanceCount (i32.add (local.get $instanceCount) (i32.const 1)))))
+      (local.set $penX (f64.add (local.get $penX) (f64.load offset=104 (local.get $glyph))))
+      (local.set $penY (f64.add (local.get $penY) (f64.load offset=112 (local.get $glyph))))
+      (local.set $glyph (i32.add (local.get $glyph) (i32.const 120)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (i32.store offset=28 (local.get $layer) (local.get $instanceCount))
+    (local.set $bytes (i32.mul (local.get $instanceCount) (i32.const 80)))
+    (if (i32.gt_u (local.get $bytes) (i32.load offset=16 (local.get $layer))) (then
+      (local.set $stream (i32.load (i32.load offset=4 (local.get $layer))))
+      (call $gpuDestroy (local.get $stream) (i32.load offset=12 (local.get $layer)))
+      (i32.store offset=16 (local.get $layer) (local.get $bytes))
+      (i32.store offset=12 (local.get $layer)
+        (call $gpuBuffer (local.get $stream) (local.get $bytes) (i32.const 40))))))
+
+  ;; Clears a text layer's instances while its atlas is absent.
+  (func (export "gpu_compositor_text_layer_clear") (param $layer i32)
+    (if (i32.eqz (i32.load (local.get $layer))) (then (unreachable)))
+    (i32.store offset=28 (local.get $layer) (i32.const 0)))
+
+  ;; Input: target view0, width4, height8, layer count12, quad buffer16,
+  ;; clear color as f64 at 24, 32, 40, 48, then one (layer, source handle)
+  ;; pair per layer at 56. A texture layer's source is its texture view;
+  ;; a text layer's source is its atlas texture, or zero without instances.
+  (func (export "gpu_compositor_compose") (param $state i32) (param $input i32)
+    (local $stream i32) (local $encoder i32) (local $pass i32) (local $index i32) (local $pair i32)
+    (local $layer i32) (local $source i32) (local $group i32) (local $record i32) (local $text i32)
+    (local $count i32)
+    (local.set $stream (i32.load (local.get $state)))
+    (local.set $encoder (call $gpuEncoder (local.get $stream)))
+    (local.set $pass (call $gpuBeginPass (local.get $stream) (local.get $encoder) (i32.load (local.get $input)) (i32.const 0)
+      (f64.load offset=24 (local.get $input)) (f64.load offset=32 (local.get $input))
+      (f64.load offset=40 (local.get $input)) (f64.load offset=48 (local.get $input)) (global.get $GPU_PASS_COMPOSITOR)))
+    (local.set $pair (i32.add (local.get $input) (i32.const 56)))
+    (block $done (loop $layers
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $input))))
+      (local.set $layer (i32.load (local.get $pair)))
+      (local.set $source (i32.load offset=4 (local.get $pair)))
+      (local.set $text (i32.load (local.get $layer)))
+      (local.set $count (i32.load offset=28 (local.get $layer)))
+      (if (local.get $count) (then
+        (if (i32.eqz (local.get $source)) (then (unreachable)))
+        (if (i32.ne (local.get $source) (i32.load offset=24 (local.get $layer))) (then
+          (call $gpuDestroy (local.get $stream) (i32.load offset=20 (local.get $layer)))
+          (local.set $group (call $gpuHandle))
+          (local.set $record (call $gpuRecord (local.get $stream) (i32.const 15) (local.get $group)
+            (i32.load offset=4 (i32.add (local.get $state) (i32.shl (local.get $text) (i32.const 2))))
+            (select (i32.const 2) (i32.const 3) (local.get $text)) (i32.const 0) (i32.const 0)))
+          (i32.store offset=32 (local.get $record) (i32.load offset=8 (local.get $layer)))
+          (i32.store offset=40 (local.get $record) (i32.const 1))
+          (i32.store offset=44 (local.get $record) (i32.const 1))
+          (i32.store offset=48 (local.get $record) (local.get $source))
+          (i32.store offset=52 (local.get $record) (i32.const -1))
+          (if (i32.eqz (local.get $text)) (then
+            (i32.store offset=56 (local.get $record) (i32.const 2))
+            (i32.store offset=60 (local.get $record) (i32.const 2))
+            (i32.store offset=64 (local.get $record) (i32.load offset=12 (local.get $state)))))
+          (i32.store offset=20 (local.get $layer) (local.get $group))
+          (i32.store offset=24 (local.get $layer) (local.get $source))))
+        (f32.store offset=48 (local.get $layer) (f32.convert_i32_u (i32.load offset=4 (local.get $input))))
+        (f32.store offset=52 (local.get $layer) (f32.convert_i32_u (i32.load offset=8 (local.get $input))))
+        (call $gpuWrite (local.get $stream) (i32.load offset=8 (local.get $layer)) (i32.const 0)
+          (i32.add (local.get $layer) (i32.const 48)) (i32.load offset=32 (local.get $layer)))
+        (call $gpuWrite (local.get $stream) (i32.load offset=12 (local.get $layer)) (i32.const 0)
+          (i32.load offset=36 (local.get $layer))
+          (select (i32.mul (local.get $count) (i32.const 80)) (i32.const 72) (local.get $text)))
+        (call $gpuPipeline (local.get $stream) (local.get $pass)
+          (i32.load offset=4 (i32.add (local.get $state) (i32.shl (local.get $text) (i32.const 2)))))
+        (drop (call $gpuRecord (local.get $stream) (i32.const 8) (local.get $pass) (i32.const 0)
+          (i32.load offset=20 (local.get $layer)) (i32.const 0) (i32.const 0)))
+        (call $gpuVertex (local.get $stream) (local.get $pass) (i32.const 0) (i32.load offset=16 (local.get $input)) (i32.const 0) (i32.const 0))
+        (call $gpuVertex (local.get $stream) (local.get $pass) (i32.const 1) (i32.load offset=12 (local.get $layer)) (i32.const 0) (i32.const 0))
+        (call $gpuDraw (local.get $stream) (local.get $pass) (local.get $count))))
+      (local.set $pair (i32.add (local.get $pair) (i32.const 8)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $layers)))
+    (call $gpuEndPass (local.get $stream) (local.get $pass))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 13) (i32.const 0) (i32.const 0)
+      (call $gpuFinish (local.get $stream) (local.get $encoder)) (i32.const 0) (i32.const 0))))

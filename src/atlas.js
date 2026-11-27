@@ -137,6 +137,8 @@ export function createAtlasRuntime({
   let initializing = null;
   const atlasOwners = new Map();
   const retirementRecipients = new Map();
+  // The closes of destroyed atlases' bindings that wait for GPU work.
+  const closingBindings = new Set();
   const planOwner = {
     release(handle) {
       wasmModule.exports.atlas_plan_release(handle);
@@ -438,6 +440,10 @@ export function createAtlasRuntime({
     }
 
     deviceTexture(device, revision = this.revision) {
+      // An imported atlas draws the fields that a WebGPU generator wrote
+      // into its source atlas; its own bytes hold the CPU fields only.
+      const generated = this._importedFrom?.webGpuTexture(device);
+      if (generated) return generated;
       flushAtlasEffects();
       const state = this._gpuState(device);
       state.binding.beginFrame();
@@ -467,9 +473,11 @@ export function createAtlasRuntime({
         const { timings } = await generator.generate(generatedGlyphs.map((glyph) => glyph.preparedGeometry), {
           directAtlas: { texture: state.binding.resource(texture), placements },
         });
-        const token = native.gpu_atlas_ready(state.handle, timings.batchCount);
+        // Later frames read the texture in queue order, so the rebuild
+        // publishes at submission; the core releases the texture it
+        // retired when the fence completes.
+        native.gpu_atlas_ready(state.handle);
         state.binding.execute();
-        if (token) await new Promise((reply, reject) => state.binding.completion(token, { reply, throw: reject }));
         native.gpu_atlas_publish(state.handle);
         flushRetirements();
         return { generationTimings: timings, copyMilliseconds };
@@ -534,7 +542,13 @@ export function createAtlasRuntime({
         flushRetirements();
         retirementRecipients.delete(state.consumer);
         wasmModule.exports.gpu_atlas_destroy(state.handle);
-        state.binding.close();
+        // A binding whose rebuild fence is still in flight closes when the
+        // fence completes; completeAtlasEffects() awaits it.
+        if (state.binding.busy) {
+          const closing = state.binding.destroy();
+          closingBindings.add(closing);
+          closing.then(() => closingBindings.delete(closing), () => {});
+        } else state.binding.close();
       }
       this._webGpuTextures.clear();
       this._outlineSource?.destroy();
@@ -663,6 +677,49 @@ export function createAtlasRuntime({
       operation.reply(result);
     }
 
+    // The prepared MSDF geometry of one glyph outline at the texel budget
+    // of `devicePx`: the input of both the CPU and the WebGPU generator.
+    _prepareGeometry(Module, glyphId, verbs, devicePx) {
+      const verbsPointer = Module.exports.abi_malloc(verbs.length || 1);
+      let preparedPointer = 0;
+      // Preparation reports the length it needs when the buffer is too
+      // small, and preparing again repeats all of its work: the buffer
+      // starts at the largest geometry this atlas prepared.
+      let preparedCapacity = this._preparedGeometryCapacity ?? 16384;
+      try {
+        new Uint8Array(Module.memory.buffer).set(verbs, verbsPointer);
+        const msdfSize = Module.exports.atlas_glyph_msdf_size(this.id, devicePx ?? 0);
+        const minimumShapeUnitsPerTexel = Module.exports.atlas_glyph_minimum_shape_units_per_texel(this.id, devicePx ?? 0);
+        // The core keeps prepared geometry by content: an outline that any
+        // atlas of this core prepared at these parameters takes that result.
+        const stored = Module.exports.atlas_prepared_find(verbsPointer, verbs.length, msdfSize, MSDF_RANGE, minimumShapeUnitsPerTexel);
+        if (stored) {
+          const pointer = Module.exports.atlas_prepared_pointer(stored);
+          return new Uint8Array(Module.memory.buffer).slice(pointer, pointer + Module.exports.atlas_prepared_length(stored));
+        }
+        const prepare = () => Module.prepareOutline(verbsPointer, verbs.length, msdfSize, MSDF_RANGE,
+          minimumShapeUnitsPerTexel, preparedPointer, preparedCapacity);
+        preparedPointer = Module.exports.abi_malloc(preparedCapacity);
+        let preparedLength = prepare();
+        if (preparedLength > preparedCapacity) {
+          Module.exports.abi_free(preparedPointer);
+          preparedCapacity = preparedLength;
+          this._preparedGeometryCapacity = preparedLength;
+          preparedPointer = Module.exports.abi_malloc(preparedCapacity);
+          preparedLength = prepare();
+        }
+        if (preparedLength === 0 || preparedLength > preparedCapacity) {
+          throw new Error(`prepared glyph geometry failed for glyphId ${glyphId}: length ${preparedLength}, capacity ${preparedCapacity}`);
+        }
+        Module.exports.atlas_prepared_store(verbsPointer, verbs.length, msdfSize, MSDF_RANGE, minimumShapeUnitsPerTexel,
+          preparedPointer, preparedLength);
+        return new Uint8Array(Module.memory.buffer).slice(preparedPointer, preparedPointer + preparedLength);
+      } finally {
+        if (preparedPointer) Module.exports.abi_free(preparedPointer);
+        Module.exports.abi_free(verbsPointer);
+      }
+    }
+
     _generateGlyphs(Module, glyphIds, weight, opszCss, devicePx, preparationStartedAt) {
       const phases = emptyGlyphPhaseMilliseconds();
       const generatedGlyphs = [];
@@ -689,23 +746,18 @@ export function createAtlasRuntime({
               outlineStartedAt;
 
             const boundaryStartedAt = hostNow();
-            const allocationLength = verbs.length || 1;
-            const ptr = Module.exports.abi_malloc(allocationLength);
+            // The manager records the prepared geometry with the CPU field: a
+            // WebGPU device that reads this glyph later generates its own
+            // field from it.
+            const preparedGeometry = this._prepareGeometry(Module, glyphId, verbs, devicePx);
+            const verbsPointer = Module.exports.abi_malloc(verbs.length || 1);
             let slot;
             try {
-              new Uint8Array(Module.memory.buffer).set(verbs, ptr);
-              slot = Module.insertGlyph(
-                this.id,
-                glyphId,
-                weight,
-                opszCss ?? Number.NaN,
-                devicePx ?? 0,
-                ptr,
-                verbs.length,
-                advance,
-              );
+              new Uint8Array(Module.memory.buffer).set(verbs, verbsPointer);
+              slot = Module.insertGlyph(this.id, glyphId, weight, opszCss ?? Number.NaN, devicePx ?? 0,
+                verbsPointer, verbs.length, advance);
             } finally {
-              Module.exports.abi_free(ptr);
+              Module.exports.abi_free(verbsPointer);
             }
             const boundaryMilliseconds = hostNow() - boundaryStartedAt;
             const nativeTimings = nativeGlyphTiming(Module);
@@ -734,6 +786,8 @@ export function createAtlasRuntime({
               width,
               height,
               texelCount: width * height,
+              advance,
+              preparedGeometry,
             }));
           }
         } finally {
@@ -805,58 +859,10 @@ export function createAtlasRuntime({
               outlineStartedAt;
 
             const boundaryStartedAt = hostNow();
-            const verbsLength = verbs.length || 1;
-            const verbsPointer = Module.exports.abi_malloc(verbsLength);
-            let preparedPointer = 0;
-            // Preparation reports the length it needs when the buffer is
-            // too small, and preparing again repeats all of its work: the
-            // buffer starts at the largest geometry this atlas prepared.
-            let preparedCapacity = this._preparedGeometryCapacity ?? 16384;
-            let preparedLength = 0;
+            const preparedGeometry = this._prepareGeometry(Module, glyphId, verbs, devicePx);
+            const preparedPointer = Module.exports.abi_malloc(preparedGeometry.byteLength);
             try {
-              new Uint8Array(Module.memory.buffer).set(verbs, verbsPointer);
-              preparedPointer = Module.exports.abi_malloc(preparedCapacity);
-              const msdfSize = Module.exports.atlas_glyph_msdf_size(
-                this.id,
-                devicePx ?? 0,
-              );
-              const minimumShapeUnitsPerTexel = Module.exports.atlas_glyph_minimum_shape_units_per_texel(
-                  this.id,
-                  devicePx ?? 0,
-                );
-              preparedLength = Module.prepareOutline(
-                verbsPointer,
-                verbs.length,
-                msdfSize,
-                MSDF_RANGE,
-                minimumShapeUnitsPerTexel,
-                preparedPointer,
-                preparedCapacity,
-              );
-              if (preparedLength > preparedCapacity) {
-                Module.exports.abi_free(preparedPointer);
-                preparedCapacity = preparedLength;
-                this._preparedGeometryCapacity = preparedLength;
-                preparedPointer = Module.exports.abi_malloc(preparedCapacity);
-                preparedLength = Module.prepareOutline(
-                  verbsPointer,
-                  verbs.length,
-                  msdfSize,
-                  MSDF_RANGE,
-                  minimumShapeUnitsPerTexel,
-                  preparedPointer,
-                  preparedCapacity,
-                );
-              }
-              if (preparedLength === 0 || preparedLength > preparedCapacity) {
-                throw new Error(
-                  `prepared glyph geometry failed for glyphId ${glyphId}`,
-                );
-              }
-              const preparedGeometry = new Uint8Array(Module.memory.buffer).slice(
-                preparedPointer,
-                preparedPointer + preparedLength,
-              );
+              new Uint8Array(Module.memory.buffer).set(preparedGeometry, preparedPointer);
               const slot = Module.insertPreparedGlyph(
                 this.id,
                 glyphId,
@@ -864,7 +870,7 @@ export function createAtlasRuntime({
                 opszCss ?? Number.NaN,
                 devicePx ?? 0,
                 preparedPointer,
-                preparedLength,
+                preparedGeometry.byteLength,
                 advance,
               );
               if (slot < 0) {
@@ -891,10 +897,7 @@ export function createAtlasRuntime({
                 preparedGeometry,
               }));
             } finally {
-              if (preparedPointer) {
-                Module.exports.abi_free(preparedPointer);
-              }
-              Module.exports.abi_free(verbsPointer);
+              Module.exports.abi_free(preparedPointer);
             }
             const nativeTimings = nativeGlyphTiming(Module);
             const nativeTotal = NATIVE_GLYPH_TIMING_FIELDS.slice(0, -1).reduce(
@@ -1212,20 +1215,21 @@ export function createAtlasRuntime({
     }
 
     // The SVG scene writer needs the path bbox before it knows the screen
-    // size. Measure geometry without constructing a throwaway distance field;
-    // both the async and layout-getter paths share the same cached result.
-    async measurePathBounds(pathDef, fillRule) {
+    // size: the bounds of a fill of the path (atlas_path_box), at which
+    // the atlas places its fields. Both the async and layout-getter paths
+    // share the same cached result.
+    async measurePathBounds(pathDef) {
       const Module = await this._ensureCreated();
-      return this._measurePathBounds(Module, pathDef, fillRule);
+      return this._measurePathBounds(Module, pathDef);
     }
 
-    measurePathBoundsSync(pathDef, fillRule) {
+    measurePathBoundsSync(pathDef) {
       const Module = this._ensureCreatedSync();
-      return this._measurePathBounds(Module, pathDef, fillRule);
+      return this._measurePathBounds(Module, pathDef);
     }
 
-    _measurePathBounds(Module, pathDef, fillRule) {
-      const key = `${fillRule}\0${pathDef}`;
+    _measurePathBounds(Module, pathDef) {
+      const key = pathDef;
       const cached = this._pathBoundsByKey.get(key);
       if (cached) return cached;
       const bytes = textEncoder.encode(pathDef);
@@ -1234,12 +1238,7 @@ export function createAtlasRuntime({
       let bounds;
       try {
         new Uint8Array(Module.memory.buffer).set(bytes, pathPtr);
-        Module.measurePath(
-          pathPtr,
-          bytes.length,
-          fillRule === "evenodd" ? 1 : 0,
-          boundsPtr,
-        );
+        Module.measurePath(pathPtr, bytes.length, boundsPtr);
         const values = new Float32Array(Module.memory.buffer, boundsPtr, 4);
         bounds = {
           xMin: values[0],
@@ -1260,7 +1259,8 @@ export function createAtlasRuntime({
      * pathIndex?, stroke?, coverage?, device? } combinations (see
      * render-scene.js's callers). stroke selects the stroke-outline shape
      * (stroke-outline shapes get their own atlas entry); coverage a coverage
-     * entry at the screen size; device a device coverage raster, whose path
+     * entry at the screen size (GLYPH_REQUEST_PATH_COVERAGE: 1 drawn, 2 a
+     * stroke metric, which the generator places at its outline); device a device coverage raster, whose path
      * index names it (core/dom/path-device-coverage.watpart); pathIndex
      * registers the CMD_SVG_PATH alias resolved by getPathByIndex.
      */
@@ -1389,7 +1389,7 @@ export function createAtlasRuntime({
         dashPtr,
         dashArray.length,
         stroke?.dashPhase ?? 0,
-        coverage || this.coverageMode ? 1 : 0,
+        Number(coverage) || (this.coverageMode ? 1 : 0),
       );
       if (dashPtr) Module.exports.abi_free(dashPtr);
       Module.exports.abi_free(pathPtr);
@@ -1445,8 +1445,15 @@ export function createAtlasRuntime({
 
   return Object.freeze({
     flushAtlasEffects,
-    completeAtlasEffects() {
+    // Flushes the atlas effects and waits for the closes of destroyed
+    // atlases' bindings; a failed close throws here.
+    async completeAtlasEffects() {
       flushAtlasEffects();
+      while (closingBindings.size) {
+        const closings = [...closingBindings];
+        closingBindings.clear();
+        await Promise.all(closings);
+      }
     },
     initializeAtlasRuntime,
     GlyphAtlas,
@@ -1458,12 +1465,15 @@ export function createAtlasRuntime({
       atlas.unitsPerEm = wasmModule.exports.atlas_units_per_em(handle);
       return atlas;
     },
-    importGlyphAtlas(source, handle) {
+    // `sourceAtlas` is the atlas of `handle` in the source runtime: a
+    // WebGPU device draws the fields its generator wrote there.
+    importGlyphAtlas(source, handle, sourceAtlas) {
       const imported = transportNativePacket(source, wasmModule, source.exports.atlas_export(handle),
         (pointer, length) => wasmModule.exports.atlas_import(pointer, length));
       const atlas = new WasmAtlas(0);
       atlas._adoptNativeHandle(imported);
       atlas.unitsPerEm = wasmModule.exports.atlas_units_per_em(imported);
+      atlas._importedFrom = sourceAtlas;
       return atlas;
     },
     moduleIdentity() {

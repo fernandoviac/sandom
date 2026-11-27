@@ -1,0 +1,490 @@
+  ;; ---------------------------------------------------------- job targets
+
+  ;; Draws a job: its clip masks, the multisampled copy of a loaded bitmap,
+  ;; then one pass per segment. A command whose composite operation reads
+  ;; the destination starts a segment; the target is copied for it to read.
+  (func $gpuCanvasFlushEncode (param $flush i32) (param $job i32)
+    (local $list i32) (local $raster i32) (local $count i32) (local $used i32) (local $samples i32) (local $masks i32)
+    (local $group i32) (local $color i32) (local $pass i32) (local $width i32) (local $height i32) (local $format i32)
+    (local $commands i32) (local $start i32) (local $position i32) (local $end i32) (local $reads i32) (local $clear i32)
+    (local $destination i32) (local $destinationGroup i32) (local $segmentGroup i32) (local $alpha f64)
+    (local.set $list (i32.load offset=4 (local.get $job)))
+    (local.set $raster (i32.load offset=4 (local.get $flush)))
+    (local.set $width (i32.load offset=12 (local.get $job)))
+    (local.set $height (i32.load offset=16 (local.get $job)))
+    (local.set $format (i32.load offset=40 (local.get $job)))
+    (local.set $commands (i32.load offset=48 (local.get $job)))
+    (local.set $count (i32.shr_u (i32.load offset=28 (local.get $list)) (i32.const 5)))
+    (local.set $used (call $gpuCanvasFlushBytes (local.get $flush) (i32.add (local.get $count) (i32.const 1))))
+    (local.set $samples (select (i32.const 4) (i32.const 1)
+      (call $gpuCanvasFlushMultisampling (local.get $flush) (local.get $job) (local.get $used))))
+    (call $gpuCanvasFlushLog (local.get $flush) (local.get $job) (i32.eq (local.get $samples) (i32.const 4)))
+    (local.set $masks (call $gpuCanvasFlushMasks (local.get $flush) (local.get $job) (local.get $used) (local.get $count)))
+    (local.set $group (call $gpuCanvasFlushCommandGroup (local.get $flush)
+      (call $gpuCanvasFlushUniform (local.get $flush) (local.get $job) (f32.const 0) (i32.load offset=108 (local.get $list)))
+      (i32.load offset=32 (local.get $flush)) (i32.load offset=112 (local.get $list))
+      (i32.load offset=116 (local.get $list)) (i32.load offset=120 (local.get $list))))
+    (local.set $alpha (f64.convert_i32_u (i32.load offset=20 (local.get $job))))
+    (local.set $clear (i32.load offset=44 (local.get $job)))
+    (if (i32.eq (local.get $samples) (i32.const 4)) (then
+      (local.set $color (call $gpuCanvasFlushTexture (local.get $flush) (local.get $width) (local.get $height)
+        (local.get $format) (i32.const 21) (i32.const 4)))
+      (if (i32.eqz (local.get $clear)) (then
+        ;; Every sample of a pixel starts with the bitmap's value.
+        (local.set $pass (call $gpuCanvasFlushPass (local.get $flush) (local.get $color) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $alpha)))
+        (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 21) (i32.const 4) (i32.const 0) (i32.const 0) (local.get $format))
+        (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 0) (local.get $group))
+        (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 1)
+          (call $gpuCanvasFlushImageGroup (local.get $flush) (i32.load offset=8 (local.get $job)) (i32.load offset=64 (local.get $raster))))
+        (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 2) (i32.load offset=92 (local.get $raster)))
+        (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 3) (i32.load offset=96 (local.get $raster)))
+        (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 0))
+        (call $gpuEndPass (i32.load (local.get $flush)) (local.get $pass))))))
+    (loop $segments
+      (local.set $start (local.get $position))
+      (local.set $end (local.get $position))
+      (block $split (loop $members
+        (br_if $split (i32.ge_u (local.get $end) (i32.load offset=52 (local.get $job))))
+        (if (i32.gt_u (local.get $end) (local.get $start)) (then
+          (br_if $split (call $gpuCanvasReadsDestination (i32.load offset=84 (call $gpuCanvasFlushCommand (local.get $list)
+            (i32.load (i32.add (local.get $commands) (i32.shl (local.get $end) (i32.const 2))))))))))
+        (local.set $end (i32.add (local.get $end) (i32.const 1))) (br $members)))
+      (local.set $reads (i32.const 0))
+      (if (i32.gt_u (local.get $end) (local.get $start)) (then
+        (local.set $reads (call $gpuCanvasReadsDestination (i32.load offset=84 (call $gpuCanvasFlushCommand (local.get $list)
+          (i32.load (i32.add (local.get $commands) (i32.shl (local.get $start) (i32.const 2))))))))))
+      (local.set $segmentGroup (i32.const 0))
+      (if (local.get $reads) (then
+        (if (local.get $clear) (then
+          ;; The draw reads the blank bitmap.
+          (call $gpuCanvasFlushSegment (local.get $flush) (local.get $job) (local.get $commands) (i32.const 0)
+            (local.get $samples) (local.get $color) (local.get $group) (local.get $masks) (i32.const 1) (i32.const 0) (i32.const 0))
+          (local.set $clear (i32.const 0))))
+        (if (i32.eqz (local.get $destination)) (then
+          (local.set $destination (call $gpuCanvasFlushTexture (local.get $flush) (local.get $width) (local.get $height)
+            (local.get $format) (i32.const 22) (local.get $samples)))
+          (local.set $destinationGroup (call $gpuCanvasFlushTextureGroup (local.get $flush)
+            (select (i32.const 36) (i32.const 40) (i32.eq (local.get $samples) (i32.const 1))) (local.get $destination)))))
+        (drop (call $gpuRecord (i32.load (local.get $flush)) (i32.const 20)
+          (call $gpuCanvasFrameEncoder (i32.load offset=16 (local.get $flush)))
+          (select (local.get $color) (i32.load offset=8 (local.get $job)) (local.get $color))
+          (local.get $destination) (local.get $width) (local.get $height)))
+        (local.set $segmentGroup (local.get $destinationGroup))))
+      (call $gpuCanvasFlushSegment (local.get $flush) (local.get $job)
+        (i32.add (local.get $commands) (i32.shl (local.get $start) (i32.const 2))) (i32.sub (local.get $end) (local.get $start))
+        (local.get $samples) (local.get $color) (local.get $group) (local.get $masks) (local.get $clear)
+        (i32.ge_u (local.get $end) (i32.load offset=52 (local.get $job))) (local.get $segmentGroup))
+      (local.set $clear (i32.const 0))
+      (local.set $position (local.get $end))
+      (br_if $segments (i32.lt_u (local.get $position) (i32.load offset=52 (local.get $job))))))
+
+  ;; ---------------------------------------------------- filtered layers
+
+  ;; An image as the host-facing record: the fields of its scaled or
+  ;; unscaled form only, without a color run.
+  (func $gpuCanvasFlushResult (param $flush i32) (param $result i32) (param $input i32) (result i32)
+    (local $image i32)
+    (if (i32.eq (local.get $result) (i32.const -1)) (then
+      (i32.store offset=36 (i32.load offset=20 (local.get $flush)) (i32.const 1))
+      (return (i32.const 0))))
+    (if (i32.eqz (local.get $result)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $result) (local.get $input)) (then (return (local.get $input))))
+    (local.set $image (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 120)))
+    (memory.copy (local.get $image) (local.get $result) (i32.const 16))
+    (memory.copy (i32.add (local.get $image) (i32.const 32)) (i32.add (local.get $result) (i32.const 32)) (i32.const 32))
+    (if (i32.load offset=12 (local.get $result))
+      (then (memory.copy (i32.add (local.get $image) (i32.const 64)) (i32.add (local.get $result) (i32.const 64)) (i32.const 48)))
+      (else
+        (memory.copy (i32.add (local.get $image) (i32.const 16)) (i32.add (local.get $result) (i32.const 16)) (i32.const 16))
+        (f64.store offset=80 (local.get $image) (f64.const 1))
+        (f64.store offset=88 (local.get $image) (f64.const 1))))
+    (i32.store offset=116 (local.get $image) (i32.const -1))
+    (local.get $image))
+
+  ;; A copy of an image with a pending color run of `paints` at `head`.
+  (func $gpuCanvasFlushColorRun (param $flush i32) (param $image i32) (param $paints i32) (param $head i32) (result i32)
+    (local $copy i32)
+    (local.set $copy (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 120)))
+    (memory.copy (local.get $copy) (local.get $image) (i32.const 120))
+    (i32.store offset=112 (local.get $copy) (local.get $paints))
+    (i32.store offset=116 (local.get $copy) (local.get $head))
+    (local.get $copy))
+
+  ;; Drop-shadow input: shadow source, foreground, desired output, the
+  ;; premultiplied color, offset and deviations (`drop`: color0..31,
+  ;; dx32, dy40, deviation48, shadow-only56), and the pending color run.
+  (func $gpuCanvasFlushDropShadow (param $flush i32) (param $format i32) (param $shadow i32) (param $drop i32)
+    (param $desired i32) (param $foreground i32) (param $paints i32) (param $head i32) (result i32)
+    (local $input i32)
+    (local.set $input (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 352)))
+    (if (local.get $shadow) (then (memory.copy (local.get $input) (local.get $shadow) (i32.const 120))))
+    (if (local.get $foreground) (then (memory.copy (i32.add (local.get $input) (i32.const 120)) (local.get $foreground) (i32.const 120))))
+    (memory.copy (i32.add (local.get $input) (i32.const 240)) (local.get $desired) (i32.const 32))
+    (memory.copy (i32.add (local.get $input) (i32.const 272)) (local.get $drop) (i32.const 32))
+    (f64.store offset=304 (local.get $input) (f64.load offset=32 (local.get $drop)))
+    (f64.store offset=312 (local.get $input) (f64.load offset=40 (local.get $drop)))
+    (f64.store offset=320 (local.get $input) (f64.load offset=48 (local.get $drop)))
+    (f64.store offset=328 (local.get $input) (f64.load offset=48 (local.get $drop)))
+    (i32.store offset=336 (local.get $input) (i32.load offset=56 (local.get $drop)))
+    (i32.store offset=340 (local.get $input) (local.get $paints))
+    (i32.store offset=344 (local.get $input) (local.get $head))
+    (call $gpuCanvasFlushResult (local.get $flush)
+      (call $gpuCanvasDropShadow (i32.load offset=8 (local.get $flush)) (i32.load offset=12 (local.get $flush))
+        (i32.load offset=16 (local.get $flush)) (local.get $format) (local.get $input))
+      (local.get $input)))
+
+  (func $gpuCanvasFlushLayerImage (param $flush i32) (param $layer i32) (param $bounds i32) (result i32)
+    (local $image i32)
+    (local.set $image (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 120)))
+    (i32.store (local.get $image) (i32.load offset=8 (local.get $layer)))
+    (i32.store offset=4 (local.get $image) (i32.load offset=28 (local.get $layer)))
+    (i32.store offset=8 (local.get $image) (i32.load offset=32 (local.get $layer)))
+    (f64.store offset=16 (local.get $image) (f64.sub (f64.load (local.get $bounds)) (f64.const 1)))
+    (f64.store offset=24 (local.get $image) (f64.sub (f64.load offset=8 (local.get $bounds)) (f64.const 1)))
+    (memory.copy (i32.add (local.get $image) (i32.const 32)) (local.get $bounds) (i32.const 32))
+    (f64.store offset=80 (local.get $image) (f64.const 1))
+    (f64.store offset=88 (local.get $image) (f64.const 1))
+    (i32.store offset=116 (local.get $image) (i32.const -1))
+    (local.get $image))
+
+  (func $gpuCanvasFlushWriteRect (param $flush i32) (param $job i32) (param $end i32) (param $rect i32)
+    (local $bytes i32)
+    (local.set $bytes (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 16)))
+    (f32.store (local.get $bytes) (f32.demote_f64 (f64.load (local.get $rect))))
+    (f32.store offset=4 (local.get $bytes) (f32.demote_f64 (f64.load offset=8 (local.get $rect))))
+    (f32.store offset=8 (local.get $bytes) (f32.demote_f64 (f64.load offset=16 (local.get $rect))))
+    (f32.store offset=12 (local.get $bytes) (f32.demote_f64 (f64.load offset=24 (local.get $rect))))
+    (call $gpuWrite (i32.load (local.get $flush)) (i32.load offset=32 (local.get $flush))
+      (i32.add (i32.shl (i32.add (i32.load offset=108 (i32.load offset=4 (local.get $job))) (local.get $end)) (i32.const 7)) (i32.const 16))
+      (local.get $bytes) (i32.const 16)))
+
+  ;; Blurs a coverage layer into its mask, or draws a drop shadow layer's
+  ;; shadow and content, and writes the result's rectangle over the layer
+  ;; end's rect in the GPU's copy of the record.
+  (func $gpuCanvasFlushShadowLayer (param $flush i32) (param $job i32)
+    (local $layer i32) (local $shadow i32) (local $image i32) (local $result i32) (local $format i32) (local $drop i32)
+    (local.set $layer (i32.load offset=68 (local.get $job)))
+    (local.set $shadow (i32.load offset=64 (local.get $job)))
+    (local.set $format (i32.load offset=40 (local.get $job)))
+    (local.set $image (call $gpuCanvasFlushLayerImage (local.get $flush) (local.get $layer) (local.get $shadow)))
+    (if (i32.eq (i32.load offset=96 (local.get $shadow)) (i32.const 1))
+      (then
+        (local.set $result (call $gpuCanvasFlushResult (local.get $flush)
+          (call $gpuCanvasBlurImage (i32.load offset=8 (local.get $flush)) (i32.load offset=16 (local.get $flush)) (local.get $format)
+            (local.get $image) (i32.add (local.get $shadow) (i32.const 64))
+            (f64.load offset=104 (local.get $shadow)) (f64.load offset=112 (local.get $shadow)))
+          (local.get $image)))
+        (if (local.get $result) (then
+          (if (i32.load offset=12 (local.get $result)) (then
+            (local.set $result (call $gpuCanvasFlushResult (local.get $flush)
+              (call $gpuCanvasResolveImage (i32.load offset=8 (local.get $flush)) (i32.load offset=16 (local.get $flush)) (local.get $format)
+                (local.get $result) (i32.add (local.get $shadow) (i32.const 64)) (i32.const 0) (i32.const -1))
+              (local.get $result))))))))
+      (else
+        (local.set $drop (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 64)))
+        (memory.copy (local.get $drop) (i32.add (local.get $shadow) (i32.const 120)) (i32.const 32))
+        (f64.store offset=32 (local.get $drop) (f64.load offset=152 (local.get $shadow)))
+        (f64.store offset=40 (local.get $drop) (f64.load offset=160 (local.get $shadow)))
+        (f64.store offset=48 (local.get $drop) (f64.load offset=168 (local.get $shadow)))
+        (i32.store offset=56 (local.get $drop) (i32.load offset=176 (local.get $shadow)))
+        (local.set $result (call $gpuCanvasFlushDropShadow (local.get $flush) (local.get $format) (local.get $image) (local.get $drop)
+          (i32.add (local.get $shadow) (i32.const 64)) (local.get $image) (i32.const 0) (i32.const -1)))))
+    (if (i32.eqz (local.get $result)) (then (i32.store offset=20 (local.get $layer) (i32.const 1)) (return)))
+    (i32.store offset=16 (local.get $layer) (i32.load (local.get $result)))
+    (call $gpuCanvasFlushWriteRect (local.get $flush) (local.get $job) (i32.load offset=72 (local.get $job)) (i32.add (local.get $result) (i32.const 32))))
+
+  ;; Filter evaluation (48 bytes): flush0, job4, filter8, memo12, base
+  ;; entry16, paints buffer20, format24.
+  ;; Memo entry (80 bytes): next0, step4, desired8..39, image40, moved44,
+  ;; color vec4 index48, dx56, dy64.
+  (func $gpuCanvasFilterDrop (param $context i32) (param $step i32) (param $kind i32) (result i32)
+    (local $flush i32) (local $list i32) (local $drop i32) (local $color i32) (local $index i32) (local $alpha f32)
+    (local.set $flush (i32.load (local.get $context)))
+    (local.set $list (i32.load offset=112 (i32.load offset=8 (local.get $context))))
+    (local.set $drop (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 64)))
+    (local.set $color (i32.shl (i32.load offset=8 (local.get $step)) (i32.const 2)))
+    (local.set $alpha (call $gpuCanvasFlushPaint (local.get $list) (i32.add (local.get $color) (i32.const 3))))
+    (loop $channels
+      (f64.store (i32.add (local.get $drop) (i32.shl (local.get $index) (i32.const 3)))
+        (f64.promote_f32 (f32.demote_f64 (f64.mul
+          (f64.promote_f32 (call $gpuCanvasFlushPaint (local.get $list) (i32.add (local.get $color) (local.get $index))))
+          (f64.promote_f32 (local.get $alpha))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $channels (i32.lt_u (local.get $index) (i32.const 3))))
+    (f64.store offset=24 (local.get $drop) (f64.promote_f32 (local.get $alpha)))
+    (f64.store offset=32 (local.get $drop) (f64.load offset=16 (local.get $step)))
+    (f64.store offset=40 (local.get $drop) (f64.load offset=24 (local.get $step)))
+    (f64.store offset=48 (local.get $drop) (f64.load offset=32 (local.get $step)))
+    (i32.store offset=56 (local.get $drop) (i32.eq (local.get $kind) (i32.const 5)))
+    (local.get $drop))
+
+  (func $gpuCanvasFilterPending (param $context i32) (param $step i32) (result i32)
+    (f32.gt (call $gpuCanvasFlushPaint (i32.load offset=112 (i32.load offset=8 (local.get $context)))
+      (i32.shl (i32.load offset=4 (local.get $step)) (i32.const 2))) (f32.const 0)))
+
+  ;; The image of steps 0 to `index` for the layer rectangle `desired`;
+  ;; equal requests share one evaluation, as Skia's filter cache does.
+  (func $gpuCanvasFilterEvaluate (param $context i32) (param $index i32) (param $desired i32) (result i32)
+    (local $entry i32)
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.load offset=16 (local.get $context)))))
+    (local.set $entry (i32.load offset=12 (local.get $context)))
+    (block $missing (loop $entries
+      (br_if $missing (i32.eqz (local.get $entry)))
+      (if (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $index)) (then
+        (if (f64.eq (f64.load offset=8 (local.get $entry)) (f64.load (local.get $desired))) (then
+          (if (f64.eq (f64.load offset=16 (local.get $entry)) (f64.load offset=8 (local.get $desired))) (then
+            (if (f64.eq (f64.load offset=24 (local.get $entry)) (f64.load offset=16 (local.get $desired))) (then
+              (if (f64.eq (f64.load offset=32 (local.get $entry)) (f64.load offset=24 (local.get $desired))) (then
+                (return (local.get $entry))))))))))))
+      (local.set $entry (i32.load (local.get $entry))) (br $entries)))
+    (local.set $entry (call $gpuCanvasFlushBytes (i32.load (local.get $context)) (i32.const 80)))
+    (i32.store offset=4 (local.get $entry) (local.get $index))
+    (memory.copy (i32.add (local.get $entry) (i32.const 8)) (local.get $desired) (i32.const 32))
+    (call $gpuCanvasFilterStep (local.get $context) (local.get $index) (i32.add (local.get $entry) (i32.const 8)) (local.get $entry))
+    (i32.store (local.get $entry) (i32.load offset=12 (local.get $context)))
+    (i32.store offset=12 (local.get $context) (local.get $entry))
+    (local.get $entry))
+
+  ;; The input of a step for the layer rectangle `region` it reads: a
+  ;; scaled image resolves with the pending color steps; a blur applies
+  ;; them in its first resample; any other step resolves them first.
+  (func $gpuCanvasFilterInput (param $context i32) (param $index i32) (param $region i32) (result i32)
+    (local $flush i32) (local $step i32) (local $source i32) (local $pending i32) (local $paints i32) (local $head i32)
+    (local.set $flush (i32.load (local.get $context)))
+    (local.set $step (i32.add (i32.load offset=8 (i32.load offset=8 (local.get $context))) (i32.mul (local.get $index) (i32.const 48))))
+    (local.set $source (i32.load offset=40 (call $gpuCanvasFilterEvaluate (local.get $context) (i32.sub (local.get $index) (i32.const 1)) (local.get $region))))
+    (if (i32.eqz (local.get $source)) (then (return (i32.const 0))))
+    (local.set $pending (call $gpuCanvasFilterPending (local.get $context) (local.get $step)))
+    (local.set $head (i32.const -1))
+    (if (local.get $pending) (then
+      (local.set $paints (i32.load offset=20 (local.get $context)))
+      (local.set $head (i32.load offset=4 (local.get $step)))))
+    (if (i32.load offset=12 (local.get $source)) (then
+      (return (call $gpuCanvasFlushResult (local.get $flush)
+        (call $gpuCanvasResolveImage (i32.load offset=8 (local.get $flush)) (i32.load offset=16 (local.get $flush))
+          (i32.load offset=24 (local.get $context)) (local.get $source) (local.get $region) (local.get $paints) (local.get $head))
+        (local.get $source)))))
+    (if (i32.eqz (local.get $pending)) (then (return (local.get $source))))
+    (if (call $gpuCanvasBlurIdentity (f64.load offset=32 (local.get $step))) (then
+      (if (call $gpuCanvasBlurIdentity (f64.load offset=40 (local.get $step))) (then
+        (return (call $gpuCanvasFlushResult (local.get $flush)
+          (call $gpuCanvasResolveColor (i32.load offset=12 (local.get $flush)) (i32.load offset=16 (local.get $flush))
+            (i32.load offset=24 (local.get $context)) (local.get $source) (local.get $region) (local.get $paints) (local.get $head))
+          (local.get $source)))))))
+    (call $gpuCanvasFlushColorRun (local.get $flush) (local.get $source) (local.get $paints) (local.get $head)))
+
+  (func $gpuCanvasFilterStep (param $context i32) (param $index i32) (param $desired i32) (param $entry i32)
+    (local $flush i32) (local $filter i32) (local $step i32) (local $kind i32) (local $region i32) (local $input i32)
+    (local $drop i32) (local $shadow i32) (local $source i32) (local $paints i32) (local $head i32) (local $format i32)
+    (local.set $flush (i32.load (local.get $context)))
+    (local.set $filter (i32.load offset=8 (local.get $context)))
+    (local.set $format (i32.load offset=24 (local.get $context)))
+    (local.set $step (i32.add (i32.load offset=8 (local.get $filter)) (i32.mul (local.get $index) (i32.const 48))))
+    (local.set $kind (i32.load (local.get $step)))
+    (local.set $region (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 32)))
+    (if (i32.eq (local.get $kind) (i32.const 3)) (then
+      ;; A scaled blur stays unresolved for the next step or the layer end.
+      (call $gpuCanvasFilterStepInput (local.get $flush) (local.get $step) (local.get $kind) (local.get $desired) (local.get $region))
+      (local.set $input (call $gpuCanvasFilterInput (local.get $context) (local.get $index) (local.get $region)))
+      (if (i32.eqz (local.get $input)) (then (return)))
+      (i32.store offset=40 (local.get $entry) (call $gpuCanvasFlushResult (local.get $flush)
+        (call $gpuCanvasBlurImage (i32.load offset=8 (local.get $flush)) (i32.load offset=16 (local.get $flush)) (local.get $format)
+          (local.get $input) (local.get $desired) (f64.load offset=32 (local.get $step)) (f64.load offset=40 (local.get $step)))
+        (local.get $input)))
+      (return)))
+    (local.set $drop (call $gpuCanvasFilterDrop (local.get $context) (local.get $step) (local.get $kind)))
+    (call $gpuCanvasFilterStepInput (local.get $flush) (local.get $step) (i32.const 5) (local.get $desired) (local.get $region))
+    (local.set $shadow (call $gpuCanvasFilterInput (local.get $context) (local.get $index) (local.get $region)))
+    (if (i32.eq (local.get $kind) (i32.const 5)) (then
+      (if (i32.eqz (local.get $shadow)) (then (return)))
+      (if (i32.eq (local.get $index) (i32.sub (i32.load offset=4 (local.get $filter)) (i32.const 1))) (then
+        ;; Skia's merge of the one shadow returns the blur itself, which the
+        ;; layer end draws moved, in the shadow color.
+        (i32.store offset=40 (local.get $entry) (call $gpuCanvasFlushResult (local.get $flush)
+          (call $gpuCanvasShadowBlur (i32.load offset=8 (local.get $flush)) (i32.load offset=16 (local.get $flush)) (local.get $format)
+            (local.get $shadow) (local.get $desired) (f64.load offset=32 (local.get $drop)) (f64.load offset=40 (local.get $drop))
+            (f64.load offset=48 (local.get $drop)) (f64.load offset=48 (local.get $drop)))
+          (local.get $shadow)))
+        (i32.store offset=44 (local.get $entry) (i32.const 1))
+        (i32.store offset=48 (local.get $entry) (i32.load offset=8 (local.get $step)))
+        (f64.store offset=56 (local.get $entry) (f64.load offset=32 (local.get $drop)))
+        (f64.store offset=64 (local.get $entry) (f64.load offset=40 (local.get $drop)))
+        (return)))
+      (i32.store offset=40 (local.get $entry) (call $gpuCanvasFlushDropShadow (local.get $flush) (local.get $format) (local.get $shadow)
+        (local.get $drop) (local.get $desired) (local.get $shadow) (i32.const 0) (i32.const -1)))
+      (return)))
+    ;; The merged foreground: the steps before, evaluated for this output.
+    (local.set $source (i32.load offset=40 (call $gpuCanvasFilterEvaluate (local.get $context) (i32.sub (local.get $index) (i32.const 1)) (local.get $desired))))
+    (local.set $head (i32.const -1))
+    (if (call $gpuCanvasFilterPending (local.get $context) (local.get $step)) (then
+      (local.set $paints (i32.load offset=20 (local.get $context)))
+      (local.set $head (i32.load offset=4 (local.get $step)))))
+    (if (i32.eqz (i32.or (local.get $shadow) (local.get $source))) (then (return)))
+    (i32.store offset=40 (local.get $entry) (call $gpuCanvasFlushDropShadow (local.get $flush) (local.get $format) (local.get $shadow)
+      (local.get $drop) (local.get $desired) (local.get $source) (local.get $paints) (local.get $head))))
+
+  ;; How the layer end draws the filtered image (filterImageFragment): its
+  ;; rectangle within the desired output and, for a scaled or moved image,
+  ;; the local positions at its corners, its edges, the sampling and 1 /
+  ;; the texture size; for a moved shadow, 1 + the vec4 of its color.
+  (func $gpuCanvasFlushFilterEnd (param $flush i32) (param $job i32) (param $entry i32) (param $desired i32) (result i32)
+    (local $image i32) (local $at i32) (local $record i32) (local $transform i32) (local $bounds i32) (local $local i32)
+    (local $dx f64) (local $dy f64) (local $scaled i32) (local $nearest i32) (local $stream i32) (local $command i32)
+    (local.set $stream (i32.load (local.get $flush)))
+    (local.set $image (i32.load offset=40 (local.get $entry)))
+    (local.set $dx (f64.load offset=56 (local.get $entry)))
+    (local.set $dy (f64.load offset=64 (local.get $entry)))
+    (local.set $scaled (i32.load offset=12 (local.get $image)))
+    (local.set $at (i32.shl (i32.add (i32.load offset=108 (i32.load offset=4 (local.get $job))) (i32.load offset=72 (local.get $job))) (i32.const 7)))
+    (local.set $command (i32.load offset=32 (local.get $flush)))
+    (if (i32.eqz (local.get $scaled)) (then
+      (if (f64.eq (local.get $dx) (f64.const 0)) (then
+        (if (f64.eq (local.get $dy) (f64.const 0)) (then
+          (call $gpuCanvasFlushWriteRect (local.get $flush) (local.get $job) (i32.load offset=72 (local.get $job)) (i32.add (local.get $image) (i32.const 32)))
+          (return (i32.const 1))))))))
+    (local.set $record (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 64)))
+    (local.set $transform (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 32)))
+    (local.set $bounds (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 64)))
+    (local.set $local (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 32)))
+    (if (local.get $scaled)
+      (then (memory.copy (local.get $transform) (i32.add (local.get $image) (i32.const 80)) (i32.const 32)))
+      (else
+        (f64.store (local.get $transform) (f64.const 1)) (f64.store offset=8 (local.get $transform) (f64.const 1))
+        (f64.store offset=16 (local.get $transform) (f64.add (f64.load offset=16 (local.get $image)) (f64.const 1)))
+        (f64.store offset=24 (local.get $transform) (f64.add (f64.load offset=24 (local.get $image)) (f64.const 1)))))
+    (f64.store offset=16 (local.get $transform) (call $gpuCanvasRound (f64.add (f64.load offset=16 (local.get $transform)) (call $gpuCanvasRound (local.get $dx)))))
+    (f64.store offset=24 (local.get $transform) (call $gpuCanvasRound (f64.add (f64.load offset=24 (local.get $transform)) (call $gpuCanvasRound (local.get $dy)))))
+    (call $gpuCanvasShift (i32.add (local.get $bounds) (i32.const 32)) (local.get $dx) (local.get $dy))
+    (call $gpuCanvasMapIRect (local.get $bounds) (i32.add (local.get $bounds) (i32.const 32)) (i32.add (local.get $image) (i32.const 32)) (i32.const 0))
+    (if (i32.eqz (call $gpuCanvasRectIntersect (local.get $bounds) (local.get $desired) (local.get $bounds))) (then (return (i32.const 0))))
+    (call $gpuCanvasInverseRect (local.get $local) (local.get $transform) (local.get $bounds))
+    (if (i32.eqz (local.get $scaled)) (then
+      (local.set $nearest (i32.and
+        (f64.eq (f64.floor (call $gpuCanvasRound (local.get $dx))) (call $gpuCanvasRound (local.get $dx)))
+        (f64.eq (f64.floor (call $gpuCanvasRound (local.get $dy))) (call $gpuCanvasRound (local.get $dy)))))))
+    (f32.store (local.get $record) (f32.demote_f64 (f64.load (local.get $bounds))))
+    (f32.store offset=4 (local.get $record) (f32.demote_f64 (f64.load offset=8 (local.get $bounds))))
+    (f32.store offset=8 (local.get $record) (f32.demote_f64 (f64.load offset=16 (local.get $bounds))))
+    (f32.store offset=12 (local.get $record) (f32.demote_f64 (f64.load offset=24 (local.get $bounds))))
+    (if (local.get $scaled)
+      (then
+        (f32.store offset=16 (local.get $record) (f32.demote_f64 (f64.load offset=16 (local.get $transform))))
+        (f32.store offset=20 (local.get $record) (f32.demote_f64 (f64.load offset=24 (local.get $transform))))
+        (f32.store offset=24 (local.get $record) (f32.demote_f64 (f64.add
+          (call $gpuCanvasRound (f64.mul (f64.load offset=64 (local.get $image)) (f64.load (local.get $transform))))
+          (f64.load offset=16 (local.get $transform)))))
+        (f32.store offset=28 (local.get $record) (f32.demote_f64 (f64.add
+          (call $gpuCanvasRound (f64.mul (f64.load offset=72 (local.get $image)) (f64.load offset=8 (local.get $transform))))
+          (f64.load offset=24 (local.get $transform))))))
+      (else
+        (f32.store offset=16 (local.get $record) (f32.const -1e9))
+        (f32.store offset=20 (local.get $record) (f32.const -1e9))
+        (f32.store offset=24 (local.get $record) (f32.const 1e9))
+        (f32.store offset=28 (local.get $record) (f32.const 1e9))))
+    (f32.store offset=32 (local.get $record) (select (f32.const 2) (f32.const 1) (local.get $nearest)))
+    (f32.store offset=36 (local.get $record) (f32.demote_f64 (f64.div (f64.const 1) (f64.convert_i32_u (i32.load offset=4 (local.get $image))))))
+    (f32.store offset=40 (local.get $record) (f32.demote_f64 (f64.div (f64.const 1) (f64.convert_i32_u (i32.load offset=8 (local.get $image))))))
+    (call $gpuWrite (local.get $stream) (local.get $command) (i32.add (local.get $at) (i32.const 16)) (local.get $record) (i32.const 44))
+    (f32.store offset=48 (local.get $record) (f32.demote_f64 (f64.load (local.get $local))))
+    (f32.store offset=52 (local.get $record) (f32.demote_f64 (f64.load offset=8 (local.get $local))))
+    (f32.store offset=56 (local.get $record) (f32.demote_f64 (f64.load offset=16 (local.get $local))))
+    (f32.store offset=60 (local.get $record) (f32.demote_f64 (f64.load offset=24 (local.get $local))))
+    (call $gpuWrite (local.get $stream) (local.get $command) (i32.add (local.get $at) (i32.const 64)) (i32.add (local.get $record) (i32.const 48)) (i32.const 16))
+    (local.set $local (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 8)))
+    (if (i32.load offset=44 (local.get $entry)) (then
+      (i32.store (local.get $local) (i32.add (i32.load offset=48 (local.get $entry)) (i32.const 1)))))
+    (call $gpuWrite (local.get $stream) (local.get $command) (i32.add (local.get $at) (i32.const 8)) (local.get $local) (i32.const 4))
+    (i32.const 1))
+
+  ;; Filters a filter layer after its job and writes how its end draws.
+  (func $gpuCanvasFlushFilterLayer (param $flush i32) (param $job i32)
+    (local $context i32) (local $filter i32) (local $layer i32) (local $base i32) (local $entry i32)
+    (local.set $filter (i32.load offset=64 (local.get $job)))
+    (local.set $layer (i32.load offset=68 (local.get $job)))
+    (local.set $context (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 48)))
+    (local.set $base (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 80)))
+    (i32.store offset=40 (local.get $base) (call $gpuCanvasFlushLayerImage (local.get $flush) (local.get $layer) (i32.add (local.get $filter) (i32.const 48))))
+    (i32.store (local.get $context) (local.get $flush))
+    (i32.store offset=4 (local.get $context) (local.get $job))
+    (i32.store offset=8 (local.get $context) (local.get $filter))
+    (i32.store offset=16 (local.get $context) (local.get $base))
+    (i32.store offset=20 (local.get $context) (i32.load offset=120 (i32.load offset=4 (local.get $job))))
+    (i32.store offset=24 (local.get $context) (i32.load offset=40 (local.get $job)))
+    (local.set $entry (call $gpuCanvasFilterEvaluate (local.get $context)
+      (i32.sub (i32.load offset=4 (local.get $filter)) (i32.const 1)) (i32.add (local.get $filter) (i32.const 16))))
+    (if (i32.eqz (i32.load offset=40 (local.get $entry))) (then (i32.store offset=20 (local.get $layer) (i32.const 1)) (return)))
+    (if (i32.eqz (call $gpuCanvasFlushFilterEnd (local.get $flush) (local.get $job) (local.get $entry) (i32.add (local.get $filter) (i32.const 16))))
+      (then (i32.store offset=20 (local.get $layer) (i32.const 1)) (return)))
+    (i32.store offset=16 (local.get $layer) (i32.load (i32.load offset=40 (local.get $entry)))))
+
+  ;; ------------------------------------------------------------- exports
+
+  ;; Draws a Canvas command list and its list sources into the target in
+  ;; native submission order. The binding executes the stream once.
+  (func (export "gpu_canvas_rasterize") (param $raster i32) (param $blur i32) (param $color i32) (param $frames i32) (param $input i32)
+    (local $flush i32) (local $frame i32) (local $job i32) (local $list i32)
+    (local.set $frame (call $gpuCanvasFrameAcquire (local.get $frames)))
+    (local.set $flush (call $gpuCanvasFrameBytes (local.get $frame) (i32.const 64)))
+    (memory.fill (local.get $flush) (i32.const 0) (i32.const 64))
+    (i32.store (local.get $flush) (i32.load (local.get $raster)))
+    (i32.store offset=4 (local.get $flush) (local.get $raster))
+    (i32.store offset=8 (local.get $flush) (local.get $blur))
+    (i32.store offset=12 (local.get $flush) (local.get $color))
+    (i32.store offset=16 (local.get $flush) (local.get $frame))
+    (i32.store offset=20 (local.get $flush) (local.get $input))
+    (i32.store offset=36 (local.get $flush) (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 320)))
+    (i32.store offset=40 (local.get $flush) (i32.load offset=4 (local.get $input)))
+    (i32.store offset=44 (local.get $flush) (i32.load offset=8 (local.get $input)))
+    (i32.store offset=36 (local.get $input) (i32.const 0))
+    (i32.store offset=44 (local.get $input) (i32.const 0))
+    (local.set $list (call $gpuCanvasFlushList (local.get $flush) (i32.const 0)))
+    (call $gpuCanvasFlushComposite (local.get $flush) (local.get $list))
+    (call $gpuCanvasFlushPrepare (local.get $flush) (local.get $list))
+    (call $gpuCanvasFlushTarget (local.get $flush) (local.get $list) (i32.load (local.get $input))
+      (i32.load offset=4 (local.get $input)) (i32.load offset=8 (local.get $input)) (i32.load offset=12 (local.get $input))
+      (i32.load offset=16 (local.get $input)) (i32.load offset=20 (local.get $input)))
+    (call $gpuCanvasFlushUpload (local.get $flush))
+    (local.set $job (i32.load offset=24 (local.get $flush)))
+    (block $done (loop $jobs
+      (br_if $done (i32.eqz (local.get $job)))
+      (call $gpuCanvasFlushEncode (local.get $flush) (local.get $job))
+      (if (i32.eq (i32.load offset=60 (local.get $job)) (i32.const 1)) (then (call $gpuCanvasFlushShadowLayer (local.get $flush) (local.get $job))))
+      (if (i32.eq (i32.load offset=60 (local.get $job)) (i32.const 2)) (then (call $gpuCanvasFlushFilterLayer (local.get $flush) (local.get $job))))
+      (if (i32.load offset=36 (local.get $input)) (then
+        (call $gpuCanvasFrameAbort (local.get $frame))
+        (return)))
+      (local.set $job (i32.load (local.get $job))) (br $jobs)))
+    (call $gpuCanvasFrameComplete (local.get $frame)))
+
+  ;; A Canvas bitmap: premultiplied RGBA that renders, samples, and copies
+  ;; in both directions. The caller owns the returned texture.
+  (func $gpuCanvasBitmap (param $stream i32) (param $width i32) (param $height i32) (param $format i32) (result i32)
+    (local $texture i32)
+    (local.set $texture (call $gpuTexture (local.get $stream) (local.get $width) (local.get $height) (local.get $format) (i32.const 23)))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 32) (local.get $texture) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (local.get $texture))
+
+  (func (export "gpu_canvas_bitmap_create") (param $stream i32) (param $width i32) (param $height i32) (param $format i32) (result i32)
+    (call $gpuCanvasBitmap (local.get $stream) (local.get $width) (local.get $height) (local.get $format)))
+
+  ;; A copy of a bitmap state for a drawImage() that reads it later.
+  (func (export "gpu_canvas_bitmap_copy") (param $stream i32) (param $source i32) (param $width i32) (param $height i32) (param $format i32) (result i32)
+    (local $texture i32) (local $encoder i32)
+    (local.set $texture (call $gpuCanvasBitmap (local.get $stream) (local.get $width) (local.get $height) (local.get $format)))
+    (local.set $encoder (call $gpuEncoder (local.get $stream)))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 20) (local.get $encoder) (local.get $source) (local.get $texture)
+      (local.get $width) (local.get $height)))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 13) (i32.const 0) (i32.const 0)
+      (call $gpuFinish (local.get $stream) (local.get $encoder)) (i32.const 0) (i32.const 0)))
+    (local.get $texture))
+
+  ;; A bitmap on this device from packed bytes that another device's
+  ;; Canvas readback holds.
+  (func (export "gpu_canvas_bitmap_upload") (param $stream i32) (param $readback i32) (param $width i32) (param $height i32) (param $format i32) (result i32)
+    (local $texture i32) (local $record i32) (local $row i32)
+    (local.set $row (i32.mul (local.get $width) (select (i32.const 8) (i32.const 4) (local.get $format))))
+    (local.set $texture (call $gpuCanvasBitmap (local.get $stream) (local.get $width) (local.get $height) (local.get $format)))
+    (local.set $record (call $gpuRecord (local.get $stream) (i32.const 18) (local.get $texture) (i32.load offset=12 (local.get $readback))
+      (i32.mul (local.get $row) (local.get $height)) (local.get $row) (local.get $width)))
+    (i32.store offset=28 (local.get $record) (local.get $height))
+    (local.get $texture))

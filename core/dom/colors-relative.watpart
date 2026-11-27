@@ -1,0 +1,780 @@
+  ;; ---- Relative colors (CSS Color 5 §4) ----
+  ;; rgb(), rgba(), hsl(), hsla(), hwb(), lab(), lch(), oklab(), oklch()
+  ;; and color() with `from <color>`, and alpha(). The origin color converts
+  ;; into the relative color processing space with @sandom/color
+  ;; (color_mix_convert carries its missing components forward and makes a
+  ;; powerless hue missing); each channel argument is a number, a
+  ;; percentage, a hue angle, `none`, a channel keyword, or a math function
+  ;; of the channel keywords, which the math engine of the other values
+  ;; resolves (lengths.watpart $lengthResolveChannel). The result is an
+  ;; operand in the processing space at $colorOperand, which
+  ;; color_parsed_text serializes ($colorMixText).
+  ;;
+  ;; Function kinds: 0 rgb, 1 hsl, 2 hwb, 3 lab, 4 lch, 5 oklab, 6 oklch,
+  ;; 7 color, 8 alpha. The names at 0x03604400 (length-prefixed, rgba and
+  ;; hsla after their canonical names) map to kinds by the bytes at
+  ;; 0x036044d8; each kind's canonical name is the name at the index that
+  ;; the byte at 0x036044e8 gives.
+  (global $colorRelativeKind (mut i32) (i32.const 0))
+  (global $colorRelativeOriginStart (mut i32) (i32.const 0))
+  (global $colorRelativeOriginEnd (mut i32) (i32.const 0))
+  ;; The space of a relative color(), -1 for the other functions.
+  (global $colorRelativeSpace (mut i32) (i32.const -1))
+  ;; Four token spans (start, end): the three channels, then the alpha.
+  (global $colorRelativeTokens (mut i32) (i32.const 0))
+  (global $colorRelativeHasAlpha (mut i32) (i32.const 0))
+  ;; One resolved channel argument ($colorRelativeChannel): its value in
+  ;; the operand's units and whether it is missing.
+  (global $colorRelativeValue (mut f64) (f64.const 0))
+  (global $colorRelativeMissing (mut i32) (i32.const 0))
+  ;; The channel keyword table of a function ($colorRelativeNames) and its
+  ;; count.
+  (global $colorRelativeNameCount (mut i32) (i32.const 0))
+
+  ;; Scans the lowercase color [$text, $text + $length) as a relative
+  ;; color: its function, the origin's span, the space of color(), and
+  ;; the spans of its channel and alpha arguments. Returns 1 for a relative
+  ;; color of valid structure, 0 for a value that is not one, -1 for an
+  ;; invalid one (alpha() without `from` is one).
+  (func $colorRelativeScan (param $text i32) (param $length i32) (result i32)
+    (local $end i32) (local $contentEnd i32) (local $open i32) (local $byte i32) (local $index i32)
+    (local $kind i32) (local $cursor i32) (local $tokenEnd i32) (local $count i32) (local $space i32)
+    (local.set $end (i32.add (local.get $text) (local.get $length)))
+    (local.set $open (local.get $text))
+    (block $named
+      (loop $name
+        (br_if $named (i32.ge_u (local.get $open) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $open)))
+        (br_if $named (i32.eqz (i32.or (call $mathIsLetter (local.get $byte)) (i32.eq (local.get $byte) (i32.const 45)))))
+        (local.set $open (i32.add (local.get $open) (i32.const 1)))
+        (br $name)))
+    (if (i32.ge_u (local.get $open) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (local.get $open)) (i32.const 40)) (then (return (i32.const 0))))
+    (local.set $index (call $fieldMatchIndex (i32.const 0x03604400) (i32.const 11)
+      (local.get $text) (i32.sub (local.get $open) (local.get $text)) (i32.const 0)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $kind (i32.load8_u (i32.add (i32.const 0x036044d8) (local.get $index))))
+    (local.set $cursor (call $colorTrimStart (i32.add (local.get $open) (i32.const 1)) (local.get $end)))
+    (if (i32.eqz
+        (if (result i32) (i32.lt_u (i32.add (local.get $cursor) (i32.const 4)) (local.get $end))
+          (then
+            (i32.and (call $stringsEqual (local.get $cursor) (i32.const 4) (i32.const 0x036044a0) (i32.const 4))
+              (call $selectorWhitespace (i32.load8_u (i32.add (local.get $cursor) (i32.const 4))))))
+          (else (i32.const 0))))
+      (then (return (select (i32.const -1) (i32.const 0) (i32.eq (local.get $kind) (i32.const 8))))))
+    (if (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 41)) (then (return (i32.const -1))))
+    (local.set $contentEnd (i32.sub (local.get $end) (i32.const 1)))
+    (global.set $colorRelativeKind (local.get $kind))
+    ;; The origin color.
+    (local.set $cursor (call $colorTrimStart (i32.add (local.get $cursor) (i32.const 4)) (local.get $contentEnd)))
+    (local.set $tokenEnd (call $colorTokenEnd (local.get $cursor) (local.get $contentEnd)))
+    (if (i32.le_u (local.get $tokenEnd) (local.get $cursor)) (then (return (i32.const -1))))
+    (global.set $colorRelativeOriginStart (local.get $cursor))
+    (global.set $colorRelativeOriginEnd (local.get $tokenEnd))
+    (local.set $cursor (local.get $tokenEnd))
+    ;; color() names a predefined RGB space or an XYZ space.
+    (global.set $colorRelativeSpace (i32.const -1))
+    (if (i32.eq (local.get $kind) (i32.const 7))
+      (then
+        (local.set $cursor (call $colorTrimStart (local.get $cursor) (local.get $contentEnd)))
+        (local.set $space (call $colorMixSpace (local.get $cursor) (local.get $contentEnd)))
+        (if (i32.or (i32.lt_s (local.get $space) (i32.const 0))
+            (i32.and (i32.gt_s (local.get $space) (global.get $COLOR_MIX_SPACE_SRGB))
+              (i32.lt_s (local.get $space) (global.get $COLOR_MIX_SPACE_SRGB_LINEAR))))
+          (then (return (i32.const -1))))
+        (global.set $colorRelativeSpace (local.get $space))
+        (local.set $cursor (call $colorTokenEnd (local.get $cursor) (local.get $contentEnd)))))
+    (global.set $colorRelativeTokens (call $allocateTransient (i32.const 32)))
+    (local.set $count (select (i32.const 0) (i32.const 3) (i32.eq (local.get $kind) (i32.const 8))))
+    (local.set $index (i32.const 0))
+    (block $channels
+      (loop $channel
+        (br_if $channels (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $cursor (call $colorTrimStart (local.get $cursor) (local.get $contentEnd)))
+        (local.set $tokenEnd (call $colorTokenEnd (local.get $cursor) (local.get $contentEnd)))
+        (if (i32.le_u (local.get $tokenEnd) (local.get $cursor)) (then (return (i32.const -1))))
+        (i32.store (i32.add (global.get $colorRelativeTokens) (i32.shl (local.get $index) (i32.const 3))) (local.get $cursor))
+        (i32.store offset=4 (i32.add (global.get $colorRelativeTokens) (i32.shl (local.get $index) (i32.const 3))) (local.get $tokenEnd))
+        (local.set $cursor (local.get $tokenEnd))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $channel)))
+    (local.set $cursor (call $colorTrimStart (local.get $cursor) (local.get $contentEnd)))
+    (global.set $colorRelativeHasAlpha (i32.const 0))
+    (if (i32.lt_u (local.get $cursor) (local.get $contentEnd))
+      (then
+        (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 47))
+          (then
+            (local.set $cursor (call $colorTrimStart (i32.add (local.get $cursor) (i32.const 1)) (local.get $contentEnd)))
+            (local.set $tokenEnd (call $colorTokenEnd (local.get $cursor) (local.get $contentEnd)))
+            (if (i32.le_u (local.get $tokenEnd) (local.get $cursor)) (then (return (i32.const -1))))
+            (i32.store offset=24 (global.get $colorRelativeTokens) (local.get $cursor))
+            (i32.store offset=28 (global.get $colorRelativeTokens) (local.get $tokenEnd))
+            (global.set $colorRelativeHasAlpha (i32.const 1))
+            (local.set $cursor (call $colorTrimStart (local.get $tokenEnd) (local.get $contentEnd)))))))
+    (if (i32.and (i32.eq (local.get $kind) (i32.const 8)) (i32.eqz (global.get $colorRelativeHasAlpha)))
+      (then (return (i32.const -1))))
+    (select (i32.const 1) (i32.const -1) (i32.eq (local.get $cursor) (local.get $contentEnd))))
+
+  ;; The relative color processing space of a function kind other than
+  ;; color() and alpha().
+  (func $colorRelativeKindSpace (param $kind i32) (result i32)
+    (if (i32.eq (local.get $kind) (i32.const 1)) (then (return (global.get $COLOR_MIX_SPACE_HSL))))
+    (if (i32.eq (local.get $kind) (i32.const 2)) (then (return (global.get $COLOR_MIX_SPACE_HWB))))
+    (if (i32.eq (local.get $kind) (i32.const 3)) (then (return (global.get $COLOR_MIX_SPACE_LAB))))
+    (if (i32.eq (local.get $kind) (i32.const 4)) (then (return (global.get $COLOR_MIX_SPACE_LCH))))
+    (if (i32.eq (local.get $kind) (i32.const 5)) (then (return (global.get $COLOR_MIX_SPACE_OKLAB))))
+    (if (i32.eq (local.get $kind) (i32.const 6)) (then (return (global.get $COLOR_MIX_SPACE_OKLCH))))
+    (global.get $COLOR_MIX_SPACE_SRGB))
+
+  ;; The channel keywords of a function kind in $space (the space of a
+  ;; color()): a length-prefixed table at the returned pointer, alpha last;
+  ;; the count is $colorRelativeNameCount. alpha() has `alpha` only.
+  (func $colorRelativeNames (param $kind i32) (param $space i32) (result i32)
+    (global.set $colorRelativeNameCount (i32.const 4))
+    (if (i32.eq (local.get $kind) (i32.const 1)) (then (return (i32.const 0x03604450))))
+    (if (i32.eq (local.get $kind) (i32.const 2)) (then (return (i32.const 0x03604460))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 3)) (i32.eq (local.get $kind) (i32.const 5)))
+      (then (return (i32.const 0x03604470))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 4)) (i32.eq (local.get $kind) (i32.const 6)))
+      (then (return (i32.const 0x03604480))))
+    (if (i32.and (i32.eq (local.get $kind) (i32.const 7)) (i32.ge_u (local.get $space) (global.get $COLOR_MIX_SPACE_XYZ_D50)))
+      (then (return (i32.const 0x03604490))))
+    (if (i32.eq (local.get $kind) (i32.const 8))
+      (then
+        (global.set $colorRelativeNameCount (i32.const 1))
+        (return (i32.const 0x03604446))))
+    (i32.const 0x03604440))
+
+  ;; A channel keyword's units per operand unit: rgb()'s r, g and b are
+  ;; 0 to 255; hsl()'s and hwb()'s non-hue components are 0 to 100.
+  (func $colorRelativeScale (param $kind i32) (param $channel i32) (result f64)
+    (if (i32.eqz (local.get $kind)) (then (return (f64.const 255))))
+    (if (i32.and (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 2)))
+        (i32.ne (local.get $channel) (i32.const 0)))
+      (then (return (f64.const 100))))
+    (f64.const 1))
+
+  ;; What 100% of a channel is, in the keyword's units (CSS Color 5 §4.3 to
+  ;; §5.1); 0 for a hue, which takes no percentage.
+  (func $colorRelativeReference (param $kind i32) (param $channel i32) (result f64)
+    (if (i32.eq (local.get $channel) (call $colorRelativeHue (local.get $kind))) (then (return (f64.const 0))))
+    (if (i32.eqz (local.get $kind)) (then (return (f64.const 255))))
+    (if (i32.le_u (local.get $kind) (i32.const 2)) (then (return (f64.const 100))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then (return (select (f64.const 100) (f64.const 125) (i32.eqz (local.get $channel))))))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then (return (select (f64.const 100) (f64.const 150) (i32.eqz (local.get $channel))))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 6)))
+      (then (return (select (f64.const 1) (f64.const 0.4) (i32.eqz (local.get $channel))))))
+    (f64.const 1))
+
+  ;; The hue channel of a function kind, or -1.
+  (func $colorRelativeHue (param $kind i32) (result i32)
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 4)) (i32.eq (local.get $kind) (i32.const 6)))
+      (then (return (i32.const 2))))
+    (i32.const -1))
+
+  ;; A hue in degrees in [0, 360).
+  (func $colorRelativeNormalizeHue (param $hue f64) (result f64)
+    (local.set $hue (f64.sub (local.get $hue) (f64.mul (f64.const 360) (f64.floor (f64.div (local.get $hue) (f64.const 360))))))
+    (select (f64.const 0) (local.get $hue) (f64.ge (local.get $hue) (f64.const 360))))
+
+  ;; Resolves the math function [$start, $end) of a colour function's
+  ;; channel in the length engine (lengths.watpart $lengthResolveChannel),
+  ;; with the channel keywords $names ($count of them, their numbers
+  ;; $values) of a relative colour, none (0) for an absolute colour.
+  ;; Returns the type (0 one the channel does not take, 1 a number, 2 a
+  ;; percentage, 3 a hue's angle) with the value in $colorChannelMathValue
+  ;; (degrees for an angle, percent units for a percentage). NaN is zero
+  ;; (CSS Values 4 §10.9), and an infinite hue normalizes to zero degrees
+  ;; (CSS Color 4 §4.3); another infinity stays for its channel to clamp.
+  (global $colorChannelMathValue (mut f64) (f64.const 0))
+  (func $colorChannelMath
+    (param $start i32) (param $end i32) (param $hue i32) (param $names i32) (param $count i32) (param $values i32) (result i32)
+    (local $type i32) (local $value f64)
+    (global.set $lengthChannelNames (local.get $names))
+    (global.set $lengthChannelCount (local.get $count))
+    (global.set $lengthChannelValues (local.get $values))
+    (local.set $type (call $lengthResolveChannel (local.get $start) (i32.sub (local.get $end) (local.get $start)) (local.get $hue)))
+    (global.set $lengthChannelNames (i32.const 0))
+    (global.set $lengthChannelCount (i32.const 0))
+    (global.set $lengthChannelValues (i32.const 0))
+    (local.set $value (select (global.get $lengthPercentage) (global.get $lengthPixels) (i32.eq (local.get $type) (i32.const 2))))
+    (if (f64.ne (local.get $value) (local.get $value)) (then (local.set $value (f64.const 0))))
+    (if (i32.and (local.get $hue) (f64.eq (f64.abs (local.get $value)) (f64.const inf))) (then (local.set $value (f64.const 0))))
+    (global.set $colorChannelMathValue (local.get $value))
+    (local.get $type))
+
+  ;; Resolves the channel argument [$start, $end) of a function kind:
+  ;; channel 0 to 2, or 3 for alpha. $names (with $count names) are the
+  ;; channel keywords, $values their numbers (f64 by name index) and $mask
+  ;; their missing ones (bit $firstBit + index). A bare keyword keeps its
+  ;; missing state; in a math function a missing value is zero (CSS Color
+  ;; 5 §4.1). Publishes $colorRelativeValue in the operand's units (alpha
+  ;; as it is) and $colorRelativeMissing; returns 0 for an argument the
+  ;; channel does not take.
+  (func $colorRelativeChannel
+    (param $start i32) (param $end i32) (param $kind i32) (param $channel i32)
+    (param $names i32) (param $count i32) (param $values i32) (param $mask i32) (param $firstBit i32) (result i32)
+    (local $index i32) (local $value f64) (local $hue i32) (local $type i32)
+    (global.set $colorRelativeMissing (i32.const 0))
+    (global.set $colorRelativeValue (f64.const 0))
+    (if (call $stringsEqual (local.get $start) (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03605d58) (i32.const 4))
+      (then
+        (global.set $colorRelativeMissing (i32.const 1))
+        (return (i32.const 1))))
+    (local.set $hue (i32.eq (local.get $channel) (call $colorRelativeHue (local.get $kind))))
+    (local.set $index (call $fieldMatchIndex (local.get $names) (local.get $count)
+      (local.get $start) (i32.sub (local.get $end) (local.get $start)) (i32.const 0)))
+    (block $resolved
+      (if (i32.ge_s (local.get $index) (i32.const 0))
+        (then
+          (local.set $value (f64.load (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3)))))
+          (global.set $colorRelativeMissing
+            (i32.and (i32.shr_u (local.get $mask) (i32.add (local.get $firstBit) (local.get $index))) (i32.const 1)))
+          (br $resolved)))
+      (local.set $type (call $colorChannelMath (local.get $start) (local.get $end) (local.get $hue)
+        (local.get $names) (local.get $count) (local.get $values)))
+      (if (i32.eqz (local.get $type)) (then (return (i32.const 0))))
+      ;; A number, or a hue's angle in degrees.
+      (local.set $value (global.get $colorChannelMathValue))
+      ;; A percentage, which a hue does not take.
+      (if (i32.eq (local.get $type) (i32.const 2))
+        (then
+          (local.set $value (f64.div (local.get $value) (f64.const 100)))
+          (if (i32.ne (local.get $channel) (i32.const 3))
+            (then (local.set $value (f64.mul (local.get $value) (call $colorRelativeReference (local.get $kind) (local.get $channel))))))))
+      ;; An infinity is the largest finite value of the stored
+      ;; single-precision component (CSS Values 4 §10.9.2).
+      (local.set $value (f64.min (f64.const 0x1.fffffep+127) (f64.max (f64.const -0x1.fffffep+127) (local.get $value)))))
+    (if (i32.ne (local.get $channel) (i32.const 3))
+      (then (local.set $value (f64.div (local.get $value) (call $colorRelativeScale (local.get $kind) (local.get $channel))))))
+    (global.set $colorRelativeValue (local.get $value))
+    (i32.const 1))
+
+  ;; Parses the lowercase trimmed value in the kernel input buffer as a
+  ;; relative color: the status of $colorParseValue, or -1 when the value
+  ;; is no relative color. An origin of currentcolor takes the current
+  ;; color. The result keeps its lightness and chroma in range, its hue in
+  ;; [0, 360) and its alpha in [0, 1], as its own function stores them
+  ;; ($mix_store); the other components are not clamped (CSS Color 5
+  ;; §4.1).
+  (func $colorRelative (param $length i32) (result i32)
+    (local $text i32) (local $scan i32) (local $kind i32) (local $space i32) (local $tokens i32)
+    (local $hasAlpha i32) (local $origin i32) (local $converted i32) (local $values i32)
+    (local $names i32) (local $count i32) (local $index i32) (local $status i32) (local $mask i32)
+    (local $resultMask i32) (local $hue i32) (local $components i32) (local $alpha f64) (local $firstBit i32)
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (call $INPUT) (local.get $length))
+    (local.set $scan (call $colorRelativeScan (local.get $text) (local.get $length)))
+    (if (i32.eqz (local.get $scan)) (then (return (i32.const -1))))
+    (if (i32.lt_s (local.get $scan) (i32.const 0)) (then (return (i32.const 2))))
+    (local.set $kind (global.get $colorRelativeKind))
+    (local.set $space (global.get $colorRelativeSpace))
+    (local.set $tokens (global.get $colorRelativeTokens))
+    (local.set $hasAlpha (global.get $colorRelativeHasAlpha))
+    ;; The origin color; parsing it reuses INPUT and the scan globals.
+    (memory.copy (call $INPUT) (global.get $colorRelativeOriginStart)
+      (i32.sub (global.get $colorRelativeOriginEnd) (global.get $colorRelativeOriginStart)))
+    (local.set $status (call $colorParseValue
+      (i32.sub (global.get $colorRelativeOriginEnd) (global.get $colorRelativeOriginStart))))
+    (if (i32.eq (local.get $status) (i32.const 1))
+      (then
+        (call $colorEmitSrgb
+          (global.get $colorCurrentR) (global.get $colorCurrentG)
+          (global.get $colorCurrentB) (global.get $colorCurrentA))
+        (local.set $status (i32.const 0))))
+    (if (local.get $status) (then (return (i32.const 2))))
+    (local.set $origin (call $allocateTransient (i32.mul (global.get $COLOR_MIX_OPERAND_SIZE) (i32.const 2))))
+    (local.set $converted (i32.add (local.get $origin) (global.get $COLOR_MIX_OPERAND_SIZE)))
+    (memory.copy (local.get $origin) (call $colorOperand) (global.get $COLOR_MIX_OPERAND_SIZE))
+    ;; The relative color processing space: alpha()'s is the origin's.
+    (if (i32.eq (local.get $kind) (i32.const 8))
+      (then (local.set $space (i32.load (i32.add (local.get $origin) (global.get $COLOR_MIX_OPERAND_SPACE))))))
+    (if (i32.lt_u (local.get $kind) (i32.const 7))
+      (then (local.set $space (call $colorRelativeKindSpace (local.get $kind)))))
+    (if (i32.eqz (call $color_mix_convert (local.get $origin) (local.get $space) (local.get $converted)))
+      (then (return (i32.const 2))))
+    (local.set $mask (i32.load (i32.add (local.get $converted) (global.get $COLOR_MIX_OPERAND_MISSING))))
+    (local.set $hue (call $colorRelativeHue (local.get $kind)))
+    ;; The channel keywords' numbers: the converted components in the
+    ;; function's units, the hue in [0, 360), then the alpha.
+    (local.set $values (call $allocateTransient (i32.const 32)))
+    (loop $keywords
+      (f64.store (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3)))
+        (f64.mul (f64.load (i32.add (local.get $converted) (i32.shl (local.get $index) (i32.const 3))))
+          (call $colorRelativeScale (local.get $kind) (local.get $index))))
+      (if (i32.eq (local.get $index) (local.get $hue))
+        (then
+          (f64.store (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3)))
+            (call $colorRelativeNormalizeHue (f64.load (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $keywords (i32.lt_u (local.get $index) (i32.const 3))))
+    (f64.store offset=24 (local.get $values)
+      (f64.load (i32.add (local.get $converted) (global.get $COLOR_MIX_OPERAND_ALPHA))))
+    (local.set $names (call $colorRelativeNames (local.get $kind) (local.get $space)))
+    (local.set $count (global.get $colorRelativeNameCount))
+    ;; alpha() names its one keyword at the alpha's number and missing bit.
+    (if (i32.eq (local.get $kind) (i32.const 8))
+      (then
+        (local.set $values (i32.add (local.get $values) (i32.const 24)))
+        (local.set $firstBit (i32.const 3))))
+    ;; The components: alpha() keeps the origin's.
+    (local.set $components (call $allocateTransient (i32.const 24)))
+    (if (i32.eq (local.get $kind) (i32.const 8))
+      (then
+        (memory.copy (local.get $components) (local.get $converted) (i32.const 24))
+        (local.set $resultMask (i32.and (local.get $mask) (i32.const 7))))
+      (else
+        (local.set $index (i32.const 0))
+        (loop $channels
+          (if (i32.eqz (call $colorRelativeChannel
+              (i32.load (i32.add (local.get $tokens) (i32.shl (local.get $index) (i32.const 3))))
+              (i32.load offset=4 (i32.add (local.get $tokens) (i32.shl (local.get $index) (i32.const 3))))
+              (local.get $kind) (local.get $index) (local.get $names) (local.get $count) (local.get $values)
+              (local.get $mask) (i32.const 0)))
+            (then (return (i32.const 2))))
+          (f64.store (i32.add (local.get $components) (i32.shl (local.get $index) (i32.const 3)))
+            (select (call $colorRelativeNormalizeHue (global.get $colorRelativeValue)) (global.get $colorRelativeValue)
+              (i32.eq (local.get $index) (local.get $hue))))
+          (if (global.get $colorRelativeMissing)
+            (then (local.set $resultMask (i32.or (local.get $resultMask) (i32.shl (i32.const 1) (local.get $index))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br_if $channels (i32.lt_u (local.get $index) (i32.const 3))))))
+    ;; The alpha: the origin's when it is omitted.
+    (local.set $alpha (f64.load (i32.add (local.get $converted) (global.get $COLOR_MIX_OPERAND_ALPHA))))
+    (local.set $resultMask
+      (i32.or (local.get $resultMask) (i32.and (local.get $mask) (global.get $COLOR_MIX_MISSING_ALPHA))))
+    (if (local.get $hasAlpha)
+      (then
+        (if (i32.eqz (call $colorRelativeChannel (i32.load offset=24 (local.get $tokens)) (i32.load offset=28 (local.get $tokens))
+            (local.get $kind) (i32.const 3) (local.get $names) (local.get $count) (local.get $values)
+            (local.get $mask) (local.get $firstBit)))
+          (then (return (i32.const 2))))
+        (local.set $alpha (global.get $colorRelativeValue))
+        (local.set $resultMask
+          (i32.or (i32.and (local.get $resultMask) (i32.const 7))
+            (select (global.get $COLOR_MIX_MISSING_ALPHA) (i32.const 0) (global.get $colorRelativeMissing))))))
+    (call $mix_store (call $colorOperand) (local.get $space)
+      (f64.load (local.get $components)) (f64.load offset=8 (local.get $components)) (f64.load offset=16 (local.get $components))
+      (local.get $alpha) (local.get $resultMask))
+    (drop (call $color_mix_to_srgb (call $colorOperand)))
+    (call $colorEmit
+      (call $load0 (call $VEC)) (call $load1 (call $VEC)) (call $load2 (call $VEC))
+      (f64.load (i32.add (call $colorOperand) (global.get $COLOR_MIX_OPERAND_ALPHA))))
+    (i32.const 0))
+
+  ;; Appends the declared value of the channel argument [$start, $end) to
+  ;; $specifiedPointer (CSS Color 5 §11.3): a keyword and `none` as they
+  ;; are; a number, a percentage, and an angle in degrees; a math function
+  ;; in its simplified form, with the function's channel keywords $names
+  ;; ($count of them) as terms of their own.
+  (func $colorRelativeTokenText (param $start i32) (param $end i32) (param $names i32) (param $count i32)
+    (local $list i32) (local $entry i32) (local $text i32) (local $index i32) (local $function i32)
+    (local.set $index (local.get $start))
+    (block $scanned
+      (loop $bytes
+        (br_if $scanned (i32.ge_u (local.get $index) (local.get $end)))
+        (if (i32.eq (i32.load8_u (local.get $index)) (i32.const 40)) (then (local.set $function (i32.const 1))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (if (local.get $function)
+      (then
+        (global.set $mathChannelNames (local.get $names))
+        (global.set $mathChannelCount (local.get $count))
+        (local.set $text (call $mathRewriteText (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+        (global.set $mathChannelNames (i32.const 0))
+        (global.set $mathChannelCount (i32.const 0))
+        (call $specifiedAppend (local.get $text) (global.get $mathRewriteLength))
+        (return)))
+    (if (i32.eqz (call $mathIsLetter (i32.load8_u (local.get $start))))
+      (then
+        (global.set $mathCursor (local.get $start))
+        (global.set $mathEnd (local.get $end))
+        (local.set $list (call $mathFactor))
+        (if (i32.and (i32.ne (local.get $list) (i32.const 0)) (i32.eq (global.get $mathCursor) (local.get $end)))
+          (then
+            (if (i32.eq (i32.load (local.get $list)) (i32.const 1))
+              (then
+                (local.set $entry (call $mathEntry (local.get $list) (i32.const 0)))
+                (call $specifiedNumber (f64.load offset=16 (local.get $entry)))
+                (if (i32.load (local.get $entry))
+                  (then (call $specifiedAppend (i32.load offset=4 (local.get $entry)) (i32.load offset=8 (local.get $entry)))))
+                (return)))))))
+    (call $specifiedAppend (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+
+  ;; The declared value of the valid color [$pointer, $pointer + $length)
+  ;; in $specifiedPointer when it is a relative color (CSS Color 5 §11.3):
+  ;; the canonical function name (rgb for rgba, hsl for hsla), `from`, the
+  ;; origin color's own declared value, the space of color(), then the
+  ;; channel arguments and, when given, the alpha. Returns 0 for a value
+  ;; that is no relative color.
+  (func $colorRelativeSpecified (param $pointer i32) (param $length i32) (result i32)
+    (local $text i32) (local $kind i32) (local $space i32) (local $tokens i32) (local $hasAlpha i32)
+    (local $names i32) (local $count i32) (local $origin i32) (local $originLength i32) (local $index i32)
+    (local.set $text (call $colorLowercaseCopy (local.get $pointer) (local.get $length)))
+    (if (i32.ne (call $colorRelativeScan (local.get $text) (global.get $colorLowercaseLength)) (i32.const 1))
+      (then (return (i32.const 0))))
+    (local.set $kind (global.get $colorRelativeKind))
+    (local.set $space (global.get $colorRelativeSpace))
+    (local.set $tokens (global.get $colorRelativeTokens))
+    (local.set $hasAlpha (global.get $colorRelativeHasAlpha))
+    (local.set $names (call $colorRelativeNames (local.get $kind) (local.get $space)))
+    (local.set $count (global.get $colorRelativeNameCount))
+    (local.set $origin (call $colorNestedSpecified (global.get $colorRelativeOriginStart)
+      (i32.sub (global.get $colorRelativeOriginEnd) (global.get $colorRelativeOriginStart))))
+    (local.set $originLength (global.get $specifiedColorLength))
+    (call $specifiedStart (i32.add (local.get $length) (local.get $originLength)))
+    (call $specifiedAppend
+      (call $mathTableName (i32.const 0x03604400) (i32.load8_u (i32.add (i32.const 0x036044e8) (local.get $kind))))
+      (global.get $mathNameLength))
+    (call $specifiedAppend (i32.const 0x036044a8) (i32.const 6))
+    (call $specifiedAppend (local.get $origin) (local.get $originLength))
+    (if (i32.eq (local.get $kind) (i32.const 7))
+      (then
+        (call $specifiedByte (i32.const 32))
+        (call $specifiedAppend (call $colorSpaceName (local.get $space)) (global.get $colorSpaceNameLength))))
+    (if (i32.ne (local.get $kind) (i32.const 8))
+      (then
+        (loop $channels
+          (call $specifiedByte (i32.const 32))
+          (call $colorRelativeTokenText
+            (i32.load (i32.add (local.get $tokens) (i32.shl (local.get $index) (i32.const 3))))
+            (i32.load offset=4 (i32.add (local.get $tokens) (i32.shl (local.get $index) (i32.const 3))))
+            (local.get $names) (local.get $count))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br_if $channels (i32.lt_u (local.get $index) (i32.const 3))))))
+    (if (local.get $hasAlpha)
+      (then
+        (call $specifiedAppend (i32.const 0x03605d70) (i32.const 3))
+        (call $colorRelativeTokenText (i32.load offset=24 (local.get $tokens)) (i32.load offset=28 (local.get $tokens))
+          (local.get $names) (local.get $count))))
+    (call $specifiedByte (i32.const 41))
+    (i32.const 1))
+
+  ;; Whether the value [$pointer, $pointer + $length) without var() is one
+  ;; color-mix() or one relative color (valid or not), whose math
+  ;; functions the color parser resolves.
+  (func $colorRelativeOrMix (param $pointer i32) (param $length i32) (result i32)
+    (local $text i32)
+    (if (call $specifiedSubstituted (local.get $pointer) (local.get $length)) (then (return (i32.const 0))))
+    (if (call $colorIsMix (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))
+    (local.set $text (call $colorLowercaseCopy (local.get $pointer) (local.get $length)))
+    (i32.ne (call $colorRelativeScan (local.get $text) (global.get $colorLowercaseLength)) (i32.const 0)))
+
+  ;; The stored color-mix() or relative color [$text, $text + $length) as
+  ;; CSSOM reads it (CSS Color 5 §11.1 to §11.3): its declared value again,
+  ;; with the numbers of its math functions at six significant digits, as
+  ;; $mathReadText writes those of other values (a math function of channel
+  ;; keywords needs the color's own grammar); a value that is no valid
+  ;; color as it is. Nested colors read as stored, as specified. A
+  ;; transient copy; the length is in $specifiedColorLength.
+  (func $colorReadText (param $text i32) (param $length i32) (result i32)
+    (local $copy i32) (local $sixDigits i32)
+    (global.set $specifiedColorLength (local.get $length))
+    (if (i32.eqz (call $colorSupportsValue (local.get $text) (local.get $length))) (then (return (local.get $text))))
+    (local.set $sixDigits (global.get $mathSixDigits))
+    (global.set $mathSixDigits (i32.const 1))
+    (local.set $copy (call $specifiedColorCopy (local.get $text) (local.get $length)))
+    (global.set $mathSixDigits (local.get $sixDigits))
+    (local.get $copy))
+
+  ;; The stored color function [$text, $text + $length) with a math
+  ;; function in a channel as CSSOM reads it (CSS Color 4 §15): as
+  ;; specified ($colorNestedSpecified), its math functions simplified at six
+  ;; significant digits and its literal channels canonical. 0 for another
+  ;; value: no math function, no color function, or no valid color.
+  (func $colorMathReadText (param $text i32) (param $length i32) (result i32)
+    (local $copy i32) (local $sixDigits i32) (local $start i32) (local $byte i32) (local $index i32)
+    (if (i32.eqz (i32.or (call $specifiedContains (local.get $text) (local.get $length) (i32.const 0x036ac00d) (i32.const 5))
+          (call $specifiedMathFunction (local.get $text) (local.get $length))))
+      (then (return (i32.const 0))))
+    (if (call $specifiedSubstituted (local.get $text) (local.get $length)) (then (return (i32.const 0))))
+    ;; A value that starts with a color function's letters and an open
+    ;; parenthesis; another value (calc(), a keyword list) is no color.
+    (local.set $start (call $selectorTrimStart (local.get $text) (i32.const 0) (local.get $length)))
+    (block $named (loop $letters
+      (br_if $named (i32.ge_u (local.get $start) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $start))))
+      (br_if $named (i32.eqz (call $mathIsLetter (local.get $byte))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $letters)))
+    (if (i32.ge_u (local.get $start) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $text) (local.get $start))) (i32.const 40)) (then (return (i32.const 0))))
+    (local.set $index (call $fieldMatchIndex (i32.const 0x03604400) (i32.const 10) (local.get $text)
+      (local.get $start) (i32.const 0)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
+    ;; rgb(), rgba(), hsl(), hsla() and hwb() (kinds 0 to 2) whose math
+    ;; the parser can evaluate read as the color they compute
+    ;; ($colorLegacyMathText): rgb(calc(infinity), 0, 0) is rgb(255, 0, 0).
+    (if (i32.and (i32.le_u (i32.load8_u (i32.add (i32.const 0x036044d8) (local.get $index))) (i32.const 2))
+          (call $colorMathEager (local.get $text) (local.get $length)))
+      (then (return (call $colorLegacyMathText (local.get $text) (local.get $length)))))
+    (local.set $sixDigits (global.get $mathSixDigits))
+    (global.set $mathSixDigits (i32.const 1))
+    (global.set $colorChannelsCanonical (i32.const 1))
+    ;; The written text: its constants (NaN, infinity) keep their case.
+    (local.set $copy (call $colorAsSpecified (local.get $text) (local.get $length)
+      (i32.load8_u (i32.add (i32.const 0x036044d8) (local.get $index)))))
+    (global.set $colorChannelsCanonical (i32.const 0))
+    (global.set $mathSixDigits (local.get $sixDigits))
+    (local.get $copy))
+  ;; Set while $colorMathReadText reads a color function: its literal
+  ;; channels take their canonical numbers ($colorAsSpecifiedChannel). A
+  ;; nested color reads as written (CSS Color 5 §11.2).
+  (global $colorChannelsCanonical (mut i32) (i32.const 0))
+
+  ;; Whether every math function in [$text, $text + $length) evaluates
+  ;; when the value parses (WPT color-valid-rgb.html: font-relative units
+  ;; are not yet known at parse time): no dimension but an angle (deg,
+  ;; rad, grad, turn) and none of the functions of the element
+  ;; (sibling-index(), sibling-count(), random(), progress()).
+  (func $colorMathEager (param $text i32) (param $length i32) (result i32)
+    (local $index i32) (local $byte i32) (local $start i32) (local $afterNumber i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $index))))
+      (if (i32.eqz (call $mathIsLetter (local.get $byte)))
+        (then
+          (local.set $afterNumber (i32.or
+            (i32.lt_u (i32.sub (local.get $byte) (i32.const 48)) (i32.const 10))
+            (i32.eq (local.get $byte) (i32.const 46))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $bytes)))
+      (local.set $start (local.get $index))
+      (block $name (loop $letters
+        (br_if $name (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $index))))
+        (br_if $name (i32.eqz (i32.or (call $mathIsLetter (local.get $byte)) (i32.eq (local.get $byte) (i32.const 45)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $letters)))
+      (if (local.get $afterNumber)
+        (then
+          ;; A unit, or the exponent of a number (1e3, 2E-1).
+          (if (i32.eqz (i32.and (i32.eq (i32.or (i32.load8_u (i32.add (local.get $text) (local.get $start))) (i32.const 32)) (i32.const 101))
+                (i32.eq (local.get $index) (i32.add (local.get $start) (i32.const 1)))))
+            (then
+              (if (i32.lt_s (call $fieldMatchIndex (i32.const 0x036e7d10) (i32.const 4)
+                    (i32.add (local.get $text) (local.get $start)) (i32.sub (local.get $index) (local.get $start)) (i32.const 1))
+                  (i32.const 0))
+                (then (return (i32.const 0)))))))
+        (else
+          (if (i32.ge_s (call $fieldMatchIndex (i32.const 0x036e7d30) (i32.const 4)
+                (i32.add (local.get $text) (local.get $start)) (i32.sub (local.get $index) (local.get $start)) (i32.const 1))
+              (i32.const 0))
+            (then (return (i32.const 0))))))
+      (local.set $afterNumber (i32.const 0))
+      (br $bytes)))
+    (i32.const 1))
+  (data (i32.const 0x036e7d10) "\03deg\03rad\04grad\04turn")
+  (data (i32.const 0x036e7d30) "\0dsibling-index\0dsibling-count\06random\08progress")
+
+  ;; A legacy color function whose math evaluates as the parser reads it,
+  ;; as $specifiedColor serializes a color without math (CSS Color 4
+  ;; §15.2): rgb() or rgba() of its 8-bit channels. A transient copy with
+  ;; its length in $specifiedColorLength, or 0 for no valid color. The
+  ;; specified buffer stays as it was.
+  (func $colorLegacyMathText (param $text i32) (param $length i32) (result i32)
+    (local $savedPointer i32) (local $savedLength i32) (local $savedCapacity i32) (local $copy i32)
+    (local.set $savedPointer (global.get $specifiedPointer))
+    (local.set $savedLength (global.get $specifiedLength))
+    (local.set $savedCapacity (global.get $specifiedCapacity))
+    (if (call $specifiedColor (local.get $text) (local.get $length))
+      (then
+        (global.set $specifiedColorLength (global.get $specifiedLength))
+        (local.set $copy (call $allocateTransient (i32.add (global.get $specifiedLength) (i32.const 1))))
+        (memory.copy (local.get $copy) (global.get $specifiedPointer) (global.get $specifiedLength))))
+    (global.set $specifiedPointer (local.get $savedPointer))
+    (global.set $specifiedLength (local.get $savedLength))
+    (global.set $specifiedCapacity (local.get $savedCapacity))
+    (local.get $copy))
+
+  ;; The declared value of a color nested in another color function (a
+  ;; color-mix() stop, a relative color's origin) as a transient copy with
+  ;; its length in $specifiedColorLength. rgb(), rgba(), hsl(), hsla(),
+  ;; hwb(), lab(), lch(), oklab(), oklch() and color() serialize as
+  ;; specified (CSS Color 5 §11.2, $colorAsSpecified); a keyword, a hex
+  ;; color, a color-mix() and a relative color have their own declared
+  ;; value. The stored value keeps every digit, so the computed value
+  ;; computes from the nested color as specified.
+  (func $colorNestedSpecified (param $pointer i32) (param $length i32) (result i32)
+    (local $text i32) (local $textLength i32) (local $open i32) (local $index i32) (local $copy i32)
+    (local.set $text (call $colorLowercaseCopy (local.get $pointer) (local.get $length)))
+    (local.set $textLength (global.get $colorLowercaseLength))
+    (block $function
+      (br_if $function (call $colorRelativeScan (local.get $text) (local.get $textLength)))
+      (local.set $open (local.get $text))
+      (block $named
+        (loop $name
+          (br_if $named (i32.ge_u (local.get $open) (i32.add (local.get $text) (local.get $textLength))))
+          (br_if $named (i32.eqz (call $mathIsLetter (i32.load8_u (local.get $open)))))
+          (local.set $open (i32.add (local.get $open) (i32.const 1)))
+          (br $name)))
+      (br_if $function (i32.ge_u (local.get $open) (i32.add (local.get $text) (local.get $textLength))))
+      (br_if $function (i32.ne (i32.load8_u (local.get $open)) (i32.const 40)))
+      (local.set $index (call $fieldMatchIndex (i32.const 0x03604400) (i32.const 10)
+        (local.get $text) (i32.sub (local.get $open) (local.get $text)) (i32.const 0)))
+      (br_if $function (i32.lt_s (local.get $index) (i32.const 0)))
+      (local.set $copy (call $colorAsSpecified (local.get $text) (local.get $textLength)
+        (i32.load8_u (i32.add (i32.const 0x036044d8) (local.get $index)))))
+      (if (local.get $copy) (then (return (local.get $copy)))))
+    (call $specifiedColorCopy (local.get $pointer) (local.get $length)))
+
+  ;; The lowercase rgb(), rgba(), hsl(), hsla(), hwb(), lab(), lch(),
+  ;; oklab(), oklch() or color() [$text, $text + $length) of function kind
+  ;; $kind, modern or legacy, as specified (CSS Color 5 §11.2): the
+  ;; canonical function, for color() its canonical space (xyz-d65 for xyz),
+  ;; the components separated by spaces, the alpha after " / " when given.
+  ;; A transient copy with its length in $specifiedColorLength, or 0 for a
+  ;; color() of a space without a canonical name. The specified buffer
+  ;; stays as it was.
+  (func $colorAsSpecified (param $text i32) (param $length i32) (param $kind i32) (result i32)
+    (local $savedPointer i32) (local $savedLength i32) (local $savedCapacity i32) (local $copy i32)
+    (local $cursor i32) (local $end i32) (local $tokenEnd i32) (local $count i32) (local $byte i32)
+    (local $space i32)
+    (local.set $end (i32.sub (i32.add (local.get $text) (local.get $length)) (i32.const 1)))
+    (local.set $cursor (local.get $text))
+    (block $open (loop $name
+      (br_if $open (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 40)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $name)))
+    (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+    (local.set $space (i32.const -1))
+    (if (i32.eq (local.get $kind) (i32.const 7))
+      (then
+        (local.set $cursor (call $colorTrimStart (local.get $cursor) (local.get $end)))
+        (local.set $space (call $colorMixSpace (local.get $cursor) (local.get $end)))
+        (if (i32.lt_s (local.get $space) (i32.const 0)) (then (return (i32.const 0))))
+        (local.set $cursor (call $colorTokenEnd (local.get $cursor) (local.get $end)))))
+    (local.set $savedPointer (global.get $specifiedPointer))
+    (local.set $savedLength (global.get $specifiedLength))
+    (local.set $savedCapacity (global.get $specifiedCapacity))
+    (call $specifiedStart (i32.add (local.get $length) (i32.const 16)))
+    (call $specifiedAppend
+      (call $mathTableName (i32.const 0x03604400) (i32.load8_u (i32.add (i32.const 0x036044e8) (local.get $kind))))
+      (global.get $mathNameLength))
+    (call $specifiedByte (i32.const 40))
+    (if (i32.ge_s (local.get $space) (i32.const 0))
+      (then
+        (call $specifiedAppend (call $colorSpaceName (local.get $space)) (global.get $colorSpaceNameLength))
+        (call $specifiedByte (i32.const 32))))
+    ;; Components separated by white space or commas; the alpha after a
+    ;; slash, or the fourth of the legacy syntax.
+    (block $done
+      (loop $tokens
+        (block $separated
+          (loop $separators
+            (br_if $separated (i32.ge_u (local.get $cursor) (local.get $end)))
+            (local.set $byte (i32.load8_u (local.get $cursor)))
+            (br_if $separated (i32.eqz (i32.or (call $selectorWhitespace (local.get $byte))
+              (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 47))))))
+            (if (i32.eq (local.get $byte) (i32.const 47)) (then (local.set $count (i32.const 3))))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+            (br $separators)))
+        (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $tokenEnd (call $colorTokenEnd (local.get $cursor) (local.get $end)))
+        (br_if $done (i32.le_u (local.get $tokenEnd) (local.get $cursor)))
+        (if (local.get $count)
+          (then
+            (if (i32.eq (local.get $count) (i32.const 3))
+              (then (call $specifiedAppend (i32.const 0x03605d70) (i32.const 3)))
+              (else (call $specifiedByte (i32.const 32))))))
+        (if (global.get $colorChannelsCanonical)
+          (then (call $colorAsSpecifiedChannel (local.get $cursor) (local.get $tokenEnd) (local.get $kind) (local.get $count)))
+          (else (call $colorRelativeTokenText (local.get $cursor) (local.get $tokenEnd) (i32.const 0) (i32.const 0))))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (local.set $cursor (local.get $tokenEnd))
+        (br $tokens)))
+    (call $specifiedByte (i32.const 41))
+    (global.set $specifiedColorLength (global.get $specifiedLength))
+    (local.set $copy (call $allocateTransient (i32.add (global.get $specifiedLength) (i32.const 1))))
+    (memory.copy (local.get $copy) (global.get $specifiedPointer) (global.get $specifiedLength))
+    (global.set $specifiedPointer (local.get $savedPointer))
+    (global.set $specifiedLength (local.get $savedLength))
+    (global.set $specifiedCapacity (local.get $savedCapacity))
+    (local.get $copy))
+
+  ;; Appends channel $channel (3 for the alpha) of a color of function kind
+  ;; $kind as specified beside a math function in another channel (CSS
+  ;; Color 4 §15; WPT color-valid-rgb, -hsl, -lab, -color-function): a
+  ;; literal percentage becomes the channel's number
+  ;; ($colorRelativeReference; the alpha's 100% is 1), a hue angle its
+  ;; degrees, and a literal lightness, chroma, saturation and alpha clamp to
+  ;; their ranges, as they do without a math function beside them. A math
+  ;; function and a keyword take $colorRelativeTokenText.
+  (func $colorAsSpecifiedChannel (param $start i32) (param $end i32) (param $kind i32) (param $channel i32)
+    (local $index i32) (local $list i32) (local $entry i32) (local $value f64) (local $percent i32)
+    (local $reference f64) (local $hue i32) (local $unit i32) (local $unitLength i32)
+    (block $literal
+      (br_if $literal (i32.gt_u (local.get $kind) (i32.const 7)))
+      (br_if $literal (call $mathIsLetter (i32.load8_u (local.get $start))))
+      (local.set $index (local.get $start))
+      (block $scanned (loop $bytes
+        (br_if $scanned (i32.ge_u (local.get $index) (local.get $end)))
+        (br_if $literal (i32.eq (i32.load8_u (local.get $index)) (i32.const 40)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+      (global.set $mathCursor (local.get $start))
+      (global.set $mathEnd (local.get $end))
+      (local.set $list (call $mathFactor))
+      (br_if $literal (i32.or (i32.eqz (local.get $list)) (i32.ne (global.get $mathCursor) (local.get $end))))
+      (br_if $literal (i32.ne (i32.load (local.get $list)) (i32.const 1)))
+      (local.set $entry (call $mathEntry (local.get $list) (i32.const 0)))
+      (local.set $value (f64.load offset=16 (local.get $entry)))
+      (local.set $hue (i32.and (i32.ne (local.get $channel) (i32.const 3))
+        (i32.eq (local.get $channel) (call $colorRelativeHue (local.get $kind)))))
+      (if (i32.load (local.get $entry))
+        (then
+          (local.set $unit (i32.load offset=4 (local.get $entry)))
+          (local.set $unitLength (i32.load offset=8 (local.get $entry)))
+          (if (local.get $hue)
+            (then
+              ;; A hue angle in degrees (CSS Values 4 §7.1).
+              (if (call $selectorStringEqual (local.get $unit) (local.get $unitLength) (i32.const 0x036e7d00) (i32.const 3) (i32.const 1))
+                (then (nop))
+                (else (if (call $selectorStringEqual (local.get $unit) (local.get $unitLength) (i32.const 0x036e7d03) (i32.const 3) (i32.const 1))
+                  (then (local.set $value (f64.div (f64.mul (local.get $value) (f64.const 180)) (f64.const 3.141592653589793))))
+                  (else (if (call $selectorStringEqual (local.get $unit) (local.get $unitLength) (i32.const 0x036e7d06) (i32.const 4) (i32.const 1))
+                    (then (local.set $value (f64.mul (local.get $value) (f64.const 0.9))))
+                    (else (if (call $selectorStringEqual (local.get $unit) (local.get $unitLength) (i32.const 0x036e7d0a) (i32.const 4) (i32.const 1))
+                      (then (local.set $value (f64.mul (local.get $value) (f64.const 360))))
+                      (else (br $literal))))))))))
+            (else
+              (br_if $literal (i32.or (i32.ne (local.get $unitLength) (i32.const 1))
+                (i32.ne (i32.load8_u (local.get $unit)) (i32.const 37))))
+              (local.set $percent (i32.const 1))))))
+      (local.set $reference
+        (select (f64.const 1) (call $colorRelativeReference (local.get $kind) (local.get $channel)) (i32.eq (local.get $channel) (i32.const 3))))
+      (if (local.get $percent) (then (local.set $value (f64.div (f64.mul (local.get $value) (local.get $reference)) (f64.const 100)))))
+      ;; The alpha, the channels of rgb() and the lightness of lab(),
+      ;; lch(), oklab() and oklch() clamp to [0, their 100%] (rgb(... 400
+      ;; -400) reads 255 0); the chroma of lch() and oklch() and the
+      ;; saturation of hsl() to at least 0.
+      (if (i32.or (i32.or (i32.eq (local.get $channel) (i32.const 3)) (i32.eqz (local.get $kind)))
+            (i32.and (i32.eqz (local.get $channel)) (i32.and (i32.ge_u (local.get $kind) (i32.const 3)) (i32.le_u (local.get $kind) (i32.const 6)))))
+        (then (local.set $value (f64.min (f64.max (local.get $value) (f64.const 0)) (local.get $reference)))))
+      (if (i32.and (i32.eq (local.get $channel) (i32.const 1))
+            (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.or (i32.eq (local.get $kind) (i32.const 4)) (i32.eq (local.get $kind) (i32.const 6)))))
+        (then (local.set $value (f64.max (local.get $value) (f64.const 0)))))
+      (call $specifiedNumber (local.get $value))
+      (return))
+    (call $colorRelativeTokenText (local.get $start) (local.get $end) (i32.const 0) (i32.const 0)))
+  (data (i32.const 0x036e7d00) "degradgradturn")
+
+  ;; The function names: rgb rgba hsl hsla hwb lab lch oklab oklch color
+  ;; alpha; their kinds; the index of each kind's canonical name.
+  (data (i32.const 0x03604400) "\03rgb\04rgba\03hsl\04hsla\03hwb\03lab\03lch\05oklab\05oklch\05color\05alpha")
+  (data (i32.const 0x036044d8) "\00\00\01\01\02\03\04\05\06\07\08")
+  (data (i32.const 0x036044e8) "\00\02\04\05\06\07\08\09\0a")
+  ;; Channel keywords, alpha last; alpha() names the `alpha` of the rgb
+  ;; table (0x03604446).
+  (data (i32.const 0x03604440) "\01r\01g\01b\05alpha")
+  (data (i32.const 0x03604450) "\01h\01s\01l\05alpha")
+  (data (i32.const 0x03604460) "\01h\01w\01b\05alpha")
+  (data (i32.const 0x03604470) "\01l\01a\01b\05alpha")
+  (data (i32.const 0x03604480) "\01l\01c\01h\05alpha")
+  (data (i32.const 0x03604490) "\01x\01y\01z\05alpha")
+  (data (i32.const 0x036044a0) "from")
+  (data (i32.const 0x036044a8) "(from ")

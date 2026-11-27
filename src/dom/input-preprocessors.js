@@ -560,8 +560,11 @@ export function selectPreprocessor(registry, inputURL, explicitName) {
   );
 }
 
+// A window object for code that binds the page's globals itself (an
+// injected realm). It starts with the realm's Date, so that a document on
+// an injected clock gives it the page's Date (installPageClock).
 export function createInputWindow(document) {
-  return installComponentGlobals({}, document);
+  return installComponentGlobals({ Date: globalThis.Date }, document);
 }
 
 export function createModuleExecutor(document, window, signal) {

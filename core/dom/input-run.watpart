@@ -1,0 +1,1580 @@
+  ;; The executing input continuation (plans/dom/PLAN-native-host-input.md,
+  ;; slice 4). A run (kind 81) drives one input batch (kind 51) and the
+  ;; activations (kind 53) that its actions start, and executes in the core
+  ;; every action that is not an event, a host effect or a record hook. The
+  ;; host reads notifications with input_run_next and answers each with
+  ;; input_run_resume. JavaScript and native hosts share it.
+  ;;
+  ;; Run: batch@40 (i64, 0 for an activation run), scroll owner@48 and
+  ;; Selection@56 (i64, the input state's binding when the run began),
+  ;; activation stack@64 (i64 handles)/count@68/capacity@72, notification
+  ;; queue@76 (88-byte entries)/count@80/index@84/capacity@88, failed@92,
+  ;; effect text@96 (the clipboard text or the hyperlink's URL), cursor
+  ;; done@100.
+  ;;
+  ;; Notification (INPUT_NOTIFICATION_*, the first bytes of a queue entry,
+  ;; published in standard output): kind, code, flags, aux, target and
+  ;; related (u64 handles), a, b, c, d (f64), record (input record index,
+  ;; -1 for none), source, token (u64). The
+  ;; entry's forward flag@80 resumes the action that it executes when the
+  ;; host resumes the entry.
+  ;;
+  ;; Kind 1, event: source 0 an input batch event (code, flags, aux and a
+  ;; to d as input action 1); source 1 an activation event (code: the
+  ;; activation action, 1 blur ... 7 change, 15 submit, 19 beforetoggle,
+  ;; 20 cancel, 25 invalid, 28 reset, 33 and 34 the keydown and keyup of a
+  ;; fill; related as the activation action; flags as for a batch event,
+  ;; INPUT_EVENT_FLAG_*, except beforetoggle and cancel, whose aux and
+  ;; toggle state give their init). The host dispatches it and resumes
+  ;; with 1 when it was canceled. input_event_type names the event of each
+  ;; source and code. A host that runs the tasks of a run itself (a native
+  ;; host) gives the event of each task source 2 (INPUT_SOURCE_TASK) and
+  ;; the TOP_LAYER_TASK_* kind as code. A host without listeners delivers
+  ;; an event where a listener on the document sees it
+  ;; (event_document_target with the composed flag).
+  ;; Kind 2, state change; the core has invalidated the style it affects:
+  ;; 1 hover, 2 active (a: the new state; only when a style rule reads
+  ;; it), 3 focus (a = 1 and related: the focused element, for an ancestor
+  ;; whose :focus-within changed), 4 checked, 5 selected, 6 a text
+  ;; control's value as the user edits it (a: the value changed, b: its
+  ;; selection changed, c: the edit changed the text), 7 a text control's
+  ;; selection set as setSelectionRange does (a = 1 when a select event is
+  ;; due: the selection changed to a range that is not collapsed), 8 the
+  ;; document Selection (target: the node it changed at, or 0; related:
+  ;; the document), 9 scrolling (aux: input action 7 chain, 8 interaction
+  ;; start, 9 interaction end, 10 momentum, 11 scrollbar; a = 1 when it
+  ;; moved or started; target 0 is the viewport), 10 the open attribute of
+  ;; a details element (a = 1 added, 0 removed; the attribute callback
+  ;; records are pending), 13 the result of a validation activation (aux:
+  ;; 1 when it is positive), 14 an edit of the content of the target
+  ;; editing host (its callback records are pending), 15 the autofill state
+  ;; of the target (:autofill).
+  ;; Kind 3, host effect: 1 clipboard text (aux: 0 the text that the
+  ;; clipboard event's listeners supplied, 1 a control's range and 2 the
+  ;; document Selection, with a = the UTF-8 text's address and b its byte
+  ;; length until the next notification, 3 none), 2 form submission
+  ;; (target: the form, related: the submitter or 0), 3 a top layer task,
+  ;; 4 scroll the target into view (block and inline nearest), 5 reset an
+  ;; output element to its default value, 10 follow a hyperlink and 11
+  ;; show a cursor (a and b: the URL or the keyword, as for the clipboard
+  ;; text). INPUT_EFFECT_* below names each code.
+  ;; Kind 4, record hook: 15 record start, 16 record end (target: the
+  ;; record's target), 17 an element that became a pointer target (a host
+  ;; binds its pointer capture to it).
+  (global $INPUT_NOTIFICATION_SIZE i32 (i32.const 80))
+  (global $INPUT_NOTIFICATION_KIND i32 (i32.const 0))
+  (global $INPUT_NOTIFICATION_CODE i32 (i32.const 4))
+  (global $INPUT_NOTIFICATION_FLAGS i32 (i32.const 8))
+  (global $INPUT_NOTIFICATION_AUX i32 (i32.const 12))
+  (global $INPUT_NOTIFICATION_TARGET i32 (i32.const 16))
+  (global $INPUT_NOTIFICATION_RELATED i32 (i32.const 24))
+  (global $INPUT_NOTIFICATION_A i32 (i32.const 32))
+  (global $INPUT_NOTIFICATION_B i32 (i32.const 40))
+  (global $INPUT_NOTIFICATION_C i32 (i32.const 48))
+  (global $INPUT_NOTIFICATION_D i32 (i32.const 56))
+  (global $INPUT_NOTIFICATION_RECORD i32 (i32.const 64))
+  (global $INPUT_NOTIFICATION_SOURCE i32 (i32.const 68))
+  (global $INPUT_NOTIFICATION_TOKEN i32 (i32.const 72))
+  ;; The kinds, sources and codes above and the outcomes of input_run_resume
+  ;; (0 done, 1 the event was canceled, 2 the host failed).
+  (global $INPUT_NOTIFY_EVENT i32 (i32.const 1))
+  (global $INPUT_NOTIFY_STATE i32 (i32.const 2))
+  (global $INPUT_NOTIFY_EFFECT i32 (i32.const 3))
+  (global $INPUT_NOTIFY_RECORD_HOOK i32 (i32.const 4))
+  (global $INPUT_SOURCE_BATCH i32 (i32.const 0))
+  (global $INPUT_SOURCE_ACTIVATION i32 (i32.const 1))
+  ;; The flags of an event notification (UI Events, HTML): it bubbles, it
+  ;; is cancelable, it is composed.
+  (global $INPUT_EVENT_FLAG_BUBBLES i32 (i32.const 1))
+  (global $INPUT_EVENT_FLAG_CANCELABLE i32 (i32.const 2))
+  (global $INPUT_EVENT_FLAG_COMPOSED i32 (i32.const 4))
+  ;; The INPUT_EVENT_FLAG_* of activation event $kind, as HTML and UI
+  ;; Events fire it: blur and focus are composed; focusout, focusin and
+  ;; input bubble and are composed; click bubbles, is cancelable and is
+  ;; composed; change and the keydown and keyup of a fill bubble; submit
+  ;; and reset bubble and are cancelable; invalid is cancelable. Bit $kind
+  ;; of each mask is the flag of $kind.
+  (func $inputActivationEventFlags (param $kind i32) (result i32)
+    (local $bit i64)
+    (local.set $bit (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $kind))))
+    (i32.or
+      (i32.or
+        (select (global.get $INPUT_EVENT_FLAG_BUBBLES) (i32.const 0)
+          (i64.ne (i64.and (local.get $bit) (i64.const 0x6100080f4)) (i64.const 0)))
+        (select (global.get $INPUT_EVENT_FLAG_CANCELABLE) (i32.const 0)
+          (i64.ne (i64.and (local.get $bit) (i64.const 0x12008020)) (i64.const 0))))
+      (select (global.get $INPUT_EVENT_FLAG_COMPOSED) (i32.const 0)
+        (i64.ne (i64.and (local.get $bit) (i64.const 0x7e)) (i64.const 0)))))
+  (global $INPUT_EVENT_BLUR i32 (i32.const 1))
+  (global $INPUT_EVENT_FOCUSOUT i32 (i32.const 2))
+  (global $INPUT_EVENT_FOCUS i32 (i32.const 3))
+  (global $INPUT_EVENT_FOCUSIN i32 (i32.const 4))
+  (global $INPUT_EVENT_CLICK i32 (i32.const 5))
+  (global $INPUT_EVENT_INPUT i32 (i32.const 6))
+  (global $INPUT_EVENT_CHANGE i32 (i32.const 7))
+  (global $INPUT_EVENT_SUBMIT i32 (i32.const 15))
+  (global $INPUT_EVENT_INVALID i32 (i32.const 25))
+  (global $INPUT_EVENT_RESET i32 (i32.const 28))
+  (global $INPUT_EVENT_BEFORETOGGLE i32 (i32.const 19))
+  (global $INPUT_EVENT_CANCEL i32 (i32.const 20))
+  (global $INPUT_STATE_HOVER i32 (i32.const 1))
+  (global $INPUT_STATE_ACTIVE i32 (i32.const 2))
+  (global $INPUT_STATE_FOCUS i32 (i32.const 3))
+  (global $INPUT_STATE_CHECKED i32 (i32.const 4))
+  (global $INPUT_STATE_SELECTED i32 (i32.const 5))
+  (global $INPUT_STATE_VALUE_EDITED i32 (i32.const 6))
+  (global $INPUT_STATE_SELECTION_SET i32 (i32.const 7))
+  (global $INPUT_STATE_DOCUMENT_SELECTION i32 (i32.const 8))
+  (global $INPUT_STATE_SCROLLED i32 (i32.const 9))
+  (global $INPUT_STATE_DETAILS_OPEN i32 (i32.const 10))
+  (global $INPUT_STATE_SELECTION_QUEUED i32 (i32.const 11))
+  ;; The element's top layer state (:modal, the top layer) changed.
+  (global $INPUT_STATE_TOP_LAYER i32 (i32.const 12))
+  ;; The result of a validation activation (aux: 1 when it is positive).
+  (global $INPUT_STATE_VALIDITY i32 (i32.const 13))
+  ;; An edit of editable content changed the DOM below the target, the
+  ;; editing host (editing.watpart): its callback records are pending.
+  (global $INPUT_STATE_CONTENT_EDITED i32 (i32.const 14))
+  ;; A fill started or ended the target's autofill state (:autofill,
+  ;; autofill.watpart).
+  (global $INPUT_STATE_AUTOFILL i32 (i32.const 15))
+  ;; The target's suggestion popup opened, closed or moved its active row
+  ;; (:open, datalist-popup.watpart).
+  (global $INPUT_STATE_OPEN i32 (i32.const 16))
+  ;; The key events of a fill (autofill.watpart): plain events that
+  ;; bubble, as in Chrome.
+  (global $INPUT_EVENT_AUTOFILL_KEYDOWN i32 (i32.const 33))
+  (global $INPUT_EVENT_AUTOFILL_KEYUP i32 (i32.const 34))
+  (global $INPUT_EFFECT_CLIPBOARD i32 (i32.const 1))
+  ;; Construct the entry list of the target form with the related
+  ;; submitter (form_entry_list_begin), and give it to
+  ;; form_submission_entries (form-submission.watpart).
+  (global $INPUT_EFFECT_FORM_ENTRY_LIST i32 (i32.const 2))
+  ;; A top layer task to queue (top_layer_task_claim).
+  (global $INPUT_EFFECT_TOP_LAYER_TASK i32 (i32.const 3))
+  ;; Scroll the target into view with the block and inline alignment
+  ;; nearest (the report of an invalid control, constraint-validation.watpart).
+  (global $INPUT_EFFECT_SCROLL_INTO_VIEW i32 (i32.const 4))
+  ;; Reset an output element to its default value (form reset,
+  ;; constraint-validation.watpart): the host keeps its default value
+  ;; override.
+  (global $INPUT_EFFECT_RESET_OUTPUT i32 (i32.const 5))
+  ;; Queue the task of the target form's planned navigation (a: its token,
+  ;; form_navigation_claim).
+  (global $INPUT_EFFECT_FORM_NAVIGATION i32 (i32.const 6))
+  ;; Run the command of a text field's context menu (field-menu.watpart):
+  ;; target the field, aux 1 undo, 2 redo, 3 cut, 4 copy, 5 paste, 6
+  ;; select all, 7 replace the selection with a suggestion, whose UTF-8
+  ;; text is at a with b bytes until the next notification
+  ;; (src/dom/field-menu.js).
+  (global $INPUT_EFFECT_FIELD_MENU i32 (i32.const 7))
+  ;; Set the width (a) and height (b) of the target in CSS pixels, as a
+  ;; drag of its resize handle sets them (textarea-resize.watpart); NaN
+  ;; keeps an axis.
+  (global $INPUT_EFFECT_RESIZE i32 (i32.const 8))
+  ;; Take a colour into the colour picker's text field (target the well,
+  ;; related the text field, src/dom/eyedropper.js): aux 1 the colour the
+  ;; page shows at (a, b) in the viewport, 2 one the host's screen
+  ;; eyedropper gives.
+  (global $INPUT_EFFECT_EYEDROPPER i32 (i32.const 9))
+  ;; Follow the hyperlink of the target, an a or area element, whose click
+  ;; no listener canceled (HTML "follow the hyperlink"): a and b are the
+  ;; address and byte length of the URL, its href parsed against the
+  ;; document base URL, until the next notification.
+  (global $INPUT_EFFECT_HYPERLINK i32 (i32.const 10))
+  ;; Show the cursor keyword at a and b (address and byte length, valid for
+  ;; the life of the core; input_pointer_cursor) over the document: the
+  ;; cursor at the last positioned pointer or wheel record of a batch
+  ;; changed from the one that the input state's last such record gave.
+  (global $INPUT_EFFECT_CURSOR i32 (i32.const 11))
+  ;; The picker request of a host that draws pickers (picker_host_set). No
+  ;; run gives it: a native host takes the request with picker_host_take
+  ;; after each run and notifies it as this effect, as it notifies the
+  ;; events of the tasks that it runs (INPUT_SOURCE_TASK).
+  (global $INPUT_EFFECT_PICKER_REQUEST i32 (i32.const 12))
+  ;; Read the host's clipboard for the paste key at the target (a: the
+  ;; operation). The host answers with input_run_clipboard_answer: the
+  ;; clipboard's text, which the run of the answer pastes at the target as
+  ;; the host's paste command does (the paste event, then the default), or
+  ;; a refusal, which pastes nothing. The core keeps no clipboard text.
+  (global $INPUT_EFFECT_CLIPBOARD_READ i32 (i32.const 13))
+  ;; The answers of input_run_clipboard_answer.
+  (global $INPUT_CLIPBOARD_READ_REPLY i32 (i32.const 1))
+  (global $INPUT_CLIPBOARD_READ_REFUSE i32 (i32.const 2))
+  ;; The contextmenu event of a secondary press or a menu key
+  ;; (field-menu.watpart): a mouse event.
+  (global $INPUT_EVENT_CONTEXTMENU i32 (i32.const 30))
+  ;; The dblclick of the second click of a run of mouse clicks
+  ;; (input-pointer.watpart phase 34): a mouse event.
+  (global $INPUT_EVENT_DBLCLICK i32 (i32.const 31))
+  ;; The cancel of a file input whose chooser the user dismissed
+  ;; (input-file.watpart), a batch event: an Event that bubbles. The
+  ;; activation's cancel (INPUT_EVENT_CANCEL) is a code of its own list.
+  (global $INPUT_EVENT_BATCH_CANCEL i32 (i32.const 32))
+  (global $INPUT_OUTCOME_DONE i32 (i32.const 0))
+  (global $INPUT_OUTCOME_CANCELED i32 (i32.const 1))
+  (global $INPUT_OUTCOME_FAILED i32 (i32.const 2))
+  (data (i32.const 0x036c3000) "Selection has no range")
+  (data (i32.const 0x036c3040) "the input action needs the Selection input_state_bind binds")
+  (data (i32.const 0x036c3080) "the Selection belongs to another document")
+  (data (i32.const 0x036c30c0) "open")
+
+  ;; The Event init fields of an input batch event (input action 1): the
+  ;; host copies each field that a bit names from the input record, or sets
+  ;; the constant that the bit names. Modifiers: shiftKey, altKey, ctrlKey
+  ;; and metaKey. Pointer: pointerId, pointerType, isPrimary and pressure;
+  ;; POINTER_TYPE_CORE takes the type (input_pointer_type_name) and
+  ;; isPrimary from notification c and d. Wheel: deltaX, deltaY and
+  ;; deltaMode. Key: key, code, location and repeat. Input type: inputType
+  ;; (aux & INPUT_AUX_INPUT_TYPE_MASK, input_type_name) and isComposing (aux
+  ;; bit INPUT_AUX_COMPOSING); INSERTED_TEXT takes data from the record's
+  ;; key, text or value.
+  (global $INPUT_AUX_INPUT_TYPE_MASK i32 (i32.const 255))
+  (global $INPUT_AUX_COMPOSING i32 (i32.const 256))
+  ;; An input event of an edit of editable content (editing.watpart): its
+  ;; data is the inserted text of insertText, insertCompositionText and
+  ;; insertReplacementText only, as in Chrome.
+  (global $INPUT_AUX_CONTENT i32 (i32.const 1024))
+  ;; A text edit (action 12) with aux bit 2048 that the user's undo
+  ;; history records, as a search field's clear (datalist-popup.watpart).
+  (global $INPUT_AUX_EDIT_RECORDED i32 (i32.const 4096))
+  (global $INPUT_EVENT_FIELD_MODIFIERS i32 (i32.const 1))
+  (global $INPUT_EVENT_FIELD_BUTTON i32 (i32.const 2))
+  (global $INPUT_EVENT_FIELD_BUTTON_NONE i32 (i32.const 4))
+  (global $INPUT_EVENT_FIELD_BUTTONS i32 (i32.const 8))
+  (global $INPUT_EVENT_FIELD_BUTTONS_NONE i32 (i32.const 16))
+  (global $INPUT_EVENT_FIELD_BUTTONS_PRIMARY i32 (i32.const 32))
+  (global $INPUT_EVENT_FIELD_CLIENT i32 (i32.const 64))
+  (global $INPUT_EVENT_FIELD_CLIENT_ZERO i32 (i32.const 128))
+  (global $INPUT_EVENT_FIELD_POINTER_ID i32 (i32.const 256))
+  (global $INPUT_EVENT_FIELD_POINTER i32 (i32.const 512))
+  (global $INPUT_EVENT_FIELD_POINTER_TYPE_CORE i32 (i32.const 1024))
+  (global $INPUT_EVENT_FIELD_RELATED_TARGET i32 (i32.const 2048))
+  (global $INPUT_EVENT_FIELD_WHEEL i32 (i32.const 4096))
+  (global $INPUT_EVENT_FIELD_KEY i32 (i32.const 8192))
+  (global $INPUT_EVENT_FIELD_DATA i32 (i32.const 16384))
+  (global $INPUT_EVENT_FIELD_DATA_EMPTY i32 (i32.const 32768))
+  (global $INPUT_EVENT_FIELD_INPUT_TYPE i32 (i32.const 65536))
+  (global $INPUT_EVENT_FIELD_INSERTED_TEXT i32 (i32.const 131072))
+  (global $INPUT_EVENT_FIELD_CLIPBOARD i32 (i32.const 524288))
+  ;; The dataTransfer of an input event of a paste or a drop into editable
+  ;; content: the record's clipboard data.
+  (global $INPUT_EVENT_FIELD_DATA_TRANSFER i32 (i32.const 1048576))
+  ;; The detail of mousedown, mouseup and dblclick: the click count, from
+  ;; notification a.
+  (global $INPUT_EVENT_FIELD_DETAIL i32 (i32.const 2097152))
+  ;; The client point, pressure, pointerType and isPrimary of the pointer's
+  ;; last event, from input_run_pointer_last, in place of the record's.
+  (global $INPUT_EVENT_FIELD_POINTER_LAST i32 (i32.const 4194304))
+  ;; Event codes 1 to 17 are pointer and mouse events (5 to 8, 10, 12 and
+  ;; 14 mouse events without pointer fields; 1 to 8 with a related target),
+  ;; 18 wheel, 19 and 20 key, 21 to 23 composition, 24 and 25 input, 27 to
+  ;; 29 clipboard, 30 contextmenu and 31 dblclick (mouse events). Aux bits: 1 no button,
+  ;; 2 no buttons, 4 the primary
+  ;; button, 8 client at the origin, 16 the core's pointer type, 32 a
+  ;; pointer capture event (pointerId only), 128 the pointer's last event
+  ;; (INPUT_AUX_POINTER_LAST), 512 empty composition data.
+  (func $inputEventFields (export "input_event_fields") (param $code i32) (param $aux i32) (result i32)
+    (local $fields i32) (local $inputType i32)
+    (if (i32.or (i32.le_u (local.get $code) (i32.const 17))
+          (i32.or (i32.eq (local.get $code) (global.get $INPUT_EVENT_CONTEXTMENU)) (i32.eq (local.get $code) (global.get $INPUT_EVENT_DBLCLICK)))) (then
+      (if (i32.and (local.get $aux) (i32.const 32)) (then (return (global.get $INPUT_EVENT_FIELD_POINTER_ID))))
+      (local.set $fields (i32.or (global.get $INPUT_EVENT_FIELD_MODIFIERS)
+        (i32.or (select (global.get $INPUT_EVENT_FIELD_BUTTON_NONE) (global.get $INPUT_EVENT_FIELD_BUTTON) (i32.and (local.get $aux) (i32.const 1)))
+        (i32.or (select (global.get $INPUT_EVENT_FIELD_BUTTONS_NONE)
+                  (select (global.get $INPUT_EVENT_FIELD_BUTTONS_PRIMARY) (global.get $INPUT_EVENT_FIELD_BUTTONS) (i32.and (local.get $aux) (i32.const 4)))
+                  (i32.and (local.get $aux) (i32.const 2)))
+          (select (global.get $INPUT_EVENT_FIELD_CLIENT_ZERO) (global.get $INPUT_EVENT_FIELD_CLIENT) (i32.and (local.get $aux) (i32.const 8)))))))
+      ;; Codes 5 to 8, 10, 12 and 14 (bits of 0x55e0), contextmenu and
+      ;; dblclick are mouse events; mousedown, mouseup and dblclick carry
+      ;; the click count.
+      (if (i32.or (i32.or (i32.eq (local.get $code) (i32.const 10)) (i32.eq (local.get $code) (i32.const 14)))
+            (i32.eq (local.get $code) (global.get $INPUT_EVENT_DBLCLICK)))
+        (then (local.set $fields (i32.or (local.get $fields) (global.get $INPUT_EVENT_FIELD_DETAIL)))))
+      (if (i32.eqz (i32.or (i32.or (i32.eq (local.get $code) (global.get $INPUT_EVENT_CONTEXTMENU)) (i32.eq (local.get $code) (global.get $INPUT_EVENT_DBLCLICK)))
+          (i32.and (i32.shl (i32.const 1) (local.get $code)) (i32.const 0x55e0)))) (then
+        (local.set $fields (i32.or (local.get $fields) (global.get $INPUT_EVENT_FIELD_POINTER)))
+        (if (i32.and (local.get $aux) (i32.const 16)) (then
+          (local.set $fields (i32.or (local.get $fields) (global.get $INPUT_EVENT_FIELD_POINTER_TYPE_CORE)))))))
+      (if (i32.le_u (local.get $code) (i32.const 8)) (then
+        (local.set $fields (i32.or (local.get $fields) (global.get $INPUT_EVENT_FIELD_RELATED_TARGET)))))
+      (if (i32.and (local.get $aux) (global.get $INPUT_AUX_POINTER_LAST)) (then
+        (local.set $fields (i32.or (local.get $fields) (global.get $INPUT_EVENT_FIELD_POINTER_LAST)))))
+      (return (local.get $fields))))
+    (if (i32.eq (local.get $code) (i32.const 18))
+      (then (return (i32.or (global.get $INPUT_EVENT_FIELD_MODIFIERS) (i32.or (global.get $INPUT_EVENT_FIELD_CLIENT) (global.get $INPUT_EVENT_FIELD_WHEEL))))))
+    (if (i32.or (i32.eq (local.get $code) (i32.const 19)) (i32.eq (local.get $code) (i32.const 20)))
+      (then (return (i32.or (global.get $INPUT_EVENT_FIELD_MODIFIERS) (global.get $INPUT_EVENT_FIELD_KEY)))))
+    (if (i32.and (i32.ge_u (local.get $code) (i32.const 21)) (i32.le_u (local.get $code) (i32.const 23)))
+      (then (return (i32.or (global.get $INPUT_EVENT_FIELD_MODIFIERS)
+        (select (global.get $INPUT_EVENT_FIELD_DATA_EMPTY) (global.get $INPUT_EVENT_FIELD_DATA) (i32.and (local.get $aux) (i32.const 512)))))))
+    ;; Input types 4 to 8 give the record's text as data; a line break, a
+    ;; paragraph and the deletes give none, as in Chrome. In editable
+    ;; content only 4 to 6 give data, and a paste or a drop (7, 8) gives
+    ;; its dataTransfer.
+    (if (i32.or (i32.eq (local.get $code) (i32.const 24)) (i32.eq (local.get $code) (i32.const 25))) (then
+      (local.set $inputType (i32.and (local.get $aux) (global.get $INPUT_AUX_INPUT_TYPE_MASK)))
+      (if (i32.and (local.get $aux) (global.get $INPUT_AUX_CONTENT))
+        (then (return (i32.or (global.get $INPUT_EVENT_FIELD_INPUT_TYPE)
+          (select (global.get $INPUT_EVENT_FIELD_INSERTED_TEXT)
+            (select (global.get $INPUT_EVENT_FIELD_DATA_TRANSFER) (i32.const 0)
+              (i32.or (i32.eq (local.get $inputType) (i32.const 7)) (i32.eq (local.get $inputType) (i32.const 8))))
+            (i32.and (i32.ge_u (local.get $inputType) (i32.const 4)) (i32.le_u (local.get $inputType) (i32.const 6))))))))
+      (return (i32.or (global.get $INPUT_EVENT_FIELD_INPUT_TYPE)
+        (select (global.get $INPUT_EVENT_FIELD_INSERTED_TEXT) (i32.const 0)
+          (i32.and (i32.ge_u (local.get $inputType) (i32.const 4)) (i32.le_u (local.get $inputType) (i32.const 8))))))))
+    (if (i32.and (i32.ge_u (local.get $code) (i32.const 27)) (i32.le_u (local.get $code) (i32.const 29)))
+      (then (return (global.get $INPUT_EVENT_FIELD_CLIPBOARD))))
+    (i32.const 0))
+
+  (func $inputRunRequire (param $handle i64) (result i32)
+    (call $continuationRequire (local.get $handle) (i32.const 81)))
+
+  ;; A run over batch $batch (0 for none) with the scroll owner and the
+  ;; Selection that input state $state (0 for none) binds now.
+  (func $inputRunCreate (param $batch i64) (param $state i64) (result i64)
+    (local $handle i64) (local $run i32) (local $entry i32)
+    (local.set $handle (call $continuationCreate (i32.const 81) (i64.const 0) (i32.const 64)))
+    (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
+    (local.set $run (call $inputRunRequire (local.get $handle)))
+    (i64.store offset=40 (local.get $run) (local.get $batch))
+    (local.set $entry (call $continuationFind (local.get $state) (i32.const 50)))
+    (if (local.get $entry) (then
+      (i64.store offset=48 (local.get $run) (i64.load offset=184 (local.get $entry)))
+      (i64.store offset=56 (local.get $run) (i64.load offset=192 (local.get $entry)))))
+    (local.get $handle))
+
+  (func $inputRunPush (param $run i32) (param $activation i64)
+    (local $count i32) (local $capacity i32) (local $grown i32)
+    (local.set $count (i32.load offset=68 (local.get $run)))
+    (if (i32.ge_u (local.get $count) (i32.load offset=72 (local.get $run)))
+      (then
+        (local.set $capacity (i32.add (i32.mul (local.get $count) (i32.const 2)) (i32.const 4)))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 8))))
+        (memory.copy (local.get $grown) (i32.load offset=64 (local.get $run)) (i32.mul (local.get $count) (i32.const 8)))
+        (call $free (i32.load offset=64 (local.get $run)))
+        (i32.store offset=64 (local.get $run) (local.get $grown))
+        (i32.store offset=72 (local.get $run) (local.get $capacity))))
+    (i64.store (i32.add (i32.load offset=64 (local.get $run)) (i32.mul (local.get $count) (i32.const 8))) (local.get $activation))
+    (i32.store offset=68 (local.get $run) (i32.add (local.get $count) (i32.const 1))))
+
+  (func $inputRunTop (param $run i32) (result i64)
+    (if (i32.eqz (i32.load offset=68 (local.get $run))) (then (return (i64.const 0))))
+    (i64.load (i32.add (i32.load offset=64 (local.get $run))
+      (i32.mul (i32.sub (i32.load offset=68 (local.get $run)) (i32.const 1)) (i32.const 8)))))
+
+  ;; Starts a nested activation of $target with $operation on top of the
+  ;; action that asked for it; that action resumes when it completes. Its
+  ;; focus check reads $snapshot (0 for the host operation's). 0 with the
+  ;; error.
+  (func $inputRunActivate (param $run i32) (param $target i64) (param $operation i32) (param $snapshot i64) (result i32)
+    (local $activation i64)
+    (local.set $activation (call $inputActivationBegin (local.get $target) (local.get $operation)))
+    (if (i64.eqz (local.get $activation)) (then (return (i32.const 0))))
+    (call $inputActivationGeometry (local.get $activation) (local.get $snapshot))
+    (call $inputRunPush (local.get $run) (local.get $activation))
+    (i32.const 1))
+  ;; The click activation of a press with click count $detail: the click
+  ;; event carries it (input-activation.watpart $inputActivationClickDetail).
+  (func $inputRunActivateClick (param $run i32) (param $target i64) (param $detail i32) (result i32)
+    (local $activation i64)
+    (local.set $activation (call $inputActivationBegin (local.get $target) (i32.const 3)))
+    (if (i64.eqz (local.get $activation)) (then (return (i32.const 0))))
+    (call $inputActivationClickDetail (local.get $activation) (local.get $detail))
+    (call $inputActivationGeometry (local.get $activation) (i64.const 0))
+    (call $inputRunPush (local.get $run) (local.get $activation))
+    (i32.const 1))
+
+  (func $inputRunAppend (param $run i32) (param $kind i32) (param $code i32) (param $flags i32) (param $aux i32)
+    (param $target i64) (param $related i64) (param $a f64) (param $b f64) (param $c f64) (param $d f64)
+    (param $record i32) (param $source i32) (param $forward i32)
+    (local $count i32) (local $capacity i32) (local $grown i32) (local $entry i32)
+    (local.set $count (i32.load offset=80 (local.get $run)))
+    (if (i32.ge_u (local.get $count) (i32.load offset=88 (local.get $run)))
+      (then
+        (local.set $capacity (i32.add (i32.mul (local.get $count) (i32.const 2)) (i32.const 4)))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 88))))
+        (memory.copy (local.get $grown) (i32.load offset=76 (local.get $run)) (i32.mul (local.get $count) (i32.const 88)))
+        (call $free (i32.load offset=76 (local.get $run)))
+        (i32.store offset=76 (local.get $run) (local.get $grown))
+        (i32.store offset=88 (local.get $run) (local.get $capacity))))
+    (local.set $entry (i32.add (i32.load offset=76 (local.get $run)) (i32.mul (local.get $count) (i32.const 88))))
+    (memory.fill (local.get $entry) (i32.const 0) (i32.const 88))
+    (i32.store (local.get $entry) (local.get $kind)) (i32.store offset=4 (local.get $entry) (local.get $code))
+    (i32.store offset=8 (local.get $entry) (local.get $flags)) (i32.store offset=12 (local.get $entry) (local.get $aux))
+    (i64.store offset=16 (local.get $entry) (local.get $target)) (i64.store offset=24 (local.get $entry) (local.get $related))
+    (f64.store offset=32 (local.get $entry) (local.get $a)) (f64.store offset=40 (local.get $entry) (local.get $b))
+    (f64.store offset=48 (local.get $entry) (local.get $c)) (f64.store offset=56 (local.get $entry) (local.get $d))
+    (i32.store offset=64 (local.get $entry) (local.get $record)) (i32.store offset=68 (local.get $entry) (local.get $source))
+    (i32.store offset=80 (local.get $entry) (local.get $forward))
+    (call $selectionRetainNode (local.get $target) (i32.const 1))
+    (call $selectionRetainNode (local.get $related) (i32.const 1))
+    (i32.store offset=80 (local.get $run) (i32.add (local.get $count) (i32.const 1))))
+
+  ;; A state notification that resumes the action it executes.
+  (func $inputRunState (param $run i32) (param $code i32) (param $aux i32) (param $target i64) (param $related i64)
+    (param $a f64) (param $b f64) (param $c f64) (param $record i32)
+    (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_STATE) (local.get $code) (i32.const 0) (local.get $aux)
+      (local.get $target) (local.get $related) (local.get $a) (local.get $b) (local.get $c) (f64.const 0)
+      (local.get $record) (i32.const 0) (i32.const 1)))
+
+  (func $inputRunQueueClear (param $run i32)
+    (local $index i32) (local $entry i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=80 (local.get $run))))
+      (local.set $entry (i32.add (i32.load offset=76 (local.get $run)) (i32.mul (local.get $index) (i32.const 88))))
+      (call $selectionRetainNode (i64.load offset=16 (local.get $entry)) (i32.const -1))
+      (call $selectionRetainNode (i64.load offset=24 (local.get $entry)) (i32.const -1))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $entries)))
+    (i32.store offset=80 (local.get $run) (i32.const 0))
+    (i32.store offset=84 (local.get $run) (i32.const 0))
+    (call $free (i32.load offset=96 (local.get $run)))
+    (i32.store offset=96 (local.get $run) (i32.const 0)))
+
+  ;; Resumes the action that the run executes: the top activation's, else
+  ;; the batch's. 0 with the error.
+  (func $inputRunSourceResume (param $run i32) (param $outcome i32) (result i32)
+    (local $handle i64) (local $entry i32)
+    (local.set $handle (call $inputRunTop (local.get $run)))
+    (if (i64.ne (local.get $handle) (i64.const 0))
+      (then
+        (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 53)))
+        (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+        (return (call $inputActivationResumeExport (local.get $handle) (i64.load offset=24 (local.get $entry)) (local.get $outcome)))))
+    (local.set $handle (i64.load offset=40 (local.get $run)))
+    (if (i64.eqz (local.get $handle)) (then (return (i32.const 1))))
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 51)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $inputBatchResumeExport (local.get $handle) (i64.load offset=24 (local.get $entry)) (local.get $outcome)))
+
+  ;; Ends the run: each source with a claimed action, the top activation
+  ;; first and the batch last, resumes with outcome 2 (host failure), as a
+  ;; host does when an executor throws. The error, if any, stays.
+  (func $inputRunAbort (param $run i32)
+    (local $kind i32) (local $pointer i32) (local $length i32) (local $a i32) (local $b i32)
+    (local $index i32) (local $handle i64) (local $entry i32)
+    (local.set $kind (global.get $errorKind)) (local.set $pointer (global.get $errorPointer))
+    (local.set $length (global.get $errorLength)) (local.set $a (global.get $errorDetailA)) (local.set $b (global.get $errorDetailB))
+    (i32.store offset=92 (local.get $run) (i32.const 1))
+    (local.set $index (i32.load offset=68 (local.get $run)))
+    (block $done (loop $activations
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $handle (i64.load (i32.add (i32.load offset=64 (local.get $run)) (i32.mul (local.get $index) (i32.const 8)))))
+      (local.set $entry (call $continuationFind (local.get $handle) (i32.const 53)))
+      (if (local.get $entry) (then
+        (if (i64.ne (i64.load offset=24 (local.get $entry)) (i64.const 0)) (then
+          (drop (call $inputActivationResumeExport (local.get $handle) (i64.load offset=24 (local.get $entry)) (global.get $INPUT_OUTCOME_FAILED)))))))
+      (br $activations)))
+    (local.set $handle (i64.load offset=40 (local.get $run)))
+    (local.set $entry (call $continuationFind (local.get $handle) (i32.const 51)))
+    (if (local.get $entry) (then
+      (if (i64.ne (i64.load offset=24 (local.get $entry)) (i64.const 0)) (then
+        (drop (call $inputBatchResumeExport (local.get $handle) (i64.load offset=24 (local.get $entry)) (global.get $INPUT_OUTCOME_FAILED)))))))
+    (call $setError (local.get $kind) (local.get $pointer) (local.get $length) (local.get $a) (local.get $b)))
+
+  ;; The bound Selection's record; 0 with the error when the run has none.
+  (func $inputRunSelectionEntry (param $run i32) (result i32)
+    (if (i64.eqz (i64.load offset=56 (local.get $run)))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x036c3040) (i32.const 59) (i32.const 0) (i32.const 0))
+        (return (i32.const 0))))
+    (call $selectionRequire (i64.load offset=56 (local.get $run))))
+
+  ;; Sets the bound Selection to ($a, $ao, $b, $bo) as setBaseAndExtent
+  ;; does, or removes its range ($a 0). A change notifies the node that it
+  ;; changed at: its new focus, else the focus (or anchor) it had. Returns
+  ;; -1 with the error, else whether it changed.
+  (func $inputRunSelection (param $run i32) (param $a i64) (param $ao f64) (param $b i64) (param $bo f64)
+    (param $record i32) (result i32)
+    (local $entry i32) (local $previous i64) (local $node i64)
+    (local.set $entry (call $inputRunSelectionEntry (local.get $run)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const -1))))
+    (local.set $previous (i64.load offset=56 (local.get $entry)))
+    (if (i64.eqz (local.get $previous)) (then (local.set $previous (i64.load offset=40 (local.get $entry)))))
+    (if (i32.eqz (call $selectionSetExport (i64.load offset=56 (local.get $run))
+        (select (i32.const 6) (i32.const 0) (i64.eqz (local.get $a)))
+        (local.get $a) (local.get $ao) (local.get $b) (local.get $bo)))
+      (then (return (select (i32.const -1) (i32.const 0) (i32.ne (global.get $errorKind) (i32.const 0))))))
+    (local.set $node (i64.load offset=56 (local.get $entry)))
+    (if (i64.eqz (local.get $node)) (then (local.set $node (local.get $previous))))
+    (call $inputRunState (local.get $run) (global.get $INPUT_STATE_DOCUMENT_SELECTION) (i32.const 0) (local.get $node) (i64.load offset=16 (local.get $entry))
+      (f64.const 0) (f64.const 0) (f64.const 0) (local.get $record))
+    (i32.const 1))
+
+  ;; Sets the value of text control $target as the user edits it (HTML
+  ;; "set the value as the user edits"): value $pointer/$length, selection
+  ;; [$start, $end] clamped to it, direction none. A changed value
+  ;; invalidates the element's style. Notifies one value edit. 0 with the
+  ;; error.
+  (func $inputRunEditValue (param $run i32) (param $target i64) (param $pointer i32) (param $length i32)
+    (param $start f64) (param $end f64) (param $textChanged i32) (param $record i32) (param $direction f64) (result i32)
+    (local $index i32) (local $node i32) (local $units f64) (local $nextStart f64) (local $nextEnd f64)
+    (local $valueChanged i32) (local $selectionChanged i32)
+    (local.set $node (call $requireNode (local.get $target)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (local.set $units (f64.convert_i32_u (call $inputUtf16Length (local.get $pointer) (local.get $length))))
+    (local.set $nextStart (call $inputControlClamp (local.get $start) (local.get $units) (f64.const 0)))
+    (local.set $nextEnd (call $inputControlClamp (local.get $end) (local.get $units) (local.get $nextStart)))
+    (local.set $valueChanged (i32.or (i32.eqz (i32.and (i32.load offset=4 (local.get $node)) (i32.const 8)))
+      (i32.eqz (call $stringsEqual (local.get $pointer) (local.get $length)
+        (i32.load offset=100 (local.get $node)) (i32.load offset=104 (local.get $node))))))
+    (local.set $selectionChanged (i32.or
+      (i32.or (i32.ne (call $inputControlSelectionTag (local.get $index) (i32.const 0)) (i32.const 1))
+        (i32.ne (call $inputControlSelectionTag (local.get $index) (i32.const 1)) (i32.const 1)))
+      (i32.or (i32.or (f64.ne (call $inputControlSelectionGet (local.get $index) (i32.const 0)) (local.get $nextStart))
+          (f64.ne (call $inputControlSelectionGet (local.get $index) (i32.const 1)) (local.get $nextEnd)))
+        (f64.ne (call $inputControlDirectionGet (local.get $index)) (local.get $direction)))))
+    ;; The value before the first edit since the last commit stays for the
+    ;; change event of the commit (input-controls.watpart).
+    (if (local.get $valueChanged) (then (call $inputControlEditBegin (local.get $index))))
+    ;; A number input keeps the text as the user typed it; its value is
+    ;; that text sanitized (input-number.watpart).
+    (if (call $inputIsNumber (local.get $index))
+      (then (drop (call $inputControlStore (local.get $index) (local.get $pointer) (local.get $length))))
+      (else (drop (call $inputControlSetValue (local.get $index) (local.get $pointer) (local.get $length)))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (local.get $valueChanged) (then (call $validityValueChangedBy (local.get $index) (i32.const 1))))
+    (call $inputControlSelectionSet (local.get $index) (i32.const 0) (local.get $nextStart))
+    (call $inputControlSelectionSet (local.get $index) (i32.const 1) (local.get $nextEnd))
+    (call $inputControlDirectionSet (local.get $index) (local.get $direction))
+    ;; The edit reveals the selection (text-control-scroll.watpart, T3).
+    (call $textRevealRequest (local.get $index) (global.get $TEXT_REVEAL_EDIT))
+    (if (local.get $valueChanged) (then
+      (drop (call $elementStateInvalidate (local.get $target) (i32.const 0)))
+      (if (global.get $errorKind) (then (return (i32.const 0))))
+      ;; The edit opens or closes the suggestion popup (datalist-popup.watpart).
+      (call $datalistUserEdited (local.get $index))))
+    (call $inputRunState (local.get $run) (global.get $INPUT_STATE_VALUE_EDITED) (i32.const 0) (local.get $target) (i64.const 0)
+      (f64.convert_i32_u (local.get $valueChanged)) (f64.convert_i32_u (local.get $selectionChanged))
+      (f64.convert_i32_u (local.get $textChanged)) (local.get $record))
+    (i32.const 1))
+
+  ;; Input action 12: the edit of the batch's saved value. Action aux bit
+  ;; 2048 restores the value with selection [a, b]; otherwise the UTF-16
+  ;; range [a, b) takes the record's inserted text (input types 4 to 8; a
+  ;; line break for 3; nothing for the deletions) and the caret goes to c,
+  ;; or to the end of the grapheme cluster that holds c when the edit joined
+  ;; two clusters there ($inputGraphemeAt). An offset inside a surrogate
+  ;; pair splits it ($wtf8Replace). 0 with the error.
+  (func $inputRunTextEdit (param $run i32) (param $batch i32) (param $action i32) (param $record i32) (result i32)
+    (local $value i32) (local $length i32) (local $aux i32) (local $type i32) (local $text i32) (local $textLength i32)
+    (local $next i32) (local $nextLength i32) (local $source i32) (local $state i32) (local $caret f64)
+    (local $after f64) (local $index i32) (local $limit i32) (local $allowed i32)
+    (local.set $value (i32.load offset=136 (local.get $batch)))
+    (local.set $length (i32.load offset=140 (local.get $batch)))
+    (local.set $aux (i32.load offset=12 (local.get $action)))
+    (if (i32.and (local.get $aux) (i32.const 2048))
+      (then
+        (if (i32.and (local.get $aux) (global.get $INPUT_AUX_EDIT_RECORDED))
+          (then
+            (local.set $index (i32.wrap_i64 (i64.load offset=16 (local.get $action))))
+            (drop (call $inputControlValue (local.get $index)))
+            (call $editHistoryControl (local.get $index)
+              (global.get $outputPointer) (global.get $outputLength)
+              (call $inputControlSelectionGet (local.get $index) (i32.const 0)) (call $inputControlSelectionGet (local.get $index) (i32.const 1))
+              (local.get $value) (local.get $length)
+              (f64.load offset=32 (local.get $action)) (f64.load offset=40 (local.get $action)) (i32.const 0))))
+        (return (call $inputRunEditValue (local.get $run) (i64.load offset=16 (local.get $action)) (local.get $value) (local.get $length)
+        (f64.load offset=32 (local.get $action)) (f64.load offset=40 (local.get $action)) (i32.const 0) (local.get $record) (f64.const 0)))))
+    (local.set $type (i32.and (local.get $aux) (global.get $INPUT_AUX_INPUT_TYPE_MASK)))
+    (if (call $inputTypeInsertsText (local.get $type))
+      (then
+        (local.set $source (i32.add (i32.load offset=56 (local.get $batch)) (i32.mul (local.get $record) (global.get $INPUT_RECORD_SIZE))))
+        (local.set $text (i32.add (i32.load offset=56 (local.get $batch)) (i32.load offset=$INPUT_RECORD_TEXT_OFFSET (local.get $source))))
+        (local.set $textLength (i32.load offset=$INPUT_RECORD_TEXT_LENGTH (local.get $source)))))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 12)))
+      (then (local.set $text (call $allocateTransient (i32.const 1))) (i32.store8 (local.get $text) (i32.const 10))
+        (local.set $textLength (i32.const 1))))
+    (local.set $after (f64.load offset=48 (local.get $action)))
+    (local.set $index (i32.wrap_i64 (i64.load offset=16 (local.get $action))))
+    ;; A number input takes only the characters that can be part of a
+    ;; number, as Chrome does (input-number.watpart).
+    (if (i32.and (call $inputIsNumber (local.get $index))
+          (i32.and (call $inputTypeInsertsText (local.get $type)) (i32.ne (local.get $type) (i32.const 5))))
+      (then
+        (local.set $text (call $numberTypedText (local.get $text) (local.get $textLength)))
+        (local.set $textLength (global.get $numberTypedTextLength))
+        (local.set $after (f64.add (f64.load offset=32 (local.get $action))
+          (f64.convert_i32_u (call $inputUtf16Units (local.get $text) (local.get $textLength)))))))
+    ;; A textarea takes inserted CR LF and CR as LF, its API value's line
+    ;; break, before maxlength counts it, as Chrome does.
+    (if (i32.and (call $inputTypeInsertsText (local.get $type))
+          (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8)))
+      (then
+        (call $inputControlTextareaNewlines (local.get $index) (local.get $text) (local.get $textLength))
+        (local.set $textLength (global.get $outputLength))
+        (local.set $text (call $allocateTransient (local.get $textLength)))
+        (memory.copy (local.get $text) (global.get $outputPointer) (local.get $textLength))
+        (local.set $after (f64.add (f64.load offset=32 (local.get $action))
+          (f64.convert_i32_u (call $inputUtf16Units (local.get $text) (local.get $textLength)))))))
+    ;; maxlength: a user edit inserts no more code units than the limit
+    ;; leaves, cut at a code point boundary, as Blink does (HTML "the
+    ;; maxlength attribute": the user agent prevents a longer value). A
+    ;; composition keeps its text until it commits.
+    (local.set $index (i32.wrap_i64 (i64.load offset=16 (local.get $action))))
+    (if (i32.and (i32.or (call $inputTypeInsertsText (local.get $type))
+            (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 12))))
+          (i32.ne (local.get $type) (i32.const 5)))
+      (then (if (call $validityLengthApplies (local.get $index)) (then
+        (local.set $limit (call $validityAttributeInteger (local.get $index) (i32.const 0x036bd000) (i32.const 9)))
+        (if (i32.ge_s (local.get $limit) (i32.const 0)) (then
+          (local.set $allowed (i32.sub (local.get $limit)
+            (i32.sub (call $inputUtf16Units (local.get $value) (local.get $length))
+              (i32.trunc_sat_f64_u (f64.sub (f64.load offset=40 (local.get $action)) (f64.load offset=32 (local.get $action)))))))
+          (if (i32.lt_s (local.get $allowed) (i32.const 0)) (then (local.set $allowed (i32.const 0))))
+          (local.set $textLength (call $inputUtf16Prefix (local.get $text) (local.get $textLength) (local.get $allowed)))
+          (local.set $after (f64.add (f64.load offset=32 (local.get $action))
+            (f64.convert_i32_u (call $inputUtf16Units (local.get $text) (local.get $textLength)))))))))))
+    (local.set $next (call $wtf8Replace (local.get $value) (local.get $length)
+      (i32.trunc_sat_f64_u (f64.load offset=32 (local.get $action))) (i32.trunc_sat_f64_u (f64.load offset=40 (local.get $action)))
+      (local.get $text) (local.get $textLength)))
+    (local.set $nextLength (global.get $wtf8ReplaceLength))
+    (local.set $caret (f64.convert_i32_u (call $inputGraphemeAt (local.get $next) (local.get $nextLength)
+      (i32.trunc_sat_f64_u (local.get $after)))))
+    (call $editHistoryControl (local.get $index) (local.get $value) (local.get $length)
+      (call $inputControlSelectionGet (local.get $index) (i32.const 0)) (call $inputControlSelectionGet (local.get $index) (i32.const 1))
+      (local.get $next) (local.get $nextLength) (local.get $caret) (local.get $caret) (call $editTypingKind (local.get $type)))
+    ;; The caret after an edit has no direction on macOS and is forward on
+    ;; Windows and Linux, whose selections are always directional (Blink's
+    ;; ShouldConsiderSelectionAsDirectional).
+    (local.set $state (call $continuationFind (i64.load offset=40 (local.get $batch)) (i32.const 50)))
+    (call $inputRunEditValue (local.get $run) (i64.load offset=16 (local.get $action)) (local.get $next) (local.get $nextLength)
+      (local.get $caret) (local.get $caret)
+      (i32.eqz (call $stringsEqual (local.get $next) (local.get $nextLength) (local.get $value) (local.get $length)))
+      (local.get $record)
+      (select (f64.const 1) (f64.const 0)
+        (if (result i32) (local.get $state) (then (i32.ne (i32.load offset=176 (local.get $state)) (i32.const 0))) (else (i32.const 0))))))
+
+  ;; The UTF-16 code units of WTF-8 [$pointer, +$length): a four-byte
+  ;; sequence is two, any other sequence one.
+  (func $inputUtf16Units (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $units i32) (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.ne (i32.and (local.get $byte) (i32.const 0xc0)) (i32.const 0x80)) (then
+        (local.set $units (i32.add (local.get $units)
+          (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 0xf0)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (local.get $units))
+
+  ;; The byte length of the longest prefix of WTF-8 [$pointer, +$length)
+  ;; that ends at a code point boundary and has at most $units UTF-16 code
+  ;; units.
+  (func $inputUtf16Prefix (param $pointer i32) (param $length i32) (param $units i32) (result i32)
+    (local $index i32) (local $byte i32) (local $size i32) (local $width i32)
+    (block $done (loop $points
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (local.set $size (select (i32.const 4) (select (i32.const 3) (select (i32.const 2) (i32.const 1)
+        (i32.ge_u (local.get $byte) (i32.const 0xc0))) (i32.ge_u (local.get $byte) (i32.const 0xe0))) (i32.ge_u (local.get $byte) (i32.const 0xf0))))
+      (local.set $width (select (i32.const 2) (i32.const 1) (i32.eq (local.get $size) (i32.const 4))))
+      (br_if $done (i32.gt_s (local.get $width) (local.get $units)))
+      (local.set $units (i32.sub (local.get $units) (local.get $width)))
+      (local.set $index (i32.add (local.get $index) (local.get $size)))
+      (br $points)))
+    (select (local.get $length) (local.get $index) (i32.gt_u (local.get $index) (local.get $length))))
+
+  ;; The text of the bound Selection's text spans (Selection toString),
+  ;; copied to $output when it is not 0. Returns its byte length, -1 with
+  ;; the error.
+  (func $inputRunSelectionText (param $run i32) (param $output i32) (result i32)
+    (local $count i32) (local $spans i32) (local $span i32) (local $node i32) (local $index i32) (local $size i32)
+    (if (i32.eqz (call $inputRunSelectionEntry (local.get $run))) (then (return (i32.const -1))))
+    (local.set $count (call $selectionTextSpansExport (i64.load offset=56 (local.get $run)) (i64.const 0)))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (local.set $spans (global.get $outputPointer))
+    (block $done (loop $copy
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $span (i32.add (local.get $spans) (i32.mul (local.get $index) (i32.const 16))))
+      (local.set $node (call $selectionNode (i32.wrap_i64 (i64.load (local.get $span)))))
+      (local.set $size (i32.add (local.get $size)
+        (call $wtf8Units (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))
+          (i32.load offset=8 (local.get $span)) (i32.load offset=12 (local.get $span))
+          (select (i32.add (local.get $output) (local.get $size)) (i32.const 0) (local.get $output)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
+    (local.get $size))
+
+  ;; Input action 19: the text that a copy or cut puts on the clipboard,
+  ;; kept until the next notification, by its source: the data a cancelling
+  ;; listener set, the control's selected range, the document Selection, or
+  ;; nothing (a password never leaves its field). An empty document
+  ;; Selection notifies nothing. 0 with the error.
+  (global $INPUT_CLIPBOARD_LISTENER_DATA i32 (i32.const 0))
+  (global $INPUT_CLIPBOARD_CONTROL_SELECTION i32 (i32.const 1))
+  (global $INPUT_CLIPBOARD_DOCUMENT_SELECTION i32 (i32.const 2))
+  (global $INPUT_CLIPBOARD_NONE i32 (i32.const 3))
+  (func $inputRunClipboard (param $run i32) (param $action i32) (param $record i32) (result i32)
+    (local $aux i32) (local $value i32) (local $length i32) (local $start i32) (local $end i32)
+    (local $buffer i32) (local $size i32)
+    (local.set $aux (i32.load offset=12 (local.get $action)))
+    (if (i32.eq (local.get $aux) (global.get $INPUT_CLIPBOARD_CONTROL_SELECTION))
+      (then
+        (drop (call $inputControlValue (i32.wrap_i64 (i64.load offset=16 (local.get $action)))))
+        (local.set $value (global.get $outputPointer)) (local.set $length (global.get $outputLength))
+        (local.set $start (i32.trunc_sat_f64_u (f64.load offset=32 (local.get $action))))
+        (local.set $end (i32.trunc_sat_f64_u (f64.load offset=40 (local.get $action))))
+        (local.set $size (call $wtf8Units (local.get $value) (local.get $length) (local.get $start) (local.get $end) (i32.const 0)))
+        (local.set $buffer (call $allocate (i32.add (local.get $size) (i32.const 1))))
+        (drop (call $wtf8Units (local.get $value) (local.get $length) (local.get $start) (local.get $end) (local.get $buffer)))))
+    (if (i32.eq (local.get $aux) (global.get $INPUT_CLIPBOARD_DOCUMENT_SELECTION))
+      (then
+        (local.set $size (call $inputRunSelectionText (local.get $run) (i32.const 0)))
+        (if (i32.lt_s (local.get $size) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.eqz (local.get $size))
+          (then (local.set $aux (global.get $INPUT_CLIPBOARD_NONE)))
+          (else
+            (local.set $buffer (call $allocate (i32.add (local.get $size) (i32.const 1))))
+            (drop (call $inputRunSelectionText (local.get $run) (local.get $buffer)))))))
+    (call $free (i32.load offset=96 (local.get $run)))
+    (i32.store offset=96 (local.get $run) (local.get $buffer))
+    (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_CLIPBOARD) (i32.const 0) (local.get $aux)
+      (i64.load offset=16 (local.get $action)) (i64.const 0)
+      (f64.convert_i32_u (local.get $buffer)) (f64.convert_i32_u (local.get $size)) (f64.const 0) (f64.const 0)
+      (local.get $record) (i32.const 0) (i32.const 1))
+    (i32.const 1))
+
+  ;; Input actions 6 and 18: the document Selection. Action 18 selects the
+  ;; target's children; action 6 with aux 0 collapses at (target, a), 1
+  ;; extends to it, 2 removes the range, 3 extends when the anchor shares
+  ;; the target's root and collapses otherwise. An extension across a
+  ;; shadow boundary lifts the nested boundary to its host
+  ;; ($selectionRescope). 0 with the error.
+  (func $inputRunDocumentSelection (param $run i32) (param $action i32) (param $record i32) (result i32)
+    (local $entry i32) (local $target i64) (local $offset f64) (local $mode i32) (local $changed i32)
+    (local $anchor i64) (local $anchorOffset f64)
+    (local.set $entry (call $inputRunSelectionEntry (local.get $run)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $target (i64.load offset=16 (local.get $action)))
+    (local.set $offset (f64.load offset=32 (local.get $action)))
+    (if (i32.eq (i32.load (local.get $action)) (global.get $INPUT_ACTION_SELECT_CHILDREN))
+      (then
+        (if (i32.eqz (call $requireNode (local.get $target))) (then (return (i32.const 0))))
+        (local.set $changed (call $inputRunSelection (local.get $run) (local.get $target) (f64.const 0) (local.get $target)
+          (f64.convert_i32_u (call $selectionLength (call $selectionNode (i32.wrap_i64 (local.get $target))))) (local.get $record))))
+      (else
+        (local.set $mode (i32.load offset=12 (local.get $action)))
+        (if (i32.eq (local.get $mode) (i32.const 3))
+          (then (local.set $mode (call $inputPointerSelectionModeExport (i64.load offset=56 (local.get $run)) (local.get $target)))
+            (if (global.get $errorKind) (then (return (i32.const 0))))))
+        (if (i32.eq (local.get $mode) (i32.const 2))
+          (then (local.set $changed (call $inputRunSelection (local.get $run) (i64.const 0) (f64.const 0) (i64.const 0) (f64.const 0) (local.get $record))))
+          (else (if (i32.eq (local.get $mode) (i32.const 1))
+            (then
+              (if (i64.eqz (i64.load offset=40 (local.get $entry)))
+                (then (call $setError (i32.const 9) (i32.const 0x036c3000) (i32.const 22) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+              (if (i32.eqz (call $requireNode (local.get $target))) (then (return (i32.const 0))))
+              (call $selectionRescope (i64.load offset=40 (local.get $entry)) (f64.load offset=48 (local.get $entry))
+                (local.get $target) (local.get $offset))
+              (local.set $offset) (local.set $target) (local.set $anchorOffset) (local.set $anchor)
+              (local.set $changed (call $inputRunSelection (local.get $run) (local.get $anchor) (local.get $anchorOffset)
+                (local.get $target) (local.get $offset) (local.get $record))))
+            (else (local.set $changed (call $inputRunSelection (local.get $run) (local.get $target) (local.get $offset)
+              (local.get $target) (local.get $offset) (local.get $record)))))))))
+    (if (i32.lt_s (local.get $changed) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $changed)) (then (return (call $inputRunSourceResume (local.get $run) (i32.const 0)))))
+    (i32.const 1))
+
+  ;; Input actions 7 to 11 on the bound scroll owner; without one they do
+  ;; nothing (a document with no scroll owner does not scroll). 0 with the
+  ;; error.
+  (func $inputRunScroll (param $run i32) (param $batch i32) (param $action i32) (param $record i32) (result i32)
+    (local $kind i32) (local $aux i32) (local $owner i64) (local $snapshot i64) (local $target i64) (local $changed i32)
+    (local.set $owner (i64.load offset=48 (local.get $run)))
+    (if (i64.eqz (local.get $owner)) (then (return (call $inputRunSourceResume (local.get $run) (i32.const 0)))))
+    (local.set $kind (i32.load (local.get $action)))
+    (local.set $aux (i32.load offset=12 (local.get $action)))
+    (local.set $target (i64.load offset=16 (local.get $action)))
+    (local.set $snapshot (i64.load offset=48 (local.get $batch)))
+    (if (i32.eqz (call $scrollOwnerRequire (local.get $owner))) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SCROLL_CHAIN))
+      (then (local.set $changed (call $scroll_chain (local.get $owner) (local.get $snapshot) (local.get $target)
+        (f64.load offset=32 (local.get $action)) (f64.load offset=40 (local.get $action)) (local.get $aux)))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SCROLL_INTERACTION_START))
+      (then (local.set $changed (call $scroll_interaction (local.get $owner) (local.get $target) (i32.const 1)))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SCROLL_INTERACTION_END))
+      (then (local.set $changed (call $scroll_interaction (local.get $owner) (i64.const 0) (i32.const 0)))))
+    ;; Momentum steps against the geometry that the gesture was hit tested on.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SCROLL_MOMENTUM))
+      (then
+        (call $scrollPresentedExport (local.get $owner) (local.get $snapshot))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (local.set $changed (call $scrollMomentumExport (local.get $owner) (local.get $target)
+          (f64.load offset=32 (local.get $action)) (f64.load offset=40 (local.get $action)) (f64.load offset=48 (local.get $action))))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SCROLLBAR))
+      (then (local.set $changed (call $scroll_scrollbar (local.get $owner) (local.get $target) (i32.and (local.get $aux) (i32.const 1))
+        (f64.load offset=32 (local.get $action)) (i32.ge_u (local.get $aux) (i32.const 2))
+        (f64.load offset=40 (local.get $action)) (f64.load offset=48 (local.get $action)) (f64.load offset=56 (local.get $action))))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (call $inputRunState (local.get $run) (global.get $INPUT_STATE_SCROLLED) (local.get $kind) (local.get $target) (i64.const 0)
+      (f64.convert_i32_u (i32.ne (local.get $changed) (i32.const 0))) (f64.const 0) (f64.const 0) (local.get $record))
+    (i32.const 1))
+
+  ;; Executes input action $action (a copy of the batch's 80-byte action) of
+  ;; record $record. 0 with the error.
+  (func $inputRunInputAction (param $run i32) (param $batch i32) (param $action i32) (param $record i32) (result i32)
+    (local $kind i32) (local $aux i32) (local $flags i32) (local $target i64) (local $index i32) (local $length f64)
+    (local $start f64) (local $end f64)
+    (local.set $kind (i32.load (local.get $action)))
+    (local.set $flags (i32.load offset=8 (local.get $action)))
+    (local.set $aux (i32.load offset=12 (local.get $action)))
+    (local.set $target (i64.load offset=16 (local.get $action)))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_EVENT))
+      (then
+        ;; An event at a part of a colour picker, its text field's
+        ;; included, does not reach the page: the picker is not part of it
+        ;; (color-picker.watpart).
+        (if (i32.or (call $colorPickerContains (local.get $target)) (call $datePickerContains (local.get $target)))
+          (then (return (call $inputRunSourceResume (local.get $run) (global.get $INPUT_OUTCOME_DONE)))))
+        ;; A change event of the user's input commits a change: the
+        ;; target's user validity becomes true (HTML §4.10.18.1).
+        (if (i32.eq (i32.load offset=4 (local.get $action)) (i32.const 26))
+          (then (call $validityUserSet (i32.wrap_i64 (local.get $target)) (i32.const 1))))
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EVENT) (i32.load offset=4 (local.get $action)) (local.get $flags) (local.get $aux)
+          (local.get $target) (i64.load offset=24 (local.get $action))
+          (f64.load offset=32 (local.get $action)) (f64.load offset=40 (local.get $action))
+          (f64.load offset=48 (local.get $action)) (f64.load offset=56 (local.get $action))
+          (local.get $record) (global.get $INPUT_SOURCE_BATCH) (i32.const 1))
+        (return (i32.const 1))))
+    ;; The suggestion popup of the target changed; its next frame shows it.
+    ;; Aux 1 closes the target's select popover first (a choice in it,
+    ;; select-drop-down.watpart).
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_POPUP))
+      (then
+        (if (i32.and (i32.eq (local.get $aux) (i32.const 1))
+              (call $selectListOpenFor (call $slotLiveIndexForHandle (local.get $target))))
+          (then (call $selectListClose)))
+        (drop (call $elementStateInvalidate (local.get $target) (i32.const 0)))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (call $inputRunState (local.get $run) (global.get $INPUT_STATE_OPEN) (i32.const 0) (local.get $target) (i64.const 0)
+          (f64.const 0) (f64.const 0) (f64.const 0) (local.get $record))
+        (return (i32.const 1))))
+    ;; A value that the core set as the user changed it (a number step):
+    ;; the host takes it as a value edit and renders it.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_VALUE_EDITED))
+      (then
+        (call $inputRunState (local.get $run) (global.get $INPUT_STATE_VALUE_EDITED) (i32.const 0) (local.get $target) (i64.const 0)
+          (f64.const 1) (f64.const 1) (f64.const 1) (local.get $record))
+        (return (i32.const 1))))
+    ;; Hover and active: the core has set the state; a rule that reads it
+    ;; owes a restyle (action flag 1).
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_ELEMENT_STATE))
+      (then
+        (if (i32.eqz (i32.and (local.get $flags) (i32.const 1))) (then (return (call $inputRunSourceResume (local.get $run) (i32.const 0)))))
+        (drop (call $elementStateInvalidate (local.get $target) (i32.const 2)))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (call $inputRunState (local.get $run) (select (global.get $INPUT_STATE_HOVER) (global.get $INPUT_STATE_ACTIVE) (i32.eq (local.get $aux) (i32.const 1)))
+          (i32.const 0) (local.get $target) (i64.const 0) (f64.load offset=32 (local.get $action)) (f64.const 0) (f64.const 0) (local.get $record))
+        (return (i32.const 1))))
+    ;; Focus: aux 1 blurs the target instead (a press without a focusable
+    ;; ancestor, input-pointer.watpart phase 14).
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_FOCUS)) (then (return (call $inputRunActivate (local.get $run) (local.get $target)
+      (select (i32.const 2) (i32.const 1) (i32.eq (local.get $aux) (i32.const 1))) (i64.load offset=48 (local.get $batch))))))
+    ;; A click carries the click count of its press (a) as its detail.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_CLICK)) (then (return (call $inputRunActivateClick (local.get $run) (local.get $target)
+      (i32.trunc_sat_f64_u (f64.load offset=32 (local.get $action)))))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SUBMIT)) (then (return (call $inputRunActivate (local.get $run) (local.get $target) (i32.const 4) (i64.const 0)))))
+    ;; A close request (the Escape key, C1): process the close watchers of
+    ;; the target document. Aux 1, dialog light dismiss (D11): request to
+    ;; close the target dialog's close watcher, as requestClose() does. Aux
+    ;; 2, popover light dismiss (P10): hide the popovers until the target.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_CLOSE_REQUEST)) (then (return (call $inputRunActivate (local.get $run) (local.get $target)
+      (if (result i32) (i32.eq (local.get $aux) (i32.const 2))
+        (then (global.get $INPUT_ACTIVATION_HIDE_POPOVERS_UNTIL))
+        (else (select (global.get $INPUT_ACTIVATION_DIALOG_REQUEST_CLOSE) (global.get $INPUT_ACTIVATION_CLOSE_REQUEST) (i32.eq (local.get $aux) (i32.const 1)))))
+      (i64.const 0)))))
+    ;; A selection change by the user (the keyboard, the pointer, select
+    ;; all, an accessibility action) that setSelectionRange's rules apply
+    ;; to; it reveals the selection's focus (text-control-scroll.watpart,
+    ;; T4).
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SELECTION_RANGE))
+      (then
+        (if (i32.eqz (call $requireNode (local.get $target))) (then (return (i32.const 0))))
+        (local.set $index (i32.wrap_i64 (local.get $target)))
+        (local.set $start (call $inputControlSelectionGet (local.get $index) (i32.const 0)))
+        (local.set $end (call $inputControlSelectionGet (local.get $index) (i32.const 1)))
+        (local.set $length (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+        (call $inputControlSelectionSet (local.get $index) (i32.const 0)
+          (call $inputControlClamp (f64.load offset=32 (local.get $action)) (local.get $length) (f64.const 0)))
+        (call $inputControlSelectionSet (local.get $index) (i32.const 1)
+          (call $inputControlClamp (f64.load offset=40 (local.get $action)) (local.get $length) (f64.const 0)))
+        (call $inputControlDirectionSet (local.get $index) (f64.load offset=48 (local.get $action)))
+        (call $textRevealRequest (local.get $index) (global.get $TEXT_REVEAL_USER))
+        ;; The select event announces selected text (HTML §4.10.20, APIs
+        ;; for the text control selections): a move of a collapsed caret,
+        ;; and a selection that stays the same, fire none.
+        (call $inputRunState (local.get $run) (global.get $INPUT_STATE_SELECTION_SET) (i32.const 0) (local.get $target) (i64.const 0)
+          (f64.convert_i32_u (i32.and
+            (f64.ne (call $inputControlSelectionGet (local.get $index) (i32.const 0)) (call $inputControlSelectionGet (local.get $index) (i32.const 1)))
+            (i32.or (f64.ne (call $inputControlSelectionGet (local.get $index) (i32.const 0)) (local.get $start))
+              (f64.ne (call $inputControlSelectionGet (local.get $index) (i32.const 1)) (local.get $end)))))
+          (f64.const 0) (f64.const 0) (local.get $record))
+        (return (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $INPUT_ACTION_DOCUMENT_SELECTION)) (i32.eq (local.get $kind) (global.get $INPUT_ACTION_SELECT_CHILDREN)))
+      (then (return (call $inputRunDocumentSelection (local.get $run) (local.get $action) (local.get $record)))))
+    (if (i32.and (i32.ge_u (local.get $kind) (global.get $INPUT_ACTION_SCROLL_CHAIN)) (i32.le_u (local.get $kind) (global.get $INPUT_ACTION_SCROLLBAR)))
+      (then (return (call $inputRunScroll (local.get $run) (local.get $batch) (local.get $action) (local.get $record)))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_TEXT_EDIT))
+      (then (return (call $inputRunTextEdit (local.get $run) (local.get $batch) (local.get $action) (local.get $record)))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_CONTENT_EDIT))
+      (then (return (call $editRunContent (local.get $run) (local.get $batch) (local.get $action) (local.get $record)))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_CHECKED_STATE))
+      (then
+        (drop (call $elementStateInvalidate (local.get $target) (i32.const 0)))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (call $inputRunState (local.get $run) (select (global.get $INPUT_STATE_SELECTED) (global.get $INPUT_STATE_CHECKED) (i32.eq (local.get $aux) (i32.const 1)))
+          (i32.const 0) (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (local.get $record))
+        (return (i32.const 1))))
+    (if (i32.and (i32.ge_u (local.get $kind) (global.get $INPUT_ACTION_RECORD_START)) (i32.le_u (local.get $kind) (global.get $INPUT_ACTION_POINTER_TARGET)))
+      (then
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_RECORD_HOOK) (local.get $kind) (local.get $flags) (local.get $aux) (local.get $target) (i64.const 0)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (local.get $record) (i32.const 0) (i32.const 1))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_CLIPBOARD))
+      (then (return (call $inputRunClipboard (local.get $run) (local.get $action) (local.get $record)))))
+    ;; The chosen command of a text field's context menu goes to the host
+    ;; (field-menu.watpart), with the text of a chosen suggestion.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_FIELD_MENU))
+      (then
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_FIELD_MENU) (i32.const 0)
+          (i32.load offset=12 (local.get $action)) (i64.load offset=16 (local.get $action)) (i64.const 0)
+          (f64.convert_i32_u (global.get $menuChosen)) (f64.convert_i32_u (global.get $menuChosenLength)) (f64.const 0) (f64.const 0)
+          (local.get $record) (i32.const 0) (i32.const 1))
+        (return (i32.const 1))))
+    ;; A drag of a textarea's resize handle: the host sets its size.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_RESIZE))
+      (then
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_RESIZE) (i32.const 0)
+          (i32.const 0) (i64.load offset=16 (local.get $action)) (i64.const 0)
+          (f64.load offset=32 (local.get $action)) (f64.load offset=40 (local.get $action)) (f64.const 0) (f64.const 0)
+          (local.get $record) (i32.const 0) (i32.const 1))
+        (return (i32.const 1))))
+    ;; An eyedropper of the colour picker: the host gives the colour.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_EYEDROPPER))
+      (then
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_EYEDROPPER) (i32.const 0)
+          (i32.load offset=12 (local.get $action)) (i64.load offset=16 (local.get $action)) (i64.load offset=24 (local.get $action))
+          (f64.load offset=32 (local.get $action)) (f64.load offset=40 (local.get $action)) (f64.const 0) (f64.const 0)
+          (local.get $record) (i32.const 0) (i32.const 1))
+        (return (i32.const 1))))
+    ;; The paste key: the host reads its clipboard and answers.
+    (if (i32.eq (local.get $kind) (global.get $INPUT_ACTION_CLIPBOARD_READ))
+      (then
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_CLIPBOARD_READ) (i32.const 0)
+          (i32.const 0) (i64.load offset=16 (local.get $action)) (i64.const 0)
+          (f64.load offset=32 (local.get $action)) (f64.const 0) (f64.const 0) (f64.const 0)
+          (local.get $record) (i32.const 0) (i32.const 1))
+        (return (i32.const 1))))
+    (call $inputError (i32.const 0))
+    (i32.const 0))
+
+  ;; Range mutations nest event scopes. Blur and focus remain synchronous;
+  ;; their bubbling events keep their targets until the outer scope ends.
+  ;; The event path is built at dispatch, against the resulting tree.
+  (global $inputFocusScopeDepth (mut i32) (i32.const 0))
+  (global $inputFocusScopeQueue (mut i64) (i64.const 0))
+  (func $inputFocusScopeEnter
+    (global.set $inputFocusScopeDepth (i32.add (global.get $inputFocusScopeDepth) (i32.const 1))))
+  ;; Transfers the outer scope's queue to its caller, which dispatches and
+  ;; releases it as an ordinary input run. Nested scopes return zero.
+  (func $inputFocusScopeLeave (result i64)
+    (local $queue i64)
+    (global.set $inputFocusScopeDepth (i32.sub (global.get $inputFocusScopeDepth) (i32.const 1)))
+    (if (global.get $inputFocusScopeDepth) (then (return (i64.const 0))))
+    (local.set $queue (global.get $inputFocusScopeQueue))
+    (global.set $inputFocusScopeQueue (i64.const 0))
+    (local.get $queue))
+
+  ;; Executes activation action $kind on $target and $related, with the
+  ;; action's detail word. 0 with the error.
+  (func $inputRunActivationAction (param $run i32) (param $kind i32) (param $target i64) (param $related i64) (param $detail i32) (result i32)
+    (local $node i32) (local $added i32) (local $href i32) (local $buffer i32)
+    (if (global.get $inputFocusScopeDepth)
+      (then
+        (if (i32.or (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (local.get $kind) (i32.const 4)))
+          (then
+            (if (i64.eqz (global.get $inputFocusScopeQueue))
+              (then
+                (global.set $inputFocusScopeQueue (call $inputRunCreate (i64.const 0) (i64.const 0)))
+                (if (i64.eqz (global.get $inputFocusScopeQueue)) (then (return (i32.const 0))))))
+            (call $inputRunAppend (call $inputRunRequire (global.get $inputFocusScopeQueue))
+              (global.get $INPUT_NOTIFY_EVENT) (local.get $kind) (call $inputActivationEventFlags (local.get $kind)) (i32.const 0)
+              (local.get $target) (local.get $related)
+              (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (global.get $INPUT_SOURCE_ACTIVATION) (i32.const 0))
+            (return (call $inputRunSourceResume (local.get $run) (global.get $INPUT_OUTCOME_DONE)))))))
+    ;; Activation events: 1 blur ... 7 change, 15 submit, 25 invalid
+    ;; (constraint-validation.watpart), and the key events of a fill, 33
+    ;; keydown and 34 keyup (autofill.watpart).
+    (if (i32.or (i32.or (i32.or (i32.le_u (local.get $kind) (i32.const 7)) (i32.eq (local.get $kind) (i32.const 15)))
+          (i32.or (i32.eq (local.get $kind) (i32.const 25)) (i32.eq (local.get $kind) (i32.const 28))))
+          (i32.or (i32.eq (local.get $kind) (global.get $INPUT_EVENT_AUTOFILL_KEYDOWN)) (i32.eq (local.get $kind) (global.get $INPUT_EVENT_AUTOFILL_KEYUP))))
+      (then
+        ;; The change event of an activation that the user's input started
+        ;; commits the user's change (HTML §4.10.18.1).
+        (if (i32.and (i32.eq (local.get $kind) (i32.const 7)) (i64.ne (i64.load offset=40 (local.get $run)) (i64.const 0)))
+          (then (call $validityUserSet (i32.wrap_i64 (local.get $target)) (i32.const 1))))
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EVENT) (local.get $kind) (call $inputActivationEventFlags (local.get $kind))
+          (i32.const 0) (local.get $target) (local.get $related)
+          (f64.convert_i32_u (local.get $detail)) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (global.get $INPUT_SOURCE_ACTIVATION) (i32.const 1))
+        (return (i32.const 1))))
+    ;; A focus row with a related element is an ancestor whose
+    ;; :focus-within changed (computed.watpart element_state_invalidate).
+    (if (i32.and (i32.ge_u (local.get $kind) (i32.const 8)) (i32.le_u (local.get $kind) (i32.const 10)))
+      (then
+        (drop (call $elementStateInvalidate (local.get $target)
+          (i32.and (i32.eq (local.get $kind) (i32.const 8)) (i64.ne (local.get $related) (i64.const 0)))))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (call $inputRunState (local.get $run) (i32.sub (local.get $kind) (i32.const 5)) (i32.const 0) (local.get $target) (local.get $related)
+          (f64.convert_i32_u (i64.ne (local.get $related) (i64.const 0))) (f64.const 0) (f64.const 0) (i32.const -1))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 11)) (then (return (call $inputRunActivate (local.get $run) (local.get $target) (i32.const 1) (i64.const 0)))))
+    (if (i32.eq (local.get $kind) (i32.const 12)) (then (return (call $inputRunActivate (local.get $run) (local.get $target) (i32.const 3) (i64.const 0)))))
+    ;; The details element's open attribute toggles. Its callback records,
+    ;; which the host delivers, include the toggle task (details.watpart).
+    (if (i32.eq (local.get $kind) (i32.const 13))
+      (then
+        (local.set $node (call $requireNode (local.get $target)))
+        (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+        (call $startRecords)
+        (local.set $added (i32.eqz (call $findAttribute (local.get $node) (i32.const 0x036c30c0) (i32.const 4))))
+        (if (local.get $added)
+          (then (drop (call $setElementAttribute (local.get $target) (i32.const 0) (i32.const 0)
+            (i32.const 0x036c30c0) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 0))))
+          (else (drop (call $removeElementAttribute (local.get $target) (i32.const 0x036c30c0) (i32.const 4)))))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (call $inputRunState (local.get $run) (global.get $INPUT_STATE_DETAILS_OPEN) (i32.const 0) (local.get $target) (i64.const 0)
+          (f64.convert_i32_u (local.get $added)) (f64.const 0) (f64.const 0) (i32.const -1))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 16))
+      (then
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_FORM_ENTRY_LIST) (i32.const 0) (i32.const 0) (local.get $target) (local.get $related)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (global.get $INPUT_SOURCE_BATCH) (i32.const 1))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 32))
+      (then
+        (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_FORM_NAVIGATION) (i32.const 0) (i32.const 0) (local.get $target) (i64.const 0)
+          (f64.convert_i32_u (local.get $detail)) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (global.get $INPUT_SOURCE_BATCH) (i32.const 1))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 17)) (then
+      (call $inputRunState (local.get $run) (global.get $INPUT_STATE_SELECTION_QUEUED) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1))
+      (return (i32.const 1))))
+    ;; The focus of a text field moved the document Selection (target: the
+    ;; node it changed at, related: the document).
+    (if (i32.eq (local.get $kind) (i32.const 18)) (then
+      (call $inputRunState (local.get $run) (global.get $INPUT_STATE_DOCUMENT_SELECTION) (i32.const 0) (local.get $target) (local.get $related)
+        (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1))
+      (return (i32.const 1))))
+    ;; The top layer (top-layer.watpart): beforetoggle (aux: the detail)
+    ;; and cancel events; the open attribute of a dialog; a change of the
+    ;; target's top layer state (:modal, the top layer); a queued task.
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 19)) (i32.eq (local.get $kind) (i32.const 20)))
+      (then
+        (call $inputRunAppend (local.get $run) (i32.const 1) (local.get $kind) (i32.const 0) (local.get $detail) (local.get $target) (local.get $related)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (i32.const 1) (i32.const 1))
+        (return (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 21)) (i32.eq (local.get $kind) (i32.const 22)))
+      (then
+        (local.set $node (call $requireNode (local.get $target)))
+        (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+        (call $startRecords)
+        (local.set $added (i32.eq (local.get $kind) (i32.const 21)))
+        (if (local.get $added)
+          (then (drop (call $setElementAttribute (local.get $target) (i32.const 0) (i32.const 0)
+            (i32.const 0x036c30c0) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 0))))
+          (else (drop (call $removeElementAttribute (local.get $target) (i32.const 0x036c30c0) (i32.const 4)))))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (call $inputRunState (local.get $run) (global.get $INPUT_STATE_DETAILS_OPEN) (i32.const 0) (local.get $target) (i64.const 0)
+          (f64.convert_i32_u (local.get $added)) (f64.const 0) (f64.const 0) (i32.const -1))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 23)) (then
+      (call $inputRunState (local.get $run) (global.get $INPUT_STATE_TOP_LAYER) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1))
+      (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 24)) (then
+      (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_TOP_LAYER_TASK) (i32.const 0) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.convert_i32_u (local.get $detail)) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (i32.const 0) (i32.const 1))
+      (return (i32.const 1))))
+    ;; The result of a validation activation (aux: 1 positive, 0 negative).
+    (if (i32.eq (local.get $kind) (i32.const 26)) (then
+      (call $inputRunState (local.get $run) (global.get $INPUT_STATE_VALIDITY) (local.get $detail) (local.get $target) (i64.const 0)
+        (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1))
+      (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 29)) (then
+      (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_RESET_OUTPUT) (i32.const 0) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (i32.const 0) (i32.const 1))
+      (return (i32.const 1))))
+    ;; A fill changed the target's autofill state; the core invalidated its
+    ;; style (autofill.watpart).
+    (if (i32.eq (local.get $kind) (i32.const 35)) (then
+      (call $inputRunState (local.get $run) (global.get $INPUT_STATE_AUTOFILL) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1))
+      (return (i32.const 1))))
+    ;; A form reset changed a control's value (state 6 with a = 1).
+    (if (i32.eq (local.get $kind) (i32.const 30)) (then
+      (drop (call $elementStateInvalidate (local.get $target) (i32.const 0)))
+      (call $inputRunState (local.get $run) (global.get $INPUT_STATE_VALUE_EDITED) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.const 1) (f64.const 0) (f64.const 0) (i32.const -1))
+      (return (i32.const 1))))
+    ;; An activation opened or closed the target's picker (a color input's,
+    ;; color-picker.watpart): its :open state changed, and the next frame
+    ;; shows the picker or hides it.
+    (if (i32.eq (local.get $kind) (i32.const 36)) (then
+      (call $inputRunState (local.get $run) (global.get $INPUT_STATE_OPEN) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1))
+      (return (i32.const 1))))
+    ;; A followed hyperlink (input-activation.watpart stage 13): its href,
+    ;; parsed against the document base URL of its node document, goes to
+    ;; the host. An href that does not parse follows nothing (HTML "follow
+    ;; the hyperlink": a URL failure returns).
+    (if (i32.eq (local.get $kind) (i32.const 37)) (then
+      (local.set $node (call $requireNode (local.get $target)))
+      (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+      (local.set $href (call $findAttribute (local.get $node) (i32.const 0x036e5b4b) (i32.const 4)))
+      (if (local.get $href) (then
+        (call $urlDocumentBase (i32.load offset=12 (local.get $node)))
+        (if (call $urlParse (i32.load offset=36 (local.get $href)) (i32.load offset=40 (local.get $href))
+              (global.get $urlHref) (global.get $urlHrefLength)) (then
+          (local.set $buffer (call $allocate (i32.add (global.get $urlHrefLength) (i32.const 1))))
+          (memory.copy (local.get $buffer) (global.get $urlHref) (global.get $urlHrefLength))
+          (call $free (i32.load offset=96 (local.get $run)))
+          (i32.store offset=96 (local.get $run) (local.get $buffer))
+          (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_HYPERLINK) (i32.const 0) (i32.const 0)
+            (local.get $target) (i64.const 0) (f64.convert_i32_u (local.get $buffer)) (f64.convert_i32_u (global.get $urlHrefLength))
+            (f64.const 0) (f64.const 0) (i32.const -1) (i32.const 0) (i32.const 1))
+          (return (i32.const 1))))))
+      (return (call $inputRunSourceResume (local.get $run) (global.get $INPUT_OUTCOME_DONE)))))
+    (if (i32.eq (local.get $kind) (i32.const 27)) (then
+      (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_SCROLL_INTO_VIEW) (i32.const 0) (i32.const 0) (local.get $target) (i64.const 0)
+        (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const -1) (i32.const 0) (i32.const 1))
+      (return (i32.const 1))))
+    (call $continuationError)
+    (i32.const 0))
+
+  ;; The cursor effect at the end of the batch $batch of run $run
+  ;; (INPUT_EFFECT_CURSOR): the cursor at the batch's last pointer down,
+  ;; move or up record or wheel record, over the batch's presented
+  ;; geometry, when it is not the one that the input state showed last.
+  ;; The style that a step of the run changed applies. Returns 1 when it
+  ;; notified, 0 when it did not, -1 with the error.
+  (func $inputRunCursor (param $run i32) (param $batch i32) (result i32)
+    (local $index i32) (local $record i32) (local $kind i32) (local $found i32) (local $state i32) (local $keyword i32)
+    (if (i64.eqz (i64.load offset=48 (local.get $batch))) (then (return (i32.const 0))))
+    (local.set $index (i32.load offset=64 (local.get $batch)))
+    (block $done (loop $records
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $record (i32.add (i32.load offset=56 (local.get $batch)) (i32.mul (local.get $index) (global.get $INPUT_RECORD_SIZE))))
+      (local.set $kind (i32.load (local.get $record)))
+      (if (i32.or (i32.and (i32.ge_u (local.get $kind) (global.get $INPUT_KIND_POINTER_DOWN))
+            (i32.le_u (local.get $kind) (global.get $INPUT_KIND_POINTER_UP)))
+          (i32.eq (local.get $kind) (global.get $INPUT_KIND_WHEEL)))
+        (then (local.set $found (i32.const 1)) (br $done)))
+      (br $records)))
+    (if (i32.eqz (local.get $found)) (then (return (i32.const 0))))
+    (local.set $state (call $continuationRequire (i64.load offset=40 (local.get $batch)) (i32.const 50)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $inputPointerCursor (i64.load offset=48 (local.get $batch))
+          (f64.load offset=24 (local.get $record)) (f64.load offset=32 (local.get $record))))
+      (then (return (i32.const -1))))
+    (local.set $keyword (call $inputPointerCursorSupported (global.get $outputPointer) (global.get $outputLength)))
+    (if (i32.eq (local.get $keyword) (i32.load offset=240 (local.get $state))) (then (return (i32.const 0))))
+    (i32.store offset=240 (local.get $state) (local.get $keyword))
+    (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_EFFECT) (global.get $INPUT_EFFECT_CURSOR) (i32.const 0) (i32.const 0)
+      (i64.const 0) (i64.const 0) (f64.convert_i32_u (local.get $keyword)) (f64.convert_i32_u (global.get $outputLength))
+      (f64.const 0) (f64.const 0) (local.get $index) (i32.const 0) (i32.const 0))
+    (i32.const 1))
+
+  (func $inputRunNext (param $handle i64) (result i32)
+    (local $run i32) (local $entry i32) (local $token i64) (local $top i64) (local $code i32) (local $output i32)
+    (local $batchHandle i64) (local $batch i32) (local $action i32)
+    (local.set $run (call $inputRunRequire (local.get $handle)))
+    (if (i32.eqz (local.get $run)) (then (return (i32.const 0))))
+    (if (i64.ne (i64.load offset=24 (local.get $run)) (i64.const 0)) (then (call $continuationError) (return (i32.const 0))))
+    (block $failed
+      (loop $advance
+        (if (i32.load offset=92 (local.get $run)) (then (return (i32.const 0))))
+        (if (i32.lt_u (i32.load offset=84 (local.get $run)) (i32.load offset=80 (local.get $run)))
+          (then
+            (local.set $entry (i32.add (i32.load offset=76 (local.get $run)) (i32.mul (i32.load offset=84 (local.get $run)) (i32.const 88))))
+            (local.set $token (call $continuationClaim (local.get $run)))
+            (if (i64.eqz (local.get $token)) (then (return (i32.const 0))))
+            (i64.store offset=$INPUT_NOTIFICATION_TOKEN (local.get $entry) (local.get $token))
+            (global.set $outputPointer (local.get $entry)) (global.set $outputLength (global.get $INPUT_NOTIFICATION_SIZE))
+            (return (i32.load (local.get $entry)))))
+        (call $inputRunQueueClear (local.get $run))
+        (local.set $top (call $inputRunTop (local.get $run)))
+        (if (i64.ne (local.get $top) (i64.const 0))
+          (then
+            (local.set $code (call $inputActivationNextExport (local.get $top)))
+            (br_if $failed (global.get $errorKind))
+            (if (i32.eqz (local.get $code))
+              (then
+                (drop (call $inputActivationRelease (local.get $top)))
+                (i32.store offset=68 (local.get $run) (i32.sub (i32.load offset=68 (local.get $run)) (i32.const 1)))
+                (br_if $failed (i32.eqz (call $inputRunSourceResume (local.get $run) (i32.const 0))))
+                (br $advance)))
+            (local.set $output (global.get $outputPointer))
+            (br_if $failed (i32.eqz (call $inputRunActivationAction (local.get $run) (i32.load offset=24 (local.get $output))
+              (i64.load offset=8 (local.get $output)) (i64.load offset=16 (local.get $output)) (i32.load offset=28 (local.get $output)))))
+            (br $advance)))
+        (local.set $batchHandle (i64.load offset=40 (local.get $run)))
+        (if (i64.eqz (local.get $batchHandle)) (then (return (i32.const 0))))
+        (if (i32.load offset=100 (local.get $run)) (then (return (i32.const 0))))
+        (local.set $code (call $inputBatchNextExport (local.get $batchHandle)))
+        (br_if $failed (global.get $errorKind))
+        ;; The batch's end: its cursor effect, once.
+        (if (i32.eqz (local.get $code)) (then
+          (i32.store offset=100 (local.get $run) (i32.const 1))
+          (br_if $failed (i32.lt_s (call $inputRunCursor (local.get $run)
+            (call $continuationRequire (local.get $batchHandle) (i32.const 51))) (i32.const 0)))
+          (br $advance)))
+        ;; The action lives in the batch's queue, which executing it can grow.
+        (local.set $action (call $allocateTransient (i32.const 80)))
+        (memory.copy (local.get $action) (global.get $outputPointer) (i32.const 80))
+        (local.set $batch (call $continuationRequire (local.get $batchHandle) (i32.const 51)))
+        (br_if $failed (i32.eqz (call $inputRunInputAction (local.get $run) (local.get $batch) (local.get $action)
+          (i32.load offset=68 (local.get $batch)))))
+        (br $advance)))
+    (call $inputRunAbort (local.get $run))
+    (i32.const 0))
+
+  (func $inputRunResume (param $handle i64) (param $token i64) (param $outcome i32) (result i32)
+    (local $run i32) (local $entry i32)
+    (local.set $run (call $inputRunRequire (local.get $handle)))
+    (if (i32.eqz (local.get $run)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $outcome) (global.get $INPUT_OUTCOME_FAILED)) (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $run) (local.get $token))) (then (return (i32.const 0))))
+    (local.set $entry (i32.add (i32.load offset=76 (local.get $run)) (i32.mul (i32.load offset=84 (local.get $run)) (i32.const 88))))
+    (i32.store offset=84 (local.get $run) (i32.add (i32.load offset=84 (local.get $run)) (i32.const 1)))
+    ;; A host failure ends the run and reaches every claimed action at once.
+    (if (i32.eq (local.get $outcome) (global.get $INPUT_OUTCOME_FAILED))
+      (then (call $inputRunAbort (local.get $run)) (return (i32.const 1))))
+    (if (i32.eqz (i32.load offset=80 (local.get $entry))) (then (return (i32.const 1))))
+    (if (call $inputRunSourceResume (local.get $run)
+        (select (local.get $outcome) (global.get $INPUT_OUTCOME_DONE) (i32.eq (i32.load (local.get $entry)) (global.get $INPUT_NOTIFY_EVENT))))
+      (then (return (i32.const 1))))
+    (call $inputRunAbort (local.get $run))
+    (i32.const 0))
+
+  (func $inputRunRelease (param $handle i64) (result i32)
+    (local $run i32) (local $index i32)
+    (local.set $run (call $continuationFind (local.get $handle) (i32.const 81)))
+    (if (i32.eqz (local.get $run)) (then (return (i32.const 0))))
+    (call $inputRunQueueClear (local.get $run))
+    (local.set $index (i32.load offset=68 (local.get $run)))
+    (block $released (loop $activations
+      (br_if $released (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (drop (call $inputActivationRelease (i64.load (i32.add (i32.load offset=64 (local.get $run)) (i32.mul (local.get $index) (i32.const 8))))))
+      (br $activations)))
+    (call $free (i32.load offset=64 (local.get $run)))
+    (call $free (i32.load offset=76 (local.get $run)))
+    (if (i64.ne (i64.load offset=40 (local.get $run)) (i64.const 0))
+      (then
+        (drop (call $inputBatchReleaseExport (i64.load offset=40 (local.get $run))))
+        (global.set $inputBatchRunDepth (i32.sub (global.get $inputBatchRunDepth) (i32.const 1)))
+        (if (i32.lt_u (global.get $inputBatchRunDepth) (global.get $inputActivationDepth))
+          (then (global.set $inputActivationDepth (i32.const 0))))))
+    (call $continuationRelease (local.get $run))
+    (i32.const 1))
+
+  ;; Binds the scroll owner and the document Selection that the runs of
+  ;; input state $stateHandle execute against; 0 detaches each. A run takes
+  ;; the binding when it begins.
+  (func $inputStateBind (param $stateHandle i64) (param $owner i64) (param $selection i64) (result i32)
+    (local $state i32) (local $entry i32)
+    (local.set $state (call $inputStateRequire (local.get $stateHandle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $owner) (i64.const 0))
+      (then (if (i32.eqz (call $scrollOwnerRequire (local.get $owner))) (then (return (i32.const 0))))))
+    (if (i64.ne (local.get $selection) (i64.const 0))
+      (then
+        (local.set $entry (call $continuationRequire (local.get $selection) (i32.const 49)))
+        (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+        (if (i64.ne (i64.load offset=16 (local.get $entry)) (i64.load offset=16 (local.get $state)))
+          (then (call $setError (i32.const 16) (i32.const 0x036c3080) (i32.const 41) (i32.const 0) (i32.const 0))
+            (return (i32.const 0))))))
+    (i64.store offset=184 (local.get $state) (local.get $owner))
+    (i64.store offset=192 (local.get $state) (local.get $selection))
+    (i32.const 1))
+
+  ;; A run over an input batch that the core began: it owns the batch from
+  ;; here, and releases it on failure. The runs over batches nest (a
+  ;; listener's execCommand runs its own batch): $inputBatchRunDepth counts
+  ;; them, and the transient activation that an activation triggering
+  ;; input event gives ($inputUserActivation) lasts until the run that
+  ;; dispatched it ends.
+  (global $inputBatchRunDepth (mut i32) (i32.const 0))
+  (global $inputActivationDepth (mut i32) (i32.const 0))
+  (func $inputRunAdopt (param $batchHandle i64) (result i64)
+    (local $batch i32) (local $handle i64)
+    (if (i64.eqz (local.get $batchHandle)) (then (return (i64.const 0))))
+    (local.set $batch (call $continuationRequire (local.get $batchHandle) (i32.const 51)))
+    (if (i32.eqz (local.get $batch)) (then (return (i64.const 0))))
+    (local.set $handle (call $inputRunCreate (local.get $batchHandle) (i64.load offset=40 (local.get $batch))))
+    (if (i64.eqz (local.get $handle))
+      (then (drop (call $inputBatchReleaseExport (local.get $batchHandle))))
+      (else (global.set $inputBatchRunDepth (i32.add (global.get $inputBatchRunDepth) (i32.const 1)))))
+    (local.get $handle))
+  ;; A window has transient activation (HTML, "Tracking user
+  ;; activation"): during the run of an activation triggering input event,
+  ;; and after it for the transient activation duration, 5000ms as in
+  ;; Chrome, of the render surface clock its records carry. The timed
+  ;; activation belongs to the document of the event's target, the
+  ;; window's: a script call that checks it from outside a run passes its
+  ;; document and that clock's time ($inputActivationClockSet); a document
+  ;; without a clock (NaN) has the activation of a run only.
+  (global $inputActivationTime (mut f64) (f64.const nan))
+  (global $inputActivationOwner (mut i64) (i64.const 0))
+  (global $inputActivationClock (mut f64) (f64.const nan))
+  (global $inputActivationClockOwner (mut i64) (i64.const 0))
+  (global $inputRecordTime (mut f64) (f64.const nan))
+  (func $inputActivationClockSet (param $document i64) (param $now f64)
+    (global.set $inputActivationClockOwner (local.get $document))
+    (global.set $inputActivationClock (local.get $now)))
+  (func $inputUserActivation (result i32)
+    (local $elapsed f64)
+    (if (i32.and (i32.ne (global.get $inputActivationDepth) (i32.const 0))
+          (i32.ge_u (global.get $inputBatchRunDepth) (global.get $inputActivationDepth)))
+      (then (return (i32.const 1))))
+    (if (i32.or (i64.eqz (global.get $inputActivationOwner))
+          (i64.ne (global.get $inputActivationOwner) (global.get $inputActivationClockOwner)))
+      (then (return (i32.const 0))))
+    (local.set $elapsed (f64.sub (global.get $inputActivationClock) (global.get $inputActivationTime)))
+    (i32.and (f64.ge (local.get $elapsed) (f64.const 0)) (f64.lt (local.get $elapsed) (f64.const 5000))))
+  (func $inputUserActivationGive (param $document i64)
+    (global.set $inputActivationOwner (local.get $document))
+    (global.set $inputActivationTime (global.get $inputRecordTime))
+    (global.set $inputActivationDepth (select (global.get $inputBatchRunDepth) (i32.const 1) (global.get $inputBatchRunDepth))))
+
+  (func $inputRunActivationBegin (param $target i64) (param $operation i32) (result i64)
+    (local $activation i64) (local $handle i64)
+    (local.set $activation (call $inputActivationBegin (local.get $target) (local.get $operation)))
+    (if (i64.eqz (local.get $activation)) (then (return (i64.const 0))))
+    (local.set $handle (call $inputRunCreate (i64.const 0) (i64.const 0)))
+    (if (i64.eqz (local.get $handle)) (then (drop (call $inputActivationRelease (local.get $activation))) (return (i64.const 0))))
+    (call $inputRunPush (call $inputRunRequire (local.get $handle)) (local.get $activation))
+    (local.get $handle))
+
+  ;; Exports: each runs its body as one composite operation, whose nested
+  ;; operations keep the transient memory.
+  (func (export "input_state_bind") (param $state i64) (param $owner i64) (param $selection i64) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $inputStateBind (local.get $state) (local.get $owner) (local.get $selection)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "input_run_begin") (param $state i64) (param $snapshot i64) (param $records i32) (param $bytes i32)
+    (param $count i32) (param $touchPanning i32) (result i64)
+    (local $result i64)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $inputRunAdopt (call $inputBatchBeginExport (local.get $state) (local.get $snapshot)
+      (local.get $records) (local.get $bytes) (local.get $count) (local.get $touchPanning))))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "input_run_edit_begin") (param $state i64) (param $target i64) (param $root i64) (param $command i32)
+    (param $code i32) (param $text i32) (param $length i32) (result i64)
+    (local $result i64)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $inputRunAdopt (call $inputEditBeginExport (local.get $state) (local.get $target) (local.get $root)
+      (local.get $command) (local.get $code) (local.get $text) (local.get $length))))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "input_run_adopt") (param $batch i64) (result i64)
+    (local $result i64)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $inputRunAdopt (local.get $batch)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  ;; The host's answer to clipboard read $operation (INPUT_EFFECT_CLIPBOARD_READ)
+  ;; of input state $state: INPUT_CLIPBOARD_READ_REPLY with the clipboard's
+  ;; UTF-8 text [$text, +$length), or INPUT_CLIPBOARD_READ_REFUSE without
+  ;; text. A reply gives the run that pastes the text at the paste key's
+  ;; target, as input_run_edit_begin with the paste command does. A refusal,
+  ;; or the answer to an operation that a later paste key replaced or that
+  ;; was answered, gives 0 and runs nothing. 0 with the error on failure.
+  (func (export "input_run_clipboard_answer") (param $state i64) (param $operation i32) (param $answer i32)
+    (param $text i32) (param $length i32) (result i64)
+    (local $result i64) (local $target i64) (local $root i64)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (block $done
+      (if (i32.eqz (call $inputStateRequire (local.get $state))) (then (br $done)))
+      (if (i32.eqz (i32.or
+            (i32.and (i32.eq (local.get $answer) (global.get $INPUT_CLIPBOARD_READ_REPLY)) (call $validByteRange (local.get $text) (local.get $length)))
+            (i32.and (i32.eq (local.get $answer) (global.get $INPUT_CLIPBOARD_READ_REFUSE)) (i32.eqz (local.get $length)))))
+        (then (call $inputError (i32.const 0)) (br $done)))
+      (br_if $done (i32.or (i32.eqz (local.get $operation))
+        (i32.or (i32.ne (local.get $operation) (global.get $inputClipboardReadOperation))
+          (i64.ne (local.get $state) (global.get $inputClipboardReadState)))))
+      (local.set $target (global.get $inputClipboardReadTarget))
+      (local.set $root (global.get $inputClipboardReadRoot))
+      (if (i32.eq (local.get $answer) (global.get $INPUT_CLIPBOARD_READ_REPLY))
+        (then (local.set $result (call $inputRunAdopt (call $inputEditBeginExport (local.get $state) (local.get $target) (local.get $root)
+          (global.get $INPUT_EDIT_CLIPBOARD) (global.get $INPUT_EDIT_PASTE) (local.get $text) (local.get $length))))))
+      (call $inputClipboardReadClear))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "input_run_activation_begin") (param $target i64) (param $operation i32) (param $now f64) (result i64)
+    (local $result i64)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (if (call $requireNode (local.get $target))
+      (then (call $inputActivationClockSet (call $inputActivationDocument (i32.wrap_i64 (local.get $target))) (local.get $now))))
+    (local.set $result (call $inputRunActivationBegin (local.get $target) (local.get $operation)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "input_run_next") (param $run i64) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $inputRunNext (local.get $run)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "input_run_resume") (param $run i64) (param $token i64) (param $outcome i32) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $inputRunResume (local.get $run) (local.get $token) (local.get $outcome)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  ;; Release keeps the error and the output of the operation that failed,
+  ;; so a host releases in its finally block without losing them.
+  (func (export "input_run_release") (param $run i64) (result i32)
+    (local $result i32) (local $kind i32) (local $pointer i32) (local $length i32) (local $a i32) (local $b i32)
+    (local.set $kind (global.get $errorKind)) (local.set $pointer (global.get $errorPointer))
+    (local.set $length (global.get $errorLength)) (local.set $a (global.get $errorDetailA)) (local.set $b (global.get $errorDetailB))
+    (global.set $operationNested (i32.const 1))
+    (local.set $result (call $inputRunRelease (local.get $run)))
+    (global.set $operationNested (i32.const 0))
+    (call $setError (local.get $kind) (local.get $pointer) (local.get $length) (local.get $a) (local.get $b))
+    (local.get $result))
+
+  ;; The names of the event codes of an input batch notification, of the
+  ;; inputType codes (INPUT_EVENT_FIELD_INPUT_TYPE) and of the pointer types
+  ;; (INPUT_EVENT_FIELD_POINTER_TYPE_CORE); code 0 has none.
+  (data (i32.const 0x036ba3d0)
+    "\00\0apointerout\0cpointerleave\0bpointerover\0cpointerenter\08mouseout\0amouseleave\09mouseover\0amouseenter"
+    "\0bpointerdown\09mousedown\0bpointermove\09mousemove\09pointerup\07mouseup\0dpointercancel\12lostpointercapture"
+    "\11gotpointercapture\05wheel\07keydown\05keyup\10compositionstart\11compositionupdate\0ecompositionend"
+    "\0bbeforeinput\05input\06change\04copy\03cut\05paste\0bcontextmenu\08dblclick\06cancel")
+  ;; The inputType names (Input Events), by code: the codes of text
+  ;; controls (1 to 11), then those of editable content (editing.watpart).
+  ;; Code 35 is insertHTML, whose inputType Chrome leaves empty.
+  (data (i32.const 0x036be400)
+    "\00\15deleteContentBackward\14deleteContentForward\0finsertLineBreak\0ainsertText\15insertCompositionText"
+    "\15insertReplacementText\0finsertFromPaste\0einsertFromDrop\0bdeleteByCut\12deleteWordBackward\11deleteWordForward"
+    "\0finsertParagraph\0bhistoryUndo\0bhistoryRedo\0aformatBold\0cformatItalic\0fformatUnderline\13formatStrikeThrough"
+    "\0fformatSubscript\11formatSuperscript\0fformatFontColor\0fformatBackColor\0eformatFontName\0cformatRemove\0ainsertLink"
+    "\11formatJustifyLeft\13formatJustifyCenter\12formatJustifyRight\11formatJustifyFull\0cformatIndent\0dformatOutdent"
+    "\11insertOrderedList\13insertUnorderedList\14insertHorizontalRule\00")
+  (data (i32.const 0x036ba5e0) "\00\05mouse\03pen\05touch")
+  (data (i32.const 0x036ba600) "unknown inputType ")
+  (data (i32.const 0x036ba620) "; use one of ")
+  (data (i32.const 0x036ba630) ", ")
+  ;; The DOM event types of the activation event codes (source 1, the
+  ;; activation actions that are events; every other code has none) and of
+  ;; the tasks that a host runs after a run (source 2, the TOP_LAYER_TASK_*
+  ;; kind of top_layer_task_claim).
+  (data (i32.const 0x036ba640)
+    "\00\04blur\08focusout\05focus\07focusin\05click\05input\06change\00\00\00\00\00\00\00\06submit\00\00\00"
+    "\0cbeforetoggle\06cancel\00\00\00\00\07invalid\00\00\05reset\00\00\00\00\07keydown\05keyup")
+  (data (i32.const 0x036ba6c0) "\00\06toggle\05close")
+  ;; The events of a rendering update that a native host notifies itself
+  ;; (source 3): 1 scroll at each scroll target of a presented frame
+  ;; (document_frame_scrolled), 2 scrollend at each target that
+  ;; scroll_end_next gives on a frame that changed nothing, and 3 to 10 the
+  ;; transition and CSS animation events of the frame surface
+  ;; (frame_animations_events).
+  (data (i32.const 0x036ba6e0) "\00\06scroll\09scrollend\0dtransitionrun\0ftransitionstart\0dtransitionend\10transitioncancel"
+    "\0eanimationstart\12animationiteration\0canimationend\0fanimationcancel")
+  (global $INPUT_ACTIVATION_EVENT_NAME_COUNT i32 (i32.const 35))
+  (global $INPUT_TASK_EVENT_NAME_COUNT i32 (i32.const 3))
+  (global $INPUT_FRAME_EVENT_NAME_COUNT i32 (i32.const 11))
+  ;; The source of an event notification that a host makes itself: the
+  ;; event of a task it runs after a run, whose token a notification gave
+  ;; (effect 3) or details_toggle_take listed; and the event of a frame
+  ;; it presents (INPUT_FRAME_EVENT_*).
+  (global $INPUT_SOURCE_TASK i32 (i32.const 2))
+  (global $INPUT_SOURCE_FRAME i32 (i32.const 3))
+  (global $INPUT_FRAME_EVENT_SCROLL i32 (i32.const 1))
+  (global $INPUT_FRAME_EVENT_SCROLLEND i32 (i32.const 2))
+  (global $INPUT_FRAME_EVENT_TRANSITIONRUN i32 (i32.const 3))
+  (global $INPUT_FRAME_EVENT_TRANSITIONSTART i32 (i32.const 4))
+  (global $INPUT_FRAME_EVENT_TRANSITIONEND i32 (i32.const 5))
+  (global $INPUT_FRAME_EVENT_TRANSITIONCANCEL i32 (i32.const 6))
+  (global $INPUT_FRAME_EVENT_ANIMATIONSTART i32 (i32.const 7))
+  (global $INPUT_FRAME_EVENT_ANIMATIONITERATION i32 (i32.const 8))
+  (global $INPUT_FRAME_EVENT_ANIMATIONEND i32 (i32.const 9))
+  (global $INPUT_FRAME_EVENT_ANIMATIONCANCEL i32 (i32.const 10))
+  (global $INPUT_EVENT_NAME_COUNT i32 (i32.const 33))
+  (global $INPUT_TYPE_COUNT i32 (i32.const 36))
+  ;; The inputTypes that the host editing commands take are among the
+  ;; first twelve.
+  (global $INPUT_TYPE_HOST_COUNT i32 (i32.const 12))
+  ;; The DOM event type of the event of source $source (INPUT_SOURCE_*)
+  ;; with code $code: 1 with the type as standard output, 0 for a code that
+  ;; names no event.
+  (func (export "input_event_type") (param $source i32) (param $code i32) (result i32)
+    (local $named i32)
+    (call $beginOperation)
+    (if (i32.eq (local.get $source) (global.get $INPUT_SOURCE_BATCH))
+      (then (local.set $named (call $sceneListName (i32.const 0x036ba3d0) (global.get $INPUT_EVENT_NAME_COUNT) (local.get $code)))))
+    (if (i32.eq (local.get $source) (global.get $INPUT_SOURCE_ACTIVATION))
+      (then (local.set $named
+        (call $sceneListName (i32.const 0x036ba640) (global.get $INPUT_ACTIVATION_EVENT_NAME_COUNT) (local.get $code)))))
+    (if (i32.eq (local.get $source) (global.get $INPUT_SOURCE_TASK))
+      (then (local.set $named (call $sceneListName (i32.const 0x036ba6c0) (global.get $INPUT_TASK_EVENT_NAME_COUNT) (local.get $code)))))
+    (if (i32.eq (local.get $source) (global.get $INPUT_SOURCE_FRAME))
+      (then (local.set $named (call $sceneListName (i32.const 0x036ba6e0) (global.get $INPUT_FRAME_EVENT_NAME_COUNT) (local.get $code)))))
+    (i32.and (local.get $named) (i32.ne (global.get $outputLength) (i32.const 0))))
+  (func (export "input_type_name") (param $code i32) (result i32)
+    (call $beginOperation)
+    (call $sceneListName (i32.const 0x036be400) (global.get $INPUT_TYPE_COUNT) (local.get $code)))
+  ;; Whether an edit of inputType $type inserts the record's text: 4 to 8,
+  ;; and insertHTML (35) in a text control.
+  (func $inputTypeInsertsText (param $type i32) (result i32)
+    (i32.or (i32.and (i32.ge_u (local.get $type) (i32.const 4)) (i32.le_u (local.get $type) (i32.const 8)))
+      (i32.eq (local.get $type) (i32.const 35))))
+  (func (export "input_pointer_type_name") (param $code i32) (result i32)
+    (call $beginOperation)
+    (call $sceneListName (i32.const 0x036ba5e0) (i32.const 4) (local.get $code)))
+  ;; The inputType codes that an editing command takes: insertText takes
+  ;; insertLineBreak (with no text), insertText, insertReplacementText,
+  ;; insertFromPaste and insertFromDrop; deleteSelection takes
+  ;; deleteContentBackward, deleteContentForward and deleteByCut (bit n:
+  ;; code n).
+  (global $INPUT_TYPES_INSERT_TEXT i32 (i32.const 0))
+  (global $INPUT_TYPES_DELETE_SELECTION i32 (i32.const 1))
+  (func $inputTypeMask (param $set i32) (result i32)
+    (select (i32.const 0x1d8) (i32.const 0x206) (i32.eq (local.get $set) (global.get $INPUT_TYPES_INSERT_TEXT))))
+  ;; The code of the inputType at $pointer for the commands of $set
+  ;; (INPUT_TYPES_*), or 0 with the message that names the allowed types as
+  ;; output.
+  (func (export "input_type_code") (param $set i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $mask i32) (local $code i32) (local $entry i32) (local $first i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $mask (call $inputTypeMask (local.get $set)))
+    (local.set $entry (i32.const 0x036be400))
+    (block $done (loop $codes
+      (br_if $done (i32.ge_u (local.get $code) (global.get $INPUT_TYPE_HOST_COUNT)))
+      (if (i32.and (i32.ne (i32.and (local.get $mask) (i32.shl (i32.const 1) (local.get $code))) (i32.const 0))
+            (call $stringsEqual (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry))
+              (local.get $pointer) (local.get $length)))
+        (then (return (local.get $code))))
+      (local.set $entry (i32.add (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry))))
+      (local.set $code (i32.add (local.get $code) (i32.const 1)))
+      (br $codes)))
+    (call $specifiedStart (i32.add (local.get $length) (i32.const 160)))
+    (call $specifiedAppend (i32.const 0x036ba600) (i32.const 18))
+    (call $specifiedAppend (local.get $pointer) (local.get $length))
+    (call $specifiedAppend (i32.const 0x036ba620) (i32.const 13))
+    (local.set $entry (i32.const 0x036be400))
+    (local.set $code (i32.const 0))
+    (local.set $first (i32.const 1))
+    (block $listed (loop $names
+      (br_if $listed (i32.ge_u (local.get $code) (global.get $INPUT_TYPE_HOST_COUNT)))
+      (if (i32.and (local.get $mask) (i32.shl (i32.const 1) (local.get $code)))
+        (then
+          (if (i32.eqz (local.get $first)) (then (call $specifiedAppend (i32.const 0x036ba630) (i32.const 2))))
+          (local.set $first (i32.const 0))
+          (call $specifiedAppend (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry)))))
+      (local.set $entry (i32.add (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry))))
+      (local.set $code (i32.add (local.get $code) (i32.const 1)))
+      (br $names)))
+    (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+    (i32.const 0))

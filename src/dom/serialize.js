@@ -11,10 +11,9 @@
 // text, host resources (image sources, canvas paint sources), and scroll
 // requests. SVG diagnostics read retained native path definitions and bounds.
 // An element or a ::before or ::after that declares transitions keeps its
-// resolved transition definitions and CSS transform for the renderer's
-// transition diff.
+// CSS transform for the renderer.
 
-import { animationProperty, animationTransitionDefinitions, animationValueFromText } from "../dom-wasm/animation.js";
+import { animationProperty, animationValueFromText } from "../dom-wasm/animation.js";
 import { PSEUDO_ELEMENT_NAMES, pseudoElementTarget } from "./pseudo-element-target.js";
 import { readSceneRowStyle, recordSceneStyleGeneration } from "../dom-wasm/scene-style.js";
 import { layoutConstant } from "../wasm/layout-table.js";
@@ -165,7 +164,6 @@ export function serializeToScene(
   {
     viewportWidth,
     viewportHeight,
-    generatedContent = null,
     viewport: renderViewport = null,
   } = {},
 ) {
@@ -177,15 +175,6 @@ export function serializeToScene(
   prepareSceneDocument(root, {
     viewportWidth, viewportHeight, deviceScale: renderViewport?.density ?? renderViewport?.deviceScale,
   });
-  if (generatedContent) {
-    for (const { element, pseudoElement, text } of generatedContent) {
-      core.sceneGeneratedOverride(
-        element._coreHandle,
-        pseudoElement === "::before" ? 1 : 2,
-        text,
-      );
-    }
-  }
   // The font registry whose catalog binds the faces of the publication: a
   // renderer lays it out only with that registry's engine sources.
   const ownerDocument = nodeMember(root, "nodeType") === 9 ? root : nodeMember(root, "ownerDocument");
@@ -467,18 +456,14 @@ export function serializeToScene(
         const node = { display: DISPLAY_CODE_NAMES[box.display] };
         if (box.kind === SCENE.BOX_BEFORE || box.kind === SCENE.BOX_AFTER) {
           // The node of a ::before or ::after is its animations' target;
-          // one that declares transitions carries its lists, record and
-          // transform as an element's node does (elementScene).
+          // one that declares transitions carries its transform as an
+          // element's node does (elementScene).
           const element = core.wrapperFor(box.handle);
           const pseudo = core.status("scene_box_pseudo_kind", box.kind);
           node.pseudoElement = PSEUDO_ELEMENT_NAMES[pseudo];
           pseudoIndexOf.set(pseudoElementTarget(element, node.pseudoElement), index);
           generatedBoxRows.push({ row: index, element });
-          if (box.flags & BOX_TRANSITIONS) {
-            node.transitionDefinitions = animationTransitionDefinitions(element, pseudo);
-            node._coreRecord = core.engineRecordAfterChange(box.stableId, box.sourceRevision);
-            node.transform = elementTransform(element, pseudo);
-          }
+          if (box.flags & BOX_TRANSITIONS) node.transform = elementTransform(element, pseudo);
         }
         if (box.flags & BOX_BFC) node.bfc = true;
         if (box.flags & BOX_INLINE_CONTEXT) node.inlineCtx = true;
@@ -580,24 +565,14 @@ export function serializeToScene(
     // Built field by field: this runs once per element per serialization,
     // and object spreads here were a measurable share of the frame.
     const node = {};
-    // A box that declares transitions also keeps an owned copy of its
-    // unrelocated record: the renderer reads transition endpoints from the
-    // previous and next serialization, never from the shared engine buffer.
-    // The copy leaves out the effects of the running transitions that
-    // computed resolution applies (engine_record_after_change).
-    //
-    // The record carries the transform list already folded into one affine
+    // A box that declares transitions keeps the CSS form of its transform:
+    // the record carries the transform list already folded into one affine
     // (engine-transform.watpart), which CSS cannot interpolate: matching
     // function lists interpolate component-wise (an angle for rotate()),
-    // matrices only as the mismatched-list fallback. So the CSS form comes
-    // along too, per serialization and immutable like the record — the same
-    // resolved-fields shape the render surface's transform-only frames
-    // already put on a retained node.
-    if (box.flags & BOX_TRANSITIONS) {
-      node.transitionDefinitions = animationTransitionDefinitions(el);
-      node._coreRecord = core.engineRecordAfterChange(box.stableId, box.sourceRevision);
-      node.transform = elementTransform(el);
-    }
+    // matrices only as the mismatched-list fallback. It is immutable per
+    // serialization, the same resolved-fields shape the render surface's
+    // transform-only frames already put on a retained node.
+    if (box.flags & BOX_TRANSITIONS) node.transform = elementTransform(el);
     if (el === root) Object.assign(node, rootWriting);
     node.display = display;
     // The element behind the box, for the core's engine record. Handles

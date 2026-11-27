@@ -367,15 +367,17 @@ export const LAYOUT_NODE_OFFSET_ROW_GAP = layoutConstant("NODE_ROW_GAP"); // f32
 export const LAYOUT_NODE_OFFSET_COLUMN_GAP = layoutConstant("NODE_COLUMN_GAP"); // f32
 // flex ends at 0x108 = 264
 
-// Text (Slice 6). Applies when display:DISPLAY_TEXT. fontIndex/fontWeight/
-// fontStyle mirror CMD_TEXT's paint-time fields (same enums); fontSize is
+// Text (Slice 6). Applies when display:DISPLAY_TEXT. fontIndex, fontStyle
+// and the CSS weight go to CMD_TEXT's paint-time fields; fontWeight (in
+// hundreds) selects the face; fontSize is
 // the used px size (WAT sets HarfBuzz's scale from this via
 // hb_font_set_scale at shape time). lineHeight is tagged like width/height
 // (0=normal, 1=length px, 2=number ×fontSize). textAlign applies within
 // each line box. These are STYLE, so — like flex — they sit BEFORE
 // changedGen.
 export const LAYOUT_NODE_OFFSET_FONT_INDEX = layoutConstant("NODE_FONT_INDEX"); // u16
-export const LAYOUT_NODE_OFFSET_FONT_WEIGHT = layoutConstant("NODE_FONT_WEIGHT"); // u8
+export const LAYOUT_NODE_OFFSET_FONT_WEIGHT = layoutConstant("NODE_FONT_WEIGHT"); // u8, in hundreds
+export const LAYOUT_NODE_OFFSET_FONT_CSS_WEIGHT = layoutConstant("NODE_FONT_CSS_WEIGHT"); // u16, 1 to 1000
 export const LAYOUT_NODE_OFFSET_FONT_STYLE = layoutConstant("NODE_FONT_STYLE"); // u8: 0=normal, 1=italic
 export const LAYOUT_NODE_OFFSET_FONT_SIZE = layoutConstant("NODE_FONT_SIZE"); // f32
 export const LAYOUT_NODE_OFFSET_LINE_HEIGHT_TAG = layoutConstant("NODE_LINE_HEIGHT_TAG"); // u8: 0=normal,1=length,2=number
@@ -1506,7 +1508,7 @@ export const TEXT_ALIGN_LEFT = layoutConstant("TEXT_ALIGN_LEFT");
 export const TEXT_ALIGN_CENTER = layoutConstant("TEXT_ALIGN_CENTER");
 export const TEXT_ALIGN_RIGHT = layoutConstant("TEXT_ALIGN_RIGHT");
 
-// font-style values (Slice 6). Matches CMD_TEXT_OFFSET_STYLE's encoding.
+// font-style values (Slice 6). Match the style bits of CMD_TEXT_OFFSET_WEIGHT_AND_STYLE.
 export const FONT_STYLE_NORMAL = layoutConstant("FONT_STYLE_NORMAL");
 export const FONT_STYLE_ITALIC = layoutConstant("FONT_STYLE_ITALIC");
 
@@ -2295,8 +2297,12 @@ export const CMD_TEXT_OFFSET_BL = layoutConstant("CMD_TEXT_OFFSET_BL"); // f32 b
 export const CMD_TEXT_OFFSET_COLOR = layoutConstant("CMD_TEXT_OFFSET_COLOR"); // f32[4]
 export const CMD_TEXT_OFFSET_UPEM = layoutConstant("CMD_TEXT_OFFSET_UPEM"); // u16
 export const CMD_TEXT_OFFSET_FONT = layoutConstant("CMD_TEXT_OFFSET_FONT"); // u16 fontIndex
-export const CMD_TEXT_OFFSET_WEIGHT = layoutConstant("CMD_TEXT_OFFSET_WEIGHT"); // u8
-export const CMD_TEXT_OFFSET_STYLE = layoutConstant("CMD_TEXT_OFFSET_STYLE"); // u8 (0=normal, 1=italic)
+// u16: the CSS weight in bits 0-9 (CMD_TEXT_WEIGHT_MASK) and the font style
+// (0=normal, 1=italic) in bits 12-13 (CMD_TEXT_STYLE_SHIFT, CMD_TEXT_STYLE_MASK).
+export const CMD_TEXT_OFFSET_WEIGHT_AND_STYLE = layoutConstant("CMD_TEXT_OFFSET_WEIGHT_AND_STYLE");
+export const CMD_TEXT_WEIGHT_MASK = layoutConstant("CMD_TEXT_WEIGHT_MASK");
+export const CMD_TEXT_STYLE_SHIFT = layoutConstant("CMD_TEXT_STYLE_SHIFT");
+export const CMD_TEXT_STYLE_MASK = layoutConstant("CMD_TEXT_STYLE_MASK");
 // u16: the variation key of the glyph outlines, a shaping context index
 // (0 for none); text_variation_control reads its variation control.
 export const CMD_TEXT_OFFSET_VARIATIONS = layoutConstant("CMD_TEXT_OFFSET_VARIATIONS");
@@ -4096,7 +4102,7 @@ export const LAYOUT_CACHE_ENTRY_SIZE = layoutConstant("LAYOUT_CACHE_ENTRY_SIZE")
 // (pre-existing) box-granularity contract.
 export const PREV_PAINTED_BOX_BASE = layoutConstant("PREV_PAINTED_BOX_BASE");
 export const PREV_PAINTED_BOX_SIZE = layoutConstant("PREV_PAINTED_BOX_SIZE");
-// D2 piece B: the per-frame scroll table of CUMULATIVE device-px offsets
+// D2 piece B: the per-frame scroll table of CUMULATIVE CSS-px offsets
 // (f32 dx, f32 dy - the sum of active ancestor scopes, including this
 // one). Entry 0 belongs to the root/no-scroller state and stays zero;
 // entry node + 1 is a scroll container's CMD_SET_SCROLL scope, resolved

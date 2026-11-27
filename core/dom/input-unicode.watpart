@@ -1,0 +1,1220 @@
+  ;; Unicode 17.0.0 extended grapheme clusters, UAX #29 revision 47, GB1..GB999.
+  ;; https://www.unicode.org/reports/tr29/tr29-47.html
+  ;; Full GCB, Extended_Pictographic, and Indic_Conjunct_Break properties from:
+  ;; https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakProperty.txt
+  ;; https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-data.txt
+  ;; https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
+  ;; Unicode data copyright Unicode, Inc.; https://www.unicode.org/license.txt.
+  ;; This pins default Intl.Segmenter grapheme semantics to Unicode 17, not the
+  ;; host ICU/locale version. There is no locale import or per-scalar allocation.
+  ;;
+  ;; Transport: the DOMString transport is WTF-8 ($domStringRead). A non-BMP
+  ;; scalar counts as TWO UTF16 units and a lone surrogate as ONE unit; its
+  ;; three bytes keep its identity. Preserve original JS pieces when splicing
+  ;; strings; never round the native UTF16 selection to scalars.
+  ;; ByteOffset returns a RELATIVE byte offset, -1 if the requested position
+  ;; splits a surrogate pair (there is no UTF8 boundary for that UTF16 split).
+  ;; This -1 is not an error. The host can slice its original UTF16 string at
+  ;; that exact offset then encode each piece, a lone surrogate as WTF-8.
+  ;; ByteOffset clamps signed offsets <=0 to 0 and offsets >=length to bytes.
+  ;; Previous/Next compare the ORIGINAL signed UTF16 offset strictly: previous
+  ;; above end is end; next below zero is zero; previous <=0 is zero; next at
+  ;; or above end is end. Interior-pair offsets participate without rounding.
+  ;; Empty strings return zero. All offsets/results are signed i32; raw byte
+  ;; lengths above INT32_MAX are rejected so UTF16 results cannot overflow.
+  ;; Internal callers supply valid ranges. Raw exports beginOperation, validate
+  ;; byte ranges, return -1 + status1 on invalid ranges; success clears errors.
+  ;; Raw malformed UTF8 follows the $domStringRead contract: each malformed
+  ;; lead consumes one byte as U+FFFD. Host transport never uses it.
+  ;;
+  ;; Immutable module-lifetime property data: passive segment, lazy allocation
+  ;; of 6664 bytes (8192 allocator capacity), dropped after memory.init. It is
+  ;; not a retained object/handle and occupies no reserved static memory.
+  ;; Sorted disjoint 8-byte ranges: start | property<<24, inclusive end.
+  ;; Property bits0..3: Other0 CR1 LF2 Control3 Extend4 ZWJ5 RI6 Prepend7
+  ;; SpacingMark8 L9 V10 T11 LV12 LVT13; bit4 Extended_Pictographic;
+  ;; bits5..6 InCB: None0 Consonant1 Extend2 Linker3.
+  ;; Hangul AC00..D7A3 LV/LVT is algorithmic; all other nonzero ranges are
+  ;; merged only when adjacent with identical full property bytes.
+  (global $inputUnicodeTable (mut i32) (i32.const 0))
+
+  (func $inputUnicodeProperties (param $value i32) (result i32)
+    (local $low i32) (local $high i32) (local $mid i32)
+    (local $entry i32) (local $packed i32)
+    ;; ASCII and Hangul need neither allocation nor binary lookup.
+    (if (i32.lt_u (local.get $value) (i32.const 128)) (then
+      (if (i32.eq (local.get $value) (i32.const 13)) (then (return (i32.const 1))))
+      (if (i32.eq (local.get $value) (i32.const 10)) (then (return (i32.const 2))))
+      (if (i32.or (i32.lt_u (local.get $value) (i32.const 32))
+          (i32.eq (local.get $value) (i32.const 127))) (then (return (i32.const 3))))
+      (return (i32.const 0))))
+    ;; GraphemeBreakProperty.txt gives the surrogates D800..DFFF Control; a
+    ;; DOMString reads a lone surrogate as its code point ($domStringRead).
+    (if (call $xmlBetween (local.get $value) (i32.const 55296) (i32.const 57343)) (then (return (i32.const 3))))
+    (if (call $xmlBetween (local.get $value) (i32.const 44032) (i32.const 55203)) (then
+      (return (select (i32.const 12) (i32.const 13)
+        (i32.eqz (i32.rem_u (i32.sub (local.get $value) (i32.const 44032)) (i32.const 28)))))))
+    (if (i32.eqz (global.get $inputUnicodeTable)) (then
+      (global.set $inputUnicodeTable (call $allocate (i32.const 6664)))
+      (memory.init $inputUnicodeData (global.get $inputUnicodeTable) (i32.const 0) (i32.const 6664))
+      (data.drop $inputUnicodeData)))
+    (local.set $high (i32.const 833))
+    (block $missing (loop $search
+      (br_if $missing (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $mid (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (global.get $inputUnicodeTable) (i32.shl (local.get $mid) (i32.const 3))))
+      (local.set $packed (i32.load (local.get $entry)))
+      (if (i32.lt_u (local.get $value) (i32.and (local.get $packed) (i32.const 0xffffff)))
+        (then (local.set $high (local.get $mid)))
+        (else
+          (if (i32.le_u (local.get $value) (i32.load offset=4 (local.get $entry)))
+            (then (return (i32.shr_u (local.get $packed) (i32.const 24)))))
+          (local.set $low (i32.add (local.get $mid) (i32.const 1)))))
+      (br $search)))
+    (i32.const 0))
+
+  (func $inputUtf16Length (param $pointer i32) (param $length i32) (result i32)
+    (local $end i32) (local $units i32) (local $value i32)
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $value (call $domStringRead (local.get $pointer) (local.get $end)))
+      (local.set $units (i32.add (local.get $units)
+        (i32.add (i32.const 1) (i32.gt_u (local.get $value) (i32.const 65535)))))
+      (local.set $pointer (i32.add (local.get $pointer) (global.get $cssUnicodeWidth)))
+      (br $scalars)))
+    (local.get $units))
+
+  (func $inputUtf16ByteOffset (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (local $end i32) (local $bytes i32) (local $units i32) (local $value i32)
+    (if (i32.le_s (local.get $offset) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $bytes) (local.get $length)))
+      (local.set $value (call $domStringRead (i32.add (local.get $pointer) (local.get $bytes)) (local.get $end)))
+      (local.set $units (i32.add (local.get $units)
+        (i32.add (i32.const 1) (i32.gt_u (local.get $value) (i32.const 65535)))))
+      (if (i32.gt_u (local.get $units) (local.get $offset)) (then (return (i32.const -1))))
+      (local.set $bytes (i32.add (local.get $bytes) (global.get $cssUnicodeWidth)))
+      (br_if $done (i32.eq (local.get $units) (local.get $offset)))
+      (br $scalars)))
+    (local.get $bytes))
+
+  ;; WTF-8 split and join. DOM offsets count UTF-16 code units, and an offset
+  ;; between the two units of a surrogate pair is valid: "substring data",
+  ;; "replace data" and "split a Text node" (DOM) use it without rounding. No
+  ;; byte offset is between the two halves of a four-byte sequence, so a
+  ;; split there writes each half as the three-byte sequence of its lone
+  ;; surrogate. A join of a lone high surrogate and a following lone low
+  ;; surrogate writes one four-byte sequence, so stored text stays canonical
+  ;; WTF-8 and equal text has equal bytes.
+  (func $wtf8WriteSurrogate (param $output i32) (param $unit i32)
+    (i32.store8 (local.get $output) (i32.const 0xed))
+    (i32.store8 offset=1 (local.get $output) (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $unit) (i32.const 6)) (i32.const 63))))
+    (i32.store8 offset=2 (local.get $output) (i32.or (i32.const 0x80) (i32.and (local.get $unit) (i32.const 63)))))
+  ;; The code units [$from, $to) of the WTF-8 text [$pointer, +$length), as
+  ;; WTF-8 at $output when it is not 0. Returns their byte length.
+  (func $wtf8Units (param $pointer i32) (param $length i32) (param $from i32) (param $to i32) (param $output i32) (result i32)
+    (local $index i32) (local $units i32) (local $lead i32) (local $width i32) (local $written i32) (local $value i32)
+    (if (i32.ge_s (local.get $from) (local.get $to)) (then (return (i32.const 0))))
+    (block $done (loop $scalars
+      (br_if $done (i32.or (i32.ge_u (local.get $index) (local.get $length)) (i32.ge_s (local.get $units) (local.get $to))))
+      (local.set $lead (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (local.set $width (select (i32.const 4)
+        (select (i32.const 3) (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $lead) (i32.const 192)))
+          (i32.ge_u (local.get $lead) (i32.const 224)))
+        (i32.ge_u (local.get $lead) (i32.const 240))))
+      (if (i32.eq (local.get $width) (i32.const 4))
+        (then
+          ;; The pair's supplementary value less 0x10000.
+          (local.set $value (i32.or (i32.or
+            (i32.shl (i32.and (local.get $lead) (i32.const 7)) (i32.const 18))
+            (i32.shl (i32.and (i32.load8_u offset=1 (i32.add (local.get $pointer) (local.get $index))) (i32.const 63)) (i32.const 12)))
+            (i32.or
+              (i32.shl (i32.and (i32.load8_u offset=2 (i32.add (local.get $pointer) (local.get $index))) (i32.const 63)) (i32.const 6))
+              (i32.and (i32.load8_u offset=3 (i32.add (local.get $pointer) (local.get $index))) (i32.const 63)))))
+          (local.set $value (i32.sub (local.get $value) (i32.const 0x10000)))
+          (if (i32.ge_s (local.get $units) (local.get $from))
+            (then
+              (if (i32.eq (i32.add (local.get $units) (i32.const 1)) (local.get $to))
+                (then
+                  (if (local.get $output) (then (call $wtf8WriteSurrogate (i32.add (local.get $output) (local.get $written))
+                    (i32.or (i32.const 0xd800) (i32.shr_u (local.get $value) (i32.const 10))))))
+                  (local.set $written (i32.add (local.get $written) (i32.const 3))))
+                (else
+                  (if (local.get $output) (then (memory.copy (i32.add (local.get $output) (local.get $written))
+                    (i32.add (local.get $pointer) (local.get $index)) (i32.const 4))))
+                  (local.set $written (i32.add (local.get $written) (i32.const 4))))))
+            (else
+              (if (i32.eq (i32.add (local.get $units) (i32.const 1)) (local.get $from))
+                (then
+                  (if (local.get $output) (then (call $wtf8WriteSurrogate (i32.add (local.get $output) (local.get $written))
+                    (i32.or (i32.const 0xdc00) (i32.and (local.get $value) (i32.const 0x3ff))))))
+                  (local.set $written (i32.add (local.get $written) (i32.const 3)))))))
+          (local.set $units (i32.add (local.get $units) (i32.const 2))))
+        (else
+          (if (i32.ge_s (local.get $units) (local.get $from))
+            (then
+              (if (local.get $output) (then (memory.copy (i32.add (local.get $output) (local.get $written))
+                (i32.add (local.get $pointer) (local.get $index)) (local.get $width))))
+              (local.set $written (i32.add (local.get $written) (local.get $width)))))
+          (local.set $units (i32.add (local.get $units) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (local.get $width)))
+      (br $scalars)))
+    (local.get $written))
+  ;; Joins the WTF-8 text [$buffer, +$total) at byte $at: a lone high
+  ;; surrogate that ends at $at and a lone low surrogate that starts there
+  ;; become one four-byte sequence. Returns the new byte length.
+  (func $wtf8Join (param $buffer i32) (param $at i32) (param $total i32) (result i32)
+    (local $seam i32) (local $value i32)
+    (if (i32.or (i32.lt_u (local.get $at) (i32.const 3)) (i32.gt_u (i32.add (local.get $at) (i32.const 3)) (local.get $total)))
+      (then (return (local.get $total))))
+    (local.set $seam (i32.add (local.get $buffer) (local.get $at)))
+    (if (i32.eqz (i32.and
+        (i32.and (i32.eq (i32.load8_u offset=0 (i32.sub (local.get $seam) (i32.const 3))) (i32.const 0xed))
+          (i32.eq (i32.and (i32.load8_u (i32.sub (local.get $seam) (i32.const 2))) (i32.const 0xf0)) (i32.const 0xa0)))
+        (i32.and (i32.eq (i32.load8_u (local.get $seam)) (i32.const 0xed))
+          (i32.eq (i32.and (i32.load8_u offset=1 (local.get $seam)) (i32.const 0xf0)) (i32.const 0xb0)))))
+      (then (return (local.get $total))))
+    ;; The high surrogate gives ten bits and the low surrogate ten bits.
+    (local.set $value (i32.add (i32.const 0x10000) (i32.or (i32.or
+      (i32.shl (i32.and (i32.load8_u (i32.sub (local.get $seam) (i32.const 2))) (i32.const 15)) (i32.const 16))
+      (i32.shl (i32.and (i32.load8_u (i32.sub (local.get $seam) (i32.const 1))) (i32.const 63)) (i32.const 10)))
+      (i32.or
+        (i32.shl (i32.and (i32.load8_u offset=1 (local.get $seam)) (i32.const 15)) (i32.const 6))
+        (i32.and (i32.load8_u offset=2 (local.get $seam)) (i32.const 63))))))
+    (i32.store8 (i32.sub (local.get $seam) (i32.const 3)) (i32.or (i32.const 0xf0) (i32.shr_u (local.get $value) (i32.const 18))))
+    (i32.store8 (i32.sub (local.get $seam) (i32.const 2)) (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $value) (i32.const 12)) (i32.const 63))))
+    (i32.store8 (i32.sub (local.get $seam) (i32.const 1)) (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $value) (i32.const 6)) (i32.const 63))))
+    (i32.store8 (local.get $seam) (i32.or (i32.const 0x80) (i32.and (local.get $value) (i32.const 63))))
+    (memory.copy (i32.add (local.get $seam) (i32.const 1)) (i32.add (local.get $seam) (i32.const 3))
+      (i32.sub (local.get $total) (i32.add (local.get $at) (i32.const 3))))
+    (i32.sub (local.get $total) (i32.const 2)))
+  ;; "Replace data" (DOM) of WTF-8 text: the code units [$start, $end) of
+  ;; [$pointer, +$length) replaced by the WTF-8 text [$text, +$textLength),
+  ;; with a split at each offset inside a pair and a join at each seam. The
+  ;; result is a transient buffer of $wtf8ReplaceLength bytes.
+  (global $wtf8ReplaceLength (mut i32) (i32.const 0))
+  (func $wtf8Replace (param $pointer i32) (param $length i32) (param $start i32) (param $end i32)
+    (param $text i32) (param $textLength i32) (result i32)
+    (local $buffer i32) (local $head i32) (local $tail i32) (local $total i32)
+    (local.set $head (call $wtf8Units (local.get $pointer) (local.get $length) (i32.const 0) (local.get $start) (i32.const 0)))
+    (local.set $total (i32.add (i32.add (local.get $head) (local.get $textLength))
+      (call $wtf8Units (local.get $pointer) (local.get $length) (local.get $end) (i32.const 0x7fffffff) (i32.const 0))))
+    (local.set $buffer (call $allocateTransient (i32.add (local.get $total) (i32.const 1))))
+    (drop (call $wtf8Units (local.get $pointer) (local.get $length) (i32.const 0) (local.get $start) (local.get $buffer)))
+    (memory.copy (i32.add (local.get $buffer) (local.get $head)) (local.get $text) (local.get $textLength))
+    (local.set $tail (i32.add (local.get $head) (local.get $textLength)))
+    (drop (call $wtf8Units (local.get $pointer) (local.get $length) (local.get $end) (i32.const 0x7fffffff)
+      (i32.add (local.get $buffer) (local.get $tail))))
+    ;; The later seam first: a join moves only the bytes after it.
+    (local.set $total (call $wtf8Join (local.get $buffer) (local.get $tail) (local.get $total)))
+    (global.set $wtf8ReplaceLength (call $wtf8Join (local.get $buffer) (local.get $head) (local.get $total)))
+    (local.get $buffer))
+
+  ;; State represents the consumed prefix, not just its current cluster:
+  ;; RI parity, EP state1=EP Extend*, state2=EP Extend* ZWJ,
+  ;; Indic state1=Consonant (Extend|Linker)* without Linker; state2=with Linker.
+  (func $inputGraphemeBreak
+    (param $previous i32) (param $current i32) (param $property i32)
+    (param $regional i32) (param $pictographic i32) (param $indic i32) (result i32)
+    ;; GB3 before GB4/5: CRLF is one cluster, controls otherwise force breaks.
+    (if (i32.and (i32.eq (local.get $previous) (i32.const 1))
+        (i32.eq (local.get $current) (i32.const 2))) (then (return (i32.const 0))))
+    (if (i32.or (call $xmlBetween (local.get $previous) (i32.const 1) (i32.const 3))
+        (call $xmlBetween (local.get $current) (i32.const 1) (i32.const 3))) (then (return (i32.const 1))))
+    ;; GB6: L x (L | V | LV | LVT).
+    (if (i32.and (i32.eq (local.get $previous) (i32.const 9))
+        (i32.or (call $xmlBetween (local.get $current) (i32.const 9) (i32.const 10))
+          (call $xmlBetween (local.get $current) (i32.const 12) (i32.const 13)))) (then (return (i32.const 0))))
+    ;; GB7: (LV | V) x (V | T). GB8: (LVT | T) x T.
+    (if (i32.and (i32.or (i32.eq (local.get $previous) (i32.const 12)) (i32.eq (local.get $previous) (i32.const 10)))
+        (call $xmlBetween (local.get $current) (i32.const 10) (i32.const 11))) (then (return (i32.const 0))))
+    (if (i32.and (i32.or (i32.eq (local.get $previous) (i32.const 13)) (i32.eq (local.get $previous) (i32.const 11)))
+        (i32.eq (local.get $current) (i32.const 11))) (then (return (i32.const 0))))
+    ;; GB9, GB9a, GB9b.
+    (if (i32.or (call $xmlBetween (local.get $current) (i32.const 4) (i32.const 5))
+        (i32.or (i32.eq (local.get $current) (i32.const 8)) (i32.eq (local.get $previous) (i32.const 7))))
+      (then (return (i32.const 0))))
+    ;; GB9c: an InCB consonant joins the tracked consonant/linker prefix.
+    (if (i32.and (i32.eq (local.get $indic) (i32.const 2))
+        (i32.eq (i32.and (local.get $property) (i32.const 96)) (i32.const 32))) (then (return (i32.const 0))))
+    ;; GB11: EP Extend* ZWJ x EP.
+    (if (i32.and (i32.eq (local.get $pictographic) (i32.const 2))
+        (i32.ne (i32.and (local.get $property) (i32.const 16)) (i32.const 0))) (then (return (i32.const 0))))
+    ;; GB12/13: RI x RI only after an odd-length consecutive RI prefix.
+    (if (i32.and (i32.eq (local.get $current) (i32.const 6)) (local.get $regional)) (then (return (i32.const 0))))
+    (i32.const 1))
+
+  ;; One scalar of a forward scan: the break before scalar $value (UAX #29)
+  ;; and the scan state after it. The state packs the previous break
+  ;; property (bits 0-3), the RI parity (bit 4), the EP state (bits 5-6)
+  ;; and the Indic state (bits 7-8); 0 starts a scan. The break before the
+  ;; first scalar of a text is not meaningful.
+  (func $inputGraphemeStep (param $state i32) (param $value i32) (result i32 i32)
+    (local $property i32) (local $current i32) (local $break i32)
+    (local $regional i32) (local $pictographic i32) (local $indic i32) (local $incb i32)
+    (local.set $property (call $inputUnicodeProperties (local.get $value)))
+    (local.set $current (i32.and (local.get $property) (i32.const 15)))
+    (local.set $regional (i32.and (i32.shr_u (local.get $state) (i32.const 4)) (i32.const 1)))
+    (local.set $pictographic (i32.and (i32.shr_u (local.get $state) (i32.const 5)) (i32.const 3)))
+    (local.set $indic (i32.and (i32.shr_u (local.get $state) (i32.const 7)) (i32.const 3)))
+    (local.set $break (call $inputGraphemeBreak (i32.and (local.get $state) (i32.const 15)) (local.get $current) (local.get $property)
+      (local.get $regional) (local.get $pictographic) (local.get $indic)))
+    (local.set $regional (select (i32.xor (local.get $regional) (i32.const 1)) (i32.const 0)
+      (i32.eq (local.get $current) (i32.const 6))))
+    (if (i32.and (local.get $property) (i32.const 16))
+      (then (local.set $pictographic (i32.const 1)))
+      (else
+        (if (i32.eq (local.get $pictographic) (i32.const 1))
+          (then
+            (if (i32.ne (local.get $current) (i32.const 4)) (then
+              (local.set $pictographic (select (i32.const 2) (i32.const 0)
+                (i32.eq (local.get $current) (i32.const 5)))))))
+          (else (local.set $pictographic (i32.const 0))))))
+    (local.set $incb (i32.shr_u (local.get $property) (i32.const 5)))
+    (if (i32.eq (local.get $incb) (i32.const 1))
+      (then (local.set $indic (i32.const 1)))
+      (else
+        (if (i32.eq (local.get $incb) (i32.const 3))
+          (then (if (local.get $indic) (then (local.set $indic (i32.const 2)))))
+          (else (if (i32.eqz (local.get $incb)) (then (local.set $indic (i32.const 0))))))))
+    (local.get $break)
+    (i32.or (i32.or (local.get $current) (i32.shl (local.get $regional) (i32.const 4)))
+      (i32.or (i32.shl (local.get $pictographic) (i32.const 5)) (i32.shl (local.get $indic) (i32.const 7)))))
+
+  ;; One forward scan, constant state, no rescans of RI/Extend/Indic prefixes.
+  ;; next=0 chooses greatest boundary <offset, next=1 least boundary >offset.
+  (func $inputGraphemeBoundary
+    (param $pointer i32) (param $length i32) (param $offset i32) (param $next i32) (result i32)
+    (local $end i32) (local $units i32) (local $last i32) (local $value i32)
+    (local $width i32) (local $state i32) (local $break i32)
+    (if (i32.lt_s (local.get $offset) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.and (i32.eqz (local.get $next)) (i32.eqz (local.get $offset))) (then (return (i32.const 0))))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $value (call $domStringRead (local.get $pointer) (local.get $end)))
+      (local.set $width (global.get $cssUnicodeWidth))
+      (call $inputGraphemeStep (local.get $state) (local.get $value))
+      (local.set $state)
+      (local.set $break)
+      (if (i32.and (i32.ne (local.get $units) (i32.const 0)) (local.get $break)) (then
+        (if (local.get $next)
+          (then (if (i32.gt_u (local.get $units) (local.get $offset)) (then (return (local.get $units)))))
+          (else
+            (if (i32.ge_u (local.get $units) (local.get $offset)) (then (return (local.get $last))))
+            (local.set $last (local.get $units))))))
+      (local.set $units (i32.add (local.get $units)
+        (i32.add (i32.const 1) (i32.gt_u (local.get $value) (i32.const 65535)))))
+      (local.set $pointer (i32.add (local.get $pointer) (local.get $width)))
+      (br $scalars)))
+    ;; GB2, including the empty string. End itself is eligible for previous
+    ;; only when strictly less than the requested offset, not when equal.
+    (select (local.get $units) (local.get $last)
+      (i32.or (local.get $next) (i32.lt_u (local.get $units) (local.get $offset)))))
+
+  ;; The grapheme cluster boundaries (UAX #29) of the WTF-8 text [$pointer,
+  ;; +$length), in one forward scan: byte $i of $marks is 1 when byte
+  ;; offset $i is a boundary and 0 otherwise, for $i from 0 to $length.
+  (func $inputGraphemeByteMarks (param $pointer i32) (param $length i32) (param $marks i32)
+    (local $at i32) (local $value i32) (local $width i32) (local $state i32) (local $break i32)
+    (memory.fill (local.get $marks) (i32.const 0) (i32.add (local.get $length) (i32.const 1)))
+    (i32.store8 (local.get $marks) (i32.const 1))
+    (i32.store8 (i32.add (local.get $marks) (local.get $length)) (i32.const 1))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $value (call $domStringRead (i32.add (local.get $pointer) (local.get $at)) (i32.add (local.get $pointer) (local.get $length))))
+      (local.set $width (global.get $cssUnicodeWidth))
+      (call $inputGraphemeStep (local.get $state) (local.get $value))
+      (local.set $state)
+      (local.set $break)
+      (if (i32.and (i32.ne (local.get $at) (i32.const 0)) (local.get $break))
+        (then (i32.store8 (i32.add (local.get $marks) (local.get $at)) (i32.const 1))))
+      (local.set $at (i32.add (local.get $at) (local.get $width)))
+      (br $scalars))))
+
+  (func $inputGraphemePrevious (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (call $inputGraphemeBoundary (local.get $pointer) (local.get $length) (local.get $offset) (i32.const 0)))
+  (func $inputGraphemeNext (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (call $inputGraphemeBoundary (local.get $pointer) (local.get $length) (local.get $offset) (i32.const 1)))
+  ;; The least grapheme cluster boundary at or after $offset: a caret inside
+  ;; a cluster stands at the cluster's end, as Blink's visible positions put
+  ;; it in a text control.
+  (func $inputGraphemeAt (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (call $inputGraphemeBoundary (local.get $pointer) (local.get $length) (i32.sub (local.get $offset) (i32.const 1)) (i32.const 1)))
+  ;; The grapheme cluster boundary of the UTF-8 text [$pointer, +$length)
+  ;; at a byte offset, in bytes: $next=0 gives the greatest boundary at or
+  ;; before $offset, $next=1 the least boundary at or after it. The engine
+  ;; extends a font fallback range with it (as $graphemeByteBoundary).
+  (func $inputGraphemeByteBoundary
+    (param $pointer i32) (param $length i32) (param $offset i32) (param $next i32) (result i32)
+    (local $units i32)
+    (if (i32.le_s (local.get $offset) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.ge_s (local.get $offset) (local.get $length)) (then (return (local.get $length))))
+    (local.set $units (call $inputUtf16Length (local.get $pointer) (local.get $offset)))
+    (call $inputUtf16ByteOffset (local.get $pointer) (local.get $length)
+      (call $inputGraphemeBoundary (local.get $pointer) (local.get $length)
+        (select (i32.sub (local.get $units) (i32.const 1)) (i32.add (local.get $units) (i32.const 1))
+          (local.get $next))
+        (local.get $next))))
+
+  ;; Backspace. No specification defines what one Backspace deletes; this
+  ;; is Blink's BackspaceStateMachine
+  ;; (core/editing/state_machines/backspace_state_machine.cc), which Chrome
+  ;; runs for a caret: one code point, with the sequences that it deletes
+  ;; as a unit (CR LF, a surrogate pair, a base and its variation selector,
+  ;; an emoji modifier sequence, an emoji ZWJ sequence, a regional
+  ;; indicator pair, a keycap sequence and an emoji tag sequence). A
+  ;; combining mark, a Hangul jamo and a conjunct lose their last code
+  ;; point only, so the result is not a grapheme cluster boundary.
+  ;; $inputBackspaceData holds sorted disjoint [start, end] u32 pairs:
+  ;; 40 Emoji_Modifier_Base ranges (emoji-data.txt), then 202 ranges of a
+  ;; nonzero Canonical_Combining_Class (Unicode 17.0.0,
+  ;; extracted/DerivedCombiningClass.txt). Lazy allocation of 1936 bytes,
+  ;; as $inputUnicodeTable.
+  (global $inputBackspaceTable (mut i32) (i32.const 0))
+  (func $inputBackspaceRanges (param $value i32) (param $low i32) (param $high i32) (result i32)
+    (local $mid i32) (local $entry i32)
+    (if (i32.eqz (global.get $inputBackspaceTable)) (then
+      (global.set $inputBackspaceTable (call $allocate (i32.const 1936)))
+      (memory.init $inputBackspaceData (global.get $inputBackspaceTable) (i32.const 0) (i32.const 1936))
+      (data.drop $inputBackspaceData)))
+    (block $missing (loop $search
+      (br_if $missing (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $mid (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (global.get $inputBackspaceTable) (i32.shl (local.get $mid) (i32.const 3))))
+      (if (i32.lt_u (local.get $value) (i32.load (local.get $entry)))
+        (then (local.set $high (local.get $mid)))
+        (else
+          (if (i32.le_u (local.get $value) (i32.load offset=4 (local.get $entry))) (then (return (i32.const 1))))
+          (local.set $low (i32.add (local.get $mid) (i32.const 1)))))
+      (br $search)))
+    (i32.const 0))
+  (func $inputBackspaceModifierBase (param $value i32) (result i32)
+    (call $inputBackspaceRanges (local.get $value) (i32.const 0) (i32.const 40)))
+  (func $inputBackspaceCombining (param $value i32) (result i32)
+    (call $inputBackspaceRanges (local.get $value) (i32.const 40) (i32.const 242)))
+  ;; Variation_Selector (PropList.txt).
+  (func $inputBackspaceSelector (param $value i32) (result i32)
+    (i32.or (i32.or (call $xmlBetween (local.get $value) (i32.const 0x180B) (i32.const 0x180D))
+        (i32.eq (local.get $value) (i32.const 0x180F)))
+      (i32.or (call $xmlBetween (local.get $value) (i32.const 0xFE00) (i32.const 0xFE0F))
+        (call $xmlBetween (local.get $value) (i32.const 0xE0100) (i32.const 0xE01EF)))))
+  (func $inputBackspaceIndicator (param $value i32) (result i32)
+    (call $xmlBetween (local.get $value) (i32.const 0x1F1E6) (i32.const 0x1F1FF)))
+  ;; Emoji_Modifier.
+  (func $inputBackspaceModifier (param $value i32) (result i32)
+    (call $xmlBetween (local.get $value) (i32.const 0x1F3FB) (i32.const 0x1F3FF)))
+  ;; The emoji keycap bases: the digits, # and *.
+  (func $inputBackspaceKeycapBase (param $value i32) (result i32)
+    (i32.or (call $xmlBetween (local.get $value) (i32.const 0x30) (i32.const 0x39))
+      (i32.or (i32.eq (local.get $value) (i32.const 0x23)) (i32.eq (local.get $value) (i32.const 0x2A)))))
+  ;; IsExtendedPictographicGb11: Extended_Pictographic or Emoji. The Emoji
+  ;; characters that are not Extended_Pictographic are the keycap bases,
+  ;; the regional indicators and the emoji modifiers.
+  (func $inputBackspacePictographic (param $value i32) (result i32)
+    (i32.or (i32.ne (i32.and (call $inputUnicodeProperties (local.get $value)) (i32.const 16)) (i32.const 0))
+      (i32.or (call $inputBackspaceKeycapBase (local.get $value))
+        (i32.or (call $inputBackspaceIndicator (local.get $value)) (call $inputBackspaceModifier (local.get $value))))))
+  ;; The tag digits and small letters of an emoji tag sequence (UTS #51).
+  (func $inputBackspaceTag (param $value i32) (result i32)
+    (i32.or (call $xmlBetween (local.get $value) (i32.const 0xE0030) (i32.const 0xE0039))
+      (call $xmlBetween (local.get $value) (i32.const 0xE0061) (i32.const 0xE007A))))
+
+  ;; The UTF-16 offset that Backspace from the UTF-16 offset $offset of the
+  ;; WTF-8 text [$pointer, +$length) deletes back to. The state machine
+  ;; reads the code units before $offset, last first. States: 0 start,
+  ;; 1 before LF, 2 before keycap, 3 before VS and keycap, 4 before emoji
+  ;; modifier, 5 before VS and emoji modifier, 6 before VS, 7 before ZWJ
+  ;; emoji, 8 before ZWJ, 9 before VS and ZWJ, 10 odd regional indicators,
+  ;; 11 even regional indicators, 12 before the cancel tag, 13 in a tag
+  ;; sequence.
+  (func $inputBackspacePrevious (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (local $units i32) (local $at i32) (local $unit i32) (local $value i32) (local $width i32)
+    (local $state i32) (local $deleted i32) (local $trail i32) (local $selector i32) (local $tagBase i32)
+    (if (i32.le_s (local.get $offset) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $units (call $inputWordUnits (local.get $pointer) (local.get $length)))
+    (local.set $at (local.get $offset))
+    (if (i32.gt_u (local.get $at) (global.get $inputWordUnitCount)) (then (local.set $at (global.get $inputWordUnitCount))))
+    (local.set $offset (local.get $at))
+    (block $finished (loop $feed
+      (br_if $finished (i32.eqz (local.get $at)))
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (local.set $unit (i32.load16_u (i32.add (local.get $units) (i32.shl (local.get $at) (i32.const 1)))))
+      (local.set $value (local.get $unit))
+      ;; A lead surrogate pairs with the trail read before it; an unpaired
+      ;; one is deleted with what the machine has, and ends it. An unpaired
+      ;; trail is deleted at the end.
+      (if (i32.eq (i32.and (local.get $unit) (i32.const 0xFC00)) (i32.const 0xD800))
+        (then
+          (if (i32.eqz (local.get $trail)) (then
+            (local.set $deleted (i32.add (local.get $deleted) (i32.const 1)))
+            (br $finished)))
+          (local.set $value (i32.add (i32.const 0x10000) (i32.or
+            (i32.shl (i32.and (local.get $unit) (i32.const 0x3FF)) (i32.const 10))
+            (i32.and (local.get $trail) (i32.const 0x3FF)))))
+          (local.set $trail (i32.const 0)))
+        (else
+          (br_if $finished (local.get $trail))
+          (if (i32.eq (i32.and (local.get $unit) (i32.const 0xFC00)) (i32.const 0xDC00)) (then
+            (local.set $trail (local.get $unit))
+            (br $feed)))))
+      (local.set $width (i32.add (i32.const 1) (i32.gt_u (local.get $value) (i32.const 0xFFFF))))
+      (if (i32.eqz (local.get $state)) (then
+        (local.set $deleted (local.get $width))
+        (local.set $state (select (i32.const 1) (i32.const 0) (i32.eq (local.get $value) (i32.const 10))))
+        (br_if $feed (local.get $state))
+        (local.set $state (select (i32.const 6) (i32.const 0) (call $inputBackspaceSelector (local.get $value))))
+        (br_if $feed (local.get $state))
+        (local.set $state (select (i32.const 10) (i32.const 0) (call $inputBackspaceIndicator (local.get $value))))
+        (br_if $feed (local.get $state))
+        (local.set $state (select (i32.const 4) (i32.const 0) (call $inputBackspaceModifier (local.get $value))))
+        (br_if $feed (local.get $state))
+        (local.set $state (select (i32.const 7) (i32.const 0) (call $inputBackspacePictographic (local.get $value))))
+        (br_if $feed (local.get $state))
+        (local.set $state (select (i32.const 2) (i32.const 0) (i32.eq (local.get $value) (i32.const 0x20E3))))
+        (br_if $feed (local.get $state))
+        (local.set $state (select (i32.const 12) (i32.const 0) (i32.eq (local.get $value) (i32.const 0xE007F))))
+        (br_if $feed (local.get $state))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 1)) (then
+        (if (i32.eq (local.get $value) (i32.const 13)) (then (local.set $deleted (i32.add (local.get $deleted) (i32.const 1)))))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 2)) (then
+        (if (call $inputBackspaceSelector (local.get $value)) (then
+          (local.set $selector (local.get $width))
+          (local.set $state (i32.const 3))
+          (br $feed)))
+        (if (call $inputBackspaceKeycapBase (local.get $value)) (then
+          (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 3)) (then
+        (if (call $inputBackspaceKeycapBase (local.get $value)) (then
+          (local.set $deleted (i32.add (local.get $deleted) (i32.add (local.get $selector) (local.get $width))))))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 4)) (then
+        (if (call $inputBackspaceSelector (local.get $value)) (then
+          (local.set $selector (local.get $width))
+          (local.set $state (i32.const 5))
+          (br $feed)))
+        (if (call $inputBackspaceModifierBase (local.get $value)) (then
+          (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))
+          ;; The base of a tag sequence ends the machine.
+          (br_if $finished (local.get $tagBase))
+          (local.set $state (i32.const 7))
+          (br $feed)))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 5)) (then
+        (if (call $inputBackspaceModifierBase (local.get $value)) (then
+          (local.set $deleted (i32.add (local.get $deleted) (i32.add (local.get $selector) (local.get $width))))))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 6)) (then
+        (if (call $inputBackspacePictographic (local.get $value)) (then
+          (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))
+          (br_if $finished (local.get $tagBase))
+          (local.set $state (i32.const 7))
+          (br $feed)))
+        (if (i32.eqz (i32.or (call $inputBackspaceSelector (local.get $value)) (call $inputBackspaceCombining (local.get $value)))) (then
+          (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 7)) (then
+        (br_if $finished (i32.ne (local.get $value) (i32.const 0x200D)))
+        (local.set $state (i32.const 8))
+        (br $feed)))
+      (if (i32.eq (local.get $state) (i32.const 8)) (then
+        (if (call $inputBackspacePictographic (local.get $value)) (then
+          ;; The emoji and the ZWJ after it.
+          (local.set $deleted (i32.add (local.get $deleted) (i32.add (local.get $width) (i32.const 1))))
+          (local.set $state (select (i32.const 4) (i32.const 7) (call $inputBackspaceModifier (local.get $value))))
+          (br $feed)))
+        (if (call $inputBackspaceSelector (local.get $value)) (then
+          (local.set $selector (local.get $width))
+          (local.set $state (i32.const 9))
+          (br $feed)))
+        (br $finished)))
+      (if (i32.eq (local.get $state) (i32.const 9)) (then
+        (br_if $finished (i32.eqz (call $inputBackspacePictographic (local.get $value))))
+        (local.set $deleted (i32.add (local.get $deleted)
+          (i32.add (i32.add (local.get $width) (i32.const 1)) (local.get $selector))))
+        (local.set $selector (i32.const 0))
+        (local.set $state (i32.const 7))
+        (br $feed)))
+      (if (i32.eq (local.get $state) (i32.const 10)) (then
+        (br_if $finished (i32.eqz (call $inputBackspaceIndicator (local.get $value))))
+        (local.set $deleted (i32.add (local.get $deleted) (i32.const 2)))
+        (local.set $state (i32.const 11))
+        (br $feed)))
+      (if (i32.eq (local.get $state) (i32.const 11)) (then
+        (br_if $finished (i32.eqz (call $inputBackspaceIndicator (local.get $value))))
+        (local.set $deleted (i32.sub (local.get $deleted) (i32.const 2)))
+        (local.set $state (i32.const 10))
+        (br $feed)))
+      (if (i32.eq (local.get $state) (i32.const 12)) (then
+        (br_if $finished (i32.eqz (call $inputBackspaceTag (local.get $value))))
+        (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))
+        (local.set $state (i32.const 13))
+        (br $feed)))
+      ;; State 13: the tag base is an emoji, an emoji modifier sequence or
+      ;; an emoji presentation sequence.
+      (if (call $inputBackspaceTag (local.get $value)) (then
+        (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))
+        (br $feed)))
+      (if (call $inputBackspaceModifier (local.get $value)) (then
+        (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))
+        (local.set $tagBase (i32.const 1))
+        (local.set $state (i32.const 4))
+        (br $feed)))
+      (if (call $inputBackspaceSelector (local.get $value)) (then
+        (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))
+        (local.set $tagBase (i32.const 1))
+        (local.set $state (i32.const 6))
+        (br $feed)))
+      (if (call $inputBackspacePictographic (local.get $value)) (then
+        (local.set $deleted (i32.add (local.get $deleted) (local.get $width)))))))
+    (if (local.get $trail) (then (local.set $deleted (i32.add (local.get $deleted) (i32.const 1)))))
+    (i32.sub (local.get $offset) (local.get $deleted)))
+
+  (func $inputUnicodeValidRange (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.or (i32.lt_s (local.get $length) (i32.const 0))
+        (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))) (then
+      (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $length))
+      (return (i32.const 0))))
+    (i32.const 1))
+  (func (export "input_utf16_length") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const -1))))
+    (call $inputUtf16Length (local.get $pointer) (local.get $length)))
+  (func (export "input_utf16_byte_offset") (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const -1))))
+    (call $inputUtf16ByteOffset (local.get $pointer) (local.get $length) (local.get $offset)))
+  (func (export "input_grapheme_previous") (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const -1))))
+    (call $inputGraphemePrevious (local.get $pointer) (local.get $length) (local.get $offset)))
+  (func (export "input_grapheme_next") (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const -1))))
+    (call $inputGraphemeNext (local.get $pointer) (local.get $length) (local.get $offset)))
+
+  ;; The Word_Break value of $codePoint as Chrome's word break iterator
+  ;; (ICU's word rules) uses it: the full stops U+002E and U+FF0E join digits
+  ;; only (MidNum, 15), and the colons U+003A, U+FE55 and U+FF1A join
+  ;; nothing (Other, 0). Measured in the pinned Chrome: "a.b" and "a:b" are
+  ;; two words, "3.14" is one.
+  (func $inputWordBreakValue (param $codePoint i32) (result i32)
+    (if (i32.or (i32.eq (local.get $codePoint) (i32.const 0x2E)) (i32.eq (local.get $codePoint) (i32.const 0xFF0E)))
+      (then (return (i32.const 15))))
+    (if (i32.or (i32.eq (local.get $codePoint) (i32.const 0x3A))
+          (i32.or (i32.eq (local.get $codePoint) (i32.const 0xFE55)) (i32.eq (local.get $codePoint) (i32.const 0xFF1A))))
+      (then (return (i32.const 0))))
+    (call $renderer_engine_unicodeWordBreak (local.get $codePoint)))
+  ;; Word positions of a text control, as Blink's NextWordPosition and
+  ;; PreviousWordPosition (core/editing/position_units_word.cc, Chrome 150)
+  ;; read them over a word break iterator: here the word boundaries of UAX #29
+  ;; (Unicode 17.0.0, WB1..WB999) from the Word_Break property
+  ;; ($unicodeWordBreak, engine-unicode-words.watpart). Blink's predicates
+  ;; read UTF-16 code units, so the text becomes code units first.
+
+  ;; The UTF-16 code units of the UTF-8 text [$pointer, +$length), as a
+  ;; transient u16 array; $inputWordUnitCount units.
+  (global $inputWordUnitCount (mut i32) (i32.const 0))
+  (func $inputWordUnits (param $pointer i32) (param $length i32) (result i32)
+    (local $end i32) (local $units i32) (local $count i32) (local $value i32)
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (local.set $units (call $allocateTransient (i32.add (i32.shl (local.get $length) (i32.const 1)) (i32.const 2))))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $value (call $domStringRead (local.get $pointer) (local.get $end)))
+      (local.set $pointer (i32.add (local.get $pointer) (global.get $cssUnicodeWidth)))
+      (if (i32.gt_u (local.get $value) (i32.const 0xFFFF))
+        (then
+          (local.set $value (i32.sub (local.get $value) (i32.const 0x10000)))
+          (i32.store16 (i32.add (local.get $units) (i32.shl (local.get $count) (i32.const 1)))
+            (i32.or (i32.const 0xD800) (i32.shr_u (local.get $value) (i32.const 10))))
+          (i32.store16 (i32.add (local.get $units) (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 1)))
+            (i32.or (i32.const 0xDC00) (i32.and (local.get $value) (i32.const 0x3FF))))
+          (local.set $count (i32.add (local.get $count) (i32.const 2))))
+        (else
+          (i32.store16 (i32.add (local.get $units) (i32.shl (local.get $count) (i32.const 1))) (local.get $value))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (br $scalars)))
+    (global.set $inputWordUnitCount (local.get $count))
+    (local.get $units))
+  ;; The unit at $index of $units ($count units), 0 outside them (WTF
+  ;; String's operator[]).
+  (func $inputWordUnit (param $units i32) (param $count i32) (param $index i32) (result i32)
+    (if (result i32) (i32.lt_u (local.get $index) (local.get $count))
+      (then (i32.load16_u (i32.add (local.get $units) (i32.shl (local.get $index) (i32.const 1)))))
+      (else (i32.const 0))))
+
+  ;; Word_Break values ignored by WB4: Extend 4, ZWJ 5, Format 7.
+  (func $inputWordIgnored (param $value i32) (result i32)
+    (i32.or (i32.eq (local.get $value) (i32.const 4)) (i32.or (i32.eq (local.get $value) (i32.const 5)) (i32.eq (local.get $value) (i32.const 7)))))
+  ;; AHLetter: ALetter 10 or Hebrew_Letter 9.
+  (func $inputWordAHLetter (param $value i32) (result i32)
+    (i32.or (i32.eq (local.get $value) (i32.const 10)) (i32.eq (local.get $value) (i32.const 9))))
+  ;; MidNumLetQ: MidNumLet 13 or Single_Quote 11.
+  (func $inputWordMidNumLetQ (param $value i32) (result i32)
+    (i32.or (i32.eq (local.get $value) (i32.const 13)) (i32.eq (local.get $value) (i32.const 11))))
+  ;; CR 1, LF 2 or Newline 3.
+  (func $inputWordNewline (param $value i32) (result i32)
+    (i32.and (i32.ge_u (local.get $value) (i32.const 1)) (i32.le_u (local.get $value) (i32.const 3))))
+
+  ;; The index of the code point that WB4 makes stand for code point $k of
+  ;; $values: the last one at or before $k that WB4 does not ignore, when
+  ;; the ignored ones follow a character other than a newline; else $k.
+  ;; -1 for none before the text.
+  (func $inputWordBefore (param $values i32) (param $k i32) (result i32)
+    (local $at i32)
+    (if (i32.lt_s (local.get $k) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $at (local.get $k))
+    (block $found (loop $back
+      (br_if $found (i32.eqz (call $inputWordIgnored (i32.load8_u (i32.add (local.get $values) (local.get $at))))))
+      (if (i32.eqz (local.get $at)) (then (return (local.get $k))))
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (br $back)))
+    (if (call $inputWordNewline (i32.load8_u (i32.add (local.get $values) (local.get $at))))
+      (then (if (i32.ne (local.get $at) (local.get $k)) (then (return (local.get $k))))))
+    (local.get $at))
+  ;; The value of the first code point after $k that WB4 does not ignore,
+  ;; or 0.
+  (func $inputWordAfter (param $values i32) (param $count i32) (param $k i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.add (local.get $k) (i32.const 1)))
+    (block $done (loop $forward
+      (br_if $done (i32.ge_s (local.get $at) (local.get $count)))
+      (if (i32.eqz (call $inputWordIgnored (i32.load8_u (i32.add (local.get $values) (local.get $at)))))
+        (then (return (i32.load8_u (i32.add (local.get $values) (local.get $at))))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $forward)))
+    (i32.const 0))
+  (func $inputWordValueAt (param $values i32) (param $k i32) (result i32)
+    (if (result i32) (i32.lt_s (local.get $k) (i32.const 0))
+      (then (i32.const 0))
+      (else (i32.load8_u (i32.add (local.get $values) (local.get $k))))))
+
+  ;; The UAX #29 word boundaries of the $count units at $units: a transient
+  ;; u8 array of $count + 1 flags, 1 where a boundary is before the unit
+  ;; (and at the end).
+  (func $inputWordBoundaries (param $units i32) (param $count i32) (result i32)
+    (local $flags i32) (local $values i32) (local $pictographic i32) (local $starts i32)
+    (local $points i32) (local $unit i32) (local $value i32) (local $index i32) (local $k i32)
+    (local $previous i32) (local $current i32) (local $left i32) (local $leftValue i32)
+    (local $leftLeft i32) (local $right i32) (local $break i32) (local $run i32) (local $at i32)
+    (local.set $flags (call $allocateTransient (i32.add (local.get $count) (i32.const 1))))
+    (memory.fill (local.get $flags) (i32.const 0) (i32.add (local.get $count) (i32.const 1)))
+    (i32.store8 (local.get $flags) (i32.const 1))
+    (i32.store8 (i32.add (local.get $flags) (local.get $count)) (i32.const 1))
+    (local.set $values (call $allocateTransient (i32.add (local.get $count) (i32.const 1))))
+    (local.set $pictographic (call $allocateTransient (i32.add (local.get $count) (i32.const 1))))
+    (local.set $starts (call $allocateTransient (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 2))))
+    ;; The code points: their Word_Break value, Extended_Pictographic and
+    ;; first unit.
+    (block $done (loop $units
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $unit (call $inputWordUnit (local.get $units) (local.get $count) (local.get $index)))
+      (local.set $value (local.get $unit))
+      (i32.store (i32.add (local.get $starts) (i32.shl (local.get $points) (i32.const 2))) (local.get $index))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (if (i32.eq (i32.and (local.get $unit) (i32.const 0xFC00)) (i32.const 0xD800))
+        (then
+          (local.set $right (call $inputWordUnit (local.get $units) (local.get $count) (local.get $index)))
+          (if (i32.eq (i32.and (local.get $right) (i32.const 0xFC00)) (i32.const 0xDC00))
+            (then
+              (local.set $value (i32.add (i32.const 0x10000)
+                (i32.or (i32.shl (i32.and (local.get $unit) (i32.const 0x3FF)) (i32.const 10)) (i32.and (local.get $right) (i32.const 0x3FF)))))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))))))
+      (i32.store8 (i32.add (local.get $values) (local.get $points)) (call $inputWordBreakValue (local.get $value)))
+      (i32.store8 (i32.add (local.get $pictographic) (local.get $points))
+        (i32.ne (i32.and (call $inputUnicodeProperties (local.get $value)) (i32.const 16)) (i32.const 0)))
+      (local.set $points (i32.add (local.get $points) (i32.const 1)))
+      (br $units)))
+    (local.set $k (i32.const 1))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $k) (local.get $points)))
+      (local.set $previous (i32.load8_u (i32.add (local.get $values) (i32.sub (local.get $k) (i32.const 1)))))
+      (local.set $current (i32.load8_u (i32.add (local.get $values) (local.get $k))))
+      (local.set $break (call $inputWordBreakBetween (local.get $values) (local.get $pictographic) (local.get $points) (local.get $k)
+        (local.get $previous) (local.get $current)))
+      (if (local.get $break)
+        (then (i32.store8 (i32.add (local.get $flags) (i32.load (i32.add (local.get $starts) (i32.shl (local.get $k) (i32.const 2))))) (i32.const 1))))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $positions)))
+    (local.get $flags))
+
+  ;; Whether UAX #29 breaks between code points $k - 1 and $k.
+  (func $inputWordBreakBetween (param $values i32) (param $pictographic i32) (param $points i32) (param $k i32)
+    (param $previous i32) (param $current i32) (result i32)
+    (local $left i32) (local $leftValue i32) (local $leftLeft i32) (local $right i32) (local $run i32) (local $at i32)
+    ;; WB3, WB3a, WB3b.
+    (if (i32.and (i32.eq (local.get $previous) (i32.const 1)) (i32.eq (local.get $current) (i32.const 2))) (then (return (i32.const 0))))
+    (if (call $inputWordNewline (local.get $previous)) (then (return (i32.const 1))))
+    (if (call $inputWordNewline (local.get $current)) (then (return (i32.const 1))))
+    ;; WB3c: ZWJ x Extended_Pictographic. WB3d: WSegSpace x WSegSpace.
+    (if (i32.and (i32.eq (local.get $previous) (i32.const 5)) (i32.load8_u (i32.add (local.get $pictographic) (local.get $k))))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $previous) (i32.const 18)) (i32.eq (local.get $current) (i32.const 18))) (then (return (i32.const 0))))
+    ;; WB4.
+    (if (call $inputWordIgnored (local.get $current)) (then (return (i32.const 0))))
+    (local.set $left (call $inputWordBefore (local.get $values) (i32.sub (local.get $k) (i32.const 1))))
+    (local.set $leftValue (call $inputWordValueAt (local.get $values) (local.get $left)))
+    (local.set $leftLeft (call $inputWordValueAt (local.get $values)
+      (call $inputWordBefore (local.get $values) (i32.sub (local.get $left) (i32.const 1)))))
+    (local.set $right (call $inputWordAfter (local.get $values) (local.get $points) (local.get $k)))
+    ;; WB5 to WB7c.
+    (if (i32.and (call $inputWordAHLetter (local.get $leftValue)) (call $inputWordAHLetter (local.get $current))) (then (return (i32.const 0))))
+    (if (i32.and (call $inputWordAHLetter (local.get $leftValue))
+          (i32.and (i32.or (i32.eq (local.get $current) (i32.const 14)) (call $inputWordMidNumLetQ (local.get $current)))
+            (call $inputWordAHLetter (local.get $right))))
+      (then (return (i32.const 0))))
+    (if (i32.and (call $inputWordAHLetter (local.get $leftLeft))
+          (i32.and (i32.or (i32.eq (local.get $leftValue) (i32.const 14)) (call $inputWordMidNumLetQ (local.get $leftValue)))
+            (call $inputWordAHLetter (local.get $current))))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 9)) (i32.eq (local.get $current) (i32.const 11))) (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 9))
+          (i32.and (i32.eq (local.get $current) (i32.const 12)) (i32.eq (local.get $right) (i32.const 9))))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $leftLeft) (i32.const 9))
+          (i32.and (i32.eq (local.get $leftValue) (i32.const 12)) (i32.eq (local.get $current) (i32.const 9))))
+      (then (return (i32.const 0))))
+    ;; WB8 to WB12.
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 16)) (i32.eq (local.get $current) (i32.const 16))) (then (return (i32.const 0))))
+    (if (i32.and (call $inputWordAHLetter (local.get $leftValue)) (i32.eq (local.get $current) (i32.const 16))) (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 16)) (call $inputWordAHLetter (local.get $current))) (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $leftLeft) (i32.const 16))
+          (i32.and (i32.or (i32.eq (local.get $leftValue) (i32.const 15)) (call $inputWordMidNumLetQ (local.get $leftValue)))
+            (i32.eq (local.get $current) (i32.const 16))))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 16))
+          (i32.and (i32.or (i32.eq (local.get $current) (i32.const 15)) (call $inputWordMidNumLetQ (local.get $current)))
+            (i32.eq (local.get $right) (i32.const 16))))
+      (then (return (i32.const 0))))
+    ;; WB13, WB13a, WB13b.
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 8)) (i32.eq (local.get $current) (i32.const 8))) (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $current) (i32.const 17))
+          (i32.or (i32.or (call $inputWordAHLetter (local.get $leftValue)) (i32.eq (local.get $leftValue) (i32.const 16)))
+            (i32.or (i32.eq (local.get $leftValue) (i32.const 8)) (i32.eq (local.get $leftValue) (i32.const 17)))))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 17))
+          (i32.or (i32.or (call $inputWordAHLetter (local.get $current)) (i32.eq (local.get $current) (i32.const 16)))
+            (i32.eq (local.get $current) (i32.const 8))))
+      (then (return (i32.const 0))))
+    ;; WB15, WB16: a regional indicator pairs with the one before it when
+    ;; an odd count of them (WB4 ignoring what it ignores) ends there.
+    (if (i32.and (i32.eq (local.get $leftValue) (i32.const 6)) (i32.eq (local.get $current) (i32.const 6)))
+      (then
+        (local.set $at (local.get $left))
+        (block $counted (loop $indicators
+          (br_if $counted (i32.lt_s (local.get $at) (i32.const 0)))
+          (br_if $counted (i32.ne (i32.load8_u (i32.add (local.get $values) (local.get $at))) (i32.const 6)))
+          (local.set $run (i32.add (local.get $run) (i32.const 1)))
+          (local.set $at (call $inputWordBefore (local.get $values) (i32.sub (local.get $at) (i32.const 1))))
+          (br $indicators)))
+        (if (i32.and (local.get $run) (i32.const 1)) (then (return (i32.const 0))))))
+    ;; WB999.
+    (i32.const 1))
+
+  ;; The boundary after ($forward) or before $offset in $flags of $count
+  ;; units, or -1 (kTextBreakDone).
+  (func $inputWordFollowing (param $flags i32) (param $count i32) (param $offset i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.add (local.get $offset) (i32.const 1)))
+    (block $done (loop $scan
+      (br_if $done (i32.gt_s (local.get $at) (local.get $count)))
+      (if (i32.load8_u (i32.add (local.get $flags) (local.get $at))) (then (return (local.get $at))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $scan)))
+    (i32.const -1))
+  (func $inputWordPreceding (param $flags i32) (param $offset i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.sub (local.get $offset) (i32.const 1)))
+    (block $done (loop $scan
+      (br_if $done (i32.lt_s (local.get $at) (i32.const 0)))
+      (if (i32.load8_u (i32.add (local.get $flags) (local.get $at))) (then (return (local.get $at))))
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (br $scan)))
+    (i32.const -1))
+
+  ;; Blink's character predicates on a UTF-16 code unit
+  ;; (position_units_word.cc, editing_utilities.h, ICU's u_isalnum,
+  ;; u_isprint, u_ispunct and the symbol categories).
+  (func $inputWordSurrogate (param $unit i32) (result i32)
+    (i32.eq (i32.and (local.get $unit) (i32.const 0xF800)) (i32.const 0xD800)))
+  (func $inputWordLineBreak (param $unit i32) (result i32)
+    (i32.or (i32.eq (local.get $unit) (i32.const 10)) (i32.eq (local.get $unit) (i32.const 13))))
+  (func $inputWordWhitespace (param $unit i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $unit) (i32.const 0xA0)) (i32.eq (local.get $unit) (i32.const 0x20)))
+      (i32.or (i32.eq (local.get $unit) (i32.const 10)) (i32.eq (local.get $unit) (i32.const 9)))))
+  (func $inputWordAlphanumeric (param $unit i32) (result i32)
+    (local $category i32)
+    (local.set $category (call $renderer_engine_unicodeGeneralCategory (local.get $unit)))
+    (i32.or (i32.and (i32.ge_u (local.get $category) (i32.const 1)) (i32.le_u (local.get $category) (i32.const 5)))
+      (i32.eq (local.get $category) (i32.const 9))))
+  ;; IsWordBreak: printable and not whitespace, a surrogate, a line break
+  ;; or a low line.
+  (func $inputWordBreakCharacter (param $unit i32) (result i32)
+    (local $category i32)
+    (if (i32.or (call $inputWordSurrogate (local.get $unit))
+          (i32.or (call $inputWordLineBreak (local.get $unit)) (i32.eq (local.get $unit) (i32.const 0x5F))))
+      (then (return (i32.const 1))))
+    (if (call $inputWordWhitespace (local.get $unit)) (then (return (i32.const 0))))
+    (local.set $category (call $renderer_engine_unicodeGeneralCategory (local.get $unit)))
+    ;; u_isprint: any category but C (Cc, Cf, Cs, Co, Cn).
+    (i32.and (i32.ne (local.get $category) (i32.const 0)) (i32.lt_u (local.get $category) (i32.const 26))))
+  ;; IsWordBoundary: punctuation, a symbol or a surrogate.
+  (func $inputWordBoundaryCharacter (param $unit i32) (result i32)
+    (local $category i32)
+    (if (call $inputWordSurrogate (local.get $unit)) (then (return (i32.const 1))))
+    (local.set $category (call $renderer_engine_unicodeGeneralCategory (local.get $unit)))
+    (i32.and (i32.ge_u (local.get $category) (i32.const 12)) (i32.le_u (local.get $category) (i32.const 22))))
+
+  ;; Blink finds word positions in the text of one paragraph at a time
+  ;; (TextSegments over TextOffsetMapping): a text control's value splits
+  ;; after each line feed. $inputWordNextIn and $inputWordPreviousIn are the
+  ;; Finder of one paragraph [$units, +$count) from $offset, -1 where Blink's
+  ;; finder gives no position and the search goes on in the next or previous
+  ;; paragraph.
+
+  ;; The start of the paragraph of the $count units at $units that holds
+  ;; $offset, and ($end 1) its end: after the line feed that ends it.
+  (func $inputWordParagraph (param $units i32) (param $count i32) (param $offset i32) (param $end i32) (result i32)
+    (local $at i32)
+    (if (local.get $end)
+      (then
+        (local.set $at (local.get $offset))
+        (block $done (loop $forward
+          (br_if $done (i32.ge_u (local.get $at) (local.get $count)))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br_if $done (i32.eq (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $at) (i32.const 1))) (i32.const 10)))
+          (br $forward)))
+        (return (local.get $at))))
+    (local.set $at (local.get $offset))
+    (block $done (loop $back
+      (br_if $done (i32.eqz (local.get $at)))
+      (br_if $done (i32.eq (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $at) (i32.const 1))) (i32.const 10)))
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (br $back)))
+    (local.get $at))
+
+  ;; NextWordPosition of the UTF-8 text [$pointer, +$length) from the UTF-16
+  ;; offset $offset. $skipSpaces is Windows' kWordSkipSpaces.
+  (func $inputWordNext (param $pointer i32) (param $length i32) (param $offset i32) (param $skipSpaces i32) (result i32)
+    (local $units i32) (local $count i32) (local $start i32) (local $end i32) (local $result i32)
+    (local.set $units (call $inputWordUnits (local.get $pointer) (local.get $length)))
+    (local.set $count (global.get $inputWordUnitCount))
+    (if (i32.ge_u (local.get $offset) (local.get $count)) (then (return (local.get $count))))
+    (local.set $start (call $inputWordParagraph (local.get $units) (local.get $count) (local.get $offset) (i32.const 0)))
+    (local.set $end (call $inputWordParagraph (local.get $units) (local.get $count) (local.get $offset) (i32.const 1)))
+    (local.set $result (call $inputWordNextIn (i32.add (local.get $units) (i32.shl (local.get $start) (i32.const 1)))
+      (i32.sub (local.get $end) (local.get $start)) (i32.sub (local.get $offset) (local.get $start)) (local.get $skipSpaces)))
+    (block $found (loop $paragraphs
+      (br_if $found (i32.ge_s (local.get $result) (i32.const 0)))
+      (if (i32.ge_u (local.get $end) (local.get $count)) (then (return (local.get $count))))
+      (local.set $start (local.get $end))
+      (local.set $end (call $inputWordParagraph (local.get $units) (local.get $count) (local.get $start) (i32.const 1)))
+      ;; A later paragraph that starts with a word character stops at its
+      ;; start.
+      (if (call $inputWordBreakCharacter (call $inputWordUnit (local.get $units) (local.get $count) (local.get $start)))
+        (then (return (i32.add (local.get $start)
+          (call $inputWordSkipSpaces (i32.add (local.get $units) (i32.shl (local.get $start) (i32.const 1)))
+            (i32.sub (local.get $end) (local.get $start)) (i32.const 0) (local.get $skipSpaces))))))
+      (local.set $result (call $inputWordNextIn (i32.add (local.get $units) (i32.shl (local.get $start) (i32.const 1)))
+        (i32.sub (local.get $end) (local.get $start)) (i32.const 0) (local.get $skipSpaces)))
+      (br $paragraphs)))
+    (i32.add (local.get $start) (local.get $result)))
+  (func $inputWordNextIn (param $units i32) (param $count i32) (param $offset i32) (param $skipSpaces i32) (result i32)
+    (local $flags i32) (local $runner i32) (local $unit i32)
+    (local $punctuation i32) (local $spaceBefore i32) (local $pending i32)
+    (if (i32.ge_u (local.get $offset) (local.get $count)) (then (return (i32.const -1))))
+    (local.set $flags (call $inputWordBoundaries (local.get $units) (local.get $count)))
+    (local.set $punctuation (i32.const -1))
+    (local.set $runner (call $inputWordFollowing (local.get $flags) (local.get $count) (local.get $offset)))
+    (block $done (loop $boundaries
+      (br_if $done (i32.lt_s (local.get $runner) (i32.const 0)))
+      (local.set $pending (i32.and (local.get $skipSpaces)
+        (i32.and (i32.ge_s (local.get $punctuation) (i32.const 0)) (local.get $spaceBefore))))
+      (local.set $unit (call $inputWordUnit (local.get $units) (local.get $count) (local.get $runner)))
+      ;; After a line break.
+      (if (call $inputWordLineBreak (local.get $unit))
+        (then
+          (if (local.get $pending)
+            (then (return (call $inputWordSkipSpaces (local.get $units) (local.get $count) (local.get $punctuation) (local.get $skipSpaces)))))
+          (return (call $inputWordSkipSpaces (local.get $units) (local.get $count) (local.get $runner) (local.get $skipSpaces)))))
+      ;; A run of punctuation.
+      (if (i32.and (i32.lt_u (local.get $runner) (local.get $count)) (call $inputWordBoundaryCharacter (local.get $unit)))
+        (then
+          (if (call $inputWordAlphanumeric (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $runner) (i32.const 1))))
+            (then (return (call $inputWordSkipSpaces (local.get $units) (local.get $count) (local.get $runner) (local.get $skipSpaces)))))
+          (if (i32.and (i32.and (local.get $skipSpaces) (i32.eq (local.get $punctuation) (i32.const -1)))
+                (i32.and (i32.gt_s (local.get $runner) (i32.const 0))
+                  (call $inputWordWhitespace (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $runner) (i32.const 1))))))
+            (then (local.set $punctuation (local.get $runner)) (local.set $spaceBefore (i32.const 1))))
+          (local.set $runner (call $inputWordFollowing (local.get $flags) (local.get $count) (local.get $runner)))
+          (br $boundaries)))
+      (if (local.get $pending)
+        (then (return (call $inputWordSkipSpaces (local.get $units) (local.get $count) (local.get $punctuation) (local.get $skipSpaces)))))
+      (if (i32.lt_u (local.get $runner) (local.get $count))
+        (then
+          (if (call $inputWordBreakCharacter (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $runner) (i32.const 1))))
+            (then (return (call $inputWordSkipSpaces (local.get $units) (local.get $count) (local.get $runner) (local.get $skipSpaces)))))
+          (if (i32.and (local.get $skipSpaces)
+                (i32.and (call $inputWordWhitespace (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $runner) (i32.const 1))))
+                  (call $inputWordBreakCharacter (local.get $unit))))
+            (then (return (call $inputWordSkipSpaces (local.get $units) (local.get $count) (local.get $runner) (local.get $skipSpaces)))))))
+      (local.set $runner (call $inputWordFollowing (local.get $flags) (local.get $count) (local.get $runner)))
+      (br $boundaries)))
+    (if (i32.ne (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $count) (i32.const 1))) (i32.const 10))
+      (then (return (local.get $count))))
+    (i32.const -1))
+  ;; SkipWhitespaceIfNeeded: on Windows the position passes whitespace (and
+  ;; Bidi_Class WS characters) but no line break.
+  (func $inputWordSkipSpaces (param $units i32) (param $count i32) (param $offset i32) (param $skipSpaces i32) (result i32)
+    (local $runner i32) (local $unit i32)
+    (if (i32.eqz (local.get $skipSpaces)) (then (return (local.get $offset))))
+    (local.set $runner (local.get $offset))
+    (block $done (loop $units
+      (br_if $done (i32.ge_u (local.get $runner) (local.get $count)))
+      (local.set $unit (call $inputWordUnit (local.get $units) (local.get $count) (local.get $runner)))
+      (if (i32.or
+            (i32.eqz (i32.or (call $inputWordWhitespace (local.get $unit))
+              (i32.eq (call $renderer_engine_bidiClass (local.get $unit)) (global.get $renderer_engine_BIDI_CLASS_WS))))
+            (call $inputWordLineBreak (local.get $unit)))
+        (then (return (local.get $runner))))
+      (local.set $runner (i32.add (local.get $runner) (i32.const 1)))
+      (br $units)))
+    (local.get $offset))
+
+  ;; PreviousWordPosition of the UTF-8 text [$pointer, +$length) from the
+  ;; UTF-16 offset $offset.
+  (func $inputWordPrevious (param $pointer i32) (param $length i32) (param $offset i32) (result i32)
+    (local $units i32) (local $count i32) (local $start i32) (local $end i32) (local $result i32)
+    (if (i32.le_s (local.get $offset) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $units (call $inputWordUnits (local.get $pointer) (local.get $length)))
+    (local.set $count (global.get $inputWordUnitCount))
+    (if (i32.gt_u (local.get $offset) (local.get $count)) (then (local.set $offset (local.get $count))))
+    (local.set $start (call $inputWordParagraph (local.get $units) (local.get $count) (local.get $offset) (i32.const 0)))
+    (local.set $end (call $inputWordParagraph (local.get $units) (local.get $count) (local.get $offset) (i32.const 1)))
+    ;; At the start of a paragraph Blink's finder gives no position; the
+    ;; paragraph before ends with its line feed, a word character, so the
+    ;; position stays.
+    (if (i32.eq (local.get $offset) (local.get $start)) (then (return (local.get $offset))))
+    (local.set $result (call $inputWordPreviousIn (i32.add (local.get $units) (i32.shl (local.get $start) (i32.const 1)))
+      (i32.sub (local.get $end) (local.get $start)) (i32.sub (local.get $offset) (local.get $start))))
+    (i32.add (local.get $start) (local.get $result)))
+  (func $inputWordPreviousIn (param $units i32) (param $count i32) (param $offset i32) (result i32)
+    (local $flags i32) (local $runner i32) (local $punctuation i32)
+    (local.set $flags (call $inputWordBoundaries (local.get $units) (local.get $count)))
+    (local.set $punctuation (i32.const -1))
+    (local.set $runner (call $inputWordPreceding (local.get $flags) (local.get $offset)))
+    (block $done (loop $boundaries
+      (br_if $done (i32.lt_s (local.get $runner) (i32.const 0)))
+      (if (i32.and (i32.lt_u (local.get $runner) (local.get $count))
+            (call $inputWordBoundaryCharacter (call $inputWordUnit (local.get $units) (local.get $count) (local.get $runner))))
+        (then
+          (if (i32.and (i32.gt_s (local.get $runner) (i32.const 0))
+                (call $inputWordAlphanumeric (call $inputWordUnit (local.get $units) (local.get $count) (i32.sub (local.get $runner) (i32.const 1)))))
+            (then (return (local.get $runner))))
+          (local.set $punctuation (local.get $runner))
+          (local.set $runner (call $inputWordPreceding (local.get $flags) (local.get $runner)))
+          (br $boundaries)))
+      (if (i32.ge_s (local.get $punctuation) (i32.const 0)) (then (return (local.get $punctuation))))
+      (if (i32.and (i32.lt_u (local.get $runner) (local.get $count))
+            (call $inputWordBreakCharacter (call $inputWordUnit (local.get $units) (local.get $count) (local.get $runner))))
+        (then (return (local.get $runner))))
+      (local.set $runner (call $inputWordPreceding (local.get $flags) (local.get $runner)))
+      (br $boundaries)))
+    (i32.const 0))
+
+  ;; gcb SHA-256 d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89
+  ;; emoji SHA-256 2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b
+  ;; core SHA-256 24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08
+  ;; Packed property SHA-256 6d9c74860f37930ebd42abe48dfeaa088773e52ad9b764ce08fa80c0713b6174
+  (data $inputUnicodeData
+    "\00\00\00\03\09\00\00\00\0a\00\00\02\0a\00\00\00\0b\00\00\03\0c\00\00\00\0d\00\00\01\0d\00\00\00\0e\00\00\03\1f\00\00\00\7f\00\00\03\9f\00\00\00"
+    "\a9\00\00\10\a9\00\00\00\ad\00\00\03\ad\00\00\00\ae\00\00\10\ae\00\00\00\00\03\00\44\6f\03\00\00\83\04\00\44\89\04\00\00\91\05\00\44\bd\05\00\00"
+    "\bf\05\00\44\bf\05\00\00\c1\05\00\44\c2\05\00\00\c4\05\00\44\c5\05\00\00\c7\05\00\44\c7\05\00\00\00\06\00\07\05\06\00\00\10\06\00\44\1a\06\00\00"
+    "\1c\06\00\03\1c\06\00\00\4b\06\00\44\5f\06\00\00\70\06\00\44\70\06\00\00\d6\06\00\44\dc\06\00\00\dd\06\00\07\dd\06\00\00\df\06\00\44\e4\06\00\00"
+    "\e7\06\00\44\e8\06\00\00\ea\06\00\44\ed\06\00\00\0f\07\00\07\0f\07\00\00\11\07\00\44\11\07\00\00\30\07\00\44\4a\07\00\00\a6\07\00\44\b0\07\00\00"
+    "\eb\07\00\44\f3\07\00\00\fd\07\00\44\fd\07\00\00\16\08\00\44\19\08\00\00\1b\08\00\44\23\08\00\00\25\08\00\44\27\08\00\00\29\08\00\44\2d\08\00\00"
+    "\59\08\00\44\5b\08\00\00\90\08\00\07\91\08\00\00\97\08\00\44\9f\08\00\00\ca\08\00\44\e1\08\00\00\e2\08\00\07\e2\08\00\00\e3\08\00\44\02\09\00\00"
+    "\03\09\00\08\03\09\00\00\15\09\00\20\39\09\00\00\3a\09\00\44\3a\09\00\00\3b\09\00\08\3b\09\00\00\3c\09\00\44\3c\09\00\00\3e\09\00\08\40\09\00\00"
+    "\41\09\00\44\48\09\00\00\49\09\00\08\4c\09\00\00\4d\09\00\64\4d\09\00\00\4e\09\00\08\4f\09\00\00\51\09\00\44\57\09\00\00\58\09\00\20\5f\09\00\00"
+    "\62\09\00\44\63\09\00\00\78\09\00\20\7f\09\00\00\81\09\00\44\81\09\00\00\82\09\00\08\83\09\00\00\95\09\00\20\a8\09\00\00\aa\09\00\20\b0\09\00\00"
+    "\b2\09\00\20\b2\09\00\00\b6\09\00\20\b9\09\00\00\bc\09\00\44\bc\09\00\00\be\09\00\44\be\09\00\00\bf\09\00\08\c0\09\00\00\c1\09\00\44\c4\09\00\00"
+    "\c7\09\00\08\c8\09\00\00\cb\09\00\08\cc\09\00\00\cd\09\00\64\cd\09\00\00\d7\09\00\44\d7\09\00\00\dc\09\00\20\dd\09\00\00\df\09\00\20\df\09\00\00"
+    "\e2\09\00\44\e3\09\00\00\f0\09\00\20\f1\09\00\00\fe\09\00\44\fe\09\00\00\01\0a\00\44\02\0a\00\00\03\0a\00\08\03\0a\00\00\3c\0a\00\44\3c\0a\00\00"
+    "\3e\0a\00\08\40\0a\00\00\41\0a\00\44\42\0a\00\00\47\0a\00\44\48\0a\00\00\4b\0a\00\44\4d\0a\00\00\51\0a\00\44\51\0a\00\00\70\0a\00\44\71\0a\00\00"
+    "\75\0a\00\44\75\0a\00\00\81\0a\00\44\82\0a\00\00\83\0a\00\08\83\0a\00\00\95\0a\00\20\a8\0a\00\00\aa\0a\00\20\b0\0a\00\00\b2\0a\00\20\b3\0a\00\00"
+    "\b5\0a\00\20\b9\0a\00\00\bc\0a\00\44\bc\0a\00\00\be\0a\00\08\c0\0a\00\00\c1\0a\00\44\c5\0a\00\00\c7\0a\00\44\c8\0a\00\00\c9\0a\00\08\c9\0a\00\00"
+    "\cb\0a\00\08\cc\0a\00\00\cd\0a\00\64\cd\0a\00\00\e2\0a\00\44\e3\0a\00\00\f9\0a\00\20\f9\0a\00\00\fa\0a\00\44\ff\0a\00\00\01\0b\00\44\01\0b\00\00"
+    "\02\0b\00\08\03\0b\00\00\15\0b\00\20\28\0b\00\00\2a\0b\00\20\30\0b\00\00\32\0b\00\20\33\0b\00\00\35\0b\00\20\39\0b\00\00\3c\0b\00\44\3c\0b\00\00"
+    "\3e\0b\00\44\3f\0b\00\00\40\0b\00\08\40\0b\00\00\41\0b\00\44\44\0b\00\00\47\0b\00\08\48\0b\00\00\4b\0b\00\08\4c\0b\00\00\4d\0b\00\64\4d\0b\00\00"
+    "\55\0b\00\44\57\0b\00\00\5c\0b\00\20\5d\0b\00\00\5f\0b\00\20\5f\0b\00\00\62\0b\00\44\63\0b\00\00\71\0b\00\20\71\0b\00\00\82\0b\00\44\82\0b\00\00"
+    "\be\0b\00\44\be\0b\00\00\bf\0b\00\08\bf\0b\00\00\c0\0b\00\44\c0\0b\00\00\c1\0b\00\08\c2\0b\00\00\c6\0b\00\08\c8\0b\00\00\ca\0b\00\08\cc\0b\00\00"
+    "\cd\0b\00\44\cd\0b\00\00\d7\0b\00\44\d7\0b\00\00\00\0c\00\44\00\0c\00\00\01\0c\00\08\03\0c\00\00\04\0c\00\44\04\0c\00\00\15\0c\00\20\28\0c\00\00"
+    "\2a\0c\00\20\39\0c\00\00\3c\0c\00\44\3c\0c\00\00\3e\0c\00\44\40\0c\00\00\41\0c\00\08\44\0c\00\00\46\0c\00\44\48\0c\00\00\4a\0c\00\44\4c\0c\00\00"
+    "\4d\0c\00\64\4d\0c\00\00\55\0c\00\44\56\0c\00\00\58\0c\00\20\5a\0c\00\00\62\0c\00\44\63\0c\00\00\81\0c\00\44\81\0c\00\00\82\0c\00\08\83\0c\00\00"
+    "\bc\0c\00\44\bc\0c\00\00\be\0c\00\08\be\0c\00\00\bf\0c\00\44\c0\0c\00\00\c1\0c\00\08\c1\0c\00\00\c2\0c\00\44\c2\0c\00\00\c3\0c\00\08\c4\0c\00\00"
+    "\c6\0c\00\44\c8\0c\00\00\ca\0c\00\44\cd\0c\00\00\d5\0c\00\44\d6\0c\00\00\e2\0c\00\44\e3\0c\00\00\f3\0c\00\08\f3\0c\00\00\00\0d\00\44\01\0d\00\00"
+    "\02\0d\00\08\03\0d\00\00\15\0d\00\20\3a\0d\00\00\3b\0d\00\44\3c\0d\00\00\3e\0d\00\44\3e\0d\00\00\3f\0d\00\08\40\0d\00\00\41\0d\00\44\44\0d\00\00"
+    "\46\0d\00\08\48\0d\00\00\4a\0d\00\08\4c\0d\00\00\4d\0d\00\64\4d\0d\00\00\4e\0d\00\07\4e\0d\00\00\57\0d\00\44\57\0d\00\00\62\0d\00\44\63\0d\00\00"
+    "\81\0d\00\44\81\0d\00\00\82\0d\00\08\83\0d\00\00\ca\0d\00\44\ca\0d\00\00\cf\0d\00\44\cf\0d\00\00\d0\0d\00\08\d1\0d\00\00\d2\0d\00\44\d4\0d\00\00"
+    "\d6\0d\00\44\d6\0d\00\00\d8\0d\00\08\de\0d\00\00\df\0d\00\44\df\0d\00\00\f2\0d\00\08\f3\0d\00\00\31\0e\00\44\31\0e\00\00\33\0e\00\08\33\0e\00\00"
+    "\34\0e\00\44\3a\0e\00\00\47\0e\00\44\4e\0e\00\00\b1\0e\00\44\b1\0e\00\00\b3\0e\00\08\b3\0e\00\00\b4\0e\00\44\bc\0e\00\00\c8\0e\00\44\ce\0e\00\00"
+    "\18\0f\00\44\19\0f\00\00\35\0f\00\44\35\0f\00\00\37\0f\00\44\37\0f\00\00\39\0f\00\44\39\0f\00\00\3e\0f\00\08\3f\0f\00\00\71\0f\00\44\7e\0f\00\00"
+    "\7f\0f\00\08\7f\0f\00\00\80\0f\00\44\84\0f\00\00\86\0f\00\44\87\0f\00\00\8d\0f\00\44\97\0f\00\00\99\0f\00\44\bc\0f\00\00\c6\0f\00\44\c6\0f\00\00"
+    "\00\10\00\20\2a\10\00\00\2d\10\00\44\30\10\00\00\31\10\00\08\31\10\00\00\32\10\00\44\37\10\00\00\39\10\00\64\39\10\00\00\3a\10\00\44\3a\10\00\00"
+    "\3b\10\00\08\3c\10\00\00\3d\10\00\44\3e\10\00\00\3f\10\00\20\3f\10\00\00\50\10\00\20\55\10\00\00\56\10\00\08\57\10\00\00\58\10\00\44\59\10\00\00"
+    "\5a\10\00\20\5d\10\00\00\5e\10\00\44\60\10\00\00\61\10\00\20\61\10\00\00\65\10\00\20\66\10\00\00\6e\10\00\20\70\10\00\00\71\10\00\44\74\10\00\00"
+    "\75\10\00\20\81\10\00\00\82\10\00\44\82\10\00\00\84\10\00\08\84\10\00\00\85\10\00\44\86\10\00\00\8d\10\00\44\8d\10\00\00\8e\10\00\20\8e\10\00\00"
+    "\9d\10\00\44\9d\10\00\00\00\11\00\09\5f\11\00\00\60\11\00\0a\a7\11\00\00\a8\11\00\0b\ff\11\00\00\5d\13\00\44\5f\13\00\00\12\17\00\44\15\17\00\00"
+    "\32\17\00\44\34\17\00\00\52\17\00\44\53\17\00\00\72\17\00\44\73\17\00\00\80\17\00\20\b3\17\00\00\b4\17\00\44\b5\17\00\00\b6\17\00\08\b6\17\00\00"
+    "\b7\17\00\44\bd\17\00\00\be\17\00\08\c5\17\00\00\c6\17\00\44\c6\17\00\00\c7\17\00\08\c8\17\00\00\c9\17\00\44\d1\17\00\00\d2\17\00\64\d2\17\00\00"
+    "\d3\17\00\44\d3\17\00\00\dd\17\00\44\dd\17\00\00\0b\18\00\44\0d\18\00\00\0e\18\00\03\0e\18\00\00\0f\18\00\44\0f\18\00\00\85\18\00\44\86\18\00\00"
+    "\a9\18\00\44\a9\18\00\00\20\19\00\44\22\19\00\00\23\19\00\08\26\19\00\00\27\19\00\44\28\19\00\00\29\19\00\08\2b\19\00\00\30\19\00\08\31\19\00\00"
+    "\32\19\00\44\32\19\00\00\33\19\00\08\38\19\00\00\39\19\00\44\3b\19\00\00\17\1a\00\44\18\1a\00\00\19\1a\00\08\1a\1a\00\00\1b\1a\00\44\1b\1a\00\00"
+    "\20\1a\00\20\54\1a\00\00\55\1a\00\08\55\1a\00\00\56\1a\00\44\56\1a\00\00\57\1a\00\08\57\1a\00\00\58\1a\00\44\5e\1a\00\00\60\1a\00\64\60\1a\00\00"
+    "\62\1a\00\44\62\1a\00\00\65\1a\00\44\6c\1a\00\00\6d\1a\00\08\72\1a\00\00\73\1a\00\44\7c\1a\00\00\7f\1a\00\44\7f\1a\00\00\b0\1a\00\44\dd\1a\00\00"
+    "\e0\1a\00\44\eb\1a\00\00\00\1b\00\44\03\1b\00\00\04\1b\00\08\04\1b\00\00\0b\1b\00\20\0c\1b\00\00\13\1b\00\20\33\1b\00\00\34\1b\00\44\3d\1b\00\00"
+    "\3e\1b\00\08\41\1b\00\00\42\1b\00\44\43\1b\00\00\44\1b\00\64\44\1b\00\00\45\1b\00\20\4c\1b\00\00\6b\1b\00\44\73\1b\00\00\80\1b\00\44\81\1b\00\00"
+    "\82\1b\00\08\82\1b\00\00\83\1b\00\20\a0\1b\00\00\a1\1b\00\08\a1\1b\00\00\a2\1b\00\44\a5\1b\00\00\a6\1b\00\08\a7\1b\00\00\a8\1b\00\44\aa\1b\00\00"
+    "\ab\1b\00\64\ab\1b\00\00\ac\1b\00\44\ad\1b\00\00\ae\1b\00\20\af\1b\00\00\bb\1b\00\20\bd\1b\00\00\e6\1b\00\44\e6\1b\00\00\e7\1b\00\08\e7\1b\00\00"
+    "\e8\1b\00\44\e9\1b\00\00\ea\1b\00\08\ec\1b\00\00\ed\1b\00\44\ed\1b\00\00\ee\1b\00\08\ee\1b\00\00\ef\1b\00\44\f3\1b\00\00\24\1c\00\08\2b\1c\00\00"
+    "\2c\1c\00\44\33\1c\00\00\34\1c\00\08\35\1c\00\00\36\1c\00\44\37\1c\00\00\d0\1c\00\44\d2\1c\00\00\d4\1c\00\44\e0\1c\00\00\e1\1c\00\08\e1\1c\00\00"
+    "\e2\1c\00\44\e8\1c\00\00\ed\1c\00\44\ed\1c\00\00\f4\1c\00\44\f4\1c\00\00\f7\1c\00\08\f7\1c\00\00\f8\1c\00\44\f9\1c\00\00\c0\1d\00\44\ff\1d\00\00"
+    "\0b\20\00\03\0b\20\00\00\0c\20\00\04\0c\20\00\00\0d\20\00\45\0d\20\00\00\0e\20\00\03\0f\20\00\00\28\20\00\03\2e\20\00\00\3c\20\00\10\3c\20\00\00"
+    "\49\20\00\10\49\20\00\00\60\20\00\03\6f\20\00\00\d0\20\00\44\f0\20\00\00\22\21\00\10\22\21\00\00\39\21\00\10\39\21\00\00\94\21\00\10\99\21\00\00"
+    "\a9\21\00\10\aa\21\00\00\1a\23\00\10\1b\23\00\00\28\23\00\10\28\23\00\00\cf\23\00\10\cf\23\00\00\e9\23\00\10\f3\23\00\00\f8\23\00\10\fa\23\00\00"
+    "\c2\24\00\10\c2\24\00\00\aa\25\00\10\ab\25\00\00\b6\25\00\10\b6\25\00\00\c0\25\00\10\c0\25\00\00\fb\25\00\10\fe\25\00\00\00\26\00\10\04\26\00\00"
+    "\0e\26\00\10\0e\26\00\00\11\26\00\10\11\26\00\00\14\26\00\10\15\26\00\00\18\26\00\10\18\26\00\00\1d\26\00\10\1d\26\00\00\20\26\00\10\20\26\00\00"
+    "\22\26\00\10\23\26\00\00\26\26\00\10\26\26\00\00\2a\26\00\10\2a\26\00\00\2e\26\00\10\2f\26\00\00\38\26\00\10\3a\26\00\00\40\26\00\10\40\26\00\00"
+    "\42\26\00\10\42\26\00\00\48\26\00\10\53\26\00\00\5f\26\00\10\60\26\00\00\63\26\00\10\63\26\00\00\65\26\00\10\66\26\00\00\68\26\00\10\68\26\00\00"
+    "\7b\26\00\10\7b\26\00\00\7e\26\00\10\7f\26\00\00\92\26\00\10\97\26\00\00\99\26\00\10\99\26\00\00\9b\26\00\10\9c\26\00\00\a0\26\00\10\a1\26\00\00"
+    "\a7\26\00\10\a7\26\00\00\aa\26\00\10\ab\26\00\00\b0\26\00\10\b1\26\00\00\bd\26\00\10\be\26\00\00\c4\26\00\10\c5\26\00\00\c8\26\00\10\c8\26\00\00"
+    "\ce\26\00\10\cf\26\00\00\d1\26\00\10\d1\26\00\00\d3\26\00\10\d4\26\00\00\e9\26\00\10\ea\26\00\00\f0\26\00\10\f5\26\00\00\f7\26\00\10\fa\26\00\00"
+    "\fd\26\00\10\fd\26\00\00\02\27\00\10\02\27\00\00\05\27\00\10\05\27\00\00\08\27\00\10\0d\27\00\00\0f\27\00\10\0f\27\00\00\12\27\00\10\12\27\00\00"
+    "\14\27\00\10\14\27\00\00\16\27\00\10\16\27\00\00\1d\27\00\10\1d\27\00\00\21\27\00\10\21\27\00\00\28\27\00\10\28\27\00\00\33\27\00\10\34\27\00\00"
+    "\44\27\00\10\44\27\00\00\47\27\00\10\47\27\00\00\4c\27\00\10\4c\27\00\00\4e\27\00\10\4e\27\00\00\53\27\00\10\55\27\00\00\57\27\00\10\57\27\00\00"
+    "\63\27\00\10\64\27\00\00\95\27\00\10\97\27\00\00\a1\27\00\10\a1\27\00\00\b0\27\00\10\b0\27\00\00\bf\27\00\10\bf\27\00\00\34\29\00\10\35\29\00\00"
+    "\05\2b\00\10\07\2b\00\00\1b\2b\00\10\1c\2b\00\00\50\2b\00\10\50\2b\00\00\55\2b\00\10\55\2b\00\00\ef\2c\00\44\f1\2c\00\00\7f\2d\00\44\7f\2d\00\00"
+    "\e0\2d\00\44\ff\2d\00\00\2a\30\00\44\2f\30\00\00\30\30\00\10\30\30\00\00\3d\30\00\10\3d\30\00\00\99\30\00\44\9a\30\00\00\97\32\00\10\97\32\00\00"
+    "\99\32\00\10\99\32\00\00\6f\a6\00\44\72\a6\00\00\74\a6\00\44\7d\a6\00\00\9e\a6\00\44\9f\a6\00\00\f0\a6\00\44\f1\a6\00\00\02\a8\00\44\02\a8\00\00"
+    "\06\a8\00\44\06\a8\00\00\0b\a8\00\44\0b\a8\00\00\23\a8\00\08\24\a8\00\00\25\a8\00\44\26\a8\00\00\27\a8\00\08\27\a8\00\00\2c\a8\00\44\2c\a8\00\00"
+    "\80\a8\00\08\81\a8\00\00\b4\a8\00\08\c3\a8\00\00\c4\a8\00\44\c5\a8\00\00\e0\a8\00\44\f1\a8\00\00\ff\a8\00\44\ff\a8\00\00\26\a9\00\44\2d\a9\00\00"
+    "\47\a9\00\44\51\a9\00\00\52\a9\00\08\52\a9\00\00\53\a9\00\44\53\a9\00\00\60\a9\00\09\7c\a9\00\00\80\a9\00\44\82\a9\00\00\83\a9\00\08\83\a9\00\00"
+    "\89\a9\00\20\8b\a9\00\00\8f\a9\00\20\b2\a9\00\00\b3\a9\00\44\b3\a9\00\00\b4\a9\00\08\b5\a9\00\00\b6\a9\00\44\b9\a9\00\00\ba\a9\00\08\bb\a9\00\00"
+    "\bc\a9\00\44\bd\a9\00\00\be\a9\00\08\bf\a9\00\00\c0\a9\00\64\c0\a9\00\00\e0\a9\00\20\e4\a9\00\00\e5\a9\00\44\e5\a9\00\00\e7\a9\00\20\ef\a9\00\00"
+    "\fa\a9\00\20\fe\a9\00\00\29\aa\00\44\2e\aa\00\00\2f\aa\00\08\30\aa\00\00\31\aa\00\44\32\aa\00\00\33\aa\00\08\34\aa\00\00\35\aa\00\44\36\aa\00\00"
+    "\43\aa\00\44\43\aa\00\00\4c\aa\00\44\4c\aa\00\00\4d\aa\00\08\4d\aa\00\00\60\aa\00\20\6f\aa\00\00\71\aa\00\20\73\aa\00\00\7a\aa\00\20\7a\aa\00\00"
+    "\7c\aa\00\44\7c\aa\00\00\7e\aa\00\20\7f\aa\00\00\b0\aa\00\44\b0\aa\00\00\b2\aa\00\44\b4\aa\00\00\b7\aa\00\44\b8\aa\00\00\be\aa\00\44\bf\aa\00\00"
+    "\c1\aa\00\44\c1\aa\00\00\e0\aa\00\20\ea\aa\00\00\eb\aa\00\08\eb\aa\00\00\ec\aa\00\44\ed\aa\00\00\ee\aa\00\08\ef\aa\00\00\f5\aa\00\08\f5\aa\00\00"
+    "\f6\aa\00\64\f6\aa\00\00\c0\ab\00\20\da\ab\00\00\e3\ab\00\08\e4\ab\00\00\e5\ab\00\44\e5\ab\00\00\e6\ab\00\08\e7\ab\00\00\e8\ab\00\44\e8\ab\00\00"
+    "\e9\ab\00\08\ea\ab\00\00\ec\ab\00\08\ec\ab\00\00\ed\ab\00\44\ed\ab\00\00\b0\d7\00\0a\c6\d7\00\00\cb\d7\00\0b\fb\d7\00\00\1e\fb\00\44\1e\fb\00\00"
+    "\00\fe\00\44\0f\fe\00\00\20\fe\00\44\2f\fe\00\00\ff\fe\00\03\ff\fe\00\00\9e\ff\00\44\9f\ff\00\00\f0\ff\00\03\fb\ff\00\00\fd\01\01\44\fd\01\01\00"
+    "\e0\02\01\44\e0\02\01\00\76\03\01\44\7a\03\01\00\00\0a\01\20\00\0a\01\00\01\0a\01\44\03\0a\01\00\05\0a\01\44\06\0a\01\00\0c\0a\01\44\0f\0a\01\00"
+    "\10\0a\01\20\13\0a\01\00\15\0a\01\20\17\0a\01\00\19\0a\01\20\35\0a\01\00\38\0a\01\44\3a\0a\01\00\3f\0a\01\64\3f\0a\01\00\e5\0a\01\44\e6\0a\01\00"
+    "\24\0d\01\44\27\0d\01\00\69\0d\01\44\6d\0d\01\00\ab\0e\01\44\ac\0e\01\00\fa\0e\01\44\ff\0e\01\00\46\0f\01\44\50\0f\01\00\82\0f\01\44\85\0f\01\00"
+    "\00\10\01\08\00\10\01\00\01\10\01\44\01\10\01\00\02\10\01\08\02\10\01\00\38\10\01\44\46\10\01\00\70\10\01\44\70\10\01\00\73\10\01\44\74\10\01\00"
+    "\7f\10\01\44\81\10\01\00\82\10\01\08\82\10\01\00\b0\10\01\08\b2\10\01\00\b3\10\01\44\b6\10\01\00\b7\10\01\08\b8\10\01\00\b9\10\01\44\ba\10\01\00"
+    "\bd\10\01\07\bd\10\01\00\c2\10\01\44\c2\10\01\00\cd\10\01\07\cd\10\01\00\00\11\01\44\02\11\01\00\03\11\01\20\26\11\01\00\27\11\01\44\2b\11\01\00"
+    "\2c\11\01\08\2c\11\01\00\2d\11\01\44\32\11\01\00\33\11\01\64\33\11\01\00\34\11\01\44\34\11\01\00\44\11\01\20\44\11\01\00\45\11\01\08\46\11\01\00"
+    "\47\11\01\20\47\11\01\00\73\11\01\44\73\11\01\00\80\11\01\44\81\11\01\00\82\11\01\08\82\11\01\00\b3\11\01\08\b5\11\01\00\b6\11\01\44\be\11\01\00"
+    "\bf\11\01\08\bf\11\01\00\c0\11\01\44\c0\11\01\00\c2\11\01\07\c3\11\01\00\c9\11\01\44\cc\11\01\00\ce\11\01\08\ce\11\01\00\cf\11\01\44\cf\11\01\00"
+    "\2c\12\01\08\2e\12\01\00\2f\12\01\44\31\12\01\00\32\12\01\08\33\12\01\00\34\12\01\44\37\12\01\00\3e\12\01\44\3e\12\01\00\41\12\01\44\41\12\01\00"
+    "\df\12\01\44\df\12\01\00\e0\12\01\08\e2\12\01\00\e3\12\01\44\ea\12\01\00\00\13\01\44\01\13\01\00\02\13\01\08\03\13\01\00\3b\13\01\44\3c\13\01\00"
+    "\3e\13\01\44\3e\13\01\00\3f\13\01\08\3f\13\01\00\40\13\01\44\40\13\01\00\41\13\01\08\44\13\01\00\47\13\01\08\48\13\01\00\4b\13\01\08\4c\13\01\00"
+    "\4d\13\01\44\4d\13\01\00\57\13\01\44\57\13\01\00\62\13\01\08\63\13\01\00\66\13\01\44\6c\13\01\00\70\13\01\44\74\13\01\00\80\13\01\20\89\13\01\00"
+    "\8b\13\01\20\8b\13\01\00\8e\13\01\20\8e\13\01\00\90\13\01\20\b5\13\01\00\b8\13\01\44\b8\13\01\00\b9\13\01\08\ba\13\01\00\bb\13\01\44\c0\13\01\00"
+    "\c2\13\01\44\c2\13\01\00\c5\13\01\44\c5\13\01\00\c7\13\01\44\c9\13\01\00\ca\13\01\08\ca\13\01\00\cc\13\01\08\cd\13\01\00\ce\13\01\44\cf\13\01\00"
+    "\d0\13\01\64\d0\13\01\00\d1\13\01\07\d1\13\01\00\d2\13\01\44\d2\13\01\00\e1\13\01\44\e2\13\01\00\35\14\01\08\37\14\01\00\38\14\01\44\3f\14\01\00"
+    "\40\14\01\08\41\14\01\00\42\14\01\44\44\14\01\00\45\14\01\08\45\14\01\00\46\14\01\44\46\14\01\00\5e\14\01\44\5e\14\01\00\b0\14\01\44\b0\14\01\00"
+    "\b1\14\01\08\b2\14\01\00\b3\14\01\44\b8\14\01\00\b9\14\01\08\b9\14\01\00\ba\14\01\44\ba\14\01\00\bb\14\01\08\bc\14\01\00\bd\14\01\44\bd\14\01\00"
+    "\be\14\01\08\be\14\01\00\bf\14\01\44\c0\14\01\00\c1\14\01\08\c1\14\01\00\c2\14\01\44\c3\14\01\00\af\15\01\44\af\15\01\00\b0\15\01\08\b1\15\01\00"
+    "\b2\15\01\44\b5\15\01\00\b8\15\01\08\bb\15\01\00\bc\15\01\44\bd\15\01\00\be\15\01\08\be\15\01\00\bf\15\01\44\c0\15\01\00\dc\15\01\44\dd\15\01\00"
+    "\30\16\01\08\32\16\01\00\33\16\01\44\3a\16\01\00\3b\16\01\08\3c\16\01\00\3d\16\01\44\3d\16\01\00\3e\16\01\08\3e\16\01\00\3f\16\01\44\40\16\01\00"
+    "\ab\16\01\44\ab\16\01\00\ac\16\01\08\ac\16\01\00\ad\16\01\44\ad\16\01\00\ae\16\01\08\af\16\01\00\b0\16\01\44\b7\16\01\00\1d\17\01\44\1d\17\01\00"
+    "\1e\17\01\08\1e\17\01\00\1f\17\01\44\1f\17\01\00\22\17\01\44\25\17\01\00\26\17\01\08\26\17\01\00\27\17\01\44\2b\17\01\00\2c\18\01\08\2e\18\01\00"
+    "\2f\18\01\44\37\18\01\00\38\18\01\08\38\18\01\00\39\18\01\44\3a\18\01\00\00\19\01\20\06\19\01\00\09\19\01\20\09\19\01\00\0c\19\01\20\13\19\01\00"
+    "\15\19\01\20\16\19\01\00\18\19\01\20\2f\19\01\00\30\19\01\44\30\19\01\00\31\19\01\08\35\19\01\00\37\19\01\08\38\19\01\00\3b\19\01\44\3d\19\01\00"
+    "\3e\19\01\64\3e\19\01\00\3f\19\01\07\3f\19\01\00\40\19\01\08\40\19\01\00\41\19\01\07\41\19\01\00\42\19\01\08\42\19\01\00\43\19\01\44\43\19\01\00"
+    "\d1\19\01\08\d3\19\01\00\d4\19\01\44\d7\19\01\00\da\19\01\44\db\19\01\00\dc\19\01\08\df\19\01\00\e0\19\01\44\e0\19\01\00\e4\19\01\08\e4\19\01\00"
+    "\00\1a\01\20\00\1a\01\00\01\1a\01\44\0a\1a\01\00\0b\1a\01\20\32\1a\01\00\33\1a\01\44\38\1a\01\00\39\1a\01\08\39\1a\01\00\3b\1a\01\44\3e\1a\01\00"
+    "\47\1a\01\64\47\1a\01\00\50\1a\01\20\50\1a\01\00\51\1a\01\44\56\1a\01\00\57\1a\01\08\58\1a\01\00\59\1a\01\44\5b\1a\01\00\5c\1a\01\20\83\1a\01\00"
+    "\84\1a\01\07\89\1a\01\00\8a\1a\01\44\96\1a\01\00\97\1a\01\08\97\1a\01\00\98\1a\01\44\98\1a\01\00\99\1a\01\64\99\1a\01\00\60\1b\01\44\60\1b\01\00"
+    "\61\1b\01\08\61\1b\01\00\62\1b\01\44\64\1b\01\00\65\1b\01\08\65\1b\01\00\66\1b\01\44\66\1b\01\00\67\1b\01\08\67\1b\01\00\2f\1c\01\08\2f\1c\01\00"
+    "\30\1c\01\44\36\1c\01\00\38\1c\01\44\3d\1c\01\00\3e\1c\01\08\3e\1c\01\00\3f\1c\01\44\3f\1c\01\00\92\1c\01\44\a7\1c\01\00\a9\1c\01\08\a9\1c\01\00"
+    "\aa\1c\01\44\b0\1c\01\00\b1\1c\01\08\b1\1c\01\00\b2\1c\01\44\b3\1c\01\00\b4\1c\01\08\b4\1c\01\00\b5\1c\01\44\b6\1c\01\00\31\1d\01\44\36\1d\01\00"
+    "\3a\1d\01\44\3a\1d\01\00\3c\1d\01\44\3d\1d\01\00\3f\1d\01\44\45\1d\01\00\46\1d\01\07\46\1d\01\00\47\1d\01\44\47\1d\01\00\8a\1d\01\08\8e\1d\01\00"
+    "\90\1d\01\44\91\1d\01\00\93\1d\01\08\94\1d\01\00\95\1d\01\44\95\1d\01\00\96\1d\01\08\96\1d\01\00\97\1d\01\44\97\1d\01\00\f3\1e\01\44\f4\1e\01\00"
+    "\f5\1e\01\08\f6\1e\01\00\00\1f\01\44\01\1f\01\00\02\1f\01\07\02\1f\01\00\03\1f\01\08\03\1f\01\00\04\1f\01\20\10\1f\01\00\12\1f\01\20\33\1f\01\00"
+    "\34\1f\01\08\35\1f\01\00\36\1f\01\44\3a\1f\01\00\3e\1f\01\08\3f\1f\01\00\40\1f\01\44\41\1f\01\00\42\1f\01\64\42\1f\01\00\5a\1f\01\44\5a\1f\01\00"
+    "\30\34\01\03\3f\34\01\00\40\34\01\44\40\34\01\00\47\34\01\44\55\34\01\00\1e\61\01\44\29\61\01\00\2a\61\01\08\2c\61\01\00\2d\61\01\44\2f\61\01\00"
+    "\f0\6a\01\44\f4\6a\01\00\30\6b\01\44\36\6b\01\00\63\6d\01\0a\63\6d\01\00\67\6d\01\0a\6a\6d\01\00\4f\6f\01\44\4f\6f\01\00\51\6f\01\08\87\6f\01\00"
+    "\8f\6f\01\44\92\6f\01\00\e4\6f\01\44\e4\6f\01\00\f0\6f\01\44\f1\6f\01\00\9d\bc\01\44\9e\bc\01\00\a0\bc\01\03\a3\bc\01\00\00\cf\01\44\2d\cf\01\00"
+    "\30\cf\01\44\46\cf\01\00\65\d1\01\44\69\d1\01\00\6d\d1\01\44\72\d1\01\00\73\d1\01\03\7a\d1\01\00\7b\d1\01\44\82\d1\01\00\85\d1\01\44\8b\d1\01\00"
+    "\aa\d1\01\44\ad\d1\01\00\42\d2\01\44\44\d2\01\00\00\da\01\44\36\da\01\00\3b\da\01\44\6c\da\01\00\75\da\01\44\75\da\01\00\84\da\01\44\84\da\01\00"
+    "\9b\da\01\44\9f\da\01\00\a1\da\01\44\af\da\01\00\00\e0\01\44\06\e0\01\00\08\e0\01\44\18\e0\01\00\1b\e0\01\44\21\e0\01\00\23\e0\01\44\24\e0\01\00"
+    "\26\e0\01\44\2a\e0\01\00\8f\e0\01\44\8f\e0\01\00\30\e1\01\44\36\e1\01\00\ae\e2\01\44\ae\e2\01\00\ec\e2\01\44\ef\e2\01\00\ec\e4\01\44\ef\e4\01\00"
+    "\ee\e5\01\44\ef\e5\01\00\e3\e6\01\44\e3\e6\01\00\e6\e6\01\44\e6\e6\01\00\ee\e6\01\44\ef\e6\01\00\f5\e6\01\44\f5\e6\01\00\d0\e8\01\44\d6\e8\01\00"
+    "\44\e9\01\44\4a\e9\01\00\04\f0\01\10\04\f0\01\00\2c\f0\01\10\2f\f0\01\00\94\f0\01\10\9f\f0\01\00\af\f0\01\10\b0\f0\01\00\c0\f0\01\10\c0\f0\01\00"
+    "\cf\f0\01\10\d0\f0\01\00\f6\f0\01\10\ff\f0\01\00\70\f1\01\10\71\f1\01\00\7e\f1\01\10\7f\f1\01\00\8e\f1\01\10\8e\f1\01\00\91\f1\01\10\9a\f1\01\00"
+    "\ae\f1\01\10\e5\f1\01\00\e6\f1\01\06\ff\f1\01\00\01\f2\01\10\0f\f2\01\00\1a\f2\01\10\1a\f2\01\00\2f\f2\01\10\2f\f2\01\00\32\f2\01\10\3a\f2\01\00"
+    "\3c\f2\01\10\3f\f2\01\00\49\f2\01\10\5f\f2\01\00\66\f2\01\10\21\f3\01\00\24\f3\01\10\93\f3\01\00\96\f3\01\10\97\f3\01\00\99\f3\01\10\9b\f3\01\00"
+    "\9e\f3\01\10\f0\f3\01\00\f3\f3\01\10\f5\f3\01\00\f7\f3\01\10\fa\f3\01\00\fb\f3\01\44\ff\f3\01\00\00\f4\01\10\fd\f4\01\00\ff\f4\01\10\3d\f5\01\00"
+    "\49\f5\01\10\4e\f5\01\00\50\f5\01\10\67\f5\01\00\6f\f5\01\10\70\f5\01\00\73\f5\01\10\7a\f5\01\00\87\f5\01\10\87\f5\01\00\8a\f5\01\10\8d\f5\01\00"
+    "\90\f5\01\10\90\f5\01\00\95\f5\01\10\96\f5\01\00\a4\f5\01\10\a5\f5\01\00\a8\f5\01\10\a8\f5\01\00\b1\f5\01\10\b2\f5\01\00\bc\f5\01\10\bc\f5\01\00"
+    "\c2\f5\01\10\c4\f5\01\00\d1\f5\01\10\d3\f5\01\00\dc\f5\01\10\de\f5\01\00\e1\f5\01\10\e1\f5\01\00\e3\f5\01\10\e3\f5\01\00\e8\f5\01\10\e8\f5\01\00"
+    "\ef\f5\01\10\ef\f5\01\00\f3\f5\01\10\f3\f5\01\00\fa\f5\01\10\4f\f6\01\00\80\f6\01\10\c5\f6\01\00\cb\f6\01\10\d2\f6\01\00\d5\f6\01\10\e5\f6\01\00"
+    "\e9\f6\01\10\e9\f6\01\00\eb\f6\01\10\f0\f6\01\00\f3\f6\01\10\ff\f6\01\00\da\f7\01\10\ff\f7\01\00\0c\f8\01\10\0f\f8\01\00\48\f8\01\10\4f\f8\01\00"
+    "\5a\f8\01\10\5f\f8\01\00\88\f8\01\10\8f\f8\01\00\ae\f8\01\10\af\f8\01\00\bc\f8\01\10\bf\f8\01\00\c2\f8\01\10\cf\f8\01\00\d9\f8\01\10\ff\f8\01\00"
+    "\0c\f9\01\10\3a\f9\01\00\3c\f9\01\10\45\f9\01\00\47\f9\01\10\ff\f9\01\00\58\fa\01\10\5f\fa\01\00\6e\fa\01\10\ff\fa\01\00\00\fc\01\10\fd\ff\01\00"
+    "\00\00\0e\03\1f\00\0e\00\20\00\0e\44\7f\00\0e\00\80\00\0e\03\ff\00\0e\00\00\01\0e\44\ef\01\0e\00\f0\01\0e\03\ff\0f\0e\00")
+  ;; Emoji_Modifier_Base ranges, then nonzero Canonical_Combining_Class
+  ;; ranges ($inputBackspaceTable). emoji SHA-256 as above;
+  ;; DerivedCombiningClass SHA-256
+  ;; 191463abfbd202703c6fd6776a92a23ac44ec65e0476a7f95aa91ca492cef29b
+  (data $inputBackspaceData
+    "\1d\26\00\00\1d\26\00\00\f9\26\00\00\f9\26\00\00\0a\27\00\00\0d\27\00\00\85\f3\01\00\85\f3\01\00\c2\f3\01\00\c4\f3\01\00\c7\f3\01\00\c7\f3\01\00"
+    "\ca\f3\01\00\cc\f3\01\00\42\f4\01\00\43\f4\01\00\46\f4\01\00\50\f4\01\00\66\f4\01\00\78\f4\01\00\7c\f4\01\00\7c\f4\01\00\81\f4\01\00\83\f4\01\00"
+    "\85\f4\01\00\87\f4\01\00\8f\f4\01\00\8f\f4\01\00\91\f4\01\00\91\f4\01\00\aa\f4\01\00\aa\f4\01\00\74\f5\01\00\75\f5\01\00\7a\f5\01\00\7a\f5\01\00"
+    "\90\f5\01\00\90\f5\01\00\95\f5\01\00\96\f5\01\00\45\f6\01\00\47\f6\01\00\4b\f6\01\00\4f\f6\01\00\a3\f6\01\00\a3\f6\01\00\b4\f6\01\00\b6\f6\01\00"
+    "\c0\f6\01\00\c0\f6\01\00\cc\f6\01\00\cc\f6\01\00\0c\f9\01\00\0c\f9\01\00\0f\f9\01\00\0f\f9\01\00\18\f9\01\00\1f\f9\01\00\26\f9\01\00\26\f9\01\00"
+    "\30\f9\01\00\39\f9\01\00\3c\f9\01\00\3e\f9\01\00\77\f9\01\00\77\f9\01\00\b5\f9\01\00\b6\f9\01\00\b8\f9\01\00\b9\f9\01\00\bb\f9\01\00\bb\f9\01\00"
+    "\cd\f9\01\00\cf\f9\01\00\d1\f9\01\00\dd\f9\01\00\c3\fa\01\00\c5\fa\01\00\f0\fa\01\00\f8\fa\01\00\00\03\00\00\4e\03\00\00\50\03\00\00\6f\03\00\00"
+    "\83\04\00\00\87\04\00\00\91\05\00\00\bd\05\00\00\bf\05\00\00\bf\05\00\00\c1\05\00\00\c2\05\00\00\c4\05\00\00\c5\05\00\00\c7\05\00\00\c7\05\00\00"
+    "\10\06\00\00\1a\06\00\00\4b\06\00\00\5f\06\00\00\70\06\00\00\70\06\00\00\d6\06\00\00\dc\06\00\00\df\06\00\00\e4\06\00\00\e7\06\00\00\e8\06\00\00"
+    "\ea\06\00\00\ed\06\00\00\11\07\00\00\11\07\00\00\30\07\00\00\4a\07\00\00\eb\07\00\00\f3\07\00\00\fd\07\00\00\fd\07\00\00\16\08\00\00\19\08\00\00"
+    "\1b\08\00\00\23\08\00\00\25\08\00\00\27\08\00\00\29\08\00\00\2d\08\00\00\59\08\00\00\5b\08\00\00\97\08\00\00\9f\08\00\00\ca\08\00\00\e1\08\00\00"
+    "\e3\08\00\00\ff\08\00\00\3c\09\00\00\3c\09\00\00\4d\09\00\00\4d\09\00\00\51\09\00\00\54\09\00\00\bc\09\00\00\bc\09\00\00\cd\09\00\00\cd\09\00\00"
+    "\fe\09\00\00\fe\09\00\00\3c\0a\00\00\3c\0a\00\00\4d\0a\00\00\4d\0a\00\00\bc\0a\00\00\bc\0a\00\00\cd\0a\00\00\cd\0a\00\00\3c\0b\00\00\3c\0b\00\00"
+    "\4d\0b\00\00\4d\0b\00\00\cd\0b\00\00\cd\0b\00\00\3c\0c\00\00\3c\0c\00\00\4d\0c\00\00\4d\0c\00\00\55\0c\00\00\56\0c\00\00\bc\0c\00\00\bc\0c\00\00"
+    "\cd\0c\00\00\cd\0c\00\00\3b\0d\00\00\3c\0d\00\00\4d\0d\00\00\4d\0d\00\00\ca\0d\00\00\ca\0d\00\00\38\0e\00\00\3a\0e\00\00\48\0e\00\00\4b\0e\00\00"
+    "\b8\0e\00\00\ba\0e\00\00\c8\0e\00\00\cb\0e\00\00\18\0f\00\00\19\0f\00\00\35\0f\00\00\35\0f\00\00\37\0f\00\00\37\0f\00\00\39\0f\00\00\39\0f\00\00"
+    "\71\0f\00\00\72\0f\00\00\74\0f\00\00\74\0f\00\00\7a\0f\00\00\7d\0f\00\00\80\0f\00\00\80\0f\00\00\82\0f\00\00\84\0f\00\00\86\0f\00\00\87\0f\00\00"
+    "\c6\0f\00\00\c6\0f\00\00\37\10\00\00\37\10\00\00\39\10\00\00\3a\10\00\00\8d\10\00\00\8d\10\00\00\5d\13\00\00\5f\13\00\00\14\17\00\00\15\17\00\00"
+    "\34\17\00\00\34\17\00\00\d2\17\00\00\d2\17\00\00\dd\17\00\00\dd\17\00\00\a9\18\00\00\a9\18\00\00\39\19\00\00\3b\19\00\00\17\1a\00\00\18\1a\00\00"
+    "\60\1a\00\00\60\1a\00\00\75\1a\00\00\7c\1a\00\00\7f\1a\00\00\7f\1a\00\00\b0\1a\00\00\bd\1a\00\00\bf\1a\00\00\dd\1a\00\00\e0\1a\00\00\eb\1a\00\00"
+    "\34\1b\00\00\34\1b\00\00\44\1b\00\00\44\1b\00\00\6b\1b\00\00\73\1b\00\00\aa\1b\00\00\ab\1b\00\00\e6\1b\00\00\e6\1b\00\00\f2\1b\00\00\f3\1b\00\00"
+    "\37\1c\00\00\37\1c\00\00\d0\1c\00\00\d2\1c\00\00\d4\1c\00\00\e0\1c\00\00\e2\1c\00\00\e8\1c\00\00\ed\1c\00\00\ed\1c\00\00\f4\1c\00\00\f4\1c\00\00"
+    "\f8\1c\00\00\f9\1c\00\00\c0\1d\00\00\ff\1d\00\00\d0\20\00\00\dc\20\00\00\e1\20\00\00\e1\20\00\00\e5\20\00\00\f0\20\00\00\ef\2c\00\00\f1\2c\00\00"
+    "\7f\2d\00\00\7f\2d\00\00\e0\2d\00\00\ff\2d\00\00\2a\30\00\00\2f\30\00\00\99\30\00\00\9a\30\00\00\6f\a6\00\00\6f\a6\00\00\74\a6\00\00\7d\a6\00\00"
+    "\9e\a6\00\00\9f\a6\00\00\f0\a6\00\00\f1\a6\00\00\06\a8\00\00\06\a8\00\00\2c\a8\00\00\2c\a8\00\00\c4\a8\00\00\c4\a8\00\00\e0\a8\00\00\f1\a8\00\00"
+    "\2b\a9\00\00\2d\a9\00\00\53\a9\00\00\53\a9\00\00\b3\a9\00\00\b3\a9\00\00\c0\a9\00\00\c0\a9\00\00\b0\aa\00\00\b0\aa\00\00\b2\aa\00\00\b4\aa\00\00"
+    "\b7\aa\00\00\b8\aa\00\00\be\aa\00\00\bf\aa\00\00\c1\aa\00\00\c1\aa\00\00\f6\aa\00\00\f6\aa\00\00\ed\ab\00\00\ed\ab\00\00\1e\fb\00\00\1e\fb\00\00"
+    "\20\fe\00\00\2f\fe\00\00\fd\01\01\00\fd\01\01\00\e0\02\01\00\e0\02\01\00\76\03\01\00\7a\03\01\00\0d\0a\01\00\0d\0a\01\00\0f\0a\01\00\0f\0a\01\00"
+    "\38\0a\01\00\3a\0a\01\00\3f\0a\01\00\3f\0a\01\00\e5\0a\01\00\e6\0a\01\00\24\0d\01\00\27\0d\01\00\69\0d\01\00\6d\0d\01\00\ab\0e\01\00\ac\0e\01\00"
+    "\fa\0e\01\00\fb\0e\01\00\fd\0e\01\00\ff\0e\01\00\46\0f\01\00\50\0f\01\00\82\0f\01\00\85\0f\01\00\46\10\01\00\46\10\01\00\70\10\01\00\70\10\01\00"
+    "\7f\10\01\00\7f\10\01\00\b9\10\01\00\ba\10\01\00\00\11\01\00\02\11\01\00\33\11\01\00\34\11\01\00\73\11\01\00\73\11\01\00\c0\11\01\00\c0\11\01\00"
+    "\ca\11\01\00\ca\11\01\00\35\12\01\00\36\12\01\00\e9\12\01\00\ea\12\01\00\3b\13\01\00\3c\13\01\00\4d\13\01\00\4d\13\01\00\66\13\01\00\6c\13\01\00"
+    "\70\13\01\00\74\13\01\00\ce\13\01\00\d0\13\01\00\42\14\01\00\42\14\01\00\46\14\01\00\46\14\01\00\5e\14\01\00\5e\14\01\00\c2\14\01\00\c3\14\01\00"
+    "\bf\15\01\00\c0\15\01\00\3f\16\01\00\3f\16\01\00\b6\16\01\00\b7\16\01\00\2b\17\01\00\2b\17\01\00\39\18\01\00\3a\18\01\00\3d\19\01\00\3e\19\01\00"
+    "\43\19\01\00\43\19\01\00\e0\19\01\00\e0\19\01\00\34\1a\01\00\34\1a\01\00\47\1a\01\00\47\1a\01\00\99\1a\01\00\99\1a\01\00\3f\1c\01\00\3f\1c\01\00"
+    "\42\1d\01\00\42\1d\01\00\44\1d\01\00\45\1d\01\00\97\1d\01\00\97\1d\01\00\41\1f\01\00\42\1f\01\00\2f\61\01\00\2f\61\01\00\f0\6a\01\00\f4\6a\01\00"
+    "\30\6b\01\00\36\6b\01\00\f0\6f\01\00\f1\6f\01\00\9e\bc\01\00\9e\bc\01\00\65\d1\01\00\69\d1\01\00\6d\d1\01\00\72\d1\01\00\7b\d1\01\00\82\d1\01\00"
+    "\85\d1\01\00\8b\d1\01\00\aa\d1\01\00\ad\d1\01\00\42\d2\01\00\44\d2\01\00\00\e0\01\00\06\e0\01\00\08\e0\01\00\18\e0\01\00\1b\e0\01\00\21\e0\01\00"
+    "\23\e0\01\00\24\e0\01\00\26\e0\01\00\2a\e0\01\00\8f\e0\01\00\8f\e0\01\00\30\e1\01\00\36\e1\01\00\ae\e2\01\00\ae\e2\01\00\ec\e2\01\00\ef\e2\01\00"
+    "\ec\e4\01\00\ef\e4\01\00\ee\e5\01\00\ef\e5\01\00\e3\e6\01\00\e3\e6\01\00\e6\e6\01\00\e6\e6\01\00\ee\e6\01\00\ef\e6\01\00\f5\e6\01\00\f5\e6\01\00"
+    "\d0\e8\01\00\d6\e8\01\00\44\e9\01\00\4a\e9\01\00")

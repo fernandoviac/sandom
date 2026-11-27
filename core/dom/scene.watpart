@@ -1,0 +1,1351 @@
+  ;; Scene structure: which flat-tree children of an element become boxes,
+  ;; in what order, and how runs of inline-level siblings wrap in anonymous
+  ;; blocks. The binding fills each box's fields; the core decides the tree.
+  ;;
+  ;; scene_children lists an element's participating children as items of
+  ;; (kind, handle): 1 element, 2 text, 3 anonymous inline run open, 4 run
+  ;; close, 5 expansion open (a child with display:contents or a shadow-tree
+  ;; slot, whose own participating children follow), 6 expansion close; the
+  ;; scene build adds 7 the element's ::before box and 8 its ::after box
+  ;; (scene-build.watpart $sceneGeneratedResolve). Whitespace-only text is
+  ;; dropped inside flex and grid containers, directly under the document
+  ;; element, and next to a block-level sibling when the parent mixes block
+  ;; and inline content, unless the parent preserves white space.
+  ;; A canvas, an input, a textarea, a menulist select and every element
+  ;; with replaced content ($sceneReplacedContent) have no participating
+  ;; children: a text control paints its value (a textarea's child text is
+  ;; its default value, never content), and a menulist paints the label of
+  ;; its selected option ($sceneMenulistLabels).
+  ;;
+  ;; Display codes: 0 none, 1 block, 2 inline, 3 inline-block, 4 flex, 5
+  ;; inline-flex, 6 grid, 7 inline-grid, 8 contents, 9 list-item, 10 table,
+  ;; 11 table-row-group, 12 table-header-group, 13 table-footer-group, 14
+  ;; table-row, 15 table-cell, 16 inline-table, 17 table-caption, 18
+  ;; table-column, 19 table-column-group. Box-only codes: 20 a replaced
+  ;; raster image, 21 an svg root, 22 an svg shape (rect, circle, ellipse,
+  ;; line, g, path, polygon, polyline), 23 svg text. Math codes: 24 inline
+  ;; math, 25 block math (the display keywords math, inline math and block
+  ;; math, at 20 to 22 in the display field's list, map here).
+  (global $sceneItems (mut i32) (i32.const 0))
+  (global $sceneItemCount (mut i32) (i32.const 0))
+  (global $sceneItemCapacity (mut i32) (i32.const 0))
+  (global $sceneFlags (mut i32) (i32.const 0))
+
+
+  (func $sceneTagIs (param $node i32) (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eqz (call $elementUsesHtmlNames (local.get $node))) (then (return (i32.const 0))))
+    (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+      (local.get $pointer) (local.get $length)))
+
+  ;; The SVG tag of an element in the SVG namespace: 0 svg, 1 rect, 2
+  ;; circle, 3 ellipse, 4 line, 5 g, 6 path, 7 polygon, 8 polyline, 9 text,
+  ;; 10 style, 11 defs, 12 linearGradient, 13 radialGradient, 14 stop,
+  ;; 15 use, 16 symbol, 17 pattern, 18 mask, 19 foreignObject; -2 for
+  ;; another SVG element; -1 outside the namespace.
+  (func $sceneSvgTag (param $node i32) (result i32)
+    (local $cursor i32)
+    (local $index i32)
+    (local $length i32)
+    (if (i32.eqz (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node))
+        (i32.const 0x03607644) (i32.const 26)))
+      (then (return (i32.const -1))))
+    (local.set $cursor (i32.const 0x03604100))
+    (block $done
+      (loop $names
+        (local.set $length (i32.load8_u (local.get $cursor)))
+        (br_if $done (i32.eqz (local.get $length)))
+        (if (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+            (i32.add (local.get $cursor) (i32.const 1)) (local.get $length))
+          (then (return (local.get $index))))
+        (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $names)))
+    (i32.const -2))
+  (data (i32.const 0x03604100) "\03svg\04rect\06circle\07ellipse\04line\01g\04path\07polygon\08polyline\04text\05style\04defs\0elinearGradient\0eradialGradient\04stop\03use\06symbol\07pattern\04mask\0dforeignObject\00")
+  (data (i32.const 0x03604000) "serializeToScene: unsupported SVG tag \22")
+  (data (i32.const 0x03604030) "\22; supported SVG tags: svg, g, rect, circle, ellipse, line, path, polygon, polyline, text, style, defs, linearGradient, radialGradient, stop, use, symbol, pattern, mask, foreignObject")
+
+  ;; Fails the scene build with the rejected tag name and the supported set.
+  (func $sceneUnsupportedSvgTag (param $node i32)
+    (local $length i32)
+    (local $output i32)
+    (local.set $length (i32.load offset=56 (local.get $node)))
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 222))))
+    (memory.copy (local.get $output) (i32.const 0x03604000) (i32.const 39))
+    (memory.copy (i32.add (local.get $output) (i32.const 39)) (i32.load offset=52 (local.get $node)) (local.get $length))
+    (memory.copy (i32.add (local.get $output) (i32.add (local.get $length) (i32.const 39))) (i32.const 0x03604030) (i32.const 183))
+    (call $setError (i32.const 18) (local.get $output) (i32.add (local.get $length) (i32.const 222)) (i32.const 0) (i32.const 0)))
+
+  ;; Whether a scene display code is an svg root or shape: a container whose
+  ;; character data is not rendered and whose members never wrap in runs.
+  (func $sceneIsSvgContainer (param $display i32) (result i32)
+    (i32.or (i32.eq (local.get $display) (i32.const 21)) (i32.eq (local.get $display) (i32.const 22))))
+
+  ;; Index of the node's local name in a run of length-prefixed names, or -1.
+  (func $sceneTagIndex (param $node i32) (param $cursor i32) (result i32)
+    (local $index i32)
+    (local $length i32)
+    (if (i32.eqz (call $elementUsesHtmlNames (local.get $node))) (then (return (i32.const -1))))
+    (block $done
+      (loop $names
+        (local.set $length (i32.load8_u (local.get $cursor)))
+        (br_if $done (i32.eqz (local.get $length)))
+        (if (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+            (i32.add (local.get $cursor) (i32.const 1)) (local.get $length))
+          (then (return (local.get $index))))
+        (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $names)))
+    (i32.const -1))
+
+  ;; The computed value of a declaration on an element's stored record, as
+  ;; a pointer with the length in $sceneValueLength; zero when absent.
+  (global $sceneValueLength (mut i32) (i32.const 0))
+  (func $sceneDeclaration (param $node i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $record i32)
+    (local $index i32)
+    (local $count i32)
+    (local $entry i32)
+    (local.set $record (call $sceneResolvedRecord (local.get $node)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (local.set $count (i32.load offset=8 (local.get $record)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $entry (i32.add (i32.load offset=12 (local.get $record)) (i32.mul (local.get $index) (i32.const 16))))
+        (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+            (local.get $namePointer) (local.get $nameLength))
+          (then
+            (global.set $sceneValueLength (i32.load offset=12 (local.get $entry)))
+            (return (i32.load offset=8 (local.get $entry)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.const 0))
+
+  ;; The display code of an element's computed display keyword, before
+  ;; blockification: the cascade's keyword when the field table knows it,
+  ;; else the tag's default, else inline. A MathML element without a
+  ;; display keyword is block math (MathML Core's `* { display: block
+  ;; math }`, which needs an @namespace rule the selector engine lacks).
+  (func $sceneDisplay (param $node i32) (result i32)
+    (local $index i32)
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 2))))
+    ;; The clear button of a search field that shows none has no box
+    ;; (datalist-popup.watpart). Its record resolves first, as each
+    ;; element's does: the fill reads the box flags from it.
+    (if (call $inputClearHidden (local.get $node)) (then (return (i32.const 0))))
+    (local.set $index (call $sceneDisplayKeyword (local.get $node)))
+    (if (i32.ge_s (local.get $index) (i32.const 0))
+      (then (return (call $sceneMathDisplay (local.get $node) (local.get $index)))))
+    (if (call $sceneIsMathML (local.get $node)) (then (return (i32.const 25))))
+    (local.set $index (call $sceneTagIndex (local.get $node) (i32.const 0x03605c10)))
+    (if (i32.ge_s (local.get $index) (i32.const 0))
+      (then (return (i32.load8_u (i32.add (i32.const 0x03605c80) (local.get $index))))))
+    (i32.const 2))
+
+  ;; The display field's table entry, found once: the table is static data.
+  (global $sceneDisplayEntry (mut i32) (i32.const 0))
+
+  ;; The position of the element's computed display keyword in the display
+  ;; field's value list, or -1 when the element has no display declaration
+  ;; or its value is not in the list. The keyword matches ASCII
+  ;; case-insensitively, as the field store matches it (CSS Values 4,
+  ;; pre-defined keywords): a stylesheet keeps the value as written. The
+  ;; position depends only on the record's declarations, which a stored
+  ;; record never changes, so the record keeps it (offset 224, plus 2).
+  (func $sceneDisplayKeyword (param $node i32) (result i32)
+    (local $record i32) (local $index i32)
+    (local.set $record (call $sceneResolvedRecord (local.get $node)))
+    (if (i32.and (i32.ne (local.get $record) (i32.const 0)) (i32.ne (i32.load offset=224 (local.get $record)) (i32.const 0)))
+      (then (return (i32.sub (i32.load offset=224 (local.get $record)) (i32.const 2)))))
+    (local.set $index (call $sceneDisplayKeywordScan (local.get $node)))
+    (if (local.get $record)
+      (then (i32.store offset=224 (local.get $record) (i32.add (local.get $index) (i32.const 2)))))
+    (local.get $index))
+  (func $sceneDisplayKeywordScan (param $node i32) (result i32)
+    (local $value i32)
+    (local $matched i32)
+    (local $cursor i32)
+    (local $index i32)
+    (local $count i32)
+    (local.set $value (call $sceneDeclaration (local.get $node) (i32.const 0x03605c00) (i32.const 7)))
+    (if (i32.eqz (local.get $value)) (then (return (i32.const -1))))
+    ;; display's full syntax matches as its short keyword (fields.watpart
+    ;; $displayCanonical).
+    (if (call $displayCanonical (local.get $value) (global.get $sceneValueLength))
+      (then
+        (local.set $value (global.get $displayCanonicalPointer))
+        (global.set $sceneValueLength (global.get $displayCanonicalLength))))
+    (if (i32.eqz (global.get $sceneDisplayEntry))
+      (then (global.set $sceneDisplayEntry (call $fieldFind (i32.const 0x03605c00) (i32.const 7)))))
+    (local.set $cursor (call $fieldEntryValues (global.get $sceneDisplayEntry)))
+    (local.set $count (i32.load8_u (local.get $cursor)))
+    (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+    (local.set $matched (call $fieldMatchList (local.get $cursor) (local.get $count)
+      (local.get $value) (global.get $sceneValueLength) (i32.const 1)))
+    (if (i32.eqz (local.get $matched)) (then (return (i32.const -1))))
+    (block $done
+      (loop $values
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (if (i32.eq (local.get $cursor) (local.get $matched)) (then (return (local.get $index))))
+        (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (i32.load8_u (local.get $cursor))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $values)))
+    (i32.const -1))
+
+  ;; Whether an element is in the MathML namespace.
+  (func $sceneIsMathML (param $node i32) (result i32)
+    (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node))
+      (i32.const 0x03600440) (i32.const 34)))
+
+  ;; Whether a MathML element is a token element (mi, mn, mo, ms, mtext),
+  ;; whose content is ordinary inline content.
+  (func $sceneIsMathToken (param $node i32) (result i32)
+    (if (i32.eqz (call $sceneIsMathML (local.get $node))) (then (return (i32.const 0))))
+    (call $htmlMathTextIntegrationPoint (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))))
+
+  ;; The index of a MathML element's local name in the MathML tag table
+  ;; (0x036d8000), or -1: 0 math, 1 mrow, 2 mstyle, 3 merror, 4 mphantom,
+  ;; 5 semantics, 6 maction, 7 mi, 8 mn, 9 mo, 10 mtext, 11 ms, 12 mspace,
+  ;; 13 mfrac, 14 msqrt, 15 mroot, 16 msub, 17 msup, 18 msubsup, 19 munder,
+  ;; 20 mover, 21 munderover, 22 mmultiscripts, 23 mprescripts, 24 none,
+  ;; 25 mtable, 26 mtr, 27 mtd, 28 mpadded, 29 annotation, 30
+  ;; annotation-xml.
+  (func $sceneMathTag (param $node i32) (result i32)
+    (local $index i32)
+    (local $length i32)
+    (local $cursor i32)
+    (if (i32.eqz (call $sceneIsMathML (local.get $node))) (then (return (i32.const -1))))
+    (local.set $cursor (i32.const 0x036d8000))
+    (block $done
+      (loop $names
+        (local.set $length (i32.load8_u (local.get $cursor)))
+        (br_if $done (i32.eqz (local.get $length)))
+        (if (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+            (i32.add (local.get $cursor) (i32.const 1)) (local.get $length))
+          (then (return (local.get $index))))
+        (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $names)))
+    (i32.const -1))
+  (data (i32.const 0x036d8000)
+    "\04math\04mrow\06mstyle\06merror\08mphantom\09semantics\07maction\02mi\02mn\02mo\05mtext\02ms"
+    "\06mspace\05mfrac\05msqrt\05mroot\04msub\04msup\07msubsup\06munder\05mover\0amunderover"
+    "\0dmmultiscripts\0bmprescripts\04none\06mtable\03mtr\03mtd\07mpadded\0aannotation\0eannotation-xml\00")
+
+  ;; The display code of display keyword $index (its position in the
+  ;; display field's list): 20 math and 22 inline math are inline math
+  ;; (24), 21 block math is block math (25), and 23 flow-root is block (1):
+  ;; $sceneIsFlowRoot sets the box flag that makes it a block formatting
+  ;; context root. 24 -webkit-box is flex (4) and 25 -webkit-inline-box is
+  ;; inline-flex (5), or flow-root (1) and inline-block (3) when they clamp
+  ;; their lines ($sceneWebkitBoxClamps). Math displays compute to inline
+  ;; and block on an element outside MathML, and contents computes to none
+  ;; on a MathML element (css-display, unbox-mathml).
+  (func $sceneMathDisplay (param $node i32) (param $index i32) (result i32)
+    (local $mathml i32)
+    (local.set $mathml (call $sceneIsMathML (local.get $node)))
+    (if (i32.lt_u (local.get $index) (i32.const 20))
+      (then
+        (if (i32.and (local.get $mathml) (i32.eq (local.get $index) (i32.const 8))) (then (return (i32.const 0))))
+        (return (local.get $index))))
+    (if (i32.eq (local.get $index) (global.get $sceneFlowRootKeyword)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $index) (global.get $sceneWebkitBoxKeyword))
+      (then (return (select (i32.const 1) (i32.const 4) (call $sceneWebkitBoxClamps (local.get $node))))))
+    (if (i32.eq (local.get $index) (i32.add (global.get $sceneWebkitBoxKeyword) (i32.const 1)))
+      (then (return (select (i32.const 3) (i32.const 5) (call $sceneWebkitBoxClamps (local.get $node))))))
+    (if (i32.eq (local.get $index) (i32.const 21))
+      (then (return (select (i32.const 25) (i32.const 1) (local.get $mathml)))))
+    (select (i32.const 24) (i32.const 2) (local.get $mathml)))
+
+  ;; Whether a box display is a math box: inline math (24) or block math (25).
+  (func $sceneIsMathDisplay (param $display i32) (result i32)
+    (i32.or (i32.eq (local.get $display) (i32.const 24)) (i32.eq (local.get $display) (i32.const 25))))
+
+  ;; The position of flow-root in the display field's value list.
+  (global $sceneFlowRootKeyword i32 (i32.const 23))
+  ;; The position of -webkit-box in the list; -webkit-inline-box follows.
+  (global $sceneWebkitBoxKeyword i32 (i32.const 24))
+
+  ;; Whether the element's computed display is flow-root: flow-root, or a
+  ;; -webkit-box that clamps its lines.
+  (func $sceneIsFlowRoot (param $node i32) (result i32)
+    (local $index i32)
+    (local.set $index (call $sceneDisplayKeyword (local.get $node)))
+    (i32.or (i32.eq (local.get $index) (global.get $sceneFlowRootKeyword))
+      (i32.and (i32.eq (local.get $index) (global.get $sceneWebkitBoxKeyword))
+        (call $sceneWebkitBoxClamps (local.get $node)))))
+
+  ;; Whether the element's -webkit-box or -webkit-inline-box clamps its
+  ;; lines, as in Chrome: -webkit-box-orient is vertical or block-axis and
+  ;; -webkit-line-clamp is not none. Such a box lays out as a block
+  ;; (flow-root, or inline-block) whose height ends at the clamped line.
+  (func $sceneWebkitBoxClamps (param $node i32) (result i32)
+    (local $value i32)
+    (local.set $value (call $sceneDisplayKeyword (local.get $node)))
+    (if (i32.or (i32.lt_s (local.get $value) (global.get $sceneWebkitBoxKeyword))
+          (i32.gt_s (local.get $value) (i32.add (global.get $sceneWebkitBoxKeyword) (i32.const 1))))
+      (then (return (i32.const 0))))
+    (local.set $value (call $sceneDeclaration (local.get $node) (i32.const 0x036ea8c0) (i32.const 15)))
+    (if (i32.eqz (local.get $value)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or
+          (call $stringsEqual (local.get $value) (global.get $sceneValueLength) (i32.const 0x036ea900) (i32.const 8))
+          (call $stringsEqual (local.get $value) (global.get $sceneValueLength) (i32.const 0x036ea908) (i32.const 10))))
+      (then (return (i32.const 0))))
+    (local.set $value (call $sceneDeclaration (local.get $node) (i32.const 0x036ea8e0) (i32.const 15)))
+    (if (i32.eqz (local.get $value)) (then (return (i32.const 0))))
+    (i32.eqz (call $stringsEqual (local.get $value) (global.get $sceneValueLength) (i32.const 0x036ea912) (i32.const 4))))
+
+  ;; Whether size containment applies to the element's box of scene display
+  ;; $display (CSS Containment 2 §3.2): not to an element without a
+  ;; principal box (none, contents), an internal table box other than a
+  ;; cell, a non-atomic inline box (an inline that is neither replaced
+  ;; content nor an svg root, $sceneSvgTag 0), an svg shape or text.
+  (func $sceneSizeContainable (param $node i32) (param $display i32) (result i32)
+    (if (i32.eq (local.get $display) (i32.const 2))
+      (then (return (i32.or (i32.ne (call $sceneReplacedContent (local.get $node)) (i32.const 0))
+        (i32.eqz (call $sceneSvgTag (local.get $node)))))))
+    (i32.eqz (i32.or
+      (i32.or (i32.eqz (local.get $display)) (i32.eq (local.get $display) (i32.const 8)))
+      (i32.or
+        (i32.or (i32.and (i32.ge_u (local.get $display) (i32.const 11)) (i32.le_u (local.get $display) (i32.const 14)))
+          (i32.or (i32.eq (local.get $display) (i32.const 18)) (i32.eq (local.get $display) (i32.const 19))))
+        (i32.ge_u (local.get $display) (i32.const 22))))))
+
+  ;; Whether the element's contents are skipped: its computed
+  ;; content-visibility is hidden (CSS Contain 2, 4.1) and its box takes
+  ;; size containment ($sceneSizeContainable). The box is sized as if it
+  ;; had no contents (box flag 0x2000); every box of its contents lays out
+  ;; and paints nothing (box flag 0x4000, $sceneFlatten).
+  (func $sceneContentHidden (param $node i32) (param $display i32) (result i32)
+    (local $store i32)
+    (local $slot i32)
+    (if (i32.eqz (call $sceneSizeContainable (local.get $node) (local.get $display)))
+      (then (return (i32.const 0))))
+    (local.set $store (call $sceneStore (local.get $node)))
+    (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x036eb1c0) (i32.const 17)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (call $sceneSlotIsString (local.get $store) (local.get $slot) (i32.const 0x03606f90) (i32.const 6)))
+  (data (i32.const 0x036eb1c0) "contentVisibility")
+
+  (func $sceneIsFlexOrGrid (param $display i32) (result i32)
+    (i32.and (i32.ge_u (local.get $display) (i32.const 4)) (i32.le_u (local.get $display) (i32.const 7))))
+
+  ;; Whether the element is blockified by its flat-tree parent, seen
+  ;; through display:contents and slots: 1 for a flex or grid container's
+  ;; item, 2 for a child of a math box or of a MathML mtd (Blink's
+  ;; BlockifiesChildren and ForcesBlockifiesChildren), else 0.
+  (func $sceneBlockified (param $index i32) (result i32)
+    (local $parent i32)
+    (local $node i32)
+    (local $display i32)
+    (block $done
+      (loop $ancestors
+        (local.set $parent (call $slotFlatTreeParentIndex (local.get $index)))
+        (br_if $done (i32.eqz (local.get $parent)))
+        (local.set $node (call $scopeNode (local.get $parent)))
+        (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+        (local.set $display (call $sceneDisplay (local.get $node)))
+        (if (call $sceneIsFlexOrGrid (local.get $display)) (then (return (i32.const 1))))
+        (if (i32.or (call $sceneIsMathDisplay (local.get $display))
+              (i32.and (i32.eq (local.get $display) (i32.const 15)) (call $sceneIsMathML (local.get $node))))
+          (then (return (i32.const 2))))
+        (br_if $done (i32.ne (local.get $display) (i32.const 8)))
+        (local.set $index (local.get $parent))
+        (br $ancestors)))
+    (i32.const 0))
+
+  ;; The scene root element of the current build (scene_build), for the
+  ;; root's display default.
+  (global $sceneRootIndex (mut i32) (i32.const 0))
+
+  ;; The display an element's box gets, as a scene display code: the
+  ;; cascaded display with the tag defaults; 20 (a replaced box) for an
+  ;; element with replaced content at inline display; none for an embed
+  ;; that generates no box; blockified ($sceneBlockify) inside flex and
+  ;; grid (css-display 2.7), under absolute or fixed positioning
+  ;; (css-position 2.1) and for a float (CSS 2.1 9.7); block for a scene
+  ;; root that computes to the initial inline without a declaration or a
+  ;; tag default. An element in
+  ;; the SVG namespace is an svg root (21), shape (22), or text (23) by its
+  ;; tag unless it declares display: none; an SVG style element is never
+  ;; rendered (SVG 2 5.10), nor are defs and the paint servers and their
+  ;; stops (SVG 2 5.6, 13.2): the scene host resolves a url() paint to its
+  ;; server; another SVG tag is an error. A pattern renders only as the
+  ;; template instance that a shape's paint makes of it
+  ;; ($sceneSvgPatternTemplates), and a mask only as the one that an SVG
+  ;; element's mask makes of it ($sceneSvgMaskTemplate), whatever its own
+  ;; display (SVG 2 14.3, CSS Masking 1 §7).
+  ;; An element outside the SVG namespace whose parent is an SVG element
+  ;; other than foreignObject is never rendered (SVG 2 5.10, "Unknown
+  ;; elements"), for example the parsererror element of an SVG document
+  ;; that does not parse. A foreignObject is a block box whatever its
+  ;; display other than none, and display: contents gives it no box, as in
+  ;; Chrome (LayoutSVGForeignObject); its children are CSS boxes (SVG 2,
+  ;; "Embedded content").
+  ;; Inside a math box every display takes its block equivalent (Blink's
+  ;; EquivalentBlockDisplay): inline math is block math, inline-table is
+  ;; table, and inline-level and table-internal displays are block.
+  (data (i32.const 0x036b9f20) "script title desc metadata")
+  (func $sceneBoxDisplay (param $index i32) (param $node i32) (result i32)
+    (local $display i32)
+    (local $tag i32)
+    (local $slot i32)
+    (local $blockified i32)
+    (local.set $display (call $sceneDisplay (local.get $node)))
+    (local.set $tag (call $sceneSvgTag (local.get $node)))
+    (if (i32.ne (local.get $tag) (i32.const -1))
+      (then
+        (if (i32.eq (local.get $tag) (i32.const -2))
+          (then
+            ;; script and the descriptive elements (title, desc, metadata)
+            ;; are never rendered (SVG 2, 5.4 and 5.9): they generate no box.
+            (if (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+                  (i32.const 0x036b9f20) (i32.const 26))
+              (then (return (i32.const 0))))
+            (call $sceneUnsupportedSvgTag (local.get $node))
+            (return (i32.const 0))))
+        (if (i32.and (i32.ge_s (local.get $tag) (i32.const 10)) (i32.le_s (local.get $tag) (i32.const 14)))
+          (then (return (i32.const 0))))
+        (if (i32.or (i32.eq (local.get $tag) (i32.const 17)) (i32.eq (local.get $tag) (i32.const 18))) (then
+          (if (i32.eqz (call $sceneSvgInstanceRecord (local.get $node))) (then (return (i32.const 0))))
+          (return (select (i32.const 22) (i32.const 0)
+            (i32.load offset=76 (call $sceneBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))))))
+        (if (i32.eqz (local.get $display)) (then (return (i32.const 0))))
+        (if (i32.eq (local.get $tag) (i32.const 19))
+          (then (return (i32.ne (local.get $display) (i32.const 8)))))
+        (if (i32.eq (local.get $tag) (i32.const 16)) (then
+          (if (i32.eqz (call $sceneSvgInstanceRecord (local.get $node))) (then (return (i32.const 0))))
+          (return (select (i32.const 21) (i32.const 0)
+            (i32.load offset=76 (call $sceneBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))))))
+        (if (i32.eqz (local.get $tag)) (then (return (i32.const 21))))
+        (if (i32.eq (local.get $tag) (i32.const 9)) (then (return (i32.const 23))))
+        (return (i32.const 22))))
+    (if (local.get $index)
+      (then
+        (local.set $slot (call $slotFlatTreeParentIndex (local.get $index)))
+        (if (local.get $slot)
+          (then
+            (if (i32.eq (i32.load (call $scopeNode (local.get $slot))) (i32.const 1))
+              (then
+                (local.set $tag (call $sceneSvgTag (call $scopeNode (local.get $slot))))
+                (if (i32.and (i32.ne (local.get $tag) (i32.const -1)) (i32.ne (local.get $tag) (i32.const 19)))
+                  (then (return (i32.const 0))))))))))
+    (if (call $sceneEmbedInert (local.get $node)) (then (return (i32.const 0))))
+    (local.set $tag (call $sceneTagIndex (local.get $node) (i32.const 0x03605c10)))
+    ;; An img or an input type=image that shows its alternative text is an
+    ;; inline-block, as Blink's fallback content and Chrome's form controls
+    ;; are, rather than a replaced box; so is the empty box of a broken
+    ;; image without alternative text.
+    (if (i32.eq (local.get $display) (i32.const 2))
+      (then
+        (local.set $slot (call $sceneReplacedContent (local.get $node)))
+        (if (i32.ge_u (local.get $slot) (i32.const 4))
+          (then (local.set $display (i32.const 3)))
+          (else (if (local.get $slot) (then (local.set $display (i32.const 20))))))))
+    (local.set $blockified (call $sceneBlockified (local.get $index)))
+    (if (i32.eq (local.get $blockified) (i32.const 2))
+      (then
+        (if (i32.eq (local.get $display) (i32.const 24)) (then (return (i32.const 25))))
+        (if (i32.eq (local.get $display) (i32.const 16)) (then (return (i32.const 10))))
+        (if (i32.or (i32.or (i32.eq (local.get $display) (i32.const 2)) (i32.eq (local.get $display) (i32.const 20)))
+              (i32.or (i32.eq (local.get $display) (i32.const 3))
+                (i32.and (i32.ge_u (local.get $display) (i32.const 11)) (i32.le_u (local.get $display) (i32.const 19)))))
+          (then (return (i32.const 1))))))
+    (if (i32.or (local.get $blockified)
+          (i32.or (call $scenePositionedOutOfFlow (local.get $node)) (call $sceneFloats (local.get $node))))
+      (then (return (call $sceneBlockify (local.get $display)))))
+    (if (i32.and (i32.eq (local.get $index) (global.get $sceneRootIndex))
+          (i32.and (i32.eq (local.get $display) (i32.const 2))
+            (i32.and (i32.lt_s (local.get $tag) (i32.const 0))
+              (i32.eqz (call $sceneDeclaration (local.get $node) (i32.const 0x03605c00) (i32.const 7))))))
+      (then (return (i32.const 1))))
+    (local.get $display))
+
+  ;; The block-level equivalent of a box display (CSS Display 2.7,
+  ;; blockification): inline, inline-block and an inline replaced box are
+  ;; block; inline-flex, inline-grid, inline-table and inline math are
+  ;; flex, grid, table and block math. Another display is its own.
+  (func $sceneBlockify (param $display i32) (result i32)
+    (if (i32.or (i32.or (i32.eq (local.get $display) (i32.const 2)) (i32.eq (local.get $display) (i32.const 3)))
+          (i32.eq (local.get $display) (i32.const 20)))
+      (then (return (i32.const 1))))
+    (if (i32.eq (local.get $display) (i32.const 5)) (then (return (i32.const 4))))
+    (if (i32.eq (local.get $display) (i32.const 7)) (then (return (i32.const 6))))
+    (if (i32.eq (local.get $display) (i32.const 16)) (then (return (i32.const 10))))
+    (if (i32.eq (local.get $display) (i32.const 24)) (then (return (i32.const 25))))
+    (local.get $display))
+
+  ;; Whether an element's position is absolute or fixed.
+  (func $scenePositionedOutOfFlow (param $node i32) (result i32)
+    (local $slot i32)
+    (local.set $slot (call $sceneStoreScalar (call $sceneStore (local.get $node)) (i32.const 0x03606e70) (i32.const 8)))
+    (i32.and (i32.ne (local.get $slot) (i32.const 0))
+      (i32.and (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1))
+        (i32.or (f64.eq (f64.load offset=8 (local.get $slot)) (f64.const 2)) (f64.eq (f64.load offset=8 (local.get $slot)) (f64.const 3))))))
+
+  ;; Whether an element's computed float is left or right.
+  (func $sceneFloats (param $node i32) (result i32)
+    (local $store i32)
+    (local.set $store (call $sceneStore (local.get $node)))
+    (i32.ge_s
+      (call $sceneKeywordIndex (local.get $store)
+        (call $sceneStoreScalar (local.get $store) (i32.const 0x03606e20) (i32.const 5)) (i32.const 0x03606e30))
+      (i32.const 0)))
+
+  ;; Whether an element's box takes no place in its parent's lines or block
+  ;; flow: an absolutely or fixed positioned box (out of flow), or a float
+  ;; outside a flex, grid or math container, where float has no effect.
+  ;; It is neither inline-level nor block-level content of its parent
+  ;; (Blink's LayoutBlockFlow::AddChild, IsFloatingOrOutOfFlowPositioned):
+  ;; it joins the anonymous run beside it, and among inline content it is
+  ;; an out-of-flow or float item of the line. display: none and display:
+  ;; contents generate no such box.
+  (func $sceneOutOfLine (param $index i32) (result i32)
+    (local $node i32)
+    (local $display i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $display (call $sceneDisplay (local.get $node)))
+    (if (i32.or (i32.eqz (local.get $display)) (i32.eq (local.get $display) (i32.const 8))) (then (return (i32.const 0))))
+    (if (call $scenePositionedOutOfFlow (local.get $node)) (then (return (i32.const 1))))
+    (i32.and (call $sceneFloats (local.get $node))
+      (i32.eqz (call $sceneBlockified (local.get $index)))))
+
+  ;; The replaced content of an element's box (HTML Standard, 15.4
+  ;; "Replaced elements"; Blink's LayoutImage, LayoutVideo, LayoutIFrame
+  ;; and LayoutEmbeddedObject): 1 raster content, an img with a usable
+  ;; image, a canvas, and an element whose content is one image
+  ;; (generated-images.watpart $sceneContentReplaced); 2 the image of an
+  ;; input type=image; 3 content
+  ;; without natural dimensions, which takes the default object size until
+  ;; an image loads: video, iframe, an embed with a src or type attribute,
+  ;; and an object without fallback content; 4 the alternative text of an
+  ;; img or an input type=image without a usable image (scene-build.watpart
+  ;; $sceneImageFallback); 5 a broken image without alternative text, an
+  ;; embed whose bytes have an image type and do not decode, which has a
+  ;; natural size of 0 by 0; 0 none. Video and iframe content is not
+  ;; painted: a video paints its poster image, and the box keeps its own
+  ;; background and border.
+  ;;
+  ;; A load result ($sceneSourceFailure) changes the content. An object
+  ;; whose data fails to load, or is neither an image nor a document, or is
+  ;; an image that does not decode, renders its fallback content, which can
+  ;; be empty; a document is a nested browsing context of the default
+  ;; object size (Blink's HTMLPlugInElement::GetObjectContentType).
+  (func $sceneReplacedContent (param $node i32) (result i32)
+    (local $tag i32)
+    (local $failure i32)
+    (local.set $tag (call $sceneTagIndex (local.get $node) (i32.const 0x03605c10)))
+    (if (call $sceneContentReplaced (local.get $node)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $tag) (i32.const 14))
+      (then (return (select (i32.const 1) (i32.const 4) (call $sceneImageUsable (local.get $node))))))
+    (if (i32.eq (local.get $tag) (i32.const 15)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $tag) (i32.const 11))
+      (then
+        (if (i32.eqz (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8534) (i32.const 4) (i32.const 0x036d8538) (i32.const 5)))
+          (then (return (i32.const 0))))
+        (return (select (i32.const 2) (i32.const 4) (call $sceneImageUsable (local.get $node))))))
+    (if (i32.ge_s (local.get $tag) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8504) (i32.const 5))
+          (call $sceneTagIs (local.get $node) (i32.const 0x036d8514) (i32.const 6)))
+      (then (return (i32.const 3))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d851c) (i32.const 5))
+      (then
+        (if (call $sceneEmbedInert (local.get $node)) (then (return (i32.const 0))))
+        (return (select (i32.const 5) (i32.const 3)
+          (i32.eq (call $sceneSourceFailure (local.get $node)) (i32.const 2))))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8524) (i32.const 6))
+      (then
+        (local.set $failure (call $sceneSourceFailure (local.get $node)))
+        (if (i32.eq (local.get $failure) (i32.const 3)) (then (return (i32.const 3))))
+        (if (i32.eq (local.get $failure) (i32.const 2)) (then (return (i32.const 0))))
+        (if (i32.or (local.get $failure) (i32.eqz (call $sceneSourceAttribute (local.get $node))))
+          (then
+            (if (call $sceneObjectFallback (local.get $node)) (then (return (i32.const 0))))))
+        (return (i32.const 3))))
+    (i32.const 0))
+
+  ;; The attribute that names the image an element loads, when its value is
+  ;; not empty: the src of an img, an input type=image or an embed, the
+  ;; poster of a video, the data of an object; else 0.
+  (func $sceneSourceAttribute (param $node i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (i32.const 0))
+    (if (i32.or (i32.eq (call $sceneTagIndex (local.get $node) (i32.const 0x03605c10)) (i32.const 14))
+          (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d851c) (i32.const 5))
+            (i32.and (call $sceneTagIs (local.get $node) (i32.const 0x036d852c) (i32.const 5))
+              (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8534) (i32.const 4) (i32.const 0x036d8538) (i32.const 5)))))
+      (then (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036e7080) (i32.const 3)))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8504) (i32.const 5))
+      (then (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8578) (i32.const 6)))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8524) (i32.const 6))
+      (then (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8580) (i32.const 4)))))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (select (local.get $attribute) (i32.const 0) (i32.load offset=40 (local.get $attribute))))
+  (data (i32.const 0x036d8578) "poster")
+  (data (i32.const 0x036d8580) "data")
+
+  ;; Whether an element loads an image (scene_resource_node): img and
+  ;; canvas; an input type=image, which binds no resource without a src;
+  ;; a video, an embed or an object with a source attribute; an element
+  ;; whose content is one image.
+  (func $sceneLoadsImage (param $node i32) (result i32)
+    (local $tag i32)
+    (if (call $sceneContentReplaced (local.get $node)) (then (return (i32.const 1))))
+    (local.set $tag (call $sceneTagIndex (local.get $node) (i32.const 0x03605c10)))
+    (if (i32.ge_s (local.get $tag) (i32.const 14)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $tag) (i32.const 11))
+      (then
+        (return (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8534) (i32.const 4) (i32.const 0x036d8538) (i32.const 5)))))
+    (if (call $sceneEmbedInert (local.get $node)) (then (return (i32.const 0))))
+    (i32.ne (call $sceneSourceAttribute (local.get $node)) (i32.const 0)))
+
+  ;; The load result of the image an element names ($sceneSourceAttribute),
+  ;; as the renderer reports it on the element's resource
+  ;; (resources.watpart, failure96): 0 while it loads, after it loaded, and
+  ;; while the resource is still the one of an earlier attribute value; 1
+  ;; the load failed; 2 bytes of an image type, or of no type, that do not
+  ;; decode; 3 bytes of a document type (text, XML or JSON); 4 bytes of
+  ;; another type.
+  (func $sceneSourceFailure (param $node i32) (result i32)
+    (local $attribute i32)
+    (local $binding i32)
+    (local $entry i32)
+    (local.set $attribute (call $sceneSourceAttribute (local.get $node)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $binding (call $resourceBinding (call $handleForIndex (call $nodeIndexFromPointer (local.get $node)))))
+    (if (i32.eqz (local.get $binding)) (then (return (i32.const 0))))
+    (local.set $entry (i32.load offset=4 (local.get $binding)))
+    (if (i32.eqz (call $stringsEqual (i32.load offset=80 (local.get $entry)) (i32.load offset=84 (local.get $entry))
+          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+      (then (return (i32.const 0))))
+    (i32.load offset=96 (local.get $entry)))
+
+  ;; Whether an img or an input type=image has a usable image: a src that
+  ;; has not failed to load and decode. Without one it shows its
+  ;; alternative text.
+  (func $sceneImageUsable (param $node i32) (result i32)
+    (i32.and (i32.ne (call $sceneSourceAttribute (local.get $node)) (i32.const 0))
+      (i32.eqz (call $sceneSourceFailure (local.get $node)))))
+
+  ;; Whether an element is an input type=image.
+  (func $sceneImageInput (param $node i32) (result i32)
+    (i32.and (call $sceneTagIs (local.get $node) (i32.const 0x036d852c) (i32.const 5))
+      (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8534) (i32.const 4) (i32.const 0x036d8538) (i32.const 5))))
+
+  ;; Whether the alternative text of an img or an input type=image is in a
+  ;; container of the element's size (Blink's TreatImageAsReplaced in
+  ;; standards mode): a width and a height that are not auto, or an
+  ;; aspect-ratio that is not auto and one of them, and no alt attribute or
+  ;; an empty one.
+  (func $sceneImageFallbackContained (param $node i32) (result i32)
+    (local $attribute i32)
+    (local $store i32)
+    (local $width i32)
+    (local $height i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8584) (i32.const 3)))
+    (if (i32.and (i32.ne (local.get $attribute) (i32.const 0)) (i32.ne (i32.load offset=40 (local.get $attribute)) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (local.set $store (call $sceneStore (local.get $node)))
+    (local.set $width (call $sceneSizeNotAuto (local.get $store) (i32.const 0x03607280) (i32.const 5)))
+    (local.set $height (call $sceneSizeNotAuto (local.get $store) (i32.const 0x03607290) (i32.const 6)))
+    (i32.or (i32.and (local.get $width) (local.get $height))
+      (i32.and (i32.or (local.get $width) (local.get $height))
+        (call $sceneSizeNotAuto (local.get $store) (i32.const 0x036072e0) (i32.const 11)))))
+
+  ;; Whether a store's size field holds a value other than auto.
+  (func $sceneSizeNotAuto (param $store i32) (param $name i32) (param $length i32) (result i32)
+    (local $slot i32)
+    (local.set $slot (call $sceneStoreScalar (local.get $store) (local.get $name) (local.get $length)))
+    (i32.and (i32.ne (local.get $slot) (i32.const 0))
+      (i32.eqz (call $sceneSlotIsString (local.get $store) (local.get $slot) (i32.const 0x03606ba8) (i32.const 4)))))
+
+  ;; Whether the width or the height of an img or an input type=image is a
+  ;; length shorter than 18px, the 16px icon and its 2px border and padding
+  ;; offset (Blink's ImageSmallerThanAltImage): its alternative text
+  ;; container then has no border and no icon.
+  (func $sceneImageFallbackSmall (param $node i32) (result i32)
+    (local $store i32)
+    (local $slot i32)
+    (local.set $store (call $sceneStore (local.get $node)))
+    (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x03607290) (i32.const 6)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1)))
+      (then (if (f64.lt (f64.load offset=8 (local.get $slot)) (f64.const 18)) (then (return (i32.const 1))))))
+    (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x03607280) (i32.const 5)))
+    (i32.and (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1)))
+      (f64.lt (f64.load offset=8 (local.get $slot)) (f64.const 18))))
+  (data (i32.const 0x036d8584) "alt")
+  (data (i32.const 0x036d8588) "title")
+  (data (i32.const 0x036d8590) "Submit")
+  (data (i32.const 0x036d8596) "Reset")
+
+  ;; Whether an element is an embed without a src or type attribute, which
+  ;; generates no box (Blink's HTMLEmbedElement::LayoutObjectIsNeeded).
+  (func $sceneEmbedInert (param $node i32) (result i32)
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036d851c) (i32.const 5))) (then (return (i32.const 0))))
+    (i32.eqz (i32.or
+      (i32.ne (call $findAttribute (local.get $node) (i32.const 0x036e7080) (i32.const 3)) (i32.const 0))
+      (i32.ne (call $findAttribute (local.get $node) (i32.const 0x036d8534) (i32.const 4)) (i32.const 0)))))
+
+  ;; Whether an object has fallback content, which it renders as an
+  ;; ordinary element in place of its own content: a child other than
+  ;; whitespace-only text and param elements (Blink's
+  ;; HTMLObjectElement::HasFallbackContent).
+  (func $sceneObjectFallback (param $node i32) (result i32)
+    (local $childIndex i32)
+    (local $child i32)
+    (local.set $childIndex (i32.load offset=20 (local.get $node)))
+    (block $done
+      (loop $children
+        (br_if $done (i32.eqz (local.get $childIndex)))
+        (local.set $child (call $scopeNode (local.get $childIndex)))
+        (if (i32.eq (i32.load (local.get $child)) (i32.const 3))
+          (then
+            (if (i32.eqz (call $sceneTextBlank (i32.load offset=76 (local.get $child)) (i32.load offset=80 (local.get $child))))
+              (then (return (i32.const 1)))))
+          (else
+            (if (i32.eqz (i32.and (i32.eq (i32.load (local.get $child)) (i32.const 1))
+                  (call $sceneTagIs (local.get $child) (i32.const 0x036d8570) (i32.const 5))))
+              (then (return (i32.const 1))))))
+        (local.set $childIndex (i32.load offset=32 (local.get $child)))
+        (br $children)))
+    (i32.const 0))
+  (data (i32.const 0x036d8570) "param")
+
+  (func $sceneIsSlot (param $node i32) (result i32)
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x03600c20) (i32.const 4))) (then (return (i32.const 0))))
+    (i32.ne (call $slotContainingRootIndex (call $nodeIndexFromPointer (local.get $node))) (i32.const 0)))
+
+  ;; Whether an element is a select that renders as a drop-down box (a
+  ;; menulist; Blink's UsesMenuList): an HTML select without a multiple
+  ;; attribute whose size attribute, parsed as an integer, is absent,
+  ;; invalid or at most 1. Any other select is a list box.
+  (func $sceneMenulist (param $node i32) (result i32)
+    (local $attribute i32)
+    (local $size i32)
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036e7e20) (i32.const 6))) (then (return (i32.const 0))))
+    (if (call $findAttribute (local.get $node) (i32.const 0x036e7e00) (i32.const 8)) (then (return (i32.const 0))))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036e7e10) (i32.const 4)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 1))))
+    (local.set $size (call $sceneParseInt (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+    (i32.or (i32.eq (local.get $size) (i32.const 0x80000000)) (i32.le_s (local.get $size) (i32.const 1))))
+  ;; A menulist that paints its label and chevron and lays out no child:
+  ;; one without base appearance (HTML §15.5.16; computed.watpart
+  ;; $computedAppearanceBase). A menulist with base appearance lays out its
+  ;; user-agent tree as other elements do.
+  (func $sceneMenulistPainted (param $node i32) (result i32)
+    (if (i32.eqz (call $sceneMenulist (local.get $node))) (then (return (i32.const 0))))
+    (i32.eqz (call $computedAppearanceBase (i32.load offset=184 (local.get $node)))))
+  ;; A list box select's display size (HTML §4.10.7): its size attribute
+  ;; when that is a valid positive integer, else 4 (a list box without one
+  ;; has the multiple attribute); 0 for a menulist or another element.
+  (func $sceneListBoxSize (param $node i32) (result i32)
+    (local $attribute i32)
+    (local $size i32)
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036e7e20) (i32.const 6))) (then (return (i32.const 0))))
+    (if (call $sceneMenulist (local.get $node)) (then (return (i32.const 0))))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036e7e10) (i32.const 4)))
+    (if (local.get $attribute)
+      (then (local.set $size (call $sceneParseInt (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))))
+    (select (local.get $size) (i32.const 4)
+      (i32.and (i32.ne (local.get $attribute) (i32.const 0)) (i32.gt_s (local.get $size) (i32.const 0)))))
+  (data (i32.const 0x036e7e00) "multiple")
+  (data (i32.const 0x036e7e10) "size")
+  (data (i32.const 0x036e7e18) "label")
+  (data (i32.const 0x036e7e20) "select")
+  (data (i32.const 0x036e7e30) "script")
+
+  ;; Whether the element's inherited white-space preserves spaces, or with
+  ;; $newlines line feeds (pre-line too): its own value, else its flat-tree
+  ;; parent's, through the node memo (node-memo.watpart).
+  (func $scenePreservesWhitespace (param $index i32) (param $newlines i32) (result i32)
+    (local $node i32) (local $kind i32) (local $base i32) (local $result i32) (local $own i32)
+    (local.set $kind (select (global.get $NODE_MEMO_WHITESPACE_NEWLINES) (global.get $NODE_MEMO_WHITESPACE) (local.get $newlines)))
+    (local.set $base (global.get $nodeMemoChainTop))
+    (block $done
+      (loop $ancestors
+        (br_if $done (i32.eqz (local.get $index)))
+        (local.set $node (call $scopeNode (local.get $index)))
+        (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+        (if (call $nodeMemoFind (local.get $kind) (local.get $index))
+          (then (local.set $result (global.get $nodeMemoValue)) (br $done)))
+        (call $nodeMemoChainPush (local.get $index))
+        (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+        (br $ancestors)))
+    (block $resolved (loop $down
+      (br_if $resolved (i32.eq (global.get $nodeMemoChainTop) (local.get $base)))
+      (local.set $index (call $nodeMemoChainPop))
+      (local.set $own (call $sceneOwnWhitespace (call $scopeNode (local.get $index)) (local.get $newlines)))
+      (if (i32.ge_s (local.get $own) (i32.const 0)) (then (local.set $result (local.get $own))))
+      (call $nodeMemoStore (local.get $kind) (local.get $index) (local.get $result))
+      (br $down)))
+    (local.get $result))
+
+  ;; The element's own white-space: 1 when it preserves spaces (with
+  ;; $newlines, line feeds), 0 for a known keyword that does not, -1 when it
+  ;; inherits: no declaration, or an unknown value, which is dropped.
+  (func $sceneOwnWhitespace (param $node i32) (param $newlines i32) (result i32)
+    (local $value i32)
+    (drop (call $styleElementResolve (local.get $node)))
+    (local.set $value (call $sceneDeclaration (local.get $node) (i32.const 0x03605c90) (i32.const 10)))
+    (if (i32.eqz (local.get $value)) (then (return (i32.const -1))))
+    (if (i32.or
+        (i32.or
+          (call $selectorStringEqual (local.get $value) (global.get $sceneValueLength) (i32.const 0x03605ca8) (i32.const 3) (i32.const 0))
+          (i32.and (local.get $newlines)
+            (call $selectorStringEqual (local.get $value) (global.get $sceneValueLength) (i32.const 0x036e59e0) (i32.const 8) (i32.const 0))))
+        (i32.or
+          (call $selectorStringEqual (local.get $value) (global.get $sceneValueLength) (i32.const 0x03605cb0) (i32.const 8) (i32.const 0))
+          (call $selectorStringEqual (local.get $value) (global.get $sceneValueLength) (i32.const 0x03605cc0) (i32.const 12) (i32.const 0))))
+      (then (return (i32.const 1))))
+    (if (call $fieldMatchKeyword (i32.const 0x03605c90) (i32.const 10) (local.get $value) (global.get $sceneValueLength) (i32.const 0))
+      (then (return (i32.const 0))))
+    (i32.const -1))
+
+  ;; Whether text is only document white space (space, tab, line feed, form
+  ;; feed, carriage return), which white-space collapsing can remove. NBSP
+  ;; and the other Unicode spaces are content (CSS Text 3, 4.1).
+  (func $sceneTextBlank (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+        (if (i32.eqz (call $htmlWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+          (then (return (i32.const 0))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (i32.const 1))
+
+  (func $sceneAppendItem (param $kind i32) (param $handle i64)
+    (local $grown i32)
+    (local $capacity i32)
+    (if (i32.ge_u (global.get $sceneItemCount) (global.get $sceneItemCapacity))
+      (then
+        (local.set $capacity (select (i32.mul (global.get $sceneItemCapacity) (i32.const 2)) (i32.const 64)
+          (i32.gt_u (global.get $sceneItemCapacity) (i32.const 0))))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 16))))
+        (if (global.get $sceneItems)
+          (then
+            (memory.copy (local.get $grown) (global.get $sceneItems) (i32.mul (global.get $sceneItemCount) (i32.const 16)))
+            (call $free (global.get $sceneItems))))
+        (global.set $sceneItems (local.get $grown))
+        (global.set $sceneItemCapacity (local.get $capacity))))
+    (i32.store (i32.add (global.get $sceneItems) (i32.mul (global.get $sceneItemCount) (i32.const 16))) (local.get $kind))
+    (i64.store offset=8 (i32.add (global.get $sceneItems) (i32.mul (global.get $sceneItemCount) (i32.const 16))) (local.get $handle))
+    (global.set $sceneItemCount (i32.add (global.get $sceneItemCount) (i32.const 1))))
+
+  ;; Level of one child for whitespace decisions: 0 none, 1 whitespace-only
+  ;; text, 2 inline-level, 3 block-level, 4 out of line ($sceneOutOfLine),
+  ;; which the decisions pass over.
+  (func $sceneChildLevel (param $index i32) (param $preserves i32) (result i32)
+    (local $node i32)
+    (local $display i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 3))
+      (then
+        (if (i32.and (i32.eqz (local.get $preserves))
+            (call $sceneTextBlank (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))))
+          (then (return (i32.const 1))))
+        (return (i32.const 2))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    ;; An element rendered in the top layer has no box here (top-layer.watpart).
+    (if (call $sceneTopLayerSkips (local.get $index)) (then (return (i32.const 0))))
+    ;; So has a search field's clear button that shows none
+    ;; (datalist-popup.watpart).
+    (if (call $inputClearHidden (local.get $node)) (then (return (i32.const 0))))
+    ;; Classify the box's used outer display, not the authored keyword: an
+    ;; absolute inline-block is blockified before it reaches the IFC.
+    (local.set $display (call $sceneBoxDisplay (local.get $index) (local.get $node)))
+    (if (i32.eqz (local.get $display)) (then (return (i32.const 0))))
+    (if (call $sceneOutOfLine (local.get $index)) (then (return (i32.const 4))))
+    ;; inline-level, or contents
+    (if (i32.or (call $sceneBoxInlineLevel (local.get $node) (local.get $display))
+          (i32.eq (local.get $display) (i32.const 8)))
+      (then (return (i32.const 2))))
+    (i32.const 3))
+
+  ;; Whether a child is inline-level for run wrapping: text or a box whose
+  ;; used outer display is inline. The same blockification must govern both
+  ;; this decision and $sceneBoxDisplay when the box is filled; otherwise
+  ;; a positioned inline-block is wrapped into an anonymous inline run,
+  ;; laid out at the run's origin, and paints its text outside its own clip.
+  (func $sceneInlineLevel (param $index i32) (result i32)
+    (local $node i32)
+    (local $display i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 3)) (then (return (i32.const 1))))
+    (local.set $display (call $sceneBoxDisplay (local.get $index) (local.get $node)))
+    (call $sceneBoxInlineLevel (local.get $node) (local.get $display)))
+
+  ;; Whether a box display ($sceneBoxDisplay) is inline-level: inline,
+  ;; inline-block, inline-flex, inline-grid, inline-table, inline math, or
+  ;; an inline replaced box. An svg root (21) keeps its box display whatever
+  ;; its outer display, so its computed display decides.
+  (func $sceneBoxInlineLevel (param $node i32) (param $display i32) (result i32)
+    (if (i32.eq (local.get $display) (i32.const 21))
+      (then (return (call $sceneInlineLevelDisplay (call $sceneDisplay (local.get $node))))))
+    (i32.or (call $sceneInlineLevelDisplay (local.get $display))
+      (i32.or (i32.eq (local.get $display) (i32.const 24)) (i32.eq (local.get $display) (i32.const 20)))))
+
+  ;; Whether a display code is inline-level: inline, inline-block,
+  ;; inline-flex, inline-grid, or inline-table.
+  (func $sceneInlineLevelDisplay (param $display i32) (result i32)
+    (i32.or
+      (i32.or (i32.eq (local.get $display) (i32.const 2)) (i32.eq (local.get $display) (i32.const 3)))
+      (i32.or (i32.or (i32.eq (local.get $display) (i32.const 5)) (i32.eq (local.get $display) (i32.const 7)))
+        (i32.eq (local.get $display) (i32.const 16)))))
+
+  ;; Emits one participating child: an element with display:contents (a
+  ;; shadow-tree slot by default) expands to its own participating
+  ;; children.
+  (func $sceneEmitParticipating (param $index i32)
+    (local $node i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (if (i32.eq (call $sceneDisplay (local.get $node)) (i32.const 8))
+          (then
+            (call $sceneAppendItem (i32.const 5) (call $handleForIndex (local.get $index)))
+            (call $sceneEmitChildren (local.get $index) (i32.const -1) (i32.const 0) (i32.const 0) (i32.const 0))
+            (call $sceneAppendItem (i32.const 6) (i64.const 0))
+            (return)))
+        (call $sceneAppendItem (i32.const 1) (call $handleForIndex (local.get $index)))
+        (return)))
+    (call $sceneAppendItem (i32.const 2) (call $handleForIndex (local.get $index))))
+
+  ;; Whether inline-level content follows the child at $position before
+  ;; any block-level sibling, past whitespace-only text, display: none and
+  ;; out-of-line siblings; the ::after box ($afterLevel) follows the last
+  ;; child. $children and $levels are $sceneEmitChildren's lists.
+  (func $sceneInlineFollows (param $children i32) (param $levels i32) (param $count i32)
+    (param $position i32) (param $afterLevel i32) (result i32)
+    (local $child i32)
+    (local $level i32)
+    (block $done
+      (loop $siblings
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br_if $done (i32.ge_u (local.get $position) (local.get $count)))
+        (local.set $level (i32.load8_u (i32.add (local.get $levels) (local.get $position))))
+        (br_if $siblings (i32.or (i32.or (i32.eqz (local.get $level)) (i32.eq (local.get $level) (i32.const 1)))
+          (i32.eq (local.get $level) (i32.const 4))))
+        (local.set $child (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.shl (local.get $position) (i32.const 3))))))
+        (if (i32.eq (i32.load (call $scopeNode (local.get $child))) (i32.const 3)) (then (return (i32.const 1))))
+        (return (call $sceneInlineLevel (local.get $child)))))
+    (i32.eq (local.get $afterLevel) (i32.const 2)))
+
+  ;; Whether the child at $position participates: elements always; text
+  ;; unless it is whitespace-only and dropped in an item container, under
+  ;; the document element, or next to a block-level sibling, out-of-line
+  ;; siblings passed over. The element's
+  ;; ::before and ::after boxes ($beforeLevel, $afterLevel: 0 none, 2
+  ;; inline-level, 3 block-level) are the siblings before the first child
+  ;; and after the last.
+  (func $sceneKeeps
+    (param $childNode i32) (param $levels i32) (param $count i32) (param $position i32)
+    (param $preserves i32) (param $suppress i32) (param $hasBlock i32)
+    (param $beforeLevel i32) (param $afterLevel i32) (result i32)
+    (local $scan i32)
+    (local $level i32)
+    (local $previous i32)
+    (local $next i32)
+    (if (i32.eq (i32.load (local.get $childNode)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (i32.ne (i32.load (local.get $childNode)) (i32.const 3)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $levels) (local.get $position))) (i32.const 1))
+      (then (return (i32.const 1))))
+    (if (local.get $suppress) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (local.get $hasBlock)) (local.get $preserves)) (then (return (i32.const 1))))
+    (local.set $previous (select (local.get $beforeLevel) (i32.const 3) (local.get $beforeLevel)))
+    (local.set $scan (i32.sub (local.get $position) (i32.const 1)))
+    (block $foundPrevious
+      (loop $back
+        (br_if $foundPrevious (i32.lt_s (local.get $scan) (i32.const 0)))
+        (local.set $level (i32.load8_u (i32.add (local.get $levels) (local.get $scan))))
+        (if (i32.and (i32.ge_u (local.get $level) (i32.const 2)) (i32.ne (local.get $level) (i32.const 4)))
+          (then
+            (local.set $previous (local.get $level))
+            (br $foundPrevious)))
+        (local.set $scan (i32.sub (local.get $scan) (i32.const 1)))
+        (br $back)))
+    (local.set $next (select (local.get $afterLevel) (i32.const 3) (local.get $afterLevel)))
+    (local.set $scan (i32.add (local.get $position) (i32.const 1)))
+    (block $foundNext
+      (loop $forward
+        (br_if $foundNext (i32.ge_u (local.get $scan) (local.get $count)))
+        (local.set $level (i32.load8_u (i32.add (local.get $levels) (local.get $scan))))
+        (if (i32.and (i32.ge_u (local.get $level) (i32.const 2)) (i32.ne (local.get $level) (i32.const 4)))
+          (then
+            (local.set $next (local.get $level))
+            (br $foundNext)))
+        (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+        (br $forward)))
+    (i32.eqz (i32.or (i32.eq (local.get $previous) (i32.const 3)) (i32.eq (local.get $next) (i32.const 3)))))
+
+  ;; A contents or slot expansion under a parent that wraps anonymous runs
+  ;; continues the parent's runs: its inline children join the run open
+  ;; before it and its block children close it, because the expansion's
+  ;; children are the parent's children in the box tree (items are flat; 5
+  ;; and 6 only change the inherited context). The parent sets
+  ;; $sceneRunThrough and $sceneRunOpen before the expansion, which takes
+  ;; them on entry and hands its run state back in $sceneRunOpen.
+  (global $sceneRunThrough (mut i32) (i32.const 0))
+  (global $sceneRunOpen (mut i32) (i32.const 0))
+
+  ;; Whether a flat-tree child expands in place of a box: an element with
+  ;; display: contents (a shadow-tree slot by default).
+  (func $sceneExpands (param $index i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (i32.eq (call $sceneDisplay (local.get $node)) (i32.const 8)))
+
+  ;; The in-flow content an expansion contributes to its parent: 1 for
+  ;; inline-level content (text other than collapsible white space, an
+  ;; inline-level box), 2 for a block-level box, through nested expansions.
+  (func $sceneFlatLevels (param $index i32) (result i32)
+    (local $count i32) (local $children i32) (local $position i32) (local $child i32)
+    (local $node i32) (local $mask i32) (local $preserves i32)
+    (local.set $count (call $slotFlatChildren (local.get $index)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $children (call $allocateTransient (i32.mul (local.get $count) (i32.const 8))))
+    (memory.copy (local.get $children) (global.get $selectorResultPointer) (i32.mul (local.get $count) (i32.const 8)))
+    (local.set $preserves (call $scenePreservesWhitespace (local.get $index) (i32.const 0)))
+    (block $done
+      (loop $each
+        (br_if $done (i32.ge_u (local.get $position) (local.get $count)))
+        (local.set $child (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.mul (local.get $position) (i32.const 8))))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (local.set $node (call $scopeNode (local.get $child)))
+        (if (i32.eq (i32.load (local.get $node)) (i32.const 3))
+          (then
+            (if (i32.or (local.get $preserves)
+                  (i32.eqz (call $sceneTextBlank (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)))))
+              (then (local.set $mask (i32.or (local.get $mask) (i32.const 1)))))
+            (br $each)))
+        (br_if $each (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+        (br_if $each (i32.eqz (call $sceneDisplay (local.get $node))))
+        (br_if $each (call $sceneTopLayerSkips (local.get $child)))
+        (br_if $each (call $sceneOutOfLine (local.get $child)))
+        (if (call $sceneExpands (local.get $child))
+          (then (local.set $mask (i32.or (local.get $mask) (call $sceneFlatLevels (local.get $child)))))
+          (else
+            (local.set $mask (i32.or (local.get $mask)
+              (select (i32.const 1) (i32.const 2) (call $sceneInlineLevel (local.get $child)))))))
+        (br $each)))
+    (local.get $mask))
+
+  ;; Emits the participating children of an element. $formattingDisplay is
+  ;; the parent's box display, or -1 for a contents/slot expansion; $wrap
+  ;; requests anonymous inline runs when the parent mixes block-level and
+  ;; inline-level content (plain block containers only). $beforeLevel and
+  ;; $afterLevel are the levels of the element's ::before and ::after boxes
+  ;; (0 none, 2 inline-level, 3 block-level): ::before is emitted first and
+  ;; ::after last, as items 7 and 8, inside a run when they are
+  ;; inline-level in a mixed parent.
+  ;; An input or a textarea renders no DOM children but its user agent's
+  ;; parts: the children of its user-agent root (datalist-popup.watpart).
+  (func $sceneAcceptsDomChildren (param $node i32) (result i32)
+    (i32.eqz (i32.or
+      (i32.or (i32.ne (call $sceneReplacedContent (local.get $node)) (i32.const 0))
+        (call $sceneMenulistPainted (local.get $node)))
+      (i32.and
+        (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x03600690) (i32.const 5))
+          (call $sceneTagIs (local.get $node) (i32.const 0x036006f8) (i32.const 8)))
+        (i32.eqz (i32.load offset=36 (local.get $node)))))))
+
+  (func $sceneEmitChildren (param $index i32) (param $formattingDisplay i32) (param $wrap i32)
+    (param $beforeLevel i32) (param $afterLevel i32)
+    (local $node i32)
+    (local $count i32)
+    (local $position i32)
+    (local $child i32)
+    (local $childNode i32)
+    (local $level i32)
+    (local $preserves i32)
+    (local $suppressItems i32)
+    (local $suppressStructural i32)
+    (local $hasBlock i32)
+    (local $scan i32)
+    (local $previous i32)
+    (local $next i32)
+    (local $levels i32)
+    (local $children i32)
+    (local $inRun i32)
+    (local $display i32)
+    (local $seenInline i32)
+    (local $seenBlock i32)
+    (local $keep i32)
+    (local $hasInline i32)
+    (local $emittedBlock i32)
+    (local $through i32)
+    (local $mask i32)
+    (local.set $through (i32.and (i32.eq (local.get $formattingDisplay) (i32.const -1)) (global.get $sceneRunThrough)))
+    (global.set $sceneRunThrough (i32.const 0))
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.eqz (call $sceneAcceptsDomChildren (local.get $node))) (then (return)))
+    (local.set $count (call $slotFlatChildren (local.get $index)))
+    (if (i32.and (i32.eqz (local.get $count)) (i32.eqz (i32.or (local.get $beforeLevel) (local.get $afterLevel))))
+      (then (return)))
+    ;; Copy the child list: nested expansions reuse the selector results.
+    (local.set $children (call $allocateTransient (i32.mul (local.get $count) (i32.const 8))))
+    (memory.copy (local.get $children) (global.get $selectorResultPointer) (i32.mul (local.get $count) (i32.const 8)))
+    (local.set $levels (call $allocateTransient (local.get $count)))
+    (local.set $preserves (call $scenePreservesWhitespace (local.get $index) (i32.const 0)))
+    (local.set $suppressItems
+      (i32.or
+        (call $sceneIsFlexOrGrid (local.get $formattingDisplay))
+        (i32.const 0)))
+    (local.set $suppressStructural
+      (i32.and
+        (call $sceneTagIs (local.get $node) (i32.const 0x03605cd8) (i32.const 4))
+        (i32.eq (i32.load (call $scopeNode (i32.load offset=16 (local.get $node)))) (i32.const 9))))
+    (block $classified
+      (loop $classify
+        (br_if $classified (i32.ge_u (local.get $position) (local.get $count)))
+        (local.set $child (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.mul (local.get $position) (i32.const 8))))))
+        (if (i32.and (i32.eq (local.get $formattingDisplay) (i32.const 23))
+            (i32.eq (i32.load (call $scopeNode (local.get $child))) (i32.const 1)))
+          (then
+            (call $setError (i32.const 9) (i32.const 0x03607668) (i32.const 62) (i32.const 0) (i32.const 0))
+            (return)))
+        (local.set $level (call $sceneChildLevel (local.get $child) (local.get $preserves)))
+        (i32.store8 (i32.add (local.get $levels) (local.get $position)) (local.get $level))
+        (if (i32.eq (local.get $level) (i32.const 3)) (then (local.set $hasBlock (i32.const 1))))
+        (if (i32.eq (local.get $level) (i32.const 2)) (then (local.set $hasInline (i32.const 1))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br $classify)))
+    ;; The subtree cache keys the fill on each child it examined, with the
+    ;; record that the classification resolved (scene-cache.watpart).
+    (local.set $position (i32.const 0))
+    (block $fingerprinted
+      (loop $fingerprint
+        (br_if $fingerprinted (i32.ge_u (local.get $position) (local.get $count)))
+        (call $sceneCacheFingerprint
+          (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.mul (local.get $position) (i32.const 8))))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br $fingerprint)))
+    (if (i32.or (i32.eq (local.get $beforeLevel) (i32.const 3)) (i32.eq (local.get $afterLevel) (i32.const 3)))
+      (then (local.set $hasBlock (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $beforeLevel) (i32.const 2)) (i32.eq (local.get $afterLevel) (i32.const 2)))
+      (then (local.set $hasInline (i32.const 1))))
+    ;; Collapsible whitespace alone generates no line box (CSS Text 3
+    ;; §4.1.1): a block container whose only text is whitespace-only has
+    ;; no inline content. An inline parent keeps it; its space belongs to
+    ;; the enclosing line.
+    (if (i32.and
+          (i32.and (i32.eqz (local.get $hasInline)) (i32.eqz (local.get $preserves)))
+          (i32.and (i32.ne (local.get $formattingDisplay) (i32.const 2)) (i32.ne (local.get $formattingDisplay) (i32.const -1))))
+      (then (local.set $suppressStructural (i32.const 1))))
+    ;; A parent mixes content when its kept, visible children include both
+    ;; inline-level and block-level ones.
+    (local.set $position (i32.const 0))
+    (block $scanned
+      (loop $scan
+        (br_if $scanned (i32.ge_u (local.get $position) (local.get $count)))
+        (local.set $child (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.mul (local.get $position) (i32.const 8))))))
+        (local.set $childNode (call $scopeNode (local.get $child)))
+        (if (call $sceneKeeps (local.get $childNode) (local.get $levels) (local.get $count) (local.get $position)
+            (local.get $preserves) (i32.or (local.get $suppressItems) (local.get $suppressStructural)) (local.get $hasBlock)
+            (local.get $beforeLevel) (local.get $afterLevel))
+          (then
+            (if (i32.eq (i32.load (local.get $childNode)) (i32.const 3))
+              (then (local.set $seenInline (i32.const 1)))
+              (else
+                (if (call $sceneDisplay (local.get $childNode))
+                  (then
+                    ;; An out-of-line box is neither (Blink's AddChild); an
+                    ;; expansion is what its own children are.
+                    (if (i32.eqz (call $sceneOutOfLine (local.get $child)))
+                      (then
+                        (if (call $sceneExpands (local.get $child))
+                          (then
+                            (local.set $mask (call $sceneFlatLevels (local.get $child)))
+                            (if (i32.and (local.get $mask) (i32.const 1)) (then (local.set $seenInline (i32.const 1))))
+                            (if (i32.and (local.get $mask) (i32.const 2)) (then (local.set $seenBlock (i32.const 1)))))
+                          (else
+                            (if (call $sceneInlineLevel (local.get $child))
+                              (then (local.set $seenInline (i32.const 1)))
+                              (else (local.set $seenBlock (i32.const 1))))))))))))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br $scan)))
+    (if (i32.or (i32.eq (local.get $beforeLevel) (i32.const 2)) (i32.eq (local.get $afterLevel) (i32.const 2)))
+      (then (local.set $seenInline (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $beforeLevel) (i32.const 3)) (i32.eq (local.get $afterLevel) (i32.const 3)))
+      (then (local.set $seenBlock (i32.const 1))))
+    (local.set $wrap (i32.and (local.get $wrap) (i32.and (local.get $seenInline) (local.get $seenBlock))))
+    ;; An expansion that continues its parent's runs wraps as the parent does.
+    (if (local.get $through)
+      (then
+        (local.set $wrap (i32.const 1))
+        (local.set $inRun (global.get $sceneRunOpen))))
+    (if (local.get $wrap) (then (global.set $sceneFlags (i32.or (global.get $sceneFlags) (i32.const 1)))))
+    (if (local.get $beforeLevel)
+      (then
+        (if (i32.and (local.get $wrap) (i32.eq (local.get $beforeLevel) (i32.const 2)))
+          (then
+            (call $sceneAppendItem (i32.const 3) (i64.const 0))
+            (local.set $inRun (i32.const 1))))
+        (if (i32.eq (local.get $beforeLevel) (i32.const 3)) (then (local.set $emittedBlock (i32.const 1))))
+        (call $sceneAppendItem (i32.const 7) (i64.const 0))))
+    (local.set $position (i32.const 0))
+    (block $emitted
+      (loop $emit
+        (br_if $emitted (i32.ge_u (local.get $position) (local.get $count)))
+        (local.set $child (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.mul (local.get $position) (i32.const 8))))))
+        (local.set $childNode (call $scopeNode (local.get $child)))
+        (local.set $keep
+          (call $sceneKeeps (local.get $childNode) (local.get $levels) (local.get $count) (local.get $position)
+            (local.get $preserves) (i32.or (local.get $suppressItems) (local.get $suppressStructural)) (local.get $hasBlock)
+            (local.get $beforeLevel) (local.get $afterLevel)))
+        ;; Character data of an svg root or shape is not rendered.
+        (if (i32.and (call $sceneIsSvgContainer (local.get $formattingDisplay)) (i32.eq (i32.load (local.get $childNode)) (i32.const 3)))
+          (then (local.set $keep (i32.const 0))))
+        ;; An element rendered in the top layer has its box in the viewport
+        ;; row (top-layer.watpart $sceneTopLayerSkips).
+        (if (i32.and (local.get $keep) (i32.eq (i32.load (local.get $childNode)) (i32.const 1)))
+          (then (if (call $sceneTopLayerSkips (local.get $child)) (then (local.set $keep (i32.const 0))))))
+        ;; A math box other than a token admits only MathML element children
+        ;; (Blink's LayoutMathMLBlock::IsChildAllowed); an mspace admits none.
+        (if (i32.and (call $sceneIsMathDisplay (local.get $formattingDisplay))
+              (i32.eqz (call $sceneIsMathToken (local.get $node))))
+          (then
+            (if (i32.or (i32.ne (i32.load (local.get $childNode)) (i32.const 1))
+                  (i32.or (i32.eqz (call $sceneIsMathML (local.get $childNode)))
+                    (i32.eq (call $sceneMathTag (local.get $node)) (i32.const 12))))
+              (then (local.set $keep (i32.const 0))))))
+        (if (local.get $keep)
+          (then
+            (if (local.get $wrap)
+              (then
+                (if (i32.and
+                    (i32.eq (i32.load (local.get $childNode)) (i32.const 1))
+                    (i32.eqz (call $sceneDisplay (local.get $childNode))))
+                  (then
+                    ;; display:none generates no box and leaves the run as
+                    ;; it is: the inline content around it shares one
+                    ;; anonymous block, as in Chrome.
+                    (call $sceneEmitParticipating (local.get $child)))
+                  (else
+                    (if (call $sceneOutOfLine (local.get $child))
+                      (then
+                        ;; An out-of-line box joins the run before it, as
+                        ;; Blink's AddChild puts it in the anonymous block
+                        ;; before it. Before the first block-level sibling it
+                        ;; also starts the run of the inline content after
+                        ;; it (MakeChildrenNonInline's GetInlineRun); a run
+                        ;; of out-of-line boxes alone is none.
+                        (if (i32.and (i32.eqz (local.get $inRun)) (i32.eqz (local.get $emittedBlock)))
+                          (then
+                            (if (call $sceneInlineFollows (local.get $children) (local.get $levels) (local.get $count)
+                                  (local.get $position) (local.get $afterLevel))
+                              (then
+                                (call $sceneAppendItem (i32.const 3) (i64.const 0))
+                                (local.set $inRun (i32.const 1))))))
+                        (call $sceneEmitParticipating (local.get $child)))
+                      (else
+                    (if (call $sceneExpands (local.get $child))
+                      (then
+                        ;; The expansion continues this run state.
+                        (if (i32.and (call $sceneFlatLevels (local.get $child)) (i32.const 2))
+                          (then (local.set $emittedBlock (i32.const 1))))
+                        (global.set $sceneRunOpen (local.get $inRun))
+                        (global.set $sceneRunThrough (i32.const 1))
+                        (call $sceneEmitParticipating (local.get $child))
+                        (local.set $inRun (global.get $sceneRunOpen)))
+                      (else
+                    (if (call $sceneInlineLevel (local.get $child))
+                      (then
+                        (if (i32.eqz (local.get $inRun))
+                          (then
+                            (call $sceneAppendItem (i32.const 3) (i64.const 0))
+                            (local.set $inRun (i32.const 1))))
+                        (call $sceneEmitParticipating (local.get $child)))
+                      (else
+                        (if (local.get $inRun)
+                          (then
+                            (call $sceneAppendItem (i32.const 4) (i64.const 0))
+                            (local.set $inRun (i32.const 0))))
+                        (local.set $emittedBlock (i32.const 1))
+                        (call $sceneEmitParticipating (local.get $child)))))))))))
+              (else (call $sceneEmitParticipating (local.get $child))))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br $emit)))
+    (if (local.get $afterLevel)
+      (then
+        (if (local.get $wrap)
+          (then
+            (if (i32.eq (local.get $afterLevel) (i32.const 2))
+              (then
+                (if (i32.eqz (local.get $inRun))
+                  (then
+                    (call $sceneAppendItem (i32.const 3) (i64.const 0))
+                    (local.set $inRun (i32.const 1)))))
+              (else
+                (if (local.get $inRun)
+                  (then
+                    (call $sceneAppendItem (i32.const 4) (i64.const 0))
+                    (local.set $inRun (i32.const 0))))))))
+        (call $sceneAppendItem (i32.const 8) (i64.const 0))))
+    ;; An expansion that continues its parent's runs hands the open run back.
+    (if (local.get $through)
+      (then (global.set $sceneRunOpen (local.get $inRun)))
+      (else (if (local.get $inRun) (then (call $sceneAppendItem (i32.const 4) (i64.const 0)))))))
+
+  ;; Lists an element's participating children as scene items. Returns the
+  ;; item count; scene_child_kind and scene_child_handle read the items and
+  ;; scene_children_flags reports whether anonymous runs were wrapped (1).
+  (func (export "scene_children") (param $handle i64) (result i32)
+    (local $node i32)
+    (local $index i32)
+    (local $display i32)
+    (local $plain i32)
+    (call $beginOperation)
+    (call $slotReconcilePending)
+    (local.set $node (call $scopeRequireElement (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const -1))))
+    (global.set $sceneItemCount (i32.const 0))
+    (global.set $sceneFlags (i32.const 0))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (local.set $display (call $sceneBoxDisplay (local.get $index) (local.get $node)))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (if (i32.eqz (local.get $display)) (then (return (i32.const 0))))
+    ;; Anonymous inline runs wrap in plain block containers only: flex and
+    ;; grid treat every child as an item, tables have their own fixups, and
+    ;; a display:contents root is a formatting root without a box.
+    (local.set $plain (call $scenePlainContainer (local.get $display)))
+    (call $sceneEmitChildren (local.get $index) (local.get $display) (local.get $plain) (i32.const 0) (i32.const 0))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (global.get $sceneItemCount))
+
+  (func (export "scene_children_flags") (result i32)
+    (call $beginOperation)
+    (global.get $sceneFlags))
+
+  (func (export "scene_child_kind") (param $index i32) (result i32)
+    (call $beginOperation)
+    (if (i32.ge_u (local.get $index) (global.get $sceneItemCount))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03605ce0) (i32.const 30) (local.get $index) (global.get $sceneItemCount))
+        (return (i32.const 0))))
+    (i32.load (i32.add (global.get $sceneItems) (i32.mul (local.get $index) (i32.const 16)))))
+
+  (func (export "scene_child_handle") (param $index i32) (result i64)
+    (call $beginOperation)
+    (if (i32.ge_u (local.get $index) (global.get $sceneItemCount))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03605ce0) (i32.const 30) (local.get $index) (global.get $sceneItemCount))
+        (return (i64.const 0))))
+    (i64.load offset=8 (i32.add (global.get $sceneItems) (i32.mul (local.get $index) (i32.const 16)))))
+
+  (data (i32.const 0x03605c00) "display")
+  ;; Tag defaults: names, then one display code per name in the same order.
+  (data (i32.const 0x03605c10) "\05table\05thead\05tbody\05tfoot\02tr\02td\02th\08colgroup\03col\07caption\06button\05input\08textarea\02br\03img\06canvas\00")
+  (data (i32.const 0x03605c80) "\0a\0c\0b\0d\0e\0f\0f\13\12\11\03\03\03\02\02\02")
+  (data (i32.const 0x03605c90) "whiteSpace")
+  (data (i32.const 0x03605ca0) "inherit")
+  (data (i32.const 0x03605ca8) "pre")
+  (data (i32.const 0x03605cb0) "pre-wrap")
+  (data (i32.const 0x03605cc0) "break-spaces")
+  (data (i32.const 0x036e59e0) "pre-line")
+  (data (i32.const 0x03605cd8) "html")
+  (data (i32.const 0x03605ce0) "Scene item index is out of range")

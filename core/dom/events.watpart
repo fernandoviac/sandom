@@ -1,0 +1,278 @@
+  ;; Event paths (DOM §2.9): the propagation path of a node target is the
+  ;; target, its ancestors, and, for a composed event, each shadow host above
+  ;; a shadow root. Each entry names the node, the shadow-adjusted target for
+  ;; the node's tree (the original target, or the last host crossed), the
+  ;; node's tree root, and flags: 1 the root is a closed shadow root, 2 the
+  ;; node is a host entered from its shadow root.
+  (global $eventPathBase (mut i32) (i32.const 0))
+  (global $eventPathCapacity (mut i32) (i32.const 0))
+  (global $eventPathCount (mut i32) (i32.const 0))
+  (global $eventPathEntrySize i32 (i32.const 32))
+
+  (func (export "event_path_entry_size") (result i32)
+    (global.get $eventPathEntrySize))
+
+  (func $eventPathEntry (param $index i32) (result i32)
+    (i32.add (global.get $eventPathBase)
+      (i32.mul (local.get $index) (global.get $eventPathEntrySize))))
+
+  (func $eventPathPush (param $index i32) (param $flags i32)
+    (local $capacity i32)
+    (local $block i32)
+    (local $entry i32)
+    (if (i32.ge_u (global.get $eventPathCount) (global.get $eventPathCapacity))
+      (then
+        (local.set $capacity
+          (select (i32.mul (global.get $eventPathCapacity) (i32.const 2)) (i32.const 32)
+            (global.get $eventPathCapacity)))
+        (local.set $block (call $allocate (i32.mul (local.get $capacity) (global.get $eventPathEntrySize))))
+        (if (global.get $eventPathCount)
+          (then (memory.copy (local.get $block) (global.get $eventPathBase)
+            (i32.mul (global.get $eventPathCount) (global.get $eventPathEntrySize)))))
+        (call $free (global.get $eventPathBase))
+        (global.set $eventPathBase (local.get $block))
+        (global.set $eventPathCapacity (local.get $capacity))))
+    (local.set $entry (call $eventPathEntry (global.get $eventPathCount)))
+    (i64.store offset=0 (local.get $entry) (call $handleForIndex (local.get $index)))
+    (i64.store offset=8 (local.get $entry) (i64.const 0))
+    (i64.store offset=16 (local.get $entry) (i64.const 0))
+    (i32.store offset=24 (local.get $entry) (local.get $flags))
+    (i32.store offset=28 (local.get $entry) (i32.const 0))
+    (global.set $eventPathCount (i32.add (global.get $eventPathCount) (i32.const 1))))
+
+  ;; Whether a node is a shadow root: a fragment with a host.
+  (func $eventNodeIsShadowRoot (param $node i32) (result i32)
+    (i32.and
+      (i32.eq (i32.load (local.get $node)) (i32.const 11))
+      (i32.ne (i32.load offset=40 (local.get $node)) (i32.const 0))))
+
+  ;; Completes the entries of one tree segment [$start, $end]: the segment's
+  ;; root is its last node; its target is $targetIndex.
+  (func $eventPathCloseSegment
+    (param $start i32) (param $end i32) (param $targetIndex i32)
+    (local $rootNode i32)
+    (local $rootHandle i64)
+    (local $targetHandle i64)
+    (local $closed i32)
+    (local $entry i32)
+    (local.set $rootHandle (i64.load (call $eventPathEntry (local.get $end))))
+    (local.set $rootNode (call $slotNode (i32.wrap_i64 (local.get $rootHandle))))
+    (local.set $closed
+      (i32.and
+        (call $eventNodeIsShadowRoot (local.get $rootNode))
+        (i32.and (i32.load offset=4 (local.get $rootNode)) (i32.const 1))))
+    (local.set $targetHandle (call $handleForIndex (local.get $targetIndex)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.gt_u (local.get $start) (local.get $end)))
+        (local.set $entry (call $eventPathEntry (local.get $start)))
+        (i64.store offset=8 (local.get $entry) (local.get $targetHandle))
+        (i64.store offset=16 (local.get $entry) (local.get $rootHandle))
+        (i32.store offset=24 (local.get $entry)
+          (i32.or (i32.load offset=24 (local.get $entry)) (local.get $closed)))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (br $entries))))
+
+  ;; Builds the path of a target and publishes the entries as the output
+  ;; bytes. Returns the entry count.
+  (func $eventPathBuild (export "event_path_build") (param $handle i64) (param $composed i32) (result i32)
+    (local $node i32)
+    (local $index i32)
+    (local $parentIndex i32)
+    (local $flags i32)
+    (local $position i32)
+    (local $segmentStart i32)
+    (local $targetIndex i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (global.set $eventPathCount (i32.const 0))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (block $done
+      (loop $ascend
+        (call $eventPathPush (local.get $index) (local.get $flags))
+        (local.set $flags (i32.const 0))
+        (local.set $node (call $slotNode (local.get $index)))
+        (local.set $parentIndex (i32.load offset=16 (local.get $node)))
+        (if (local.get $parentIndex)
+          (then
+            (local.set $index (local.get $parentIndex))
+            (br $ascend)))
+        (br_if $done (i32.eqz (local.get $composed)))
+        (br_if $done (i32.eqz (call $eventNodeIsShadowRoot (local.get $node))))
+        (local.set $index (i32.load offset=40 (local.get $node)))
+        (local.set $flags (i32.const 2))
+        (br $ascend)))
+    ;; Segments: a host entered from its shadow root starts a new tree whose
+    ;; shadow-adjusted target is that host.
+    (local.set $targetIndex (i32.wrap_i64 (local.get $handle)))
+    (local.set $position (i32.const 1))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $position) (global.get $eventPathCount)))
+        (if (i32.and (i32.load offset=24 (call $eventPathEntry (local.get $position))) (i32.const 2))
+          (then
+            (call $eventPathCloseSegment (local.get $segmentStart)
+              (i32.sub (local.get $position) (i32.const 1)) (local.get $targetIndex))
+            (local.set $segmentStart (local.get $position))
+            (local.set $targetIndex
+              (i32.wrap_i64 (i64.load (call $eventPathEntry (local.get $position)))))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br $entries)))
+    (call $eventPathCloseSegment (local.get $segmentStart)
+      (i32.sub (global.get $eventPathCount) (i32.const 1)) (local.get $targetIndex))
+    (global.set $outputPointer (global.get $eventPathBase))
+    (global.set $outputLength
+      (i32.mul (global.get $eventPathCount) (global.get $eventPathEntrySize)))
+    (global.get $eventPathCount))
+
+  ;; The root of a node's tree; composed continues from each shadow root's
+  ;; host.
+  (func $eventRootIndex (param $index i32) (param $composed i32) (result i32)
+    (local $node i32)
+    (local $parentIndex i32)
+    (block $done
+      (loop $ancestors
+        (local.set $node (call $slotNode (local.get $index)))
+        (local.set $parentIndex (i32.load offset=16 (local.get $node)))
+        (if (local.get $parentIndex)
+          (then
+            (local.set $index (local.get $parentIndex))
+            (br $ancestors)))
+        (br_if $done (i32.eqz (local.get $composed)))
+        (br_if $done (i32.eqz (call $eventNodeIsShadowRoot (local.get $node))))
+        (local.set $index (i32.load offset=40 (local.get $node)))
+        (br $ancestors)))
+    (local.get $index))
+
+  (func (export "node_root") (param $handle i64) (param $composed i32) (result i64)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (call $handleForIndex
+      (call $eventRootIndex (i32.wrap_i64 (local.get $handle)) (local.get $composed))))
+
+  ;; Whether $ancestor is a shadow-including inclusive ancestor of $index.
+  (func $eventShadowIncludingAncestor (param $ancestor i32) (param $index i32) (result i32)
+    (local $node i32)
+    (local $parentIndex i32)
+    (block $done
+      (loop $ancestors
+        (if (i32.eq (local.get $index) (local.get $ancestor)) (then (return (i32.const 1))))
+        (local.set $node (call $slotNode (local.get $index)))
+        (local.set $parentIndex (i32.load offset=16 (local.get $node)))
+        (if (local.get $parentIndex)
+          (then
+            (local.set $index (local.get $parentIndex))
+            (br $ancestors)))
+        (br_if $done (i32.eqz (call $eventNodeIsShadowRoot (local.get $node))))
+        (local.set $index (i32.load offset=40 (local.get $node)))
+        (br $ancestors)))
+    (i32.const 0))
+
+  ;; Retargets $a against $b (DOM §5.1.2): while a's root is a shadow root
+  ;; that is not a shadow-including inclusive ancestor of b, a becomes that
+  ;; root's host. A zero $b retargets to the document tree.
+  (func $nodeRetarget (export "node_retarget") (param $a i64) (param $b i64) (result i64)
+    (call $beginOperation)
+    (call $nodeRetargetNodes (local.get $a) (local.get $b)))
+  ;; $a retargeted to the document tree (node_retarget with no $b).
+  (func $nodeRetargetToDocument (param $a i64) (result i64)
+    (call $nodeRetargetNodes (local.get $a) (i64.const 0)))
+  (func $nodeRetargetNodes (param $a i64) (param $b i64) (result i64)
+    (local $index i32)
+    (local $against i32)
+    (local $rootIndex i32)
+    (local $rootNode i32)
+    (if (i32.eqz (call $requireNode (local.get $a))) (then (return (i64.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $a)))
+    (if (i64.ne (local.get $b) (i64.const 0))
+      (then
+        (if (i32.eqz (call $requireNode (local.get $b))) (then (return (i64.const 0))))
+        (local.set $against (i32.wrap_i64 (local.get $b)))))
+    (block $done
+      (loop $climb
+        (local.set $rootIndex (call $eventRootIndex (local.get $index) (i32.const 0)))
+        (local.set $rootNode (call $slotNode (local.get $rootIndex)))
+        (br_if $done (i32.eqz (call $eventNodeIsShadowRoot (local.get $rootNode))))
+        (if (local.get $against)
+          (then
+            (br_if $done
+              (call $eventShadowIncludingAncestor (local.get $rootIndex) (local.get $against)))))
+        (local.set $index (i32.load offset=40 (local.get $rootNode)))
+        (br $climb)))
+    (call $handleForIndex (local.get $index)))
+
+  ;; The DOM "dispatch" steps with a related node $related (0 for none) on
+  ;; the path that $eventPathBuild built for $target (DOM §2.9, dispatch,
+  ;; steps 4, 5 and 5.9): an event whose related target, retargeted against
+  ;; $target, is $target, while $target is not the related target itself,
+  ;; has an empty path; and the path ends before a host entered from its
+  ;; shadow root ("parent" outside the target's tree) that is the related
+  ;; target retargeted against it ("if parent is relatedTarget, then set
+  ;; parent to null"), as a mouseover within one shadow tree ends at its
+  ;; shadow root. Keeps the entries before the stop, sets the output length
+  ;; to them, and returns their count.
+  (func $eventPathStopAtRelated (param $target i64) (param $related i64) (result i32)
+    (local $position i32) (local $entry i32) (local $node i64)
+    (if (i64.ne (local.get $related) (i64.const 0)) (then
+      (if (i32.and (i64.ne (local.get $target) (local.get $related))
+          (i64.eq (call $nodeRetarget (local.get $related) (local.get $target)) (local.get $target)))
+        (then (global.set $eventPathCount (i32.const 0))))
+      (local.set $position (i32.const 1))
+      (block $done (loop $entries
+        (br_if $done (i32.ge_u (local.get $position) (global.get $eventPathCount)))
+        (local.set $entry (call $eventPathEntry (local.get $position)))
+        (if (i32.and (i32.load offset=24 (local.get $entry)) (i32.const 2)) (then
+          (local.set $node (i64.load (local.get $entry)))
+          (if (i64.eq (call $nodeRetarget (local.get $related) (local.get $node)) (local.get $node)) (then
+            (global.set $eventPathCount (local.get $position))
+            (br $done)))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br $entries)))))
+    (global.set $outputLength
+      (i32.mul (global.get $eventPathCount) (global.get $eventPathEntrySize)))
+    (global.get $eventPathCount))
+
+  ;; An event at $target as a listener on the document of $target's tree
+  ;; sees it (DOM §2.9, dispatch): the path that event_dispatch_begin builds
+  ;; for an event that is $composed or not, with the related node $related
+  ;; (0 for none), reaches that document only when the path's last node is
+  ;; a document. The listener then sees the shadow-adjusted target of the
+  ;; document's entry, and $related retargeted against the document. 1
+  ;; with the target i64@0 and the related node i64@8 as standard output; 0
+  ;; when the path ends at a shadow root (an event that is not composed, at
+  ;; a node in a shadow tree), at the related target
+  ;; ($eventPathStopAtRelated), or at a tree outside a document, or on
+  ;; error. A host without listeners (a native input host) delivers an
+  ;; event notification there.
+  (func (export "event_document_target") (param $target i64) (param $related i64) (param $composed i32) (result i32)
+    (local $count i32) (local $entry i32) (local $seen i64) (local $output i32)
+    (call $beginOperation)
+    (if (i64.ne (local.get $related) (i64.const 0)) (then
+      (if (i32.eqz (call $requireNode (local.get $related))) (then (return (i32.const 0))))))
+    (local.set $count (call $eventPathBuild (local.get $target) (local.get $composed)))
+    (if (local.get $count) (then
+      (local.set $count (call $eventPathStopAtRelated (local.get $target) (local.get $related)))))
+    (global.set $outputPointer (i32.const 0))
+    (global.set $outputLength (i32.const 0))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $entry (call $eventPathEntry (i32.sub (local.get $count) (i32.const 1))))
+    (if (i32.ne (i32.load (call $slotNode (i32.wrap_i64 (i64.load (local.get $entry))))) (i32.const 9))
+      (then (return (i32.const 0))))
+    (local.set $seen (i64.load offset=8 (local.get $entry)))
+    (if (i64.ne (local.get $related) (i64.const 0))
+      (then (local.set $related (call $nodeRetarget (local.get $related) (i64.const 0)))))
+    (local.set $output (call $allocateTransient (i32.const 16)))
+    (i64.store (local.get $output) (local.get $seen))
+    (i64.store offset=8 (local.get $output) (local.get $related))
+    (global.set $outputPointer (local.get $output))
+    (global.set $outputLength (i32.const 16))
+    (i32.const 1))
+
+  ;; Handler attributes request cancellation only for the primitive false
+  ;; result. Executing the public preventDefault callback remains host-owned.
+  (func (export "event_handler_result") (param $isBoolean i32) (param $truthy i32) (result i32)
+    (call $beginOperation)
+    (i32.and (i32.ne (local.get $isBoolean) (i32.const 0)) (i32.eqz (local.get $truthy))))

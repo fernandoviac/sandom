@@ -9,7 +9,7 @@
 // options of a select is the DOM core's (`input_control_options`).
 import { createTokenList } from "./node-collections.js";
 import { decodeDomString } from "../dom-wasm/dom-string-transport.js";
-import { formTargets, nodeMember } from "./node-members.js";
+import { formTargets } from "./node-members.js";
 
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 const INDEX = /^(0|[1-9][0-9]*)$/;
@@ -484,20 +484,6 @@ function installElementProperties(prototype, lookup) {
   }));
 }
 
-// A reflected attribute; a form's controls can shadow the attribute
-// methods of the form (node-members.js).
-function reflectString(name) {
-  return {
-    get() {
-      return nodeMember(this, "getAttribute").call(this, name) ?? "";
-    },
-    set(value) {
-      nodeMember(this, "setAttribute").call(this, name, String(value));
-    },
-    configurable: true,
-  };
-}
-
 // The autocomplete IDL attribute of input, select and textarea: the
 // element's IDL-exposed autofill value (HTML "autofill processing model",
 // core/dom/autofill.watpart); setting it sets the content attribute.
@@ -510,18 +496,6 @@ const autocomplete = {
   },
   configurable: true,
 };
-
-function reflectBoolean(name) {
-  return {
-    get() {
-      return nodeMember(this, "hasAttribute").call(this, name);
-    },
-    set(value) {
-      nodeMember(this, "toggleAttribute").call(this, name, Boolean(value));
-    },
-    configurable: true,
-  };
-}
 
 // A DOMTokenList of an attribute, the same object for each read; setting
 // the property sets its value ([PutForwards=value]).
@@ -614,24 +588,16 @@ export function installFormDomBindings({
       },
       configurable: true,
     },
-    target: reflectString("target"),
-    acceptCharset: reflectString("accept-charset"),
-    rel: reflectString("rel"),
-    noValidate: reflectBoolean("novalidate"),
   });
   formPrototype = SDHTMLFormElement.prototype;
 
   Object.defineProperty(SDHTMLInputElement.prototype, "labels", labels);
   Object.defineProperty(SDHTMLInputElement.prototype, "list", list);
-  Object.defineProperty(SDHTMLInputElement.prototype, "placeholder", reflectString("placeholder"));
   Object.defineProperty(SDHTMLInputElement.prototype, "autocomplete", autocomplete);
   Object.defineProperty(SDHTMLSelectElement.prototype, "autocomplete", autocomplete);
   Object.defineProperty(SDHTMLTextAreaElement.prototype, "autocomplete", autocomplete);
 
-  Object.defineProperties(SDHTMLButtonElement.prototype, {
-    value: reflectString("value"),
-    labels,
-  });
+  Object.defineProperty(SDHTMLButtonElement.prototype, "labels", labels);
 
   const options = (select) => cached(select, "options", () => {
     const items = () => selectOptions(select);
@@ -686,7 +652,6 @@ export function installFormDomBindings({
       },
       configurable: true,
     },
-    multiple: reflectBoolean("multiple"),
     labels,
   });
   installElementProperties(SDHTMLSelectElement.prototype, (select, property) =>
@@ -705,7 +670,6 @@ export function installFormDomBindings({
       },
       configurable: true,
     },
-    placeholder: reflectString("placeholder"),
     labels,
   });
 
@@ -735,7 +699,6 @@ export function installFormDomBindings({
       },
       configurable: true,
     },
-    defaultSelected: reflectBoolean("selected"),
     index: {
       get() {
         const select = this.parentElement?.closest("select");
@@ -754,7 +717,6 @@ export function installFormDomBindings({
       },
       configurable: true,
     },
-    disabled: reflectBoolean("disabled"),
     elements: {
       get() {
         return cached(this, "elements", () => htmlCollection(HTMLCollection.prototype,
@@ -797,7 +759,6 @@ export function installFormDomBindings({
   });
 
   Object.defineProperties(SDHTMLLabelElement.prototype, {
-    htmlFor: reflectString("for"),
     control: {
       get() {
         return labelControl(this);

@@ -3,6 +3,7 @@
 // uniforms, instance packing, glyph quads, buffer capacity, bind groups, and
 // the composition pass. This module validates the public records, shapes
 // text, leases glyph atlases, and transports their values.
+import { initializeAtlasRuntime } from "./atlas.js";
 import { GlyphResourceManager } from "./glyph-resource-manager.js";
 import { validateClosedRecord } from "./closed-record.js";
 import { createGpuBinding } from "./gpu-binding.js";
@@ -269,6 +270,7 @@ export async function createGpuCompositor(options) {
   const gpu = createGpuBinding(core, device, { label: "compositor", pipeline: library.pipeline });
   const compositorState = core.gpu_compositor_create(gpu.stream);
   gpu.execute();
+  await initializeAtlasRuntime();
   const glyphResourceManager = new GlyphResourceManager();
   const layers = new Set();
   const layerSources = new WeakMap();

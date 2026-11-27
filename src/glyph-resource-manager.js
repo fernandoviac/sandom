@@ -1,7 +1,8 @@
 import { defaultAtlasRuntime, GLYPH_PERFORMANCE_PHASE_FIELDS, emptyGlyphPhaseMilliseconds, transportNativePacket } from "./atlas.js";
-import { createWebGpuMsdfGenerator } from "./msdf-webgpu/generator.js";
+import { deviceMsdfGenerator } from "./msdf-webgpu/generator.js";
 import { hostNow } from "./host-clock.js";
 import { layoutConstant } from "./wasm/layout-table.js";
+import { sharedDomCore } from "./dom-wasm/core.js";
 
 const OPTIONAL_ABSENT = layoutConstant("OPTIONAL_ABSENT");
 const OPTIONAL_PRESENT = layoutConstant("OPTIONAL_PRESENT");
@@ -42,10 +43,13 @@ const GLYPH_CODE = Object.freeze(Object.fromEntries([
   "MESSAGE_DISPOSAL", "MESSAGE_SHUTDOWN", "MESSAGE_GLYPH_IDENTIFIER", "MESSAGE_FIRST_FIELD",
 ].map((name) => [name, layoutConstant(`GLYPH_${name}`)])));
 
-// Constructors validate limits synchronously through the same native ABI used
-// by acquisitions. Scene runtimes pass their initialized, fused atlas runtime.
-await defaultAtlasRuntime.initializeAtlasRuntime();
-const defaultNative = defaultAtlasRuntime.moduleIdentity().exports;
+// The format and default limits are constants of the renderer core, which
+// the shared DOM core instantiates synchronously. Constructors validate
+// limits through the native ABI of their atlas runtime, which the caller
+// initializes first (initializeAtlasRuntime; a scene runtime initializes the
+// default one). A top-level await in this module, which many module graphs
+// share, leaves a later dynamic import of the DOM unresolved on Deno 2.7.
+const defaultNative = sharedDomCore.exports;
 export const GLYPH_RESOURCE_FORMAT_VERSION = defaultNative.glyph_manager_format_version();
 export const DEFAULT_GLYPH_RESOURCE_LIMITS = Object.freeze({
   maxEntries: defaultNative.glyph_manager_default_entries(),
@@ -78,7 +82,7 @@ export class GlyphResourceManager {
   constructor({
     maxEntries = DEFAULT_GLYPH_RESOURCE_LIMITS.maxEntries,
     maxBytes = DEFAULT_GLYPH_RESOURCE_LIMITS.maxBytes,
-    webGpuGeneratorFactory = createWebGpuMsdfGenerator,
+    webGpuGeneratorFactory = deviceMsdfGenerator,
     atlasRuntime = defaultAtlasRuntime,
   } = {}) {
     if (typeof webGpuGeneratorFactory !== "function") throw new TypeError("webGpuGeneratorFactory must be a function");
@@ -275,14 +279,14 @@ export class GlyphResourceManager {
       for (let index = 0; index < descriptors.length; index++) {
         const descriptor = descriptors[index];
         const glyph = result.generatedGlyphs[index];
-        if (effect.backend === GLYPH_CODE.BACKEND_WEBGPU) {
-          const pointer = this._native.abi_malloc(glyph.preparedGeometry.byteLength);
-          try {
-            new Uint8Array(this._module.memory.buffer, pointer, glyph.preparedGeometry.byteLength).set(glyph.preparedGeometry);
-            this._native.glyph_manager_prepared(effect.operation, descriptor.pointer, pointer, glyph.preparedGeometry.byteLength, glyph.advance);
-          } finally {
-            this._native.abi_free(pointer);
-          }
+        // Every generator records the prepared geometry: a WebGPU device
+        // generates its own field from it, whichever generator ran first.
+        const pointer = this._native.abi_malloc(glyph.preparedGeometry.byteLength);
+        try {
+          new Uint8Array(this._module.memory.buffer, pointer, glyph.preparedGeometry.byteLength).set(glyph.preparedGeometry);
+          this._native.glyph_manager_prepared(effect.operation, descriptor.pointer, pointer, glyph.preparedGeometry.byteLength, glyph.advance);
+        } finally {
+          this._native.abi_free(pointer);
         }
         completion.generatedGlyphs.push({ requestIndex: descriptor.requestIndex, weight: descriptor.weight,
           opticalSize: descriptor.opticalSize, devicePixelSize: descriptor.devicePixelSize, ...glyph });
@@ -410,8 +414,9 @@ export class GlyphResourceManager {
         const current = this._view();
         const handle = current.getUint32(row + GLYPH.MANAGER_REQUEST_ATLAS, true);
         const instance = current.getUint32(row + GLYPH.MANAGER_REQUEST_INSTANCE, true);
-        atlases.push(foreign ? destination.importGlyphAtlas(this._module, handle)
-          : this._atlas(handle, current.getUint32(row + GLYPH.MANAGER_REQUEST_FONT, true)));
+        const font = current.getUint32(row + GLYPH.MANAGER_REQUEST_FONT, true);
+        atlases.push(foreign ? destination.importGlyphAtlas(this._module, handle, this._atlas(handle, font))
+          : this._atlas(handle, font));
         if (foreign) bindings.push(instance);
       }
     } catch (error) {
@@ -548,7 +553,7 @@ export class GlyphResourceManager {
     this._generators.clear();
     for (const bindings of this._publicationFontAllocations) this._native.glyph_font_bindings_destroy(bindings);
     this._publicationFontAllocations.clear();
-    this._runtime.completeAtlasEffects();
+    await this._runtime.completeAtlasEffects();
     if (errors.length) throw new AggregateError(errors, this._failure(GLYPH_CODE.MESSAGE_SHUTDOWN).message);
   }
 

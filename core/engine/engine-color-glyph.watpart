@@ -1,0 +1,2488 @@
+  ;; ==========================================================================
+  ;; Color glyphs (design/text-rendering.md, "Colour glyphs")
+  ;;
+  ;; A glyph with COLRv1 paint data or COLRv0 layers paints as existing
+  ;; commands. HarfBuzz walks the paint graph once for each (font, glyph)
+  ;; through hb_font_paint_glyph; the callbacks below record a glyph PROGRAM
+  ;; in glyph units, and every painted instance of the glyph replays the
+  ;; program as commands at its own pen position:
+  ;;   - a fill (solid color or gradient) under a clip glyph is one
+  ;;     CMD_SVG_PATH. The clip glyph's outline is a path resource at index
+  ;;     COLOR_GLYPH_PATH_INDEX_BASE + slot; the host draws the outline of
+  ;;     the slot's (font, glyph) through glyph_outline_extract_registered
+  ;;     (glyph-outlines.watpart) and enters it in the SVG path atlas.
+  ;;   - a clip glyph inside another clip glyph: the innermost one is the
+  ;;     fill's path; each outer one masks the operations of the inner one
+  ;;     as a CMD_PUSH_CLIP path-mask entry (CLIP_ENTRY_FLAG_PATH_MASK, the
+  ;;     outer glyph's path resource) first inside a CMD_PUSH_OPACITY group
+  ;;     of its own, which the raster plan applies when it composites the
+  ;;     group, as it applies an SVG clip-path.
+  ;;   - a composite is a pair of groups: CMD_PUSH_OPACITY with the blend
+  ;;     mode or the Porter-Duff operator of the composite around the
+  ;;     source, inside a normal group around the backdrop and the source.
+  ;;   - a clip rectangle that cuts a fill is one CMD_PUSH_CLIP (the active
+  ;;     clip list and one area-coverage entry in the rectangle's space)
+  ;;     around the fills it cuts; a rectangle that contains every fill
+  ;;     inside it has no command.
+  ;; The CMD_TEXT that carries a color glyph keeps the glyph's place in its
+  ;; span (clusters and advances stay for text geometry and selection) with
+  ;; the glyph ID GLYPH_ID_INVISIBLE; the glyph's commands follow the
+  ;; CMD_TEXT. A text without color glyphs produces the same commands as
+  ;; before.
+  ;;
+  ;; Units. The registered hb_font paints at the shaping scale (units per em
+  ;; × FONT_UNIT_SUBDIVISION, y up). A path resource is in font units with y
+  ;; down: q = (x, -y) / FONT_UNIT_SUBDIVISION of the outline that
+  ;; hb_font_draw_glyph returns. A fill stores M, the affine from its path's
+  ;; q to the paint's top-level space, the path's bounding box in q, and for
+  ;; a gradient G, the affine from q relative to that box to the gradient's
+  ;; canonical space (see the COLR gradient kinds below).
+  ;;
+  ;; Palette 0 is used. Palette index 0xFFFF (currentColor) paints the text
+  ;; color with the paint's alpha.
+  ;; ==========================================================================
+
+  ;; CMD_SVG_PATH indices from this base up to $TEXT_STROKE_PATH_INDEX_BASE
+  ;; (engine-text-stroke.watpart) name color glyph outlines; the SVG path
+  ;; resources of the host stay below it (scene-renderer.js).
+  (global $COLOR_GLYPH_PATH_INDEX_BASE i32 (i32.const 0x8000))
+  (global $COLOR_GLYPH_PATH_CAPACITY i32 (i32.const 0x4000))
+  ;; The source of the outline that a CMD_SVG_PATH index names:
+  ;; PATH_SOURCE_SVG a host SVG path resource (below the color glyph
+  ;; base), PATH_SOURCE_COLOR_GLYPH and PATH_SOURCE_TEXT_STROKE an engine
+  ;; slot whose definition follows the slot's current glyph.
+  (global $PATH_SOURCE_SVG i32 (i32.const 0))
+  (global $PATH_SOURCE_COLOR_GLYPH i32 (i32.const 1))
+  (global $PATH_SOURCE_TEXT_STROKE i32 (i32.const 2))
+  (func (export "path_index_source") (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $TEXT_STROKE_PATH_INDEX_BASE)) (then (return (global.get $PATH_SOURCE_TEXT_STROKE))))
+    (if (i32.ge_u (local.get $index) (global.get $COLOR_GLYPH_PATH_INDEX_BASE)) (then (return (global.get $PATH_SOURCE_COLOR_GLYPH))))
+    (global.get $PATH_SOURCE_SVG))
+  ;; Path indices from this base name device coverage draws
+  ;; (core/dom/path-device-coverage.watpart): one stroked path under one
+  ;; device linear part at one phase. They lie past the u16 command indices;
+  ;; request rows and the path atlas carry them.
+  (global $DEVICE_COVERAGE_PATH_INDEX_BASE i32 (i32.const 0x10000))
+  (global $DEVICE_COVERAGE_PATH_CAPACITY i32 (i32.const 4096))
+  ;; COLR gradient kinds of the CMD_SVG_PATH gradient extension. The record
+  ;; geometry is an affine (geom0..3 linear part, origin0..1 translation)
+  ;; from the position in the painted box to the canonical space, and two
+  ;; parameters (origin2..3):
+  ;;   4 linear: t = canonical x.
+  ;;   5 radial: two circles, centers (0, 0) and (1, 0), radii r0, r1.
+  ;;   6 radial, concentric: both centers (0, 0), radii r0, r1.
+  ;;   7 sweep: center (0, 0), start and end angle in radians, counter-
+  ;;     clockwise from +x with y up.
+  ;; Bit 7 of the kind byte is the repeat extend mode, bit 6 reflect.
+  (global $GRADIENT_KIND_COLR_LINEAR i32 (i32.const 4))
+  (global $GRADIENT_KIND_COLR_RADIAL i32 (i32.const 5))
+  (global $GRADIENT_KIND_COLR_RADIAL_CONCENTRIC i32 (i32.const 6))
+  (global $GRADIENT_KIND_COLR_SWEEP i32 (i32.const 7))
+  (global $GRADIENT_KIND_FLAG_REFLECT i32 (i32.const 0x40))
+  (global $GRADIENT_KIND_FLAG_REPEAT i32 (i32.const 0x80))
+  (func (export "color_glyph_path_index_base") (result i32) (global.get $COLOR_GLYPH_PATH_INDEX_BASE))
+
+  ;; Trap sites (loader.js names them): 15 = a paint operation without a
+  ;; command ($trapValue the glyph, $trapLimit the operation, see
+  ;; $COLOR_GLYPH_OP_*); 16 = command buffer exhausted by color glyph
+  ;; commands; 17 = color glyph path slots exhausted.
+  (global $COLOR_GLYPH_OP_COLOR i32 (i32.const 3))
+  (global $COLOR_GLYPH_OP_LINEAR_GRADIENT i32 (i32.const 4))
+  (global $COLOR_GLYPH_OP_RADIAL_GRADIENT i32 (i32.const 5))
+  (global $COLOR_GLYPH_OP_SWEEP_GRADIENT i32 (i32.const 6))
+  (global $COLOR_GLYPH_OP_IMAGE i32 (i32.const 7))
+  (global $COLOR_GLYPH_OP_GROUPS i32 (i32.const 8))
+  ;; 100 + mode: pop_group with an hb_paint_composite_mode_t.
+  (global $COLOR_GLYPH_OP_COMPOSITE i32 (i32.const 100))
+
+  (func $colorGlyphFail (param $operation i32)
+    (global.set $trapSite (i32.const 15))
+    (global.set $trapValue (global.get $cgRecGlyph))
+    (global.set $trapLimit (local.get $operation))
+    (unreachable))
+
+  ;; Program operations. Each starts with a header word: operation in the
+  ;; low byte, byte length in the high 24 bits.
+  ;;   FILL       +4 slot (0xFFFFFFFF: no clip glyph), +8 flags (bit 0 the
+  ;;              text color, bit 1 gradient), +12 M f32[6], +36 box f32[4]
+  ;;              (x0, y0, x1, y1), +52 color f32[4] (straight, encoded
+  ;;              sRGB; with bit 0 only the alpha counts). Gradient: +68
+  ;;              kind byte, +72 G f32[6], +96 parameters f32[2], +104 stop
+  ;;              count, +108 stop offset (0xFFFFFFFF: resolved for each
+  ;;              instance), +112 stops (24 B: offset f32, text color u32,
+  ;;              color f32[4]).
+  ;;   PUSH_GROUP +4 blend mode, +8 alpha f32, +12 COMPOSITE_* operator.
+  ;;   POP_GROUP
+  ;;   PUSH_MASK  +4 slot of an outer clip glyph, +8 its M f32[6]: the
+  ;;              outline masks the operations up to POP_MASK. Always the
+  ;;              first operation inside a PUSH_GROUP of its own.
+  ;;   POP_MASK
+  ;;   PUSH_CLIP  +4 rectangle f32[4] (x0, y0, x1, y1) in its own space,
+  ;;              +20 the affine f32[6] from that space to the paint's
+  ;;              top-level space.
+  ;;   POP_CLIP
+  ;;   NOP        a removed operation.
+  (global $CG_OP_NOP i32 (i32.const 0))
+  (global $CG_OP_FILL i32 (i32.const 1))
+  (global $CG_OP_PUSH_GROUP i32 (i32.const 2))
+  (global $CG_OP_POP_GROUP i32 (i32.const 3))
+  (global $CG_OP_PUSH_CLIP i32 (i32.const 4))
+  (global $CG_OP_POP_CLIP i32 (i32.const 5))
+  (global $CG_OP_PUSH_MASK i32 (i32.const 6))
+  (global $CG_OP_POP_MASK i32 (i32.const 7))
+  (global $CG_FILL_SIZE i32 (i32.const 68))
+  (global $CG_GRADIENT_FILL_SIZE i32 (i32.const 112))
+  (global $CG_STOP_SIZE i32 (i32.const 24))
+  (global $CG_CLIP_SIZE i32 (i32.const 44))
+  (global $CG_GROUP_SIZE i32 (i32.const 16))
+  (global $CG_MASK_SIZE i32 (i32.const 32))
+
+  (global $colorPaintFunctions (mut i32) (i32.const 0))
+  (global $colorDrawFunctions (mut i32) (i32.const 0))
+  ;; Recording scratch: transform stack (64 f64[6]) at +0, clip stack (32
+  ;; entries of 96 B: kind, slot, rectangle f64[4] at +8, transform f64[6]
+  ;; at +40; a rectangle's PUSH_CLIP program offset at +88 and 1 at +92
+  ;; once a fill inside it crosses it; a clip glyph's +88 is 1 when its
+  ;; push opened the mask group of the clip glyph outside it) at +3072,
+  ;; matrix temporaries (8 f64[6]) at +6144, group stack (32 program
+  ;; offsets) at +6528. Emission scratch:
+  ;; saved clip lists (32 entries of 12 B: base, count, arena top) at
+  ;; +6656, one clip entry (80 B) at +7040.
+  (global $cgScratch (mut i32) (i32.const 0))
+  (global $cgXformDepth (mut i32) (i32.const 0))
+  (global $cgClipDepth (mut i32) (i32.const 0))
+  (global $cgGroupDepth (mut i32) (i32.const 0))
+  (global $cgProgram (mut i32) (i32.const 0))
+  (global $cgProgramCapacity (mut i32) (i32.const 0))
+  (global $cgProgramLength (mut i32) (i32.const 0))
+  (global $cgRecFont (mut i32) (i32.const 0))
+  (global $cgRecFontIndex (mut i32) (i32.const 0))
+  (global $cgRecGlyph (mut i32) (i32.const 0))
+  (global $cgRecUsesTextColor (mut i32) (i32.const 0))
+  ;; Outline bounds of hb_font_draw_glyph, in the font's units.
+  (global $cgBoxMinX (mut f64) (f64.const 0))
+  (global $cgBoxMinY (mut f64) (f64.const 0))
+  (global $cgBoxMaxX (mut f64) (f64.const 0))
+  (global $cgBoxMaxY (mut f64) (f64.const 0))
+  (global $cgBoxEmpty (mut i32) (i32.const 1))
+  (global $cgCurX (mut f64) (f64.const 0))
+  (global $cgCurY (mut f64) (f64.const 0))
+  ;; Per font index (64 entries of 8 B): the hb_font the state belongs to,
+  ;; then 1 (no color tables) or 2 (color tables).
+  (global $cgFontStates (mut i32) (i32.const 0))
+  ;; Glyph programs: open addressing, 16 B entries (hb_font, font index <<
+  ;; 16 | glyph, program or 0 for a glyph without color data, used).
+  (global $cgGlyphTable (mut i32) (i32.const 0))
+  (global $cgGlyphCapacity (mut i32) (i32.const 0))
+  (global $cgGlyphCount (mut i32) (i32.const 0))
+  ;; Path slots: 24 B (hb_font, font index << 16 | glyph, box f32[4] in q)
+  ;; and their open-addressing index (12 B: hb_font, key, slot + 1).
+  (global $cgPathSlots (mut i32) (i32.const 0))
+  (global $cgPathSlotCapacity (mut i32) (i32.const 0))
+  (global $cgPathCount (mut i32) (i32.const 0))
+  (global $cgPathTable (mut i32) (i32.const 0))
+  (global $cgPathTableCapacity (mut i32) (i32.const 0))
+  ;; Gradient stop sets: chunks that never move (a command keeps an offset
+  ;; from GRADIENT_STOP_POOL_BASE), deduplicated through a 16 B entry table
+  ;; (hash, offset, count, used).
+  (global $cgStopChunk (mut i32) (i32.const 0))
+  (global $cgStopChunkUsed (mut i32) (i32.const 0))
+  (global $CG_STOP_CHUNK_SIZE i32 (i32.const 65536))
+  (global $cgStopTable (mut i32) (i32.const 0))
+  (global $cgStopTableCapacity (mut i32) (i32.const 0))
+  (global $cgStopTableCount (mut i32) (i32.const 0))
+  (global $cgStopScratch (mut i32) (i32.const 0))
+  ;; Color glyphs of the CMD_TEXT being written: 12 B (x f32, the pen plus
+  ;; the ink x offset; program; ink y offset f32, y up), in font units.
+  (global $cgPending (mut i32) (i32.const 0))
+  (global $cgPendingCapacity (mut i32) (i32.const 0))
+  (global $cgPendingCount (mut i32) (i32.const 0))
+
+  (func $cgAllocate (param $bytes i32) (result i32)
+    (local $pointer i32)
+    (local.set $pointer (call $hb_malloc (local.get $bytes)))
+    (if (i32.eqz (local.get $pointer)) (then (unreachable)))
+    (local.get $pointer))
+
+  ;; HarfBuzz function-table indices of the callbacks from $base, in the
+  ;; order of harfbuzz_callback_table (glyph-outlines.watpart): draw
+  ;; move_to, line_to, quadratic_to, cubic_to; paint push_transform,
+  ;; pop_transform, push_clip_glyph, push_clip_rectangle, pop_clip, color,
+  ;; image, linear_gradient, radial_gradient, sweep_gradient, push_group,
+  ;; pop_group.
+  (func $colorGlyphInitialize (param $base i32)
+    (local $draw i32) (local $paint i32)
+    (local.set $draw (call $hb_draw_funcs_create))
+    (call $hb_draw_funcs_set_move_to_func (local.get $draw) (local.get $base) (i32.const 0) (i32.const 0))
+    (call $hb_draw_funcs_set_line_to_func (local.get $draw) (i32.add (local.get $base) (i32.const 1)) (i32.const 0) (i32.const 0))
+    (call $hb_draw_funcs_set_quadratic_to_func (local.get $draw) (i32.add (local.get $base) (i32.const 2)) (i32.const 0) (i32.const 0))
+    (call $hb_draw_funcs_set_cubic_to_func (local.get $draw) (i32.add (local.get $base) (i32.const 3)) (i32.const 0) (i32.const 0))
+    (local.set $paint (call $hb_paint_funcs_create))
+    (call $hb_paint_funcs_set_push_transform_func (local.get $paint) (i32.add (local.get $base) (i32.const 4)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_pop_transform_func (local.get $paint) (i32.add (local.get $base) (i32.const 5)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_push_clip_glyph_func (local.get $paint) (i32.add (local.get $base) (i32.const 6)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_push_clip_rectangle_func (local.get $paint) (i32.add (local.get $base) (i32.const 7)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_pop_clip_func (local.get $paint) (i32.add (local.get $base) (i32.const 8)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_color_func (local.get $paint) (i32.add (local.get $base) (i32.const 9)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_image_func (local.get $paint) (i32.add (local.get $base) (i32.const 10)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_linear_gradient_func (local.get $paint) (i32.add (local.get $base) (i32.const 11)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_radial_gradient_func (local.get $paint) (i32.add (local.get $base) (i32.const 12)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_sweep_gradient_func (local.get $paint) (i32.add (local.get $base) (i32.const 13)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_push_group_func (local.get $paint) (i32.add (local.get $base) (i32.const 14)) (i32.const 0) (i32.const 0))
+    (call $hb_paint_funcs_set_pop_group_func (local.get $paint) (i32.add (local.get $base) (i32.const 15)) (i32.const 0) (i32.const 0))
+    (global.set $colorDrawFunctions (local.get $draw))
+    (global.set $colorPaintFunctions (local.get $paint))
+    (global.set $cgScratch (call $cgAllocate (i32.const 8192)))
+    (global.set $cgFontStates (call $cgAllocate (i32.mul (global.get $FONT_TABLE_MAX_ENTRIES) (i32.const 8))))
+    (memory.fill (global.get $cgFontStates) (i32.const 0) (i32.mul (global.get $FONT_TABLE_MAX_ENTRIES) (i32.const 8)))
+    (global.set $cbFonts (call $cgAllocate (i32.shl (global.get $FONT_TABLE_MAX_ENTRIES) (i32.const 6))))
+    (memory.fill (global.get $cbFonts) (i32.const 0) (i32.shl (global.get $FONT_TABLE_MAX_ENTRIES) (i32.const 6))))
+
+  ;; ---- Affine matrices: f64[6] (a, b, c, d, e, f), (x, y) -> (a x + c y +
+  ;; e, b x + d y + f). ----
+  (func $cgAffineSet (param $m i32) (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (f64.store (local.get $m) (local.get $a))
+    (f64.store offset=8 (local.get $m) (local.get $b))
+    (f64.store offset=16 (local.get $m) (local.get $c))
+    (f64.store offset=24 (local.get $m) (local.get $d))
+    (f64.store offset=32 (local.get $m) (local.get $e))
+    (f64.store offset=40 (local.get $m) (local.get $f)))
+  ;; $target = $left ∘ $right; $target may be either operand.
+  (func $cgAffineMultiply (param $target i32) (param $left i32) (param $right i32)
+    (local $la f64) (local $lb f64) (local $lc f64) (local $ld f64) (local $le f64) (local $lf f64)
+    (local $ra f64) (local $rb f64) (local $rc f64) (local $rd f64) (local $re f64) (local $rf f64)
+    (local.set $la (f64.load (local.get $left))) (local.set $lb (f64.load offset=8 (local.get $left)))
+    (local.set $lc (f64.load offset=16 (local.get $left))) (local.set $ld (f64.load offset=24 (local.get $left)))
+    (local.set $le (f64.load offset=32 (local.get $left))) (local.set $lf (f64.load offset=40 (local.get $left)))
+    (local.set $ra (f64.load (local.get $right))) (local.set $rb (f64.load offset=8 (local.get $right)))
+    (local.set $rc (f64.load offset=16 (local.get $right))) (local.set $rd (f64.load offset=24 (local.get $right)))
+    (local.set $re (f64.load offset=32 (local.get $right))) (local.set $rf (f64.load offset=40 (local.get $right)))
+    (call $cgAffineSet (local.get $target)
+      (f64.add (f64.mul (local.get $la) (local.get $ra)) (f64.mul (local.get $lc) (local.get $rb)))
+      (f64.add (f64.mul (local.get $lb) (local.get $ra)) (f64.mul (local.get $ld) (local.get $rb)))
+      (f64.add (f64.mul (local.get $la) (local.get $rc)) (f64.mul (local.get $lc) (local.get $rd)))
+      (f64.add (f64.mul (local.get $lb) (local.get $rc)) (f64.mul (local.get $ld) (local.get $rd)))
+      (f64.add (f64.add (f64.mul (local.get $la) (local.get $re)) (f64.mul (local.get $lc) (local.get $rf))) (local.get $le))
+      (f64.add (f64.add (f64.mul (local.get $lb) (local.get $re)) (f64.mul (local.get $ld) (local.get $rf))) (local.get $lf))))
+  ;; $target = $source⁻¹; 0 for a singular matrix.
+  (func $cgAffineInvert (param $target i32) (param $source i32) (result i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64) (local $det f64)
+    (local.set $a (f64.load (local.get $source))) (local.set $b (f64.load offset=8 (local.get $source)))
+    (local.set $c (f64.load offset=16 (local.get $source))) (local.set $d (f64.load offset=24 (local.get $source)))
+    (local.set $e (f64.load offset=32 (local.get $source))) (local.set $f (f64.load offset=40 (local.get $source)))
+    (local.set $det (f64.sub (f64.mul (local.get $a) (local.get $d)) (f64.mul (local.get $b) (local.get $c))))
+    (if (f64.eq (local.get $det) (f64.const 0)) (then (return (i32.const 0))))
+    (call $cgAffineSet (local.get $target)
+      (f64.div (local.get $d) (local.get $det))
+      (f64.div (f64.neg (local.get $b)) (local.get $det))
+      (f64.div (f64.neg (local.get $c)) (local.get $det))
+      (f64.div (local.get $a) (local.get $det))
+      (f64.div (f64.sub (f64.mul (local.get $c) (local.get $f)) (f64.mul (local.get $d) (local.get $e))) (local.get $det))
+      (f64.div (f64.sub (f64.mul (local.get $b) (local.get $e)) (f64.mul (local.get $a) (local.get $f))) (local.get $det)))
+    (i32.const 1))
+  (func $cgAffineX (param $m i32) (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (f64.load (local.get $m)) (local.get $x))
+      (f64.mul (f64.load offset=16 (local.get $m)) (local.get $y))) (f64.load offset=32 (local.get $m))))
+  (func $cgAffineY (param $m i32) (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (f64.load offset=8 (local.get $m)) (local.get $x))
+      (f64.mul (f64.load offset=24 (local.get $m)) (local.get $y))) (f64.load offset=40 (local.get $m))))
+  (func $cgAffineStoreF32 (param $target i32) (param $m i32)
+    (f32.store (local.get $target) (f32.demote_f64 (f64.load (local.get $m))))
+    (f32.store offset=4 (local.get $target) (f32.demote_f64 (f64.load offset=8 (local.get $m))))
+    (f32.store offset=8 (local.get $target) (f32.demote_f64 (f64.load offset=16 (local.get $m))))
+    (f32.store offset=12 (local.get $target) (f32.demote_f64 (f64.load offset=24 (local.get $m))))
+    (f32.store offset=16 (local.get $target) (f32.demote_f64 (f64.load offset=32 (local.get $m))))
+    (f32.store offset=20 (local.get $target) (f32.demote_f64 (f64.load offset=40 (local.get $m)))))
+  (func $cgAffineLoadF32 (param $target i32) (param $source i32)
+    (call $cgAffineSet (local.get $target)
+      (f64.promote_f32 (f32.load (local.get $source))) (f64.promote_f32 (f32.load offset=4 (local.get $source)))
+      (f64.promote_f32 (f32.load offset=8 (local.get $source))) (f64.promote_f32 (f32.load offset=12 (local.get $source)))
+      (f64.promote_f32 (f32.load offset=16 (local.get $source))) (f64.promote_f32 (f32.load offset=20 (local.get $source)))))
+  (func $cgTemporary (param $index i32) (result i32)
+    (i32.add (global.get $cgScratch) (i32.add (i32.const 6144) (i32.mul (local.get $index) (i32.const 48)))))
+  (func $cgCurrentTransform (result i32)
+    (i32.add (global.get $cgScratch) (i32.mul (i32.sub (global.get $cgXformDepth) (i32.const 1)) (i32.const 48))))
+  (func $cgClipEntry (param $index i32) (result i32)
+    (i32.add (global.get $cgScratch) (i32.add (i32.const 3072) (i32.mul (local.get $index) (i32.const 96)))))
+
+  ;; ---- Outline bounds: the draw callbacks extend the box by every
+  ;; segment, curve extrema included (the tight box the path atlas
+  ;; measures). While $cgBoxShear is not 0 they measure the outline
+  ;; sheared to x + $cgBoxShear y: a shear maps each Bezier segment to the
+  ;; segment of its mapped points, so the box of the mapped points is the
+  ;; sheared outline's tight box. ----
+  (global $cgBoxShear (mut f64) (f64.const 0))
+  (func $cgSheared (param $x f32) (param $y f32) (result f64)
+    (f64.add (f64.promote_f32 (local.get $x)) (f64.mul (global.get $cgBoxShear) (f64.promote_f32 (local.get $y)))))
+  (func $cgBoxAdd (param $x f64) (param $y f64)
+    (if (global.get $cgBoxEmpty)
+      (then
+        (global.set $cgBoxMinX (local.get $x)) (global.set $cgBoxMaxX (local.get $x))
+        (global.set $cgBoxMinY (local.get $y)) (global.set $cgBoxMaxY (local.get $y))
+        (global.set $cgBoxEmpty (i32.const 0))
+        (return)))
+    (global.set $cgBoxMinX (f64.min (global.get $cgBoxMinX) (local.get $x)))
+    (global.set $cgBoxMaxX (f64.max (global.get $cgBoxMaxX) (local.get $x)))
+    (global.set $cgBoxMinY (f64.min (global.get $cgBoxMinY) (local.get $y)))
+    (global.set $cgBoxMaxY (f64.max (global.get $cgBoxMaxY) (local.get $y))))
+  ;; The point of a quadratic (cubic when $p3 is used) Bezier at $t, on one axis.
+  (func $cgQuadratic (param $p0 f64) (param $p1 f64) (param $p2 f64) (param $t f64) (result f64)
+    (local $s f64)
+    (local.set $s (f64.sub (f64.const 1) (local.get $t)))
+    (f64.add (f64.add (f64.mul (f64.mul (local.get $s) (local.get $s)) (local.get $p0))
+      (f64.mul (f64.mul (f64.mul (f64.const 2) (local.get $s)) (local.get $t)) (local.get $p1)))
+      (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $p2))))
+  (func $cgCubic (param $p0 f64) (param $p1 f64) (param $p2 f64) (param $p3 f64) (param $t f64) (result f64)
+    (local $s f64)
+    (local.set $s (f64.sub (f64.const 1) (local.get $t)))
+    (f64.add
+      (f64.add (f64.mul (f64.mul (f64.mul (local.get $s) (local.get $s)) (local.get $s)) (local.get $p0))
+        (f64.mul (f64.mul (f64.mul (f64.const 3) (f64.mul (local.get $s) (local.get $s))) (local.get $t)) (local.get $p1)))
+      (f64.add (f64.mul (f64.mul (f64.mul (f64.const 3) (local.get $s)) (f64.mul (local.get $t) (local.get $t))) (local.get $p2))
+        (f64.mul (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $t)) (local.get $p3)))))
+  ;; Parameters of the interior extrema of a quadratic on one axis.
+  (func $cgQuadraticExtremum (param $p0 f64) (param $p1 f64) (param $p2 f64) (result f64)
+    (local $denominator f64)
+    (local.set $denominator (f64.add (f64.sub (local.get $p0) (f64.mul (f64.const 2) (local.get $p1))) (local.get $p2)))
+    (if (f64.eq (local.get $denominator) (f64.const 0)) (then (return (f64.const -1))))
+    (f64.div (f64.sub (local.get $p0) (local.get $p1)) (local.get $denominator)))
+  (func $cgQuadraticSegment (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (local $t f64)
+    (call $cgBoxAdd (global.get $cgCurX) (global.get $cgCurY))
+    (call $cgBoxAdd (local.get $x2) (local.get $y2))
+    (local.set $t (call $cgQuadraticExtremum (global.get $cgCurX) (local.get $x1) (local.get $x2)))
+    (if (i32.and (f64.gt (local.get $t) (f64.const 0)) (f64.lt (local.get $t) (f64.const 1)))
+      (then (call $cgBoxAdd
+        (call $cgQuadratic (global.get $cgCurX) (local.get $x1) (local.get $x2) (local.get $t))
+        (call $cgQuadratic (global.get $cgCurY) (local.get $y1) (local.get $y2) (local.get $t)))))
+    (local.set $t (call $cgQuadraticExtremum (global.get $cgCurY) (local.get $y1) (local.get $y2)))
+    (if (i32.and (f64.gt (local.get $t) (f64.const 0)) (f64.lt (local.get $t) (f64.const 1)))
+      (then (call $cgBoxAdd
+        (call $cgQuadratic (global.get $cgCurX) (local.get $x1) (local.get $x2) (local.get $t))
+        (call $cgQuadratic (global.get $cgCurY) (local.get $y1) (local.get $y2) (local.get $t)))))
+    (global.set $cgCurX (local.get $x2))
+    (global.set $cgCurY (local.get $y2)))
+  ;; Adds the cubic's point at $t when $t lies inside (0, 1).
+  (func $cgCubicPoint (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64)
+    (param $x2 f64) (param $y2 f64) (param $x3 f64) (param $y3 f64) (param $t f64)
+    (if (i32.and (f64.gt (local.get $t) (f64.const 0)) (f64.lt (local.get $t) (f64.const 1)))
+      (then (call $cgBoxAdd
+        (call $cgCubic (local.get $x0) (local.get $x1) (local.get $x2) (local.get $x3) (local.get $t))
+        (call $cgCubic (local.get $y0) (local.get $y1) (local.get $y2) (local.get $y3) (local.get $t))))))
+  ;; Roots of the derivative of a cubic on one axis: a t² + b t + c = 0.
+  (func $cgCubicAxis (param $p0 f64) (param $p1 f64) (param $p2 f64) (param $p3 f64)
+    (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64)
+    (param $x2 f64) (param $y2 f64) (param $x3 f64) (param $y3 f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $discriminant f64) (local $root f64)
+    (local.set $a (f64.add (f64.sub (f64.mul (f64.const 3) (f64.sub (local.get $p1) (local.get $p2))) (local.get $p0)) (local.get $p3)))
+    (local.set $b (f64.mul (f64.const 2) (f64.add (f64.sub (local.get $p0) (f64.mul (f64.const 2) (local.get $p1))) (local.get $p2))))
+    (local.set $c (f64.sub (local.get $p1) (local.get $p0)))
+    (if (f64.lt (f64.abs (local.get $a)) (f64.const 1e-12))
+      (then
+        (if (f64.ne (local.get $b) (f64.const 0))
+          (then (call $cgCubicPoint (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+            (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)
+            (f64.div (f64.neg (local.get $c)) (local.get $b)))))
+        (return)))
+    (local.set $discriminant (f64.sub (f64.mul (local.get $b) (local.get $b)) (f64.mul (f64.mul (f64.const 4) (local.get $a)) (local.get $c))))
+    (if (f64.lt (local.get $discriminant) (f64.const 0)) (then (return)))
+    (local.set $root (f64.sqrt (local.get $discriminant)))
+    (call $cgCubicPoint (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+      (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)
+      (f64.div (f64.sub (f64.neg (local.get $b)) (local.get $root)) (f64.mul (f64.const 2) (local.get $a))))
+    (call $cgCubicPoint (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+      (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)
+      (f64.div (f64.add (f64.neg (local.get $b)) (local.get $root)) (f64.mul (f64.const 2) (local.get $a)))))
+
+  (func $colorGlyphDrawMoveTo (export "color_glyph_draw_move_to") (param i32 i32 i32) (param $x f32) (param $y f32) (param i32)
+    (global.set $cgCurX (call $cgSheared (local.get $x) (local.get $y)))
+    (global.set $cgCurY (f64.promote_f32 (local.get $y))))
+  ;; While $skipInkActive (engine-text-skip-ink.watpart) the segments
+  ;; measure the outline inside a decoration's band instead of its box.
+  (func $colorGlyphDrawLineTo (export "color_glyph_draw_line_to") (param i32 i32 i32) (param $x f32) (param $y f32) (param i32)
+    (if (global.get $skipInkActive)
+      (then
+        (call $skipInkSegment (global.get $cgCurX) (global.get $cgCurY)
+          (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)))
+        (global.set $cgCurX (f64.promote_f32 (local.get $x)))
+        (global.set $cgCurY (f64.promote_f32 (local.get $y)))
+        (return)))
+    (call $cgBoxAdd (global.get $cgCurX) (global.get $cgCurY))
+    (global.set $cgCurX (call $cgSheared (local.get $x) (local.get $y)))
+    (global.set $cgCurY (f64.promote_f32 (local.get $y)))
+    (call $cgBoxAdd (global.get $cgCurX) (global.get $cgCurY)))
+  (func $colorGlyphDrawQuadraticTo (export "color_glyph_draw_quadratic_to") (param i32 i32 i32)
+    (param $controlX f32) (param $controlY f32) (param $x f32) (param $y f32) (param i32)
+    (if (global.get $skipInkActive)
+      (then
+        (call $skipInkCurve (f64.promote_f32 (local.get $controlX)) (f64.promote_f32 (local.get $controlY))
+          (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)) (f64.const 0) (f64.const 0) (i32.const 0))
+        (global.set $cgCurX (f64.promote_f32 (local.get $x)))
+        (global.set $cgCurY (f64.promote_f32 (local.get $y)))
+        (return)))
+    (call $cgQuadraticSegment
+      (call $cgSheared (local.get $controlX) (local.get $controlY)) (f64.promote_f32 (local.get $controlY))
+      (call $cgSheared (local.get $x) (local.get $y)) (f64.promote_f32 (local.get $y))))
+  (func $colorGlyphDrawCubicTo (export "color_glyph_draw_cubic_to") (param i32 i32 i32)
+    (param $firstX f32) (param $firstY f32) (param $secondX f32) (param $secondY f32)
+    (param $x f32) (param $y f32) (param i32)
+    (local $x0 f64) (local $y0 f64) (local $x1 f64) (local $y1 f64)
+    (local $x2 f64) (local $y2 f64) (local $x3 f64) (local $y3 f64)
+    (local.set $x0 (global.get $cgCurX)) (local.set $y0 (global.get $cgCurY))
+    (local.set $x1 (call $cgSheared (local.get $firstX) (local.get $firstY))) (local.set $y1 (f64.promote_f32 (local.get $firstY)))
+    (local.set $x2 (call $cgSheared (local.get $secondX) (local.get $secondY))) (local.set $y2 (f64.promote_f32 (local.get $secondY)))
+    (local.set $x3 (call $cgSheared (local.get $x) (local.get $y))) (local.set $y3 (f64.promote_f32 (local.get $y)))
+    (if (global.get $skipInkActive)
+      (then
+        (call $skipInkCurve (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3) (i32.const 1))
+        (global.set $cgCurX (local.get $x3))
+        (global.set $cgCurY (local.get $y3))
+        (return)))
+    (call $cgBoxAdd (local.get $x0) (local.get $y0))
+    (call $cgBoxAdd (local.get $x3) (local.get $y3))
+    (call $cgCubicAxis (local.get $x0) (local.get $x1) (local.get $x2) (local.get $x3)
+      (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+      (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3))
+    (call $cgCubicAxis (local.get $y0) (local.get $y1) (local.get $y2) (local.get $y3)
+      (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+      (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3))
+    (global.set $cgCurX (local.get $x3))
+    (global.set $cgCurY (local.get $y3)))
+
+  ;; ---- Hash tables ----
+  (func $cgHash (param $first i32) (param $second i32) (result i32)
+    (i32.mul (i32.xor
+      (i32.mul (i32.xor (i32.const 0x811c9dc5) (local.get $first)) (i32.const 16777619))
+      (local.get $second)) (i32.const 16777619)))
+
+  ;; The path slot of the outline of ($font, $glyph), registered on first
+  ;; use with its box in q.
+  (func $cgPathSlot (param $font i32) (param $fontIndex i32) (param $glyph i32) (result i32)
+    (local $key i32) (local $index i32) (local $entry i32) (local $slot i32) (local $record i32)
+    (local $old i32) (local $oldCapacity i32) (local $scan i32) (local $target i32) (local $subdivision f64)
+    (local.set $key (i32.or (i32.shl (local.get $fontIndex) (i32.const 16)) (local.get $glyph)))
+    (if (global.get $cgPathTableCapacity)
+      (then
+        (local.set $index (i32.and (call $cgHash (local.get $font) (local.get $key))
+          (i32.sub (global.get $cgPathTableCapacity) (i32.const 1))))
+        (block $absent (loop $probe
+          (local.set $entry (i32.add (global.get $cgPathTable) (i32.mul (local.get $index) (i32.const 12))))
+          (br_if $absent (i32.eqz (i32.load offset=8 (local.get $entry))))
+          (if (i32.and (i32.eq (i32.load (local.get $entry)) (local.get $font))
+                (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $key)))
+            (then (return (i32.sub (i32.load offset=8 (local.get $entry)) (i32.const 1)))))
+          (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1))
+            (i32.sub (global.get $cgPathTableCapacity) (i32.const 1))))
+          (br $probe)))))
+    (if (i32.ge_u (global.get $cgPathCount) (global.get $COLOR_GLYPH_PATH_CAPACITY))
+      (then
+        (global.set $trapSite (i32.const 17))
+        (global.set $trapValue (i32.add (global.get $cgPathCount) (i32.const 1)))
+        (global.set $trapLimit (global.get $COLOR_GLYPH_PATH_CAPACITY))
+        (unreachable)))
+    ;; Slots grow by doubling; the index is rebuilt at half load.
+    (if (i32.ge_u (global.get $cgPathCount) (global.get $cgPathSlotCapacity))
+      (then
+        (local.set $old (global.get $cgPathSlots))
+        (global.set $cgPathSlotCapacity (select (i32.shl (global.get $cgPathSlotCapacity) (i32.const 1))
+          (i32.const 256) (global.get $cgPathSlotCapacity)))
+        (global.set $cgPathSlots (call $cgAllocate (i32.mul (global.get $cgPathSlotCapacity) (i32.const 24))))
+        (if (local.get $old)
+          (then
+            (memory.copy (global.get $cgPathSlots) (local.get $old) (i32.mul (global.get $cgPathCount) (i32.const 24)))
+            (call $hb_free (local.get $old))))))
+    (if (i32.ge_u (i32.shl (i32.add (global.get $cgPathCount) (i32.const 1)) (i32.const 1)) (global.get $cgPathTableCapacity))
+      (then
+        (local.set $old (global.get $cgPathTable))
+        (local.set $oldCapacity (global.get $cgPathTableCapacity))
+        (global.set $cgPathTableCapacity (select (i32.shl (global.get $cgPathTableCapacity) (i32.const 1))
+          (i32.const 512) (global.get $cgPathTableCapacity)))
+        (global.set $cgPathTable (call $cgAllocate (i32.mul (global.get $cgPathTableCapacity) (i32.const 12))))
+        (memory.fill (global.get $cgPathTable) (i32.const 0) (i32.mul (global.get $cgPathTableCapacity) (i32.const 12)))
+        (local.set $scan (i32.const 0))
+        (block $rehashed (loop $rehash
+          (br_if $rehashed (i32.ge_u (local.get $scan) (local.get $oldCapacity)))
+          (local.set $entry (i32.add (local.get $old) (i32.mul (local.get $scan) (i32.const 12))))
+          (if (i32.load offset=8 (local.get $entry))
+            (then
+              (local.set $index (i32.and (call $cgHash (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+                (i32.sub (global.get $cgPathTableCapacity) (i32.const 1))))
+              (block $placed (loop $place
+                (local.set $target (i32.add (global.get $cgPathTable) (i32.mul (local.get $index) (i32.const 12))))
+                (br_if $placed (i32.eqz (i32.load offset=8 (local.get $target))))
+                (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1))
+                  (i32.sub (global.get $cgPathTableCapacity) (i32.const 1))))
+                (br $place)))
+              (memory.copy (local.get $target) (local.get $entry) (i32.const 12))))
+          (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+          (br $rehash)))
+        (if (local.get $old) (then (call $hb_free (local.get $old))))))
+    (local.set $slot (global.get $cgPathCount))
+    (global.set $cgPathCount (i32.add (local.get $slot) (i32.const 1)))
+    ;; The outline's tight box, in q (font units, y down).
+    (global.set $cgBoxEmpty (i32.const 1))
+    (call $hb_font_draw_glyph (local.get $font) (local.get $glyph) (global.get $colorDrawFunctions) (i32.const 0))
+    (local.set $record (i32.add (global.get $cgPathSlots) (i32.mul (local.get $slot) (i32.const 24))))
+    (i32.store (local.get $record) (local.get $font))
+    (i32.store offset=4 (local.get $record) (local.get $key))
+    (local.set $subdivision (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION)))
+    (if (global.get $cgBoxEmpty)
+      (then (memory.fill (i32.add (local.get $record) (i32.const 8)) (i32.const 0) (i32.const 16)))
+      (else
+        (f32.store offset=8 (local.get $record) (f32.demote_f64 (f64.div (global.get $cgBoxMinX) (local.get $subdivision))))
+        (f32.store offset=12 (local.get $record) (f32.demote_f64 (f64.div (f64.neg (global.get $cgBoxMaxY)) (local.get $subdivision))))
+        (f32.store offset=16 (local.get $record) (f32.demote_f64 (f64.div (global.get $cgBoxMaxX) (local.get $subdivision))))
+        (f32.store offset=20 (local.get $record) (f32.demote_f64 (f64.div (f64.neg (global.get $cgBoxMinY)) (local.get $subdivision))))))
+    (local.set $index (i32.and (call $cgHash (local.get $font) (local.get $key))
+      (i32.sub (global.get $cgPathTableCapacity) (i32.const 1))))
+    (block $placed (loop $place
+      (local.set $entry (i32.add (global.get $cgPathTable) (i32.mul (local.get $index) (i32.const 12))))
+      (br_if $placed (i32.eqz (i32.load offset=8 (local.get $entry))))
+      (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1))
+        (i32.sub (global.get $cgPathTableCapacity) (i32.const 1))))
+      (br $place)))
+    (i32.store (local.get $entry) (local.get $font))
+    (i32.store offset=4 (local.get $entry) (local.get $key))
+    (i32.store offset=8 (local.get $entry) (i32.add (local.get $slot) (i32.const 1)))
+    (local.get $slot))
+
+  ;; Host interface of the path slots: the number of slots, then the font
+  ;; index << 16 | glyph and the box of a slot. The host draws the slot's
+  ;; outline with glyph_outline_extract_registered.
+  (func (export "color_glyph_path_count") (result i32) (global.get $cgPathCount))
+  (func (export "color_glyph_path_key") (param $slot i32) (result i32)
+    (if (i32.ge_u (local.get $slot) (global.get $cgPathCount)) (then (unreachable)))
+    (i32.load offset=4 (i32.add (global.get $cgPathSlots) (i32.mul (local.get $slot) (i32.const 24)))))
+  (func (export "color_glyph_path_box") (param $slot i32) (param $corner i32) (result f32)
+    (if (i32.or (i32.ge_u (local.get $slot) (global.get $cgPathCount)) (i32.gt_u (local.get $corner) (i32.const 3)))
+      (then (unreachable)))
+    (f32.load (i32.add (i32.add (global.get $cgPathSlots) (i32.mul (local.get $slot) (i32.const 24)))
+      (i32.add (i32.const 8) (i32.shl (local.get $corner) (i32.const 2))))))
+
+  ;; ---- Program recording ----
+  (func $cgReserve (param $bytes i32) (result i32)
+    (local $required i32) (local $capacity i32) (local $buffer i32) (local $offset i32)
+    (local.set $offset (global.get $cgProgramLength))
+    (local.set $required (i32.add (local.get $offset) (local.get $bytes)))
+    (if (i32.gt_u (local.get $required) (global.get $cgProgramCapacity))
+      (then
+        (local.set $capacity (select (global.get $cgProgramCapacity) (i32.const 4096) (global.get $cgProgramCapacity)))
+        (loop $grow (if (i32.lt_u (local.get $capacity) (local.get $required))
+          (then (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1))) (br $grow))))
+        (local.set $buffer (call $cgAllocate (local.get $capacity)))
+        (if (global.get $cgProgram)
+          (then
+            (memory.copy (local.get $buffer) (global.get $cgProgram) (local.get $offset))
+            (call $hb_free (global.get $cgProgram))))
+        (global.set $cgProgram (local.get $buffer))
+        (global.set $cgProgramCapacity (local.get $capacity))))
+    (global.set $cgProgramLength (local.get $required))
+    (local.get $offset))
+  (func $cgOperation (param $offset i32) (result i32)
+    (i32.add (global.get $cgProgram) (local.get $offset)))
+
+  ;; Starts a fill under the clip stack. Returns its program offset, or -1
+  ;; when it paints nothing (an empty outline or a clip rectangle that
+  ;; excludes it). The innermost clip glyph is the fill's path; every
+  ;; other clip must contain it.
+  (func $cgBeginFill (param $operation i32) (result i32)
+    (local $index i32) (local $entry i32) (local $glyphEntry i32) (local $slot i32) (local $record i32)
+    (local $m i32) (local $inverse i32) (local $offset i32) (local $corner i32)
+    (local $x f64) (local $y f64) (local $u f64) (local $v f64) (local $epsilon f64)
+    (local.set $glyphEntry (i32.const 0))
+    (local.set $index (global.get $cgClipDepth))
+    (block $found (loop $scan
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $entry (call $cgClipEntry (local.get $index)))
+      (if (i32.eq (i32.load (local.get $entry)) (i32.const 1))
+        (then (local.set $glyphEntry (local.get $entry)) (br $found)))
+      (br $scan)))
+    (local.set $offset (call $cgReserve (global.get $CG_FILL_SIZE)))
+    (local.set $record (call $cgOperation (local.get $offset)))
+    (i32.store (local.get $record) (i32.or (global.get $CG_OP_FILL) (i32.shl (global.get $CG_FILL_SIZE) (i32.const 8))))
+    (i32.store offset=8 (local.get $record) (i32.const 0))
+    (if (i32.eqz (local.get $glyphEntry))
+      (then
+        ;; No clip glyph: only the backdrop of a SRC_IN composite may be
+        ;; unclipped (see $cgPopGroup); the program check rejects any other.
+        (i32.store offset=4 (local.get $record) (i32.const -1))
+        (memory.fill (i32.add (local.get $record) (i32.const 12)) (i32.const 0) (i32.const 40))
+        (return (local.get $offset))))
+    (local.set $slot (i32.load offset=4 (local.get $glyphEntry)))
+    (local.set $m (call $cgTemporary (i32.const 0)))
+    (memory.copy (local.get $m) (i32.add (local.get $glyphEntry) (i32.const 40)) (i32.const 48))
+    (i32.store offset=4 (local.get $record) (local.get $slot))
+    (call $cgAffineStoreF32 (i32.add (local.get $record) (i32.const 12)) (local.get $m))
+    (memory.copy (i32.add (local.get $record) (i32.const 36))
+      (i32.add (i32.add (global.get $cgPathSlots) (i32.mul (local.get $slot) (i32.const 24))) (i32.const 8)) (i32.const 16))
+    (if (i32.and (f32.eq (f32.load offset=36 (local.get $record)) (f32.load offset=44 (local.get $record)))
+          (f32.eq (f32.load offset=40 (local.get $record)) (f32.load offset=48 (local.get $record))))
+      (then
+        (global.set $cgProgramLength (local.get $offset))
+        (return (i32.const -1))))
+    ;; Every other clip rectangle contains the fill's box, or the fill has
+    ;; no command. Every other clip glyph masks the fill (PUSH_MASK).
+    (local.set $inverse (call $cgTemporary (i32.const 1)))
+    (local.set $index (i32.const 0))
+    (block $checked (loop $check
+      (br_if $checked (i32.ge_u (local.get $index) (global.get $cgClipDepth)))
+      (local.set $entry (call $cgClipEntry (local.get $index)))
+      (if (i32.eq (i32.load (local.get $entry)) (i32.const 2))
+        (then
+          ;; A rectangle in its own space; the box corners mapped there.
+          (if (i32.eqz (call $cgAffineInvert (local.get $inverse) (i32.add (local.get $entry) (i32.const 40))))
+            (then (global.set $cgProgramLength (local.get $offset)) (return (i32.const -1))))
+          (local.set $epsilon (f64.mul (f64.const 0.001)
+            (f64.max (f64.sub (f64.load offset=24 (local.get $entry)) (f64.load offset=8 (local.get $entry)))
+              (f64.sub (f64.load offset=32 (local.get $entry)) (f64.load offset=16 (local.get $entry))))))
+          (local.set $corner (i32.const 0))
+          (block $cornersDone (loop $corners
+            (br_if $cornersDone (i32.eq (local.get $corner) (i32.const 4)))
+            (local.set $u (f64.promote_f32 (f32.load (i32.add (local.get $record)
+              (select (i32.const 44) (i32.const 36) (i32.and (local.get $corner) (i32.const 1)))))))
+            (local.set $v (f64.promote_f32 (f32.load (i32.add (local.get $record)
+              (select (i32.const 48) (i32.const 40) (i32.and (local.get $corner) (i32.const 2)))))))
+            (local.set $x (call $cgAffineX (local.get $m) (local.get $u) (local.get $v)))
+            (local.set $y (call $cgAffineY (local.get $m) (local.get $u) (local.get $v)))
+            (local.set $u (call $cgAffineX (local.get $inverse) (local.get $x) (local.get $y)))
+            (local.set $v (call $cgAffineY (local.get $inverse) (local.get $x) (local.get $y)))
+            (if (i32.or
+                  (i32.or (f64.lt (local.get $u) (f64.sub (f64.load offset=8 (local.get $entry)) (local.get $epsilon)))
+                    (f64.gt (local.get $u) (f64.add (f64.load offset=24 (local.get $entry)) (local.get $epsilon))))
+                  (i32.or (f64.lt (local.get $v) (f64.sub (f64.load offset=16 (local.get $entry)) (local.get $epsilon)))
+                    (f64.gt (local.get $v) (f64.add (f64.load offset=32 (local.get $entry)) (local.get $epsilon)))))
+              (then (i32.store offset=92 (local.get $entry) (i32.const 1))))
+            (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+            (br $corners)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $check)))
+    (local.get $offset))
+
+  ;; hb_color_t (BGRA, blue in the high byte) to f32[4] at $target.
+  (func $cgStoreColor (param $target i32) (param $color i32)
+    (f32.store (local.get $target) (f32.div (f32.convert_i32_u (i32.and (i32.shr_u (local.get $color) (i32.const 8)) (i32.const 255))) (f32.const 255)))
+    (f32.store offset=4 (local.get $target) (f32.div (f32.convert_i32_u (i32.and (i32.shr_u (local.get $color) (i32.const 16)) (i32.const 255))) (f32.const 255)))
+    (f32.store offset=8 (local.get $target) (f32.div (f32.convert_i32_u (i32.shr_u (local.get $color) (i32.const 24))) (f32.const 255)))
+    (f32.store offset=12 (local.get $target) (f32.div (f32.convert_i32_u (i32.and (local.get $color) (i32.const 255))) (f32.const 255))))
+
+  (func $colorGlyphPaintPushTransform (export "color_glyph_paint_push_transform") (param i32 i32)
+    (param $xx f32) (param $yx f32) (param $xy f32) (param $yy f32) (param $dx f32) (param $dy f32) (param i32)
+    (local $pushed i32)
+    (if (i32.ge_u (global.get $cgXformDepth) (i32.const 64)) (then (unreachable)))
+    (local.set $pushed (call $cgTemporary (i32.const 7)))
+    (call $cgAffineSet (local.get $pushed)
+      (f64.promote_f32 (local.get $xx)) (f64.promote_f32 (local.get $yx))
+      (f64.promote_f32 (local.get $xy)) (f64.promote_f32 (local.get $yy))
+      (f64.promote_f32 (local.get $dx)) (f64.promote_f32 (local.get $dy)))
+    (global.set $cgXformDepth (i32.add (global.get $cgXformDepth) (i32.const 1)))
+    (call $cgAffineMultiply (call $cgCurrentTransform)
+      (i32.sub (call $cgCurrentTransform) (i32.const 48)) (local.get $pushed)))
+  (func $colorGlyphPaintPopTransform (export "color_glyph_paint_pop_transform") (param i32 i32 i32)
+    (if (i32.le_u (global.get $cgXformDepth) (i32.const 1)) (then (unreachable)))
+    (global.set $cgXformDepth (i32.sub (global.get $cgXformDepth) (i32.const 1))))
+  (func $colorGlyphPaintPushClipGlyph (export "color_glyph_paint_push_clip_glyph") (param i32 i32) (param $glyph i32) (param $font i32) (param i32)
+    (local $entry i32) (local $scale f64) (local $outer i32) (local $index i32) (local $record i32)
+    (if (i32.ge_u (global.get $cgClipDepth) (i32.const 32)) (then (unreachable)))
+    ;; Inside another clip glyph: the nearest one outside masks this one's
+    ;; operations, in a group of its own (PUSH_MASK).
+    (local.set $index (global.get $cgClipDepth))
+    (block $found (loop $scan
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (if (i32.eq (i32.load (call $cgClipEntry (local.get $index))) (i32.const 1))
+        (then
+          (local.set $outer (call $cgClipEntry (local.get $index)))
+          (br $found)))
+      (br $scan)))
+    (if (local.get $outer)
+      (then
+        (local.set $record (call $cgOperation (call $cgReserve (global.get $CG_GROUP_SIZE))))
+        (i32.store (local.get $record) (i32.or (global.get $CG_OP_PUSH_GROUP) (i32.shl (global.get $CG_GROUP_SIZE) (i32.const 8))))
+        (i32.store offset=4 (local.get $record) (global.get $BLEND_NORMAL))
+        (f32.store offset=8 (local.get $record) (f32.const 1))
+        (i32.store offset=12 (local.get $record) (global.get $COMPOSITE_SOURCE_OVER))
+        (local.set $record (call $cgOperation (call $cgReserve (global.get $CG_MASK_SIZE))))
+        (i32.store (local.get $record) (i32.or (global.get $CG_OP_PUSH_MASK) (i32.shl (global.get $CG_MASK_SIZE) (i32.const 8))))
+        (i32.store offset=4 (local.get $record) (i32.load offset=4 (local.get $outer)))
+        (call $cgAffineStoreF32 (i32.add (local.get $record) (i32.const 8)) (i32.add (local.get $outer) (i32.const 40)))))
+    (local.set $entry (call $cgClipEntry (global.get $cgClipDepth)))
+    (i32.store (local.get $entry) (i32.const 1))
+    (i32.store offset=4 (local.get $entry)
+      (call $cgPathSlot (local.get $font) (global.get $cgRecFontIndex) (local.get $glyph)))
+    (i32.store offset=88 (local.get $entry) (i32.ne (local.get $outer) (i32.const 0)))
+    ;; M = current ∘ scale(FONT_UNIT_SUBDIVISION, -FONT_UNIT_SUBDIVISION):
+    ;; q (font units, y down) to the paint's top-level space.
+    (local.set $scale (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION)))
+    (call $cgAffineSet (call $cgTemporary (i32.const 6))
+      (local.get $scale) (f64.const 0) (f64.const 0) (f64.neg (local.get $scale)) (f64.const 0) (f64.const 0))
+    (call $cgAffineMultiply (i32.add (local.get $entry) (i32.const 40))
+      (call $cgCurrentTransform) (call $cgTemporary (i32.const 6)))
+    (global.set $cgClipDepth (i32.add (global.get $cgClipDepth) (i32.const 1))))
+  (func $colorGlyphPaintPushClipRectangle (export "color_glyph_paint_push_clip_rectangle") (param i32 i32)
+    (param $xmin f32) (param $ymin f32) (param $xmax f32) (param $ymax f32) (param i32)
+    (local $entry i32) (local $offset i32) (local $record i32)
+    (if (i32.ge_u (global.get $cgClipDepth) (i32.const 32)) (then (unreachable)))
+    (local.set $entry (call $cgClipEntry (global.get $cgClipDepth)))
+    (i32.store (local.get $entry) (i32.const 2))
+    (f64.store offset=8 (local.get $entry) (f64.promote_f32 (local.get $xmin)))
+    (f64.store offset=16 (local.get $entry) (f64.promote_f32 (local.get $ymin)))
+    (f64.store offset=24 (local.get $entry) (f64.promote_f32 (local.get $xmax)))
+    (f64.store offset=32 (local.get $entry) (f64.promote_f32 (local.get $ymax)))
+    (memory.copy (i32.add (local.get $entry) (i32.const 40)) (call $cgCurrentTransform) (i32.const 48))
+    ;; The PUSH_CLIP operation; its pop removes it when no fill crossed it.
+    (local.set $offset (call $cgReserve (global.get $CG_CLIP_SIZE)))
+    (local.set $record (call $cgOperation (local.get $offset)))
+    (i32.store (local.get $record) (i32.or (global.get $CG_OP_PUSH_CLIP) (i32.shl (global.get $CG_CLIP_SIZE) (i32.const 8))))
+    (f32.store offset=4 (local.get $record) (local.get $xmin))
+    (f32.store offset=8 (local.get $record) (local.get $ymin))
+    (f32.store offset=12 (local.get $record) (local.get $xmax))
+    (f32.store offset=16 (local.get $record) (local.get $ymax))
+    (call $cgAffineStoreF32 (i32.add (local.get $record) (i32.const 20)) (call $cgCurrentTransform))
+    (i32.store offset=88 (local.get $entry) (local.get $offset))
+    (i32.store offset=92 (local.get $entry) (i32.const 0))
+    (global.set $cgClipDepth (i32.add (global.get $cgClipDepth) (i32.const 1))))
+  (func $colorGlyphPaintPopClip (export "color_glyph_paint_pop_clip") (param i32 i32 i32)
+    (local $entry i32) (local $offset i32)
+    (if (i32.eqz (global.get $cgClipDepth)) (then (unreachable)))
+    (global.set $cgClipDepth (i32.sub (global.get $cgClipDepth) (i32.const 1)))
+    (local.set $entry (call $cgClipEntry (global.get $cgClipDepth)))
+    (if (i32.and (i32.eq (i32.load (local.get $entry)) (i32.const 1)) (i32.load offset=88 (local.get $entry)))
+      (then
+        (i32.store (call $cgOperation (call $cgReserve (i32.const 4)))
+          (i32.or (global.get $CG_OP_POP_MASK) (i32.shl (i32.const 4) (i32.const 8))))
+        (call $cgRecordPopGroup)
+        (return)))
+    (if (i32.eq (i32.load (local.get $entry)) (i32.const 2))
+      (then
+        (if (i32.load offset=92 (local.get $entry))
+          (then
+            (local.set $offset (call $cgReserve (i32.const 4)))
+            (i32.store (call $cgOperation (local.get $offset))
+              (i32.or (global.get $CG_OP_POP_CLIP) (i32.shl (i32.const 4) (i32.const 8)))))
+          (else
+            (i32.store (call $cgOperation (i32.load offset=88 (local.get $entry)))
+              (i32.or (global.get $CG_OP_NOP) (i32.shl (global.get $CG_CLIP_SIZE) (i32.const 8)))))))))
+  (func $colorGlyphPaintColor (export "color_glyph_paint_color") (param i32 i32) (param $isForeground i32) (param $color i32) (param i32)
+    (local $offset i32) (local $record i32)
+    (local.set $offset (call $cgBeginFill (global.get $COLOR_GLYPH_OP_COLOR)))
+    (if (i32.lt_s (local.get $offset) (i32.const 0)) (then (return)))
+    (local.set $record (call $cgOperation (local.get $offset)))
+    (call $cgStoreColor (i32.add (local.get $record) (i32.const 52)) (local.get $color))
+    (if (local.get $isForeground)
+      (then
+        (global.set $cgRecUsesTextColor (i32.const 1))
+        (i32.store offset=8 (local.get $record) (i32.const 1)))))
+  (func $colorGlyphPaintImage (export "color_glyph_paint_image") (param i32 i32 i32 i32 i32 i32) (param f32) (param i32 i32) (result i32)
+    (call $colorGlyphFail (global.get $COLOR_GLYPH_OP_IMAGE))
+    (i32.const 0))
+
+  ;; Records the gradient part of the fill at $offset: the color line's
+  ;; stops sorted by offset, the extend mode, and G = canonical ∘ current⁻¹ ∘
+  ;; M ∘ translate(box origin). $canonical is a matrix temporary holding the
+  ;; map from the gradient's space to its canonical space.
+  (func $cgGradient (param $offset i32) (param $colorLine i32) (param $kind i32)
+    (param $canonical i32) (param $first f32) (param $second f32)
+    (local $count i32) (local $stops i32) (local $countPointer i32) (local $index i32) (local $record i32)
+    (local $stop i32) (local $source i32) (local $extend i32) (local $inverse i32) (local $g i32) (local $box i32)
+    (local $inner i32) (local $swap i32) (local $usesTextColor i32)
+    (local.set $countPointer (call $cgTemporary (i32.const 5)))
+    (i32.store (local.get $countPointer) (i32.const 0))
+    (local.set $count (call $hb_color_line_get_color_stops (local.get $colorLine) (i32.const 0) (local.get $countPointer) (i32.const 0)))
+    (if (i32.gt_u (local.get $count) (i32.const 255)) (then (call $colorGlyphFail (i32.add (global.get $COLOR_GLYPH_OP_LINEAR_GRADIENT) (i32.const 0)))))
+    (local.set $stops (call $cgAllocate (i32.add (i32.mul (local.get $count) (i32.const 12)) (i32.const 12))))
+    (i32.store (local.get $countPointer) (local.get $count))
+    (drop (call $hb_color_line_get_color_stops (local.get $colorLine) (i32.const 0) (local.get $countPointer) (local.get $stops)))
+    (local.set $count (i32.load (local.get $countPointer)))
+    ;; Stable insertion sort by offset (hb_color_stop_t: offset f32,
+    ;; is_foreground, color).
+    (local.set $swap (i32.add (local.get $stops) (i32.mul (local.get $count) (i32.const 12))))
+    (local.set $index (i32.const 1))
+    (block $sorted (loop $sort
+      (br_if $sorted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $inner (local.get $index))
+      (block $placed (loop $shift
+        (br_if $placed (i32.eqz (local.get $inner)))
+        (br_if $placed (f32.le
+          (f32.load (i32.add (local.get $stops) (i32.mul (i32.sub (local.get $inner) (i32.const 1)) (i32.const 12))))
+          (f32.load (i32.add (local.get $stops) (i32.mul (local.get $inner) (i32.const 12))))))
+        (memory.copy (local.get $swap) (i32.add (local.get $stops) (i32.mul (local.get $inner) (i32.const 12))) (i32.const 12))
+        (memory.copy (i32.add (local.get $stops) (i32.mul (local.get $inner) (i32.const 12)))
+          (i32.add (local.get $stops) (i32.mul (i32.sub (local.get $inner) (i32.const 1)) (i32.const 12))) (i32.const 12))
+        (memory.copy (i32.add (local.get $stops) (i32.mul (i32.sub (local.get $inner) (i32.const 1)) (i32.const 12)))
+          (local.get $swap) (i32.const 12))
+        (local.set $inner (i32.sub (local.get $inner) (i32.const 1)))
+        (br $shift)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sort)))
+    (drop (call $cgReserve (i32.add (i32.sub (global.get $CG_GRADIENT_FILL_SIZE) (global.get $CG_FILL_SIZE))
+      (i32.mul (local.get $count) (global.get $CG_STOP_SIZE)))))
+    (local.set $record (call $cgOperation (local.get $offset)))
+    (i32.store (local.get $record) (i32.or (global.get $CG_OP_FILL)
+      (i32.shl (i32.add (global.get $CG_GRADIENT_FILL_SIZE) (i32.mul (local.get $count) (global.get $CG_STOP_SIZE))) (i32.const 8))))
+    (i32.store offset=8 (local.get $record) (i32.or (i32.load offset=8 (local.get $record)) (i32.const 2)))
+    (local.set $extend (call $hb_color_line_get_extend (local.get $colorLine)))
+    (i32.store offset=68 (local.get $record)
+      (i32.or (local.get $kind)
+        (select (global.get $GRADIENT_KIND_FLAG_REPEAT)
+          (select (global.get $GRADIENT_KIND_FLAG_REFLECT) (i32.const 0) (i32.eq (local.get $extend) (i32.const 2)))
+          (i32.eq (local.get $extend) (i32.const 1)))))
+    ;; G = canonical ∘ current⁻¹ ∘ M ∘ translate(x0, y0).
+    (local.set $inverse (call $cgTemporary (i32.const 2)))
+    (local.set $g (call $cgTemporary (i32.const 3)))
+    (if (i32.eqz (call $cgAffineInvert (local.get $inverse) (call $cgCurrentTransform)))
+      (then (call $cgAffineSet (local.get $inverse) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))))
+    (call $cgAffineMultiply (local.get $g) (local.get $canonical) (local.get $inverse))
+    (call $cgAffineLoadF32 (local.get $inverse) (i32.add (local.get $record) (i32.const 12)))
+    (call $cgAffineMultiply (local.get $g) (local.get $g) (local.get $inverse))
+    (local.set $box (call $cgTemporary (i32.const 4)))
+    (call $cgAffineSet (local.get $box) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+      (f64.promote_f32 (f32.load offset=36 (local.get $record))) (f64.promote_f32 (f32.load offset=40 (local.get $record))))
+    (call $cgAffineMultiply (local.get $g) (local.get $g) (local.get $box))
+    (call $cgAffineStoreF32 (i32.add (local.get $record) (i32.const 72)) (local.get $g))
+    (f32.store offset=96 (local.get $record) (local.get $first))
+    (f32.store offset=100 (local.get $record) (local.get $second))
+    (i32.store offset=104 (local.get $record) (local.get $count))
+    (local.set $index (i32.const 0))
+    (block $copied (loop $copy
+      (br_if $copied (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $source (i32.add (local.get $stops) (i32.mul (local.get $index) (i32.const 12))))
+      (local.set $stop (i32.add (i32.add (local.get $record) (global.get $CG_GRADIENT_FILL_SIZE))
+        (i32.mul (local.get $index) (global.get $CG_STOP_SIZE))))
+      (f32.store (local.get $stop) (f32.load (local.get $source)))
+      (i32.store offset=4 (local.get $stop) (i32.ne (i32.load offset=4 (local.get $source)) (i32.const 0)))
+      (if (i32.load offset=4 (local.get $source)) (then (local.set $usesTextColor (i32.const 1))))
+      (call $cgStoreColor (i32.add (local.get $stop) (i32.const 8)) (i32.load offset=8 (local.get $source)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $copy)))
+    (call $hb_free (local.get $stops))
+    (if (local.get $usesTextColor)
+      (then
+        (global.set $cgRecUsesTextColor (i32.const 1))
+        (i32.store offset=108 (local.get $record) (i32.const -1)))
+      (else
+        (i32.store offset=108 (local.get $record)
+          (call $cgStopsIntern (i32.add (local.get $record) (global.get $CG_GRADIENT_FILL_SIZE)) (local.get $count) (i32.const 0))))))
+
+  (func $colorGlyphPaintLinearGradient (export "color_glyph_paint_linear_gradient") (param i32 i32) (param $colorLine i32)
+    (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32) (param i32)
+    (local $offset i32) (local $px f64) (local $py f64) (local $dx f64) (local $dy f64) (local $length f64) (local $scale f64)
+    (local.set $offset (call $cgBeginFill (global.get $COLOR_GLYPH_OP_LINEAR_GRADIENT)))
+    (if (i32.lt_s (local.get $offset) (i32.const 0)) (then (return)))
+    ;; The gradient runs from p0 along the projection of p1 - p0 onto the
+    ;; normal of p2 - p0 (OpenType COLR, PaintLinearGradient).
+    (local.set $px (f64.promote_f32 (f32.sub (local.get $y2) (local.get $y0))))
+    (local.set $py (f64.neg (f64.promote_f32 (f32.sub (local.get $x2) (local.get $x0)))))
+    (local.set $dx (f64.promote_f32 (f32.sub (local.get $x1) (local.get $x0))))
+    (local.set $dy (f64.promote_f32 (f32.sub (local.get $y1) (local.get $y0))))
+    (local.set $length (f64.add (f64.mul (local.get $px) (local.get $px)) (f64.mul (local.get $py) (local.get $py))))
+    (if (f64.gt (local.get $length) (f64.const 0))
+      (then
+        (local.set $scale (f64.div (f64.add (f64.mul (local.get $dx) (local.get $px)) (f64.mul (local.get $dy) (local.get $py)))
+          (local.get $length)))
+        (local.set $dx (f64.mul (local.get $px) (local.get $scale)))
+        (local.set $dy (f64.mul (local.get $py) (local.get $scale)))))
+    (local.set $length (f64.add (f64.mul (local.get $dx) (local.get $dx)) (f64.mul (local.get $dy) (local.get $dy))))
+    (if (f64.eq (local.get $length) (f64.const 0)) (then (local.set $length (f64.const 1))))
+    ;; t = (p - p0) · d / |d|².
+    (call $cgAffineSet (call $cgTemporary (i32.const 6))
+      (f64.div (local.get $dx) (local.get $length)) (f64.const 0)
+      (f64.div (local.get $dy) (local.get $length)) (f64.const 0)
+      (f64.neg (f64.div (f64.add (f64.mul (f64.promote_f32 (local.get $x0)) (local.get $dx))
+        (f64.mul (f64.promote_f32 (local.get $y0)) (local.get $dy))) (local.get $length)))
+      (f64.const 0))
+    (call $cgGradient (local.get $offset) (local.get $colorLine) (global.get $GRADIENT_KIND_COLR_LINEAR)
+      (call $cgTemporary (i32.const 6)) (f32.const 0) (f32.const 0)))
+  (func $colorGlyphPaintRadialGradient (export "color_glyph_paint_radial_gradient") (param i32 i32) (param $colorLine i32)
+    (param $x0 f32) (param $y0 f32) (param $r0 f32) (param $x1 f32) (param $y1 f32) (param $r1 f32) (param i32)
+    (local $offset i32) (local $dx f64) (local $dy f64) (local $length f64) (local $cos f64) (local $sin f64)
+    (local.set $offset (call $cgBeginFill (global.get $COLOR_GLYPH_OP_RADIAL_GRADIENT)))
+    (if (i32.lt_s (local.get $offset) (i32.const 0)) (then (return)))
+    (local.set $dx (f64.promote_f32 (f32.sub (local.get $x1) (local.get $x0))))
+    (local.set $dy (f64.promote_f32 (f32.sub (local.get $y1) (local.get $y0))))
+    (local.set $length (f64.sqrt (f64.add (f64.mul (local.get $dx) (local.get $dx)) (f64.mul (local.get $dy) (local.get $dy)))))
+    (if (f64.eq (local.get $length) (f64.const 0))
+      (then
+        ;; Concentric: translate the center to the origin.
+        (call $cgAffineSet (call $cgTemporary (i32.const 6)) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+          (f64.neg (f64.promote_f32 (local.get $x0))) (f64.neg (f64.promote_f32 (local.get $y0))))
+        (call $cgGradient (local.get $offset) (local.get $colorLine) (global.get $GRADIENT_KIND_COLR_RADIAL_CONCENTRIC)
+          (call $cgTemporary (i32.const 6)) (local.get $r0) (local.get $r1))
+        (return)))
+    ;; c0 to the origin, c1 to (1, 0): rotate by -angle, scale by 1/length.
+    (local.set $cos (f64.div (f64.div (local.get $dx) (local.get $length)) (local.get $length)))
+    (local.set $sin (f64.div (f64.div (local.get $dy) (local.get $length)) (local.get $length)))
+    (call $cgAffineSet (call $cgTemporary (i32.const 6))
+      (local.get $cos) (f64.neg (local.get $sin)) (local.get $sin) (local.get $cos)
+      (f64.neg (f64.add (f64.mul (local.get $cos) (f64.promote_f32 (local.get $x0))) (f64.mul (local.get $sin) (f64.promote_f32 (local.get $y0)))))
+      (f64.sub (f64.mul (local.get $sin) (f64.promote_f32 (local.get $x0))) (f64.mul (local.get $cos) (f64.promote_f32 (local.get $y0)))))
+    (call $cgGradient (local.get $offset) (local.get $colorLine) (global.get $GRADIENT_KIND_COLR_RADIAL)
+      (call $cgTemporary (i32.const 6))
+      (f32.demote_f64 (f64.div (f64.promote_f32 (local.get $r0)) (local.get $length)))
+      (f32.demote_f64 (f64.div (f64.promote_f32 (local.get $r1)) (local.get $length)))))
+  (func $colorGlyphPaintSweepGradient (export "color_glyph_paint_sweep_gradient") (param i32 i32) (param $colorLine i32)
+    (param $x0 f32) (param $y0 f32) (param $start f32) (param $end f32) (param i32)
+    (local $offset i32)
+    (local.set $offset (call $cgBeginFill (global.get $COLOR_GLYPH_OP_SWEEP_GRADIENT)))
+    (if (i32.lt_s (local.get $offset) (i32.const 0)) (then (return)))
+    (call $cgAffineSet (call $cgTemporary (i32.const 6)) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+      (f64.neg (f64.promote_f32 (local.get $x0))) (f64.neg (f64.promote_f32 (local.get $y0))))
+    (call $cgGradient (local.get $offset) (local.get $colorLine) (global.get $GRADIENT_KIND_COLR_SWEEP)
+      (call $cgTemporary (i32.const 6)) (local.get $start) (local.get $end)))
+
+  (func $colorGlyphPaintPushGroup (export "color_glyph_paint_push_group") (param i32 i32 i32)
+    (local $offset i32) (local $record i32)
+    (if (i32.ge_u (global.get $cgGroupDepth) (i32.const 32)) (then (unreachable)))
+    (local.set $offset (call $cgReserve (global.get $CG_GROUP_SIZE)))
+    (local.set $record (call $cgOperation (local.get $offset)))
+    (i32.store (local.get $record) (i32.or (global.get $CG_OP_PUSH_GROUP) (i32.shl (global.get $CG_GROUP_SIZE) (i32.const 8))))
+    (i32.store offset=4 (local.get $record) (global.get $BLEND_NORMAL))
+    (f32.store offset=8 (local.get $record) (f32.const 1))
+    (i32.store offset=12 (local.get $record) (global.get $COMPOSITE_SOURCE_OVER))
+    (i32.store (i32.add (i32.add (global.get $cgScratch) (i32.const 6528)) (i32.shl (global.get $cgGroupDepth) (i32.const 2)))
+      (local.get $offset))
+    (global.set $cgGroupDepth (i32.add (global.get $cgGroupDepth) (i32.const 1))))
+  ;; hb_paint_composite_mode_t to the BLEND_* of CMD_PUSH_OPACITY, or -1 for
+  ;; a Porter-Duff mode other than SRC_OVER.
+  (func $cgBlendMode (param $mode i32) (result i32)
+    (if (i32.eq (local.get $mode) (i32.const 3)) (then (return (global.get $BLEND_NORMAL))))
+    (if (i32.eq (local.get $mode) (i32.const 23)) (then (return (global.get $BLEND_MULTIPLY))))
+    (if (i32.and (i32.ge_u (local.get $mode) (i32.const 13)) (i32.le_u (local.get $mode) (i32.const 22)))
+      (then (return (i32.sub (local.get $mode) (i32.const 11)))))
+    (if (i32.and (i32.ge_u (local.get $mode) (i32.const 24)) (i32.le_u (local.get $mode) (i32.const 27)))
+      (then (return (i32.sub (local.get $mode) (i32.const 12)))))
+    (i32.const -1))
+  ;; A Porter-Duff hb_paint_composite_mode_t (CLEAR 0 to PLUS 12, SRC_OVER
+  ;; excepted) to the COMPOSITE_* operator of CMD_PUSH_OPACITY, or -1.
+  (func $cgCompositeOperator (param $mode i32) (result i32)
+    (if (i32.lt_u (local.get $mode) (i32.const 3)) (then (return (i32.add (local.get $mode) (i32.const 1)))))
+    (if (i32.and (i32.ge_u (local.get $mode) (i32.const 4)) (i32.le_u (local.get $mode) (i32.const 12)))
+      (then (return (local.get $mode))))
+    (i32.const -1))
+  (func $colorGlyphPaintPopGroup (export "color_glyph_paint_pop_group") (param i32 i32) (param $mode i32) (param i32)
+    (local $pushOffset i32) (local $outerOffset i32) (local $blend i32) (local $cursor i32) (local $operation i32)
+    (local $fills i32) (local $fill i32) (local $operator i32)
+    (if (i32.eqz (global.get $cgGroupDepth)) (then (unreachable)))
+    (global.set $cgGroupDepth (i32.sub (global.get $cgGroupDepth) (i32.const 1)))
+    (local.set $pushOffset (i32.load (i32.add (i32.add (global.get $cgScratch) (i32.const 6528))
+      (i32.shl (global.get $cgGroupDepth) (i32.const 2)))))
+    (local.set $blend (call $cgBlendMode (local.get $mode)))
+    (if (i32.ge_s (local.get $blend) (i32.const 0))
+      (then
+        (i32.store offset=4 (call $cgOperation (local.get $pushOffset)) (local.get $blend))
+        (call $cgRecordPopGroup)
+        (return)))
+    ;; SRC_IN over a backdrop of one unclipped solid color: the source
+    ;; scaled by the backdrop's alpha. The enclosing group (the composite's
+    ;; backdrop group) becomes that alpha group; the backdrop fill and this
+    ;; group go.
+    (if (i32.and (i32.eq (local.get $mode) (i32.const 5)) (i32.ne (global.get $cgGroupDepth) (i32.const 0)))
+      (then
+        (local.set $outerOffset (i32.load (i32.add (i32.add (global.get $cgScratch) (i32.const 6528))
+          (i32.shl (i32.sub (global.get $cgGroupDepth) (i32.const 1)) (i32.const 2)))))
+        (local.set $cursor (i32.add (local.get $outerOffset) (global.get $CG_GROUP_SIZE)))
+        (block $scanned (loop $scan
+          (br_if $scanned (i32.ge_u (local.get $cursor) (local.get $pushOffset)))
+          (local.set $operation (i32.load (call $cgOperation (local.get $cursor))))
+          (if (i32.ne (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_NOP))
+            (then
+              (local.set $fills (i32.add (local.get $fills) (i32.const 1)))
+              (local.set $fill (local.get $cursor))))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.shr_u (local.get $operation) (i32.const 8))))
+          (br $scan)))
+        (if (i32.eq (local.get $fills) (i32.const 1))
+          (then
+            (local.set $operation (i32.load (call $cgOperation (local.get $fill))))
+            (if (i32.and
+                  (i32.and (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_FILL))
+                    (i32.eq (i32.load offset=4 (call $cgOperation (local.get $fill))) (i32.const -1)))
+                  (i32.eqz (i32.load offset=8 (call $cgOperation (local.get $fill)))))
+              (then
+                (f32.store offset=8 (call $cgOperation (local.get $outerOffset))
+                  (f32.mul (f32.load offset=8 (call $cgOperation (local.get $outerOffset)))
+                    (f32.load offset=64 (call $cgOperation (local.get $fill)))))
+                (i32.store (call $cgOperation (local.get $fill))
+                  (i32.or (global.get $CG_OP_NOP) (i32.and (local.get $operation) (i32.const 0xFFFFFF00))))
+                (i32.store (call $cgOperation (local.get $pushOffset))
+                  (i32.or (global.get $CG_OP_NOP) (i32.shl (global.get $CG_GROUP_SIZE) (i32.const 8))))
+                (return)))))))
+    ;; Any other Porter-Duff mode composites the source group with its
+    ;; operator (CMD_PUSH_OPACITY_OFFSET_COMPOSITE).
+    (local.set $operator (call $cgCompositeOperator (local.get $mode)))
+    (if (i32.ge_s (local.get $operator) (i32.const 0))
+      (then
+        (i32.store offset=12 (call $cgOperation (local.get $pushOffset)) (local.get $operator))
+        (call $cgRecordPopGroup)
+        (return)))
+    (call $colorGlyphFail (i32.add (global.get $COLOR_GLYPH_OP_COMPOSITE) (local.get $mode))))
+  (func $cgRecordPopGroup
+    (i32.store (call $cgOperation (call $cgReserve (i32.const 4)))
+      (i32.or (global.get $CG_OP_POP_GROUP) (i32.shl (i32.const 4) (i32.const 8)))))
+
+  ;; ---- Stop sets ----
+  ;; The offset from GRADIENT_STOP_POOL_BASE of $count stops (program stop
+  ;; layout at $stops), the text color substituted when $textColor is not
+  ;; 0. Equal sets share one copy.
+  (func $cgStopsIntern (param $stops i32) (param $count i32) (param $textColor i32) (result i32)
+    (local $scratch i32) (local $index i32) (local $source i32) (local $target i32) (local $bytes i32)
+    (local $hash i32) (local $slot i32) (local $entry i32) (local $word i32) (local $old i32)
+    (local $oldCapacity i32) (local $scan i32) (local $place i32) (local $address i32)
+    (local.set $bytes (i32.mul (local.get $count) (global.get $GRADIENT_STOP_ENTRY_SIZE)))
+    (if (i32.eqz (global.get $cgStopScratch))
+      (then (global.set $cgStopScratch (call $cgAllocate (i32.mul (i32.const 256) (global.get $GRADIENT_STOP_ENTRY_SIZE))))))
+    (local.set $scratch (global.get $cgStopScratch))
+    (block $built (loop $build
+      (br_if $built (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $source (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $CG_STOP_SIZE))))
+      (local.set $target (i32.add (local.get $scratch) (i32.mul (local.get $index) (global.get $GRADIENT_STOP_ENTRY_SIZE))))
+      (f32.store (local.get $target) (f32.load (local.get $source)))
+      (if (i32.and (i32.ne (local.get $textColor) (i32.const 0)) (i32.ne (i32.load offset=4 (local.get $source)) (i32.const 0)))
+        (then
+          (f32.store offset=4 (local.get $target) (f32.load (local.get $textColor)))
+          (f32.store offset=8 (local.get $target) (f32.load offset=4 (local.get $textColor)))
+          (f32.store offset=12 (local.get $target) (f32.load offset=8 (local.get $textColor)))
+          (f32.store offset=16 (local.get $target)
+            (f32.mul (f32.load offset=12 (local.get $textColor)) (f32.load offset=20 (local.get $source)))))
+        (else (memory.copy (i32.add (local.get $target) (i32.const 4)) (i32.add (local.get $source) (i32.const 8)) (i32.const 16))))
+      (i32.store offset=20 (local.get $target) (i32.const 0))
+      (f32.store (i32.add (local.get $target) (global.get $GRADIENT_STOP_OFFSET_LENGTH)) (f32.const 0))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $build)))
+    (local.set $hash (i32.mul (i32.xor (i32.const 0x811c9dc5) (local.get $count)) (i32.const 16777619)))
+    (local.set $index (i32.const 0))
+    (block $hashed (loop $words
+      (br_if $hashed (i32.ge_u (local.get $index) (local.get $bytes)))
+      (local.set $hash (i32.mul (i32.xor (local.get $hash) (i32.load (i32.add (local.get $scratch) (local.get $index))))
+        (i32.const 16777619)))
+      (local.set $index (i32.add (local.get $index) (i32.const 4)))
+      (br $words)))
+    (if (i32.eqz (local.get $hash)) (then (local.set $hash (i32.const 1))))
+    (if (global.get $cgStopTableCapacity)
+      (then
+        (local.set $slot (i32.and (local.get $hash) (i32.sub (global.get $cgStopTableCapacity) (i32.const 1))))
+        (block $absent (loop $probe
+          (local.set $entry (i32.add (global.get $cgStopTable) (i32.shl (local.get $slot) (i32.const 4))))
+          (br_if $absent (i32.eqz (i32.load offset=12 (local.get $entry))))
+          (if (i32.and (i32.eq (i32.load (local.get $entry)) (local.get $hash))
+                (i32.eq (i32.load offset=8 (local.get $entry)) (local.get $count)))
+            (then
+              (local.set $address (i32.add (global.get $GRADIENT_STOP_POOL_BASE) (i32.load offset=4 (local.get $entry))))
+              (local.set $index (i32.const 0))
+              (block $differs (loop $compare
+                (if (i32.ge_u (local.get $index) (local.get $bytes))
+                  (then (return (i32.load offset=4 (local.get $entry)))))
+                (br_if $differs (i32.ne (i32.load (i32.add (local.get $address) (local.get $index)))
+                  (i32.load (i32.add (local.get $scratch) (local.get $index)))))
+                (local.set $index (i32.add (local.get $index) (i32.const 4)))
+                (br $compare)))))
+          (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (i32.sub (global.get $cgStopTableCapacity) (i32.const 1))))
+          (br $probe)))))
+    ;; A new set: copy into the current chunk, then index it.
+    (if (i32.or (i32.eqz (global.get $cgStopChunk))
+          (i32.gt_u (i32.add (global.get $cgStopChunkUsed) (local.get $bytes)) (global.get $CG_STOP_CHUNK_SIZE)))
+      (then
+        (global.set $cgStopChunk (call $cgAllocate (global.get $CG_STOP_CHUNK_SIZE)))
+        (global.set $cgStopChunkUsed (i32.const 0))))
+    (local.set $address (i32.add (global.get $cgStopChunk) (global.get $cgStopChunkUsed)))
+    (memory.copy (local.get $address) (local.get $scratch) (local.get $bytes))
+    (global.set $cgStopChunkUsed (i32.add (global.get $cgStopChunkUsed) (local.get $bytes)))
+    (if (i32.ge_u (i32.shl (i32.add (global.get $cgStopTableCount) (i32.const 1)) (i32.const 1)) (global.get $cgStopTableCapacity))
+      (then
+        (local.set $old (global.get $cgStopTable))
+        (local.set $oldCapacity (global.get $cgStopTableCapacity))
+        (global.set $cgStopTableCapacity (select (i32.shl (global.get $cgStopTableCapacity) (i32.const 1))
+          (i32.const 256) (global.get $cgStopTableCapacity)))
+        (global.set $cgStopTable (call $cgAllocate (i32.shl (global.get $cgStopTableCapacity) (i32.const 4))))
+        (memory.fill (global.get $cgStopTable) (i32.const 0) (i32.shl (global.get $cgStopTableCapacity) (i32.const 4)))
+        (block $rehashed (loop $rehash
+          (br_if $rehashed (i32.ge_u (local.get $scan) (local.get $oldCapacity)))
+          (local.set $entry (i32.add (local.get $old) (i32.shl (local.get $scan) (i32.const 4))))
+          (if (i32.load offset=12 (local.get $entry))
+            (then
+              (local.set $place (i32.and (i32.load (local.get $entry)) (i32.sub (global.get $cgStopTableCapacity) (i32.const 1))))
+              (block $free (loop $find
+                (br_if $free (i32.eqz (i32.load offset=12 (i32.add (global.get $cgStopTable) (i32.shl (local.get $place) (i32.const 4))))))
+                (local.set $place (i32.and (i32.add (local.get $place) (i32.const 1)) (i32.sub (global.get $cgStopTableCapacity) (i32.const 1))))
+                (br $find)))
+              (memory.copy (i32.add (global.get $cgStopTable) (i32.shl (local.get $place) (i32.const 4))) (local.get $entry) (i32.const 16))))
+          (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+          (br $rehash)))
+        (if (local.get $old) (then (call $hb_free (local.get $old))))))
+    (local.set $slot (i32.and (local.get $hash) (i32.sub (global.get $cgStopTableCapacity) (i32.const 1))))
+    (block $free (loop $find
+      (local.set $entry (i32.add (global.get $cgStopTable) (i32.shl (local.get $slot) (i32.const 4))))
+      (br_if $free (i32.eqz (i32.load offset=12 (local.get $entry))))
+      (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (i32.sub (global.get $cgStopTableCapacity) (i32.const 1))))
+      (br $find)))
+    (i32.store (local.get $entry) (local.get $hash))
+    (i32.store offset=4 (local.get $entry) (i32.sub (local.get $address) (global.get $GRADIENT_STOP_POOL_BASE)))
+    (i32.store offset=8 (local.get $entry) (local.get $count))
+    (i32.store offset=12 (local.get $entry) (i32.const 1))
+    (global.set $cgStopTableCount (i32.add (global.get $cgStopTableCount) (i32.const 1)))
+    (i32.sub (local.get $address) (global.get $GRADIENT_STOP_POOL_BASE)))
+
+  ;; Records the program of ($font, $glyph): hb_font_paint_glyph with
+  ;; palette 0 and an opaque black foreground, so a text-color alpha is the
+  ;; foreground's alpha. Returns a copy of the program that never moves:
+  ;; +0 byte length of the operations, +4 the text color flag, +8 operations.
+  (func $cgRecord (param $fontIndex i32) (param $font i32) (param $glyph i32) (result i32)
+    (local $program i32) (local $cursor i32) (local $operation i32)
+    (global.set $cgRecFont (local.get $font))
+    (global.set $cgRecFontIndex (local.get $fontIndex))
+    (global.set $cgRecGlyph (local.get $glyph))
+    (global.set $cgRecUsesTextColor (i32.const 0))
+    (global.set $cgProgramLength (i32.const 0))
+    (global.set $cgClipDepth (i32.const 0))
+    (global.set $cgGroupDepth (i32.const 0))
+    (global.set $cgXformDepth (i32.const 1))
+    (call $cgAffineSet (call $cgCurrentTransform) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 0))
+    (call $hb_font_paint_glyph (local.get $font) (local.get $glyph) (global.get $colorPaintFunctions)
+      (i32.const 0) (i32.const 0) (i32.const 0x000000FF))
+    (if (i32.or (i32.or (i32.ne (global.get $cgXformDepth) (i32.const 1)) (global.get $cgClipDepth)) (global.get $cgGroupDepth))
+      (then (call $colorGlyphFail (global.get $COLOR_GLYPH_OP_GROUPS))))
+    ;; A fill without a clip glyph has a command only as the backdrop of a
+    ;; SRC_IN composite (removed by $cgPopGroup).
+    (block $checked (loop $check
+      (br_if $checked (i32.ge_u (local.get $cursor) (global.get $cgProgramLength)))
+      (local.set $operation (i32.load (call $cgOperation (local.get $cursor))))
+      (if (i32.and (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_FILL))
+            (i32.eq (i32.load offset=4 (call $cgOperation (local.get $cursor))) (i32.const -1)))
+        (then (call $colorGlyphFail
+          (select (global.get $COLOR_GLYPH_OP_LINEAR_GRADIENT) (global.get $COLOR_GLYPH_OP_COLOR)
+            (i32.and (i32.load offset=8 (call $cgOperation (local.get $cursor))) (i32.const 2))))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.shr_u (local.get $operation) (i32.const 8))))
+      (br $check)))
+    (local.set $program (call $cgAllocate (i32.add (global.get $cgProgramLength) (i32.const 8))))
+    (i32.store (local.get $program) (global.get $cgProgramLength))
+    (i32.store offset=4 (local.get $program) (global.get $cgRecUsesTextColor))
+    (memory.copy (i32.add (local.get $program) (i32.const 8)) (global.get $cgProgram) (global.get $cgProgramLength))
+    (local.get $program))
+
+  ;; Whether font $fontIndex has color tables (COLR, or CBLC with CBDT),
+  ;; cached for its hb_font.
+  (func $colorGlyphFontHasColor (param $fontIndex i32) (result i32)
+    (local $font i32) (local $state i32) (local $face i32) (local $has i32)
+    (if (i32.eqz (global.get $colorPaintFunctions)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $fontIndex) (global.get $fontTableCount)) (then (return (i32.const 0))))
+    (local.set $font (i32.load (i32.add (global.get $FONT_TABLE_BASE)
+      (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE)))))
+    (local.set $state (i32.add (global.get $cgFontStates) (i32.shl (local.get $fontIndex) (i32.const 3))))
+    (if (i32.eq (i32.load (local.get $state)) (local.get $font))
+      (then (return (i32.eq (i32.load offset=4 (local.get $state)) (i32.const 2)))))
+    (local.set $face (call $hb_font_get_face (local.get $font)))
+    (local.set $has (i32.or (i32.or (call $hb_ot_color_has_paint (local.get $face)) (call $hb_ot_color_has_layers (local.get $face)))
+      (i32.ne (call $cbStrikeCount (call $cbFont (local.get $fontIndex))) (i32.const 0))))
+    (i32.store (local.get $state) (local.get $font))
+    (i32.store offset=4 (local.get $state) (select (i32.const 2) (i32.const 1) (local.get $has)))
+    (local.get $has))
+
+  ;; The program of glyph $glyph of font $fontIndex, or 0 for a glyph
+  ;; without color data (painted by CMD_TEXT). COLRv1, then COLRv0 layers,
+  ;; then a bitmap (decision 4).
+  (func $colorGlyphProgram (param $fontIndex i32) (param $glyph i32) (result i32)
+    (local $font i32) (local $face i32) (local $key i32) (local $index i32) (local $entry i32)
+    (local $program i32) (local $old i32) (local $oldCapacity i32) (local $scan i32) (local $target i32)
+    (local $countPointer i32)
+    (local.set $font (i32.load (i32.add (global.get $FONT_TABLE_BASE)
+      (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE)))))
+    (local.set $key (i32.or (i32.shl (local.get $fontIndex) (i32.const 16)) (local.get $glyph)))
+    (if (global.get $cgGlyphCapacity)
+      (then
+        (local.set $index (i32.and (call $cgHash (local.get $font) (local.get $key)) (i32.sub (global.get $cgGlyphCapacity) (i32.const 1))))
+        (block $absent (loop $probe
+          (local.set $entry (i32.add (global.get $cgGlyphTable) (i32.shl (local.get $index) (i32.const 4))))
+          (br_if $absent (i32.eqz (i32.load offset=12 (local.get $entry))))
+          (if (i32.and (i32.eq (i32.load (local.get $entry)) (local.get $font)) (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $key)))
+            (then (return (i32.load offset=8 (local.get $entry)))))
+          (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (i32.sub (global.get $cgGlyphCapacity) (i32.const 1))))
+          (br $probe)))))
+    (local.set $face (call $hb_font_get_face (local.get $font)))
+    (local.set $countPointer (call $cgTemporary (i32.const 5)))
+    (i32.store (local.get $countPointer) (i32.const 0))
+    (if (i32.or (call $hb_ot_color_glyph_has_paint (local.get $face) (local.get $glyph))
+          (i32.ne (call $hb_ot_color_glyph_get_layers (local.get $face) (local.get $glyph) (i32.const 0) (local.get $countPointer) (i32.const 0))
+            (i32.const 0)))
+      (then (local.set $program (call $cgRecord (local.get $fontIndex) (local.get $font) (local.get $glyph))))
+      (else
+        (if (call $cbHasGlyph (local.get $fontIndex) (local.get $glyph))
+          (then (local.set $program (call $cgRecordBitmap (local.get $glyph)))))))
+    (if (i32.ge_u (i32.shl (i32.add (global.get $cgGlyphCount) (i32.const 1)) (i32.const 1)) (global.get $cgGlyphCapacity))
+      (then
+        (local.set $old (global.get $cgGlyphTable))
+        (local.set $oldCapacity (global.get $cgGlyphCapacity))
+        (global.set $cgGlyphCapacity (select (i32.shl (global.get $cgGlyphCapacity) (i32.const 1)) (i32.const 256) (global.get $cgGlyphCapacity)))
+        (global.set $cgGlyphTable (call $cgAllocate (i32.shl (global.get $cgGlyphCapacity) (i32.const 4))))
+        (memory.fill (global.get $cgGlyphTable) (i32.const 0) (i32.shl (global.get $cgGlyphCapacity) (i32.const 4)))
+        (block $rehashed (loop $rehash
+          (br_if $rehashed (i32.ge_u (local.get $scan) (local.get $oldCapacity)))
+          (local.set $entry (i32.add (local.get $old) (i32.shl (local.get $scan) (i32.const 4))))
+          (if (i32.load offset=12 (local.get $entry))
+            (then
+              (local.set $index (i32.and (call $cgHash (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+                (i32.sub (global.get $cgGlyphCapacity) (i32.const 1))))
+              (block $free (loop $find
+                (local.set $target (i32.add (global.get $cgGlyphTable) (i32.shl (local.get $index) (i32.const 4))))
+                (br_if $free (i32.eqz (i32.load offset=12 (local.get $target))))
+                (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (i32.sub (global.get $cgGlyphCapacity) (i32.const 1))))
+                (br $find)))
+              (memory.copy (local.get $target) (local.get $entry) (i32.const 16))))
+          (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+          (br $rehash)))
+        (if (local.get $old) (then (call $hb_free (local.get $old))))))
+    (local.set $index (i32.and (call $cgHash (local.get $font) (local.get $key)) (i32.sub (global.get $cgGlyphCapacity) (i32.const 1))))
+    (block $free (loop $find
+      (local.set $entry (i32.add (global.get $cgGlyphTable) (i32.shl (local.get $index) (i32.const 4))))
+      (br_if $free (i32.eqz (i32.load offset=12 (local.get $entry))))
+      (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (i32.sub (global.get $cgGlyphCapacity) (i32.const 1))))
+      (br $find)))
+    (i32.store (local.get $entry) (local.get $font))
+    (i32.store offset=4 (local.get $entry) (local.get $key))
+    (i32.store offset=8 (local.get $entry) (local.get $program))
+    (i32.store offset=12 (local.get $entry) (i32.const 1))
+    (global.set $cgGlyphCount (i32.add (global.get $cgGlyphCount) (i32.const 1)))
+    (local.get $program))
+
+  ;; ---- Bitmap glyphs (CBLC/CBDT, sbix) ----
+  ;; A glyph without COLR data that a CBDT or sbix strike holds as a PNG
+  ;; paints as one CMD_IMAGE (CMD_IMAGE_FLAG_GLYPH_BITMAP) whose index names
+  ;; a bitmap slot (font, glyph, CSS font size). The strike depends on the
+  ;; device pixel size, which only the raster side knows, so the host
+  ;; chooses it through color_glyph_bitmap_select at the target's device
+  ;; scale (the strike chooser below: the smallest strike at least as large
+  ;; as the requested size, else the largest, as Skia's FreeType backend
+  ;; picks one), decodes its PNG and gives the raster plan the image box
+  ;; from the strike metrics. A face with CBDT strikes uses them, else its
+  ;; sbix strikes. Tables are read in place, big-endian, every offset
+  ;; checked against the table length; a truncated record is no bitmap.
+  (global $COLOR_GLYPH_IMAGE_INDEX_BASE i32 (i32.const 0x8000))
+  ;; Bitmap slots end where the color glyph cache's begin.
+  (global $COLOR_GLYPH_IMAGE_CAPACITY i32 (i32.const 0x4000))
+  (global $COLOR_GLYPH_IMAGE_RESOURCE_COUNT i32 (i32.const 3))
+  (global $CG_OP_BITMAP i32 (i32.const 8))
+  ;; Trap site 15 with $trapLimit = 356 + format: a CBDT image format other
+  ;; than PNG (17, 18, 19); 400: an sbix graphic type other than 'png ' and
+  ;; 'dupe'.
+  (global $COLOR_GLYPH_OP_BITMAP_FORMAT i32 (i32.const 356))
+  (global $COLOR_GLYPH_OP_SBIX_TYPE i32 (i32.const 400))
+  ;; Per font index (FONT_TABLE_MAX_ENTRIES entries of 64 B): hb_font, CBLC
+  ;; blob, data, length, CBDT blob, data, length, CBDT strike count (0:
+  ;; none), sbix blob, data, length, sbix strike count, units per em.
+  (global $cbFonts (mut i32) (i32.const 0))
+  ;; Bitmap slots (16 B: hb_font, font index << 16 | glyph, font size f32)
+  ;; and their open-addressing index (8 B: hash, slot + 1).
+  (global $cbSlots (mut i32) (i32.const 0))
+  (global $cbSlotCount (mut i32) (i32.const 0))
+  (global $cbSlotCapacity (mut i32) (i32.const 0))
+  (global $cbSlotTable (mut i32) (i32.const 0))
+  (global $cbSlotTableCapacity (mut i32) (i32.const 0))
+  ;; The located image: PNG bytes and metrics in strike pixels.
+  (global $cbPng (mut i32) (i32.const 0))
+  (global $cbPngLength (mut i32) (i32.const 0))
+  (global $cbBearingX (mut i32) (i32.const 0))
+  (global $cbBearingY (mut i32) (i32.const 0))
+  (global $cbWidth (mut i32) (i32.const 0))
+  (global $cbHeight (mut i32) (i32.const 0))
+  (global $cbStrike (mut i32) (i32.const 0))
+  (global $cbPpem (mut i32) (i32.const 0))
+  ;; 1 when the located image is an sbix one (drawn at a whole device
+  ;; pixel), 0 for CBDT (Skia's quarter-pixel x).
+  (global $cbWholePixel (mut i32) (i32.const 0))
+
+  (func $cbU16 (param $pointer i32) (result i32)
+    (i32.or (i32.shl (i32.load8_u (local.get $pointer)) (i32.const 8)) (i32.load8_u offset=1 (local.get $pointer))))
+  (func $cbU32 (param $pointer i32) (result i32)
+    (i32.or (i32.shl (call $cbU16 (local.get $pointer)) (i32.const 16)) (call $cbU16 (i32.add (local.get $pointer) (i32.const 2)))))
+  ;; Whether [$offset, $offset + $bytes) lies inside a table of $length.
+  (func $cbInside (param $offset i32) (param $bytes i32) (param $length i32) (result i32)
+    (i32.and (i32.le_u (local.get $offset) (local.get $length))
+      (i32.le_u (local.get $bytes) (i32.sub (local.get $length) (local.get $offset)))))
+
+  ;; The CBLC/CBDT state of font $fontIndex, read again when its hb_font
+  ;; changes.
+  (func $cbFont (param $fontIndex i32) (result i32)
+    (local $font i32) (local $entry i32) (local $face i32) (local $lengthPointer i32) (local $count i32)
+    (local.set $font (i32.load (i32.add (global.get $FONT_TABLE_BASE)
+      (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE)))))
+    (local.set $entry (i32.add (global.get $cbFonts) (i32.shl (local.get $fontIndex) (i32.const 6))))
+    (if (i32.eq (i32.load (local.get $entry)) (local.get $font)) (then (return (local.get $entry))))
+    (if (i32.load offset=4 (local.get $entry)) (then (call $hb_blob_destroy (i32.load offset=4 (local.get $entry)))))
+    (if (i32.load offset=16 (local.get $entry)) (then (call $hb_blob_destroy (i32.load offset=16 (local.get $entry)))))
+    (if (i32.load offset=32 (local.get $entry)) (then (call $hb_blob_destroy (i32.load offset=32 (local.get $entry)))))
+    (memory.fill (local.get $entry) (i32.const 0) (i32.const 64))
+    (i32.store (local.get $entry) (local.get $font))
+    (local.set $face (call $hb_font_get_face (local.get $font)))
+    (local.set $lengthPointer (call $cgTemporary (i32.const 5)))
+    ;; HB_TAG('C','B','L','C') and HB_TAG('C','B','D','T').
+    (i32.store offset=4 (local.get $entry) (call $hb_face_reference_table (local.get $face) (i32.const 0x43424C43)))
+    (i32.store (local.get $lengthPointer) (i32.const 0))
+    (i32.store offset=8 (local.get $entry) (call $hb_blob_get_data (i32.load offset=4 (local.get $entry)) (local.get $lengthPointer)))
+    (i32.store offset=12 (local.get $entry) (i32.load (local.get $lengthPointer)))
+    (i32.store offset=16 (local.get $entry) (call $hb_face_reference_table (local.get $face) (i32.const 0x43424454)))
+    (i32.store (local.get $lengthPointer) (i32.const 0))
+    (i32.store offset=20 (local.get $entry) (call $hb_blob_get_data (i32.load offset=16 (local.get $entry)) (local.get $lengthPointer)))
+    (i32.store offset=24 (local.get $entry) (i32.load (local.get $lengthPointer)))
+    ;; CBLC version 3 with its size records inside the table, and a CBDT.
+    (if (i32.and (i32.and (i32.ge_u (i32.load offset=12 (local.get $entry)) (i32.const 8))
+          (i32.ge_u (i32.load offset=24 (local.get $entry)) (i32.const 4)))
+          (i32.eq (call $cbU16 (i32.load offset=8 (local.get $entry))) (i32.const 3)))
+      (then
+        (local.set $count (call $cbU32 (i32.add (i32.load offset=8 (local.get $entry)) (i32.const 4))))
+        (if (i32.and (i32.lt_u (local.get $count) (i32.const 0x10000))
+              (call $cbInside (i32.const 8) (i32.mul (local.get $count) (i32.const 48)) (i32.load offset=12 (local.get $entry))))
+          (then (i32.store offset=28 (local.get $entry) (local.get $count))))))
+    ;; HB_TAG('s','b','i','x'): version 1, flags, strike count, offsets.
+    (i32.store offset=32 (local.get $entry) (call $hb_face_reference_table (local.get $face) (i32.const 0x73626978)))
+    (i32.store (local.get $lengthPointer) (i32.const 0))
+    (i32.store offset=36 (local.get $entry) (call $hb_blob_get_data (i32.load offset=32 (local.get $entry)) (local.get $lengthPointer)))
+    (i32.store offset=40 (local.get $entry) (i32.load (local.get $lengthPointer)))
+    (if (i32.and (i32.ge_u (i32.load offset=40 (local.get $entry)) (i32.const 8))
+          (i32.eq (call $cbU16 (i32.load offset=36 (local.get $entry))) (i32.const 1)))
+      (then
+        (local.set $count (call $cbU32 (i32.add (i32.load offset=36 (local.get $entry)) (i32.const 4))))
+        (if (i32.and (i32.lt_u (local.get $count) (i32.const 0x10000))
+              (call $cbInside (i32.const 8) (i32.shl (local.get $count) (i32.const 2)) (i32.load offset=40 (local.get $entry))))
+          (then (i32.store offset=44 (local.get $entry) (local.get $count))))))
+    (i32.store offset=48 (local.get $entry) (call $hb_face_get_upem (local.get $face)))
+    (local.get $entry))
+
+  ;; The strikes of the table a face's bitmaps come from: CBDT, else sbix.
+  (func $cbStrikeCount (param $entry i32) (result i32)
+    (select (i32.load offset=28 (local.get $entry)) (i32.load offset=44 (local.get $entry))
+      (i32.ne (i32.load offset=28 (local.get $entry)) (i32.const 0))))
+  ;; The ppem of strike $strike: CBLC ppemY, or the sbix strike's ppem (0
+  ;; for a strike outside its table).
+  (func $cbStrikePpem (param $entry i32) (param $strike i32) (result i32)
+    (local $offset i32)
+    (if (i32.load offset=28 (local.get $entry))
+      (then (return (i32.load8_u (i32.add (i32.load offset=8 (local.get $entry))
+        (i32.add (i32.const 53) (i32.mul (local.get $strike) (i32.const 48))))))))
+    (local.set $offset (call $cbU32 (i32.add (i32.load offset=36 (local.get $entry))
+      (i32.add (i32.const 8) (i32.shl (local.get $strike) (i32.const 2))))))
+    (if (i32.eqz (call $cbInside (local.get $offset) (i32.const 4) (i32.load offset=40 (local.get $entry))))
+      (then (return (i32.const 0))))
+    (call $cbU16 (i32.add (i32.load offset=36 (local.get $entry)) (local.get $offset))))
+
+  ;; The strike for a requested size in device pixels: the smallest one at
+  ;; least as large (ppemY), else the largest. -1 without strikes.
+  (func $cbChooseStrike (param $entry i32) (param $requested f32) (result i32)
+    (local $count i32) (local $index i32) (local $ppem i32) (local $above i32) (local $abovePpem i32)
+    (local $largest i32) (local $largestPpem i32)
+    (local.set $count (call $cbStrikeCount (local.get $entry)))
+    (local.set $above (i32.const -1))
+    (local.set $largest (i32.const -1))
+    (block $done (loop $strikes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $ppem (call $cbStrikePpem (local.get $entry) (local.get $index)))
+      (if (i32.and (f32.ge (f32.convert_i32_u (local.get $ppem)) (local.get $requested))
+            (i32.or (i32.lt_s (local.get $above) (i32.const 0)) (i32.lt_u (local.get $ppem) (local.get $abovePpem))))
+        (then (local.set $above (local.get $index)) (local.set $abovePpem (local.get $ppem))))
+      (if (i32.or (i32.lt_s (local.get $largest) (i32.const 0)) (i32.gt_u (local.get $ppem) (local.get $largestPpem)))
+        (then (local.set $largest (local.get $index)) (local.set $largestPpem (local.get $ppem))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $strikes)))
+    (select (local.get $above) (local.get $largest) (i32.ge_s (local.get $above) (i32.const 0))))
+
+  ;; Locates glyph $glyph in strike $strike: 1 with $cbPng, $cbPngLength
+  ;; and the metrics set, 0 when the strike has no image for it. An image
+  ;; format other than PNG (17, 18, 19) has no command (trap site 15).
+  (func $cbLocate (param $entry i32) (param $strike i32) (param $glyph i32) (result i32)
+    (local $cblc i32) (local $cblcLength i32) (local $cbdtLength i32) (local $size i32)
+    (local $arrayOffset i32) (local $count i32) (local $index i32) (local $record i32)
+    (local $first i32) (local $last i32) (local $sub i32) (local $indexFormat i32) (local $imageFormat i32)
+    (local $imageOffset i32) (local $start i32) (local $end i32) (local $metrics i32) (local $data i32)
+    (local $glyphs i32) (local $item i32) (local $imageSize i32) (local $pngOffset i32)
+    (if (i32.eqz (i32.load offset=28 (local.get $entry)))
+      (then (return (call $cbLocateSbix (local.get $entry) (local.get $strike) (local.get $glyph) (i32.const 1)))))
+    (if (i32.ge_u (local.get $strike) (i32.load offset=28 (local.get $entry))) (then (return (i32.const 0))))
+    (local.set $cblc (i32.load offset=8 (local.get $entry)))
+    (local.set $cblcLength (i32.load offset=12 (local.get $entry)))
+    (local.set $cbdtLength (i32.load offset=24 (local.get $entry)))
+    (local.set $size (i32.add (local.get $cblc) (i32.add (i32.const 8) (i32.mul (local.get $strike) (i32.const 48)))))
+    (local.set $arrayOffset (call $cbU32 (local.get $size)))
+    (local.set $count (call $cbU32 (i32.add (local.get $size) (i32.const 8))))
+    (if (i32.or (i32.ge_u (local.get $count) (i32.const 0x10000))
+          (i32.eqz (call $cbInside (local.get $arrayOffset) (i32.shl (local.get $count) (i32.const 3)) (local.get $cblcLength))))
+      (then (return (i32.const 0))))
+    (local.set $start (i32.const -1))
+    (block $found (loop $subtables
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (i32.add (local.get $cblc) (i32.add (local.get $arrayOffset) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $first (call $cbU16 (local.get $record)))
+      (local.set $last (call $cbU16 (i32.add (local.get $record) (i32.const 2))))
+      (if (i32.and (i32.ge_u (local.get $glyph) (local.get $first)) (i32.le_u (local.get $glyph) (local.get $last)))
+        (then
+          (local.set $sub (i32.add (local.get $arrayOffset) (call $cbU32 (i32.add (local.get $record) (i32.const 4)))))
+          (if (i32.or (i32.lt_u (local.get $sub) (local.get $arrayOffset))
+                (i32.eqz (call $cbInside (local.get $sub) (i32.const 8) (local.get $cblcLength))))
+            (then (return (i32.const 0))))
+          (local.set $sub (i32.add (local.get $cblc) (local.get $sub)))
+          (local.set $indexFormat (call $cbU16 (local.get $sub)))
+          (local.set $imageFormat (call $cbU16 (i32.add (local.get $sub) (i32.const 2))))
+          (local.set $imageOffset (call $cbU32 (i32.add (local.get $sub) (i32.const 4))))
+          (local.set $item (i32.sub (local.get $glyph) (local.get $first)))
+          ;; Offset arrays (formats 1 and 3) hold last - first + 2 entries.
+          (if (i32.eq (local.get $indexFormat) (i32.const 1))
+            (then
+              (if (i32.eqz (call $cbInside (i32.sub (local.get $sub) (local.get $cblc))
+                    (i32.add (i32.const 8) (i32.shl (i32.add (i32.sub (local.get $last) (local.get $first)) (i32.const 2)) (i32.const 2)))
+                    (local.get $cblcLength)))
+                (then (return (i32.const 0))))
+              (local.set $start (call $cbU32 (i32.add (local.get $sub) (i32.add (i32.const 8) (i32.shl (local.get $item) (i32.const 2))))))
+              (local.set $end (call $cbU32 (i32.add (local.get $sub) (i32.add (i32.const 12) (i32.shl (local.get $item) (i32.const 2))))))))
+          (if (i32.eq (local.get $indexFormat) (i32.const 3))
+            (then
+              (if (i32.eqz (call $cbInside (i32.sub (local.get $sub) (local.get $cblc))
+                    (i32.add (i32.const 8) (i32.shl (i32.add (i32.sub (local.get $last) (local.get $first)) (i32.const 2)) (i32.const 1)))
+                    (local.get $cblcLength)))
+                (then (return (i32.const 0))))
+              (local.set $start (call $cbU16 (i32.add (local.get $sub) (i32.add (i32.const 8) (i32.shl (local.get $item) (i32.const 1))))))
+              (local.set $end (call $cbU16 (i32.add (local.get $sub) (i32.add (i32.const 10) (i32.shl (local.get $item) (i32.const 1))))))))
+          ;; Constant image size and big metrics (formats 2 and 5).
+          (if (i32.or (i32.eq (local.get $indexFormat) (i32.const 2)) (i32.eq (local.get $indexFormat) (i32.const 5)))
+            (then
+              (if (i32.eqz (call $cbInside (i32.sub (local.get $sub) (local.get $cblc)) (i32.const 20) (local.get $cblcLength)))
+                (then (return (i32.const 0))))
+              (local.set $imageSize (call $cbU32 (i32.add (local.get $sub) (i32.const 8))))
+              (local.set $metrics (i32.add (local.get $sub) (i32.const 12)))))
+          (if (i32.eq (local.get $indexFormat) (i32.const 2))
+            (then
+              (if (i32.and (i32.ne (local.get $imageSize) (i32.const 0))
+                    (i32.lt_u (local.get $item) (i32.div_u (i32.const 0x7FFFFFFF) (local.get $imageSize))))
+                (then
+                  (local.set $start (i32.mul (local.get $item) (local.get $imageSize)))
+                  (local.set $end (i32.add (local.get $start) (local.get $imageSize)))))))
+          (if (i32.eq (local.get $indexFormat) (i32.const 4))
+            (then
+              (if (i32.eqz (call $cbInside (i32.sub (local.get $sub) (local.get $cblc)) (i32.const 12) (local.get $cblcLength)))
+                (then (return (i32.const 0))))
+              (local.set $glyphs (call $cbU32 (i32.add (local.get $sub) (i32.const 8))))
+              (if (i32.or (i32.ge_u (local.get $glyphs) (i32.const 0x10000))
+                    (i32.eqz (call $cbInside (i32.sub (local.get $sub) (local.get $cblc))
+                      (i32.add (i32.const 16) (i32.shl (local.get $glyphs) (i32.const 2))) (local.get $cblcLength))))
+                (then (return (i32.const 0))))
+              (local.set $item (i32.const 0))
+              (block $pairsDone (loop $pairs
+                (br_if $pairsDone (i32.ge_u (local.get $item) (local.get $glyphs)))
+                (local.set $record (i32.add (local.get $sub) (i32.add (i32.const 12) (i32.shl (local.get $item) (i32.const 2)))))
+                (if (i32.eq (call $cbU16 (local.get $record)) (local.get $glyph))
+                  (then
+                    (local.set $start (call $cbU16 (i32.add (local.get $record) (i32.const 2))))
+                    (local.set $end (call $cbU16 (i32.add (local.get $record) (i32.const 6))))
+                    (br $pairsDone)))
+                (local.set $item (i32.add (local.get $item) (i32.const 1)))
+                (br $pairs)))))
+          (if (i32.eq (local.get $indexFormat) (i32.const 5))
+            (then
+              (if (i32.eqz (call $cbInside (i32.sub (local.get $sub) (local.get $cblc)) (i32.const 24) (local.get $cblcLength)))
+                (then (return (i32.const 0))))
+              (local.set $glyphs (call $cbU32 (i32.add (local.get $sub) (i32.const 20))))
+              (if (i32.or (i32.ge_u (local.get $glyphs) (i32.const 0x10000))
+                    (i32.eqz (call $cbInside (i32.sub (local.get $sub) (local.get $cblc))
+                      (i32.add (i32.const 24) (i32.shl (local.get $glyphs) (i32.const 1))) (local.get $cblcLength))))
+                (then (return (i32.const 0))))
+              (local.set $item (i32.const 0))
+              (block $idsDone (loop $ids
+                (br_if $idsDone (i32.ge_u (local.get $item) (local.get $glyphs)))
+                (if (i32.eq (call $cbU16 (i32.add (local.get $sub) (i32.add (i32.const 24) (i32.shl (local.get $item) (i32.const 1)))))
+                      (local.get $glyph))
+                  (then
+                    (if (i32.and (i32.ne (local.get $imageSize) (i32.const 0))
+                          (i32.lt_u (local.get $item) (i32.div_u (i32.const 0x7FFFFFFF) (local.get $imageSize))))
+                      (then
+                        (local.set $start (i32.mul (local.get $item) (local.get $imageSize)))
+                        (local.set $end (i32.add (local.get $start) (local.get $imageSize)))))
+                    (br $idsDone)))
+                (local.set $item (i32.add (local.get $item) (i32.const 1)))
+                (br $ids)))))
+          (br $found)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $subtables)))
+    (if (i32.lt_s (local.get $start) (i32.const 0)) (then (return (i32.const 0))))
+    ;; The glyph's record in CBDT.
+    (if (i32.or (i32.le_u (local.get $end) (local.get $start))
+          (i32.lt_u (i32.add (local.get $imageOffset) (local.get $start)) (local.get $imageOffset)))
+      (then (return (i32.const 0))))
+    (local.set $start (i32.add (local.get $imageOffset) (local.get $start)))
+    (local.set $end (i32.add (local.get $imageOffset) (local.get $end)))
+    (if (i32.or (i32.lt_u (local.get $end) (local.get $start))
+          (i32.eqz (call $cbInside (local.get $start) (i32.sub (local.get $end) (local.get $start)) (local.get $cbdtLength))))
+      (then (return (i32.const 0))))
+    (local.set $data (i32.add (i32.load offset=20 (local.get $entry)) (local.get $start)))
+    (if (i32.eq (local.get $imageFormat) (i32.const 17))
+      (then
+        ;; smallGlyphMetrics (height, width, bearingX, bearingY, advance).
+        (local.set $metrics (local.get $data))
+        (local.set $pngOffset (i32.const 9))
+        (if (i32.lt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 9)) (then (return (i32.const 0))))
+        (global.set $cbPngLength (call $cbU32 (i32.add (local.get $data) (i32.const 5))))))
+    (if (i32.eq (local.get $imageFormat) (i32.const 18))
+      (then
+        ;; bigGlyphMetrics: the horizontal half leads like small metrics.
+        (local.set $metrics (local.get $data))
+        (local.set $pngOffset (i32.const 12))
+        (if (i32.lt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 12)) (then (return (i32.const 0))))
+        (global.set $cbPngLength (call $cbU32 (i32.add (local.get $data) (i32.const 8))))))
+    (if (i32.eq (local.get $imageFormat) (i32.const 19))
+      (then
+        ;; Metrics in the index subtable (formats 2 and 5).
+        (if (i32.eqz (local.get $metrics)) (then (return (i32.const 0))))
+        (local.set $pngOffset (i32.const 4))
+        (if (i32.lt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 4)) (then (return (i32.const 0))))
+        (global.set $cbPngLength (call $cbU32 (local.get $data)))))
+    (if (i32.eqz (local.get $pngOffset))
+      (then
+        (global.set $trapSite (i32.const 15))
+        (global.set $trapValue (local.get $glyph))
+        (global.set $trapLimit (i32.add (global.get $COLOR_GLYPH_OP_BITMAP_FORMAT) (local.get $imageFormat)))
+        (unreachable)))
+    (if (i32.gt_u (global.get $cbPngLength)
+          (i32.sub (i32.sub (local.get $end) (local.get $start)) (local.get $pngOffset)))
+      (then (return (i32.const 0))))
+    (global.set $cbPng (i32.add (local.get $data) (local.get $pngOffset)))
+    (global.set $cbHeight (i32.load8_u (local.get $metrics)))
+    (global.set $cbWidth (i32.load8_u offset=1 (local.get $metrics)))
+    (global.set $cbBearingX (i32.load8_s offset=2 (local.get $metrics)))
+    (global.set $cbBearingY (i32.load8_s offset=3 (local.get $metrics)))
+    (global.set $cbStrike (local.get $strike))
+    (global.set $cbPpem (i32.load8_u offset=45 (local.get $size)))
+    (global.set $cbWholePixel (i32.const 0))
+    (i32.const 1))
+
+  ;; cbLocate for an sbix strike. A 'dupe' record names the glyph whose
+  ;; image it shares ($follow: whether one more may be followed). The
+  ;; image box comes from the PNG header, its origin from the record's
+  ;; origin offset; a glyph with an outline moves it by the outline box's
+  ;; lower left corner in strike pixels (FreeType, which Chrome renders
+  ;; sbix with: TT_Load_Glyph shifts bitmap_left and bitmap_top by the
+  ;; glyf bounding box, FT_MulDiv-rounded).
+  (func $cbLocateSbix (param $entry i32) (param $strike i32) (param $glyph i32) (param $follow i32) (result i32)
+    (local $sbix i32) (local $length i32) (local $strikeOffset i32) (local $record i32)
+    (local $start i32) (local $end i32) (local $data i32) (local $type i32) (local $png i32)
+    (local $ppem i32) (local $scale f64) (local $shiftX i32) (local $shiftY i32)
+    (if (i32.ge_u (local.get $strike) (i32.load offset=44 (local.get $entry))) (then (return (i32.const 0))))
+    (local.set $sbix (i32.load offset=36 (local.get $entry)))
+    (local.set $length (i32.load offset=40 (local.get $entry)))
+    (local.set $strikeOffset (call $cbU32 (i32.add (local.get $sbix) (i32.add (i32.const 8) (i32.shl (local.get $strike) (i32.const 2))))))
+    (if (i32.eqz (call $cbInside (local.get $strikeOffset) (i32.const 4) (local.get $length))) (then (return (i32.const 0))))
+    (local.set $ppem (call $cbU16 (i32.add (local.get $sbix) (local.get $strikeOffset))))
+    ;; glyphDataOffsets[glyph] and [glyph + 1], from the strike's start.
+    (local.set $record (i32.add (i32.add (local.get $strikeOffset) (i32.const 4)) (i32.shl (local.get $glyph) (i32.const 2))))
+    (if (i32.or (i32.lt_u (local.get $record) (local.get $strikeOffset))
+          (i32.eqz (call $cbInside (local.get $record) (i32.const 8) (local.get $length))))
+      (then (return (i32.const 0))))
+    (local.set $start (call $cbU32 (i32.add (local.get $sbix) (local.get $record))))
+    (local.set $end (call $cbU32 (i32.add (local.get $sbix) (i32.add (local.get $record) (i32.const 4)))))
+    (if (i32.or (i32.lt_u (local.get $end) (i32.add (local.get $start) (i32.const 8)))
+          (i32.lt_u (i32.add (local.get $start) (i32.const 8)) (local.get $start)))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.gt_u (local.get $start) (i32.sub (i32.const -1) (local.get $strikeOffset)))
+          (i32.gt_u (local.get $end) (i32.sub (i32.const -1) (local.get $strikeOffset))))
+      (then (return (i32.const 0))))
+    (local.set $start (i32.add (local.get $strikeOffset) (local.get $start)))
+    (local.set $end (i32.add (local.get $strikeOffset) (local.get $end)))
+    (if (i32.eqz (call $cbInside (local.get $start) (i32.sub (local.get $end) (local.get $start)) (local.get $length)))
+      (then (return (i32.const 0))))
+    (local.set $data (i32.add (local.get $sbix) (local.get $start)))
+    (local.set $type (call $cbU32 (i32.add (local.get $data) (i32.const 4))))
+    ;; 'dupe': the image of the glyph in the next two bytes.
+    (if (i32.eq (local.get $type) (i32.const 0x64757065))
+      (then
+        (if (i32.or (i32.eqz (local.get $follow)) (i32.lt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 10)))
+          (then (return (i32.const 0))))
+        (return (call $cbLocateSbix (local.get $entry) (local.get $strike)
+          (call $cbU16 (i32.add (local.get $data) (i32.const 8))) (i32.const 0)))))
+    ;; 'png ' with its IHDR chunk (width, height) leading.
+    (if (i32.ne (local.get $type) (i32.const 0x706E6720))
+      (then
+        (global.set $trapSite (i32.const 15))
+        (global.set $trapValue (local.get $glyph))
+        (global.set $trapLimit (global.get $COLOR_GLYPH_OP_SBIX_TYPE))
+        (unreachable)))
+    (local.set $png (i32.add (local.get $data) (i32.const 8)))
+    (if (i32.or (i32.lt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 32))
+          (i32.ne (call $cbU32 (i32.add (local.get $png) (i32.const 12))) (i32.const 0x49484452)))
+      (then (return (i32.const 0))))
+    (global.set $cbWidth (call $cbU32 (i32.add (local.get $png) (i32.const 16))))
+    (global.set $cbHeight (call $cbU32 (i32.add (local.get $png) (i32.const 20))))
+    (if (i32.or (i32.or (i32.eqz (local.get $ppem)) (i32.eqz (i32.load offset=48 (local.get $entry))))
+          (i32.or (i32.gt_u (global.get $cbWidth) (i32.const 0xFFFF)) (i32.gt_u (global.get $cbHeight) (i32.const 0xFFFF))))
+      (then (return (i32.const 0))))
+    (global.set $cgBoxEmpty (i32.const 1))
+    (call $hb_font_draw_glyph (i32.load (local.get $entry)) (local.get $glyph) (global.get $colorDrawFunctions) (i32.const 0))
+    (if (i32.eqz (global.get $cgBoxEmpty))
+      (then
+        (local.set $scale (f64.div (f64.convert_i32_u (local.get $ppem))
+          (f64.mul (f64.convert_i32_u (i32.load offset=48 (local.get $entry))) (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION)))))
+        (local.set $shiftX (i32.trunc_sat_f64_s (f64.nearest (f64.mul (global.get $cgBoxMinX) (local.get $scale)))))
+        (local.set $shiftY (i32.trunc_sat_f64_s (f64.nearest (f64.mul (global.get $cgBoxMinY) (local.get $scale)))))))
+    (global.set $cbPng (local.get $png))
+    (global.set $cbPngLength (i32.sub (i32.sub (local.get $end) (local.get $start)) (i32.const 8)))
+    (global.set $cbBearingX (i32.add (call $cbS16 (local.get $data)) (local.get $shiftX)))
+    (global.set $cbBearingY (i32.add (i32.add (call $cbS16 (i32.add (local.get $data) (i32.const 2))) (local.get $shiftY))
+      (global.get $cbHeight)))
+    (global.set $cbStrike (local.get $strike))
+    (global.set $cbPpem (local.get $ppem))
+    (global.set $cbWholePixel (i32.const 1))
+    (i32.const 1))
+  (func $cbS16 (param $pointer i32) (result i32)
+    (i32.shr_s (i32.shl (call $cbU16 (local.get $pointer)) (i32.const 16)) (i32.const 16)))
+
+  ;; Whether any strike of the font holds an image for $glyph.
+  (func $cbHasGlyph (param $fontIndex i32) (param $glyph i32) (result i32)
+    (local $entry i32) (local $strike i32)
+    (local.set $entry (call $cbFont (local.get $fontIndex)))
+    (block $none (loop $strikes
+      (br_if $none (i32.ge_u (local.get $strike) (call $cbStrikeCount (local.get $entry))))
+      (if (call $cbLocate (local.get $entry) (local.get $strike) (local.get $glyph)) (then (return (i32.const 1))))
+      (local.set $strike (i32.add (local.get $strike) (i32.const 1)))
+      (br $strikes)))
+    (i32.const 0))
+
+  ;; The bitmap slot of ($fontIndex, $glyph) at CSS font size $size.
+  (func $cbSlot (param $fontIndex i32) (param $glyph i32) (param $size f32) (result i32)
+    (local $font i32) (local $key i32) (local $hash i32) (local $index i32) (local $entry i32)
+    (local $slot i32) (local $old i32) (local $oldCapacity i32) (local $scan i32) (local $buffer i32)
+    (local.set $font (i32.load (i32.add (global.get $FONT_TABLE_BASE)
+      (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE)))))
+    (local.set $key (i32.or (i32.shl (local.get $fontIndex) (i32.const 16)) (local.get $glyph)))
+    (local.set $hash (call $cgHash (i32.xor (local.get $font) (i32.mul (i32.reinterpret_f32 (local.get $size)) (i32.const 0x9E3779B1)))
+      (local.get $key)))
+    (if (global.get $cbSlotTableCapacity)
+      (then
+        (local.set $index (i32.and (local.get $hash) (i32.sub (global.get $cbSlotTableCapacity) (i32.const 1))))
+        (block $absent (loop $probe
+          (local.set $entry (i32.add (global.get $cbSlotTable) (i32.shl (local.get $index) (i32.const 3))))
+          (br_if $absent (i32.eqz (i32.load offset=4 (local.get $entry))))
+          (local.set $slot (i32.add (global.get $cbSlots) (i32.shl (i32.sub (i32.load offset=4 (local.get $entry)) (i32.const 1)) (i32.const 4))))
+          (if (i32.and (i32.and (i32.eq (i32.load (local.get $slot)) (local.get $font))
+                (i32.eq (i32.load offset=4 (local.get $slot)) (local.get $key)))
+                (i32.eq (i32.load offset=8 (local.get $slot)) (i32.reinterpret_f32 (local.get $size))))
+            (then (return (i32.sub (i32.load offset=4 (local.get $entry)) (i32.const 1)))))
+          (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (i32.sub (global.get $cbSlotTableCapacity) (i32.const 1))))
+          (br $probe)))))
+    (if (i32.ge_u (global.get $cbSlotCount) (global.get $COLOR_GLYPH_IMAGE_CAPACITY))
+      (then
+        (global.set $trapSite (i32.const 18))
+        (global.set $trapValue (global.get $cbSlotCount))
+        (global.set $trapLimit (global.get $COLOR_GLYPH_IMAGE_CAPACITY))
+        (unreachable)))
+    (if (i32.ge_u (global.get $cbSlotCount) (global.get $cbSlotCapacity))
+      (then
+        (global.set $cbSlotCapacity (select (i32.shl (global.get $cbSlotCapacity) (i32.const 1)) (i32.const 64) (global.get $cbSlotCapacity)))
+        (local.set $buffer (call $cgAllocate (i32.shl (global.get $cbSlotCapacity) (i32.const 4))))
+        (if (global.get $cbSlots)
+          (then
+            (memory.copy (local.get $buffer) (global.get $cbSlots) (i32.shl (global.get $cbSlotCount) (i32.const 4)))
+            (call $hb_free (global.get $cbSlots))))
+        (global.set $cbSlots (local.get $buffer))))
+    (local.set $slot (i32.add (global.get $cbSlots) (i32.shl (global.get $cbSlotCount) (i32.const 4))))
+    (i32.store (local.get $slot) (local.get $font))
+    (i32.store offset=4 (local.get $slot) (local.get $key))
+    (f32.store offset=8 (local.get $slot) (local.get $size))
+    (i32.store offset=12 (local.get $slot) (local.get $hash))
+    (global.set $cbSlotCount (i32.add (global.get $cbSlotCount) (i32.const 1)))
+    ;; The index (8 B: hash, slot + 1) is rebuilt at half load.
+    (if (i32.ge_u (i32.shl (global.get $cbSlotCount) (i32.const 1)) (global.get $cbSlotTableCapacity))
+      (then
+        (if (global.get $cbSlotTable) (then (call $hb_free (global.get $cbSlotTable))))
+        (global.set $cbSlotTableCapacity (select (i32.shl (global.get $cbSlotTableCapacity) (i32.const 1)) (i32.const 256) (global.get $cbSlotTableCapacity)))
+        (global.set $cbSlotTable (call $cgAllocate (i32.shl (global.get $cbSlotTableCapacity) (i32.const 3))))
+        (memory.fill (global.get $cbSlotTable) (i32.const 0) (i32.shl (global.get $cbSlotTableCapacity) (i32.const 3)))
+        (local.set $scan (i32.const 0))
+        (block $rehashed (loop $rehash
+          (br_if $rehashed (i32.ge_u (local.get $scan) (global.get $cbSlotCount)))
+          (call $cbSlotIndex (local.get $scan))
+          (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+          (br $rehash))))
+      (else (call $cbSlotIndex (i32.sub (global.get $cbSlotCount) (i32.const 1)))))
+    (i32.sub (global.get $cbSlotCount) (i32.const 1)))
+  (func $cbSlotIndex (param $slot i32)
+    (local $index i32) (local $entry i32)
+    (local.set $index (i32.and (i32.load offset=12 (i32.add (global.get $cbSlots) (i32.shl (local.get $slot) (i32.const 4))))
+      (i32.sub (global.get $cbSlotTableCapacity) (i32.const 1))))
+    (block $free (loop $find
+      (local.set $entry (i32.add (global.get $cbSlotTable) (i32.shl (local.get $index) (i32.const 3))))
+      (br_if $free (i32.eqz (i32.load offset=4 (local.get $entry))))
+      (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (i32.sub (global.get $cbSlotTableCapacity) (i32.const 1))))
+      (br $find)))
+    (i32.store offset=4 (local.get $entry) (i32.add (local.get $slot) (i32.const 1))))
+
+  ;; Host side of a bitmap slot (scene-renderer.js): the strike for
+  ;; $requested device pixels and its image. 1 with the image published
+  ;; (color_glyph_bitmap_png_*, color_glyph_bitmap_metric), 0 when the
+  ;; slot's font changed or the chosen strike has no image for the glyph.
+  (func (export "color_glyph_bitmap_count") (result i32) (global.get $cbSlotCount))
+  (func (export "color_glyph_bitmap_font_size") (param $slot i32) (result f32)
+    (if (i32.ge_u (local.get $slot) (global.get $cbSlotCount)) (then (unreachable)))
+    (f32.load offset=8 (i32.add (global.get $cbSlots) (i32.shl (local.get $slot) (i32.const 4)))))
+  (func (export "color_glyph_bitmap_select") (param $slot i32) (param $requested f32) (result i32)
+    (local $record i32) (local $fontIndex i32) (local $entry i32) (local $strike i32)
+    (if (i32.ge_u (local.get $slot) (global.get $cbSlotCount)) (then (unreachable)))
+    (local.set $record (i32.add (global.get $cbSlots) (i32.shl (local.get $slot) (i32.const 4))))
+    (local.set $fontIndex (i32.shr_u (i32.load offset=4 (local.get $record)) (i32.const 16)))
+    (if (i32.ge_u (local.get $fontIndex) (global.get $fontTableCount)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $record))
+          (i32.load (i32.add (global.get $FONT_TABLE_BASE) (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE)))))
+      (then (return (i32.const 0))))
+    (local.set $entry (call $cbFont (local.get $fontIndex)))
+    (local.set $strike (call $cbChooseStrike (local.get $entry) (local.get $requested)))
+    (if (i32.lt_s (local.get $strike) (i32.const 0)) (then (return (i32.const 0))))
+    (call $cbLocate (local.get $entry) (local.get $strike) (i32.and (i32.load offset=4 (local.get $record)) (i32.const 0xFFFF))))
+  (func (export "color_glyph_bitmap_png_pointer") (result i32) (global.get $cbPng))
+  (func (export "color_glyph_bitmap_png_length") (result i32) (global.get $cbPngLength))
+  (func (export "color_glyph_bitmap_strike") (result i32) (global.get $cbStrike))
+  ;; 0 bearing x, 1 bearing y (up), 2 width, 3 height in strike pixels, 4
+  ;; the strike's ppem, 5 whether the origin is a whole device pixel (1,
+  ;; sbix) or keeps a quarter-pixel x (0, CBDT).
+  (func (export "color_glyph_bitmap_metric") (param $index i32) (result f32)
+    (f32.convert_i32_s
+      (if (result i32) (i32.eqz (local.get $index)) (then (global.get $cbBearingX))
+        (else (if (result i32) (i32.eq (local.get $index) (i32.const 1)) (then (global.get $cbBearingY))
+          (else (if (result i32) (i32.eq (local.get $index) (i32.const 2)) (then (global.get $cbWidth))
+            (else (if (result i32) (i32.eq (local.get $index) (i32.const 3)) (then (global.get $cbHeight))
+              (else (if (result i32) (i32.eq (local.get $index) (i32.const 4)) (then (global.get $cbPpem))
+                (else (global.get $cbWholePixel)))))))))))))
+
+  ;; A one-operation program: BITMAP (+4 glyph).
+  (func $cgRecordBitmap (param $glyph i32) (result i32)
+    (local $program i32)
+    (local.set $program (call $cgAllocate (i32.const 16)))
+    (i32.store (local.get $program) (i32.const 8))
+    (i32.store offset=4 (local.get $program) (i32.const 0))
+    (i32.store offset=8 (local.get $program) (i32.or (global.get $CG_OP_BITMAP) (i32.shl (i32.const 8) (i32.const 8))))
+    (i32.store offset=12 (local.get $program) (local.get $glyph))
+    (local.get $program))
+
+  ;; ---- Color glyph cache (slice 3, decision 2) ----
+  ;; A COLR glyph instance of axis-aligned, unscaled text (an instance whose
+  ;; origin the raster plan snaps) paints as one CMD_IMAGE with
+  ;; CMD_IMAGE_FLAG_GLYPH_BITMAP | CMD_IMAGE_FLAG_PIXELATED and the index
+  ;; COLOR_GLYPH_CACHE_INDEX_BASE + slot. A slot is a glyph program at one
+  ;; CMD_TEXT font size and units per em and, for a program that paints the
+  ;; text color, that color. The host renders a slot's commands
+  ;; (color_glyph_cache_stream_append: the commands of the uncached glyph at
+  ;; a given origin) once for each device scale into an RGBA atlas page and
+  ;; writes the slot's raster image resource, COLOR_GLYPH_CACHE_RESOURCE_COUNT
+  ;; 12-byte records: (page width, page height, 0), (left, top, width),
+  ;; (height, u, v), (page image index, 0, 0) -- the entry's box in device
+  ;; pixels from its snapped origin, and its texel position in the page,
+  ;; whose image index is COLOR_GLYPH_CACHE_PAGE_INDEX_BASE + page. The
+  ;; raster plan draws the entry's texels at the device pixel the glyph's
+  ;; layers snap their origin to. The command's X, Y, W, H are the
+  ;; instance's ink box in CSS px and UV_X, UV_Y its glyph origin, the
+  ;; translation every layer of the uncached glyph carries; UV_W and UV_H
+  ;; are 0. With the cache disabled (color_glyph_cache_enable), for a glyph
+  ;; without a fill, a glyph box wider or taller than
+  ;; COLOR_GLYPH_CACHE_MAX_EXTENT CSS px, and once the slots are exhausted,
+  ;; the glyph keeps its commands.
+  (global $COLOR_GLYPH_CACHE_INDEX_BASE i32 (i32.const 0xC000))
+  (global $COLOR_GLYPH_CACHE_CAPACITY i32 (i32.const 0x3F00))
+  (global $COLOR_GLYPH_CACHE_PAGE_INDEX_BASE i32 (i32.const 0xFF00))
+  (global $COLOR_GLYPH_CACHE_RESOURCE_COUNT i32 (i32.const 4))
+  (global $COLOR_GLYPH_CACHE_MAX_EXTENT f32 (f32.const 256))
+  (func (export "color_glyph_cache_page_index_base") (result i32) (global.get $COLOR_GLYPH_CACHE_PAGE_INDEX_BASE))
+  (global $ccEnabled (mut i32) (i32.const 0))
+  ;; Slots, 64 B: +0 hb_font, +4 font index, +8 CMD_TEXT font size f32,
+  ;; +12 units per em, +16 text color f32[4] (zero for a program that does
+  ;; not paint it), +32 program, +36 hash, +40 box f32[4] (left, top,
+  ;; right, bottom in CSS px from the glyph origin, y down), +56 1 when the
+  ;; glyph is cached, 0 when it keeps its commands. Index: 8 B entries
+  ;; (hash, slot + 1), open addressing, rebuilt at half load.
+  (global $ccSlots (mut i32) (i32.const 0))
+  (global $ccSlotCount (mut i32) (i32.const 0))
+  (global $ccSlotCapacity (mut i32) (i32.const 0))
+  (global $ccSlotTable (mut i32) (i32.const 0))
+  (global $ccSlotTableCapacity (mut i32) (i32.const 0))
+  ;; The command stream color_glyph_cache_stream_append writes.
+  (global $ccStream (mut i32) (i32.const 0))
+  (global $ccStreamCapacity (mut i32) (i32.const 0))
+  (global $ccStreamLength (mut i32) (i32.const 0))
+  ;; The end of the cache stream while color_glyph_cache_stream_append
+  ;; writes it; 0 while the commands go to the command buffer.
+  (global $cgCommandEnd (mut i32) (i32.const 0))
+
+  ;; The switch changes the commands a text emits, so no emitted stream is
+  ;; reused or spliced across it.
+  (func (export "color_glyph_cache_enable") (param $enabled i32)
+    (local.set $enabled (i32.ne (local.get $enabled) (i32.const 0)))
+    (if (i32.ne (global.get $ccEnabled) (local.get $enabled))
+      (then
+        (global.set $retainedValid (i32.const 0))
+        (global.set $retainedBufferClobbered (i32.const 1))))
+    (global.set $ccEnabled (local.get $enabled)))
+
+  (func $ccSlotRecord (param $slot i32) (result i32)
+    (i32.add (global.get $ccSlots) (i32.shl (local.get $slot) (i32.const 6))))
+
+  ;; The box of the fills of $program, in CSS px from the glyph origin (y
+  ;; down) at $unit CSS px per program unit, at $target (left, top, right,
+  ;; bottom). A fill paints inside its path's box under its transform M;
+  ;; clips and composites only remove paint. 0 for a program without a
+  ;; fill.
+  (func $ccProgramBox (param $program i32) (param $unit f64) (param $target i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $operation i32) (local $m i32) (local $corner i32)
+    (local $u f64) (local $v f64) (local $x f64) (local $y f64)
+    (local $minX f64) (local $minY f64) (local $maxX f64) (local $maxY f64)
+    (local.set $minX (f64.const inf))
+    (local.set $minY (f64.const inf))
+    (local.set $maxX (f64.const -inf))
+    (local.set $maxY (f64.const -inf))
+    (local.set $m (call $cgTemporary (i32.const 6)))
+    (local.set $cursor (i32.add (local.get $program) (i32.const 8)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load (local.get $program))))
+    (block $done (loop $operations
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $operation (i32.load (local.get $cursor)))
+      (if (i32.and (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_FILL))
+            (i32.ne (i32.load offset=4 (local.get $cursor)) (i32.const -1)))
+        (then
+          (call $cgAffineLoadF32 (local.get $m) (i32.add (local.get $cursor) (i32.const 12)))
+          (local.set $corner (i32.const 0))
+          (block $cornersDone (loop $corners
+            (br_if $cornersDone (i32.eq (local.get $corner) (i32.const 4)))
+            (local.set $u (f64.promote_f32 (f32.load (i32.add (local.get $cursor)
+              (select (i32.const 44) (i32.const 36) (i32.and (local.get $corner) (i32.const 1)))))))
+            (local.set $v (f64.promote_f32 (f32.load (i32.add (local.get $cursor)
+              (select (i32.const 48) (i32.const 40) (i32.and (local.get $corner) (i32.const 2)))))))
+            (local.set $x (call $cgAffineX (local.get $m) (local.get $u) (local.get $v)))
+            (local.set $y (call $cgAffineY (local.get $m) (local.get $u) (local.get $v)))
+            (local.set $minX (f64.min (local.get $minX) (local.get $x)))
+            (local.set $minY (f64.min (local.get $minY) (local.get $y)))
+            (local.set $maxX (f64.max (local.get $maxX) (local.get $x)))
+            (local.set $maxY (f64.max (local.get $maxY) (local.get $y)))
+            (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+            (br $corners)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.shr_u (local.get $operation) (i32.const 8))))
+      (br $operations)))
+    (if (f64.gt (local.get $minX) (local.get $maxX)) (then (return (i32.const 0))))
+    ;; The paint space is y up; CSS px are y down.
+    (f32.store (local.get $target) (f32.demote_f64 (f64.mul (local.get $minX) (local.get $unit))))
+    (f32.store offset=4 (local.get $target) (f32.demote_f64 (f64.neg (f64.mul (local.get $maxY) (local.get $unit)))))
+    (f32.store offset=8 (local.get $target) (f32.demote_f64 (f64.mul (local.get $maxX) (local.get $unit))))
+    (f32.store offset=12 (local.get $target) (f32.demote_f64 (f64.neg (f64.mul (local.get $minY) (local.get $unit)))))
+    (i32.const 1))
+
+  ;; The cache slot of $program painted by the CMD_TEXT at $text with font
+  ;; $fontIndex, registered on first use; -1 when the glyph keeps its
+  ;; commands.
+  (func $ccSlotFor (param $text i32) (param $fontIndex i32) (param $program i32) (result i32)
+    (local $size f32) (local $upem i32) (local $color i32) (local $hash i32) (local $index i32)
+    (local $entry i32) (local $slot i32) (local $record i32) (local $buffer i32) (local $scan i32)
+    (local $unit f64)
+    (local.set $size (f32.load (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_FSIZE))))
+    (local.set $upem (i32.load16_u (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_UPEM))))
+    (local.set $color (select (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_COLOR)) (i32.const 0)
+      (i32.load offset=4 (local.get $program))))
+    (local.set $hash (call $cgHash (call $cgHash (local.get $program) (i32.reinterpret_f32 (local.get $size)))
+      (local.get $upem)))
+    (if (local.get $color)
+      (then
+        (local.set $hash (call $cgHash (call $cgHash (local.get $hash) (i32.load (local.get $color)))
+          (i32.load offset=4 (local.get $color))))
+        (local.set $hash (call $cgHash (call $cgHash (local.get $hash) (i32.load offset=8 (local.get $color)))
+          (i32.load offset=12 (local.get $color))))))
+    (if (global.get $ccSlotTableCapacity)
+      (then
+        (local.set $index (i32.and (local.get $hash) (i32.sub (global.get $ccSlotTableCapacity) (i32.const 1))))
+        (block $absent (loop $probe
+          (local.set $entry (i32.add (global.get $ccSlotTable) (i32.shl (local.get $index) (i32.const 3))))
+          (br_if $absent (i32.eqz (i32.load offset=4 (local.get $entry))))
+          (local.set $slot (i32.sub (i32.load offset=4 (local.get $entry)) (i32.const 1)))
+          (local.set $record (call $ccSlotRecord (local.get $slot)))
+          (if (i32.and
+                (i32.and (i32.eq (i32.load offset=32 (local.get $record)) (local.get $program))
+                  (i32.and (i32.eq (i32.load offset=8 (local.get $record)) (i32.reinterpret_f32 (local.get $size)))
+                    (i32.eq (i32.load offset=12 (local.get $record)) (local.get $upem))))
+                (if (result i32) (local.get $color)
+                  (then
+                    (i32.and
+                      (i32.and (i32.eq (i32.load offset=16 (local.get $record)) (i32.load (local.get $color)))
+                        (i32.eq (i32.load offset=20 (local.get $record)) (i32.load offset=4 (local.get $color))))
+                      (i32.and (i32.eq (i32.load offset=24 (local.get $record)) (i32.load offset=8 (local.get $color)))
+                        (i32.eq (i32.load offset=28 (local.get $record)) (i32.load offset=12 (local.get $color))))))
+                  (else (i32.const 1))))
+            (then
+              (return (select (local.get $slot) (i32.const -1) (i32.load offset=56 (local.get $record))))))
+          (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (i32.sub (global.get $ccSlotTableCapacity) (i32.const 1))))
+          (br $probe)))))
+    (if (i32.ge_u (global.get $ccSlotCount) (global.get $COLOR_GLYPH_CACHE_CAPACITY)) (then (return (i32.const -1))))
+    (if (i32.ge_u (global.get $ccSlotCount) (global.get $ccSlotCapacity))
+      (then
+        (global.set $ccSlotCapacity (select (i32.shl (global.get $ccSlotCapacity) (i32.const 1)) (i32.const 64) (global.get $ccSlotCapacity)))
+        (local.set $buffer (call $cgAllocate (i32.shl (global.get $ccSlotCapacity) (i32.const 6))))
+        (if (global.get $ccSlots)
+          (then
+            (memory.copy (local.get $buffer) (global.get $ccSlots) (i32.shl (global.get $ccSlotCount) (i32.const 6)))
+            (call $hb_free (global.get $ccSlots))))
+        (global.set $ccSlots (local.get $buffer))))
+    (local.set $slot (global.get $ccSlotCount))
+    (local.set $record (call $ccSlotRecord (local.get $slot)))
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 64))
+    (i32.store (local.get $record) (i32.load (i32.add (global.get $FONT_TABLE_BASE)
+      (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE)))))
+    (i32.store offset=4 (local.get $record) (local.get $fontIndex))
+    (f32.store offset=8 (local.get $record) (local.get $size))
+    (i32.store offset=12 (local.get $record) (local.get $upem))
+    (if (local.get $color)
+      (then (memory.copy (i32.add (local.get $record) (i32.const 16)) (local.get $color) (i32.const 16))))
+    (i32.store offset=32 (local.get $record) (local.get $program))
+    (i32.store offset=36 (local.get $record) (local.get $hash))
+    ;; CSS px per program unit, as $colorGlyphEmitPending places the glyph.
+    (local.set $unit (f64.div
+      (f64.div (f64.promote_f32 (call $effectiveFontSize (local.get $size))) (f64.convert_i32_u (local.get $upem)))
+      (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION))))
+    (if (call $ccProgramBox (local.get $program) (local.get $unit) (i32.add (local.get $record) (i32.const 40)))
+      (then
+        (i32.store offset=56 (local.get $record)
+          (i32.and
+            (f32.le (f32.sub (f32.load offset=48 (local.get $record)) (f32.load offset=40 (local.get $record)))
+              (global.get $COLOR_GLYPH_CACHE_MAX_EXTENT))
+            (f32.le (f32.sub (f32.load offset=52 (local.get $record)) (f32.load offset=44 (local.get $record)))
+              (global.get $COLOR_GLYPH_CACHE_MAX_EXTENT))))))
+    (global.set $ccSlotCount (i32.add (global.get $ccSlotCount) (i32.const 1)))
+    (if (i32.ge_u (i32.shl (global.get $ccSlotCount) (i32.const 1)) (global.get $ccSlotTableCapacity))
+      (then
+        (if (global.get $ccSlotTable) (then (call $hb_free (global.get $ccSlotTable))))
+        (global.set $ccSlotTableCapacity (select (i32.shl (global.get $ccSlotTableCapacity) (i32.const 1)) (i32.const 256) (global.get $ccSlotTableCapacity)))
+        (global.set $ccSlotTable (call $cgAllocate (i32.shl (global.get $ccSlotTableCapacity) (i32.const 3))))
+        (memory.fill (global.get $ccSlotTable) (i32.const 0) (i32.shl (global.get $ccSlotTableCapacity) (i32.const 3)))
+        (block $rehashed (loop $rehash
+          (br_if $rehashed (i32.ge_u (local.get $scan) (global.get $ccSlotCount)))
+          (call $ccSlotIndex (local.get $scan))
+          (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+          (br $rehash))))
+      (else (call $ccSlotIndex (local.get $slot))))
+    (select (local.get $slot) (i32.const -1) (i32.load offset=56 (local.get $record))))
+  (func $ccSlotIndex (param $slot i32)
+    (local $index i32) (local $entry i32)
+    (local.set $index (i32.and (i32.load offset=36 (call $ccSlotRecord (local.get $slot)))
+      (i32.sub (global.get $ccSlotTableCapacity) (i32.const 1))))
+    (block $free (loop $find
+      (local.set $entry (i32.add (global.get $ccSlotTable) (i32.shl (local.get $index) (i32.const 3))))
+      (br_if $free (i32.eqz (i32.load offset=4 (local.get $entry))))
+      (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (i32.sub (global.get $ccSlotTableCapacity) (i32.const 1))))
+      (br $find)))
+    (i32.store (local.get $entry) (i32.load offset=36 (call $ccSlotRecord (local.get $slot))))
+    (i32.store offset=4 (local.get $entry) (i32.add (local.get $slot) (i32.const 1))))
+
+  ;; The one CMD_IMAGE of a cached glyph instance whose layers would carry
+  ;; the translation of $glyphPlacement.
+  (func $ccEmitInstance (param $slot i32) (param $glyphPlacement i32)
+    (local $command i32) (local $record i32) (local $originX f32) (local $originY f32)
+    (local.set $command (call $commandReserve (global.get $CMD_IMAGE_SIZE)))
+    (local.set $record (call $ccSlotRecord (local.get $slot)))
+    (local.set $originX (f32.demote_f64 (f64.load offset=32 (local.get $glyphPlacement))))
+    (local.set $originY (f32.demote_f64 (f64.load offset=40 (local.get $glyphPlacement))))
+    (i32.store8 (local.get $command) (global.get $CMD_IMAGE))
+    (i32.store8 (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_FLAGS))
+      (i32.or (global.get $CMD_IMAGE_FLAG_GLYPH_BITMAP) (global.get $CMD_IMAGE_FLAG_PIXELATED)))
+    (i32.store16 (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_INDEX))
+      (i32.add (global.get $COLOR_GLYPH_CACHE_INDEX_BASE) (local.get $slot)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_X))
+      (f32.add (local.get $originX) (f32.load offset=40 (local.get $record))))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_Y))
+      (f32.add (local.get $originY) (f32.load offset=44 (local.get $record))))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_W))
+      (f32.sub (f32.load offset=48 (local.get $record)) (f32.load offset=40 (local.get $record))))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_H))
+      (f32.sub (f32.load offset=52 (local.get $record)) (f32.load offset=44 (local.get $record))))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_UV_X)) (local.get $originX))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_UV_Y)) (local.get $originY))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_UV_W)) (f32.const 0))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_UV_H)) (f32.const 0))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_IMAGE_SIZE))))
+
+  ;; ---- Host: the commands of a cache slot ----
+  (func (export "color_glyph_cache_count") (result i32) (global.get $ccSlotCount))
+  ;; Corner 0 left, 1 top, 2 right, 3 bottom of the slot's box, in CSS px
+  ;; from the glyph origin, y down.
+  (func (export "color_glyph_cache_box") (param $slot i32) (param $corner i32) (result f32)
+    (if (i32.ge_u (local.get $slot) (global.get $ccSlotCount)) (then (unreachable)))
+    (f32.load (i32.add (call $ccSlotRecord (local.get $slot))
+      (i32.add (i32.const 40) (i32.shl (i32.and (local.get $corner) (i32.const 3)) (i32.const 2))))))
+  (func (export "color_glyph_cache_stream_reset") (global.set $ccStreamLength (i32.const 0)))
+  (func (export "color_glyph_cache_stream_pointer") (result i32) (global.get $ccStream))
+  (func (export "color_glyph_cache_stream_length") (result i32) (global.get $ccStreamLength))
+  ;; The most bytes the operation $operation emits as one command, under
+  ;; $clipDepth open clips and masks of the glyph. The cache stream starts
+  ;; with an empty clip list, so a push carries at most one entry for each
+  ;; open clip and its own.
+  (func $ccOperationBytes (param $operation i32) (param $clipDepth i32) (result i32)
+    (if (i32.eq (local.get $operation) (global.get $CG_OP_FILL))
+      (then (return (i32.add (global.get $CMD_SVG_PATH_SIZE_XFORM) (global.get $CMD_SVG_PATH_GRADIENT_EXT_SIZE)))))
+    (if (i32.eq (local.get $operation) (global.get $CG_OP_PUSH_GROUP)) (then (return (global.get $CMD_PUSH_OPACITY_SIZE))))
+    (if (i32.eq (local.get $operation) (global.get $CG_OP_POP_GROUP)) (then (return (global.get $CMD_POP_OPACITY_SIZE))))
+    (if (i32.or (i32.eq (local.get $operation) (global.get $CG_OP_PUSH_CLIP)) (i32.eq (local.get $operation) (global.get $CG_OP_PUSH_MASK)))
+      (then (return (i32.add (global.get $CMD_PUSH_CLIP_HEADER_SIZE)
+        (i32.mul (i32.add (local.get $clipDepth) (i32.const 1)) (global.get $CLIP_ENTRY_SIZE))))))
+    (if (i32.or (i32.eq (local.get $operation) (global.get $CG_OP_POP_CLIP)) (i32.eq (local.get $operation) (global.get $CG_OP_POP_MASK)))
+      (then (return (global.get $CMD_POP_CLIP_SIZE))))
+    (i32.const 0))
+  ;; Appends to the cache stream the commands of slot $slot's glyph with
+  ;; its origin at ($x, $y) CSS px: the commands the glyph emits uncached,
+  ;; under no clip and no scroll, without the isolated group around its
+  ;; layers. The host renders the stream into a transparent target, which
+  ;; then holds the texels that group holds in a frame. 0 when the slot's
+  ;; font changed since the slot was registered (nothing appended), else 1.
+  (func $ccStreamAppend (export "color_glyph_cache_stream_append") (param $slot i32) (param $x f32) (param $y f32) (result i32)
+    (local $record i32) (local $fontIndex i32) (local $program i32) (local $text i32) (local $bytes i32)
+    (local $cursor i32) (local $end i32) (local $operation i32) (local $buffer i32) (local $capacity i32)
+    (local $savedCursor i32) (local $savedBase i32) (local $savedCount i32) (local $savedTop i32)
+    (local $savedScroll i32) (local $savedEnabled i32) (local $clipDepth i32)
+    (if (i32.ge_u (local.get $slot) (global.get $ccSlotCount)) (then (unreachable)))
+    (local.set $record (call $ccSlotRecord (local.get $slot)))
+    (local.set $fontIndex (i32.load offset=4 (local.get $record)))
+    (if (i32.ge_u (local.get $fontIndex) (global.get $fontTableCount)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $record))
+          (i32.load (i32.add (global.get $FONT_TABLE_BASE) (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE)))))
+      (then (return (i32.const 0))))
+    (local.set $program (i32.load offset=32 (local.get $record)))
+    (local.set $cursor (i32.add (local.get $program) (i32.const 8)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load (local.get $program))))
+    (block $measured (loop $measure
+      (br_if $measured (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $operation (i32.and (i32.load (local.get $cursor)) (i32.const 255)))
+      (local.set $bytes (i32.add (local.get $bytes) (call $ccOperationBytes (local.get $operation) (local.get $clipDepth))))
+      (if (i32.or (i32.eq (local.get $operation) (global.get $CG_OP_PUSH_CLIP)) (i32.eq (local.get $operation) (global.get $CG_OP_PUSH_MASK)))
+        (then (local.set $clipDepth (i32.add (local.get $clipDepth) (i32.const 1)))))
+      (if (i32.and (i32.or (i32.eq (local.get $operation) (global.get $CG_OP_POP_CLIP)) (i32.eq (local.get $operation) (global.get $CG_OP_POP_MASK)))
+            (i32.ne (local.get $clipDepth) (i32.const 0)))
+        (then (local.set $clipDepth (i32.sub (local.get $clipDepth) (i32.const 1)))))
+      (local.set $operation (i32.load (local.get $cursor)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.shr_u (local.get $operation) (i32.const 8))))
+      (br $measure)))
+    (if (i32.gt_u (i32.add (global.get $ccStreamLength) (local.get $bytes)) (global.get $ccStreamCapacity))
+      (then
+        (local.set $capacity (select (global.get $ccStreamCapacity) (i32.const 65536) (global.get $ccStreamCapacity)))
+        (loop $grow
+          (if (i32.lt_u (local.get $capacity) (i32.add (global.get $ccStreamLength) (local.get $bytes)))
+            (then (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1))) (br $grow))))
+        (local.set $buffer (call $cgAllocate (local.get $capacity)))
+        (if (global.get $ccStream)
+          (then
+            (memory.copy (local.get $buffer) (global.get $ccStream) (global.get $ccStreamLength))
+            (call $hb_free (global.get $ccStream))))
+        (global.set $ccStream (local.get $buffer))
+        (global.set $ccStreamCapacity (local.get $capacity))))
+    ;; The glyph alone in a CMD_TEXT at the origin.
+    (local.set $text (i32.add (global.get $cgScratch) (i32.const 7168)))
+    (memory.fill (local.get $text) (i32.const 0) (global.get $CMD_TEXT_SIZE))
+    (i32.store8 (local.get $text) (global.get $CMD_TEXT))
+    (i32.store16 (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_FONT)) (local.get $fontIndex))
+    (f32.store (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_FSIZE)) (f32.load offset=8 (local.get $record)))
+    (i32.store16 (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_UPEM)) (i32.load offset=12 (local.get $record)))
+    (f32.store (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_X)) (local.get $x))
+    (f32.store (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_Y)) (local.get $y))
+    (memory.copy (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_COLOR)) (i32.add (local.get $record) (i32.const 16)) (i32.const 16))
+    (if (i32.eqz (global.get $cgPendingCapacity))
+      (then
+        (global.set $cgPending (call $cgAllocate (i32.const 768)))
+        (global.set $cgPendingCapacity (i32.const 64))))
+    (f32.store (global.get $cgPending) (f32.const 0))
+    (i32.store offset=4 (global.get $cgPending) (local.get $program))
+    (f32.store offset=8 (global.get $cgPending) (f32.const 0))
+    (global.set $cgPendingCount (i32.const 1))
+    (local.set $savedCursor (global.get $commandCursor))
+    (local.set $savedBase (global.get $clipListBase))
+    (local.set $savedCount (global.get $clipListCount))
+    (local.set $savedTop (global.get $clipArenaTop))
+    (local.set $savedScroll (global.get $scrollRef))
+    (local.set $savedEnabled (global.get $ccEnabled))
+    (global.set $commandCursor (i32.add (global.get $ccStream) (global.get $ccStreamLength)))
+    (global.set $cgCommandEnd (i32.add (global.get $ccStream) (global.get $ccStreamCapacity)))
+    (global.set $commandSpaceStart (global.get $ccStream))
+    (global.set $commandSpaceEnd (global.get $cgCommandEnd))
+    (global.set $clipListBase (global.get $clipArenaTop))
+    (global.set $clipListCount (i32.const 0))
+    (global.set $scrollRef (i32.const 0))
+    (global.set $ccEnabled (i32.const 0))
+    (call $colorGlyphEmitPending (local.get $text))
+    (global.set $ccStreamLength (i32.sub (global.get $commandCursor) (global.get $ccStream)))
+    (global.set $commandCursor (local.get $savedCursor))
+    (global.set $cgCommandEnd (i32.const 0))
+    (global.set $commandSpaceStart (i32.const 0))
+    (global.set $commandSpaceEnd (i32.const 0))
+    (global.set $clipListBase (local.get $savedBase))
+    (global.set $clipListCount (local.get $savedCount))
+    (global.set $clipArenaTop (local.get $savedTop))
+    (global.set $scrollRef (local.get $savedScroll))
+    (global.set $ccEnabled (local.get $savedEnabled))
+    (i32.const 1))
+
+  ;; ---- Paint emission ----
+  ;; Before a written CMD_TEXT's glyph requests: every color glyph of its
+  ;; span becomes GLYPH_ID_INVISIBLE and joins the pending list. Returns
+  ;; the number of pending glyphs.
+  (func $colorGlyphPrepareText (param $command i32) (result i32)
+    (local $fontIndex i32) (local $count i32) (local $glyphs i32) (local $index i32) (local $glyph i32)
+    (local $id i32) (local $program i32) (local $entry i32) (local $buffer i32)
+    (global.set $cgPendingCount (i32.const 0))
+    (local.set $fontIndex (i32.load16_u (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_FONT))))
+    (if (i32.eqz (call $colorGlyphFontHasColor (local.get $fontIndex))) (then (return (i32.const 0))))
+    (local.set $count (i32.load16_u (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GCOUNT))))
+    (local.set $glyphs (i32.add (global.get $GLYPH_BUFFER_BASE)
+      (i32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GOFF)))))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $glyph (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE))))
+      (local.set $id (i32.load16_u (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_ID))))
+      (if (i32.ne (local.get $id) (global.get $GLYPH_ID_INVISIBLE))
+        (then
+          (local.set $program (call $colorGlyphProgram (local.get $fontIndex) (local.get $id)))
+          (if (local.get $program)
+            (then
+              (if (i32.ge_u (global.get $cgPendingCount) (global.get $cgPendingCapacity))
+                (then
+                  (local.set $buffer (call $cgAllocate (i32.mul (select (i32.shl (global.get $cgPendingCapacity) (i32.const 1))
+                    (i32.const 64) (global.get $cgPendingCapacity)) (i32.const 12))))
+                  (if (global.get $cgPending)
+                    (then
+                      (memory.copy (local.get $buffer) (global.get $cgPending) (i32.mul (global.get $cgPendingCount) (i32.const 12)))
+                      (call $hb_free (global.get $cgPending))))
+                  (global.set $cgPending (local.get $buffer))
+                  (global.set $cgPendingCapacity (select (i32.shl (global.get $cgPendingCapacity) (i32.const 1))
+                    (i32.const 64) (global.get $cgPendingCapacity)))))
+              ;; The glyph draws at its pen plus its ink offset.
+              (local.set $entry (i32.add (global.get $cgPending) (i32.mul (global.get $cgPendingCount) (i32.const 12))))
+              (f32.store (local.get $entry) (f32.add (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET)))
+                (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_X)))))
+              (i32.store offset=4 (local.get $entry) (local.get $program))
+              (f32.store offset=8 (local.get $entry) (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_Y))))
+              (global.set $cgPendingCount (i32.add (global.get $cgPendingCount) (i32.const 1)))
+              (i32.store16 (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_ID)) (global.get $GLYPH_ID_INVISIBLE))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (global.get $cgPendingCount))
+
+  ;; The CMD_PUSH_CLIP of the PUSH_CLIP operation at $record for a glyph
+  ;; placed by $glyphPlacement: the active clip list, saved at $depth, and
+  ;; one area-coverage entry. An axis-aligned rectangle gets positive
+  ;; scales, so the raster plan folds it into a device rectangle.
+  (func $cgEmitPushClip (param $record i32) (param $glyphPlacement i32) (param $depth i32) (param $snap i32)
+    (local $saved i32) (local $entry i32) (local $affine i32) (local $glyphOrigin i32)
+    (local $x0 f32) (local $y0 f32) (local $x1 f32) (local $y1 f32) (local $swap f32)
+    (local.set $saved (i32.add (global.get $cgScratch) (i32.add (i32.const 6656) (i32.mul (local.get $depth) (i32.const 12)))))
+    (i32.store (local.get $saved) (global.get $clipListBase))
+    (i32.store offset=4 (local.get $saved) (global.get $clipListCount))
+    (i32.store offset=8 (local.get $saved) (global.get $clipArenaTop))
+    (local.set $affine (call $cgTemporary (i32.const 4)))
+    (call $cgAffineLoadF32 (local.get $affine) (i32.add (local.get $record) (i32.const 20)))
+    (call $cgAffineMultiply (local.get $affine) (local.get $glyphPlacement) (local.get $affine))
+    (local.set $x0 (f32.load offset=4 (local.get $record)))
+    (local.set $y0 (f32.load offset=8 (local.get $record)))
+    (local.set $x1 (f32.load offset=12 (local.get $record)))
+    (local.set $y1 (f32.load offset=16 (local.get $record)))
+    (if (i32.and (f64.eq (f64.load offset=8 (local.get $affine)) (f64.const 0))
+          (f64.eq (f64.load offset=16 (local.get $affine)) (f64.const 0)))
+      (then
+        (if (f64.lt (f64.load (local.get $affine)) (f64.const 0))
+          (then
+            (f64.store (local.get $affine) (f64.neg (f64.load (local.get $affine))))
+            (local.set $swap (local.get $x0))
+            (local.set $x0 (f32.neg (local.get $x1)))
+            (local.set $x1 (f32.neg (local.get $swap)))))
+        (if (f64.lt (f64.load offset=24 (local.get $affine)) (f64.const 0))
+          (then
+            (f64.store offset=24 (local.get $affine) (f64.neg (f64.load offset=24 (local.get $affine))))
+            (local.set $swap (local.get $y0))
+            (local.set $y0 (f32.neg (local.get $y1)))
+            (local.set $y1 (f32.neg (local.get $swap)))))))
+    (if (local.get $snap)
+      (then
+        (local.set $glyphOrigin (call $cgRebaseOnOrigin (local.get $affine) (local.get $glyphPlacement)))
+        (local.set $x0 (f32.demote_f64 (f64.add (f64.promote_f32 (local.get $x0)) (global.get $cgShiftU))))
+        (local.set $x1 (f32.demote_f64 (f64.add (f64.promote_f32 (local.get $x1)) (global.get $cgShiftU))))
+        (local.set $y0 (f32.demote_f64 (f64.add (f64.promote_f32 (local.get $y0)) (global.get $cgShiftV))))
+        (local.set $y1 (f32.demote_f64 (f64.add (f64.promote_f32 (local.get $y1)) (global.get $cgShiftV))))))
+    (local.set $entry (i32.add (global.get $cgScratch) (i32.const 7040)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $CLIP_ENTRY_SIZE))
+    (i32.store (local.get $entry)
+      (i32.or
+        (i32.or (i32.or (global.get $CLIP_ENTRY_FLAG_ENABLED_X) (global.get $CLIP_ENTRY_FLAG_ENABLED_Y))
+          (i32.or (global.get $CLIP_ENTRY_FLAG_AFFINE) (global.get $CLIP_ENTRY_FLAG_AREA)))
+        (select (global.get $CLIP_ENTRY_FLAG_GLYPH_ORIGIN) (i32.const 0) (local.get $glyphOrigin))))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_X)) (local.get $x0))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_Y)) (local.get $y0))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_W))
+      (f32.max (f32.const 0) (f32.sub (local.get $x1) (local.get $x0))))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_H))
+      (f32.max (f32.const 0) (f32.sub (local.get $y1) (local.get $y0))))
+    (call $cgAffineStoreF32 (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_AFFINE)) (local.get $affine))
+    (i32.store (i32.add (local.get $entry) (i32.const 0x4C)) (global.get $scrollRef))
+    (call $clipListAppendEntry (local.get $entry))
+    (call $emitPushClip))
+
+  ;; The CMD_PUSH_CLIP of the PUSH_MASK operation at $record for a glyph
+  ;; placed by $glyphPlacement: the active clip list, saved at $depth, and
+  ;; one path-mask entry. Its affine maps the outer clip glyph's q to the
+  ;; CSS pixel space; the mask payload names the glyph's path resource with
+  ;; coordinate scale 1 and the slot's box, and the entry's x, y is the
+  ;; origin of q (the snap shift).
+  (func $cgEmitPushMask (param $record i32) (param $glyphPlacement i32) (param $depth i32) (param $snap i32)
+    (local $saved i32) (local $entry i32) (local $affine i32) (local $glyphOrigin i32) (local $slot i32)
+    (local $box i32) (local $payload i32)
+    (local.set $saved (i32.add (global.get $cgScratch) (i32.add (i32.const 6656) (i32.mul (local.get $depth) (i32.const 12)))))
+    (i32.store (local.get $saved) (global.get $clipListBase))
+    (i32.store offset=4 (local.get $saved) (global.get $clipListCount))
+    (i32.store offset=8 (local.get $saved) (global.get $clipArenaTop))
+    (local.set $affine (call $cgTemporary (i32.const 4)))
+    (call $cgAffineLoadF32 (local.get $affine) (i32.add (local.get $record) (i32.const 8)))
+    (call $cgAffineMultiply (local.get $affine) (local.get $glyphPlacement) (local.get $affine))
+    (global.set $cgShiftU (f64.const 0))
+    (global.set $cgShiftV (f64.const 0))
+    (if (local.get $snap)
+      (then (local.set $glyphOrigin (call $cgRebaseOnOrigin (local.get $affine) (local.get $glyphPlacement)))))
+    (local.set $slot (i32.load offset=4 (local.get $record)))
+    (local.set $box (i32.add (i32.add (global.get $cgPathSlots) (i32.mul (local.get $slot) (i32.const 24))) (i32.const 8)))
+    (local.set $entry (i32.add (global.get $cgScratch) (i32.const 7040)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $CLIP_ENTRY_SIZE))
+    (i32.store (local.get $entry)
+      (i32.or (i32.or (global.get $CLIP_ENTRY_FLAG_PATH_MASK) (global.get $CLIP_ENTRY_FLAG_AFFINE))
+        (select (global.get $CLIP_ENTRY_FLAG_GLYPH_ORIGIN) (i32.const 0) (local.get $glyphOrigin))))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_X)) (f32.demote_f64 (global.get $cgShiftU)))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_Y)) (f32.demote_f64 (global.get $cgShiftV)))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_W))
+      (f32.sub (f32.load offset=8 (local.get $box)) (f32.load (local.get $box))))
+    (f32.store (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_H))
+      (f32.sub (f32.load offset=12 (local.get $box)) (f32.load offset=4 (local.get $box))))
+    (local.set $payload (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_RADII)))
+    (i32.store offset=$CLIP_ENTRY_PATH_INDEX (local.get $payload) (i32.add (global.get $COLOR_GLYPH_PATH_INDEX_BASE) (local.get $slot)))
+    (f32.store offset=$CLIP_ENTRY_PATH_SCALE (local.get $payload) (f32.const 1))
+    ;; The path box: x and y minimum, then x and y maximum.
+    (memory.copy (i32.add (local.get $payload) (global.get $CLIP_ENTRY_PATH_X_MIN)) (local.get $box) (i32.const 16))
+    (call $cgAffineStoreF32 (i32.add (local.get $entry) (global.get $CLIP_ENTRY_OFFSET_AFFINE)) (local.get $affine))
+    (i32.store (i32.add (local.get $entry) (i32.const 0x4C)) (global.get $scrollRef))
+    (call $clipListAppendEntry (local.get $entry))
+    (call $emitPushClip))
+
+  ;; $affine's translation becomes the glyph origin (the translation of
+  ;; $glyphPlacement) and the difference moves into its input space:
+  ;; ($cgShiftU, $cgShiftV) = linear⁻¹ (translation − origin), so the map
+  ;; is unchanged. 0 for a singular $affine (nothing to snap).
+  (global $cgShiftU (mut f64) (f64.const 0))
+  (global $cgShiftV (mut f64) (f64.const 0))
+  (func $cgRebaseOnOrigin (param $affine i32) (param $glyphPlacement i32) (result i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $tx f64) (local $ty f64) (local $det f64)
+    (global.set $cgShiftU (f64.const 0))
+    (global.set $cgShiftV (f64.const 0))
+    (local.set $a (f64.load (local.get $affine))) (local.set $b (f64.load offset=8 (local.get $affine)))
+    (local.set $c (f64.load offset=16 (local.get $affine))) (local.set $d (f64.load offset=24 (local.get $affine)))
+    (local.set $det (f64.sub (f64.mul (local.get $a) (local.get $d)) (f64.mul (local.get $b) (local.get $c))))
+    (if (f64.eq (local.get $det) (f64.const 0)) (then (return (i32.const 0))))
+    (local.set $tx (f64.sub (f64.load offset=32 (local.get $affine)) (f64.load offset=32 (local.get $glyphPlacement))))
+    (local.set $ty (f64.sub (f64.load offset=40 (local.get $affine)) (f64.load offset=40 (local.get $glyphPlacement))))
+    (global.set $cgShiftU (f64.div (f64.sub (f64.mul (local.get $d) (local.get $tx)) (f64.mul (local.get $c) (local.get $ty))) (local.get $det)))
+    (global.set $cgShiftV (f64.div (f64.sub (f64.mul (local.get $a) (local.get $ty)) (f64.mul (local.get $b) (local.get $tx))) (local.get $det)))
+    (f64.store offset=32 (local.get $affine) (f64.load offset=32 (local.get $glyphPlacement)))
+    (f64.store offset=40 (local.get $affine) (f64.load offset=40 (local.get $glyphPlacement)))
+    (i32.const 1))
+
+  ;; After the ink CMD_TEXT at $text: the commands of every pending color
+  ;; glyph, from the text command's position, size, color and transform.
+  (func $colorGlyphEmitPending (param $text i32)
+    (local $index i32) (local $entry i32) (local $flags i32) (local $placement i32) (local $glyphPlacement i32)
+    (local $fontScale f64) (local $unitScale f64) (local $baselineY f64) (local $x f64) (local $fontIndex i32)
+    (local $program i32) (local $cursor i32) (local $end i32) (local $operation i32) (local $record i32)
+    (local $command i32) (local $layer i32) (local $hasGradient i32) (local $size i32) (local $extension i32)
+    (local $textColor i32) (local $alpha f32) (local $clipDepth i32) (local $saved i32)
+    (local $snap i32) (local $glyphOrigin i32) (local $fontSize f32) (local $cacheSlot i32) (local $isolated i32)
+    (local.set $flags (i32.load8_u (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_FLAGS))))
+    (local.set $fontIndex (i32.load16_u (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_FONT))))
+    (local.set $textColor (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_COLOR)))
+    ;; Pixels per raw font unit, as the raster plan scales CMD_TEXT glyphs;
+    ;; the paint's top-level space is subdivided units.
+    (local.set $fontSize (call $effectiveFontSize (f32.load (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_FSIZE)))))
+    (local.set $fontScale (f64.div (f64.promote_f32 (local.get $fontSize))
+      (f64.convert_i32_u (i32.load16_u (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_UPEM))))))
+    (local.set $unitScale (f64.div (local.get $fontScale) (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION))))
+    (local.set $baselineY (f64.promote_f32 (f32.add (f32.load (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_Y)))
+      (f32.load (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_BL))))))
+    ;; The text's placement: its transform, then the synthetic oblique of
+    ;; an italic style on an upright face (the raster plan's text shear).
+    (local.set $placement (call $cgTemporary (i32.const 0)))
+    (if (i32.and (local.get $flags) (global.get $CMD_TEXT_FLAG_TRANSFORM))
+      (then (call $cgAffineLoadF32 (local.get $placement) (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_XFORM))))
+      (else (call $cgAffineSet (local.get $placement) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 0))))
+    (if (i32.and
+          ;; The paint font style: 1 is italic (layout.js FONT_STYLE_ITALIC).
+          (i32.eq (call $textCommandStyle (local.get $text)) (i32.const 1))
+          (i32.eqz (i32.load (i32.add (i32.add (global.get $FONT_TABLE_BASE)
+            (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE))) (global.get $FONT_TABLE_OFFSET_ITALIC)))))
+      (then
+        (call $cgAffineSet (call $cgTemporary (i32.const 1)) (f64.const 1) (f64.const 0) (f64.const -0.25) (f64.const 1)
+          (f64.mul (f64.const 0.25) (local.get $baselineY)) (f64.const 0))
+        (call $cgAffineMultiply (local.get $placement) (local.get $placement) (call $cgTemporary (i32.const 1)))))
+    ;; Skia draws a color glyph of axis-aligned, unscaled text as an image
+    ;; at a whole device pixel. The device scale is the raster plan's, so
+    ;; the commands carry the glyph origin (CMD_SVG_PATH_FLAG_GLYPH_ORIGIN,
+    ;; CLIP_ENTRY_FLAG_GLYPH_ORIGIN) and the raster plan snaps it.
+    (local.set $snap (i32.and
+      (i32.and (f64.eq (f64.load (local.get $placement)) (f64.const 1))
+        (f64.eq (f64.load offset=24 (local.get $placement)) (f64.const 1)))
+      (i32.and (f64.eq (f64.load offset=8 (local.get $placement)) (f64.const 0))
+        (f64.eq (f64.load offset=16 (local.get $placement)) (f64.const 0)))))
+    (local.set $glyphPlacement (call $cgTemporary (i32.const 2)))
+    (local.set $layer (call $cgTemporary (i32.const 3)))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cgPendingCount)))
+      (local.set $entry (i32.add (global.get $cgPending) (i32.mul (local.get $index) (i32.const 12))))
+      (local.set $program (i32.load offset=4 (local.get $entry)))
+      ;; placement ∘ translate(pen) ∘ scale(unit, -unit).
+      (local.set $x (f64.add (f64.promote_f32 (f32.load (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_X))))
+        (f64.mul (f64.promote_f32 (f32.load (local.get $entry))) (local.get $fontScale))))
+      (call $cgAffineSet (call $cgTemporary (i32.const 1)) (local.get $unitScale) (f64.const 0) (f64.const 0)
+        (f64.neg (local.get $unitScale)) (local.get $x)
+        (f64.sub (local.get $baselineY) (f64.mul (f64.promote_f32 (f32.load offset=8 (local.get $entry))) (local.get $fontScale))))
+      (call $cgAffineMultiply (local.get $glyphPlacement) (local.get $placement) (call $cgTemporary (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $program) (i32.const 8)))
+      (local.set $end (i32.add (local.get $cursor) (i32.load (local.get $program))))
+      ;; A glyph instance of snapped text composites as one image: Skia
+      ;; draws it from an RGBA glyph mask, and the cache (slice 3) draws its
+      ;; entry. Its layers paint into an isolated group of their own
+      ;; ($isolated), so the uncached glyph composites exactly as its cache
+      ;; entry does: the layers over transparency, rounded once into the
+      ;; target's color format, then that result over the backdrop by the
+      ;; same arithmetic (straight color from the group's texels). The cache
+      ;; stream ($cgCommandEnd) has no group: its transparent target is the
+      ;; group. A cached instance is one CMD_IMAGE
+      ;; (COLOR_GLYPH_CACHE_INDEX_BASE); a bitmap glyph keeps its own
+      ;; CMD_IMAGE.
+      (local.set $isolated (i32.and (local.get $snap)
+        (if (result i32) (i32.lt_u (local.get $cursor) (local.get $end))
+          (then (i32.ne (i32.and (i32.load (local.get $cursor)) (i32.const 255)) (global.get $CG_OP_BITMAP)))
+          (else (i32.const 0)))))
+      (if (i32.and (local.get $isolated) (global.get $ccEnabled))
+        (then
+          (local.set $cacheSlot (call $ccSlotFor (local.get $text) (local.get $fontIndex) (local.get $program)))
+          (if (i32.ge_s (local.get $cacheSlot) (i32.const 0))
+            (then
+              (call $ccEmitInstance (local.get $cacheSlot) (local.get $glyphPlacement))
+              (local.set $end (local.get $cursor))))))
+      (local.set $isolated (i32.and (local.get $isolated)
+        (i32.and (i32.eqz (global.get $cgCommandEnd)) (i32.lt_u (local.get $cursor) (local.get $end)))))
+      (if (local.get $isolated)
+        (then
+          (call $emitPushOpacity (f32.const 1) (global.get $BLEND_NORMAL) (i32.const 0) (i32.const 0))))
+      (block $replayed (loop $operations
+        (br_if $replayed (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $operation (i32.load (local.get $cursor)))
+        (local.set $record (local.get $cursor))
+        (if (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_FILL))
+          (then
+            (local.set $hasGradient (i32.ne (i32.and (i32.load offset=8 (local.get $record)) (i32.const 2)) (i32.const 0)))
+            (local.set $size (i32.add (global.get $CMD_SVG_PATH_SIZE_XFORM)
+              (select (global.get $CMD_SVG_PATH_GRADIENT_EXT_SIZE) (i32.const 0) (local.get $hasGradient))))
+            (local.set $command (call $commandReserve (local.get $size)))
+            (i32.store8 (local.get $command) (global.get $CMD_SVG_PATH))
+            (call $cgAffineLoadF32 (local.get $layer) (i32.add (local.get $record) (i32.const 12)))
+            (call $cgAffineMultiply (local.get $layer) (local.get $glyphPlacement) (local.get $layer))
+            (global.set $cgShiftU (f64.const 0))
+            (global.set $cgShiftV (f64.const 0))
+            (local.set $glyphOrigin (i32.const 0))
+            (if (local.get $snap)
+              (then (local.set $glyphOrigin (call $cgRebaseOnOrigin (local.get $layer) (local.get $glyphPlacement)))))
+            (i32.store8 (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_FLAGS))
+              (i32.or
+                (i32.or (global.get $CMD_SVG_PATH_FLAG_TRANSFORM)
+                  (select (global.get $CMD_SVG_PATH_FLAG_GRADIENT) (i32.const 0) (local.get $hasGradient)))
+                (select (global.get $CMD_SVG_PATH_FLAG_GLYPH_ORIGIN) (i32.const 0) (local.get $glyphOrigin))))
+            (i32.store16 (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_INDEX))
+              (i32.add (global.get $COLOR_GLYPH_PATH_INDEX_BASE) (i32.load offset=4 (local.get $record))))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_X))
+              (f32.demote_f64 (f64.add (f64.promote_f32 (f32.load offset=36 (local.get $record))) (global.get $cgShiftU))))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_Y))
+              (f32.demote_f64 (f64.add (f64.promote_f32 (f32.load offset=40 (local.get $record))) (global.get $cgShiftV))))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_W))
+              (f32.sub (f32.load offset=44 (local.get $record)) (f32.load offset=36 (local.get $record))))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_H))
+              (f32.sub (f32.load offset=48 (local.get $record)) (f32.load offset=40 (local.get $record))))
+            (if (i32.and (i32.load offset=8 (local.get $record)) (i32.const 1))
+              (then
+                (memory.copy (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR)) (local.get $textColor) (i32.const 12))
+                (f32.store (i32.add (local.get $command) (i32.add (global.get $CMD_SVG_PATH_OFFSET_COLOR) (i32.const 12)))
+                  (f32.mul (f32.load offset=12 (local.get $textColor)) (f32.load offset=64 (local.get $record)))))
+              (else
+                (memory.copy (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR))
+                  (i32.add (local.get $record) (i32.const 52)) (i32.const 16))))
+            (call $cgAffineStoreF32 (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_XFORM)) (local.get $layer))
+            (if (local.get $hasGradient)
+              (then
+                ;; The gradient extension follows the transform block.
+                (local.set $extension (i32.add (local.get $command)
+                  (i32.add (global.get $CMD_SVG_PATH_OFFSET_XFORM) (i32.const 24))))
+                (i32.store8 (local.get $extension) (i32.load offset=68 (local.get $record)))
+                (i32.store8 offset=1 (local.get $extension) (i32.load offset=104 (local.get $record)))
+                (i32.store16 offset=2 (local.get $extension) (i32.const 0))
+                (i32.store offset=4 (local.get $extension)
+                  (if (result i32) (i32.eq (i32.load offset=108 (local.get $record)) (i32.const -1))
+                    (then (call $cgStopsIntern (i32.add (local.get $record) (global.get $CG_GRADIENT_FILL_SIZE))
+                      (i32.load offset=104 (local.get $record)) (local.get $textColor)))
+                    (else (i32.load offset=108 (local.get $record)))))
+                (memory.copy (i32.add (local.get $extension) (i32.const 8)) (i32.add (local.get $record) (i32.const 72)) (i32.const 32))))
+            (global.set $commandCursor (i32.add (local.get $command) (local.get $size)))))
+        (if (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_PUSH_GROUP))
+          (then
+            (local.set $command (global.get $commandCursor))
+            (call $emitPushOpacity (f32.load offset=8 (local.get $record)) (i32.load offset=4 (local.get $record))
+              (i32.const 0) (i32.const 0))
+            (i32.store8 (i32.add (local.get $command) (global.get $CMD_PUSH_OPACITY_OFFSET_COMPOSITE))
+              (i32.load offset=12 (local.get $record)))))
+        (if (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_POP_GROUP))
+          (then
+            (call $emitPopOpacity)))
+        (if (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_PUSH_CLIP))
+          (then
+            (call $cgEmitPushClip (local.get $record) (local.get $glyphPlacement) (local.get $clipDepth) (local.get $snap))
+            (local.set $clipDepth (i32.add (local.get $clipDepth) (i32.const 1)))))
+        (if (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_PUSH_MASK))
+          (then
+            (call $cgEmitPushMask (local.get $record) (local.get $glyphPlacement) (local.get $clipDepth) (local.get $snap))
+            (local.set $clipDepth (i32.add (local.get $clipDepth) (i32.const 1)))))
+        (if (i32.or (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_POP_CLIP))
+              (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_POP_MASK)))
+          (then
+            (local.set $clipDepth (i32.sub (local.get $clipDepth) (i32.const 1)))
+            (call $emitPopClip)
+            (local.set $saved (i32.add (global.get $cgScratch) (i32.add (i32.const 6656) (i32.mul (local.get $clipDepth) (i32.const 12)))))
+            (global.set $clipListBase (i32.load (local.get $saved)))
+            (global.set $clipListCount (i32.load offset=4 (local.get $saved)))
+            (global.set $clipArenaTop (i32.load offset=8 (local.get $saved)))))
+        ;; A bitmap glyph: one CMD_IMAGE over the em square above the pen
+        ;; (CMD_IMAGE_FLAG_GLYPH_BITMAP). Snapped text carries the
+        ;; placement's translation in its rectangle and no transform, so
+        ;; the raster plan snaps the origin; other text keeps the placement.
+        (if (i32.eq (i32.and (local.get $operation) (i32.const 255)) (global.get $CG_OP_BITMAP))
+          (then
+            (local.set $size (select (global.get $CMD_IMAGE_SIZE) (global.get $CMD_IMAGE_SIZE_XFORM) (local.get $snap)))
+            (local.set $command (call $commandReserve (local.get $size)))
+            (memory.fill (local.get $command) (i32.const 0) (local.get $size))
+            (i32.store8 (local.get $command) (global.get $CMD_IMAGE))
+            (i32.store8 (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_FLAGS))
+              (i32.or (global.get $CMD_IMAGE_FLAG_GLYPH_BITMAP)
+                (select (i32.const 0) (global.get $CMD_IMAGE_FLAG_TRANSFORM) (local.get $snap))))
+            (i32.store16 (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_INDEX))
+              (i32.add (global.get $COLOR_GLYPH_IMAGE_INDEX_BASE)
+                (call $cbSlot (local.get $fontIndex) (i32.load offset=4 (local.get $record)) (local.get $fontSize))))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_X))
+              (f32.demote_f64 (f64.add (local.get $x)
+                (select (f64.load offset=32 (local.get $placement)) (f64.const 0) (local.get $snap)))))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_Y))
+              (f32.demote_f64 (f64.sub
+                (f64.add (local.get $baselineY)
+                  (select (f64.load offset=40 (local.get $placement)) (f64.const 0) (local.get $snap)))
+                (f64.promote_f32 (local.get $fontSize)))))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_W)) (local.get $fontSize))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_H)) (local.get $fontSize))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_UV_W)) (f32.const 1))
+            (f32.store (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_UV_H)) (f32.const 1))
+            (if (i32.eqz (local.get $snap))
+              (then (call $cgAffineStoreF32 (i32.add (local.get $command) (global.get $CMD_IMAGE_OFFSET_XFORM)) (local.get $placement))))
+            (global.set $commandCursor (i32.add (local.get $command) (local.get $size)))))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.shr_u (local.get $operation) (i32.const 8))))
+        (br $operations)))
+      (if (local.get $isolated)
+        (then
+          (call $emitPopOpacity)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (global.set $cgPendingCount (i32.const 0)))

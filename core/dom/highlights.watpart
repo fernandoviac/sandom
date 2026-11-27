@@ -1,0 +1,624 @@
+  ;; Highlight pseudo-elements (CSS Pseudo 4 §3, CSS Custom Highlight API 1).
+  ;; Their pseudo-element kinds: 4 ::selection, 10 ::target-text,
+  ;; 11 ::search-text, 12 ::spelling-error, 13 ::grammar-error,
+  ;; 14 ::search-text:current, 15 ::search-text:not(:current), and 64 + a
+  ;; name identifier for ::highlight(name). A name's identifier is its
+  ;; 0-based index in the registry of names, which only grows, so a compiled
+  ;; selector keeps its kind for the life of the core. A search match
+  ;; overlay is of kind 14 (the current match) or 15 (another match), and
+  ;; cascades the ::search-text rules with those of its own kind.
+
+  ;; The properties that apply (§3.2), as IDL names for $cascadePropertyListed.
+  (data (i32.const 0x03603300)
+    "\05color\0fbackgroundColor\0ftextDecoration*\15textUnderlinePosition\13textUnderlineOffset"
+    "\0atextShadow\0bstrokeColor\09fillColor\0bstrokeWidth\03--*\00")
+
+  ;; The store fields of those properties, and the property of the
+  ;; text-decoration-line field.
+  (data (i32.const 0x036034c0)
+    "\05color\0fbackgroundColor\0ftextDecoration*\15textUnderlinePosition\13textUnderlineOffset"
+    "\0btextShadow*\0bstrokeColor\09fillColor\0bstrokeWidth\00")
+  (data (i32.const 0x03603540) "textDecorationLine")
+
+  ;; Highlight inheritance (CSS Pseudo 4 §3.5): a highlight record resolved
+  ;; against its element ($record) takes each field of an applicable
+  ;; property it does not declare from the same highlight of the parent
+  ;; element ($parentRecord), present or absent; the other properties
+  ;; (font-size, line-height, custom properties) stay the element's.
+  (func $highlightInheritFields (param $record i32) (param $parentRecord i32)
+    (local $store i32) (local $parentStore i32) (local $index i32) (local $entry i32) (local $names i32)
+    (local $count i32) (local $name i32) (local $length i32) (local $copy i32)
+    (local.set $store (i32.load offset=92 (local.get $record)))
+    (local.set $parentStore (i32.load offset=92 (local.get $parentRecord)))
+    ;; The record's own fields of those properties leave, by name copies.
+    (local.set $names (call $allocateTransient (i32.shl (i32.add (i32.load offset=4 (local.get $store)) (i32.const 1)) (i32.const 3))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $store))))
+      (local.set $entry (call $storeEntryAt (local.get $store) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $entries (i32.eqz (i32.load offset=8 (local.get $entry))))
+      (local.set $length (i32.load offset=4 (local.get $entry)))
+      (local.set $name (i32.add (call $storeArena (local.get $store)) (i32.load (local.get $entry))))
+      (br_if $entries (i32.eqz (call $highlightFieldInherits (local.get $record) (local.get $name) (local.get $length))))
+      (local.set $copy (call $allocateTransient (local.get $length)))
+      (memory.copy (local.get $copy) (local.get $name) (local.get $length))
+      (i32.store (i32.add (local.get $names) (i32.shl (local.get $count) (i32.const 3))) (local.get $copy))
+      (i32.store offset=4 (i32.add (local.get $names) (i32.shl (local.get $count) (i32.const 3))) (local.get $length))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $entries)))
+    (local.set $index (i32.const 0))
+    (block $deleted (loop $deleting
+      (br_if $deleted (i32.ge_u (local.get $index) (local.get $count)))
+      (call $storeDelete (local.get $store) (i32.load (i32.add (local.get $names) (i32.shl (local.get $index) (i32.const 3))))
+        (i32.load offset=4 (i32.add (local.get $names) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $deleting)))
+    ;; The parent highlight's fields of those properties come in.
+    (local.set $index (i32.const 0))
+    (block $copied (loop $copying
+      (br_if $copied (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $parentStore))))
+      (local.set $entry (call $storeEntryAt (local.get $parentStore) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $copying (i32.eqz (i32.load offset=8 (local.get $entry))))
+      (br_if $copying (i32.eqz (call $highlightFieldInherits (local.get $record)
+        (i32.add (call $storeArena (local.get $parentStore)) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry)))))
+      (call $storeCopyEntry (local.get $store) (local.get $parentStore) (local.get $entry))
+      (br $copying)))
+    ;; The resolved color the record keeps beside its store.
+    (if (call $highlightFieldInherits (local.get $record) (i32.const 0x036034c1) (i32.const 5))
+      (then (memory.copy (i32.add (local.get $record) (i32.const 40)) (i32.add (local.get $parentRecord) (i32.const 40)) (i32.const 32)))))
+
+  ;; Whether field [$name, $name + $length) belongs to an applicable
+  ;; property that $record's declarations leave to inheritance.
+  (func $highlightFieldInherits (param $record i32) (param $name i32) (param $length i32) (result i32)
+    (local $declaration i32) (local $entry i32) (local $property i32) (local $propertyLength i32)
+    (if (i32.eqz (call $cascadePropertyListed (i32.const 0x036034c0) (local.get $name) (local.get $length))) (then (return (i32.const 0))))
+    (local.set $property (local.get $name))
+    (local.set $propertyLength (local.get $length))
+    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e618c) (i32.const 14))
+      (then (local.set $property (i32.const 0x03603540)) (local.set $propertyLength (i32.const 18))))
+    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036c8800) (i32.const 14))
+      (then (local.set $propertyLength (i32.const 10))))
+    (local.set $entry (i32.load offset=12 (local.get $record)))
+    (block $done (loop $declarations
+      (br_if $done (i32.ge_u (local.get $declaration) (i32.load offset=8 (local.get $record))))
+      (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $property) (local.get $propertyLength))
+        (then (return (i32.const 0))))
+      (local.set $entry (i32.add (local.get $entry) (i32.const 16)))
+      (local.set $declaration (i32.add (local.get $declaration) (i32.const 1)))
+      (br $declarations)))
+    (i32.const 1))
+
+  ;; Each name: pointer and length, 8 bytes.
+  (global $highlightNames (mut i32) (i32.const 0))
+  (global $highlightNameCount (mut i32) (i32.const 0))
+  (global $highlightNameCapacity (mut i32) (i32.const 0))
+
+  ;; Whether $kind is a highlight pseudo-element kind.
+  (func $highlightKind (param $kind i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 4)) (i32.ge_u (local.get $kind) (i32.const 64)))
+      (i32.and (i32.ge_u (local.get $kind) (i32.const 10)) (i32.le_u (local.get $kind) (i32.const 15)))))
+
+  ;; Whether $kind is a search match overlay, drawn over the selection
+  ;; (CSS Pseudo 4 §3.6.1).
+  (func $highlightAboveSelection (param $kind i32) (result i32)
+    (i32.or (i32.eq (local.get $kind) (i32.const 11))
+      (i32.or (i32.eq (local.get $kind) (i32.const 14)) (i32.eq (local.get $kind) (i32.const 15)))))
+
+  ;; Whether [$pointer, $pointer + $length) is a <custom-ident> of
+  ;; identifier characters that does not start with a digit, or with a
+  ;; hyphen and a digit.
+  (func $highlightNameValid (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $first i32)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (local.set $first (i32.load8_u (local.get $pointer)))
+    (if (i32.and (i32.ge_u (local.get $first) (i32.const 48)) (i32.le_u (local.get $first) (i32.const 57))) (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $first) (i32.const 45)) (i32.gt_u (local.get $length) (i32.const 1)))
+      (then
+        (local.set $first (i32.load8_u offset=1 (local.get $pointer)))
+        (if (i32.and (i32.ge_u (local.get $first) (i32.const 48)) (i32.le_u (local.get $first) (i32.const 57))) (then (return (i32.const 0))))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.eqz (call $selectorIdentifierByte (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes)))
+    (i32.const 1))
+
+  ;; The identifier of a highlight name, registering it on first use. Names
+  ;; compare case-sensitively.
+  (func $highlightNameIdentifier (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $entry i32) (local $grown i32)
+    (block $missing (loop $names
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $highlightNameCount)))
+      (local.set $entry (i32.add (global.get $highlightNames) (i32.shl (local.get $index) (i32.const 3))))
+      (if (call $stringsEqual (local.get $pointer) (local.get $length) (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $names)))
+    (if (i32.ge_u (global.get $highlightNameCount) (global.get $highlightNameCapacity))
+      (then
+        (global.set $highlightNameCapacity (select (i32.shl (global.get $highlightNameCapacity) (i32.const 1)) (i32.const 8)
+          (global.get $highlightNameCapacity)))
+        (local.set $grown (call $allocate (i32.shl (global.get $highlightNameCapacity) (i32.const 3))))
+        (if (global.get $highlightNames)
+          (then
+            (memory.copy (local.get $grown) (global.get $highlightNames) (i32.shl (global.get $highlightNameCount) (i32.const 3)))
+            (call $free (global.get $highlightNames))))
+        (global.set $highlightNames (local.get $grown))))
+    (local.set $entry (i32.add (global.get $highlightNames) (i32.shl (global.get $highlightNameCount) (i32.const 3))))
+    (i32.store (local.get $entry) (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+    (i32.store offset=4 (local.get $entry) (local.get $length))
+    (global.set $highlightNameCount (i32.add (global.get $highlightNameCount) (i32.const 1)))
+    (i32.sub (global.get $highlightNameCount) (i32.const 1)))
+
+  ;; Resolved highlight styles, one cache per kind: 12 bytes each, the kind,
+  ;; its rows and their capacity. An 88-byte row holds the epoch, its flags
+  ;; (authored=1, background=2, color=4, decoration color=8), its
+  ;; background RGBA32 at 8, its glyph RGBA32 at 24, its decoration lines
+  ;; at 40 ($HIGHLIGHT_LINE_*), its decoration style at 44 (solid, double,
+  ;; dotted, dashed, wavy), its decoration thickness at 48 (f32 CSS px, -1
+  ;; auto, -2 from-font), its decoration RGBA32 at 56, its text shadows at
+  ;; 72 (count) and 76 ($highlightShadowsRead), its underline offset at 80
+  ;; (f32 CSS px, NaN auto) and its underline position at 84 (0 auto, 1
+  ;; under, 2 from-font). Row 0 is the empty inheritance root. A row lives
+  ;; until the epoch advances ($highlightStylesInvalidate).
+  (global $HIGHLIGHT_STYLE_ROW_SIZE i32 (i32.const 88))
+  (global $HIGHLIGHT_LINE_UNDERLINE i32 (i32.const 1))
+  (global $HIGHLIGHT_LINE_OVERLINE i32 (i32.const 2))
+  (global $HIGHLIGHT_LINE_THROUGH i32 (i32.const 4))
+  (global $HIGHLIGHT_LINE_SPELLING_ERROR i32 (i32.const 8))
+  (global $HIGHLIGHT_LINE_GRAMMAR_ERROR i32 (i32.const 16))
+  (global $highlightStyleCaches (mut i32) (i32.const 0))
+  (global $highlightStyleCacheCount (mut i32) (i32.const 0))
+  (global $highlightStyleCacheCapacity (mut i32) (i32.const 0))
+  (global $highlightStyleEpoch (mut i32) (i32.const 0))
+
+  (func $highlightStylesInvalidate
+    (local $index i32) (local $cache i32)
+    (global.set $highlightStyleEpoch (i32.add (global.get $highlightStyleEpoch) (i32.const 1)))
+    (if (global.get $highlightStyleEpoch) (then (return)))
+    (block $done (loop $caches
+      (br_if $done (i32.ge_u (local.get $index) (global.get $highlightStyleCacheCount)))
+      (local.set $cache (i32.add (global.get $highlightStyleCaches) (i32.mul (local.get $index) (i32.const 12))))
+      (memory.fill (i32.load offset=4 (local.get $cache)) (i32.const 0)
+        (i32.mul (i32.load offset=8 (local.get $cache)) (global.get $HIGHLIGHT_STYLE_ROW_SIZE)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $caches)))
+    (global.set $highlightStyleEpoch (i32.const 1)))
+
+  ;; The cache of $kind, sized for every node index.
+  (func $highlightStyleCache (param $kind i32) (result i32)
+    (local $index i32) (local $cache i32) (local $grown i32)
+    (block $missing (loop $caches
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $highlightStyleCacheCount)))
+      (local.set $cache (i32.add (global.get $highlightStyleCaches) (i32.mul (local.get $index) (i32.const 12))))
+      (br_if $missing (i32.eq (i32.load (local.get $cache)) (local.get $kind)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $caches)))
+    (if (i32.ge_u (local.get $index) (global.get $highlightStyleCacheCount))
+      (then
+        (if (i32.ge_u (global.get $highlightStyleCacheCount) (global.get $highlightStyleCacheCapacity))
+          (then
+            (global.set $highlightStyleCacheCapacity (select (i32.shl (global.get $highlightStyleCacheCapacity) (i32.const 1)) (i32.const 4)
+              (global.get $highlightStyleCacheCapacity)))
+            (local.set $grown (call $allocate (i32.mul (global.get $highlightStyleCacheCapacity) (i32.const 12))))
+            (if (global.get $highlightStyleCaches)
+              (then
+                (memory.copy (local.get $grown) (global.get $highlightStyleCaches) (i32.mul (global.get $highlightStyleCacheCount) (i32.const 12)))
+                (call $free (global.get $highlightStyleCaches))))
+            (global.set $highlightStyleCaches (local.get $grown))))
+        (local.set $cache (i32.add (global.get $highlightStyleCaches) (i32.mul (global.get $highlightStyleCacheCount) (i32.const 12))))
+        (i32.store (local.get $cache) (local.get $kind))
+        (i32.store offset=4 (local.get $cache) (i32.const 0))
+        (i32.store offset=8 (local.get $cache) (i32.const 0))
+        (global.set $highlightStyleCacheCount (i32.add (global.get $highlightStyleCacheCount) (i32.const 1)))))
+    (if (i32.gt_u (global.get $nextNodeIndex) (i32.load offset=8 (local.get $cache)))
+      (then
+        (if (i32.gt_u (global.get $nextNodeIndex) (i32.const 0x05555555))
+          (then (call $resourceError) (return (i32.const 0))))
+        (call $free (i32.load offset=4 (local.get $cache)))
+        (i32.store offset=8 (local.get $cache) (global.get $nextNodeIndex))
+        (i32.store offset=4 (local.get $cache) (call $allocate (i32.mul (global.get $nextNodeIndex) (global.get $HIGHLIGHT_STYLE_ROW_SIZE))))
+        (memory.fill (i32.load offset=4 (local.get $cache)) (i32.const 0) (i32.mul (global.get $nextNodeIndex) (global.get $HIGHLIGHT_STYLE_ROW_SIZE)))))
+    (local.get $cache))
+
+  ;; The resolved style of the $kind highlight of element $index: the
+  ;; cascade of its highlight rules, inheriting each property from the
+  ;; same highlight of its flat-tree parent (§3.5), and color inheriting
+  ;; currentColor at the root (no color flag).
+  (func $highlightStyle (param $index i32) (param $kind i32) (result i32)
+    (local $cache i32) (local $rows i32) (local $row i32) (local $parent i32) (local $node i32) (local $entry i32)
+    (local $declaration i32) (local $count i32) (local $flags i32) (local $slot i32)
+    (local $hasBackground i32) (local $currentColor i32) (local $component i32) (local $decorated i32)
+    (local $shadowed i32)
+    (local.set $cache (call $highlightStyleCache (local.get $kind)))
+    (if (i32.eqz (local.get $cache)) (then (return (i32.const 0))))
+    (local.set $rows (i32.load offset=4 (local.get $cache)))
+    (local.set $row (i32.add (local.get $rows) (i32.mul (local.get $index) (global.get $HIGHLIGHT_STYLE_ROW_SIZE))))
+    (if (i32.eqz (local.get $index)) (then (return (local.get $row))))
+    (if (i32.eq (i32.load (local.get $row)) (global.get $highlightStyleEpoch)) (then (return (local.get $row))))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (local.get $rows))))
+    (local.set $parent (call $highlightStyle (call $slotFlatTreeParentIndex (local.get $index)) (local.get $kind)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (memory.copy (local.get $row) (local.get $parent) (global.get $HIGHLIGHT_STYLE_ROW_SIZE))
+    (i32.store (local.get $row) (global.get $highlightStyleEpoch))
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (call $cascadeBegin)
+    (if (i32.eqz (call $cascadeCollectNode (local.get $node) (call $handleForIndex (local.get $index)) (local.get $kind)))
+      (then (return (i32.const 0))))
+    ;; A search match also takes the rules of every ::search-text.
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 14)) (i32.eq (local.get $kind) (i32.const 15)))
+      (then
+        (if (i32.eqz (call $cascadeCollectNode (local.get $node) (call $handleForIndex (local.get $index)) (i32.const 11)))
+          (then (return (i32.const 0))))))
+    (drop (call $cascadeFinish))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (i32.eqz (global.get $cascadeResultCount)) (then (return (local.get $row))))
+    (if (i32.eqz (call $computedResolveNode (local.get $node) (local.get $node) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (local.set $flags (i32.load offset=4 (local.get $row)))
+    (local.set $count (i32.load offset=8 (global.get $computedCurrent)))
+    (local.set $entry (i32.load offset=12 (global.get $computedCurrent)))
+    (block $done (loop $declarations
+      (br_if $done (i32.ge_u (local.get $declaration) (local.get $count)))
+      (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (i32.const 0x036e6100) (i32.const 5))
+        (then
+          (local.set $flags (i32.or (local.get $flags) (i32.const 5)))
+          (local.set $component (i32.const 0))
+          (loop $color
+            (f32.store (i32.add (i32.add (local.get $row) (i32.const 24)) (i32.mul (local.get $component) (i32.const 4)))
+              (f32.demote_f64 (f64.load (i32.add (i32.add (global.get $computedCurrent) (i32.const 40)) (i32.mul (local.get $component) (i32.const 8))))))
+            (local.set $component (i32.add (local.get $component) (i32.const 1)))
+            (br_if $color (i32.lt_u (local.get $component) (i32.const 4))))))
+      (if (i32.or
+        (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (i32.const 0x036e6106) (i32.const 10))
+        (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (i32.const 0x036e6111) (i32.const 15)))
+        (then
+          (local.set $hasBackground (i32.const 1))
+          (local.set $currentColor (call $selectorStringEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry))
+            (i32.const 0x036067a0) (i32.const 12) (i32.const 1)))))
+      ;; A declared decoration or underline longhand: the decoration
+      ;; resolves again.
+      (if (i32.ge_u (i32.load offset=4 (local.get $entry)) (i32.const 14))
+        (then
+          (if (i32.or (call $stringsEqual (i32.load (local.get $entry)) (i32.const 14) (i32.const 0x036e618c) (i32.const 14))
+                (call $stringsEqual (i32.load (local.get $entry)) (i32.const 13) (i32.const 0x036c80a0) (i32.const 13)))
+            (then (local.set $decorated (i32.const 1))))))
+      ;; A declared text-shadow: the shadows resolve again.
+      (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (i32.const 0x036c8921) (i32.const 10))
+        (then (local.set $shadowed (i32.const 1))))
+      (local.set $entry (i32.add (local.get $entry) (i32.const 16)))
+      (local.set $declaration (i32.add (local.get $declaration) (i32.const 1))) (br $declarations)))
+    (if (local.get $hasBackground)
+      (then
+        (local.set $flags (i32.or (local.get $flags) (i32.const 3)))
+        (if (local.get $currentColor)
+          (then
+            (if (i32.and (local.get $flags) (i32.const 4))
+              (then (memory.copy (i32.add (local.get $row) (i32.const 8)) (i32.add (local.get $row) (i32.const 24)) (i32.const 16)))
+              (else (local.set $flags (i32.and (local.get $flags) (i32.const -3))))))
+          (else
+            (global.set $engineStoreRecord (global.get $computedCurrent))
+            (local.set $slot (call $engineScalar (i32.const 0x03606db0) (i32.const 2)))
+            (if (i32.eqz (local.get $slot)) (then (call $resourceError) (return (i32.const 0))))
+            (local.set $component (i32.const 0))
+            (loop $background
+              (f32.store (i32.add (i32.add (local.get $row) (i32.const 8)) (i32.mul (local.get $component) (i32.const 4)))
+                (f32.demote_f64 (f64.load (i32.add (i32.add (local.get $slot) (i32.const 8)) (i32.mul (local.get $component) (i32.const 8))))))
+              (local.set $component (i32.add (local.get $component) (i32.const 1)))
+              (br_if $background (i32.lt_u (local.get $component) (i32.const 4))))))))
+    (if (local.get $decorated)
+      (then (local.set $flags (call $highlightDecorationRead (local.get $row) (local.get $flags)))))
+    (if (local.get $shadowed) (then (call $highlightShadowsRead (local.get $row))))
+    (i32.store offset=4 (local.get $row) (local.get $flags)) (local.get $row))
+
+  ;; Reads the text shadows of the resolved highlight record
+  ;; ($computedCurrent) into $row: their count at 72 and, at 76, a transient
+  ;; array of 32-byte shadows (x and y offsets, blur radius, then RGBA32 at
+  ;; 16), in the order listed. The rows of a frame live in one operation,
+  ;; as transient memory does.
+  (func $highlightShadowsRead (param $row i32)
+    (local $store i32) (local $entry i32) (local $count i32) (local $index i32) (local $item i32) (local $slot i32)
+    (local $shadows i32) (local $shadow i32)
+    (global.set $engineStoreRecord (global.get $computedCurrent))
+    (local.set $store (call $engineStore))
+    (local.set $entry (call $paintShadowList (local.get $store) (i32.const 0x036c8800) (i32.const 14)))
+    (local.set $count (call $paintShadowCount (local.get $entry)))
+    (if (local.get $count)
+      (then (local.set $shadows (call $allocateTransient (i32.shl (local.get $count) (i32.const 5))))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))))
+      (local.set $slot (i32.add (local.get $item) (i32.const 4)))
+      (local.set $shadow (i32.add (local.get $shadows) (i32.shl (local.get $index) (i32.const 5))))
+      (memory.fill (local.get $shadow) (i32.const 0) (i32.const 32))
+      (if (i32.and (i32.and (i32.load (local.get $item)) (i32.const 1)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 18)))
+        (then
+          (f32.store (local.get $shadow) (f32.demote_f64 (call $engineZoomed (f64.load offset=8 (local.get $slot)))))
+          (f32.store offset=4 (local.get $shadow) (f32.demote_f64 (call $engineZoomed (f64.load offset=16 (local.get $slot)))))
+          (f32.store offset=8 (local.get $shadow) (f32.demote_f64 (call $engineZoomed (f64.load offset=24 (local.get $slot)))))
+          (call $paintStoreColor (i32.add (local.get $shadow) (i32.const 16))
+            (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $each)))
+    (i32.store offset=72 (local.get $row) (local.get $count))
+    (i32.store offset=76 (local.get $row) (local.get $shadows)))
+
+  ;; Reads the decoration of the resolved highlight record ($computedCurrent)
+  ;; into $row and returns $flags with the decoration color bit.
+  (data (i32.const 0x03603480) "\09underline\08overline\0cline-through\0espelling-error\0dgrammar-error")
+  (func $highlightDecorationRead (param $row i32) (param $flags i32) (result i32)
+    (local $slot i32) (local $text i32) (local $end i32) (local $word i32) (local $index i32) (local $lines i32)
+    (local $component i32)
+    (global.set $engineStoreRecord (global.get $computedCurrent))
+    ;; text-decoration-line: the words of the textDecoration field (the
+    ;; first 14 bytes of "textDecorationColor") as line bits.
+    (local.set $slot (call $engineScalar (i32.const 0x036e618c) (i32.const 14)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 4)))
+      (then
+        (local.set $text (call $engineSlotText (local.get $slot)))
+        (local.set $end (i32.add (local.get $text) (i32.load offset=56 (local.get $slot))))
+        (block $done (loop $words
+          (block $skipped (loop $spaces
+            (br_if $skipped (i32.ge_u (local.get $text) (local.get $end)))
+            (br_if $skipped (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $text)))))
+            (local.set $text (i32.add (local.get $text) (i32.const 1))) (br $spaces)))
+          (br_if $done (i32.ge_u (local.get $text) (local.get $end)))
+          (local.set $word (local.get $text))
+          (block $ended (loop $letters
+            (br_if $ended (i32.ge_u (local.get $text) (local.get $end)))
+            (br_if $ended (call $htmlWhitespace (i32.load8_u (local.get $text))))
+            (local.set $text (i32.add (local.get $text) (i32.const 1))) (br $letters)))
+          (local.set $index (call $textPaintWord (i32.const 0x03603480) (i32.const 5)
+            (local.get $word) (i32.sub (local.get $text) (local.get $word))))
+          (if (i32.ge_s (local.get $index) (i32.const 0))
+            (then (local.set $lines (i32.or (local.get $lines) (i32.shl (i32.const 1) (local.get $index))))))
+          (br $words)))))
+    (i32.store offset=40 (local.get $row) (local.get $lines))
+    ;; text-decoration-style.
+    (i32.store offset=44 (local.get $row) (i32.const 0))
+    (local.set $slot (call $engineScalar (i32.const 0x036c8040) (i32.const 19)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 4)))
+      (then
+        (local.set $index (call $textPaintWord (i32.const 0x036aa750) (i32.const 5)
+          (call $engineSlotText (local.get $slot)) (i32.load offset=56 (local.get $slot))))
+        (if (i32.ge_s (local.get $index) (i32.const 0)) (then (i32.store offset=44 (local.get $row) (local.get $index))))))
+    ;; text-decoration-thickness in CSS px.
+    (f32.store offset=48 (local.get $row) (f32.demote_f64 (call $textDecorationLength (call $engineStore)
+      (i32.const 0x036c8020) (i32.const 23) (f64.load offset=24 (global.get $computedCurrent)) (f64.const -1))))
+    ;; text-underline-position (0 auto, 1 under, 2 from-font;
+    ;; $textDecorationApplyDetails), and text-underline-offset in CSS px
+    ;; with bit 4 of the position when it is a length.
+    (f32.store offset=80 (local.get $row) (f32.demote_f64 (call $textDecorationLength (call $engineStore)
+      (i32.const 0x036c80a0) (i32.const 19) (f64.load offset=24 (global.get $computedCurrent)) (f64.const nan))))
+    (local.set $index (i32.const 0))
+    (local.set $slot (call $engineScalar (i32.const 0x036c80c0) (i32.const 21)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.ge_u (i32.load offset=56 (local.get $slot)) (i32.const 5)))
+      (then
+        (if (call $stringsEqual (call $engineSlotText (local.get $slot)) (i32.load offset=56 (local.get $slot)) (i32.const 0x036c81b6) (i32.const 9))
+          (then (local.set $index (i32.const 2))))
+        (if (call $stringsEqual (call $engineSlotText (local.get $slot)) (i32.const 5) (i32.const 0x036c81c0) (i32.const 5))
+          (then (local.set $index (i32.const 1))))))
+    (if (f32.eq (f32.load offset=80 (local.get $row)) (f32.load offset=80 (local.get $row)))
+      (then (local.set $index (i32.or (local.get $index) (i32.const 4)))))
+    (i32.store offset=84 (local.get $row) (local.get $index))
+    ;; text-decoration-color: a resolved color other than currentcolor.
+    (local.set $flags (i32.and (local.get $flags) (i32.const -9)))
+    (local.set $slot (call $engineScalar (i32.const 0x036e1c00) (i32.const 19)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 17)))
+      (then
+        (if (i32.eqz (call $stringsEqual (call $engineSlotText (local.get $slot)) (i32.load offset=56 (local.get $slot))
+              (i32.const 0x036e111a) (i32.const 12)))
+          (then
+            (local.set $flags (i32.or (local.get $flags) (i32.const 8)))
+            (loop $color
+              (f32.store (i32.add (i32.add (local.get $row) (i32.const 56)) (i32.mul (local.get $component) (i32.const 4)))
+                (f32.demote_f64 (f64.load (i32.add (i32.add (local.get $slot) (i32.const 8)) (i32.mul (local.get $component) (i32.const 8))))))
+              (local.set $component (i32.add (local.get $component) (i32.const 1)))
+              (br_if $color (i32.lt_u (local.get $component) (i32.const 4))))))))
+    (local.get $flags))
+
+  ;; The highlight registries of the core's documents (CSS Custom Highlight
+  ;; API 1 and the surface ranges of the other overlays). A block holds one
+  ;; document's registry: 16 bytes, the document index, the record count
+  ;; and the records. A 48-byte record holds the overlay's pseudo-element
+  ;; kind, its range form (1 a live Range by its selection handle at 8, 2 a
+  ;; static range by its boundary points: start node handle at 16, start
+  ;; offset at 24, end node handle at 32, end offset at 40), in painting
+  ;; order from bottom to top.
+  (global $HIGHLIGHT_RECORD_SIZE i32 (i32.const 48))
+  (global $HIGHLIGHT_RANGE_LIVE i32 (i32.const 1))
+  (global $HIGHLIGHT_RANGE_STATIC i32 (i32.const 2))
+  (global $highlightBlocks (mut i32) (i32.const 0))
+  (global $highlightBlockCount (mut i32) (i32.const 0))
+  (global $highlightBlockCapacity (mut i32) (i32.const 0))
+
+  (func $highlightBlockOf (param $document i32) (result i32)
+    (local $index i32) (local $block i32)
+    (block $missing (loop $blocks
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $highlightBlockCount)))
+      (local.set $block (i32.add (global.get $highlightBlocks) (i32.shl (local.get $index) (i32.const 4))))
+      (if (i32.eq (i32.load (local.get $block)) (local.get $document)) (then (return (local.get $block))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $blocks)))
+    (i32.const 0))
+
+  ;; Replaces the registry of $document by the $count records at $records.
+  ;; A live record names a Range of the document; a static record names
+  ;; nodes of the core. Returns 1, or 0 with the error set.
+  (func (export "highlight_registry_set") (param $document i64) (param $records i32) (param $count i32) (result i32)
+    (local $documentIndex i32) (local $block i32) (local $index i32) (local $record i32) (local $grown i32) (local $bytes i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))
+    (local.set $bytes (i32.mul (local.get $count) (global.get $HIGHLIGHT_RECORD_SIZE)))
+    (if (i32.eqz (call $validByteRange (local.get $records) (local.get $bytes))) (then (call $continuationError) (return (i32.const 0))))
+    (block $checked (loop $records
+      (br_if $checked (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $index) (global.get $HIGHLIGHT_RECORD_SIZE))))
+      (if (i32.eqz (call $highlightKind (i32.load (local.get $record))))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036033a0) (i32.const 42) (i32.load (local.get $record)) (local.get $index))
+          (return (i32.const 0))))
+      (if (i32.eq (i32.load offset=4 (local.get $record)) (global.get $HIGHLIGHT_RANGE_LIVE))
+        (then (if (i32.eqz (call $selectionRequire (i64.load offset=8 (local.get $record)))) (then (return (i32.const 0)))))
+        (else
+          (if (i32.ne (i32.load offset=4 (local.get $record)) (global.get $HIGHLIGHT_RANGE_STATIC))
+            (then
+              (call $setError (i32.const 1) (i32.const 0x036033d0) (i32.const 54) (i32.load offset=4 (local.get $record)) (local.get $index))
+              (return (i32.const 0))))
+          (if (i32.eqz (call $requireNode (i64.load offset=16 (local.get $record)))) (then (return (i32.const 0))))
+          (if (i32.eqz (call $requireNode (i64.load offset=32 (local.get $record)))) (then (return (i32.const 0))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $records)))
+    (local.set $documentIndex (i32.wrap_i64 (local.get $document)))
+    (local.set $block (call $highlightBlockOf (local.get $documentIndex)))
+    (if (i32.eqz (local.get $block))
+      (then
+        (if (i32.eqz (local.get $count)) (then (return (i32.const 1))))
+        (if (i32.ge_u (global.get $highlightBlockCount) (global.get $highlightBlockCapacity))
+          (then
+            (global.set $highlightBlockCapacity (select (i32.shl (global.get $highlightBlockCapacity) (i32.const 1)) (i32.const 4)
+              (global.get $highlightBlockCapacity)))
+            (local.set $grown (call $allocate (i32.shl (global.get $highlightBlockCapacity) (i32.const 4))))
+            (if (global.get $highlightBlocks)
+              (then
+                (memory.copy (local.get $grown) (global.get $highlightBlocks) (i32.shl (global.get $highlightBlockCount) (i32.const 4)))
+                (call $free (global.get $highlightBlocks))))
+            (global.set $highlightBlocks (local.get $grown))))
+        (local.set $block (i32.add (global.get $highlightBlocks) (i32.shl (global.get $highlightBlockCount) (i32.const 4))))
+        (i32.store (local.get $block) (local.get $documentIndex))
+        (i32.store offset=4 (local.get $block) (i32.const 0))
+        (i32.store offset=8 (local.get $block) (i32.const 0))
+        (global.set $highlightBlockCount (i32.add (global.get $highlightBlockCount) (i32.const 1)))))
+    (if (i32.load offset=8 (local.get $block)) (then (call $free (i32.load offset=8 (local.get $block)))))
+    (i32.store offset=8 (local.get $block) (i32.const 0))
+    (i32.store offset=4 (local.get $block) (local.get $count))
+    (if (local.get $count)
+      (then
+        (i32.store offset=8 (local.get $block) (call $allocate (local.get $bytes)))
+        (memory.copy (i32.load offset=8 (local.get $block)) (local.get $records) (local.get $bytes)))
+      (else
+        ;; An empty registry gives its block to the last one.
+        (global.set $highlightBlockCount (i32.sub (global.get $highlightBlockCount) (i32.const 1)))
+        (memory.copy (local.get $block)
+          (i32.add (global.get $highlightBlocks) (i32.shl (global.get $highlightBlockCount) (i32.const 4))) (i32.const 16))))
+    (i32.const 1))
+  (data (i32.const 0x036033a0) "Highlight record kind is no highlight kind")
+  (data (i32.const 0x036033d0) "Highlight record range form is neither live nor static")
+
+  ;; A disposed document's registry goes with it.
+  (func $highlightDisposeDocument (param $document i32)
+    (local $block i32)
+    (local.set $block (call $highlightBlockOf (local.get $document)))
+    (if (i32.eqz (local.get $block)) (then (return)))
+    (call $free (i32.load offset=8 (local.get $block)))
+    (global.set $highlightBlockCount (i32.sub (global.get $highlightBlockCount) (i32.const 1)))
+    (memory.copy (local.get $block)
+      (i32.add (global.get $highlightBlocks) (i32.shl (global.get $highlightBlockCount) (i32.const 4))) (i32.const 16)))
+
+  ;; The kind of the ::highlight(name) of a registered name, or 0 when no
+  ;; selector can name it (the name is no <custom-ident>).
+  (func (export "highlight_name_kind") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (call $highlightNameValid (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (i32.add (i32.const 64) (call $highlightNameIdentifier (local.get $pointer) (local.get $length))))
+
+  ;; The overlays of the document of the frame being prepared: 8 bytes
+  ;; each, the kind and the ordered range (32 bytes, $selectionWriteSpans),
+  ;; or no range when the range is collapsed, reversed or no longer fits
+  ;; the tree.
+  (global $highlightOverlays (mut i32) (i32.const 0))
+  (global $highlightOverlayCount (mut i32) (i32.const 0))
+  (func $highlightOverlaysPrepare (param $document i64)
+    (local $block i32) (local $index i32) (local $record i32) (local $overlay i32) (local $entry i32) (local $range i32)
+    (local $a i32) (local $b i32)
+    (global.set $highlightOverlayCount (i32.const 0))
+    (local.set $block (call $highlightBlockOf (i32.wrap_i64 (local.get $document))))
+    (if (i32.eqz (local.get $block)) (then (return)))
+    (global.set $highlightOverlayCount (i32.load offset=4 (local.get $block)))
+    (global.set $highlightOverlays (call $allocateTransient (i32.shl (global.get $highlightOverlayCount) (i32.const 3))))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (global.get $highlightOverlayCount)))
+      (local.set $record (i32.add (i32.load offset=8 (local.get $block)) (i32.mul (local.get $index) (global.get $HIGHLIGHT_RECORD_SIZE))))
+      (local.set $overlay (i32.add (global.get $highlightOverlays) (i32.shl (local.get $index) (i32.const 3))))
+      (i32.store (local.get $overlay) (i32.load (local.get $record)))
+      (local.set $range (i32.const 0))
+      (if (i32.eq (i32.load offset=4 (local.get $record)) (global.get $HIGHLIGHT_RANGE_LIVE))
+        (then
+          (local.set $entry (call $continuationFind (i64.load offset=8 (local.get $record)) (i32.const 48)))
+          (if (local.get $entry) (then (local.set $range (call $selectionOrdered (local.get $entry))))))
+        (else
+          ;; A static range paints while its nodes are in the core, its
+          ;; offsets within their nodes, and its start not after its end.
+          (local.set $a (i32.wrap_i64 (i64.load offset=16 (local.get $record))))
+          (local.set $b (i32.wrap_i64 (i64.load offset=32 (local.get $record))))
+          (if (i32.and
+                (i64.eq (call $handleForIndex (local.get $a)) (i64.load offset=16 (local.get $record)))
+                (i64.eq (call $handleForIndex (local.get $b)) (i64.load offset=32 (local.get $record))))
+            (then
+              (if (i32.and (i32.and
+                    (f64.le (f64.load offset=24 (local.get $record)) (f64.convert_i32_u (call $selectionLength (call $selectionNode (local.get $a)))))
+                    (f64.le (f64.load offset=40 (local.get $record)) (f64.convert_i32_u (call $selectionLength (call $selectionNode (local.get $b))))))
+                  (i32.eq (call $selectionRoot (local.get $a)) (call $selectionRoot (local.get $b))))
+                (then
+                  (if (i32.le_s (call $selectionCompare (local.get $a) (f64.load offset=24 (local.get $record))
+                        (local.get $b) (f64.load offset=40 (local.get $record))) (i32.const 0))
+                    (then (local.set $range (i32.add (local.get $record) (i32.const 16)))))))))))
+      (i32.store offset=4 (local.get $overlay) (local.get $range))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $records))))
+
+  ;; Appends to row $index, the text node $node of element $element, the
+  ;; spans of the prepared overlays: those below the selection, or with
+  ;; $above the ::search-text overlays drawn over it.
+  (func $highlightOverlaySpans (param $index i32) (param $node i64) (param $element i32) (param $document i64) (param $above i32)
+    (local $overlay i32) (local $position i32) (local $kind i32) (local $style i32) (local $span i32) (local $output i32)
+    (local $flags i32) (local $defaults i32)
+    (if (i32.eqz (global.get $highlightOverlayCount)) (then (return)))
+    (local.set $output (call $allocateTransient (i32.const 16)))
+    (block $done (loop $overlays
+      (br_if $done (i32.ge_u (local.get $position) (global.get $highlightOverlayCount)))
+      (local.set $overlay (i32.add (global.get $highlightOverlays) (i32.shl (local.get $position) (i32.const 3))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (local.set $kind (i32.load (local.get $overlay)))
+      (br_if $overlays (i32.ne (call $highlightAboveSelection (local.get $kind)) (local.get $above)))
+      (br_if $overlays (i32.eqz (i32.load offset=4 (local.get $overlay))))
+      (br_if $overlays (i32.eqz (call $selectionWriteSpans (i32.load offset=4 (local.get $overlay)) (local.get $node) (local.get $output))))
+      (local.set $style (call $highlightStyle (local.get $element) (local.get $kind)))
+      (if (global.get $errorKind) (then (return)))
+      (local.set $flags (i32.load offset=4 (local.get $style)))
+      ;; Paired default colours (§3.3.1) apply while no author colour does:
+      ;; Mark and MarkText for ::target-text and ::search-text, and the
+      ;; current match's own pair.
+      (local.set $defaults (i32.const 0))
+      (if (i32.eqz (i32.and (local.get $flags) (i32.const 1)))
+        (then
+          (if (i32.or (i32.eq (local.get $kind) (i32.const 10))
+                (i32.or (i32.eq (local.get $kind) (i32.const 11)) (i32.eq (local.get $kind) (i32.const 15))))
+            (then (local.set $defaults (i32.const 0x03603410))))
+          (if (i32.eq (local.get $kind) (i32.const 14)) (then (local.set $defaults (i32.const 0x03603430))))))
+      (if (local.get $defaults) (then (local.set $flags (i32.const 6))))
+      (br_if $overlays (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 6)))
+        (i32.eqz (i32.or (i32.load offset=40 (local.get $style)) (i32.load offset=72 (local.get $style))))))
+      (local.set $span (call $renderer_engine_selectionSpanAppend (local.get $index)
+        (i32.load offset=8 (local.get $output)) (i32.load offset=12 (local.get $output)) (local.get $flags)))
+      (memory.copy (i32.add (local.get $span) (i32.const 16))
+        (select (local.get $defaults) (i32.add (local.get $style) (i32.const 8)) (local.get $defaults)) (i32.const 32))
+      (call $highlightSpanDecorate (local.get $span) (local.get $style))
+      (br $overlays))))
+  ;; Copies a style row's decoration into an engine span: its lines,
+  ;; style and thickness at 56, its color at 72, its underline offset and
+  ;; position at 96, and its text shadows.
+  (func $highlightSpanDecorate (param $span i32) (param $style i32)
+    (memory.copy (i32.add (local.get $span) (i32.const 56)) (i32.add (local.get $style) (i32.const 40)) (i32.const 16))
+    (memory.copy (i32.add (local.get $span) (i32.const 72)) (i32.add (local.get $style) (i32.const 56)) (i32.const 16))
+    (i64.store offset=96 (local.get $span) (i64.load offset=80 (local.get $style)))
+    (i32.store offset=8 (local.get $span)
+      (i32.or (i32.load offset=8 (local.get $span)) (i32.and (i32.load offset=4 (local.get $style)) (i32.const 8))))
+    (if (i32.load offset=72 (local.get $style))
+      (then
+        (memory.copy
+          (call $renderer_engine_selectionShadowsReserve (local.get $span) (i32.load offset=72 (local.get $style)))
+          (i32.load offset=76 (local.get $style))
+          (i32.shl (i32.load offset=72 (local.get $style)) (i32.const 5))))))
+  ;; The paired default colours: background then glyph, RGBA32 each.
+  ;; Mark and MarkText (CSS Color 4 §6.2), and the current search match's
+  ;; orange with black text.
+  (data (i32.const 0x03603410)
+    "\00\00\80\3f\00\00\80\3f\00\00\00\00\00\00\80\3f" "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\80\3f"
+    "\00\00\80\3f\97\96\16\3f\c9\c8\48\3e\00\00\80\3f" "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\80\3f")

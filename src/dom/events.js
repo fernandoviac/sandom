@@ -12,7 +12,7 @@ const EVENT_STATE = Object.freeze(Object.fromEntries([
 const EVENT_LISTENER_RETURNED = layoutConstant("EVENT_LISTENER_RETURNED");
 const EVENT_LISTENER_THREW = layoutConstant("EVENT_LISTENER_THREW");
 // The listener invocation and listener flags of event-dispatch.watpart.
-const EVENT_INVOCATION = Object.freeze(Object.fromEntries(["SIZE", "LISTENER", "IDENTITY", "INDEX", "PHASE", "FLAGS"]
+const EVENT_INVOCATION = Object.freeze(Object.fromEntries(["SIZE", "LISTENER", "IDENTITY", "INDEX", "PHASE", "FLAGS", "OWNER"]
   .map((name) => [name, layoutConstant(`EVENT_INVOCATION_${name}`)])));
 const EVENT_LISTENER_CAPTURE = layoutConstant("EVENT_LISTENER_CAPTURE");
 const EVENT_LISTENER_ONCE = layoutConstant("EVENT_LISTENER_ONCE");
@@ -24,7 +24,6 @@ const EVENT_LISTENER_PASSIVE = layoutConstant("EVENT_LISTENER_PASSIVE");
 // owns its path. Never reuse that owner's handles or callbacks in the new core.
 const bindingsByCore = new WeakMap();
 const targetsByCore = new WeakMap();
-const hostListenerDetailsByCallback = new WeakMap();
 // The wrapper of a detached node is weak (DomCore.wrapperFor; a connected
 // node's wrapper lives with its document's tree,
 // DomCore.connectedWrappersByDocument), but its listeners' callbacks
@@ -134,25 +133,6 @@ export function normalizeListenerOptions(options) {
     signal: options?.signal ?? null,
   };
 }
-export function markHostEventListener(callback, details) {
-  if (
-    typeof callback !== "function" ||
-    details === null ||
-    typeof details !== "object" ||
-    details.participant === null ||
-    details.participant === undefined ||
-    typeof details.runHostOperation !== "function"
-  ) {
-    throw new TypeError("Host event listener details are invalid");
-  }
-  hostListenerDetailsByCallback.set(
-    callback,
-    Object.freeze({
-      participant: details.participant,
-      runHostOperation: details.runHostOperation,
-    }),
-  );
-}
 
 function addListener(target, eventType, callback, normalized) {
   const binding = targetBinding(target);
@@ -170,6 +150,7 @@ function addListener(target, eventType, callback, normalized) {
     identity,
     (normalized.capture ? EVENT_LISTENER_CAPTURE : 0) | (normalized.once ? EVENT_LISTENER_ONCE : 0) |
       (normalized.passive ? EVENT_LISTENER_PASSIVE : 0),
+    HOST_LISTENER_OWNER,
   );
   if (handle === 0n) return;
   const retained = binding.callbacks.get(identity) ??
@@ -212,6 +193,7 @@ function removeListener(binding, eventType, callback, capture) {
     ...binding.core.input(eventType),
     identity,
     capture ? 1 : 0,
+    HOST_LISTENER_OWNER,
   );
   if (handle !== 0n) releaseRegistration(binding, handle);
 }
@@ -334,11 +316,10 @@ function isNode(value) {
     value._coreHandle !== undefined;
 }
 
-// The dispatch path entries and listener records of event-dispatch.watpart,
-// by WAT name without the EVENT_ prefix.
+// The dispatch path entries of event-dispatch.watpart, by WAT name without
+// the EVENT_ prefix.
 const EVENT = Object.freeze(Object.fromEntries([
   "PATH_SIZE", "PATH_IDENTITY", "PATH_NODE", "PATH_TARGET", "PATH_RELATED",
-  "LISTENER_SIZE", "LISTENER_PATH_INDEX", "LISTENER_CALLBACK",
 ].map((name) => [name, layoutConstant(`EVENT_${name}`)])));
 
 function decodeDispatchPath(core, handle) {
@@ -371,34 +352,44 @@ function decodeDispatchPath(core, handle) {
   });
 }
 
-function dispatchCoordinator(core, handle, path) {
-  const count = core.status("event_dispatch_listeners", handle);
-  const view = count === 0 ? null : core.output("event_dispatch_listeners");
-  let coordinator = null;
-  for (let index = 0; index < count; index++) {
-    const at = index * EVENT.LISTENER_SIZE;
-    const binding = path[view.getUint32(at + EVENT.LISTENER_PATH_INDEX, true)].binding;
-    const identity = view.getUint32(at + EVENT.LISTENER_CALLBACK, true);
-    const callback = binding.callbacks.get(identity)
-      ?.callback;
-    const details = hostListenerDetailsByCallback.get(callback);
-    if (!details) continue;
-    if (coordinator !== null && coordinator !== details.runHostOperation) {
-      throw new Error(
-        "One event path cannot span multiple host reaction coordinators",
-      );
-    }
-    coordinator = details.runHostOperation;
-  }
-  return coordinator;
-}
-
 // A listener: a function, called with the current target as `this`, or an
 // object with handleEvent.
 function invokeListener(callback, event) {
   return typeof callback === "function"
     ? callback.call(this, event)
     : callback.handleEvent(event);
+}
+
+// The owner of the listeners that this module registers (listener_add): the
+// JavaScript host's, which it invokes itself. A listener of another owner is
+// a drone's, which the dom module of that owner registered
+// (sandom-mothership-capability): the dispatch hands its invocation to the
+// document's dom page (setDroneListenerDelivery).
+const HOST_LISTENER_OWNER = 0;
+
+// The delivery of each document whose dom page serves drones' listeners:
+// deliver(owner, dispatch, token, eventState) gives the pending invocation
+// of dispatch `dispatch` to owner `owner`'s module, which invokes the
+// drone's listener and resumes the dispatch; it answers a promise that
+// settles then, or rejects with the error that names the drone and the
+// event when that module fails first (the dispatch ends, and the error
+// goes to the reporter), or null when the page resumed the dispatch itself
+// (an owner whose drone terminated).
+const droneListenerDeliveries = new WeakMap();
+export function setDroneListenerDelivery(document, deliver) {
+  droneListenerDeliveries.set(document, deliver);
+}
+
+// A dispatch that reached a drone's listener goes on after the drone's
+// closure returns, which is after the dispatch call returns: the call
+// cannot answer whether a cancelable event was canceled, and throws this
+// error instead of a guess. The dispatch goes on.
+function droneListenerPendingError(type, owner) {
+  const error = new Error(`dispatchEvent: the listener of a drone (dom module owner ${owner}) runs after this call ` +
+    `returns, so whether it canceled the cancelable event "${type}" is not known; the dispatch goes on. ` +
+    `Dispatch a non-cancelable event, or give the input to the page as user input.`);
+  error.name = "DroneListenerPendingError";
+  return error;
 }
 
 // The activation events of input runs (core/dom/input-run.watpart): the run
@@ -468,99 +459,119 @@ function dispatch(target, event, reportException, targetOverride = null) {
     state.path = [];
     state.visiblePath = [];
   };
-  try {
-    const path = decodeDispatchPath(core, handle);
-    state.path = path.map((entry) => entry.node);
-    state.visiblePath = state.path;
-    const coordinator = dispatchCoordinator(core, handle, path);
-    const advance = () => {
-      for (;;) {
-        const token = core.handle("event_dispatch_next", handle);
-        if (token === 0n) {
-          const accepted = core.status("event_dispatch_complete", handle) !== 0;
-          completed = true;
-          return accepted;
-        }
-        core.status("event_dispatch_invocation", handle);
-        const view = core.output("event_dispatch_invocation");
-        const listener = view.getBigUint64(EVENT_INVOCATION.LISTENER, true);
-        const identity = view.getUint32(EVENT_INVOCATION.IDENTITY, true);
-        const index = view.getUint32(EVENT_INVOCATION.INDEX, true);
-        const phase = view.getUint32(EVENT_INVOCATION.PHASE, true);
-        const flags = view.getUint32(EVENT_INVOCATION.FLAGS, true);
-        const current = path[index];
-        const currentBinding = current.binding;
-        const callback = currentBinding.callbacks.get(identity).callback;
-        state.currentTarget = current.node;
-        state.target = targetOverride ?? current.target;
-        state.currentRelatedTarget = isNode(state.relatedTarget)
-          ? current.related
-          : state.relatedTarget;
-        stateCore.status("event_state_listener", state.stateHandle, phase, flags);
-        const visibleCount = core.status(
-          "event_dispatch_visible_path",
-          handle,
-          index,
-        );
-        const visible = visibleCount === 0 ? null : core.output("event_dispatch_visible_path");
-        state.visiblePath = Array.from(
-          { length: visibleCount },
-          (_, offset) => path[visible.getUint32(offset * Uint32Array.BYTES_PER_ELEMENT, true)].node,
-        );
-        if (flags & EVENT_LISTENER_ONCE) releaseRegistration(currentBinding, listener);
-        let result;
-        let outcome = EVENT_LISTENER_RETURNED;
-        try {
-          result = enterComponentCode(listenerDocument, invokeListener, current.node, [callback, event]);
-        } catch (error) {
-          outcome = EVENT_LISTENER_THREW;
-          reportException(error);
-        }
-        if (result && typeof result.then === "function") {
-          return Promise.resolve(result).then(
-            () => {
-              stateCore.status("event_state_listener", state.stateHandle, -1, 0);
-              core.status("event_dispatch_resume", handle, token, outcome);
-              return advance();
-            },
-            (error) => {
-              stateCore.status("event_state_listener", state.stateHandle, -1, 0);
-              core.status("event_dispatch_resume", handle, token, EVENT_LISTENER_THREW);
-              throw error;
-            },
-          );
-        }
-        stateCore.status("event_state_listener", state.stateHandle, -1, 0);
-        core.status("event_dispatch_resume", handle, token, outcome);
-      }
-    };
-    const result = coordinator === null ? advance() : coordinator(advance);
-    if (result && typeof result.then === "function") {
-      return Promise.resolve(result).then(
-        (value) => {
-          finish();
-          return value;
-        },
-        (error) => {
-          finish();
-          throw error;
-        },
-      );
-    }
+  // DOM "dispatch" after the last listener: steps 11 and 12, then the
+  // activation behavior of a click that no listener canceled. A click
+  // that no listener canceled reaches the activation behavior of the
+  // hyperlink around its target (event_state_follows_hyperlink,
+  // src/dom/scripts.js). The click of an input run reaches it through the
+  // run (INPUT_EFFECT_HYPERLINK, src/dom/input-activation.js).
+  const conclude = (accepted) => {
     finish();
-    // A click that no listener canceled reaches the activation behavior of
-    // the hyperlink around its target (event_state_follows_hyperlink,
-    // src/dom/scripts.js). The click of an input run reaches it through
-    // the run (INPUT_EFFECT_HYPERLINK, src/dom/input-activation.js).
     if (document?._scriptProcessing && !runActivationEvents.has(event) &&
       stateCore.status("event_state_follows_hyperlink", state.stateHandle, ...stateCore.input(state.type)) !== 0) {
       document._scriptProcessing.followHyperlink(target);
     }
-    return result;
+    return accepted;
+  };
+  let path;
+  // The listeners from the next one on: the dispatch's accepted result
+  // after its last listener, or { owner, pending } when a drone's listener
+  // takes the invocation, whose module resumes the dispatch once `pending`
+  // settles.
+  const advance = () => {
+    for (;;) {
+      const token = core.handle("event_dispatch_next", handle);
+      if (token === 0n) {
+        const accepted = core.status("event_dispatch_complete", handle) !== 0;
+        completed = true;
+        return accepted;
+      }
+      core.status("event_dispatch_invocation", handle);
+      const view = core.output("event_dispatch_invocation");
+      const listener = view.getBigUint64(EVENT_INVOCATION.LISTENER, true);
+      const identity = view.getUint32(EVENT_INVOCATION.IDENTITY, true);
+      const index = view.getUint32(EVENT_INVOCATION.INDEX, true);
+      const phase = view.getUint32(EVENT_INVOCATION.PHASE, true);
+      const flags = view.getUint32(EVENT_INVOCATION.FLAGS, true);
+      const owner = view.getUint32(EVENT_INVOCATION.OWNER, true);
+      const current = path[index];
+      const currentBinding = current.binding;
+      state.currentTarget = current.node;
+      state.target = targetOverride ?? current.target;
+      state.currentRelatedTarget = isNode(state.relatedTarget)
+        ? current.related
+        : state.relatedTarget;
+      if (owner !== HOST_LISTENER_OWNER) {
+        const deliver = droneListenerDeliveries.get(document ?? windowDocument);
+        if (deliver === undefined) {
+          throw new Error(`dispatchEvent: the dispatch of "${state.type}" reached a listener of dom module owner ${owner}, ` +
+            "and the document has no dom page to give it to");
+        }
+        if (core !== stateCore) {
+          throw new Error(`dispatchEvent: the dispatch of "${state.type}" reached a drone's listener on a document of ` +
+            "another core than its event's state");
+        }
+        const pending = deliver(owner, Number(handle), Number(token), Number(state.stateHandle));
+        if (pending === null) continue;
+        return { owner, pending };
+      }
+      const callback = currentBinding.callbacks.get(identity).callback;
+      stateCore.status("event_state_listener", state.stateHandle, phase, flags);
+      const visibleCount = core.status(
+        "event_dispatch_visible_path",
+        handle,
+        index,
+      );
+      const visible = visibleCount === 0 ? null : core.output("event_dispatch_visible_path");
+      state.visiblePath = Array.from(
+        { length: visibleCount },
+        (_, offset) => path[visible.getUint32(offset * Uint32Array.BYTES_PER_ELEMENT, true)].node,
+      );
+      if (flags & EVENT_LISTENER_ONCE) releaseRegistration(currentBinding, listener);
+      // DOM "inner invoke": a listener's return value is ignored, so an
+      // async listener's promise does not hold the dispatch.
+      let outcome = EVENT_LISTENER_RETURNED;
+      try {
+        enterComponentCode(listenerDocument, invokeListener, current.node, [callback, event]);
+      } catch (error) {
+        outcome = EVENT_LISTENER_THREW;
+        reportException(error);
+      }
+      stateCore.status("event_state_listener", state.stateHandle, -1, 0);
+      core.status("event_dispatch_resume", handle, token, outcome);
+    }
+  };
+  // The rest of a dispatch that a drone's listener took: once the drone's
+  // module resumed it, the listeners after it, until the next drone's or
+  // the end. A failure ends the dispatch and goes to the reporter.
+  const continueAfter = (pending) => {
+    pending.then(() => {
+      const result = advance();
+      if (typeof result === "boolean") conclude(result);
+      else continueAfter(result.pending);
+    }).catch((error) => {
+      finish();
+      reportException(error);
+    });
+  };
+  let result;
+  try {
+    path = decodeDispatchPath(core, handle);
+    state.path = path.map((entry) => entry.node);
+    state.visiblePath = state.path;
+    result = advance();
   } catch (error) {
     finish();
     throw error;
   }
+  if (typeof result === "boolean") return conclude(result);
+  continueAfter(result.pending);
+  // The answer that no listener after this point can change: a canceled
+  // event stays canceled, and a non-cancelable one is not canceled.
+  const flagsNow = stateCore.status("event_state_flags", state.stateHandle);
+  if ((flagsNow & EVENT_STATE.CANCELED) !== 0) return false;
+  if ((flagsNow & EVENT_STATE.CANCELABLE) === 0) return true;
+  throw droneListenerPendingError(state.type, result.owner);
 }
 
 export const { addEventListener, removeEventListener, dispatchEvent } =

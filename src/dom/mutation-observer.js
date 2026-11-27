@@ -1,3 +1,4 @@
+import { registerMutationObserverScheduler } from "../dom-wasm/core.js";
 import { createMutationObserverClass } from "./dom-bindings.generated.js";
 import { enterComponentCode } from "./component-code.js";
 import { layoutConstant } from "../wasm/layout-table.js";
@@ -218,3 +219,5 @@ export function scheduleMutationObservers(core) {
     queueMicrotask(() => deliverMutationCheckpoint(core, owner));
   }
 }
+
+registerMutationObserverScheduler(scheduleMutationObservers);

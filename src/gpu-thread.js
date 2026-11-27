@@ -39,12 +39,25 @@ const QUEUED_CALLS = new Set([
     'resolveQuerySet', 'pushDebugGroup', 'popDebugGroup', 'insertDebugMarker', 'beginRenderPass',
     'beginComputePass', 'finish'].map((member) => `GPUCommandEncoder.${member}`),
   'GPUQueue.writeBuffer', 'GPUQueue.writeTexture', 'GPUQueue.submit',
-  'GPUTexture.createView', 'GPUDevice.createBindGroup', 'GPUDevice.createCommandEncoder', 'GPUDevice.createSampler',
+  'GPUTexture.createView', 'GPUTexture.destroy', 'GPUDevice.createBindGroup', 'GPUDevice.createCommandEncoder', 'GPUDevice.createSampler',
   'GPURenderPipeline.getBindGroupLayout', 'GPUComputePipeline.getBindGroupLayout',
   // A canvas's current texture is presented at the end of the GPU thread's
   // task that took it, so it travels with the frame's pass and submit.
   'GPUCanvasContext.getCurrentTexture',
 ]);
+const ERROR_FILTERS = new Set(['validation', 'out-of-memory', 'internal']);
+// Device calls that queue for some arguments only: those for which WebGPU
+// throws nothing on the calling thread. A buffer that is not mapped at
+// creation is described by its descriptor (size, usage, the unmapped
+// state); WebGPU reports its validation errors through the device.
+function queueableDeviceCall(member, arguments_) {
+  if (member === 'pushErrorScope') return ERROR_FILTERS.has(arguments_[0]);
+  if (member !== 'createBuffer') return false;
+  const descriptor = arguments_[0];
+  if (descriptor === null || typeof descriptor !== 'object' || Object.getPrototypeOf(descriptor) !== Object.prototype) return false;
+  const { size, usage, mappedAtCreation } = descriptor;
+  return !mappedAtCreation && Number.isSafeInteger(size) && size >= 0 && Number.isInteger(usage) && usage >= 0 && usage <= 0xffffffff;
+}
 
 // The provider module executes on the GPU thread. It exports
 // provideDevice({adapter, descriptor, options}, {reply, throw}); its return is
@@ -306,7 +319,8 @@ export function createGpuThread({ provider = null, gpuModule = null } = {}, oper
       observeDevice(handle, queue, receiver) { core.gpu_thread_device_register(state, handle, queue); devices.set(handle, receiver); },
       call(owner, member, arguments_, resultType) {
         const request = packet(owner, member, arguments_, resultType, 'call', false);
-        if (QUEUED_CALLS.has(`${owner.name}.${member}`)) {
+        const deviceQueued = owner.name === 'GPUDevice' && queueableDeviceCall(member, arguments_);
+        if (deviceQueued || QUEUED_CALLS.has(`${owner.name}.${member}`)) {
           checkOpen();
           queued.push(request);
           queuedTransfers.push(...request.transferables);
@@ -315,6 +329,10 @@ export function createGpuThread({ provider = null, gpuModule = null } = {}, oper
           if (resultType === 'value') return undefined;
           const descriptor = arguments_[0];
           const label = descriptor !== null && typeof descriptor === 'object' && descriptor.label !== undefined ? `${descriptor.label}` : '';
+          if (resultType === 'GPUBuffer') {
+            return createGpuFacade(transport, { type: resultType, handle: request.resultHandle, label, deviceHandle: owner.handle,
+              attributes: { size: descriptor.size, usage: descriptor.usage, mapState: 'unmapped' } });
+          }
           return createGpuFacade(transport, { type: resultType, handle: request.resultHandle, label });
         }
         if (owner.name !== 'GPUDevice' || member !== 'destroy') return synchronize(request);
@@ -410,6 +428,16 @@ export function createGpuThread({ provider = null, gpuModule = null } = {}, oper
         } catch (error) { core.gpu_buffer_range_release(owner.mapping, pointer); throw error; }
       },
       unmapBuffer(owner, destroy) {
+        // An unmapped buffer has no mapping to cancel and no range to write
+        // back, so its destroy needs no reply.
+        if (destroy && GPU_BUFFER_STATES.get(core.gpu_buffer_status(owner.mapping)) === 'unmapped') {
+          checkOpen();
+          const request = packet(owner, 'destroy', [], 'value', 'call', false);
+          queued.push(request);
+          queuedTransfers.push(...request.transferables);
+          releaseMapping(owner, true);
+          return undefined;
+        }
         cancelMapping(owner);
         if (!destroy && (core.gpu_buffer_mapping_mode(owner.mapping) & 2)) {
           for (let pointer = core.gpu_buffer_range_head(owner.mapping); pointer; pointer = core.gpu_buffer_range_next(pointer)) {

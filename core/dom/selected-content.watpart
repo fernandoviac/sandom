@@ -1,0 +1,533 @@
+  ;; The selectedcontent element (HTML §4.10.7, "update a select's
+  ;; descendant selectedcontent elements"): each selectedcontent element
+  ;; that is not disabled holds a clone of the children of its select's
+  ;; selected option.
+  ;;
+  ;; Three paths update a select's selectedcontent elements:
+  ;; - A change of the selection (the selectedIndex, value and selected
+  ;;   setters, a reset, a choice, the selected, disabled, size and
+  ;;   multiple attributes) marks the select ($selectedContentMark). The
+  ;;   marked selects update when the host next takes the callback records
+  ;;   (callback_records_export, records.watpart), after the operation that
+  ;;   marked them, so the records of the update travel with that
+  ;;   operation's. A forced mark updates; another updates only when the
+  ;;   selected option is not the one last cloned, which stands for HTML's
+  ;;   "hasChanged" of the selectedness setting algorithm.
+  ;; - The insertion, removal and move of an option or a selectedcontent
+  ;;   element queue an update ($selectedContentQueue): the select's
+  ;;   pending selectedcontent update. The host runs the queued updates in
+  ;;   a microtask (selected_content_run_queued) when
+  ;;   selected_content_queued_value is not 0. An update by another path
+  ;;   ends the pending update, so the queued one does nothing.
+  ;; - The post-connection steps of an inserted option or selectedcontent
+  ;;   element, and an option's children parsed steps, update at once.
+  ;; Until a selectedcontent element exists, nothing marks or queues.
+  (data (i32.const 0x036de300) "selectedcontent")
+
+  ;; selectedcontent elements made so far: 0 keeps every mark free.
+  (global $selectedContentElements (mut i32) (i32.const 0))
+  ;; Marked selects, 16 bytes each: handle@0, forced@8.
+  (global $selectedContentPending (mut i32) (i32.const 0))
+  (global $selectedContentPendingCount (export "selected_content_pending_value") (mut i32) (i32.const 0))
+  (global $selectedContentPendingCapacity (mut i32) (i32.const 0))
+  ;; Selects with a pending selectedcontent update, 16 bytes each:
+  ;; handle@0.
+  (global $selectedContentQueued (mut i32) (i32.const 0))
+  (global $selectedContentQueuedCount (export "selected_content_queued_value") (mut i32) (i32.const 0))
+  (global $selectedContentQueuedCapacity (mut i32) (i32.const 0))
+  ;; The option each updated select cloned last, 16 bytes each: select
+  ;; handle@0, option handle@8 (0 for none). An entry whose select is gone
+  ;; leaves at the next lookup.
+  (global $selectedContentCloned (mut i32) (i32.const 0))
+  (global $selectedContentClonedCount (mut i32) (i32.const 0))
+  (global $selectedContentClonedCapacity (mut i32) (i32.const 0))
+  ;; An update in progress: its own changes mark and queue nothing.
+  (global $selectedContentUpdating (mut i32) (i32.const 0))
+  ;; The old parent of the node that a move (moveBefore) detached, for the
+  ;; moving steps that its insertion runs.
+  (global $selectedContentMoveParent (mut i32) (i32.const 0))
+  ;; The disabled flag that $selectedContentDisabledness computed.
+  (global $selectedContentDisabled (mut i32) (i32.const 0))
+
+  ;; Element [$pointer, +$length), its node name, was made (nodes.watpart
+  ;; $allocateNode): an HTML element's is upper case.
+  (func $selectedContentCreated (param $pointer i32) (param $length i32)
+    (if (i32.ne (local.get $length) (i32.const 15)) (then (return)))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (i32.const 15) (i32.const 0x036de300) (i32.const 15))
+      (then (global.set $selectedContentElements (i32.add (global.get $selectedContentElements) (i32.const 1))))))
+
+  ;; A 16-byte entry list at $list of $count entries with room for
+  ;; $capacity, grown to hold one more: the new list (the capacity in
+  ;; $selectedContentGrownCapacity).
+  (global $selectedContentGrownCapacity (mut i32) (i32.const 0))
+  (func $selectedContentGrow (param $list i32) (param $count i32) (param $capacity i32) (result i32)
+    (local $grown i32)
+    (global.set $selectedContentGrownCapacity (local.get $capacity))
+    (if (i32.lt_u (local.get $count) (local.get $capacity)) (then (return (local.get $list))))
+    (global.set $selectedContentGrownCapacity
+      (select (i32.shl (local.get $capacity) (i32.const 1)) (i32.const 8) (local.get $capacity)))
+    (local.set $grown (call $allocate (i32.shl (global.get $selectedContentGrownCapacity) (i32.const 4))))
+    (memory.copy (local.get $grown) (local.get $list) (i32.shl (local.get $count) (i32.const 4)))
+    (call $free (local.get $list))
+    (local.get $grown))
+
+  ;; Marks select $select for an update: forced when $forced, else only
+  ;; when its selected option is not the one last cloned.
+  (func $selectedContentMarkAs (param $select i32) (param $forced i32)
+    (local $handle i64) (local $at i32) (local $entry i32)
+    (if (i32.eqz (global.get $selectedContentElements)) (then (return)))
+    (if (global.get $selectedContentUpdating) (then (return)))
+    (if (i32.eqz (local.get $select)) (then (return)))
+    (local.set $handle (call $handleForIndex (local.get $select)))
+    (block $absent (loop $entries
+      (br_if $absent (i32.ge_u (local.get $at) (global.get $selectedContentPendingCount)))
+      (local.set $entry (i32.add (global.get $selectedContentPending) (i32.shl (local.get $at) (i32.const 4))))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $handle))
+        (then
+          (i32.store offset=8 (local.get $entry) (i32.or (i32.load offset=8 (local.get $entry)) (local.get $forced)))
+          (return)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries)))
+    (global.set $selectedContentPending (call $selectedContentGrow (global.get $selectedContentPending)
+      (global.get $selectedContentPendingCount) (global.get $selectedContentPendingCapacity)))
+    (global.set $selectedContentPendingCapacity (global.get $selectedContentGrownCapacity))
+    (local.set $entry (i32.add (global.get $selectedContentPending) (i32.shl (global.get $selectedContentPendingCount) (i32.const 4))))
+    (i64.store (local.get $entry) (local.get $handle))
+    (i32.store offset=8 (local.get $entry) (local.get $forced))
+    (global.set $selectedContentPendingCount (i32.add (global.get $selectedContentPendingCount) (i32.const 1))))
+  ;; A step updates select $select's selectedcontent elements whatever its
+  ;; selection did: a setter, a reset, a choice or the multiple attribute.
+  (func $selectedContentMark (param $select i32)
+    (call $selectedContentMarkAs (local.get $select) (i32.const 1)))
+  ;; Attribute $attribute of element $index changed (HTML, the option and
+  ;; select attribute change steps): an option's selected or disabled
+  ;; attribute, an optgroup's disabled attribute (which disables its
+  ;; options), or a select's size attribute, updates when the selection
+  ;; changed; a select's multiple attribute updates.
+  (func $selectedContentAttributeChanged (param $index i32) (param $attribute i32)
+    (local $name i32) (local $length i32)
+    (if (i32.eqz (global.get $selectedContentElements)) (then (return)))
+    (if (global.get $selectedContentUpdating) (then (return)))
+    (local.set $name (i32.load offset=20 (local.get $attribute)))
+    (local.set $length (i32.load offset=24 (local.get $attribute)))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6))
+      (then
+        (if (i32.or (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e583e) (i32.const 8))
+              (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e5847) (i32.const 8)))
+          (then (call $selectedContentMarkAs (call $inputControlOwnerSelect (local.get $index)) (i32.const 0))))
+        (return)))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5904) (i32.const 8))
+      (then
+        (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e5847) (i32.const 8))
+          (then (call $selectedContentMarkAs
+            (call $selectedContentNearestSelect (local.get $index) (i32.const 0) (i32.const 0)) (i32.const 0))))
+        (return)))
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))) (then (return)))
+    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036bd070) (i32.const 4))
+      (then (call $selectedContentMarkAs (local.get $index) (i32.const 0)) (return)))
+    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036bd060) (i32.const 8))
+      (then (call $selectedContentMarkAs (local.get $index) (i32.const 1)))))
+
+  ;; The node after $node in the tree order of the subtree of $root, or 0.
+  (func $selectedContentNextInSubtree (param $node i32) (param $root i32) (result i32)
+    (local $next i32)
+    (local.set $next (i32.load offset=20 (call $slotNode (local.get $node))))
+    (if (local.get $next) (then (return (local.get $next))))
+    (block $climbed (loop $climb
+      (br_if $climbed (i32.eq (local.get $node) (local.get $root)))
+      (local.set $next (i32.load offset=32 (call $slotNode (local.get $node))))
+      (if (local.get $next) (then (return (local.get $next))))
+      (local.set $node (i32.load offset=16 (call $slotNode (local.get $node))))
+      (br_if $climbed (i32.eqz (local.get $node)))
+      (br $climb)))
+    (i32.const 0))
+
+  ;; The ancestor after $index on the ancestor chain of a node of the
+  ;; subtree of $root that lay under $outer: its parent within the
+  ;; subtree, then $outer and its ancestors. With $root 0 the chain is
+  ;; the tree's as it is.
+  (func $selectedContentChainNext (param $index i32) (param $root i32) (param $outer i32) (result i32)
+    (if (i32.and (i32.ne (local.get $root) (i32.const 0)) (i32.eq (local.get $index) (local.get $root)))
+      (then (return (local.get $outer))))
+    (i32.load offset=16 (call $slotNode (local.get $index))))
+
+  ;; HTML's "get the nearest ancestor select" for option $option, over the
+  ;; chain of $selectedContentChainNext: the first select, or 0 past a
+  ;; datalist, an hr, an option or a second optgroup.
+  (func $selectedContentNearestSelect (param $option i32) (param $root i32) (param $outer i32) (result i32)
+    (local $index i32) (local $optgroup i32)
+    (local.set $index (call $selectedContentChainNext (local.get $option) (local.get $root) (local.get $outer)))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6)) (then (return (local.get $index))))
+      (if (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6))
+            (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e590d) (i32.const 8))
+              (call $inputControlTag (local.get $index) (i32.const 0x036e5916) (i32.const 2))))
+        (then (return (i32.const 0))))
+      (if (call $inputControlTag (local.get $index) (i32.const 0x036e5904) (i32.const 8))
+        (then
+          (if (local.get $optgroup) (then (return (i32.const 0))))
+          (local.set $optgroup (i32.const 1))))
+      (local.set $index (call $selectedContentChainNext (local.get $index) (local.get $root) (local.get $outer)))
+      (br $ancestors)))
+    (i32.const 0))
+
+  ;; HTML's "recalculate a selectedcontent element's disabledness" for
+  ;; selectedcontent $content, over the chain of $selectedContentChainNext:
+  ;; its nearest select ancestor, or 0, with its disabled flag in
+  ;; $selectedContentDisabled: set by a second select ancestor, or by an
+  ;; option or selectedcontent ancestor.
+  (func $selectedContentDisabledness (param $content i32) (param $root i32) (param $outer i32) (result i32)
+    (local $index i32) (local $select i32)
+    (global.set $selectedContentDisabled (i32.const 0))
+    (local.set $index (call $selectedContentChainNext (local.get $content) (local.get $root) (local.get $outer)))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))
+        (then
+          (if (local.get $select)
+            (then (global.set $selectedContentDisabled (i32.const 1)) (br $done)))
+          (local.set $select (local.get $index)))
+        (else
+          (if (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6))
+                (call $inputControlTag (local.get $index) (i32.const 0x036de300) (i32.const 15)))
+            (then (global.set $selectedContentDisabled (i32.const 1)) (br $done)))))
+      (local.set $index (call $selectedContentChainNext (local.get $index) (local.get $root) (local.get $outer)))
+      (br $ancestors)))
+    (local.get $select))
+
+  ;; The entry of $selectedContentCloned for select $handle, made when
+  ;; $make; 0 without one. Entries whose select is gone leave first.
+  (func $selectedContentClonedEntry (param $handle i64) (param $make i32) (result i32)
+    (local $at i32) (local $entry i32) (local $last i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (global.get $selectedContentClonedCount)))
+      (local.set $entry (i32.add (global.get $selectedContentCloned) (i32.shl (local.get $at) (i32.const 4))))
+      (if (i32.eqz (call $datalistLive (i64.load (local.get $entry))))
+        (then
+          (global.set $selectedContentClonedCount (i32.sub (global.get $selectedContentClonedCount) (i32.const 1)))
+          (local.set $last (i32.add (global.get $selectedContentCloned) (i32.shl (global.get $selectedContentClonedCount) (i32.const 4))))
+          (i64.store (local.get $entry) (i64.load (local.get $last)))
+          (i64.store offset=8 (local.get $entry) (i64.load offset=8 (local.get $last)))
+          (br $entries)))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $handle)) (then (return (local.get $entry))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries)))
+    (if (i32.eqz (local.get $make)) (then (return (i32.const 0))))
+    (global.set $selectedContentCloned (call $selectedContentGrow (global.get $selectedContentCloned)
+      (global.get $selectedContentClonedCount) (global.get $selectedContentClonedCapacity)))
+    (global.set $selectedContentClonedCapacity (global.get $selectedContentGrownCapacity))
+    (local.set $entry (i32.add (global.get $selectedContentCloned) (i32.shl (global.get $selectedContentClonedCount) (i32.const 4))))
+    (i64.store (local.get $entry) (local.get $handle))
+    (i64.store offset=8 (local.get $entry) (i64.const 0))
+    (global.set $selectedContentClonedCount (i32.add (global.get $selectedContentClonedCount) (i32.const 1)))
+    (local.get $entry))
+
+  ;; Whether select $select's selected option is not the one it cloned
+  ;; last: the selectedness setting algorithm changed its selection since.
+  (func $selectedContentSelectionMoved (param $select i32) (result i32)
+    (local $entry i32) (local $option i32)
+    (local.set $option (call $selectSelectedOption (local.get $select)))
+    (local.set $entry (call $selectedContentClonedEntry (call $handleForIndex (local.get $select)) (i32.const 0)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.ne (local.get $option) (i32.const 0)))))
+    (i64.ne (i64.load offset=8 (local.get $entry))
+      (if (result i64) (local.get $option) (then (call $handleForIndex (local.get $option))) (else (i64.const 0)))))
+
+  ;; Updates every marked select.
+  (func $selectedContentFlush
+    (local $at i32) (local $entry i32) (local $handle i64) (local $select i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (global.get $selectedContentPendingCount)))
+      (local.set $entry (i32.add (global.get $selectedContentPending) (i32.shl (local.get $at) (i32.const 4))))
+      (local.set $handle (i64.load (local.get $entry)))
+      (if (call $datalistLive (local.get $handle))
+        (then
+          (local.set $select (i32.wrap_i64 (local.get $handle)))
+          (if (i32.or (i32.load offset=8 (local.get $entry)) (call $selectedContentSelectionMoved (local.get $select)))
+            (then (call $selectedContentUpdate (local.get $select))))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries)))
+    (global.set $selectedContentPendingCount (i32.const 0)))
+
+  ;; The position of select $select in the queued list, or -1.
+  (func $selectedContentQueuedAt (param $select i32) (result i32)
+    (local $handle i64) (local $at i32)
+    (local.set $handle (call $handleForIndex (local.get $select)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (global.get $selectedContentQueuedCount)))
+      (if (i64.eq (i64.load (i32.add (global.get $selectedContentQueued) (i32.shl (local.get $at) (i32.const 4)))) (local.get $handle))
+        (then (return (local.get $at))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries)))
+    (i32.const -1))
+
+  ;; Ends select $select's pending selectedcontent update, keeping the
+  ;; order of the others.
+  (func $selectedContentUnqueue (param $select i32)
+    (local $at i32) (local $entry i32)
+    (local.set $at (call $selectedContentQueuedAt (local.get $select)))
+    (if (i32.lt_s (local.get $at) (i32.const 0)) (then (return)))
+    (local.set $entry (i32.add (global.get $selectedContentQueued) (i32.shl (local.get $at) (i32.const 4))))
+    (memory.copy (local.get $entry) (i32.add (local.get $entry) (i32.const 16))
+      (i32.shl (i32.sub (i32.sub (global.get $selectedContentQueuedCount) (local.get $at)) (i32.const 1)) (i32.const 4)))
+    (global.set $selectedContentQueuedCount (i32.sub (global.get $selectedContentQueuedCount) (i32.const 1))))
+
+  ;; Whether select $select has a selectedcontent descendant.
+  (func $selectedContentHasDescendant (param $select i32) (result i32)
+    (local $node i32)
+    (local.set $node (i32.load offset=20 (call $slotNode (local.get $select))))
+    (block $walked (loop $walk
+      (br_if $walked (i32.eqz (local.get $node)))
+      (if (call $inputControlTag (local.get $node) (i32.const 0x036de300) (i32.const 15)) (then (return (i32.const 1))))
+      (local.set $node (call $selectedContentNextInSubtree (local.get $node) (local.get $select)))
+      (br $walk)))
+    (i32.const 0))
+
+  ;; HTML's "queue an update of a select's descendant selectedcontent
+  ;; elements": nothing while one is pending or without a selectedcontent
+  ;; descendant.
+  (func $selectedContentQueue (param $select i32)
+    (local $entry i32)
+    (if (i32.eqz (local.get $select)) (then (return)))
+    (if (global.get $selectedContentUpdating) (then (return)))
+    (if (i32.ge_s (call $selectedContentQueuedAt (local.get $select)) (i32.const 0)) (then (return)))
+    (if (i32.eqz (call $selectedContentHasDescendant (local.get $select))) (then (return)))
+    (global.set $selectedContentQueued (call $selectedContentGrow (global.get $selectedContentQueued)
+      (global.get $selectedContentQueuedCount) (global.get $selectedContentQueuedCapacity)))
+    (global.set $selectedContentQueuedCapacity (global.get $selectedContentGrownCapacity))
+    (local.set $entry (i32.add (global.get $selectedContentQueued) (i32.shl (global.get $selectedContentQueuedCount) (i32.const 4))))
+    (i64.store (local.get $entry) (call $handleForIndex (local.get $select)))
+    (global.set $selectedContentQueuedCount (i32.add (global.get $selectedContentQueuedCount) (i32.const 1))))
+
+  ;; The microtask of the queued updates: each select whose update is
+  ;; still pending updates, in the order they were queued. The host takes
+  ;; the records after it.
+  (func (export "selected_content_run_queued")
+    (local $handle i64)
+    (call $beginOperation)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (global.get $selectedContentQueuedCount)))
+      (local.set $handle (i64.load (global.get $selectedContentQueued)))
+      (if (call $datalistLive (local.get $handle))
+        (then (call $selectedContentUpdate (i32.wrap_i64 (local.get $handle))))
+        (else (call $selectedContentUnqueueAt (i32.const 0))))
+      (br $entries))))
+  (func $selectedContentUnqueueAt (param $at i32)
+    (local $entry i32)
+    (local.set $entry (i32.add (global.get $selectedContentQueued) (i32.shl (local.get $at) (i32.const 4))))
+    (memory.copy (local.get $entry) (i32.add (local.get $entry) (i32.const 16))
+      (i32.shl (i32.sub (i32.sub (global.get $selectedContentQueuedCount) (local.get $at)) (i32.const 1)) (i32.const 4)))
+    (global.set $selectedContentQueuedCount (i32.sub (global.get $selectedContentQueuedCount) (i32.const 1))))
+
+  ;; HTML's "update an option's nearest ancestor select" for option
+  ;; $option, whose old nearest select is the one on the chain of
+  ;; $selectedContentChainNext ($root, $outer) and whose new one its
+  ;; tree's: when they differ, each of them queues an update when the
+  ;; option is selected or the selection moved.
+  (func $selectedContentOptionMoved (param $option i32) (param $root i32) (param $outer i32)
+    (local $old i32) (local $new i32) (local $selected i32)
+    (local.set $old (call $selectedContentNearestSelect (local.get $option) (local.get $root) (local.get $outer)))
+    (local.set $new (call $selectedContentNearestSelect (local.get $option) (i32.const 0) (i32.const 0)))
+    (if (i32.eq (local.get $old) (local.get $new)) (then (return)))
+    (local.set $selected (call $inputControlSelected (local.get $option)))
+    (if (local.get $old)
+      (then (if (i32.or (local.get $selected) (call $selectedContentSelectionMoved (local.get $old)))
+        (then (call $selectedContentQueue (local.get $old))))))
+    (if (local.get $new)
+      (then (if (i32.or (local.get $selected) (call $selectedContentSelectionMoved (local.get $new)))
+        (then (call $selectedContentQueue (local.get $new)))))))
+
+  ;; Node $nodeIndex left node $parentIndex (HTML, the option removing
+  ;; steps). A move keeps the old parent for the moving steps of its
+  ;; insertion.
+  (func $selectedContentRemoved (param $parentIndex i32) (param $nodeIndex i32)
+    (local $node i32)
+    (if (i32.eqz (global.get $selectedContentElements)) (then (return)))
+    (if (global.get $selectedContentUpdating) (then (return)))
+    (if (global.get $callbackRecordsMoving)
+      (then (global.set $selectedContentMoveParent (local.get $parentIndex)) (return)))
+    (local.set $node (local.get $nodeIndex))
+    (block $walked (loop $walk
+      (br_if $walked (i32.eqz (local.get $node)))
+      (if (call $inputControlTag (local.get $node) (i32.const 0x036e580d) (i32.const 6))
+        (then (call $selectedContentOptionMoved (local.get $node) (local.get $nodeIndex) (local.get $parentIndex))))
+      (local.set $node (call $selectedContentNextInSubtree (local.get $node) (local.get $nodeIndex)))
+      (br $walk))))
+
+  ;; Node $nodeIndex was inserted into node $parentIndex, or moved there
+  ;; (HTML, the insertion, moving and post-connection steps of option and
+  ;; selectedcontent elements).
+  (func $selectedContentInserted (param $parentIndex i32) (param $nodeIndex i32)
+    (local $node i32) (local $select i32) (local $oldSelect i32) (local $wasDisabled i32) (local $outer i32)
+    (if (i32.eqz (global.get $selectedContentElements)) (then (return)))
+    (if (global.get $selectedContentUpdating) (then (return)))
+    (if (global.get $callbackRecordsMoving)
+      (then
+        (local.set $outer (global.get $selectedContentMoveParent))
+        (global.set $selectedContentMoveParent (i32.const 0))
+        (local.set $node (local.get $nodeIndex))
+        (block $moved (loop $walk
+          (br_if $moved (i32.eqz (local.get $node)))
+          (if (call $inputControlTag (local.get $node) (i32.const 0x036e580d) (i32.const 6))
+            (then (call $selectedContentOptionMoved (local.get $node) (local.get $nodeIndex) (local.get $outer))))
+          (if (call $inputControlTag (local.get $node) (i32.const 0x036de300) (i32.const 15))
+            (then
+              (local.set $oldSelect (call $selectedContentDisabledness (local.get $node) (local.get $nodeIndex) (local.get $outer)))
+              (local.set $wasDisabled (global.get $selectedContentDisabled))
+              (local.set $select (call $selectedContentDisabledness (local.get $node) (i32.const 0) (i32.const 0)))
+              (if (i32.eqz (i32.or (i32.or (global.get $selectedContentDisabled) (i32.eqz (local.get $select)))
+                    (i32.or (call $validityHasAttribute (local.get $select) (i32.const 0x036bd060) (i32.const 8))
+                      (i32.and (i32.eqz (local.get $wasDisabled)) (i32.eq (local.get $select) (local.get $oldSelect))))))
+                (then (call $selectedContentQueue (local.get $select))))))
+          (local.set $node (call $selectedContentNextInSubtree (local.get $node) (local.get $nodeIndex)))
+          (br $walk)))
+        (return)))
+    ;; Inserted options and selectedcontent elements that are not
+    ;; connected update no selectedcontent element.
+    (if (i32.eqz (call $customConnected (call $slotNode (local.get $nodeIndex)))) (then (return)))
+    (local.set $node (local.get $nodeIndex))
+    (block $inserted (loop $walk
+      (br_if $inserted (i32.eqz (local.get $node)))
+      (if (call $inputControlTag (local.get $node) (i32.const 0x036e580d) (i32.const 6))
+        (then (call $selectedContentOptionMoved (local.get $node) (local.get $nodeIndex) (i32.const 0))))
+      (if (call $inputControlTag (local.get $node) (i32.const 0x036de300) (i32.const 15))
+        (then
+          (local.set $select (call $selectedContentDisabledness (local.get $node) (i32.const 0) (i32.const 0)))
+          (if (i32.eqz (i32.or (i32.or (global.get $selectedContentDisabled) (i32.eqz (local.get $select)))
+                (call $validityHasAttribute (local.get $select) (i32.const 0x036bd060) (i32.const 8))))
+            (then (call $selectedContentQueue (local.get $select))))))
+      (local.set $node (call $selectedContentNextInSubtree (local.get $node) (local.get $nodeIndex)))
+      (br $walk)))
+    ;; The post-connection steps: whichever inserted option or
+    ;; selectedcontent element comes first performs its select's pending
+    ;; update.
+    (local.set $node (local.get $nodeIndex))
+    (block $connected (loop $walk
+      (br_if $connected (i32.eqz (local.get $node)))
+      (local.set $select (i32.const 0))
+      (if (call $inputControlTag (local.get $node) (i32.const 0x036e580d) (i32.const 6))
+        (then (local.set $select (call $selectedContentNearestSelect (local.get $node) (i32.const 0) (i32.const 0)))))
+      (if (call $inputControlTag (local.get $node) (i32.const 0x036de300) (i32.const 15))
+        (then (local.set $select (call $selectedContentDisabledness (local.get $node) (i32.const 0) (i32.const 0)))))
+      (if (local.get $select)
+        (then (if (i32.ge_s (call $selectedContentQueuedAt (local.get $select)) (i32.const 0))
+          (then (call $selectedContentUpdate (local.get $select))))))
+      (local.set $node (call $selectedContentNextInSubtree (local.get $node) (local.get $nodeIndex)))
+      (br $walk))))
+
+  ;; HTML's option children parsed steps: the parser popped option
+  ;; $option; a selected one updates its select's selectedcontent.
+  (func $selectedContentOptionParsed (param $option i32)
+    (local $select i32)
+    (if (i32.eqz (global.get $selectedContentElements)) (then (return)))
+    (if (i32.eqz (call $datalistLive (call $handleForIndex (local.get $option)))) (then (return)))
+    (local.set $select (call $selectedContentNearestSelect (local.get $option) (i32.const 0) (i32.const 0)))
+    (if (i32.eqz (local.get $select)) (then (return)))
+    (if (i32.eqz (call $inputControlSelected (local.get $option))) (then (return)))
+    (call $selectedContentUpdate (local.get $select)))
+
+  ;; Document index $documentIndex is disposed: its selects leave the
+  ;; lists.
+  (func $selectedContentDisposeDocument (param $documentIndex i32)
+    (local $at i32) (local $entry i32) (local $last i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (global.get $selectedContentClonedCount)))
+      (local.set $entry (i32.add (global.get $selectedContentCloned) (i32.shl (local.get $at) (i32.const 4))))
+      (if (call $popupHostDisposed (i64.load (local.get $entry)) (local.get $documentIndex))
+        (then
+          (global.set $selectedContentClonedCount (i32.sub (global.get $selectedContentClonedCount) (i32.const 1)))
+          (local.set $last (i32.add (global.get $selectedContentCloned) (i32.shl (global.get $selectedContentClonedCount) (i32.const 4))))
+          (i64.store (local.get $entry) (i64.load (local.get $last)))
+          (i64.store offset=8 (local.get $entry) (i64.load offset=8 (local.get $last)))
+          (br $entries)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries)))
+    (local.set $at (i32.const 0))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (global.get $selectedContentPendingCount)))
+      (local.set $entry (i32.add (global.get $selectedContentPending) (i32.shl (local.get $at) (i32.const 4))))
+      (if (call $popupHostDisposed (i64.load (local.get $entry)) (local.get $documentIndex))
+        (then
+          (global.set $selectedContentPendingCount (i32.sub (global.get $selectedContentPendingCount) (i32.const 1)))
+          (local.set $last (i32.add (global.get $selectedContentPending) (i32.shl (global.get $selectedContentPendingCount) (i32.const 4))))
+          (i64.store (local.get $entry) (i64.load (local.get $last)))
+          (i64.store offset=8 (local.get $entry) (i64.load offset=8 (local.get $last)))
+          (br $entries)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries)))
+    (local.set $at (i32.const 0))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (global.get $selectedContentQueuedCount)))
+      (if (call $popupHostDisposed (i64.load (i32.add (global.get $selectedContentQueued) (i32.shl (local.get $at) (i32.const 4))))
+            (local.get $documentIndex))
+        (then (call $selectedContentUnqueueAt (local.get $at)) (br $entries)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries))))
+
+  ;; HTML's "update a select's descendant selectedcontent elements": ends
+  ;; the select's pending update; without the multiple attribute, each of
+  ;; its selectedcontent descendants that is not disabled takes a clone of
+  ;; the children of its selected option, or nothing without one.
+  (func $selectedContentUpdate (param $select i32)
+    (local $node i32) (local $option i32) (local $cloned i32)
+    (call $selectedContentUnqueue (local.get $select))
+    (local.set $option (call $selectSelectedOption (local.get $select)))
+    (local.set $cloned (call $selectedContentClonedEntry (call $handleForIndex (local.get $select)) (i32.const 1)))
+    (i64.store offset=8 (local.get $cloned)
+      (if (result i64) (local.get $option) (then (call $handleForIndex (local.get $option))) (else (i64.const 0))))
+    (if (call $validityHasAttribute (local.get $select) (i32.const 0x036bd060) (i32.const 8)) (then (return)))
+    (global.set $selectedContentUpdating (i32.const 1))
+    (local.set $node (i32.load offset=20 (call $slotNode (local.get $select))))
+    (block $walked (loop $walk
+      (br_if $walked (i32.eqz (local.get $node)))
+      (if (call $inputControlTag (local.get $node) (i32.const 0x036de300) (i32.const 15))
+        (then
+          (if (i32.eq (call $selectedContentDisabledness (local.get $node) (i32.const 0) (i32.const 0)) (local.get $select))
+            (then (if (i32.eqz (global.get $selectedContentDisabled))
+              (then (call $selectedContentFill (local.get $node) (local.get $option))))))))
+      (local.set $node (call $selectedContentNextInSubtree (local.get $node) (local.get $select)))
+      (br $walk)))
+    (global.set $selectedContentUpdating (i32.const 0)))
+
+  ;; Whether element $index is one that a clone of an option's children
+  ;; leaves out (HTML, "clone an option into a selectedcontent"): a script
+  ;; (HTML or SVG), frame, iframe, embed or object element.
+  (func $selectedContentLeftOut (param $index i32) (result i32)
+    (i32.or
+      (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5919) (i32.const 6))
+        (call $inputControlTag (local.get $index) (i32.const 0x036d8ca0) (i32.const 5)))
+      (i32.or (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036d8514) (i32.const 6))
+          (call $inputControlTag (local.get $index) (i32.const 0x036d851c) (i32.const 5)))
+        (call $inputControlTag (local.get $index) (i32.const 0x036e58f6) (i32.const 6)))))
+
+  ;; Replaces the children of selectedcontent $content with a clone of the
+  ;; children of option $option, without its script, frame, iframe, embed
+  ;; and object elements, or with nothing when $option is 0.
+  (func $selectedContentFill (param $content i32) (param $option i32)
+    (local $fragment i32) (local $child i32) (local $clone i32) (local $next i32)
+    (if (local.get $option)
+      (then
+        (local.set $fragment (call $rangeFragment (i32.load offset=12 (call $slotNode (local.get $content)))))
+        (local.set $child (i32.load offset=20 (call $slotNode (local.get $option))))
+        (block $cloned (loop $children
+          (br_if $cloned (i32.eqz (local.get $child)))
+          (local.set $clone (call $rangeClone (local.get $child) (i32.const 1)))
+          (if (local.get $clone) (then (drop (call $rangeAppend (local.get $fragment) (local.get $clone)))))
+          (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+          (br $children)))
+        ;; The left-out elements leave the fragment in tree order; the walk
+        ;; continues after each removed subtree.
+        (local.set $child (i32.load offset=20 (call $slotNode (local.get $fragment))))
+        (block $filtered (loop $walk
+          (br_if $filtered (i32.eqz (local.get $child)))
+          (if (call $selectedContentLeftOut (local.get $child))
+            (then
+              (local.set $next (call $inputControlNextSkipping (local.get $child) (local.get $fragment)))
+              (drop (call $removeChildNode (call $handleForIndex (i32.load offset=16 (call $slotNode (local.get $child))))
+                (call $handleForIndex (local.get $child))))
+              (local.set $child (local.get $next)))
+            (else (local.set $child (call $selectedContentNextInSubtree (local.get $child) (local.get $fragment)))))
+          (br $walk)))))
+    (drop (call $replaceChildrenNode (call $handleForIndex (local.get $content))
+      (if (result i64) (local.get $fragment) (then (call $handleForIndex (local.get $fragment))) (else (i64.const 0)))))
+    (if (local.get $fragment) (then (call $eventReleaseNode (call $handleForIndex (local.get $fragment))))))

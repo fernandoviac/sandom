@@ -1,0 +1,873 @@
+  ;; Native font-family answering (plans/dom/PLAN-host-neutral-dom-authoring-abi.md,
+  ;; step 6c-3a). A session answers every font-family value the cascade
+  ;; requested when the session began. The core resolves each value against
+  ;; the catalog, checks the document's unavailable families, publishes
+  ;; generic families, reads the zero-advance ratio of the primary family and
+  ;; records the fallbacks of failed font resources. It asks the host only
+  ;; for data it cannot get itself:
+  ;;
+  ;;   1 system family named N (output N): font_answer_family
+  ;;   2 generic family named N (output N): font_answer_family
+  ;;   3 metrics face of family key K (output K): font_answer_metrics
+  ;;
+  ;; font_answer_next returns 0 when every value is answered; the answers are
+  ;; written together, after every publication of the session, because a
+  ;; family publication clears the cascade's family table.
+  ;;
+  ;; Session payload (continuation kind 78): catalog@40 (i64), document@48
+  ;; (i64), values@56 (owned {pointer, length} rows of owned copies), value
+  ;; count@60, value cursor@64, phase@68, active query@72 (i64), answers@80
+  ;; (24-byte rows: keys@0 (owned {pointer, length} rows), key count@4,
+  ;; ratio f64@8, resolved@16), key cursor@84, request name@88/92 (borrowed
+  ;; from the active query or the answer), ratio key@96/100 (owned), query
+  ;; purpose@104 (0 the value, 1 the ratio family of a generic key).
+  ;;
+  ;; Phases: 0 next value, 1 value query, 2 waiting for a system family,
+  ;; 3 generic families, 4 waiting for a generic family, 5 ratio key,
+  ;; 6 ratio, 7 waiting for a metrics face, 8 done.
+
+  (global $FONT_FAMILY_METRICS_READ i32 (i32.const 0x100))
+  (global $FONT_ANSWER_KIND i32 (i32.const 78))
+  (data (i32.const 0x036af200) "font answer session is waiting for an answer")
+  (data (i32.const 0x036af240) "font answer has no pending request of this kind")
+  (data (i32.const 0x036af280) "a resolved system font family needs identity and CSS family values")
+  (data (i32.const 0x036af300) "host:")
+  (data (i32.const 0x036af340) "font answer wrote its answers and font-family values are pending")
+
+  ;; String lists: nodes {next@0, pointer@4, length@8} of owned copies.
+  (func $fontStringListFree (param $node i32)
+    (local $next i32)
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $node)))
+      (local.set $next (i32.load (local.get $node)))
+      (call $free (i32.load offset=4 (local.get $node))) (call $free (local.get $node))
+      (local.set $node (local.get $next)) (br $nodes))))
+  (func $fontStringListFind (param $node i32) (param $pointer i32) (param $length i32) (result i32)
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (call $stringsEqual (i32.load offset=4 (local.get $node)) (i32.load offset=8 (local.get $node))
+          (local.get $pointer) (local.get $length))
+        (then (return (local.get $node))))
+      (local.set $node (i32.load (local.get $node))) (br $nodes)))
+    (i32.const 0))
+  ;; Adds a copy of the string to the list at $link unless the list has it.
+  (func $fontStringListAdd (param $link i32) (param $pointer i32) (param $length i32)
+    (local $node i32)
+    (if (call $fontStringListFind (i32.load (local.get $link)) (local.get $pointer) (local.get $length)) (then (return)))
+    (local.set $node (call $allocate (i32.const 12)))
+    (i32.store (local.get $node) (i32.load (local.get $link)))
+    (i32.store offset=4 (local.get $node) (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+    (i32.store offset=8 (local.get $node) (local.get $length))
+    (i32.store (local.get $link) (local.get $node)))
+  ;; Removes the string from the list at $link.
+  (func $fontStringListRemove (param $link i32) (param $pointer i32) (param $length i32)
+    (local $node i32)
+    (block $done (loop $nodes
+      (local.set $node (i32.load (local.get $link)))
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (call $stringsEqual (i32.load offset=4 (local.get $node)) (i32.load offset=8 (local.get $node))
+          (local.get $pointer) (local.get $length))
+        (then
+          (i32.store (local.get $link) (i32.load (local.get $node)))
+          (call $free (i32.load offset=4 (local.get $node))) (call $free (local.get $node))
+          (return)))
+      (local.set $link (local.get $node)) (br $nodes))))
+  (func $fontFallbackClear (param $entry i32)
+    (call $fontStringListFree (i32.load offset=20 (local.get $entry)))
+    (i32.store offset=20 (local.get $entry) (i32.const 0)))
+
+  ;; Records $key as the selected fallback of each failed font resource of
+  ;; the binding whose family font-family value $value names.
+  (func $fontRecordFallback (param $binding i32) (param $value i32) (param $valueLength i32)
+    (param $key i32) (param $keyLength i32)
+    (local $entry i32)
+    (if (i32.eqz (local.get $binding)) (then (return)))
+    (local.set $entry (i32.load offset=16 (local.get $binding)))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 2))
+        (then
+          (if (call $fontListContainsNormalized (local.get $value) (local.get $valueLength)
+              (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))
+            (then (call $fontStringListAdd (i32.add (local.get $entry) (i32.const 20)) (local.get $key) (local.get $keyLength))))))
+      (local.set $entry (i32.load (local.get $entry))) (br $entries))))
+
+  (func $fontAnswerError (param $message i32) (param $length i32)
+    (call $setError (i32.const 9) (local.get $message) (local.get $length) (i32.const 0) (i32.const 0)))
+
+  (func $fontAnswerRequire (param $handle i64) (result i32)
+    (call $continuationRequire (local.get $handle) (global.get $FONT_ANSWER_KIND)))
+
+  ;; Whether $key starts with "generic:".
+  (func $fontKeyIsGeneric (param $key i32) (param $length i32) (result i32)
+    (if (i32.lt_u (local.get $length) (i32.const 8)) (then (return (i32.const 0))))
+    (i64.eq (i64.load (local.get $key)) (i64.load (i32.const 0x036af000))))
+
+  ;; The requests of font_answer_next: FONT_REQUEST_DONE (every value is
+  ;; answered), a system family record, a generic family record, the
+  ;; metrics face of a family.
+  (global $FONT_REQUEST_DONE i32 (i32.const 0))
+  (global $FONT_REQUEST_SYSTEM_FAMILY i32 (i32.const 1))
+  (global $FONT_REQUEST_GENERIC_FAMILY i32 (i32.const 2))
+  (global $FONT_REQUEST_METRICS_FACE i32 (i32.const 3))
+
+  ;; Claims the session for request $kind about the string $name.
+  (func $fontAnswerAsk (param $session i32) (param $phase i32) (param $kind i32)
+    (param $name i32) (param $length i32) (result i32)
+    (i32.store offset=68 (local.get $session) (local.get $phase))
+    (i32.store offset=88 (local.get $session) (local.get $name))
+    (i32.store offset=92 (local.get $session) (local.get $length))
+    (if (i64.eqz (call $continuationClaim (local.get $session))) (then (return (i32.const -1))))
+    (call $setStringOutput (local.get $name) (local.get $length))
+    (local.get $kind))
+
+  (func $fontAnswerRow (param $session i32) (result i32)
+    (i32.add (i32.load offset=80 (local.get $session)) (i32.mul (i32.load offset=64 (local.get $session)) (i32.const 24))))
+
+  ;; Begins a session answering every font-family value the cascade of
+  ;; $document has requested and not been answered.
+  (func (export "font_answer_begin") (param $catalogHandle i64) (param $document i64) (result i64)
+    (local $catalog i32) (local $handle i64) (local $session i32) (local $index i32) (local $entry i32)
+    (local $count i32) (local $values i32) (local $row i32)
+    (call $beginOperation)
+    (local.set $catalog (call $fontRequireCatalog (local.get $catalogHandle)))
+    (if (i32.eqz (local.get $catalog)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (global.get $FONT_ANSWER_KIND) (local.get $catalogHandle) (i32.const 72)))
+    (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (i64.store offset=40 (local.get $session) (local.get $catalogHandle))
+    (i64.store offset=48 (local.get $session) (local.get $document))
+    (global.set $fontTableDocument (i32.wrap_i64 (local.get $document)))
+    (block $counted (loop $pending
+      (br_if $counted (i32.ge_u (local.get $index) (global.get $fontTableCount)))
+      (if (call $fontEntryPending (call $fontEntryAt (local.get $index)))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $pending)))
+    (if (local.get $count)
+      (then
+        (local.set $values (call $allocate (i32.shl (local.get $count) (i32.const 3))))
+        (i32.store offset=80 (local.get $session) (call $allocate (i32.mul (local.get $count) (i32.const 24))))
+        (memory.fill (i32.load offset=80 (local.get $session)) (i32.const 0) (i32.mul (local.get $count) (i32.const 24)))))
+    (local.set $index (i32.const 0)) (local.set $row (local.get $values))
+    (block $copied (loop $copy
+      (br_if $copied (i32.ge_u (local.get $index) (global.get $fontTableCount)))
+      (local.set $entry (call $fontEntryAt (local.get $index)))
+      (if (call $fontEntryPending (local.get $entry))
+        (then
+          (i32.store (local.get $row) (call $copyString (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (i32.const 0)))
+          (i32.store offset=4 (local.get $row) (i32.load offset=4 (local.get $entry)))
+          (local.set $row (i32.add (local.get $row) (i32.const 8)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
+    (i32.store offset=56 (local.get $session) (local.get $values))
+    (i32.store offset=60 (local.get $session) (local.get $count))
+    (i32.store offset=8 (local.get $catalog) (i32.add (i32.load offset=8 (local.get $catalog)) (i32.const 1)))
+    (local.get $handle))
+
+  ;; Begins a session resolving one font-family value $css to its family
+  ;; keys, as an answer session resolves a value, publishing hosted and
+  ;; generic families on the way. It asks the host requests 1 and 2 only,
+  ;; writes no answer, and reads unavailable families from $document (0: no
+  ;; document). font_stack_key_count and font_stack_key_at read the keys
+  ;; after font_answer_next returns 0.
+  (func (export "font_stack_begin") (param $catalogHandle i64) (param $document i64)
+    (param $css i32) (param $cssLength i32) (result i64)
+    (local $catalog i32) (local $handle i64) (local $session i32) (local $values i32)
+    (call $beginOperation)
+    (local.set $catalog (call $fontRequireCatalog (local.get $catalogHandle)))
+    (if (i32.eqz (local.get $catalog)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $css) (local.get $cssLength)))
+      (then (call $continuationError) (return (i64.const 0))))
+    (if (i64.ne (local.get $document) (i64.const 0))
+      (then (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i64.const 0))))))
+    (local.set $handle (call $continuationCreate (global.get $FONT_ANSWER_KIND) (local.get $catalogHandle) (i32.const 72)))
+    (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (i64.store offset=40 (local.get $session) (local.get $catalogHandle))
+    (i64.store offset=48 (local.get $session) (local.get $document))
+    (local.set $values (call $allocate (i32.const 8)))
+    (i32.store (local.get $values) (call $copyString (local.get $css) (local.get $cssLength) (i32.const 0)))
+    (i32.store offset=4 (local.get $values) (local.get $cssLength))
+    (i32.store offset=56 (local.get $session) (local.get $values))
+    (i32.store offset=60 (local.get $session) (i32.const 1))
+    (i32.store offset=80 (local.get $session) (call $allocate (i32.const 24)))
+    (memory.fill (i32.load offset=80 (local.get $session)) (i32.const 0) (i32.const 24))
+    (i32.store offset=108 (local.get $session) (i32.const 1))
+    (i32.store offset=8 (local.get $catalog) (i32.add (i32.load offset=8 (local.get $catalog)) (i32.const 1)))
+    (local.get $handle))
+
+  ;; The keys of a finished stack session: their count, and key $index as
+  ;; the output.
+  (func $fontStackRow (param $handle i64) (result i32)
+    (local $session i32)
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (if (i32.eqz (local.get $session)) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (i32.load offset=108 (local.get $session))) (i32.ne (i32.load offset=68 (local.get $session)) (i32.const 8)))
+      (then (call $fontAnswerError (i32.const 0x036af240) (i32.const 47)) (return (i32.const 0))))
+    (i32.load offset=80 (local.get $session)))
+  (func (export "font_stack_key_count") (param $handle i64) (result i32)
+    (local $row i32)
+    (call $beginOperation)
+    (local.set $row (call $fontStackRow (local.get $handle)))
+    (if (i32.eqz (local.get $row)) (then (return (i32.const -1))))
+    (i32.load offset=4 (local.get $row)))
+  (func (export "font_stack_key_at") (param $handle i64) (param $index i32) (result i32)
+    (local $row i32) (local $key i32)
+    (call $beginOperation)
+    (local.set $row (call $fontStackRow (local.get $handle)))
+    (if (i32.eqz (local.get $row)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $row)))
+      (then (call $setError (i32.const 8) (i32.const 0x036af0e0) (i32.const 30) (local.get $index) (i32.load offset=4 (local.get $row)))
+        (return (i32.const 0))))
+    (local.set $key (i32.add (i32.load (local.get $row)) (i32.shl (local.get $index) (i32.const 3))))
+    (call $setStringOutput (i32.load (local.get $key)) (i32.load offset=4 (local.get $key)))
+    (i32.const 1))
+  ;; The error of a stack session whose value matched no family, naming the
+  ;; normalized list and the value, as the output.
+  (func (export "font_stack_error") (param $handle i64) (result i32)
+    (local $session i32)
+    (call $beginOperation)
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (if (i32.eqz (local.get $session)) (then (return (i32.const 0))))
+    (call $fontQueryErrorFor
+      (i32.load (i32.load offset=56 (local.get $session))) (i32.load offset=4 (i32.load offset=56 (local.get $session)))))
+
+  ;; Copies the result keys of the finished active query into the answer row
+  ;; of the current value, and disposes the query.
+  (func $fontAnswerTakeKeys (param $session i32) (param $row i32) (result i32)
+    (local $query i32) (local $count i32) (local $keys i32) (local $index i32) (local $source i32)
+    (local.set $query (call $fontQueryDone (i64.load offset=72 (local.get $session))))
+    (if (i32.eqz (local.get $query)) (then (return (i32.const 0))))
+    (local.set $count (i32.load offset=80 (local.get $query)))
+    (if (local.get $count)
+      (then
+        (local.set $keys (call $allocate (i32.shl (local.get $count) (i32.const 3))))
+        (block $copied (loop $copy
+          (br_if $copied (i32.ge_u (local.get $index) (local.get $count)))
+          (local.set $source (i32.add (i32.load offset=76 (local.get $query)) (i32.shl (local.get $index) (i32.const 3))))
+          (i32.store (i32.add (local.get $keys) (i32.shl (local.get $index) (i32.const 3)))
+            (call $copyString (i32.load (local.get $source)) (i32.load offset=4 (local.get $source)) (i32.const 0)))
+          (i32.store offset=4 (i32.add (local.get $keys) (i32.shl (local.get $index) (i32.const 3)))
+            (i32.load offset=4 (local.get $source)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))))
+    (i32.store (local.get $row) (local.get $keys))
+    (i32.store offset=4 (local.get $row) (local.get $count))
+    (drop (call $fontQueryDisposeExport (i64.load offset=72 (local.get $session))))
+    (i64.store offset=72 (local.get $session) (i64.const 0))
+    (i32.const 1))
+
+  ;; Advances the active query until it finishes (1) or asks the host for a
+  ;; system family (2). Unavailable families are answered from the document.
+  ;; 0 with the error.
+  (func $fontAnswerRunQuery (param $session i32) (result i32)
+    (local $request i32) (local $catalog i32) (local $binding i32) (local $unavailable i32)
+    (local.set $catalog (call $fontRequireCatalog (i64.load offset=40 (local.get $session))))
+    (local.set $binding (call $fontBinding (local.get $catalog) (i64.load offset=48 (local.get $session))))
+    (loop $requests
+      (local.set $request (call $fontQueryNextExport (i64.load offset=72 (local.get $session))))
+      (if (global.get $errorKind) (then (return (i32.const 0))))
+      (if (i32.eqz (local.get $request)) (then (return (i32.const 1))))
+      (if (i32.eq (local.get $request) (i32.const 1))
+        (then
+          ;; A document not bound to the catalog has no failed families.
+          (local.set $unavailable (i32.const 0))
+          (if (local.get $binding)
+            (then (local.set $unavailable (call $fontBindingUnavailable (local.get $binding)
+              (global.get $outputPointer) (global.get $outputLength)))))
+          (if (global.get $errorKind) (then (return (i32.const 0))))
+          (if (i32.eqz (call $fontQueryResumeExport (i64.load offset=72 (local.get $session))
+              (call $fontQueryTokenExport (i64.load offset=72 (local.get $session)))
+              (local.get $unavailable) (i32.const 0) (i32.const 0)))
+            (then (return (i32.const 0))))
+          (br $requests))))
+    (i32.store offset=88 (local.get $session) (global.get $outputPointer))
+    (i32.store offset=92 (local.get $session) (global.get $outputLength))
+    (i32.const 2))
+
+  ;; Publishes the metrics of family $family read from no face: its declared
+  ;; zero-advance ratio, or none.
+  (func $fontFamilyDeclaredMetrics (param $catalogHandle i64) (param $family i32) (result i32)
+    (drop (call $fontCatalogMetricsExport (local.get $catalogHandle)
+      (i32.load offset=4 (local.get $family)) (i32.load offset=8 (local.get $family))
+      (f64.load offset=72 (local.get $family)) (f64.const nan) (f64.const nan) (f64.const nan) (f64.const nan)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (i32.store offset=28 (local.get $family) (i32.or (i32.load offset=28 (local.get $family)) (global.get $FONT_FAMILY_METRICS_READ)))
+    (i32.const 1))
+
+  (func $fontAnswerNext (param $session i32) (result i32)
+    (local $phase i32) (local $row i32) (local $catalog i32) (local $binding i32) (local $cursor i32)
+    (local $key i32) (local $length i32) (local $family i32) (local $value i32) (local $valueLength i32)
+    (local $query i64) (local $index i32) (local $face i32)
+    (local.set $catalog (call $fontRequireCatalog (i64.load offset=40 (local.get $session))))
+    (local.set $binding (call $fontBinding (local.get $catalog) (i64.load offset=48 (local.get $session))))
+    (loop $advance
+      (local.set $phase (i32.load offset=68 (local.get $session)))
+      (if (i32.eq (local.get $phase) (i32.const 8)) (then (return (i32.const 0))))
+      (if (i32.eqz (local.get $phase))
+        (then
+          (if (i32.ge_u (i32.load offset=64 (local.get $session)) (i32.load offset=60 (local.get $session)))
+            (then
+              ;; A stack session keeps its keys for the host and writes none.
+              (if (i32.load offset=108 (local.get $session))
+                (then (i32.store offset=68 (local.get $session) (i32.const 8)) (return (i32.const 0))))
+              ;; Every value is resolved: write the answers into the
+              ;; entries of the session's document.
+              (global.set $fontTableDocument (i32.wrap_i64 (i64.load offset=48 (local.get $session))))
+              (local.set $index (i32.const 0))
+              (block $written (loop $write
+                (br_if $written (i32.ge_u (local.get $index) (i32.load offset=60 (local.get $session))))
+                (local.set $value (i32.add (i32.load offset=56 (local.get $session)) (i32.shl (local.get $index) (i32.const 3))))
+                (local.set $row (i32.add (i32.load offset=80 (local.get $session)) (i32.mul (local.get $index) (i32.const 24))))
+                (if (i32.eqz (call $fontFamilySetExport (i32.load (local.get $value)) (i32.load offset=4 (local.get $value))
+                    (i32.load (local.get $row)) (i32.load offset=4 (local.get $row)) (f64.load offset=8 (local.get $row))))
+                  (then (return (i32.const -1))))
+                (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $write)))
+              ;; A value still pending after the answers are written would
+              ;; make a host's build loop request it forever.
+              (if (call $fontFamilyPendingCount)
+                (then
+                  (call $setError (i32.const 9) (i32.const 0x036af340) (i32.const 64)
+                    (call $fontFamilyPendingCount) (i32.load offset=60 (local.get $session)))
+                  (return (i32.const -1))))
+              ;; Each record that waited on these answers is stale already
+              ;; (computed.watpart); the document's style generation moves,
+              ;; so a host that keeps resolutions by that generation resolves
+              ;; them again. The cascade generation stays: every other
+              ;; record is current.
+              (if (i32.load offset=60 (local.get $session))
+                (then
+                  (global.set $computedOwnOnly (i32.const 1))
+                  (call $frameStyleScopeChanged (i64.load offset=48 (local.get $session)))
+                  (global.set $computedOwnOnly (i32.const 0))))
+              (i32.store offset=68 (local.get $session) (i32.const 8))
+              (return (i32.const 0))))
+          (local.set $value (i32.add (i32.load offset=56 (local.get $session)) (i32.shl (i32.load offset=64 (local.get $session)) (i32.const 3))))
+          (local.set $query (call $fontQueryBegin (i64.load offset=40 (local.get $session))
+            (i32.load (local.get $value)) (i32.load offset=4 (local.get $value)) (i32.const 1)
+            (i64.load offset=48 (local.get $session))))
+          (if (i64.eqz (local.get $query)) (then (return (i32.const -1))))
+          (i64.store offset=72 (local.get $session) (local.get $query))
+          (i32.store offset=104 (local.get $session) (i32.const 0))
+          (i32.store offset=68 (local.get $session) (i32.const 1))
+          (br $advance)))
+      (if (i32.eq (local.get $phase) (i32.const 1))
+        (then
+          (local.set $index (call $fontAnswerRunQuery (local.get $session)))
+          (if (i32.eqz (local.get $index)) (then (return (i32.const -1))))
+          (if (i32.eq (local.get $index) (i32.const 2))
+            (then (return (call $fontAnswerAsk (local.get $session) (i32.const 2) (global.get $FONT_REQUEST_SYSTEM_FAMILY)
+              (i32.load offset=88 (local.get $session)) (i32.load offset=92 (local.get $session))))))
+          (if (i32.load offset=104 (local.get $session))
+            (then
+              ;; The ratio family of a generic key: the first family its name
+              ;; resolves to, or none (ratio 0.5).
+              (local.set $query (i64.load offset=72 (local.get $session)))
+              (local.set $row (call $fontQueryDone (local.get $query)))
+              (if (i32.eqz (local.get $row)) (then (return (i32.const -1))))
+              (call $free (i32.load offset=96 (local.get $session)))
+              (i32.store offset=96 (local.get $session) (i32.const 0))
+              (i32.store offset=100 (local.get $session) (i32.const 0))
+              (if (i32.load offset=80 (local.get $row))
+                (then
+                  (i32.store offset=96 (local.get $session) (call $copyString
+                    (i32.load (i32.load offset=76 (local.get $row))) (i32.load offset=4 (i32.load offset=76 (local.get $row))) (i32.const 0)))
+                  (i32.store offset=100 (local.get $session) (i32.load offset=4 (i32.load offset=76 (local.get $row))))))
+              (drop (call $fontQueryDisposeExport (local.get $query)))
+              (i64.store offset=72 (local.get $session) (i64.const 0))
+              (i32.store offset=68 (local.get $session) (i32.const 6))
+              (br $advance)))
+          (if (i32.eqz (call $fontAnswerTakeKeys (local.get $session) (call $fontAnswerRow (local.get $session))))
+            (then (return (i32.const -1))))
+          (i32.store offset=84 (local.get $session) (i32.const 0))
+          (i32.store offset=68 (local.get $session) (i32.const 3))
+          (br $advance)))
+      (if (i32.eq (local.get $phase) (i32.const 3))
+        (then
+          ;; A generic family the catalog does not hold yet is published
+          ;; with the host's family record for its name, or with no faces.
+          (local.set $row (call $fontAnswerRow (local.get $session)))
+          (block $scanned (loop $keys
+            (local.set $cursor (i32.load offset=84 (local.get $session)))
+            (br_if $scanned (i32.ge_u (local.get $cursor) (i32.load offset=4 (local.get $row))))
+            (local.set $key (i32.load (i32.add (i32.load (local.get $row)) (i32.shl (local.get $cursor) (i32.const 3)))))
+            (local.set $length (i32.load offset=4 (i32.add (i32.load (local.get $row)) (i32.shl (local.get $cursor) (i32.const 3)))))
+            (if (i32.and (call $fontKeyIsGeneric (local.get $key) (local.get $length))
+                (i32.eqz (call $fontCatalogFamily (local.get $catalog) (local.get $key) (local.get $length))))
+              (then (return (call $fontAnswerAsk (local.get $session) (i32.const 4) (global.get $FONT_REQUEST_GENERIC_FAMILY)
+                (i32.add (local.get $key) (i32.const 8)) (i32.sub (local.get $length) (i32.const 8))))))
+            (i32.store offset=84 (local.get $session) (i32.add (local.get $cursor) (i32.const 1)))
+            (br $keys)))
+          ;; A stack session (font_stack_begin) only resolves keys.
+          (if (i32.load offset=108 (local.get $session))
+            (then
+              (i32.store offset=64 (local.get $session) (i32.add (i32.load offset=64 (local.get $session)) (i32.const 1)))
+              (i32.store offset=68 (local.get $session) (i32.const 0))
+              (br $advance)))
+          (i32.store offset=68 (local.get $session) (i32.const 5))
+          (br $advance)))
+      (if (i32.eq (local.get $phase) (i32.const 5))
+        (then
+          (local.set $row (call $fontAnswerRow (local.get $session)))
+          (call $free (i32.load offset=96 (local.get $session)))
+          (i32.store offset=96 (local.get $session) (i32.const 0))
+          (i32.store offset=100 (local.get $session) (i32.const 0))
+          (if (i32.eqz (i32.load offset=4 (local.get $row)))
+            (then
+              ;; No family matches: the value inherits, and its ratio is 0.
+              (f64.store offset=8 (local.get $row) (f64.const 0))
+              (local.set $value (i32.add (i32.load offset=56 (local.get $session)) (i32.shl (i32.load offset=64 (local.get $session)) (i32.const 3))))
+              (if (local.get $binding)
+                (then (call $fontStringListAdd (i32.add (local.get $binding) (i32.const 20))
+                  (i32.load (local.get $value)) (i32.load offset=4 (local.get $value)))))
+              (i32.store offset=64 (local.get $session) (i32.add (i32.load offset=64 (local.get $session)) (i32.const 1)))
+              (i32.store offset=68 (local.get $session) (i32.const 0))
+              (br $advance)))
+          (local.set $key (i32.load (i32.load (local.get $row))))
+          (local.set $length (i32.load offset=4 (i32.load (local.get $row))))
+          (if (call $fontKeyIsGeneric (local.get $key) (local.get $length))
+            (then
+              ;; A generic key's ratio family is the family its name
+              ;; resolves to, as a family named by an author.
+              (local.set $query (call $fontQueryBegin (i64.load offset=40 (local.get $session))
+                (i32.add (local.get $key) (i32.const 8)) (i32.sub (local.get $length) (i32.const 8)) (i32.const 0)
+                (i64.load offset=48 (local.get $session))))
+              (if (i64.eqz (local.get $query)) (then (return (i32.const -1))))
+              (i64.store offset=72 (local.get $session) (local.get $query))
+              (i32.store offset=104 (local.get $session) (i32.const 1))
+              (i32.store offset=68 (local.get $session) (i32.const 1))
+              (br $advance)))
+          (i32.store offset=96 (local.get $session) (call $copyString (local.get $key) (local.get $length) (i32.const 0)))
+          (i32.store offset=100 (local.get $session) (local.get $length))
+          (i32.store offset=68 (local.get $session) (i32.const 6))
+          (br $advance)))
+      (if (i32.eq (local.get $phase) (i32.const 6))
+        (then
+          (local.set $row (call $fontAnswerRow (local.get $session)))
+          (local.set $key (i32.load offset=96 (local.get $session)))
+          (local.set $length (i32.load offset=100 (local.get $session)))
+          (local.set $family (i32.const 0))
+          (if (local.get $key)
+            (then (local.set $family (call $fontCatalogFamily (local.get $catalog) (local.get $key) (local.get $length)))))
+          (if (local.get $family)
+            (then
+              (local.set $face (call $fontFamilyMetricsKnown (i64.load offset=40 (local.get $session)) (local.get $family)))
+              (if (i32.lt_s (local.get $face) (i32.const 0)) (then (return (i32.const -1))))
+              (if (i32.eqz (local.get $face))
+                (then (return (call $fontAnswerAsk (local.get $session) (i32.const 7) (global.get $FONT_REQUEST_METRICS_FACE)
+                  (local.get $key) (local.get $length)))))))
+          (f64.store offset=8 (local.get $row)
+            (if (result f64) (local.get $family)
+              (then (call $fontCatalogMetricExport (i64.load offset=40 (local.get $session))
+                (local.get $key) (local.get $length) (i32.const 0)))
+              (else (f64.const 0.5))))
+          (local.set $value (i32.add (i32.load offset=56 (local.get $session)) (i32.shl (i32.load offset=64 (local.get $session)) (i32.const 3))))
+          (if (local.get $binding)
+            (then (call $fontStringListRemove (i32.add (local.get $binding) (i32.const 20))
+              (i32.load (local.get $value)) (i32.load offset=4 (local.get $value)))))
+          (call $fontRecordFallback (local.get $binding) (i32.load (local.get $value)) (i32.load offset=4 (local.get $value))
+            (i32.load (i32.load (local.get $row))) (i32.load offset=4 (i32.load (local.get $row))))
+          (i32.store offset=64 (local.get $session) (i32.add (i32.load offset=64 (local.get $session)) (i32.const 1)))
+          (i32.store offset=68 (local.get $session) (i32.const 0))
+          (br $advance)))
+      ;; Phases 2, 4 and 7 wait for the host's answer.
+      (call $fontAnswerError (i32.const 0x036af200) (i32.const 44))
+      (return (i32.const -1)))
+    (i32.const -1))
+
+  ;; The next request of the session: 0 when every value is answered and the
+  ;; answers are written; 1, 2 or 3 with the request's string as the output;
+  ;; -1 with the error.
+  (func $fontAnswerNextExport (param $handle i64) (result i32)
+    (local $session i32)
+    (call $beginOperation)
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (if (i32.eqz (local.get $session)) (then (return (i32.const -1))))
+    (if (i64.ne (i64.load offset=24 (local.get $session)) (i64.const 0))
+      (then (call $fontAnswerError (i32.const 0x036af200) (i32.const 44)) (return (i32.const -1))))
+    (call $fontAnswerNext (local.get $session)))
+
+  (func (export "font_answer_token") (param $handle i64) (result i64)
+    (local $session i32)
+    (call $beginOperation)
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (if (i32.eqz (local.get $session)) (then (return (i64.const 0))))
+    (i64.load offset=24 (local.get $session)))
+
+  ;; Writes "host:", the percent-encoded CSS family (as encodeURIComponent
+  ;; encodes its UTF-8 bytes), ":" and the identity; returns its length with
+  ;; the key at $fontAnswerKey.
+  (global $fontAnswerKey (mut i32) (i32.const 0))
+  (func $fontAnswerHostKey (param $css i32) (param $cssLength i32) (param $identity i32) (param $identityLength i32) (result i32)
+    (local $buffer i32) (local $cursor i32) (local $index i32) (local $byte i32) (local $digit i32)
+    (local.set $buffer (call $allocate (i32.add (i32.add (i32.const 6) (local.get $identityLength))
+      (i32.mul (local.get $cssLength) (i32.const 3)))))
+    (memory.copy (local.get $buffer) (i32.const 0x036af300) (i32.const 5))
+    (local.set $cursor (i32.const 5))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $cssLength)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $css) (local.get $index))))
+      (if (i32.or
+            (i32.or
+              (i32.or (i32.and (i32.ge_u (local.get $byte) (i32.const 0x41)) (i32.le_u (local.get $byte) (i32.const 0x5a)))
+                (i32.and (i32.ge_u (local.get $byte) (i32.const 0x61)) (i32.le_u (local.get $byte) (i32.const 0x7a))))
+              (i32.or (i32.and (i32.ge_u (local.get $byte) (i32.const 0x30)) (i32.le_u (local.get $byte) (i32.const 0x39)))
+                (i32.or (i32.eq (local.get $byte) (i32.const 0x2d)) (i32.eq (local.get $byte) (i32.const 0x5f)))))
+            (i32.or
+              (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 0x2e)) (i32.eq (local.get $byte) (i32.const 0x21)))
+                (i32.or (i32.eq (local.get $byte) (i32.const 0x7e)) (i32.eq (local.get $byte) (i32.const 0x2a))))
+              (i32.or (i32.eq (local.get $byte) (i32.const 0x27))
+                (i32.or (i32.eq (local.get $byte) (i32.const 0x28)) (i32.eq (local.get $byte) (i32.const 0x29))))))
+        (then
+          (i32.store8 (i32.add (local.get $buffer) (local.get $cursor)) (local.get $byte))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1))))
+        (else
+          (i32.store8 (i32.add (local.get $buffer) (local.get $cursor)) (i32.const 0x25))
+          (local.set $digit (i32.shr_u (local.get $byte) (i32.const 4)))
+          (i32.store8 (i32.add (local.get $buffer) (i32.add (local.get $cursor) (i32.const 1)))
+            (i32.add (local.get $digit) (select (i32.const 0x30) (i32.const 0x37) (i32.lt_u (local.get $digit) (i32.const 10)))))
+          (local.set $digit (i32.and (local.get $byte) (i32.const 15)))
+          (i32.store8 (i32.add (local.get $buffer) (i32.add (local.get $cursor) (i32.const 2)))
+            (i32.add (local.get $digit) (select (i32.const 0x30) (i32.const 0x37) (i32.lt_u (local.get $digit) (i32.const 10)))))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes)))
+    (i32.store8 (i32.add (local.get $buffer) (local.get $cursor)) (i32.const 0x3a))
+    (memory.copy (i32.add (local.get $buffer) (i32.add (local.get $cursor) (i32.const 1))) (local.get $identity) (local.get $identityLength))
+    (call $free (global.get $fontAnswerKey))
+    (global.set $fontAnswerKey (local.get $buffer))
+    (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $identityLength)))
+
+  ;; Publishes family $key with its record and declared zero-advance ratio.
+  (func $fontAnswerPublishFamily (param $session i32) (param $key i32) (param $keyLength i32)
+    (param $css i32) (param $cssLength i32) (param $fallback i32) (param $fallbackLength i32)
+    (param $flags i32) (param $ratio f64) (result i32)
+    (local $family i32)
+    (if (i32.eqz (call $fontCatalogFamilyExport (i64.load offset=40 (local.get $session)) (local.get $key) (local.get $keyLength)
+        (local.get $css) (local.get $cssLength) (local.get $fallback) (local.get $fallbackLength) (local.get $flags)))
+      (then (return (i32.const 0))))
+    (local.set $family (call $fontCatalogFamily (call $fontRequireCatalog (i64.load offset=40 (local.get $session)))
+      (local.get $key) (local.get $keyLength)))
+    (f64.store offset=72 (local.get $family) (local.get $ratio))
+    (if (f64.lt (f64.abs (local.get $ratio)) (f64.const inf))
+      (then (if (i32.eqz (call $fontFamilyDeclaredMetrics (i64.load offset=40 (local.get $session)) (local.get $family)))
+        (then (return (i32.const 0))))))
+    (i32.const 1))
+
+  ;; Answers request 1 (system family) or 2 (generic family) with the host's
+  ;; family record: identity, CSS family name (empty: the requested name),
+  ;; fallback, flags (1 variable) and declared zero-advance ratio (NaN: read
+  ;; from a face). An empty identity answers that the host has no such
+  ;; family. The output holds the published family key (empty for none).
+  (func $fontAnswerFamilyExport (param $handle i64) (param $token i64)
+    (param $identity i32) (param $identityLength i32) (param $css i32) (param $cssLength i32)
+    (param $fallback i32) (param $fallbackLength i32) (param $flags i32) (param $ratio f64) (result i32)
+    (local $session i32) (local $phase i32) (local $name i32) (local $nameLength i32)
+    (local $key i32) (local $keyLength i32) (local $query i64)
+    (call $beginOperation)
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (if (i32.eqz (local.get $session)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.and (call $validByteRange (local.get $identity) (local.get $identityLength))
+        (call $validByteRange (local.get $css) (local.get $cssLength)))
+        (call $validByteRange (local.get $fallback) (local.get $fallbackLength))))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $phase (i32.load offset=68 (local.get $session)))
+    (if (i32.and (i32.ne (local.get $phase) (i32.const 2)) (i32.ne (local.get $phase) (i32.const 4)))
+      (then (call $fontAnswerError (i32.const 0x036af240) (i32.const 47)) (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $session) (local.get $token))) (then (return (i32.const 0))))
+    (local.set $name (i32.load offset=88 (local.get $session)))
+    (local.set $nameLength (i32.load offset=92 (local.get $session)))
+    (if (i32.eq (local.get $phase) (i32.const 4))
+      (then
+        ;; A generic family: its key is the requested one.
+        (local.set $key (i32.sub (local.get $name) (i32.const 8)))
+        (local.set $keyLength (i32.add (local.get $nameLength) (i32.const 8)))
+        (if (i32.eqz (if (result i32) (local.get $identityLength)
+              (then (call $fontAnswerPublishFamily (local.get $session) (local.get $key) (local.get $keyLength)
+                (local.get $name) (local.get $nameLength) (local.get $fallback) (local.get $fallbackLength)
+                (i32.or (i32.and (local.get $flags) (i32.const 1)) (i32.const 4)) (local.get $ratio)))
+              (else (call $fontAnswerPublishFamily (local.get $session) (local.get $key) (local.get $keyLength)
+                (local.get $name) (local.get $nameLength) (local.get $name) (local.get $nameLength)
+                (i32.const 2) (f64.const nan)))))
+          (then (return (i32.const 0))))
+        (i32.store offset=84 (local.get $session) (i32.add (i32.load offset=84 (local.get $session)) (i32.const 1)))
+        (i32.store offset=68 (local.get $session) (i32.const 3))
+        (call $setStringOutput (local.get $key) (local.get $keyLength))
+        (return (i32.const 1))))
+    (local.set $query (i64.load offset=72 (local.get $session)))
+    (if (i32.eqz (local.get $identityLength))
+      (then
+        (if (i32.eqz (call $fontQueryResumeExport (local.get $query) (call $fontQueryTokenExport (local.get $query))
+            (i32.const 0) (i32.const 0) (i32.const 0)))
+          (then (return (i32.const 0))))
+        (i32.store offset=68 (local.get $session) (i32.const 1))
+        (call $setStringOutput (i32.const 0) (i32.const 0))
+        (return (i32.const 1))))
+    (if (i32.eqz (local.get $cssLength))
+      (then (local.set $css (local.get $name)) (local.set $cssLength (local.get $nameLength))))
+    (if (i32.eqz (call $fontNormalize (local.get $css) (local.get $cssLength) (i32.const 0))) (then (return (i32.const 0))))
+    (local.set $css (global.get $outputPointer)) (local.set $cssLength (global.get $outputLength))
+    (if (i32.eqz (local.get $cssLength))
+      (then (call $setError (i32.const 1) (i32.const 0x036af280) (i32.const 66) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $keyLength (call $fontAnswerHostKey (local.get $css) (local.get $cssLength) (local.get $identity) (local.get $identityLength)))
+    (local.set $key (global.get $fontAnswerKey))
+    (if (i32.eqz (call $fontAnswerPublishFamily (local.get $session) (local.get $key) (local.get $keyLength)
+        (local.get $css) (local.get $cssLength) (local.get $fallback) (local.get $fallbackLength)
+        (i32.or (i32.and (local.get $flags) (i32.const 1)) (i32.const 4)) (local.get $ratio)))
+      (then (return (i32.const 0))))
+    ;; Layer 0: the authored name and the CSS family name name the family.
+    (if (i32.eqz (call $fontCatalogSetExport (i64.load offset=40 (local.get $session))
+        (local.get $name) (local.get $nameLength) (local.get $key) (local.get $keyLength) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $fontCatalogSetExport (i64.load offset=40 (local.get $session))
+        (local.get $css) (local.get $cssLength) (local.get $key) (local.get $keyLength) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $fontQueryResumeExport (local.get $query) (call $fontQueryTokenExport (local.get $query))
+        (i32.const 0) (local.get $key) (local.get $keyLength)))
+      (then (return (i32.const 0))))
+    (i32.store offset=68 (local.get $session) (i32.const 1))
+    (call $setStringOutput (local.get $key) (local.get $keyLength))
+    (i32.const 1))
+
+  ;; Answers request 3 with the face family K selects at weight 400 and
+  ;; style normal: its catalog face id, font resource (0: none), bytes and
+  ;; face index. Empty bytes answer that the family has no usable face. The
+  ;; core reads the face's metrics and publishes them for the family and the
+  ;; face.
+  (func $fontAnswerMetricsExport (param $handle i64) (param $token i64)
+    (param $faceID i32) (param $resource i64) (param $bytes i32) (param $byteLength i32) (param $faceIndex i32) (result i32)
+    (local $session i32)
+    (call $beginOperation)
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (if (i32.eqz (local.get $session)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $bytes) (local.get $byteLength)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=68 (local.get $session)) (i32.const 7))
+      (then (call $fontAnswerError (i32.const 0x036af240) (i32.const 47)) (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $session) (local.get $token))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $fontFamilyMetricsFromFace (i64.load offset=40 (local.get $session))
+        (i32.load offset=96 (local.get $session)) (i32.load offset=100 (local.get $session))
+        (local.get $faceID) (local.get $resource) (local.get $bytes) (local.get $byteLength) (local.get $faceIndex)))
+      (then (return (i32.const 0))))
+    (i32.store offset=68 (local.get $session) (i32.const 6))
+    (i32.const 1))
+
+  ;; Publishes the metrics of family $key read from face $faceID: the bytes'
+  ;; metrics for the family and the face, or the family's declared ratio
+  ;; when there are no bytes or they do not read (the loader or the shaping
+  ;; caller diagnoses them). Marks the family's metrics read. 0 with the
+  ;; error.
+  (func $fontFamilyMetricsFromFace (param $catalogHandle i64) (param $key i32) (param $length i32)
+    (param $faceID i32) (param $resource i64) (param $bytes i32) (param $byteLength i32) (param $faceIndex i32) (result i32)
+    (local $metrics i32) (local $family i32) (local $upem f64) (local $changed i32)
+    (local.set $family (call $fontCatalogFamily (call $fontRequireCatalog (local.get $catalogHandle))
+      (local.get $key) (local.get $length)))
+    (local.set $metrics (call $allocate (global.get $renderer_engine_fm_result_size)))
+    (if (i32.or (i32.eqz (local.get $byteLength))
+          (i32.ne (call $renderer_engine_font_metrics_read (local.get $bytes) (local.get $byteLength)
+            (local.get $faceIndex) (i32.const 3) (local.get $metrics)) (i32.const 0)))
+      (then
+        (call $free (local.get $metrics))
+        (drop (call $fontCatalogMetricsExport (local.get $catalogHandle) (local.get $key) (local.get $length)
+          (f64.load offset=72 (local.get $family)) (f64.const nan) (f64.const nan) (f64.const nan) (f64.const nan))))
+      (else
+        (local.set $upem (f64.convert_i32_u (i32.load offset=4 (local.get $metrics))))
+        (drop (call $fontCatalogMetricsExport (local.get $catalogHandle) (local.get $key) (local.get $length)
+          (f64.load offset=40 (local.get $metrics))
+          (f64.convert_i32_s (i32.load offset=8 (local.get $metrics))) (f64.convert_i32_s (i32.load offset=12 (local.get $metrics)))
+          (f64.convert_i32_s (i32.load offset=16 (local.get $metrics))) (local.get $upem)))
+        (if (global.get $errorKind) (then (call $free (local.get $metrics)) (return (i32.const 0))))
+        (local.set $changed (call $fontCatalogFaceMetricsExport (local.get $catalogHandle) (local.get $key) (local.get $length)
+          (local.get $faceID) (f64.load offset=40 (local.get $metrics))
+          (f64.convert_i32_s (i32.load offset=8 (local.get $metrics))) (f64.convert_i32_s (i32.load offset=12 (local.get $metrics)))
+          (f64.convert_i32_s (i32.load offset=16 (local.get $metrics))) (local.get $upem)))
+        (call $free (local.get $metrics))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (if (i32.and (local.get $changed) (i64.ne (local.get $resource) (i64.const 0)))
+          (then (if (i32.eqz (call $resourceMetricsChangedExport (local.get $resource))) (then (return (i32.const 0))))))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (i32.store offset=28 (local.get $family) (i32.or (i32.load offset=28 (local.get $family)) (global.get $FONT_FAMILY_METRICS_READ)))
+    (i32.const 1))
+
+  ;; Publishes the metrics of family $family when the core can read them:
+  ;; already read (1), its declared ratio (1), or the weight 400 normal face
+  ;; of a family whose faces the core keeps (1). 0 when a host-resolved
+  ;; family needs that face from the host; -1 with the error.
+  (func $fontFamilyMetricsKnown (param $catalogHandle i64) (param $family i32) (result i32)
+    (local $face i32)
+    (if (i32.and (i32.load offset=28 (local.get $family)) (global.get $FONT_FAMILY_METRICS_READ)) (then (return (i32.const 1))))
+    (if (f64.lt (f64.abs (f64.load offset=72 (local.get $family))) (f64.const inf))
+      (then (return (select (i32.const 1) (i32.const -1)
+        (call $fontFamilyDeclaredMetrics (local.get $catalogHandle) (local.get $family))))))
+    (if (i32.and (i32.load offset=28 (local.get $family)) (i32.const 4)) (then (return (i32.const 0))))
+    (local.set $face (call $fontFindFace (local.get $family)
+      (call $fontCatalogSelectFace (local.get $catalogHandle)
+        (i32.load offset=4 (local.get $family)) (i32.load offset=8 (local.get $family))
+        (f64.const 400) (f64.const 100) (f64.const 0) (i32.const 0))))
+    ;; A family with no loaded face has no metrics: ch uses 0.5em.
+    (select (i32.const 1) (i32.const -1)
+      (call $fontFamilyMetricsFromFace (local.get $catalogHandle)
+        (i32.load offset=4 (local.get $family)) (i32.load offset=8 (local.get $family))
+        (if (result i32) (local.get $face) (then (i32.load offset=4 (local.get $face))) (else (i32.const 0)))
+        (if (result i64) (local.get $face) (then (i64.load offset=128 (local.get $face))) (else (i64.const 0)))
+        (if (result i32) (local.get $face) (then (i32.load offset=112 (local.get $face))) (else (i32.const 0)))
+        (if (result i32) (local.get $face) (then (i32.load offset=116 (local.get $face))) (else (i32.const 0)))
+        (if (result i32) (local.get $face) (then (i32.load offset=120 (local.get $face))) (else (i32.const 0))))))
+
+  ;; The zero-advance ratio of family $key outside an answer session: 1
+  ;; with the ratio's metrics published, 0 when the host must supply the
+  ;; family's weight 400 normal face (font_family_metrics_face), -1 with the
+  ;; error.
+  (func $fontFamilyMetricsExport (param $catalogHandle i64) (param $key i32) (param $length i32) (result i32)
+    (local $family i32)
+    (call $beginOperation)
+    (local.set $family (call $fontRequireFamily (local.get $catalogHandle) (local.get $key) (local.get $length)))
+    (if (i32.eqz (local.get $family)) (then (call $continuationError) (return (i32.const -1))))
+    (call $fontFamilyMetricsKnown (local.get $catalogHandle) (local.get $family)))
+
+  ;; Publishes the metrics of family $key read from the face the host
+  ;; supplies, as font_answer_metrics does. 1, or 0 with the error.
+  (func $fontFamilyMetricsFaceExport (param $catalogHandle i64) (param $key i32) (param $length i32)
+    (param $faceID i32) (param $resource i64) (param $bytes i32) (param $byteLength i32) (param $faceIndex i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $bytes) (local.get $byteLength)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (call $fontRequireFamily (local.get $catalogHandle) (local.get $key) (local.get $length)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (call $fontFamilyMetricsFromFace (local.get $catalogHandle) (local.get $key) (local.get $length)
+      (local.get $faceID) (local.get $resource) (local.get $bytes) (local.get $byteLength) (local.get $faceIndex)))
+
+  (func $fontAnswerEndExport (param $handle i64) (result i32)
+    (local $session i32) (local $index i32) (local $row i32) (local $key i32)
+    (call $beginOperation)
+    (local.set $session (call $fontAnswerRequire (local.get $handle)))
+    (if (i32.eqz (local.get $session)) (then (return (i32.const 0))))
+    (if (i64.ne (i64.load offset=72 (local.get $session)) (i64.const 0))
+      (then (drop (call $fontQueryDisposeExport (i64.load offset=72 (local.get $session))))))
+    (block $done (loop $values
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=60 (local.get $session))))
+      (call $free (i32.load (i32.add (i32.load offset=56 (local.get $session)) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $row (i32.add (i32.load offset=80 (local.get $session)) (i32.mul (local.get $index) (i32.const 24))))
+      (local.set $key (i32.const 0))
+      (block $keysDone (loop $keys
+        (br_if $keysDone (i32.ge_u (local.get $key) (i32.load offset=4 (local.get $row))))
+        (call $free (i32.load (i32.add (i32.load (local.get $row)) (i32.shl (local.get $key) (i32.const 3)))))
+        (local.set $key (i32.add (local.get $key) (i32.const 1))) (br $keys)))
+      (call $free (i32.load (local.get $row)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $values)))
+    (call $free (i32.load offset=56 (local.get $session)))
+    (call $free (i32.load offset=80 (local.get $session)))
+    (call $free (i32.load offset=96 (local.get $session)))
+    (call $fontCatalogRelease (call $cssObjectRequire (i64.load offset=40 (local.get $session)) (i32.const 3)))
+    (call $continuationRelease (local.get $session))
+    (i32.const 1))
+
+  ;; Records $key, the family a value that matched no family inherits, as
+  ;; the selected fallback of the failed font resources that value names.
+  ;; Returns 1 when $value is unresolved in the document.
+  (func (export "font_answer_inherited") (param $catalogHandle i64) (param $document i64)
+    (param $value i32) (param $valueLength i32) (param $key i32) (param $keyLength i32) (result i32)
+    (local $catalog i32) (local $binding i32)
+    (call $beginOperation)
+    (local.set $catalog (call $fontRequireCatalog (local.get $catalogHandle)))
+    (if (i32.eqz (local.get $catalog)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (call $validByteRange (local.get $value) (local.get $valueLength))
+        (call $validByteRange (local.get $key) (local.get $keyLength))))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $binding (call $fontBinding (local.get $catalog) (local.get $document)))
+    (if (i32.eqz (local.get $binding)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $fontStringListFind (i32.load offset=20 (local.get $binding)) (local.get $value) (local.get $valueLength)))
+      (then (return (i32.const 0))))
+    (call $fontRecordFallback (local.get $binding) (local.get $value) (local.get $valueLength) (local.get $key) (local.get $keyLength))
+    (i32.const 1))
+
+  ;; The selected fallback keys of font resource $id of the document, as a
+  ;; count; font_fallback_at reads key $index as the output.
+  (func $fontFallbackEntry (param $catalogHandle i64) (param $document i64) (param $id i32) (result i32)
+    (local $catalog i32) (local $binding i32) (local $entry i32)
+    (local.set $catalog (call $fontRequireCatalog (local.get $catalogHandle)))
+    (if (i32.eqz (local.get $catalog)) (then (return (i32.const 0))))
+    (local.set $binding (call $fontBinding (local.get $catalog) (local.get $document)))
+    (if (i32.eqz (local.get $binding)) (then (call $continuationError) (return (i32.const 0))))
+    (local.set $entry (i32.load offset=16 (local.get $binding)))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $id)) (then (return (local.get $entry))))
+      (local.set $entry (i32.load (local.get $entry))) (br $entries)))
+    (call $continuationError) (i32.const 0))
+  (func (export "font_fallback_count") (param $catalogHandle i64) (param $document i64) (param $id i32) (result i32)
+    (local $entry i32) (local $node i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $entry (call $fontFallbackEntry (local.get $catalogHandle) (local.get $document) (local.get $id)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const -1))))
+    (local.set $node (i32.load offset=20 (local.get $entry)))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $node)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $node (i32.load (local.get $node))) (br $nodes)))
+    (local.get $count))
+  ;; Keys in the order they were recorded.
+  (func (export "font_fallback_at") (param $catalogHandle i64) (param $document i64) (param $id i32) (param $index i32) (result i32)
+    (local $entry i32) (local $node i32) (local $count i32) (local $position i32)
+    (call $beginOperation)
+    (local.set $entry (call $fontFallbackEntry (local.get $catalogHandle) (local.get $document) (local.get $id)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $node (i32.load offset=20 (local.get $entry)))
+    (block $counted (loop $nodes
+      (br_if $counted (i32.eqz (local.get $node)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $node (i32.load (local.get $node))) (br $nodes)))
+    (if (i32.ge_u (local.get $index) (local.get $count))
+      (then (call $setError (i32.const 8) (i32.const 0x036af0e0) (i32.const 30) (local.get $index) (local.get $count))
+        (return (i32.const 0))))
+    ;; The list holds the newest key first.
+    (local.set $position (i32.sub (i32.sub (local.get $count) (i32.const 1)) (local.get $index)))
+    (local.set $node (i32.load offset=20 (local.get $entry)))
+    (block $found (loop $walk
+      (br_if $found (i32.eqz (local.get $position)))
+      (local.set $node (i32.load (local.get $node)))
+      (local.set $position (i32.sub (local.get $position) (i32.const 1))) (br $walk)))
+    (call $setStringOutput (i32.load offset=4 (local.get $node)) (i32.load offset=8 (local.get $node)))
+    (i32.const 1))
+
+  ;; Declares the zero-advance ratio of family $key, as a host's family
+  ;; record states it: the family's metrics are not read from a face.
+  (func $fontCatalogFamilyRatio (param $catalogHandle i64) (param $key i32) (param $length i32) (param $ratio f64) (result i32)
+    (local $family i32)
+    (local.set $family (call $fontRequireFamily (local.get $catalogHandle) (local.get $key) (local.get $length)))
+    (if (i32.eqz (local.get $family)) (then (return (i32.const 0))))
+    (f64.store offset=72 (local.get $family) (local.get $ratio))
+    (drop (call $fontCatalogMetricsExport (local.get $catalogHandle) (local.get $key) (local.get $length)
+      (local.get $ratio) (f64.const nan) (f64.const nan) (f64.const nan) (f64.const nan)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (i32.store offset=28 (local.get $family) (i32.or (i32.load offset=28 (local.get $family)) (global.get $FONT_FAMILY_METRICS_READ)))
+    (i32.const 1))
+  (func $fontCatalogFamilyRatioExport (param $catalogHandle i64) (param $key i32) (param $length i32) (param $ratio f64) (result i32)
+    (call $beginOperation)
+    (call $fontCatalogFamilyRatio (local.get $catalogHandle) (local.get $key) (local.get $length) (local.get $ratio)))
+
+  ;; Publishes, in catalog $catalogHandle, the host-resolved family a host's
+  ;; record describes, as font_answer_family publishes it, without asking
+  ;; the host and without naming it: a realm-wide family record another
+  ;; catalog resolved. The output holds its key.
+  (func $fontHostedFamilyPublishExport (param $catalogHandle i64)
+    (param $identity i32) (param $identityLength i32) (param $css i32) (param $cssLength i32)
+    (param $fallback i32) (param $fallbackLength i32) (param $flags i32) (param $ratio f64) (result i32)
+    (local $key i32) (local $keyLength i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $fontRequireCatalog (local.get $catalogHandle))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.and (call $validByteRange (local.get $identity) (local.get $identityLength))
+        (call $validByteRange (local.get $css) (local.get $cssLength)))
+        (i32.and (call $validByteRange (local.get $fallback) (local.get $fallbackLength))
+          (i32.and (i32.ne (local.get $identityLength) (i32.const 0)) (i32.ne (local.get $cssLength) (i32.const 0))))))
+      (then (call $setError (i32.const 1) (i32.const 0x036af280) (i32.const 66) (local.get $identityLength) (local.get $cssLength))
+        (return (i32.const 0))))
+    (local.set $keyLength (call $fontAnswerHostKey (local.get $css) (local.get $cssLength) (local.get $identity) (local.get $identityLength)))
+    (local.set $key (global.get $fontAnswerKey))
+    (if (i32.eqz (call $fontCatalogFamilyExport (local.get $catalogHandle) (local.get $key) (local.get $keyLength)
+        (local.get $css) (local.get $cssLength) (local.get $fallback) (local.get $fallbackLength)
+        (i32.or (i32.and (local.get $flags) (i32.const 1)) (i32.const 4))))
+      (then (return (i32.const 0))))
+    (if (f64.lt (f64.abs (local.get $ratio)) (f64.const inf))
+      (then (if (i32.eqz (call $fontCatalogFamilyRatio (local.get $catalogHandle) (local.get $key) (local.get $keyLength) (local.get $ratio)))
+        (then (return (i32.const 0))))))
+    (call $setStringOutput (local.get $key) (local.get $keyLength))
+    (i32.const 1))

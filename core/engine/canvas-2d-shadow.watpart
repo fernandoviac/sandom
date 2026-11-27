@@ -1,0 +1,824 @@
+  ;; ================================================================ shadows
+  ;;
+  ;; Shadows as Chrome draws them (plans/dom/PLAN-canvas-2d.md, slice 4). Blink
+  ;; draws a shadow when shadowColor is not transparent and shadowBlur or an
+  ;; offset is not zero (CanvasRenderingContext2DState::ShouldDrawShadows),
+  ;; except under "copy", which draws the shape alone. The shadow is the
+  ;; draw's own geometry, moved by the offset in device space and painted
+  ;; with the shadow color times the paint's alpha (cc::DrawLooper: a SrcIn
+  ;; color filter of the shadow color, the offset after the transform). Its
+  ;; blur deviation is shadowBlur / 2 in device pixels; the transform does
+  ;; not scale it. The shadow pass records before the draw's own records:
+  ;;
+  ;;   no blur: the geometry records, each with the shadow color at 88;
+  ;;   a blurred rectangle of fillRect or a blurred full circle under a
+  ;;     transform that keeps right angles and scales evenly: one kind 15
+  ;;     record, Graphite's analytic blur (AnalyticBlurMask, SkCanvas::
+  ;;     attemptBlurredRRectDraw);
+  ;;   any other blurred shape: a coverage layer (Skia's mask filter layer,
+  ;;     AutoLayerForImageFilter::addMaskFilterLayer). The geometry records
+  ;;     draw opaque white into the layer; the layer end blurs the layer's
+  ;;     alpha (src/dom/canvas-2d-blur.js) and draws it as a coverage mask
+  ;;     in the shadow color.
+  ;;
+  ;; Under an operation other than source-over, source-atop and
+  ;; destination-out, Blink composites the shadow and the shape one after
+  ;; the other, each through its own layer (Canvas2DRecorderContext::
+  ;; CompositedDraw): the shadow pass is then a layer of its own, and the
+  ;; draw's layer (canvas-2d-layer.watpart) follows.
+  ;;
+  ;; Record field 88 of a geometry record: the shadow color (8-bit, red in
+  ;; the low byte) when the record draws a shadow, 0 otherwise. The fragment
+  ;; paints the shadow color, premultiplied, times the paint's alpha.
+  ;;
+  ;; Kind 15, a blurred rectangle or circle: index = its block of 12 vec2
+  ;; in GEOMETRY: the local draw bounds l, t, r, b; the device-to-shape
+  ;; transform a to f; the shape data (a rectangle inset by three
+  ;; deviations, or the circle's center, 1 / profile radius and solid
+  ;; radius); isFast and 1 / six deviations (rectangle); the shape type (0
+  ;; rectangle, 1 circle); the integral table width (rectangle) or the
+  ;; profile parameters (circle: 0 half plane, 1 circle; deviation and
+  ;; radius scaled to the profile). Record 32 to 55: the transform with the
+  ;; offset.
+  ;;
+  ;; Shadow layers. Layer begin: 4 the layer type (1 a coverage layer),
+  ;; 16 to 31 the device bounds left, top, right, bottom of the content
+  ;; (Skia's content bounds of the layer). Layer end: 8 the shadow color,
+  ;; 12 the paint alpha, 16 and 20 the deviations in x and y, 24 and 28 the
+  ;; origin of the blurred mask (written by the rasterizer).
+  ;;
+  ;; A shadow under a filter. Blink draws the shape into a layer whose image
+  ;; filter is the filter followed by a shadow-only drop shadow of the
+  ;; shadow parameters, composited with the composite operation
+  ;; (Canvas2DRecorderContext::CompositedDraw: Compose(shadow, filter)),
+  ;; and then the shape through its own filter layer. The shadow pass is
+  ;; then that layer: its records draw the shape unmoved in its own paint,
+  ;; and its end names the filter block that the facade stages with the
+  ;; shadow step (canvas-2d-filter.watpart, filter_shadow_block). A fill or
+  ;; stroke with a pattern takes the same two layers without a filter
+  ;; (ShouldUseDropShadowPaintFilter: Blink takes a pattern for an image
+  ;; that is not opaque): the facade stages the drop shadow block alone,
+  ;; and the shape's layer has no filter.
+
+  ;; The first record of the shadow pass, after its composited layer begin.
+  (global $shadowRecords (mut i32) (i32.const 0))
+  ;; The first command of the shadow pass, its layer begins included.
+  (global $shadowFirst (mut i32) (i32.const 0))
+  ;; The composited layer begin of the shadow pass, or -1.
+  (global $shadowComposite (mut i32) (i32.const -1))
+  ;; The coverage layer begin of the shadow pass, or -1.
+  (global $shadowCoverage (mut i32) (i32.const -1))
+  ;; The drop shadow layer begin of the shadow pass, or -1.
+  (global $shadowDrop (mut i32) (i32.const -1))
+  ;; The filtered layer begin of the shadow pass, or -1.
+  (global $shadowFiltered (mut i32) (i32.const -1))
+  ;; 1 when the shadow pass converts its record to a kind 15 blur.
+  (global $shadowAnalytic (mut i32) (i32.const 0))
+  ;; The device bounds of the shadow's content, before the offset.
+  (global $shadowLeft (mut f64) (f64.const 0)) (global $shadowTop (mut f64) (f64.const 0))
+  (global $shadowRight (mut f64) (f64.const 0)) (global $shadowBottom (mut f64) (f64.const 0))
+
+  ;; A coverage layer under a transform that is not a scale and translation
+  ;; lies in Skia's layer space (SkCanvas internalSaveLayer, skif::Mapping::
+  ;; decomposeCTM of the blur's kScaleTranslate capability): the layer
+  ;; matrix is the scale of the transform's columns (SkMatrix::
+  ;; decomposeScale), and the remainder (the transform with the offset,
+  ;; after the inverse scale) maps the blurred layer to the device, where
+  ;; Graphite samples it bilinear (CoverageMaskRenderStep). The pass records
+  ;; its geometry under the layer matrix: it replaces the current transform
+  ;; and maps path slot 0 (device points) into layer space, and restores
+  ;; both when it closes. The layer end then holds the remainder at 32 to
+  ;; 55 (a, b, c, d, e, f, f32) and 1 at 56.
+  (global $shadowLayerSpace (mut i32) (i32.const 0))
+  (global $shadowScaleX (mut f32) (f32.const 1)) (global $shadowScaleY (mut f32) (f32.const 1))
+  ;; The transform that the layer matrix replaced.
+  (global $shadowA (mut f64) (f64.const 1)) (global $shadowB (mut f64) (f64.const 0))
+  (global $shadowC (mut f64) (f64.const 0)) (global $shadowD (mut f64) (f64.const 1))
+  (global $shadowE (mut f64) (f64.const 0)) (global $shadowF (mut f64) (f64.const 0))
+  ;; 1 when path slot 0's header and stream are saved in SHADOW_PATH.
+  (global $shadowSlotSaved (mut i32) (i32.const 0))
+  (global $SHADOW_PATH i32 (i32.const 0x1C60))
+
+  (func $shadowColor (result i32) (i32.load offset=72 (global.get $CURRENT)))
+
+  ;; Stores the shadow color in single precision at record offset 112.
+  (func $storeShadowColor (param $record i32)
+    (memory.copy (i32.add (local.get $record) (i32.const 112))
+      (i32.add (global.get $CURRENT) (i32.const 1536)) (i32.const 16)))
+
+  ;; Opens the layer space of a coverage layer when the current transform
+  ;; is not a scale and translation (SkMatrixPriv::IsScaleTranslateAsM33 of
+  ;; the single-precision transform).
+  (func $shadowLayerSpaceOpen
+    (local $a f32) (local $b f32) (local $c f32) (local $d f32)
+    (local.set $a (f32.demote_f64 (call $ctm (i32.const 0))))
+    (local.set $b (f32.demote_f64 (call $ctm (i32.const 8))))
+    (local.set $c (f32.demote_f64 (call $ctm (i32.const 16))))
+    (local.set $d (f32.demote_f64 (call $ctm (i32.const 24))))
+    (if (i32.and (f32.eq (local.get $b) (f32.const 0)) (f32.eq (local.get $c) (f32.const 0))) (then (return)))
+    (global.set $shadowScaleX (f32.sqrt (f32.add (f32.mul (local.get $a) (local.get $a)) (f32.mul (local.get $b) (local.get $b)))))
+    (global.set $shadowScaleY (f32.sqrt (f32.add (f32.mul (local.get $c) (local.get $c)) (f32.mul (local.get $d) (local.get $d)))))
+    (global.set $shadowLayerSpace (i32.const 1))
+    (global.set $shadowA (call $ctm (i32.const 0))) (global.set $shadowB (call $ctm (i32.const 8)))
+    (global.set $shadowC (call $ctm (i32.const 16))) (global.set $shadowD (call $ctm (i32.const 24)))
+    (global.set $shadowE (call $ctm (i32.const 32))) (global.set $shadowF (call $ctm (i32.const 40)))
+    (call $setTransform (f64.promote_f32 (global.get $shadowScaleX)) (f64.const 0) (f64.const 0)
+      (f64.promote_f32 (global.get $shadowScaleY)) (f64.const 0) (f64.const 0)))
+
+  ;; Maps path slot $slot into the layer space of the open pass when it is
+  ;; slot 0 (device points), saving its header and stream first. Returns 1,
+  ;; or -1 when memory cannot grow.
+  (func $shadowLayerSlot (param $slot i32) (result i32)
+    (local $header i32) (local $count i32) (local $save i32) (local $index i32) (local $verb i32)
+    (local $values i32) (local $i i32) (local $at i32)
+    (local $det f64) (local $la f64) (local $lb f64) (local $lc f64) (local $ld f64) (local $le f64) (local $lf f64)
+    (if (i32.or (i32.eqz (global.get $shadowLayerSpace)) (local.get $slot)) (then (return (i32.const 1))))
+    (local.set $header (call $pathHeader (i32.const 0)))
+    (local.set $count (call $pathCount (i32.const 0)))
+    (call $arraySetCount (global.get $SHADOW_PATH) (i32.const 0))
+    (local.set $save (call $reserve (global.get $SHADOW_PATH) (i32.const 8)
+      (i32.add (i32.shr_u (global.get $PATH_HEADER_SIZE) (i32.const 3)) (local.get $count))))
+    (if (i32.eqz (local.get $save)) (then (return (i32.const -1))))
+    (memory.copy (local.get $save) (local.get $header) (global.get $PATH_HEADER_SIZE))
+    (memory.copy (i32.add (local.get $save) (global.get $PATH_HEADER_SIZE)) (i32.load (local.get $header))
+      (i32.shl (local.get $count) (i32.const 3)))
+    (global.set $shadowSlotSaved (i32.const 1))
+    ;; Device to layer: the layer scale after the inverse transform.
+    (local.set $det (f64.sub (f64.mul (global.get $shadowA) (global.get $shadowD)) (f64.mul (global.get $shadowB) (global.get $shadowC))))
+    (local.set $la (f64.div (global.get $shadowD) (local.get $det)))
+    (local.set $lb (f64.div (f64.neg (global.get $shadowB)) (local.get $det)))
+    (local.set $lc (f64.div (f64.neg (global.get $shadowC)) (local.get $det)))
+    (local.set $ld (f64.div (global.get $shadowA) (local.get $det)))
+    (local.set $le (f64.div (f64.sub (f64.mul (global.get $shadowC) (global.get $shadowF)) (f64.mul (global.get $shadowD) (global.get $shadowE))) (local.get $det)))
+    (local.set $lf (f64.div (f64.sub (f64.mul (global.get $shadowB) (global.get $shadowE)) (f64.mul (global.get $shadowA) (global.get $shadowF))) (local.get $det)))
+    (local.set $la (f64.mul (local.get $la) (f64.promote_f32 (global.get $shadowScaleX))))
+    (local.set $lc (f64.mul (local.get $lc) (f64.promote_f32 (global.get $shadowScaleX))))
+    (local.set $le (f64.mul (local.get $le) (f64.promote_f32 (global.get $shadowScaleX))))
+    (local.set $lb (f64.mul (local.get $lb) (f64.promote_f32 (global.get $shadowScaleY))))
+    (local.set $ld (f64.mul (local.get $ld) (f64.promote_f32 (global.get $shadowScaleY))))
+    (local.set $lf (f64.mul (local.get $lf) (f64.promote_f32 (global.get $shadowScaleY))))
+    (call $setMap (local.get $la) (local.get $lb) (local.get $lc) (local.get $ld) (local.get $le) (local.get $lf))
+    ;; The stream's points; a conic's weight follows its points.
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $verb (call $pathVerb (i32.const 0) (local.get $index)))
+      (local.set $values (call $verbValues (local.get $verb)))
+      (local.set $at (i32.add (i32.load (local.get $header)) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 3))))
+      (local.set $i (i32.const 0))
+      (block $points (loop $point
+        (br_if $points (i32.ge_u (local.get $i) (select (i32.const 4) (local.get $values) (i32.eq (local.get $verb) (i32.const 3)))))
+        (call $mapPairAt (i32.add (local.get $at) (i32.shl (local.get $i) (i32.const 3))))
+        (local.set $i (i32.add (local.get $i) (i32.const 2)))
+        (br $point)))
+      (local.set $index (i32.add (local.get $index) (i32.add (local.get $values) (i32.const 1))))
+      (br $each)))
+    ;; The header's points and the transform of its circle.
+    (call $mapPairAt (i32.add (local.get $header) (i32.const 16)))
+    (call $mapPairAt (i32.add (local.get $header) (i32.const 32)))
+    (call $mapPairAt (i32.add (local.get $header) (i32.const 136)))
+    (call $mapTransformAt (i32.add (local.get $header) (i32.const 80)))
+    (call $flatteningStale (i32.const 0))
+    (i32.const 1))
+
+  ;; The mapping of $shadowLayerSlot: path space x' = ma x + mc y + me.
+  (func $setMap (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (global.set $ma (local.get $a)) (global.set $mb (local.get $b)) (global.set $mc (local.get $c))
+    (global.set $md (local.get $d)) (global.set $me (local.get $e)) (global.set $mf (local.get $f)))
+
+  ;; Maps the f64 point at $at by the mapping.
+  (func $mapPairAt (param $at i32)
+    (local $x f64) (local $y f64)
+    (local.set $x (f64.load offset=0 (local.get $at)))
+    (local.set $y (f64.load offset=8 (local.get $at)))
+    (f64.store offset=0 (local.get $at) (call $mx (local.get $x) (local.get $y)))
+    (f64.store offset=8 (local.get $at) (call $my (local.get $x) (local.get $y))))
+
+  ;; The f64 transform a to f at $at, after the mapping.
+  (func $mapTransformAt (param $at i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64)
+    (local.set $a (f64.load offset=0 (local.get $at))) (local.set $b (f64.load offset=8 (local.get $at)))
+    (local.set $c (f64.load offset=16 (local.get $at))) (local.set $d (f64.load offset=24 (local.get $at)))
+    (f64.store offset=0 (local.get $at) (f64.add (f64.mul (global.get $ma) (local.get $a)) (f64.mul (global.get $mc) (local.get $b))))
+    (f64.store offset=8 (local.get $at) (f64.add (f64.mul (global.get $mb) (local.get $a)) (f64.mul (global.get $md) (local.get $b))))
+    (f64.store offset=16 (local.get $at) (f64.add (f64.mul (global.get $ma) (local.get $c)) (f64.mul (global.get $mc) (local.get $d))))
+    (f64.store offset=24 (local.get $at) (f64.add (f64.mul (global.get $mb) (local.get $c)) (f64.mul (global.get $md) (local.get $d))))
+    (call $mapPairAt (i32.add (local.get $at) (i32.const 32))))
+
+  ;; Closes the layer space of the pass: restores path slot 0 and the
+  ;; current transform.
+  (func $shadowLayerSpaceClose
+    (local $header i32) (local $save i32) (local $count i32)
+    (if (i32.eqz (global.get $shadowLayerSpace)) (then (return)))
+    (global.set $shadowLayerSpace (i32.const 0))
+    (call $setTransform (global.get $shadowA) (global.get $shadowB) (global.get $shadowC)
+      (global.get $shadowD) (global.get $shadowE) (global.get $shadowF))
+    (if (i32.eqz (global.get $shadowSlotSaved)) (then (return)))
+    (global.set $shadowSlotSaved (i32.const 0))
+    (local.set $header (call $pathHeader (i32.const 0)))
+    (local.set $save (call $arrayBase (global.get $SHADOW_PATH)))
+    (memory.copy (local.get $header) (local.get $save) (global.get $PATH_HEADER_SIZE))
+    (local.set $count (call $pathCount (i32.const 0)))
+    (memory.copy (i32.load (local.get $header)) (i32.add (local.get $save) (global.get $PATH_HEADER_SIZE))
+      (i32.shl (local.get $count) (i32.const 3)))
+    (call $flatteningStale (i32.const 0)))
+
+  ;; The layer end of a coverage layer in layer space: the deviations in
+  ;; layer pixels (SkBlurMaskFilterImpl::asImageFilter of a blur that
+  ;; ignores the transform: the deviation over the length of the mapped
+  ;; deviation vector, then mapped by the layer scale), the remainder at 32
+  ;; to 55 (the transform with the offset added in single precision,
+  ;; SkMatrix::postTranslate, then SkM44::preScale by 1 over the layer
+  ;; scale) and 1 at 56.
+  (func $shadowLayerEnd (param $record i32)
+    (local $sigma f32) (local $a f32) (local $b f32) (local $c f32) (local $d f32) (local $ix f32) (local $iy f32)
+    (local.set $sigma (call $shadowSigma))
+    (local.set $a (f32.demote_f64 (global.get $shadowA))) (local.set $b (f32.demote_f64 (global.get $shadowB)))
+    (local.set $c (f32.demote_f64 (global.get $shadowC))) (local.set $d (f32.demote_f64 (global.get $shadowD)))
+    (f32.store offset=16 (local.get $record)
+      (f32.abs (f32.mul (global.get $shadowScaleX) (f32.mul (local.get $sigma)
+        (f32.div (local.get $sigma) (call $length (f32.mul (local.get $a) (local.get $sigma)) (f32.mul (local.get $b) (local.get $sigma))))))))
+    (f32.store offset=20 (local.get $record)
+      (f32.abs (f32.mul (global.get $shadowScaleY) (f32.mul (local.get $sigma)
+        (f32.div (local.get $sigma) (call $length (f32.mul (local.get $c) (local.get $sigma)) (f32.mul (local.get $d) (local.get $sigma))))))))
+    (local.set $ix (f32.div (f32.const 1) (global.get $shadowScaleX)))
+    (local.set $iy (f32.div (f32.const 1) (global.get $shadowScaleY)))
+    (f32.store offset=32 (local.get $record) (f32.mul (local.get $a) (local.get $ix)))
+    (f32.store offset=36 (local.get $record) (f32.mul (local.get $b) (local.get $ix)))
+    (f32.store offset=40 (local.get $record) (f32.mul (local.get $c) (local.get $iy)))
+    (f32.store offset=44 (local.get $record) (f32.mul (local.get $d) (local.get $iy)))
+    (f32.store offset=48 (local.get $record) (f32.add (f32.demote_f64 (global.get $shadowE))
+      (f32.demote_f64 (f64.load offset=1456 (global.get $CURRENT)))))
+    (f32.store offset=52 (local.get $record) (f32.add (f32.demote_f64 (global.get $shadowF))
+      (f32.demote_f64 (f64.load offset=1464 (global.get $CURRENT)))))
+    (f32.store offset=56 (local.get $record) (f32.const 1)))
+
+  ;; SkPoint::Length in single precision.
+  (func $length (param $x f32) (param $y f32) (result f32)
+    (f32.sqrt (f32.add (f32.mul (local.get $x) (local.get $x)) (f32.mul (local.get $y) (local.get $y)))))
+
+  ;; The blur deviation in device pixels: shadowBlur / 2 in single
+  ;; precision (ShadowData::BlurRadiusToStdDev).
+  (func $shadowSigma (result f32)
+    (f32.mul (f32.demote_f64 (f64.load offset=1472 (global.get $CURRENT))) (f32.const 0.5)))
+
+  ;; Whether a draw of $style (0 fill, 1 stroke, 2 image) draws a shadow.
+  (func $shadowDrawn (param $style i32) (result i32)
+    (if (i32.ge_u (local.get $style) (i32.const 3)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.shr_u (call $shadowColor) (i32.const 24))) (then (return (i32.const 0))))
+    ;; "copy" clears the clipping region and draws the shape alone.
+    (if (i32.eq (call $compositeOp) (i32.const 9)) (then (return (i32.const 0))))
+    (i32.or (f32.gt (call $shadowSigma) (f32.const 0))
+      (i32.or (f64.ne (f64.load offset=1456 (global.get $CURRENT)) (f64.const 0))
+        (f64.ne (f64.load offset=1464 (global.get $CURRENT)) (f64.const 0)))))
+
+  ;; Whether a draw of $style draws its shadow and itself through layers
+  ;; of their own: a shadow under an operation that Blink's drop shadow
+  ;; does not composite as the specification requires (Canvas2DRecorder
+  ;; Context::BlendModeSupportsShadowFilter: source-over 0, source-atop 3,
+  ;; destination-out 6).
+  (func $shadowComposited (param $style i32) (result i32)
+    (local $op i32)
+    (if (i32.eqz (call $shadowDrawn (local.get $style))) (then (return (i32.const 0))))
+    (local.set $op (call $compositeOp))
+    (i32.eqz (i32.or (i32.or (i32.eqz (local.get $op)) (i32.eq (local.get $op) (i32.const 3)))
+      (i32.eq (local.get $op) (i32.const 6)))))
+
+  ;; Whether the current transform keeps right angles and scales evenly
+  ;; (SkMatrix::isSimilarity, in single precision).
+  (func $similarity (result i32)
+    (local $a f32) (local $b f32) (local $c f32) (local $d f32)
+    (local.set $a (f32.demote_f64 (call $ctm (i32.const 0))))
+    (local.set $b (f32.demote_f64 (call $ctm (i32.const 8))))
+    (local.set $c (f32.demote_f64 (call $ctm (i32.const 16))))
+    (local.set $d (f32.demote_f64 (call $ctm (i32.const 24))))
+    (if (i32.and (f32.eq (local.get $b) (f32.const 0)) (f32.eq (local.get $c) (f32.const 0)))
+      (then (return (f32.le (f32.abs (f32.sub (f32.abs (local.get $a)) (f32.abs (local.get $d))))
+        (f32.const 0.000244140625)))))
+    ;; Perpendicular columns of equal length.
+    (if (i32.eqz (f32.le (f32.abs (f32.add (f32.mul (local.get $a) (local.get $c)) (f32.mul (local.get $b) (local.get $d))))
+          (f32.const 0.000244140625)))
+      (then (return (i32.const 0))))
+    (f32.le
+      (f32.abs (f32.sub (f32.add (f32.mul (local.get $a) (local.get $a)) (f32.mul (local.get $b) (local.get $b)))
+        (f32.add (f32.mul (local.get $c) (local.get $c)) (f32.mul (local.get $d) (local.get $d)))))
+      (f32.const 0.000244140625)))
+
+  ;; ------------------------------------------------------- content bounds
+
+  (func $shadowBoundsReset
+    (global.set $shadowLeft (f64.const inf)) (global.set $shadowTop (f64.const inf))
+    (global.set $shadowRight (f64.const -inf)) (global.set $shadowBottom (f64.const -inf)))
+
+  (func $shadowBound (param $x f64) (param $y f64)
+    (global.set $shadowLeft (f64.min (global.get $shadowLeft) (local.get $x)))
+    (global.set $shadowTop (f64.min (global.get $shadowTop) (local.get $y)))
+    (global.set $shadowRight (f64.max (global.get $shadowRight) (local.get $x)))
+    (global.set $shadowBottom (f64.max (global.get $shadowBottom) (local.get $y))))
+
+  ;; A user-space point under the current transform.
+  (func $shadowBoundUser (param $x f64) (param $y f64)
+    (call $shadowBound
+      (f64.add (f64.add (f64.mul (call $ctm (i32.const 0)) (local.get $x)) (f64.mul (call $ctm (i32.const 16)) (local.get $y)))
+        (call $ctm (i32.const 32)))
+      (f64.add (f64.add (f64.mul (call $ctm (i32.const 8)) (local.get $x)) (f64.mul (call $ctm (i32.const 24)) (local.get $y)))
+        (call $ctm (i32.const 40)))))
+
+  ;; The device bounds of a user-space rectangle.
+  (func $shadowBoundsRect (param $x f64) (param $y f64) (param $width f64) (param $height f64)
+    (call $shadowBoundsReset)
+    (call $shadowBoundUser (local.get $x) (local.get $y))
+    (call $shadowBoundUser (f64.add (local.get $x) (local.get $width)) (local.get $y))
+    (call $shadowBoundUser (local.get $x) (f64.add (local.get $y) (local.get $height)))
+    (call $shadowBoundUser (f64.add (local.get $x) (local.get $width)) (f64.add (local.get $y) (local.get $height))))
+
+  ;; The device bounds of every point of path $slot, control points
+  ;; included (SkPath::getBounds); slot 0 holds device points.
+  (func $shadowBoundsPath (param $slot i32)
+    (local $count i32) (local $index i32) (local $verb i32) (local $values i32) (local $i i32)
+    (local $x f64) (local $y f64)
+    (call $shadowBoundsReset)
+    (local.set $count (call $pathCount (local.get $slot)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $verb (call $pathVerb (local.get $slot) (local.get $index)))
+      (local.set $values (call $verbValues (local.get $verb)))
+      ;; A conic's weight follows its points.
+      (if (i32.eq (local.get $verb) (i32.const 3)) (then (local.set $values (i32.const 4))))
+      (local.set $i (i32.const 0))
+      (block $points (loop $point
+        (br_if $points (i32.ge_u (local.get $i) (local.get $values)))
+        (local.set $x (call $pathValue (local.get $slot) (i32.add (local.get $index) (i32.add (local.get $i) (i32.const 1)))))
+        (local.set $y (call $pathValue (local.get $slot) (i32.add (local.get $index) (i32.add (local.get $i) (i32.const 2)))))
+        (if (local.get $slot)
+          (then (call $shadowBoundUser (local.get $x) (local.get $y)))
+          (else (call $shadowBound (local.get $x) (local.get $y))))
+        (local.set $i (i32.add (local.get $i) (i32.const 2)))
+        (br $point)))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $each))))
+
+  ;; Outsets the bounds by the stroke's inflation radius (SkStrokeRec::
+  ;; GetInflationRadius: half the line width, times the miter limit for
+  ;; miter joins and sqrt 2 for square caps), scaled by the transform.
+  (func $shadowBoundsStroke
+    (local $radius f64) (local $multiplier f64) (local $sx f64) (local $sy f64)
+    (local.set $multiplier (f64.const 1))
+    (if (i32.eqz (i32.load offset=92 (global.get $CURRENT)))
+      (then (local.set $multiplier (f64.max (local.get $multiplier) (f64.load offset=864 (global.get $CURRENT))))))
+    (if (i32.eq (i32.load offset=88 (global.get $CURRENT)) (i32.const 2))
+      (then (local.set $multiplier (f64.max (local.get $multiplier) (f64.const 1.4142135623730951)))))
+    (local.set $radius (f64.mul (f64.mul (f64.load offset=56 (global.get $CURRENT)) (f64.const 0.5)) (local.get $multiplier)))
+    (local.set $sx (f64.mul (local.get $radius)
+      (f64.add (f64.abs (call $ctm (i32.const 0))) (f64.abs (call $ctm (i32.const 16))))))
+    (local.set $sy (f64.mul (local.get $radius)
+      (f64.add (f64.abs (call $ctm (i32.const 8))) (f64.abs (call $ctm (i32.const 24))))))
+    (global.set $shadowLeft (f64.sub (global.get $shadowLeft) (local.get $sx)))
+    (global.set $shadowTop (f64.sub (global.get $shadowTop) (local.get $sy)))
+    (global.set $shadowRight (f64.add (global.get $shadowRight) (local.get $sx)))
+    (global.set $shadowBottom (f64.add (global.get $shadowBottom) (local.get $sy))))
+
+  ;; The device bounds of the last record, a drawImage() destination (rect
+  ;; 16: left, top, right, bottom; canvas-2d-image.watpart).
+  (func $shadowBoundsImage
+    (local $record i32) (local $left f64) (local $top f64)
+    (local.set $record (call $commandRecord (i32.sub (global.get $commandCount) (i32.const 1))))
+    (local.set $left (f64.promote_f32 (f32.load offset=16 (local.get $record))))
+    (local.set $top (f64.promote_f32 (f32.load offset=20 (local.get $record))))
+    (call $shadowBoundsRect (local.get $left) (local.get $top)
+      (f64.sub (f64.promote_f32 (f32.load offset=24 (local.get $record))) (local.get $left))
+      (f64.sub (f64.promote_f32 (f32.load offset=28 (local.get $record))) (local.get $top))))
+
+  ;; ------------------------------------------------------------- the pass
+
+  ;; Opens the shadow pass of a draw of $style before the draw's own
+  ;; records. $mechanism: 0 any draw; 1 a draw that may blur analytically
+  ;; (a fillRect() rectangle, a fill() of a full circle, an opaque
+  ;; image); 2 a draw that Blink shadows with a drop shadow filter (an
+  ;; image that is not opaque, Canvas2DRecorderContext::
+  ;; ShouldUseDropShadowPaintFilter). Returns 0 when the draw has no
+  ;; shadow, 1 when the pass is open, 2 when the pass is open and draws the
+  ;; shape too (the drop shadow layer holds both), or -1 when memory cannot
+  ;; grow.
+  (func $shadowOpen (param $style i32) (param $mechanism i32) (result i32)
+    (local $record i32) (local $result i32)
+    (global.set $drawLayer (i32.const 0))
+    (if (i32.eqz (call $shadowDrawn (local.get $style))) (then (return (i32.const 0))))
+    (global.set $drawStyle (local.get $style))
+    (global.set $drawPaint (i32.const 0))
+    (global.set $layerOpen (i32.const -1))
+    (global.set $shadowComposite (i32.const -1))
+    (global.set $shadowCoverage (i32.const -1))
+    (global.set $shadowDrop (i32.const -1))
+    (global.set $shadowAnalytic (i32.const 0))
+    (global.set $shadowFirst (global.get $commandCount))
+    (local.set $result (i32.const 1))
+    (global.set $shadowFiltered (i32.const -1))
+    ;; A filter, or a fill or stroke with a pattern (the facade staged the
+    ;; shadow's drop shadow block alone): the shadow layer, and the shape
+    ;; through a layer of its own.
+    (if (i32.or (call $filterLayer) (i32.ne (global.get $drawShadowFilter) (i32.const 0)))
+      (then
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (global.set $shadowFiltered (i32.sub (global.get $commandCount) (i32.const 1)))
+        (global.set $layerOpen (global.get $shadowFiltered))
+        (global.set $drawLayer (i32.const 1))
+        (i32.store offset=0 (local.get $record) (i32.const 10))
+        (i32.store offset=84 (local.get $record) (call $compositeOp))
+        (global.set $shadowRecords (global.get $commandCount))
+        (return (i32.const 1))))
+    (if (call $shadowComposited (local.get $style))
+      (then
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (global.set $shadowComposite (i32.sub (global.get $commandCount) (i32.const 1)))
+        (global.set $layerOpen (global.get $shadowComposite))
+        (i32.store offset=0 (local.get $record) (i32.const 10))
+        (i32.store offset=84 (local.get $record) (call $compositeOp))))
+    (if (i32.eq (local.get $mechanism) (i32.const 2))
+      (then
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (global.set $shadowDrop (i32.sub (global.get $commandCount) (i32.const 1)))
+        (global.set $layerOpen (global.get $shadowDrop))
+        (i32.store offset=0 (local.get $record) (i32.const 10))
+        (i32.store offset=4 (local.get $record) (i32.const 2))
+        (if (i32.lt_s (global.get $shadowComposite) (i32.const 0)) (then (local.set $result (i32.const 2))))))
+    (if (i32.and (f32.gt (call $shadowSigma) (f32.const 0)) (i32.ne (local.get $mechanism) (i32.const 2)))
+      (then
+        (if (i32.and (i32.eq (local.get $mechanism) (i32.const 1)) (call $similarity))
+          (then (global.set $shadowAnalytic (i32.const 1)))
+          (else
+            (local.set $record (call $reserveCommand))
+            (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+            (global.set $shadowCoverage (i32.sub (global.get $commandCount) (i32.const 1)))
+            (global.set $layerOpen (global.get $shadowCoverage))
+            (i32.store offset=0 (local.get $record) (i32.const 10))
+            (i32.store offset=4 (local.get $record) (i32.const 1))
+            (call $shadowLayerSpaceOpen)))))
+    (global.set $shadowRecords (global.get $commandCount))
+    (local.get $result))
+
+  ;; Closes the shadow pass, whose recording returned $result: moves its
+  ;; records by the offset, gives them the shadow paint, and closes its
+  ;; layers. Returns 1 (the result of a pass that also drew the shape), or
+  ;; -1 when memory cannot grow.
+  (func $shadowClose (param $result i32) (result i32)
+    (local $index i32) (local $record i32) (local $alpha f32) (local $clip i32) (local $paint i32)
+    (local $block i32) (local $filtered i32) (local $filter i32) (local $layerSpace i32)
+    (local.set $layerSpace (global.get $shadowLayerSpace))
+    (call $shadowLayerSpaceClose)
+    (local.set $paint (global.get $drawPaint))
+    (local.set $filtered (global.get $shadowFiltered))
+    (local.set $filter (global.get $drawShadowFilter))
+    (global.set $shadowFiltered (i32.const -1))
+    (global.set $drawShadowFilter (i32.const 0))
+    (global.set $drawStyle (i32.const 3))
+    (global.set $drawPaint (i32.const 0))
+    (global.set $layerOpen (i32.const -1))
+    (if (i32.ne (local.get $result) (i32.const 1))
+      (then
+        (global.set $commandCount (global.get $shadowFirst))
+        (return (select (i32.const -1) (i32.const 1) (i32.lt_s (local.get $result) (i32.const 0))))))
+    (if (i32.ge_s (local.get $filtered) (i32.const 0))
+      (then
+        (local.set $clip (call $clipEntry))
+        (if (i32.lt_s (local.get $clip) (i32.const 0))
+          (then
+            (global.set $commandCount (global.get $shadowFirst))
+            (return (select (i32.const 1) (i32.const -1) (i32.eq (local.get $clip) (i32.const -2))))))
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (i32.store offset=0 (local.get $record) (i32.const 11))
+        (i32.store offset=4 (local.get $record) (local.get $filtered))
+        (f32.store offset=12 (local.get $record) (f32.const 1))
+        (i32.store offset=60 (local.get $record) (local.get $clip))
+        (i32.store offset=84 (local.get $record) (call $compositeOp))
+        (i32.store offset=96 (local.get $record) (local.get $filter))
+        (return (i32.const 1))))
+    ;; The paint (a gradient) moves with the shape; a pass in layer space
+    ;; made its block under the layer matrix.
+    (if (i32.and (i32.ne (local.get $paint) (i32.const 0)) (i32.lt_s (global.get $shadowDrop) (i32.const 0)))
+      (then
+        (local.set $block (i32.add (call $arrayBase (global.get $PAINTS))
+          (i32.shl (i32.sub (local.get $paint) (i32.const 1)) (i32.const 4))))
+        (if (local.get $layerSpace) (then (call $storeTransformAt (local.get $block))))
+        (call $shadowMoveAt (i32.add (local.get $block) (i32.const 16)))))
+    (local.set $index (global.get $shadowRecords))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (global.get $commandCount)))
+      (local.set $record (call $commandRecord (local.get $index)))
+      (local.set $alpha (f32.load offset=12 (local.get $record)))
+      (if (i32.lt_s (global.get $shadowDrop) (i32.const 0))
+        (then
+          ;; In layer space the remainder holds the offset.
+          (if (i32.eqz (local.get $layerSpace)) (then (call $shadowMove (local.get $record))))
+          (if (i32.ge_s (global.get $shadowCoverage) (i32.const 0))
+            (then
+              ;; Opaque white coverage into the layer.
+              (i32.store offset=88 (local.get $record) (i32.const -1))
+              (f32.store offset=112 (local.get $record) (f32.const 1))
+              (f32.store offset=116 (local.get $record) (f32.const 1))
+              (f32.store offset=120 (local.get $record) (f32.const 1))
+              (f32.store offset=124 (local.get $record) (f32.const 1))
+              (f32.store offset=12 (local.get $record) (f32.const 1))
+              (i32.store offset=80 (local.get $record) (i32.const 0)))
+            (else
+              (i32.store offset=88 (local.get $record) (call $shadowColor))
+              (call $storeShadowColor (local.get $record))))))
+      ;; Chrome clips a layer where it composites the layer, not its
+      ;; content: the layer end carries the clip.
+      (if (i32.or (i32.ge_s (global.get $shadowCoverage) (i32.const 0))
+            (i32.or (i32.ge_s (global.get $shadowComposite) (i32.const 0)) (i32.ge_s (global.get $shadowDrop) (i32.const 0))))
+        (then (i32.store offset=60 (local.get $record) (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (global.get $shadowAnalytic)
+      (then (if (i32.lt_s (call $shadowAnalyticRecord (call $commandRecord (global.get $shadowRecords))) (i32.const 0))
+        (then (return (i32.const -1))))))
+    (local.set $clip (call $clipEntry))
+    (if (i32.lt_s (local.get $clip) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.ge_s (global.get $shadowCoverage) (i32.const 0))
+      (then
+        ;; The content bounds, moved by the offset (in layer space, where
+        ;; the remainder holds it).
+        (local.set $record (call $commandRecord (global.get $shadowCoverage)))
+        (call $shadowStoreBounds (local.get $record))
+        (if (i32.eqz (local.get $layerSpace))
+          (then
+            (call $shadowMoveAt (i32.add (local.get $record) (i32.const 16)))
+            (call $shadowMoveAt (i32.add (local.get $record) (i32.const 24)))))
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (i32.store offset=0 (local.get $record) (i32.const 11))
+        (i32.store offset=4 (local.get $record) (global.get $shadowCoverage))
+        (i32.store offset=8 (local.get $record) (call $shadowColor))
+        (call $storeShadowColor (local.get $record))
+        (f32.store offset=12 (local.get $record) (local.get $alpha))
+        (f32.store offset=16 (local.get $record) (call $shadowSigma))
+        (f32.store offset=20 (local.get $record) (call $shadowSigma))
+        (if (local.get $layerSpace) (then (call $shadowLayerEnd (local.get $record))))
+        (i32.store offset=60 (local.get $record) (local.get $clip))
+        (i32.store offset=80 (local.get $record) (local.get $paint))
+        (if (i32.lt_s (global.get $shadowComposite) (i32.const 0))
+          (then (i32.store offset=84 (local.get $record) (call $compositeOp))))))
+    (if (i32.ge_s (global.get $shadowDrop) (i32.const 0))
+      (then
+        ;; The content bounds, where the draw lies.
+        (call $shadowStoreBounds (call $commandRecord (global.get $shadowDrop)))
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (i32.store offset=0 (local.get $record) (i32.const 11))
+        (i32.store offset=4 (local.get $record) (global.get $shadowDrop))
+        (i32.store offset=8 (local.get $record) (call $shadowColor))
+        (call $storeShadowColor (local.get $record))
+        (f32.store offset=12 (local.get $record) (f32.const 1))
+        (f32.store offset=16 (local.get $record) (call $shadowSigma))
+        (f32.store offset=20 (local.get $record) (f32.demote_f64 (f64.load offset=1456 (global.get $CURRENT))))
+        (f32.store offset=24 (local.get $record) (f32.demote_f64 (f64.load offset=1464 (global.get $CURRENT))))
+        ;; Shadow only inside a composited shadow layer.
+        (f32.store offset=28 (local.get $record)
+          (f32.convert_i32_u (i32.ge_s (global.get $shadowComposite) (i32.const 0))))
+        (i32.store offset=60 (local.get $record) (local.get $clip))
+        (if (i32.lt_s (global.get $shadowComposite) (i32.const 0))
+          (then (i32.store offset=84 (local.get $record) (call $compositeOp))))))
+    (if (i32.ge_s (global.get $shadowComposite) (i32.const 0))
+      (then
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (i32.store offset=0 (local.get $record) (i32.const 11))
+        (i32.store offset=4 (local.get $record) (global.get $shadowComposite))
+        (f32.store offset=12 (local.get $record) (f32.const 1))
+        (i32.store offset=60 (local.get $record) (local.get $clip))
+        (i32.store offset=84 (local.get $record) (call $compositeOp))))
+    (i32.const 1))
+
+  ;; Stores the content bounds at 16 to 31 of a layer begin.
+  (func $shadowStoreBounds (param $record i32)
+    (f32.store offset=16 (local.get $record) (f32.demote_f64 (global.get $shadowLeft)))
+    (f32.store offset=20 (local.get $record) (f32.demote_f64 (global.get $shadowTop)))
+    (f32.store offset=24 (local.get $record) (f32.demote_f64 (global.get $shadowRight)))
+    (f32.store offset=28 (local.get $record) (f32.demote_f64 (global.get $shadowBottom))))
+
+  (func $commandRecord (param $index i32) (result i32)
+    (i32.add (global.get $commandBase) (i32.mul (local.get $index) (global.get $COMMAND_SIZE))))
+
+  (func $geometryAt (param $vertex i32) (result i32)
+    (i32.add (call $arrayBase (global.get $GEOMETRY)) (i32.shl (local.get $vertex) (i32.const 3))))
+
+  ;; Adds the shadow offset to the f32 pair at $at (Skia adds it to the
+  ;; single-precision transform after the current transform).
+  (func $shadowMoveAt (param $at i32)
+    (f32.store offset=0 (local.get $at)
+      (f32.add (f32.load offset=0 (local.get $at)) (f32.demote_f64 (f64.load offset=1456 (global.get $CURRENT)))))
+    (f32.store offset=4 (local.get $at)
+      (f32.add (f32.load offset=4 (local.get $at)) (f32.demote_f64 (f64.load offset=1464 (global.get $CURRENT))))))
+
+  ;; Moves a geometry record by the shadow offset in device space.
+  (func $shadowMove (param $record i32)
+    (local $kind i32) (local $first i32) (local $count i32) (local $i i32)
+    (local.set $kind (i32.load offset=0 (local.get $record)))
+    (local.set $first (i32.load offset=4 (local.get $record)))
+    ;; Analytic instances: the transform's e, f in the instance block.
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then (return (call $shadowMoveAt (i32.add (call $geometryAt (local.get $first)) (i32.const 80))))))
+    (if (i32.eq (local.get $kind) (i32.const 9))
+      (then (return (call $shadowMoveAt (i32.add (call $geometryAt (local.get $first)) (i32.const 104))))))
+    ;; Images, strokes, convex wedges and glyph runs: the record's transform.
+    (if (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 8)))
+          (i32.or (i32.eq (local.get $kind) (i32.const 17)) (i32.eq (local.get $kind) (i32.const 12))))
+      (then (return (call $shadowMoveAt (i32.add (local.get $record) (i32.const 48))))))
+    ;; Paths: device vertices and their bounds.
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 6)) (i32.eq (local.get $kind) (i32.const 7)))
+      (then
+        (local.set $count (i32.load offset=64 (local.get $record)))
+        (if (i32.eq (local.get $kind) (i32.const 7)) (then (local.set $count (i32.shl (local.get $count) (i32.const 1)))))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+          (call $shadowMoveAt (call $geometryAt (i32.add (local.get $first) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $each)))
+        (call $shadowMoveAt (i32.add (local.get $record) (i32.const 16))))))
+
+  ;; ----------------------------------------------------- analytic blur
+
+  ;; Converts the shadow pass's analytic record into a kind 15 blur: a
+  ;; filled rectangle or circle (kind 1, in its own instance block of 12
+  ;; vec2, the same size) or an opaque image's destination rectangle (kind
+  ;; 5, in a new block; Skia draws a blurred image as a rectangle with the
+  ;; image's shader). Graphite: AnalyticBlurMask::MakeRect and MakeCircle,
+  ;; in single precision. Returns 1, or -1 when memory cannot grow.
+  (func $shadowAnalyticRecord (param $record i32) (result i32)
+    (local $block i32) (local $circle i32) (local $sigma f32) (local $first i32)
+    (local $l f32) (local $t f32) (local $r f32) (local $b f32)
+    (local $a f32) (local $mb f32) (local $c f32) (local $d f32) (local $e f32) (local $f f32)
+    (local $x0 f32) (local $y0 f32) (local $x1 f32) (local $y1 f32) (local $swap f32)
+    (local $sx f32) (local $sy f32) (local $ia f64) (local $ib f64) (local $ic f64) (local $id f64) (local $det f64)
+    (local $six f32) (local $three f32) (local $outsetX f32) (local $outsetY f32)
+    (local $radius f32) (local $qr f32) (local $qs f32) (local $ratio f32) (local $solid f32) (local $texture f32)
+    (local $half i32) (local $width i32) (local $cx f32) (local $cy f32)
+    (if (i32.eq (i32.load offset=0 (local.get $record)) (i32.const 5))
+      (then
+        (local.set $first (call $arrayCount (global.get $GEOMETRY)))
+        (local.set $block (call $reserve (global.get $GEOMETRY) (i32.const 8) (i32.const 12)))
+        (if (i32.eqz (local.get $block)) (then (return (i32.const -1))))
+        (i32.store offset=4 (local.get $record) (local.get $first))
+        (local.set $l (f32.load offset=16 (local.get $record))) (local.set $t (f32.load offset=20 (local.get $record)))
+        (local.set $r (f32.load offset=24 (local.get $record)))
+        (local.set $b (f32.load offset=28 (local.get $record)))
+        (local.set $a (f32.load offset=32 (local.get $record))) (local.set $mb (f32.load offset=36 (local.get $record)))
+        (local.set $c (f32.load offset=40 (local.get $record))) (local.set $d (f32.load offset=44 (local.get $record)))
+        (local.set $e (f32.load offset=48 (local.get $record))) (local.set $f (f32.load offset=52 (local.get $record))))
+      (else
+        (local.set $block (call $geometryAt (i32.load offset=4 (local.get $record))))
+        ;; A fill rectangle has flags -1; a filled circle has its radius.
+        (local.set $circle (f32.gt (f32.load offset=0 (local.get $block)) (f32.const 0)))
+        (if (local.get $circle)
+          (then
+            (local.set $l (f32.load offset=32 (local.get $block))) (local.set $t (f32.load offset=36 (local.get $block)))
+            (local.set $r (f32.load offset=40 (local.get $block))) (local.set $b (f32.load offset=44 (local.get $block))))
+          (else
+            (local.set $l (f32.load offset=16 (local.get $block))) (local.set $r (f32.load offset=20 (local.get $block)))
+            (local.set $t (f32.load offset=32 (local.get $block))) (local.set $b (f32.load offset=40 (local.get $block)))))
+        (local.set $a (f32.load offset=64 (local.get $block))) (local.set $mb (f32.load offset=68 (local.get $block)))
+        (local.set $c (f32.load offset=72 (local.get $block))) (local.set $d (f32.load offset=76 (local.get $block)))
+        (local.set $e (f32.load offset=80 (local.get $block))) (local.set $f (f32.load offset=84 (local.get $block)))))
+    ;; SkBlurMaskFilterImpl::computeXformedSigma: at most 128.
+    (local.set $sigma (f32.min (call $shadowSigma) (f32.const 128)))
+    ;; The record's transform: the instance's, with the offset.
+    (f32.store offset=32 (local.get $record) (local.get $a))
+    (f32.store offset=36 (local.get $record) (local.get $mb))
+    (f32.store offset=40 (local.get $record) (local.get $c))
+    (f32.store offset=44 (local.get $record) (local.get $d))
+    (f32.store offset=48 (local.get $record) (local.get $e))
+    (f32.store offset=52 (local.get $record) (local.get $f))
+    (i32.store offset=0 (local.get $record) (i32.const 15))
+    (memory.fill (local.get $block) (i32.const 0) (i32.const 96))
+    ;; Identity device-to-shape transform.
+    (f32.store offset=16 (local.get $block) (f32.const 1))
+    (f32.store offset=28 (local.get $block) (f32.const 1))
+    ;; The scale factors of the transform (SkMatrix::decomposeScale).
+    (local.set $sx (f32.sqrt (f32.add (f32.mul (local.get $a) (local.get $a)) (f32.mul (local.get $mb) (local.get $mb)))))
+    (local.set $sy (f32.sqrt (f32.add (f32.mul (local.get $c) (local.get $c)) (f32.mul (local.get $d) (local.get $d)))))
+    (if (local.get $circle)
+      (then
+        ;; The circle's device center and radius.
+        (local.set $cx (f32.mul (f32.add (local.get $l) (local.get $r)) (f32.const 0.5)))
+        (local.set $cy (f32.mul (f32.add (local.get $t) (local.get $b)) (f32.const 0.5)))
+        (local.set $x0 (f32.add (f32.add (f32.mul (local.get $a) (local.get $cx)) (f32.mul (local.get $c) (local.get $cy))) (local.get $e)))
+        (local.set $y0 (f32.add (f32.add (f32.mul (local.get $mb) (local.get $cx)) (f32.mul (local.get $d) (local.get $cy))) (local.get $f)))
+        (if (i32.and (f32.eq (local.get $mb) (f32.const 0)) (f32.eq (local.get $c) (f32.const 0)))
+          (then
+            ;; SkRRect::transform of a scale and translation.
+            (local.set $x0 (f32.add (f32.mul (local.get $l) (local.get $a)) (local.get $e)))
+            (local.set $x1 (f32.add (f32.mul (local.get $r) (local.get $a)) (local.get $e)))
+            (local.set $radius (f32.mul (f32.abs (f32.sub (local.get $x1) (local.get $x0))) (f32.const 0.5)))
+            (local.set $x0 (f32.mul (f32.add (local.get $x0) (local.get $x1)) (f32.const 0.5)))
+            (local.set $y1 (f32.add (f32.mul (local.get $t) (local.get $d)) (local.get $f)))
+            (local.set $y0 (f32.add (f32.mul (local.get $b) (local.get $d)) (local.get $f)))
+            (local.set $y0 (f32.mul (f32.add (local.get $y0) (local.get $y1)) (f32.const 0.5))))
+          (else
+            (local.set $radius (f32.mul
+              (f32.sqrt (f32.add (f32.mul (f32.mul (local.get $c) (f32.mul (f32.sub (local.get $r) (local.get $l)) (f32.const 0.5)))
+                  (f32.mul (local.get $c) (f32.mul (f32.sub (local.get $r) (local.get $l)) (f32.const 0.5))))
+                (f32.mul (f32.mul (local.get $d) (f32.mul (f32.sub (local.get $r) (local.get $l)) (f32.const 0.5)))
+                  (f32.mul (local.get $d) (f32.mul (f32.sub (local.get $r) (local.get $l)) (f32.const 0.5))))))
+              (f32.const 1)))))
+        ;; DerivedParams: radius and deviation snapped to 1/32.
+        (local.set $qr (call $quantize32 (local.get $radius)))
+        (local.set $qs (call $quantize32 (local.get $sigma)))
+        (local.set $ratio (f32.min (f32.div (local.get $qs) (local.get $qr)) (f32.const 8)))
+        (if (f32.le (local.get $ratio) (f32.const 0.1))
+          (then
+            (local.set $half (i32.const 1))
+            (local.set $solid (f32.sub (local.get $qr) (f32.mul (f32.const 3) (local.get $qs))))
+            (local.set $texture (f32.mul (f32.const 6) (local.get $qs))))
+          (else
+            (local.set $qs (f32.mul (local.get $qr) (local.get $ratio)))
+            (local.set $solid (f32.const 0))
+            (local.set $texture (f32.add (local.get $qr) (f32.mul (f32.const 3) (local.get $qs))))))
+        (f32.store offset=40 (local.get $block) (local.get $x0))
+        (f32.store offset=44 (local.get $block) (local.get $y0))
+        (f32.store offset=48 (local.get $block) (f32.div (f32.const 1) (local.get $texture)))
+        (f32.store offset=52 (local.get $block) (f32.div (f32.sub (local.get $solid) (f32.const 0.5)) (local.get $texture)))
+        (f32.store offset=64 (local.get $block) (f32.const 1))
+        (f32.store offset=68 (local.get $block) (f32.convert_i32_u (i32.eqz (local.get $half))))
+        ;; The profile's deviation and radius at 512 texels.
+        (f32.store offset=72 (local.get $block)
+          (f32.mul (local.get $qs) (f32.div (f32.const 512) (local.get $texture))))
+        (f32.store offset=76 (local.get $block)
+          (f32.mul (local.get $qr) (f32.div (f32.const 512) (local.get $texture))))
+        (local.set $sigma (local.get $qs)))
+      (else
+        (if (i32.or (i32.and (f32.eq (local.get $mb) (f32.const 0)) (f32.eq (local.get $c) (f32.const 0)))
+              (i32.and (f32.eq (local.get $a) (f32.const 0)) (f32.eq (local.get $d) (f32.const 0))))
+          (then
+            ;; SkMatrix::mapRect: the device rectangle.
+            (local.set $x0 (f32.add (f32.add (f32.mul (local.get $a) (local.get $l)) (f32.mul (local.get $c) (local.get $t))) (local.get $e)))
+            (local.set $y0 (f32.add (f32.add (f32.mul (local.get $mb) (local.get $l)) (f32.mul (local.get $d) (local.get $t))) (local.get $f)))
+            (local.set $x1 (f32.add (f32.add (f32.mul (local.get $a) (local.get $r)) (f32.mul (local.get $c) (local.get $b))) (local.get $e)))
+            (local.set $y1 (f32.add (f32.add (f32.mul (local.get $mb) (local.get $r)) (f32.mul (local.get $d) (local.get $b))) (local.get $f)))
+            (if (f32.gt (local.get $x0) (local.get $x1))
+              (then (local.set $swap (local.get $x0)) (local.set $x0 (local.get $x1)) (local.set $x1 (local.get $swap))))
+            (if (f32.gt (local.get $y0) (local.get $y1))
+              (then (local.set $swap (local.get $y0)) (local.set $y0 (local.get $y1)) (local.set $y1 (local.get $swap)))))
+          (else
+            ;; A rotation: the shape scaled to device size, and the inverse
+            ;; of the transform without its scale.
+            (local.set $x0 (f32.mul (local.get $l) (local.get $sx)))
+            (local.set $y0 (f32.mul (local.get $t) (local.get $sy)))
+            (local.set $x1 (f32.mul (local.get $r) (local.get $sx)))
+            (local.set $y1 (f32.mul (local.get $b) (local.get $sy)))
+            (local.set $ia (f64.promote_f32 (f32.mul (local.get $a) (f32.div (f32.const 1) (local.get $sx)))))
+            (local.set $ib (f64.promote_f32 (f32.mul (local.get $mb) (f32.div (f32.const 1) (local.get $sx)))))
+            (local.set $ic (f64.promote_f32 (f32.mul (local.get $c) (f32.div (f32.const 1) (local.get $sy)))))
+            (local.set $id (f64.promote_f32 (f32.mul (local.get $d) (f32.div (f32.const 1) (local.get $sy)))))
+            (local.set $det (f64.div (f64.const 1)
+              (f64.sub (f64.mul (local.get $ia) (local.get $id)) (f64.mul (local.get $ib) (local.get $ic)))))
+            (f32.store offset=16 (local.get $block) (f32.demote_f64 (f64.mul (local.get $id) (local.get $det))))
+            (f32.store offset=20 (local.get $block) (f32.demote_f64 (f64.mul (f64.neg (local.get $ib)) (local.get $det))))
+            (f32.store offset=24 (local.get $block) (f32.demote_f64 (f64.mul (f64.neg (local.get $ic)) (local.get $det))))
+            (f32.store offset=28 (local.get $block) (f32.demote_f64 (f64.mul (local.get $ia) (local.get $det))))
+            (f32.store offset=32 (local.get $block) (f32.demote_f64 (f64.mul
+              (f64.sub (f64.mul (local.get $ic) (f64.promote_f32 (local.get $f))) (f64.mul (local.get $id) (f64.promote_f32 (local.get $e))))
+              (local.get $det))))
+            (f32.store offset=36 (local.get $block) (f32.demote_f64 (f64.mul
+              (f64.sub (f64.mul (local.get $ib) (f64.promote_f32 (local.get $e))) (f64.mul (local.get $ia) (f64.promote_f32 (local.get $f))))
+              (local.get $det))))))
+        (local.set $six (f32.mul (f32.const 6) (local.get $sigma)))
+        (local.set $three (f32.mul (f32.const 3) (local.get $sigma)))
+        ;; BlurUtils ComputeIntegralTableWidth: two texels for each pixel
+        ;; of six deviations, a power of two, at least 32.
+        (local.set $width (call $nextPow2 (i32.shl (i32.trunc_f32_s (f32.ceil (local.get $six))) (i32.const 1))))
+        (if (i32.lt_s (local.get $width) (i32.const 32)) (then (local.set $width (i32.const 32))))
+        (f32.store offset=40 (local.get $block) (f32.add (local.get $x0) (local.get $three)))
+        (f32.store offset=44 (local.get $block) (f32.add (local.get $y0) (local.get $three)))
+        (f32.store offset=48 (local.get $block) (f32.sub (local.get $x1) (local.get $three)))
+        (f32.store offset=52 (local.get $block) (f32.sub (local.get $y1) (local.get $three)))
+        (f32.store offset=56 (local.get $block) (f32.convert_i32_u
+          (i32.and (f32.le (f32.add (local.get $x0) (local.get $three)) (f32.sub (local.get $x1) (local.get $three)))
+            (f32.le (f32.add (local.get $y0) (local.get $three)) (f32.sub (local.get $y1) (local.get $three))))))
+        (f32.store offset=60 (local.get $block) (f32.div (f32.const 1) (local.get $six)))
+        (f32.store offset=68 (local.get $block) (f32.convert_i32_u (local.get $width)))))
+    ;; The draw bounds: the local shape outset by three deviations, divided
+    ;; by the scale (outset_bounds).
+    (if (i32.and (f32.eq (local.get $mb) (f32.const 0)) (f32.eq (local.get $c) (f32.const 0)))
+      (then
+        (local.set $outsetX (f32.div (f32.mul (f32.const 3) (local.get $sigma)) (f32.abs (local.get $a))))
+        (local.set $outsetY (f32.div (f32.mul (f32.const 3) (local.get $sigma)) (f32.abs (local.get $d)))))
+      (else
+        (local.set $outsetX (f32.div (f32.mul (f32.const 3) (local.get $sigma)) (local.get $sx)))
+        (local.set $outsetY (f32.div (f32.mul (f32.const 3) (local.get $sigma)) (local.get $sy)))))
+    (f32.store offset=0 (local.get $block) (f32.sub (local.get $l) (local.get $outsetX)))
+    (f32.store offset=4 (local.get $block) (f32.sub (local.get $t) (local.get $outsetY)))
+    (f32.store offset=8 (local.get $block) (f32.add (local.get $r) (local.get $outsetX)))
+    (f32.store offset=12 (local.get $block) (f32.add (local.get $b) (local.get $outsetY)))
+    (i32.const 1))
+
+  ;; AnalyticBlurMask's quantize: the nearest 1/32, at least 1/32.
+  (func $quantize32 (param $value f32) (result f32)
+    (f32.max (f32.div (f32.nearest (f32.mul (local.get $value) (f32.const 32))) (f32.const 32)) (f32.const 0.03125)))
+
+  (func $nextPow2 (param $value i32) (result i32)
+    (if (i32.le_s (local.get $value) (i32.const 1)) (then (return (i32.const 1))))
+    (i32.shl (i32.const 1) (i32.sub (i32.const 32) (i32.clz (i32.sub (local.get $value) (i32.const 1))))))

@@ -1,0 +1,728 @@
+  ;; The subtree cache of the scene build and its verification mode
+  ;; (plans/dom/PLAN-frame-budget.md, "Pick up here", item 1).
+  ;;
+  ;; Verification mode builds each scene twice: first a full build that
+  ;; neither takes nor keeps cache entries, then the build that the caller
+  ;; receives. The two builds publish the same rows, apart from the fields
+  ;; that name the build (the stable id and the source revision) and the
+  ;; text pointer, whose bytes are compared instead. A difference fails the
+  ;; build with the first differing row and byte.
+
+  (global $sceneCacheVerify (mut i32) (i32.const 0))
+  ;; Whether the walk takes and keeps cache entries; the reference build of
+  ;; verification mode turns it off.
+  (global $sceneCacheUse (mut i32) (i32.const 1))
+  (global $sceneCacheOutputLength (mut i32) (i32.const 0))
+
+  (func (export "scene_cache_verify") (param $on i32)
+    (global.set $sceneCacheVerify (i32.ne (local.get $on) (i32.const 0))))
+
+  (func $sceneBuild (param $handle i64) (param $viewport i32) (result i32)
+    (local $count i32) (local $reference i32) (local $referenceLength i32) (local $result i32)
+    (local $output i32) (local $difference i32)
+    ;; A build with overrides (animated generated content) does not use the
+    ;; cache ($sceneCacheBegin), so it has no cached build to verify.
+    (if (i32.or (i32.eqz (global.get $sceneCacheVerify)) (i32.ne (global.get $sceneOverrideCount) (i32.const 0)))
+      (then (return (call $sceneBuildOnce (local.get $handle) (local.get $viewport)))))
+    (global.set $sceneCacheUse (i32.const 0))
+    (local.set $count (call $sceneBuildOnce (local.get $handle) (local.get $viewport)))
+    (global.set $sceneCacheUse (i32.const 1))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (local.get $count))))
+    (local.set $reference (call $sceneCacheOutputCopy (local.get $count)))
+    (local.set $referenceLength (global.get $sceneCacheOutputLength))
+    (local.set $result (call $sceneBuildOnce (local.get $handle) (local.get $viewport)))
+    (if (i32.lt_s (local.get $result) (i32.const 0))
+      (then (call $free (local.get $reference)) (return (local.get $result))))
+    (local.set $output (call $sceneCacheOutputCopy (local.get $result)))
+    (if (i32.ne (local.get $result) (local.get $count))
+      (then
+        (call $free (local.get $reference)) (call $free (local.get $output))
+        (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e6800) (i32.const 101)
+          (local.get $result) (local.get $count))
+        (return (i32.const -1))))
+    (local.set $difference (call $sceneCacheFirstDifference (local.get $reference) (local.get $output)
+      (select (local.get $referenceLength) (global.get $sceneCacheOutputLength)
+        (i32.lt_u (local.get $referenceLength) (global.get $sceneCacheOutputLength)))))
+    (if (i32.and (i32.lt_s (local.get $difference) (i32.const 0))
+          (i32.ne (local.get $referenceLength) (global.get $sceneCacheOutputLength)))
+      (then (local.set $difference (select (local.get $referenceLength) (global.get $sceneCacheOutputLength)
+        (i32.lt_u (local.get $referenceLength) (global.get $sceneCacheOutputLength))))))
+    (call $free (local.get $reference))
+    (call $free (local.get $output))
+    (if (i32.ge_s (local.get $difference) (i32.const 0))
+      (then
+        ;; Row and byte of the row; byte 72 is the row's child list entry,
+        ;; and row -1 the text bytes after the rows.
+        (if (i32.lt_u (local.get $difference) (i32.mul (local.get $count) (global.get $SceneBuildBox_SIZE)))
+          (then
+            (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e6880) (i32.const 101)
+              (i32.div_u (local.get $difference) (global.get $SceneBuildBox_SIZE))
+              (i32.rem_u (local.get $difference) (global.get $SceneBuildBox_SIZE))))
+          (else
+            (local.set $difference (i32.sub (local.get $difference) (i32.mul (local.get $count) (global.get $SceneBuildBox_SIZE))))
+            (if (i32.lt_u (local.get $difference) (i32.shl (local.get $count) (i32.const 2)))
+              (then
+                (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e6880) (i32.const 101)
+                  (i32.shr_u (local.get $difference) (i32.const 2)) (i32.const 72)))
+              (else
+                (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e6880) (i32.const 101)
+                  (i32.const -1) (i32.sub (local.get $difference) (i32.shl (local.get $count) (i32.const 2))))))))
+        (return (i32.const -1))))
+    (local.get $result))
+  (data (i32.const 0x036e6800) "serializeToScene: the cached build published a different row count than the full build (cached, full)")
+  (data (i32.const 0x036e6880) "serializeToScene: the cached build differs from the full build (row, byte; byte 72 is the child list)")
+
+  ;; A copy of the last build's published rows, child list and row text, in
+  ;; that order; the length is in $sceneCacheOutputLength. The copy clears
+  ;; the text pointer, the stable id and the source revision of each row.
+  (func $sceneCacheOutputCopy (param $count i32) (result i32)
+    (local $rowsLength i32) (local $textTotal i32) (local $index i32) (local $row i32)
+    (local $copy i32) (local $cursor i32)
+    (local.set $rowsLength (i32.mul (local.get $count) (global.get $SceneBuildBox_SIZE)))
+    (block $summed (loop $rows
+      (br_if $summed (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (local.set $textTotal (i32.add (local.get $textTotal)
+        (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textLength)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rows)))
+    (global.set $sceneCacheOutputLength (i32.add (i32.add (local.get $rowsLength) (i32.shl (local.get $count) (i32.const 2)))
+      (local.get $textTotal)))
+    (local.set $copy (call $allocate (select (global.get $sceneCacheOutputLength) (i32.const 1) (global.get $sceneCacheOutputLength))))
+    (memory.copy (local.get $copy) (global.get $sceneOutput) (i32.add (local.get $rowsLength) (i32.shl (local.get $count) (i32.const 2))))
+    (local.set $cursor (i32.add (local.get $copy) (i32.add (local.get $rowsLength) (i32.shl (local.get $count) (i32.const 2)))))
+    (local.set $index (i32.const 0))
+    (block $copied (loop $each
+      (br_if $copied (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (memory.copy (local.get $cursor) (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textPointer)))
+        (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textLength))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textLength)))))
+      (local.set $row (i32.add (local.get $copy) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (i32.store (i32.add (local.get $row) (global.get $SceneBuildBox_textPointer)) (i32.const 0))
+      (i64.store (i32.add (local.get $row) (global.get $SceneBuildBox_stableId)) (i64.const 0))
+      (i64.store (i32.add (local.get $row) (global.get $SceneBuildBox_sourceRevision)) (i64.const 0))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.get $copy))
+
+  ;; The first byte at which [$left, +$length) and [$right, +$length)
+  ;; differ, or -1.
+  (func $sceneCacheFirstDifference (param $left i32) (param $right i32) (param $length i32) (result i32)
+    (local $index i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.ne (i32.load8_u (i32.add (local.get $left) (local.get $index)))
+            (i32.load8_u (i32.add (local.get $right) (local.get $index))))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.const -1))
+
+  ;; ---- The subtree cache ----
+  ;;
+  ;; The fill of an element makes the boxes of its subtree as one range of
+  ;; the box arena. A clean fill keeps an entry; the next build copies the
+  ;; range for the same element when nothing that the fill read changed.
+  ;;
+  ;; Two cache sets alternate: the previous build's, which this build reads,
+  ;; and this build's, which the next build reads. Set (112 bytes): 0 arena
+  ;; snapshot, 4 its capacity in boxes, 8 fingerprint array, 12 its count,
+  ;; 16 its capacity, 20 entries, 24 entry count, 28 entry capacity, 32 node
+  ;; map (u32 for each node index: entry index + 1), 36 map capacity, 40
+  ;; valid, then the inputs of the whole build: 44 viewport build, 48 root
+  ;; handle (i64), 56 and 64 the document viewport width and height (f64),
+  ;; 72 font table generation, 76 font face generation, 80 unused, 84 page
+  ;; margins active; then 88 the text arena of the snapshot and 92 its
+  ;; capacity in bytes, 96 a copy of the build's query containers (16 bytes
+  ;; each, container-queries.watpart) and 100 its capacity, 104 a copy of
+  ;; the build's expansions (8 bytes each, $sceneRecordExpansion) and 108
+  ;; its capacity. A top-layer change stamps its element, so the top layer
+  ;; is no input of the whole build.
+  ;;
+  ;; The snapshot owns the text of its boxes: a box whose text is heap
+  ;; memory other than the character data of its own text node points into
+  ;; the set's text arena, which lives until the set is cleared two builds
+  ;; later.
+  ;;
+  ;; Fingerprint (16 bytes): a node that a fill examined (each flat-tree
+  ;; child that $sceneEmitChildren classifies): 0 node index, 4 stamp
+  ;; (nodes.watpart $nodeStamp), 8 element record, 12 resolution serial. A
+  ;; changed ::before or ::after record stamps its element.
+  ;;
+  ;; Entry (208 bytes), in the order the fills start: 0 node index (0 for a
+  ;; fill that is not clean), 4 element box index, 8 range start, 12 range
+  ;; end, 16 fingerprint start, 20 fingerprint end, 24 flat-tree parent
+  ;; record, 28 its serial, 32 element stamp, 36 element record, 40 its
+  ;; serial, 44 the quote depth before the fill, 48 the element box before
+  ;; the fill, 128 the element box after the fill, 208 and 212 its slice of
+  ;; the query containers, 216 and 220 its slice of the expansions. The
+  ;; entries of the elements in a range follow the entry of the range's
+  ;; element. A replay appends the entry's slices of the two lists again.
+  ;;
+  ;; A fill is clean when it adds to no other list of the whole build,
+  ;; leaves the quote depth, and touches none of: list markers, form controls,
+  ;; replaced content, SVG references and instances, first letters and
+  ;; first lines, page margins ($sceneCacheTaint, which a dirty fill passes
+  ;; to its ancestors). Its boxes refer only to boxes of the range, to the
+  ;; element box or to no box, and show no generated image. A step that
+  ;; changes a box after the fill that made it drops the entries that hold
+  ;; the box ($sceneCacheBoxChanged).
+  (global $sceneCachePrevious (mut i32) (i32.const 0))
+  (global $sceneCacheCurrent (mut i32) (i32.const 0))
+  (global $sceneCacheReading (mut i32) (i32.const 0))
+  (global $sceneCacheRecording (mut i32) (i32.const 0))
+  (global $sceneCacheTaint (mut i32) (i32.const 0))
+  ;; The build serial of the cache, and for each node index the serial of
+  ;; the build that resolved it for a replay check ($sceneCacheElementHolds):
+  ;; a node checked once in a build is not resolved again by the checks of
+  ;; the elements below a failed one.
+  (global $sceneCacheBuildSerial (mut i32) (i32.const 0))
+  (global $sceneCacheResolved (mut i32) (i32.const 0))
+  (global $sceneCacheResolvedCapacity (mut i32) (i32.const 0))
+  (global $sceneSubtreesReplayed (mut i32) (i32.const 0))
+  (global $SCENE_CACHE_ENTRY_SIZE i32 (i32.const 224))
+
+  (func $sceneCacheSetNew (result i32)
+    (local $set i32)
+    (local.set $set (call $allocate (i32.const 112)))
+    (memory.fill (local.get $set) (i32.const 0) (i32.const 112))
+    (local.get $set))
+
+  ;; Starts the cache of a build: clears this build's set, keeps the inputs
+  ;; of the whole build, and reads the previous set when its inputs are
+  ;; equal.
+  (func $sceneCacheBegin (param $handle i64) (param $viewport i32)
+    (local $set i32) (local $index i32) (local $entry i32) (local $node i32) (local $document i32)
+    (global.set $sceneCacheReading (i32.const 0))
+    (global.set $sceneCacheRecording (i32.const 0))
+    (global.set $sceneCacheTaint (i32.const 0))
+    (if (i32.eqz (global.get $sceneCacheUse)) (then (return)))
+    ;; Animated generated content (the build's overrides, $sceneOverrideFor)
+    ;; is an input that no entry keys on: such a build neither reads nor
+    ;; keeps entries, and the previous set stays for the next build.
+    (if (global.get $sceneOverrideCount) (then (return)))
+    (if (i32.eqz (global.get $sceneCacheCurrent))
+      (then
+        (global.set $sceneCacheCurrent (call $sceneCacheSetNew))
+        (global.set $sceneCachePrevious (call $sceneCacheSetNew))))
+    (local.set $set (global.get $sceneCacheCurrent))
+    (block $cleared (loop $entries
+      (br_if $cleared (i32.ge_u (local.get $index) (i32.load offset=24 (local.get $set))))
+      (local.set $entry (call $sceneCacheEntryAt (local.get $set) (local.get $index)))
+      (local.set $node (i32.load (local.get $entry)))
+      (if (i32.and (i32.ne (local.get $node) (i32.const 0)) (i32.lt_u (local.get $node) (i32.load offset=36 (local.get $set))))
+        (then (i32.store (i32.add (i32.load offset=32 (local.get $set)) (i32.shl (local.get $node) (i32.const 2))) (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (i32.store offset=12 (local.get $set) (i32.const 0))
+    (i32.store offset=24 (local.get $set) (i32.const 0))
+    (i32.store offset=40 (local.get $set) (i32.const 0))
+    (local.set $document (call $scopeNode (call $scopeDocumentIndex (i32.wrap_i64 (local.get $handle)))))
+    (i32.store offset=44 (local.get $set) (local.get $viewport))
+    (i64.store offset=48 (local.get $set) (local.get $handle))
+    (f64.store offset=56 (local.get $set) (f64.load offset=240 (local.get $document)))
+    (f64.store offset=64 (local.get $set) (f64.load offset=248 (local.get $document)))
+    (i32.store offset=72 (local.get $set) (global.get $fontTableGeneration))
+    (i32.store offset=76 (local.get $set) (global.get $fontFaceGeneration))
+    (i32.store offset=80 (local.get $set) (i32.const 0))
+    (i32.store offset=84 (local.get $set) (global.get $pageMarginActive))
+    (global.set $sceneCacheRecording (i32.const 1))
+    (global.set $sceneCacheBuildSerial (i32.add (global.get $sceneCacheBuildSerial) (i32.const 1)))
+    (global.set $sceneCacheReading
+      (i32.and (i32.ne (i32.load offset=40 (global.get $sceneCachePrevious)) (i32.const 0))
+        (i32.eqz (call $bytesDiffer (i32.add (global.get $sceneCachePrevious) (i32.const 44))
+          (i32.add (local.get $set) (i32.const 44)) (i32.const 44))))))
+
+  ;; Keeps the box arena as the walk left it, before the passes that change
+  ;; boxes across the tree, and makes this build's set the previous one.
+  (func $sceneCacheSnapshot
+    (local $set i32) (local $bytes i32) (local $index i32) (local $box i32) (local $total i32)
+    (local $cursor i32) (local $arena i32) (local $entry i32) (local $element i32)
+    (if (i32.eqz (global.get $sceneCacheRecording)) (then (return)))
+    (local.set $set (global.get $sceneCacheCurrent))
+    (if (i32.lt_u (i32.load offset=4 (local.get $set)) (global.get $sceneBoxCount))
+      (then
+        (if (i32.load (local.get $set)) (then (call $free (i32.load (local.get $set)))))
+        (i32.store (local.get $set) (call $allocate (i32.mul (global.get $sceneBoxCapacity) (i32.const 80))))
+        (i32.store offset=4 (local.get $set) (global.get $sceneBoxCapacity))))
+    (local.set $bytes (i32.mul (global.get $sceneBoxCount) (i32.const 80)))
+    (memory.copy (i32.load (local.get $set)) (global.get $sceneBoxes) (local.get $bytes))
+    ;; The text the snapshot owns.
+    (block $summed (loop $sizes
+      (br_if $summed (i32.ge_u (local.get $index) (global.get $sceneBoxCount)))
+      (local.set $box (call $sceneBox (local.get $index)))
+      (if (call $sceneCacheTextOwned (local.get $box))
+        (then (local.set $total (i32.add (local.get $total) (i32.load offset=48 (local.get $box))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sizes)))
+    (if (i32.lt_u (i32.load offset=92 (local.get $set)) (local.get $total))
+      (then
+        (if (i32.load offset=88 (local.get $set)) (then (call $free (i32.load offset=88 (local.get $set)))))
+        (i32.store offset=88 (local.get $set) (call $allocate (local.get $total)))
+        (i32.store offset=92 (local.get $set) (local.get $total))))
+    (local.set $arena (i32.load offset=88 (local.get $set)))
+    (local.set $index (i32.const 0))
+    (block $copied (loop $texts
+      (br_if $copied (i32.ge_u (local.get $index) (global.get $sceneBoxCount)))
+      (local.set $box (call $sceneBox (local.get $index)))
+      (if (call $sceneCacheTextOwned (local.get $box))
+        (then
+          (memory.copy (i32.add (local.get $arena) (local.get $cursor)) (i32.load offset=44 (local.get $box))
+            (i32.load offset=48 (local.get $box)))
+          (i32.store offset=44 (i32.add (i32.load (local.get $set)) (i32.mul (local.get $index) (i32.const 80)))
+            (i32.add (local.get $arena) (local.get $cursor)))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.load offset=48 (local.get $box))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $texts)))
+    ;; An entry's element box after its fill takes the owned text.
+    (local.set $index (i32.const 0))
+    (block $entries (loop $each
+      (br_if $entries (i32.ge_u (local.get $index) (i32.load offset=24 (local.get $set))))
+      (local.set $entry (call $sceneCacheEntryAt (local.get $set) (local.get $index)))
+      (if (i32.load (local.get $entry))
+        (then
+          (local.set $element (i32.load offset=4 (local.get $entry)))
+          (if (i32.and (i32.ge_u (i32.load offset=172 (local.get $entry)) (global.get $heapBase))
+                (i32.eq (i32.load offset=172 (local.get $entry)) (i32.load offset=44 (call $sceneBox (local.get $element)))))
+            (then (i32.store offset=172 (local.get $entry)
+              (i32.load offset=44 (i32.add (i32.load (local.get $set)) (i32.mul (local.get $element) (i32.const 80)))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    ;; The lists the entries name slices of.
+    (call $sceneCacheKeepList (local.get $set) (i32.const 96) (global.get $sceneQueryContainers)
+      (i32.shl (global.get $sceneQueryContainerCount) (i32.const 4)))
+    (call $sceneCacheKeepList (local.get $set) (i32.const 104) (global.get $sceneExpansions)
+      (i32.shl (global.get $sceneExpansionCount) (i32.const 3)))
+    (i32.store offset=40 (local.get $set) (i32.const 1))
+    (global.set $sceneCacheCurrent (global.get $sceneCachePrevious))
+    (global.set $sceneCachePrevious (local.get $set))
+    (global.set $sceneCacheRecording (i32.const 0))
+    (global.set $sceneCacheReading (i32.const 0)))
+
+  (func $sceneCacheEntryAt (param $set i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=20 (local.get $set)) (i32.mul (local.get $index) (global.get $SCENE_CACHE_ENTRY_SIZE))))
+
+  ;; Copies [$source, +$bytes) to the buffer at $set + $field (pointer,
+  ;; capacity in bytes at +4), growing it.
+  (func $sceneCacheKeepList (param $set i32) (param $field i32) (param $source i32) (param $bytes i32)
+    (local $slot i32)
+    (local.set $slot (i32.add (local.get $set) (local.get $field)))
+    (if (i32.lt_u (i32.load offset=4 (local.get $slot)) (local.get $bytes))
+      (then
+        (if (i32.load (local.get $slot)) (then (call $free (i32.load (local.get $slot)))))
+        (i32.store (local.get $slot) (call $allocate (local.get $bytes)))
+        (i32.store offset=4 (local.get $slot) (local.get $bytes))))
+    (if (local.get $bytes) (then (memory.copy (i32.load (local.get $slot)) (local.get $source) (local.get $bytes)))))
+
+  ;; Grows the list at $set + $field (pointer, count at +4, capacity at +8)
+  ;; of $size-byte items to hold one more; returns the new item's index.
+  (func $sceneCacheListPush (param $set i32) (param $field i32) (param $size i32) (result i32)
+    (local $list i32) (local $count i32) (local $capacity i32) (local $grown i32)
+    (local.set $list (i32.add (local.get $set) (local.get $field)))
+    (local.set $count (i32.load offset=4 (local.get $list)))
+    (local.set $capacity (i32.load offset=8 (local.get $list)))
+    (if (i32.ge_u (local.get $count) (local.get $capacity))
+      (then
+        (local.set $capacity (select (i32.shl (local.get $capacity) (i32.const 1)) (i32.const 256)
+          (i32.gt_u (local.get $capacity) (i32.const 0))))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (local.get $size))))
+        (if (i32.load (local.get $list))
+          (then
+            (memory.copy (local.get $grown) (i32.load (local.get $list)) (i32.mul (local.get $count) (local.get $size)))
+            (call $free (i32.load (local.get $list)))))
+        (i32.store (local.get $list) (local.get $grown))
+        (i32.store offset=8 (local.get $list) (local.get $capacity))))
+    (i32.store offset=4 (local.get $list) (i32.add (local.get $count) (i32.const 1)))
+    (local.get $count))
+
+  ;; Records that the fill of the current build examined node $index.
+  (func $sceneCacheFingerprint (param $index i32)
+    (local $item i32) (local $node i32)
+    (if (i32.eqz (global.get $sceneCacheRecording)) (then (return)))
+    ;; The push can move the list: take its pointer after the push.
+    (local.set $item (call $sceneCacheListPush (global.get $sceneCacheCurrent) (i32.const 8) (i32.const 16)))
+    (local.set $item (i32.add (i32.load offset=8 (global.get $sceneCacheCurrent)) (i32.shl (local.get $item) (i32.const 4))))
+    (local.set $node (call $scopeNode (local.get $index)))
+    (i32.store (local.get $item) (local.get $index))
+    (i32.store offset=4 (local.get $item) (call $nodeStamp (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (i32.store offset=8 (local.get $item) (i32.load offset=184 (local.get $node)))
+        (i32.store offset=12 (local.get $item) (i32.load offset=208 (local.get $node))))
+      (else
+        (i32.store offset=8 (local.get $item) (i32.const 0))
+        (i32.store offset=12 (local.get $item) (i32.const 0)))))
+
+  ;; Opens the entry of the fill of element box $boxIndex; returns its index.
+  (func $sceneCacheEntryOpen (param $boxIndex i32) (result i32)
+    (local $index i32) (local $entry i32) (local $set i32)
+    (local.set $set (global.get $sceneCacheCurrent))
+    (local.set $index (call $sceneCacheListPush (local.get $set) (i32.const 20) (global.get $SCENE_CACHE_ENTRY_SIZE)))
+    (local.set $entry (call $sceneCacheEntryAt (local.get $set) (local.get $index)))
+    (i32.store (local.get $entry) (i32.const 0))
+    (i32.store offset=4 (local.get $entry) (local.get $boxIndex))
+    (i32.store offset=8 (local.get $entry) (global.get $sceneBoxCount))
+    (i32.store offset=16 (local.get $entry) (i32.load offset=12 (local.get $set)))
+    (i32.store offset=44 (local.get $entry) (global.get $sceneQuoteDepth))
+    (memory.copy (i32.add (local.get $entry) (i32.const 48)) (call $sceneBox (local.get $boxIndex)) (i32.const 80))
+    (i32.store offset=208 (local.get $entry) (global.get $sceneQueryContainerCount))
+    (i32.store offset=216 (local.get $entry) (global.get $sceneExpansionCount))
+    (local.get $index))
+
+  ;; Whether box index $value, read from a box of a range of element box
+  ;; $element, names no box, the element box or a box of [$start, $end).
+  (func $sceneCacheLinkInside (param $value i32) (param $element i32) (param $start i32) (param $end i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $value) (i32.const -1)) (i32.eq (local.get $value) (local.get $element)))
+      (i32.and (i32.ge_s (local.get $value) (local.get $start)) (i32.lt_s (local.get $value) (local.get $end)))))
+
+  ;; Whether $box keeps to the range of $element: links inside it, no
+  ;; instance record or instance link, no generated image.
+  (func $sceneCacheBoxKeeps (param $box i32) (param $element i32) (param $start i32) (param $end i32) (result i32)
+    (if (i32.eqz (call $sceneCacheLinkInside (i32.load offset=12 (local.get $box)) (local.get $element) (local.get $start) (local.get $end)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneCacheLinkInside (i32.load offset=32 (local.get $box)) (local.get $element) (local.get $start) (local.get $end)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneCacheLinkInside (i32.load offset=36 (local.get $box)) (local.get $element) (local.get $start) (local.get $end)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneCacheLinkInside (i32.load offset=40 (local.get $box)) (local.get $element) (local.get $start) (local.get $end)))
+      (then (return (i32.const 0))))
+    (i32.eqz (i32.or (i32.or (i32.load offset=52 (local.get $box)) (i32.load offset=76 (local.get $box)))
+      (i32.load8_u offset=74 (local.get $box)))))
+
+  ;; Whether the text of $box is heap memory other than the character data
+  ;; of its own text node: the snapshot keeps a copy.
+  (func $sceneCacheTextOwned (param $box i32) (result i32)
+    (local $text i32) (local $node i32)
+    (local.set $text (i32.load offset=44 (local.get $box)))
+    (if (i32.lt_u (local.get $text) (global.get $heapBase)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=48 (local.get $box))) (then (return (i32.const 0))))
+    (if (i64.eqz (i64.load offset=16 (local.get $box))) (then (return (i32.const 1))))
+    (local.set $node (call $scopeNode (i32.wrap_i64 (i64.load offset=16 (local.get $box)))))
+    (i32.eqz (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 3))
+      (i32.eq (local.get $text) (i32.load offset=76 (local.get $node))))))
+
+  ;; Drops the entries of this build that hold box $boxIndex: a step after
+  ;; the fill that made the box changed it.
+  (func $sceneCacheBoxChanged (param $boxIndex i32)
+    (local $set i32) (local $index i32) (local $entry i32)
+    (if (i32.eqz (global.get $sceneCacheRecording)) (then (return)))
+    (local.set $set (global.get $sceneCacheCurrent))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=24 (local.get $set))))
+      (local.set $entry (call $sceneCacheEntryAt (local.get $set) (local.get $index)))
+      (if (i32.and (i32.ne (i32.load (local.get $entry)) (i32.const 0))
+            (i32.or (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $boxIndex))
+              (i32.and (i32.ge_s (local.get $boxIndex) (i32.load offset=8 (local.get $entry)))
+                (i32.lt_s (local.get $boxIndex) (i32.load offset=12 (local.get $entry))))))
+        (then
+          (call $sceneCacheMapSet (local.get $set) (i32.load (local.get $entry)) (i32.const 0))
+          (i32.store (local.get $entry) (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; Closes the entry $index of the fill of element $nodeIndex. A clean
+  ;; fill whose boxes keep to its range becomes an entry the next build
+  ;; reads; returns whether it did.
+  (func $sceneCacheEntryClose (param $index i32) (param $nodeIndex i32) (param $clean i32) (result i32)
+    (local $entry i32) (local $set i32) (local $start i32) (local $end i32) (local $element i32)
+    (local $box i32) (local $parent i32) (local $parentNode i32) (local $node i32)
+    (if (i32.eqz (local.get $clean)) (then (return (i32.const 0))))
+    (local.set $set (global.get $sceneCacheCurrent))
+    (local.set $entry (call $sceneCacheEntryAt (local.get $set) (local.get $index)))
+    (local.set $element (i32.load offset=4 (local.get $entry)))
+    (local.set $start (i32.load offset=8 (local.get $entry)))
+    (local.set $end (global.get $sceneBoxCount))
+    (local.set $box (local.get $start))
+    (block $checked (loop $boxes
+      (br_if $checked (i32.ge_u (local.get $box) (local.get $end)))
+      (if (i32.eqz (call $sceneCacheBoxKeeps (call $sceneBox (local.get $box)) (local.get $element) (local.get $start) (local.get $end)))
+        (then (return (i32.const 0))))
+      (local.set $box (i32.add (local.get $box) (i32.const 1)))
+      (br $boxes)))
+    (local.set $box (call $sceneBox (local.get $element)))
+    (if (i32.eqz (i32.and
+          (call $sceneCacheLinkInside (i32.load offset=32 (local.get $box)) (local.get $element) (local.get $start) (local.get $end))
+          (call $sceneCacheLinkInside (i32.load offset=36 (local.get $box)) (local.get $element) (local.get $start) (local.get $end))))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.load offset=52 (local.get $box)) (i32.load offset=76 (local.get $box))) (then (return (i32.const 0))))
+    (if (i32.load8_u offset=74 (local.get $box)) (then (return (i32.const 0))))
+    (local.set $node (call $scopeNode (local.get $nodeIndex)))
+    (local.set $parent (call $slotFlatTreeParentIndex (local.get $nodeIndex)))
+    (local.set $entry (call $sceneCacheEntryAt (local.get $set) (local.get $index)))
+    (if (local.get $parent)
+      (then
+        (local.set $parentNode (call $scopeNode (local.get $parent)))
+        (if (i32.eq (i32.load (local.get $parentNode)) (i32.const 1))
+          (then
+            (i32.store offset=24 (local.get $entry) (i32.load offset=184 (local.get $parentNode)))
+            (i32.store offset=28 (local.get $entry) (i32.load offset=208 (local.get $parentNode))))
+          (else
+            (i32.store offset=24 (local.get $entry) (i32.const 0))
+            (i32.store offset=28 (local.get $entry) (i32.const 0)))))
+      (else
+        (i32.store offset=24 (local.get $entry) (i32.const 0))
+        (i32.store offset=28 (local.get $entry) (i32.const 0))))
+    (i32.store offset=12 (local.get $entry) (local.get $end))
+    (i32.store offset=20 (local.get $entry) (i32.load offset=12 (local.get $set)))
+    (i32.store offset=212 (local.get $entry) (global.get $sceneQueryContainerCount))
+    (i32.store offset=220 (local.get $entry) (global.get $sceneExpansionCount))
+    (i32.store offset=32 (local.get $entry) (call $nodeStamp (local.get $nodeIndex)))
+    (i32.store offset=36 (local.get $entry) (i32.load offset=184 (local.get $node)))
+    (i32.store offset=40 (local.get $entry) (i32.load offset=208 (local.get $node)))
+    (memory.copy (i32.add (local.get $entry) (i32.const 128)) (local.get $box) (i32.const 80))
+    (i32.store (local.get $entry) (local.get $nodeIndex))
+    (call $sceneCacheMapSet (local.get $set) (local.get $nodeIndex) (i32.add (local.get $index) (i32.const 1)))
+    (i32.const 1))
+
+  (func $sceneCacheMapSet (param $set i32) (param $nodeIndex i32) (param $value i32)
+    (local $capacity i32) (local $grown i32)
+    (if (i32.ge_u (local.get $nodeIndex) (i32.load offset=36 (local.get $set)))
+      (then
+        (local.set $capacity (select (i32.shl (i32.load offset=36 (local.get $set)) (i32.const 1)) (i32.const 1024)
+          (i32.gt_u (i32.load offset=36 (local.get $set)) (i32.const 0))))
+        (if (i32.le_u (local.get $capacity) (local.get $nodeIndex))
+          (then (local.set $capacity (i32.add (local.get $nodeIndex) (i32.const 1)))))
+        (local.set $grown (call $allocate (i32.shl (local.get $capacity) (i32.const 2))))
+        (memory.fill (local.get $grown) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 2)))
+        (if (i32.load offset=32 (local.get $set))
+          (then
+            (memory.copy (local.get $grown) (i32.load offset=32 (local.get $set)) (i32.shl (i32.load offset=36 (local.get $set)) (i32.const 2)))
+            (call $free (i32.load offset=32 (local.get $set)))))
+        (i32.store offset=32 (local.get $set) (local.get $grown))
+        (i32.store offset=36 (local.get $set) (local.get $capacity))))
+    (i32.store (i32.add (i32.load offset=32 (local.get $set)) (i32.shl (local.get $nodeIndex) (i32.const 2))) (local.get $value)))
+
+  ;; Whether element $index still has the record, the serial and the stamp
+  ;; of [$stamp, $record, $serial]. Resolves its record first, and its
+  ;; ::before and ::after as its fill would ($sceneGeneratedResolve): a
+  ;; pseudo-element that appears, changes or goes away stamps the element.
+  (func $sceneCacheElementHolds (param $index i32) (param $stamp i32) (param $record i32) (param $serial i32) (result i32)
+    (local $node i32) (local $display i32) (local $capacity i32) (local $grown i32)
+    (if (i32.ne (call $nodeStamp (local.get $index)) (local.get $stamp)) (then (return (i32.const 0))))
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (i32.ge_u (local.get $index) (global.get $sceneCacheResolvedCapacity))
+      (then
+        (local.set $capacity (select (i32.shl (global.get $sceneCacheResolvedCapacity) (i32.const 1)) (i32.const 1024)
+          (i32.gt_u (global.get $sceneCacheResolvedCapacity) (i32.const 0))))
+        (if (i32.le_u (local.get $capacity) (local.get $index))
+          (then (local.set $capacity (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $grown (call $allocate (i32.shl (local.get $capacity) (i32.const 2))))
+        (memory.fill (local.get $grown) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 2)))
+        (if (global.get $sceneCacheResolved)
+          (then
+            (memory.copy (local.get $grown) (global.get $sceneCacheResolved) (i32.shl (global.get $sceneCacheResolvedCapacity) (i32.const 2)))
+            (call $free (global.get $sceneCacheResolved))))
+        (global.set $sceneCacheResolved (local.get $grown))
+        (global.set $sceneCacheResolvedCapacity (local.get $capacity))))
+    (if (i32.ne (i32.load (i32.add (global.get $sceneCacheResolved) (i32.shl (local.get $index) (i32.const 2))))
+          (global.get $sceneCacheBuildSerial))
+      (then
+        (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+        (local.set $display (call $sceneDisplay (local.get $node)))
+        (if (i32.and (i32.ne (local.get $display) (i32.const 0)) (call $sceneGeneratesContent (local.get $node) (local.get $display)))
+          (then
+            (drop (call $sceneGeneratedResolve (local.get $index) (local.get $node) (i32.const 1)))
+            (drop (call $sceneGeneratedResolve (local.get $index) (local.get $node) (i32.const 2)))
+            (if (global.get $errorKind) (then (return (i32.const 0))))))
+        (i32.store (i32.add (global.get $sceneCacheResolved) (i32.shl (local.get $index) (i32.const 2)))
+          (global.get $sceneCacheBuildSerial))
+        (if (i32.ne (call $nodeStamp (local.get $index)) (local.get $stamp)) (then (return (i32.const 0))))))
+    (i32.and (i32.eq (i32.load offset=184 (local.get $node)) (local.get $record))
+      (i32.eq (i32.load offset=208 (local.get $node)) (local.get $serial))))
+
+  ;; Box index $value of a copied range, moved to the copy.
+  (func $sceneCacheRelocate (param $value i32) (param $start i32) (param $end i32) (param $element i32)
+    (param $newStart i32) (param $newElement i32) (result i32)
+    (if (i32.eq (local.get $value) (local.get $element)) (then (return (local.get $newElement))))
+    (if (i32.and (i32.ge_s (local.get $value) (local.get $start)) (i32.lt_s (local.get $value) (local.get $end)))
+      (then (return (i32.add (i32.sub (local.get $value) (local.get $start)) (local.get $newStart)))))
+    (local.get $value))
+
+  ;; Moves the four box links of $box from a range to its copy.
+  (func $sceneCacheRelocateBox (param $box i32) (param $start i32) (param $end i32) (param $element i32)
+    (param $newStart i32) (param $newElement i32)
+    (i32.store offset=12 (local.get $box) (call $sceneCacheRelocate (i32.load offset=12 (local.get $box))
+      (local.get $start) (local.get $end) (local.get $element) (local.get $newStart) (local.get $newElement)))
+    (i32.store offset=32 (local.get $box) (call $sceneCacheRelocate (i32.load offset=32 (local.get $box))
+      (local.get $start) (local.get $end) (local.get $element) (local.get $newStart) (local.get $newElement)))
+    (i32.store offset=36 (local.get $box) (call $sceneCacheRelocate (i32.load offset=36 (local.get $box))
+      (local.get $start) (local.get $end) (local.get $element) (local.get $newStart) (local.get $newElement)))
+    (i32.store offset=40 (local.get $box) (call $sceneCacheRelocate (i32.load offset=40 (local.get $box))
+      (local.get $start) (local.get $end) (local.get $element) (local.get $newStart) (local.get $newElement))))
+
+  ;; Grows the box arena to hold $count more boxes.
+  (func $sceneReserveBoxes (param $count i32)
+    (local $needed i32) (local $capacity i32) (local $grown i32)
+    (local.set $needed (i32.add (global.get $sceneBoxCount) (local.get $count)))
+    (if (i32.le_u (local.get $needed) (global.get $sceneBoxCapacity)) (then (return)))
+    (local.set $capacity (select (global.get $sceneBoxCapacity) (i32.const 256) (i32.gt_u (global.get $sceneBoxCapacity) (i32.const 0))))
+    (block $sized (loop $double
+      (br_if $sized (i32.ge_u (local.get $capacity) (local.get $needed)))
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+      (br $double)))
+    (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 80))))
+    (if (global.get $sceneBoxes)
+      (then
+        (memory.copy (local.get $grown) (global.get $sceneBoxes) (i32.mul (global.get $sceneBoxCount) (i32.const 80)))
+        (call $free (global.get $sceneBoxes))))
+    (global.set $sceneBoxes (local.get $grown))
+    (global.set $sceneBoxCapacity (local.get $capacity)))
+
+  ;; Takes the previous build's entry for the fill of element box $boxIndex
+  ;; (node $nodeIndex, this build's entry $current) when everything it read
+  ;; holds: copies its range to the end of the arena, its fingerprint slice
+  ;; and the entries of its range to this build's set. Returns whether it
+  ;; did.
+  (func $sceneCacheReplay (param $boxIndex i32) (param $nodeIndex i32) (param $current i32) (result i32)
+    (local $previous i32) (local $set i32) (local $found i32) (local $entry i32) (local $box i32)
+    (local $start i32) (local $end i32) (local $element i32) (local $count i32) (local $newStart i32)
+    (local $cursor i32) (local $item i32) (local $parent i32) (local $parentNode i32) (local $owner i32) (local $next i32)
+    (local $fingerprintStart i32) (local $fingerprintEnd i32) (local $newFingerprint i32) (local $nested i32)
+    (local $copy i32) (local $copyIndex i32)
+    (local $queryStart i32) (local $newQuery i32) (local $expansionStart i32) (local $newExpansion i32)
+    (local.set $previous (global.get $sceneCachePrevious))
+    (local.set $set (global.get $sceneCacheCurrent))
+    (if (i32.ge_u (local.get $nodeIndex) (i32.load offset=36 (local.get $previous))) (then (return (i32.const 0))))
+    (local.set $found (i32.load (i32.add (i32.load offset=32 (local.get $previous)) (i32.shl (local.get $nodeIndex) (i32.const 2)))))
+    (if (i32.eqz (local.get $found)) (then (return (i32.const 0))))
+    (local.set $entry (call $sceneCacheEntryAt (local.get $previous) (i32.sub (local.get $found) (i32.const 1))))
+    ;; The element box as the parent made it, apart from its owner and its
+    ;; next sibling.
+    (local.set $box (call $sceneBox (local.get $boxIndex)))
+    (if (i32.or
+          (call $bytesDiffer (local.get $box) (i32.add (local.get $entry) (i32.const 48)) (i32.const 12))
+          (i32.or
+            (call $bytesDiffer (i32.add (local.get $box) (i32.const 16)) (i32.add (local.get $entry) (i32.const 64)) (i32.const 24))
+            (call $bytesDiffer (i32.add (local.get $box) (i32.const 44)) (i32.add (local.get $entry) (i32.const 92)) (i32.const 36))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneCacheElementHolds (local.get $nodeIndex) (i32.load offset=32 (local.get $entry))
+          (i32.load offset=36 (local.get $entry)) (i32.load offset=40 (local.get $entry))))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=44 (local.get $entry)) (global.get $sceneQuoteDepth)) (then (return (i32.const 0))))
+    (local.set $parent (call $slotFlatTreeParentIndex (local.get $nodeIndex)))
+    (if (local.get $parent)
+      (then
+        (local.set $parentNode (call $scopeNode (local.get $parent)))
+        (if (i32.eq (i32.load (local.get $parentNode)) (i32.const 1))
+          (then
+            (if (i32.or (i32.ne (i32.load offset=184 (local.get $parentNode)) (i32.load offset=24 (local.get $entry)))
+                  (i32.ne (i32.load offset=208 (local.get $parentNode)) (i32.load offset=28 (local.get $entry))))
+              (then (return (i32.const 0))))))))
+    (local.set $fingerprintStart (i32.load offset=16 (local.get $entry)))
+    (local.set $fingerprintEnd (i32.load offset=20 (local.get $entry)))
+    (local.set $cursor (local.get $fingerprintStart))
+    (block $held (loop $nodes
+      (br_if $held (i32.ge_u (local.get $cursor) (local.get $fingerprintEnd)))
+      (local.set $item (i32.add (i32.load offset=8 (local.get $previous)) (i32.shl (local.get $cursor) (i32.const 4))))
+      (if (i32.eqz (call $sceneCacheElementHolds (i32.load (local.get $item)) (i32.load offset=4 (local.get $item))
+            (i32.load offset=8 (local.get $item)) (i32.load offset=12 (local.get $item))))
+        (then (return (i32.const 0))))
+      ;; Resolution can grow the fingerprint list of this build; the
+      ;; previous set's list does not move.
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $nodes)))
+    ;; Copy the range.
+    (local.set $start (i32.load offset=8 (local.get $entry)))
+    (local.set $end (i32.load offset=12 (local.get $entry)))
+    (local.set $element (i32.load offset=4 (local.get $entry)))
+    (local.set $count (i32.sub (local.get $end) (local.get $start)))
+    (call $sceneReserveBoxes (local.get $count))
+    (local.set $newStart (global.get $sceneBoxCount))
+    (memory.copy (call $sceneBox (local.get $newStart))
+      (i32.add (i32.load (local.get $previous)) (i32.mul (local.get $start) (i32.const 80)))
+      (i32.mul (local.get $count) (i32.const 80)))
+    (global.set $sceneBoxCount (i32.add (global.get $sceneBoxCount) (local.get $count)))
+    (local.set $cursor (local.get $newStart))
+    (block $moved (loop $boxes
+      (br_if $moved (i32.ge_u (local.get $cursor) (global.get $sceneBoxCount)))
+      (call $sceneCacheRelocateBox (call $sceneBox (local.get $cursor)) (local.get $start) (local.get $end)
+        (local.get $element) (local.get $newStart) (local.get $boxIndex))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $boxes)))
+    ;; The element box after its fill, under this build's owner and sibling.
+    (local.set $box (call $sceneBox (local.get $boxIndex)))
+    (local.set $owner (i32.load offset=12 (local.get $box)))
+    (local.set $next (i32.load offset=40 (local.get $box)))
+    (memory.copy (local.get $box) (i32.add (local.get $entry) (i32.const 128)) (i32.const 80))
+    (call $sceneCacheRelocateBox (local.get $box) (local.get $start) (local.get $end)
+      (local.get $element) (local.get $newStart) (local.get $boxIndex))
+    (i32.store offset=12 (local.get $box) (local.get $owner))
+    (i32.store offset=40 (local.get $box) (local.get $next))
+    ;; The fingerprint slice.
+    (local.set $newFingerprint (i32.load offset=12 (local.get $set)))
+    (local.set $cursor (local.get $fingerprintStart))
+    (block $fingerprinted (loop $items
+      (br_if $fingerprinted (i32.ge_u (local.get $cursor) (local.get $fingerprintEnd)))
+      (local.set $item (call $sceneCacheListPush (local.get $set) (i32.const 8) (i32.const 16)))
+      (memory.copy
+        (i32.add (i32.load offset=8 (local.get $set)) (i32.shl (local.get $item) (i32.const 4)))
+        (i32.add (i32.load offset=8 (local.get $previous)) (i32.shl (local.get $cursor) (i32.const 4)))
+        (i32.const 16))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $items)))
+    ;; The entry's query containers and expansions, appended again.
+    (local.set $queryStart (i32.load offset=208 (local.get $entry)))
+    (local.set $expansionStart (i32.load offset=216 (local.get $entry)))
+    (local.set $newQuery (global.get $sceneQueryContainerCount))
+    (local.set $newExpansion (global.get $sceneExpansionCount))
+    (local.set $cursor (local.get $queryStart))
+    (block $queried (loop $queries
+      (br_if $queried (i32.ge_u (local.get $cursor) (i32.load offset=212 (local.get $entry))))
+      (local.set $item (i32.add (i32.load offset=96 (local.get $previous)) (i32.shl (local.get $cursor) (i32.const 4))))
+      (call $sceneQueryContainerPush (i64.load (local.get $item)) (i32.wrap_i64 (i64.load offset=8 (local.get $item))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $queries)))
+    (local.set $cursor (local.get $expansionStart))
+    (block $expanded (loop $expansions
+      (br_if $expanded (i32.ge_u (local.get $cursor) (i32.load offset=220 (local.get $entry))))
+      (call $sceneRecordExpansion (i64.load (i32.add (i32.load offset=104 (local.get $previous)) (i32.shl (local.get $cursor) (i32.const 3)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $expansions)))
+    ;; The entries of the range, after this build's entry of the element.
+    (local.set $nested (i32.load (i32.add (i32.load offset=32 (local.get $previous)) (i32.shl (local.get $nodeIndex) (i32.const 2)))))
+    (block $entries (loop $each
+      (br_if $entries (i32.ge_u (local.get $nested) (i32.load offset=24 (local.get $previous))))
+      (local.set $copy (call $sceneCacheEntryAt (local.get $previous) (local.get $nested)))
+      (br_if $entries (i32.ge_s (i32.load offset=8 (local.get $copy)) (local.get $end)))
+      (if (i32.load (local.get $copy))
+        (then
+          (local.set $copyIndex (call $sceneCacheListPush (local.get $set) (i32.const 20) (global.get $SCENE_CACHE_ENTRY_SIZE)))
+          (local.set $item (call $sceneCacheEntryAt (local.get $set) (local.get $copyIndex)))
+          (local.set $copy (call $sceneCacheEntryAt (local.get $previous) (local.get $nested)))
+          (memory.copy (local.get $item) (local.get $copy) (global.get $SCENE_CACHE_ENTRY_SIZE))
+          (i32.store offset=4 (local.get $item) (call $sceneCacheRelocate (i32.load offset=4 (local.get $item))
+            (local.get $start) (local.get $end) (local.get $element) (local.get $newStart) (local.get $boxIndex)))
+          (i32.store offset=8 (local.get $item) (i32.add (i32.sub (i32.load offset=8 (local.get $item)) (local.get $start)) (local.get $newStart)))
+          (i32.store offset=12 (local.get $item) (i32.add (i32.sub (i32.load offset=12 (local.get $item)) (local.get $start)) (local.get $newStart)))
+          (i32.store offset=16 (local.get $item)
+            (i32.add (i32.sub (i32.load offset=16 (local.get $item)) (local.get $fingerprintStart)) (local.get $newFingerprint)))
+          (i32.store offset=20 (local.get $item)
+            (i32.add (i32.sub (i32.load offset=20 (local.get $item)) (local.get $fingerprintStart)) (local.get $newFingerprint)))
+          (i32.store offset=208 (local.get $item) (i32.add (i32.sub (i32.load offset=208 (local.get $item)) (local.get $queryStart)) (local.get $newQuery)))
+          (i32.store offset=212 (local.get $item) (i32.add (i32.sub (i32.load offset=212 (local.get $item)) (local.get $queryStart)) (local.get $newQuery)))
+          (i32.store offset=216 (local.get $item) (i32.add (i32.sub (i32.load offset=216 (local.get $item)) (local.get $expansionStart)) (local.get $newExpansion)))
+          (i32.store offset=220 (local.get $item) (i32.add (i32.sub (i32.load offset=220 (local.get $item)) (local.get $expansionStart)) (local.get $newExpansion)))
+          (call $sceneCacheRelocateBox (i32.add (local.get $item) (i32.const 128)) (local.get $start) (local.get $end)
+            (local.get $element) (local.get $newStart) (local.get $boxIndex))
+          (call $sceneCacheMapSet (local.get $set) (i32.load (local.get $item)) (i32.add (local.get $copyIndex) (i32.const 1)))))
+      (local.set $nested (i32.add (local.get $nested) (i32.const 1)))
+      (br $each)))
+    ;; This build's entry of the element.
+    (local.set $item (call $sceneCacheEntryAt (local.get $set) (local.get $current)))
+    (local.set $copy (call $sceneCacheEntryAt (local.get $previous) (i32.sub (local.get $found) (i32.const 1))))
+    (memory.copy (i32.add (local.get $item) (i32.const 24)) (i32.add (local.get $copy) (i32.const 24)) (i32.const 24))
+    (i32.store offset=8 (local.get $item) (local.get $newStart))
+    (i32.store offset=12 (local.get $item) (global.get $sceneBoxCount))
+    (i32.store offset=16 (local.get $item) (local.get $newFingerprint))
+    (i32.store offset=20 (local.get $item) (i32.load offset=12 (local.get $set)))
+    (i32.store offset=208 (local.get $item) (local.get $newQuery))
+    (i32.store offset=212 (local.get $item) (global.get $sceneQueryContainerCount))
+    (i32.store offset=216 (local.get $item) (local.get $newExpansion))
+    (i32.store offset=220 (local.get $item) (global.get $sceneExpansionCount))
+    (memory.copy (i32.add (local.get $item) (i32.const 128)) (call $sceneBox (local.get $boxIndex)) (i32.const 80))
+    (i32.store (local.get $item) (local.get $nodeIndex))
+    (call $sceneCacheMapSet (local.get $set) (local.get $nodeIndex) (i32.add (local.get $current) (i32.const 1)))
+    (global.set $sceneSubtreesReplayed (i32.add (global.get $sceneSubtreesReplayed) (i32.const 1)))
+    (i32.const 1))

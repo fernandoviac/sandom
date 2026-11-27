@@ -1,0 +1,64 @@
+  ;; Forced element states: a host override of the user action
+  ;; pseudo-classes, the equivalent of a developer tool's "force element
+  ;; state". A forced bit makes its pseudo-class match the element whatever
+  ;; the pointer and focus state is; it adds to the real state and never
+  ;; removes it. It changes selector matching only: a forced :focus moves no
+  ;; focus, draws no caret and fires no event.
+  ;;
+  ;; One byte per node index, cleared at node disposal ($inputDisposeNode).
+  (global $FORCED_STATE_HOVER i32 (i32.const 1))
+  (global $FORCED_STATE_ACTIVE i32 (i32.const 2))
+  (global $FORCED_STATE_FOCUS i32 (i32.const 4))
+  (global $FORCED_STATE_FOCUS_VISIBLE i32 (i32.const 8))
+  (global $FORCED_STATE_FOCUS_WITHIN i32 (i32.const 16))
+  (global $FORCED_STATE_ALL i32 (i32.const 31))
+  (global $forcedStateTable (mut i32) (i32.const 0))
+  (global $forcedStateCapacity (mut i32) (i32.const 0))
+
+  ;; Whether $bit is forced on the node of $handle's index.
+  (func $forcedStateHas (param $handle i64) (param $bit i32) (result i32)
+    (local $index i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.ge_u (local.get $index) (global.get $forcedStateCapacity)) (then (return (i32.const 0))))
+    (i32.ne (i32.and (i32.load8_u (i32.add (global.get $forcedStateTable) (local.get $index))) (local.get $bit)) (i32.const 0)))
+
+  (func $forcedStateDisposeNode (param $index i32)
+    (if (i32.lt_u (local.get $index) (global.get $forcedStateCapacity))
+      (then (i32.store8 (i32.add (global.get $forcedStateTable) (local.get $index)) (i32.const 0)))))
+
+  ;; Replaces the forced states of element $handle with $mask (the
+  ;; FORCED_STATE_* bits) and invalidates the style that reads them. Returns
+  ;; 1 when the mask changed, 0 when it was already set or on an error.
+  (func (export "element_forced_state_set") (param $handle i64) (param $mask i32) (result i32)
+    (local $index i32) (local $capacity i32) (local $table i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireStyleElement (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $mask (i32.and (local.get $mask) (global.get $FORCED_STATE_ALL)))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.ge_u (local.get $index) (global.get $forcedStateCapacity))
+      (then
+        (if (i32.eqz (local.get $mask)) (then (return (i32.const 0))))
+        (local.set $capacity (i32.const 64))
+        (loop $grow (if (i32.le_u (local.get $capacity) (local.get $index))
+          (then (local.set $capacity (i32.mul (local.get $capacity) (i32.const 2))) (br $grow))))
+        (local.set $table (call $allocate (local.get $capacity)))
+        (memory.fill (local.get $table) (i32.const 0) (local.get $capacity))
+        (memory.copy (local.get $table) (global.get $forcedStateTable) (global.get $forcedStateCapacity))
+        (call $free (global.get $forcedStateTable))
+        (global.set $forcedStateTable (local.get $table))
+        (global.set $forcedStateCapacity (local.get $capacity))))
+    (local.set $table (i32.add (global.get $forcedStateTable) (local.get $index)))
+    (if (i32.eq (i32.load8_u (local.get $table)) (local.get $mask)) (then (return (i32.const 0))))
+    (i32.store8 (local.get $table) (local.get $mask))
+    ;; The element's subtree and the following siblings a selector reads;
+    ;; the whole cascade when a :has() selector reads a user action state.
+    (drop (call $elementStateInvalidate (local.get $handle) (i32.const 0)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (i32.const 1))
+
+  (func (export "element_forced_state") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireStyleElement (local.get $handle))) (then (return (i32.const 0))))
+    (if (result i32) (i32.ge_u (i32.wrap_i64 (local.get $handle)) (global.get $forcedStateCapacity))
+      (then (i32.const 0))
+      (else (i32.load8_u (i32.add (global.get $forcedStateTable) (i32.wrap_i64 (local.get $handle)))))))

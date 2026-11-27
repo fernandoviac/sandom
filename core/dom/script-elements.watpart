@@ -1,0 +1,615 @@
+  ;; The script elements of the script processing model (HTML Standard,
+  ;; 4.12.1.1): each element's flags ("already started", "parser document",
+  ;; "force async", "preparation-time document", "from an external file",
+  ;; its type and whether its result is ready), the decisions of "prepare the
+  ;; script element" and "execute the script element", and the lists of a
+  ;; document: the scripts that execute after parsing, the pending
+  ;; parsing-blocking script, the scripts that execute in order as soon as
+  ;; possible, and the set that executes as soon as possible. The host
+  ;; fetches, evaluates in its realm, queues tasks and fires events
+  ;; (src/dom/scripts.js); it keeps each script's result.
+  ;;
+  ;; Element cell (56 bytes): next0, flags4 (SCRIPT_FLAG_*), element8 (i64),
+  ;; parser document16 (i64), preparation-time document24 (i64), type32
+  ;; (1 classic, 2 module, 3 importmap), list36 (SCRIPT_LIST_*), sequence40
+  ;; (list order), list document48 (i64).
+  (global $scriptCells (mut i32) (i32.const 0))
+  (global $scriptSequence (mut i32) (i32.const 0))
+  ;; The documents whose loading failed: a list of 16-byte cells, next0,
+  ;; document8 (i64).
+  (global $scriptLoadFailures (mut i32) (i32.const 0))
+
+  (global $SCRIPT_FLAG_ALREADY_STARTED i32 (i32.const 1))
+  (global $SCRIPT_FLAG_NOT_FORCE_ASYNC i32 (i32.const 2))
+  (global $SCRIPT_FLAG_EXTERNAL i32 (i32.const 4))
+  (global $SCRIPT_FLAG_READY i32 (i32.const 8))
+  (global $SCRIPT_FLAG_FAILED i32 (i32.const 16))
+
+  (global $SCRIPT_LIST_NONE i32 (i32.const 0))
+  (global $SCRIPT_LIST_AFTER_PARSING i32 (i32.const 1))
+  (global $SCRIPT_LIST_BLOCKING i32 (i32.const 2))
+  (global $SCRIPT_LIST_IN_ORDER i32 (i32.const 3))
+  (global $SCRIPT_LIST_ASAP i32 (i32.const 4))
+
+  ;; script_prepare: how the host obtains the script's result (the low
+  ;; four bits) ...
+  ;; - NONE: the steps return; nothing runs.
+  ;; - ERROR_EVENT: queue a task that fires error at the element.
+  ;; - IMPORTMAP: register the element's child text as an import map.
+  ;; - FETCH_CLASSIC: fetch the src as a classic script, then script_ready.
+  ;; - MODULE_EXTERNAL, CLASSIC_INLINE, MODULE_INLINE: the result is the
+  ;;   module at src, the child text as a classic script, or as a module;
+  ;;   script_ready at once.
+  (global $SCRIPT_RESULT_NONE i32 (i32.const 0))
+  (global $SCRIPT_RESULT_ERROR_EVENT i32 (i32.const 1))
+  (global $SCRIPT_RESULT_IMPORTMAP i32 (i32.const 2))
+  (global $SCRIPT_RESULT_FETCH_CLASSIC i32 (i32.const 3))
+  (global $SCRIPT_RESULT_MODULE_EXTERNAL i32 (i32.const 4))
+  (global $SCRIPT_RESULT_CLASSIC_INLINE i32 (i32.const 5))
+  (global $SCRIPT_RESULT_MODULE_INLINE i32 (i32.const 6))
+  (global $SCRIPT_RESULT_MASK i32 (i32.const 15))
+  ;; ... and, once the result is ready, whether the host executes the
+  ;; script at once (SCRIPT_EXECUTE_NOW) or the lists hold it.
+  (global $SCRIPT_EXECUTE_NOW i32 (i32.const 16))
+
+  ;; script_ready: what the host does when a result is ready.
+  ;; - NONE: nothing (the script executes when prepare returned
+  ;;   SCRIPT_EXECUTE_NOW).
+  ;; - NOTIFY: wake the parser or the end of parsing, which wait for it.
+  ;; - IN_ORDER: queue a task that runs the in-order list.
+  ;; - ASAP: queue a task that executes the element, then script_finished.
+  (global $SCRIPT_READY_NONE i32 (i32.const 0))
+  (global $SCRIPT_READY_NOTIFY i32 (i32.const 1))
+  (global $SCRIPT_READY_IN_ORDER i32 (i32.const 2))
+  (global $SCRIPT_READY_ASAP i32 (i32.const 3))
+
+  ;; script_execute: SKIP (the element moved to another document),
+  ;; ERROR_EVENT (its result failed), CLASSIC or MODULE; with the EXTERNAL
+  ;; flag for a script from an external file (destructive writes are
+  ;; ignored while it runs, and it fires load), and the CURRENT flag when
+  ;; the element is document.currentScript while it runs (its root is the
+  ;; document).
+  (global $SCRIPT_EXECUTE_SKIP i32 (i32.const 0))
+  (global $SCRIPT_EXECUTE_ERROR_EVENT i32 (i32.const 1))
+  (global $SCRIPT_EXECUTE_CLASSIC i32 (i32.const 2))
+  (global $SCRIPT_EXECUTE_MODULE i32 (i32.const 3))
+  (global $SCRIPT_EXECUTE_EXTERNAL i32 (i32.const 4))
+  (global $SCRIPT_EXECUTE_CURRENT i32 (i32.const 8))
+
+  (data (i32.const 0x036eff00) "asyncsrcdefernomoduleeventforwindowonloadonload()")
+
+  ;; Whether $node is a script element: an HTML or SVG script.
+  (func $scriptElementIs (param $node i32) (result i32)
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+          (i32.const 0x036e7714) (i32.const 6)))
+      (then (return (i32.const 0))))
+    (i32.or
+      (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node)) (i32.const 0x03600400) (i32.const 28))
+      (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node)) (i32.const 0x03600420) (i32.const 26))))
+
+  ;; The cell of element $handle, or 0; with $create, a new cell.
+  (func $scriptCell (param $handle i64) (param $create i32) (result i32)
+    (local $cell i32)
+    (local.set $cell (global.get $scriptCells))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle)) (then (return (local.get $cell))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (if (i32.eqz (local.get $create)) (then (return (i32.const 0))))
+    (local.set $cell (call $allocate (i32.const 56)))
+    (memory.fill (local.get $cell) (i32.const 0) (i32.const 56))
+    (i32.store (local.get $cell) (global.get $scriptCells))
+    (i64.store offset=8 (local.get $cell) (local.get $handle))
+    (global.set $scriptCells (local.get $cell))
+    (local.get $cell))
+
+  (func $scriptFlag (param $cell i32) (param $flag i32) (result i32)
+    (i32.ne (i32.and (i32.load offset=4 (local.get $cell)) (local.get $flag)) (i32.const 0)))
+  (func $scriptSetFlag (param $cell i32) (param $flag i32) (param $on i32)
+    (i32.store offset=4 (local.get $cell)
+      (select
+        (i32.or (i32.load offset=4 (local.get $cell)) (local.get $flag))
+        (i32.and (i32.load offset=4 (local.get $cell)) (i32.xor (local.get $flag) (i32.const -1)))
+        (local.get $on))))
+
+  (func $scriptHas (param $node i32) (param $name i32) (param $length i32) (result i32)
+    (i32.ne (call $findAttribute (local.get $node) (local.get $name) (local.get $length)) (i32.const 0)))
+
+  ;; The element cell of live element $handle for an export, created.
+  (func $scriptRequireCell (param $handle i64) (result i32)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $scriptCell (local.get $handle) (i32.const 1)))
+
+  ;; The async IDL attribute: "force async" or the async attribute.
+  (func (export "script_async") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.or (i32.eqz (call $scriptFlag (local.get $cell) (global.get $SCRIPT_FLAG_NOT_FORCE_ASYNC)))
+      (call $scriptHas (call $selectionNode (i32.wrap_i64 (local.get $handle))) (i32.const 0x036eff00) (i32.const 5))))
+
+  ;; Setting the async IDL attribute unsets "force async"; the host then sets
+  ;; or removes the async attribute.
+  (func (export "script_async_set") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_NOT_FORCE_ASYNC) (i32.const 1))
+    (i32.const 1))
+
+  ;; Marks every script element under $root (fragment parsing) "already
+  ;; started", so inserting them runs nothing.
+  (func (export "script_mark_started") (param $root i64) (result i32)
+    (call $beginOperation)
+    (call $scriptMarkStartedSteps (local.get $root)))
+  ;; Marks every script element below $root as already started.
+  (func $scriptMarkStartedSteps (param $root i64) (result i32)
+    (local $rootIndex i32) (local $index i32)
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (local.set $rootIndex (i32.wrap_i64 (local.get $root)))
+    (local.set $index (i32.load offset=20 (call $selectionNode (local.get $rootIndex))))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $scriptElementIs (call $selectionNode (local.get $index)))
+        (then
+          (call $scriptSetFlag (call $scriptCell (call $handleForIndex (local.get $index)) (i32.const 1))
+            (global.get $SCRIPT_FLAG_ALREADY_STARTED) (i32.const 1))))
+      (local.set $index (call $formNext (local.get $index) (local.get $rootIndex)))
+      (br $nodes)))
+    (i32.const 1))
+
+  ;; The parser meets the script end tag of $handle in document $document:
+  ;; its parser document is the document, and it is not "force async".
+  (func (export "script_parser_inserted") (param $handle i64) (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i64.store offset=16 (local.get $cell) (local.get $document))
+    (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_NOT_FORCE_ASYNC) (i32.const 1))
+    (i32.const 1))
+
+  ;; Whether attribute $name of $node, without leading and trailing ASCII
+  ;; whitespace, is $value ASCII case-insensitively.
+  (func $scriptAttributeIs (param $node i32) (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32) (result i32)
+    (local $attribute i32) (local $pointer i32) (local $end i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $name) (local.get $nameLength)))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $pointer) (i32.load offset=40 (local.get $attribute))))
+    (block $trimmed (loop $leading
+      (br_if $trimmed (i32.ge_u (local.get $pointer) (local.get $end)))
+      (br_if $trimmed (i32.eqz (call $scriptTypeSpace (i32.load8_u (local.get $pointer)))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $leading)))
+    (block $trimmed (loop $trailing
+      (br_if $trimmed (i32.le_u (local.get $end) (local.get $pointer)))
+      (br_if $trimmed (i32.eqz (call $scriptTypeSpace (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+      (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+      (br $trailing)))
+    (call $htmlEqualInsensitive (local.get $pointer) (i32.sub (local.get $end) (local.get $pointer)) (local.get $value) (local.get $valueLength)))
+
+  ;; Puts $cell on list $list of document $document, after its scripts.
+  (func $scriptListAdd (param $cell i32) (param $list i32) (param $document i64)
+    (global.set $scriptSequence (i32.add (global.get $scriptSequence) (i32.const 1)))
+    (i32.store offset=36 (local.get $cell) (local.get $list))
+    (i32.store offset=40 (local.get $cell) (global.get $scriptSequence))
+    (i64.store offset=48 (local.get $cell) (local.get $document)))
+
+  ;; "Prepare the script element" $handle for the script processing of
+  ;; document $document. $scripting: scripting is enabled. $nesting: the
+  ;; script nesting level. Returns a SCRIPT_RESULT_* with
+  ;; SCRIPT_EXECUTE_NOW, or the lists hold the script; the linked style
+  ;; sheets that block scripts (link_sheet_loading) are current.
+  (func (export "script_prepare") (param $handle i64) (param $document i64) (param $scripting i32)
+    (param $nesting i32) (result i32)
+    (local $node i32) (local $cell i32) (local $parser i64) (local $owner i64) (local $type i32)
+    (local $hasSource i32) (local $result i32) (local $async i32) (local $fetched i32) (local $source i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $SCRIPT_RESULT_NONE))))
+    (local.set $node (call $selectionNode (i32.wrap_i64 (local.get $handle))))
+    (if (call $scriptFlag (local.get $cell) (global.get $SCRIPT_FLAG_ALREADY_STARTED))
+      (then (return (global.get $SCRIPT_RESULT_NONE))))
+    (local.set $parser (i64.load offset=16 (local.get $cell)))
+    (i64.store offset=16 (local.get $cell) (i64.const 0))
+    (local.set $async (call $scriptHas (local.get $node) (i32.const 0x036eff00) (i32.const 5)))
+    (if (i32.and (i64.ne (local.get $parser) (i64.const 0)) (i32.eqz (local.get $async)))
+      (then (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_NOT_FORCE_ASYNC) (i32.const 0))))
+    (local.set $hasSource (call $scriptHas (local.get $node) (i32.const 0x036eff05) (i32.const 3)))
+    (if (i32.eqz (local.get $hasSource))
+      (then
+        (global.set $serializeWriting (i32.const 0))
+        (global.set $serializeCursor (i32.const 0))
+        (call $titleChildText (i32.wrap_i64 (local.get $handle)))
+        (if (i32.eqz (global.get $serializeCursor)) (then (return (global.get $SCRIPT_RESULT_NONE))))))
+    (if (i32.eqz (call $customConnected (local.get $node))) (then (return (global.get $SCRIPT_RESULT_NONE))))
+    (local.set $type (call $scriptElementType (local.get $node)))
+    (if (i32.eqz (local.get $type)) (then (return (global.get $SCRIPT_RESULT_NONE))))
+    (if (i64.ne (local.get $parser) (i64.const 0))
+      (then
+        (i64.store offset=16 (local.get $cell) (local.get $parser))
+        (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_NOT_FORCE_ASYNC) (i32.const 1))))
+    (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_ALREADY_STARTED) (i32.const 1))
+    (local.set $owner (call $nodeDocumentHandle (local.get $node) (i32.wrap_i64 (local.get $handle))))
+    (i64.store offset=24 (local.get $cell) (local.get $owner))
+    (if (i32.and (i64.ne (local.get $parser) (i64.const 0)) (i64.ne (local.get $parser) (local.get $owner)))
+      (then (return (global.get $SCRIPT_RESULT_NONE))))
+    (if (i32.eqz (local.get $scripting)) (then (return (global.get $SCRIPT_RESULT_NONE))))
+    (if (i32.eq (local.get $type) (i32.const 1))
+      (then
+        (if (call $scriptHas (local.get $node) (i32.const 0x036eff0d) (i32.const 8)) (then (return (global.get $SCRIPT_RESULT_NONE))))
+        ;; An event and for attribute: only a for of window with an event
+        ;; of onload or onload() runs.
+        (if (i32.and (call $scriptHas (local.get $node) (i32.const 0x036eff15) (i32.const 5))
+              (call $scriptHas (local.get $node) (i32.const 0x036eff1a) (i32.const 3)))
+          (then
+            (if (i32.eqz (call $scriptAttributeIs (local.get $node) (i32.const 0x036eff1a) (i32.const 3) (i32.const 0x036eff1d) (i32.const 6)))
+              (then (return (global.get $SCRIPT_RESULT_NONE))))
+            (if (i32.eqz (i32.or
+                  (call $scriptAttributeIs (local.get $node) (i32.const 0x036eff15) (i32.const 5) (i32.const 0x036eff23) (i32.const 6))
+                  (call $scriptAttributeIs (local.get $node) (i32.const 0x036eff15) (i32.const 5) (i32.const 0x036eff29) (i32.const 8))))
+              (then (return (global.get $SCRIPT_RESULT_NONE))))))))
+    (i32.store offset=32 (local.get $cell) (local.get $type))
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then
+        (return (select (global.get $SCRIPT_RESULT_ERROR_EVENT) (global.get $SCRIPT_RESULT_IMPORTMAP) (local.get $hasSource)))))
+    (if (local.get $hasSource)
+      (then
+        (local.set $source (call $findAttribute (local.get $node) (i32.const 0x036eff05) (i32.const 3)))
+        (if (i32.eqz (i32.load offset=40 (local.get $source)))
+          (then (return (global.get $SCRIPT_RESULT_ERROR_EVENT))))
+        (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_EXTERNAL) (i32.const 1))
+        ;; The src attribute parsed against the node document's base URL.
+        (call $urlDocumentBase (i32.wrap_i64 (local.get $owner)))
+        (if (i32.eqz (call $urlParse (i32.load offset=36 (local.get $source)) (i32.load offset=40 (local.get $source))
+              (global.get $urlHref) (global.get $urlHrefLength)))
+          (then (return (global.get $SCRIPT_RESULT_ERROR_EVENT))))
+        (local.set $result (select (global.get $SCRIPT_RESULT_FETCH_CLASSIC) (global.get $SCRIPT_RESULT_MODULE_EXTERNAL)
+          (i32.eq (local.get $type) (i32.const 1)))))
+      (else
+        (local.set $result (select (global.get $SCRIPT_RESULT_CLASSIC_INLINE) (global.get $SCRIPT_RESULT_MODULE_INLINE)
+          (i32.eq (local.get $type) (i32.const 1))))))
+    (local.set $fetched (i32.or (i32.and (i32.eq (local.get $type) (i32.const 1)) (local.get $hasSource))
+      (i32.eq (local.get $type) (i32.const 2))))
+    (local.set $parser (i64.load offset=16 (local.get $cell)))
+    (if (i32.and (i64.ne (local.get $parser) (i64.const 0)) (i32.eqz (local.get $async)))
+      (then
+        (if (i32.or
+              (i32.and (i32.and (i32.eq (local.get $type) (i32.const 1)) (local.get $hasSource))
+                (call $scriptHas (local.get $node) (i32.const 0x036eff08) (i32.const 5)))
+              (i32.eq (local.get $type) (i32.const 2)))
+          (then
+            (call $scriptListAdd (local.get $cell) (global.get $SCRIPT_LIST_AFTER_PARSING) (local.get $document))
+            (return (local.get $result))))
+        (if (i32.and (i32.eq (local.get $type) (i32.const 1)) (local.get $hasSource))
+          (then
+            (call $scriptListAdd (local.get $cell) (global.get $SCRIPT_LIST_BLOCKING) (local.get $document))
+            (return (local.get $result))))))
+    (if (local.get $fetched)
+      (then
+        (call $scriptListAdd (local.get $cell)
+          (select (global.get $SCRIPT_LIST_IN_ORDER) (global.get $SCRIPT_LIST_ASAP)
+            (i32.and (i32.eqz (local.get $async)) (call $scriptFlag (local.get $cell) (global.get $SCRIPT_FLAG_NOT_FORCE_ASYNC))))
+          (local.get $document))
+        (return (local.get $result))))
+    ;; A parser-inserted classic inline script waits for the style sheets
+    ;; that block scripts.
+    (if (i32.and (i32.and (i64.ne (local.get $parser) (i64.const 0)) (i32.eq (local.get $type) (i32.const 1)))
+          (i32.and (i32.le_u (local.get $nesting) (i32.const 1)) (call $linkSheetsLoading (local.get $document))))
+      (then
+        (call $scriptListAdd (local.get $cell) (global.get $SCRIPT_LIST_BLOCKING) (local.get $document))
+        (return (local.get $result))))
+    (i32.or (local.get $result) (global.get $SCRIPT_EXECUTE_NOW)))
+
+  ;; The result of $handle is ready ($failed 1: it failed). Returns a
+  ;; SCRIPT_READY_* by the list that holds it.
+  (func (export "script_ready") (param $handle i64) (param $failed i32) (result i32)
+    (local $cell i32) (local $list i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptCell (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $SCRIPT_READY_NONE))))
+    (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_READY) (i32.const 1))
+    (call $scriptSetFlag (local.get $cell) (global.get $SCRIPT_FLAG_FAILED) (local.get $failed))
+    (local.set $list (i32.load offset=36 (local.get $cell)))
+    (if (i32.or (i32.eq (local.get $list) (global.get $SCRIPT_LIST_AFTER_PARSING)) (i32.eq (local.get $list) (global.get $SCRIPT_LIST_BLOCKING)))
+      (then (return (global.get $SCRIPT_READY_NOTIFY))))
+    (if (i32.eq (local.get $list) (global.get $SCRIPT_LIST_IN_ORDER)) (then (return (global.get $SCRIPT_READY_IN_ORDER))))
+    (if (i32.eq (local.get $list) (global.get $SCRIPT_LIST_ASAP)) (then (return (global.get $SCRIPT_READY_ASAP))))
+    (global.get $SCRIPT_READY_NONE))
+
+  ;; Whether the result of $handle is ready.
+  (func (export "script_is_ready") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptCell (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (call $scriptFlag (local.get $cell) (global.get $SCRIPT_FLAG_READY)))
+
+  ;; Whether the root of $node is a document (not a shadow root or a
+  ;; detached subtree).
+  (func $scriptRootIsDocument (param $node i32) (result i32)
+    (local $parent i32)
+    (loop $ancestors
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 9)) (then (return (i32.const 1))))
+      (local.set $parent (i32.load offset=16 (local.get $node)))
+      (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+      (local.set $node (call $selectionNode (local.get $parent)))
+      (br $ancestors))
+    (i32.const 0))
+
+  ;; "Execute the script element" $handle for the script processing of
+  ;; document $document: a SCRIPT_EXECUTE_* with its flags.
+  (func (export "script_execute") (param $handle i64) (param $document i64) (result i32)
+    (local $cell i32) (local $node i32) (local $owner i64) (local $flags i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $SCRIPT_EXECUTE_SKIP))))
+    (local.set $node (call $selectionNode (i32.wrap_i64 (local.get $handle))))
+    (local.set $owner (call $nodeDocumentHandle (local.get $node) (i32.wrap_i64 (local.get $handle))))
+    (if (i32.or (i64.ne (i64.load offset=24 (local.get $cell)) (local.get $owner)) (i64.ne (local.get $owner) (local.get $document)))
+      (then (return (global.get $SCRIPT_EXECUTE_SKIP))))
+    (if (call $scriptFlag (local.get $cell) (global.get $SCRIPT_FLAG_FAILED))
+      (then (return (global.get $SCRIPT_EXECUTE_ERROR_EVENT))))
+    (if (call $scriptFlag (local.get $cell) (global.get $SCRIPT_FLAG_EXTERNAL))
+      (then (local.set $flags (global.get $SCRIPT_EXECUTE_EXTERNAL))))
+    (if (i32.eq (i32.load offset=32 (local.get $cell)) (i32.const 2))
+      (then (return (i32.or (global.get $SCRIPT_EXECUTE_MODULE) (local.get $flags)))))
+    (if (call $scriptRootIsDocument (local.get $node))
+      (then (local.set $flags (i32.or (local.get $flags) (global.get $SCRIPT_EXECUTE_CURRENT)))))
+    (i32.or (global.get $SCRIPT_EXECUTE_CLASSIC) (local.get $flags)))
+
+  ;; The first script of list $list of document $document in list order,
+  ;; or 0.
+  (func $scriptListFirst (param $document i64) (param $list i32) (result i32)
+    (local $cell i32) (local $first i32)
+    (local.set $cell (global.get $scriptCells))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i32.and (i32.eq (i32.load offset=36 (local.get $cell)) (local.get $list))
+            (i64.eq (i64.load offset=48 (local.get $cell)) (local.get $document)))
+        (then
+          (if (i32.or (i32.eqz (local.get $first))
+                (i32.lt_u (i32.load offset=40 (local.get $cell)) (i32.load offset=40 (local.get $first))))
+            (then (local.set $first (local.get $cell))))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (local.get $first))
+
+  ;; The first script of list $list (SCRIPT_LIST_AFTER_PARSING,
+  ;; SCRIPT_LIST_BLOCKING) of document $document, or 0.
+  (func (export "script_list_first") (param $document i64) (param $list i32) (result i64)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptListFirst (local.get $document) (local.get $list)))
+    (if (i32.eqz (local.get $cell)) (then (return (i64.const 0))))
+    (i64.load offset=8 (local.get $cell)))
+
+  ;; The first script of the in-order list of document $document when its
+  ;; result is ready, else 0: the scripts of the list execute in order.
+  (func (export "script_in_order_next") (param $document i64) (result i64)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptListFirst (local.get $document) (global.get $SCRIPT_LIST_IN_ORDER)))
+    (if (i32.eqz (local.get $cell)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $scriptFlag (local.get $cell) (global.get $SCRIPT_FLAG_READY))) (then (return (i64.const 0))))
+    (i64.load offset=8 (local.get $cell)))
+
+  ;; $handle leaves its list: it executed, or it no longer blocks the
+  ;; parser.
+  (func (export "script_list_remove") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptCell (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.store offset=36 (local.get $cell) (global.get $SCRIPT_LIST_NONE))
+    (i32.const 1))
+
+  ;; document.open(): the pending parsing-blocking script and the scripts
+  ;; that execute after parsing leave their lists.
+  (func (export "script_lists_reset") (param $document i64) (result i32)
+    (local $cell i32) (local $list i32)
+    (call $beginOperation)
+    (local.set $cell (global.get $scriptCells))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $list (i32.load offset=36 (local.get $cell)))
+      (if (i32.and (i64.eq (i64.load offset=48 (local.get $cell)) (local.get $document))
+            (i32.or (i32.eq (local.get $list) (global.get $SCRIPT_LIST_AFTER_PARSING)) (i32.eq (local.get $list) (global.get $SCRIPT_LIST_BLOCKING))))
+        (then (i32.store offset=36 (local.get $cell) (global.get $SCRIPT_LIST_NONE))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (i32.const 1))
+
+  ;; Loading of document $document failed (a module or in-order script
+  ;; rejected): the end of parsing stops waiting for its scripts.
+  (func (export "script_load_failed") (param $document i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $allocate (i32.const 16)))
+    (i32.store (local.get $entry) (global.get $scriptLoadFailures))
+    (i64.store offset=8 (local.get $entry) (local.get $document))
+    (global.set $scriptLoadFailures (local.get $entry))
+    (i32.const 1))
+
+  ;; Whether the end of parsing of document $document stops waiting for its
+  ;; scripts: its loading failed, or the as-soon-as-possible set and the
+  ;; in-order list are empty.
+  (func (export "script_scripts_done") (param $document i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (global.get $scriptLoadFailures))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $document)) (then (return (i32.const 1))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (i32.and (i32.eqz (call $scriptListFirst (local.get $document) (global.get $SCRIPT_LIST_ASAP)))
+      (i32.eqz (call $scriptListFirst (local.get $document) (global.get $SCRIPT_LIST_IN_ORDER)))))
+
+  ;; The script elements that a tree mutation prepares (HTML, the script
+  ;; element's insertion, children changed and src steps), as u64 handles in
+  ;; tree order in the standard output; the count the result. $mutation:
+  ;; SCRIPT_MUTATION_CHILDREN ($handle's children changed),
+  ;; SCRIPT_MUTATION_INSERTED ($handle was inserted: its inclusive
+  ;; descendants), SCRIPT_MUTATION_SRC ($handle's src attribute was set;
+  ;; $oldPresent: it had one). A listed script is connected, has no parser
+  ;; document, and for SRC, had no src attribute and has one.
+  (global $SCRIPT_MUTATION_CHILDREN i32 (i32.const 0))
+  (global $SCRIPT_MUTATION_INSERTED i32 (i32.const 1))
+  (global $SCRIPT_MUTATION_SRC i32 (i32.const 2))
+  (func $scriptPrepares (param $index i32) (result i32)
+    (local $node i32) (local $cell i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.eqz (call $scriptElementIs (local.get $node))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $customConnected (local.get $node))) (then (return (i32.const 0))))
+    (local.set $cell (call $scriptCell (call $handleForIndex (local.get $index)) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 1))))
+    (i64.eqz (i64.load offset=16 (local.get $cell))))
+  (func (export "script_mutation_prepares") (param $handle i64) (param $mutation i32) (param $oldPresent i32) (result i32)
+    (local $index i32) (local $root i32) (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (global.set $formListCount (i32.const 0))
+    (local.set $root (i32.wrap_i64 (local.get $handle)))
+    (if (i32.eq (local.get $mutation) (global.get $SCRIPT_MUTATION_SRC))
+      (then
+        (if (i32.and (i32.eqz (local.get $oldPresent))
+              (i32.and (call $scriptPrepares (local.get $root))
+                (call $scriptHas (call $selectionNode (local.get $root)) (i32.const 0x036eff05) (i32.const 3))))
+          (then (call $formListPush (local.get $root))))
+        (return (call $formListOutput))))
+    (if (call $scriptPrepares (local.get $root)) (then (call $formListPush (local.get $root))))
+    (if (i32.eq (local.get $mutation) (global.get $SCRIPT_MUTATION_INSERTED))
+      (then
+        (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 1))
+              (i32.eqz (call $scriptElementIs (local.get $node))))
+          (then
+            (local.set $index (i32.load offset=20 (local.get $node)))
+            (block $done (loop $nodes
+              (br_if $done (i32.eqz (local.get $index)))
+              (if (call $scriptPrepares (local.get $index)) (then (call $formListPush (local.get $index))))
+              (local.set $index (call $formNext (local.get $index) (local.get $root)))
+              (br $nodes)))))))
+    (call $formListOutput))
+
+  ;; document.open(), close() and write() (SCRIPT_MARKUP_*) of document
+  ;; $document: 1, or 0 with an InvalidStateError in an XML document.
+  (global $SCRIPT_MARKUP_OPEN i32 (i32.const 0))
+  (global $SCRIPT_MARKUP_CLOSE i32 (i32.const 1))
+  (global $SCRIPT_MARKUP_WRITE i32 (i32.const 2))
+  (data (i32.const 0x036eff40)
+    "document.open() is not supported in an XML document"
+    "document.close() is not supported in an XML document"
+    "document.write() is not supported in an XML document")
+  (func (export "script_dynamic_markup_allowed") (param $document i64) (param $operation i32) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireDocument (local.get $document)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.load offset=4 (local.get $node)) (i32.const 1))) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $operation) (global.get $SCRIPT_MARKUP_OPEN))
+      (then (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036eff40) (i32.const 51) (i32.const 0) (i32.const 0)))
+      (else
+        (call $setError (global.get $ERROR_KIND_INVALID_STATE)
+          (select (i32.const 0x036eff73) (i32.const 0x036effa7) (i32.eq (local.get $operation) (global.get $SCRIPT_MARKUP_CLOSE)))
+          (i32.const 52) (i32.const 0) (i32.const 0))))
+    (i32.const 0))
+
+  ;; The parameters of an event handler that compiles (HTML "getting the
+  ;; current value of the event handler"): SCRIPT_HANDLER_WINDOW_ERROR for
+  ;; the error handler of a window ($element 0), SCRIPT_HANDLER_SVG for an
+  ;; element in the SVG namespace, else SCRIPT_HANDLER_EVENT.
+  (global $SCRIPT_HANDLER_EVENT i32 (i32.const 0))
+  (global $SCRIPT_HANDLER_WINDOW_ERROR i32 (i32.const 1))
+  (global $SCRIPT_HANDLER_SVG i32 (i32.const 2))
+  (func (export "script_handler_parameters") (param $element i64) (param $error i32) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (if (i64.eqz (local.get $element))
+      (then (return (select (global.get $SCRIPT_HANDLER_WINDOW_ERROR) (global.get $SCRIPT_HANDLER_EVENT) (local.get $error)))))
+    (local.set $node (call $requireNode (local.get $element)))
+    (if (i32.eqz (local.get $node)) (then (return (global.get $SCRIPT_HANDLER_EVENT))))
+    (select (global.get $SCRIPT_HANDLER_SVG) (global.get $SCRIPT_HANDLER_EVENT)
+      (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node)) (i32.const 0x03600420) (i32.const 26))))
+
+  ;; The form owner in the scope chain of an element's event handler: the
+  ;; form owner of a listed HTML element (button, fieldset, input, object,
+  ;; output, select, textarea), else 0.
+  (func (export "script_handler_form") (param $element i64) (result i64)
+    (local $node i32) (local $index i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $element)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $element)))
+    (if (i32.eqz (i32.and (call $inputControlListed (local.get $index))
+          (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node)) (i32.const 0x03600400) (i32.const 28))))
+      (then (return (i64.const 0))))
+    (call $inputControlForm (local.get $index)))
+
+  ;; The hyperlink that a click on $node follows
+  ;; (input-activation.watpart, $inputActivationHyperlink), or 0.
+  (data (i32.const 0x036effe0) "javascript:")
+  (func (export "script_hyperlink") (param $handle i64) (result i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i64.const 0))))
+    (call $inputActivationHyperlink (i32.wrap_i64 (local.get $handle))))
+
+  ;; Whether the serialized URL $pointer is a javascript: URL, which a
+  ;; followed hyperlink evaluates instead of navigating.
+  (func (export "script_url_is_javascript") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.lt_u (local.get $length) (i32.const 11)) (then (return (i32.const 0))))
+    (call $stringsEqual (local.get $pointer) (i32.const 11) (i32.const 0x036effe0) (i32.const 11)))
+
+  ;; The number of classic scripts under $root: a host that evaluates no
+  ;; classic script reports them.
+  (func (export "script_classic_count") (param $root i64) (result i32)
+    (local $rootIndex i32) (local $index i32) (local $count i32) (local $node i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (local.set $rootIndex (i32.wrap_i64 (local.get $root)))
+    (local.set $index (i32.load offset=20 (call $selectionNode (local.get $rootIndex))))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $node (call $selectionNode (local.get $index)))
+      (if (i32.and (call $scriptElementIs (local.get $node)) (i32.eq (call $scriptElementType (local.get $node)) (i32.const 1)))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (call $formNext (local.get $index) (local.get $rootIndex)))
+      (br $nodes)))
+    (local.get $count))
+
+  ;; A freed node drops its cell; a freed document drops its load failure.
+  (func $scriptDisposeNode (param $handle i64)
+    (local $cell i32) (local $previous i32) (local $next i32)
+    (local.set $cell (global.get $scriptCells))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $next (i32.load (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $scriptCells (local.get $next))))
+          (call $free (local.get $cell)))
+        (else (local.set $previous (local.get $cell))))
+      (local.set $cell (local.get $next))
+      (br $cells)))
+    (local.set $previous (i32.const 0))
+    (local.set $cell (global.get $scriptLoadFailures))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $next (i32.load (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $scriptLoadFailures (local.get $next))))
+          (call $free (local.get $cell)))
+        (else (local.set $previous (local.get $cell))))
+      (local.set $cell (local.get $next))
+      (br $entries))))

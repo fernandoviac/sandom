@@ -1,0 +1,80 @@
+  ;; Host value lists: the bindings pass a list of script values in one
+  ;; borrowed buffer (src/wasm/host-values.js encodeHostValues). Each entry holds
+  ;; u8 tag (HOST_VALUE_TAG_*), three padding bytes, f64 number (the number,
+  ;; 1 or 0 for a boolean, the length of an array, the field count of an
+  ;; object), u32 text length and the UTF-8 text of a string, u32 JSON length
+  ;; and the value's JSON text (the text "undefined" where JSON gives none;
+  ;; empty for arrays and objects when the binding omits composite JSON).
+  ;; The elements of an array follow its entry; the key (a string entry) and
+  ;; value of each field follow an object's entry.
+  (global $HOST_VALUE_TAG i32 (i32.const 0))
+  (global $HOST_VALUE_NUMBER i32 (i32.const 4))
+  (global $HOST_VALUE_TEXT_LENGTH i32 (i32.const 12))
+  (global $HOST_VALUE_TEXT i32 (i32.const 16))
+  (global $HOST_VALUE_JSON_LENGTH_SIZE i32 (i32.const 4))
+  (global $HOST_VALUE_TAG_UNDEFINED i32 (i32.const 0))
+  (global $HOST_VALUE_TAG_NULL i32 (i32.const 1))
+  (global $HOST_VALUE_TAG_NUMBER i32 (i32.const 2))
+  (global $HOST_VALUE_TAG_STRING i32 (i32.const 3))
+  (global $HOST_VALUE_TAG_BOOLEAN i32 (i32.const 4))
+  (global $HOST_VALUE_TAG_OBJECT i32 (i32.const 5))
+  (global $HOST_VALUE_TAG_ARRAY i32 (i32.const 6))
+  (global $HOST_VALUE_TAG_OTHER i32 (i32.const 7))
+  (global $hostValuesStart (mut i32) (i32.const 0))
+  (global $hostValuesEnd (mut i32) (i32.const 0))
+  ;; The last entry that $hostValueAt reached and its index: a read at or
+  ;; after it walks on from there, so reading a list in order walks it once.
+  (global $hostValuesCursorIndex (mut i32) (i32.const 0))
+  (global $hostValuesCursorEntry (mut i32) (i32.const 0))
+
+  (func $hostValuesBegin (param $pointer i32) (param $length i32)
+    (global.set $hostValuesStart (local.get $pointer))
+    (global.set $hostValuesEnd (i32.add (local.get $pointer) (local.get $length)))
+    (global.set $hostValuesCursorIndex (i32.const 0))
+    (global.set $hostValuesCursorEntry (local.get $pointer)))
+
+  (func $hostValueTag (param $entry i32) (result i32) (i32.load8_u offset=$HOST_VALUE_TAG (local.get $entry)))
+  (func $hostValueNumber (param $entry i32) (result f64) (f64.load offset=$HOST_VALUE_NUMBER (local.get $entry)))
+  (func $hostValueTextLength (param $entry i32) (result i32) (i32.load offset=$HOST_VALUE_TEXT_LENGTH (local.get $entry)))
+  (func $hostValueText (param $entry i32) (result i32) (i32.add (local.get $entry) (global.get $HOST_VALUE_TEXT)))
+  (func $hostValueJsonLength (param $entry i32) (result i32)
+    (i32.load (i32.add (call $hostValueText (local.get $entry)) (call $hostValueTextLength (local.get $entry)))))
+  (func $hostValueJson (param $entry i32) (result i32)
+    (i32.add (i32.add (call $hostValueText (local.get $entry)) (call $hostValueTextLength (local.get $entry)))
+      (global.get $HOST_VALUE_JSON_LENGTH_SIZE)))
+
+  ;; The first child of an array or object entry: the bytes after the entry's own.
+  (func $hostValueFirstChild (param $entry i32) (result i32)
+    (i32.add (call $hostValueJson (local.get $entry)) (call $hostValueJsonLength (local.get $entry))))
+
+  ;; The entry after $entry and its children.
+  (func $hostValueNext (param $entry i32) (result i32)
+    (local $next i32) (local $count i32)
+    (local.set $next (call $hostValueFirstChild (local.get $entry)))
+    (if (i32.eq (call $hostValueTag (local.get $entry)) (global.get $HOST_VALUE_TAG_ARRAY))
+      (then (local.set $count (i32.trunc_sat_f64_u (call $hostValueNumber (local.get $entry))))))
+    (if (i32.eq (call $hostValueTag (local.get $entry)) (global.get $HOST_VALUE_TAG_OBJECT))
+      (then (local.set $count (i32.shl (i32.trunc_sat_f64_u (call $hostValueNumber (local.get $entry))) (i32.const 1)))))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $count)))
+      (local.set $next (call $hostValueNext (local.get $next)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $children)))
+    (local.get $next))
+
+  ;; The top-level entry $index of the current list.
+  (func $hostValueAt (param $index i32) (result i32)
+    (local $entry i32) (local $at i32)
+    (local.set $entry (global.get $hostValuesStart))
+    (if (i32.ge_u (local.get $index) (global.get $hostValuesCursorIndex))
+      (then
+        (local.set $entry (global.get $hostValuesCursorEntry))
+        (local.set $at (global.get $hostValuesCursorIndex))))
+    (block $done (loop $entries
+      (br_if $done (i32.eq (local.get $at) (local.get $index)))
+      (local.set $entry (call $hostValueNext (local.get $entry)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $entries)))
+    (global.set $hostValuesCursorIndex (local.get $index))
+    (global.set $hostValuesCursorEntry (local.get $entry))
+    (local.get $entry))

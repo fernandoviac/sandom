@@ -9,7 +9,9 @@ import {
   ANIMATION_DEPENDENCY_CUSTOM,
   animationComputedTiming,
   animationProperty,
+  animationPropertyName,
   AnimationValue,
+  animationValueFromText,
   recordKeyframesFollowElement,
   deferAnimationBinding,
   arrangeKeyframes,
@@ -51,8 +53,6 @@ const U32 = Uint32Array.BYTES_PER_ELEMENT;
 const ANIMATION_ENUMERATION_FILL = layoutConstant("ANIMATION_ENUMERATION_FILL");
 const ANIMATION_ENUMERATION_REPLACE_STATE = layoutConstant("ANIMATION_ENUMERATION_REPLACE_STATE");
 const ANIMATION_CONTROL_CANCEL = layoutConstant("ANIMATION_CONTROL_CANCEL");
-const ANIMATION_STYLE_EFFECT_CHANGED = layoutConstant("ANIMATION_STYLE_EFFECT_CHANGED");
-const ANIMATION_STYLE_EFFECT_REDECLARE = layoutConstant("ANIMATION_STYLE_EFFECT_REDECLARE");
 const ANIMATION_CONTROL_SCROLL_PROGRESS = layoutConstant("ANIMATION_CONTROL_SCROLL_PROGRESS");
 const ANIMATION_CONTROL_CANCEL_GENERATION = layoutConstant("ANIMATION_CONTROL_CANCEL_GENERATION");
 const ANIMATION_CONTROL_ITERATION_DURATION = layoutConstant("ANIMATION_CONTROL_ITERATION_DURATION");
@@ -185,7 +185,9 @@ export class Animation {
     this._engineDeclarationOptions = engineDeclarationOptions;
     const startTime = Number(this._timing.startTime ?? engineDeclarationOptions.startTime ?? surface.currentTime);
     try {
-      this._animationId = this._core.statusRaw("animation_create", element._coreHandle,
+      // A CSS transition's record is its frame surface's
+      // (frame-transitions.watpart); its object is a view of it.
+      this._animationId = engineDeclarationOptions.coreRecord ?? this._core.statusRaw("animation_create", element._coreHandle,
         this._timing.duration, this._timing.delay, Number(this._timing.iterations), this._timing.endDelay, startTime,
         scroll ? 1 : 0, engineDeclarationOptions.timelinePending === true ? 1 : 0, surface.currentTime);
     } catch (error) {
@@ -204,7 +206,7 @@ export class Animation {
         reportTiming: () => this._effectTiming(),
         readTarget: () => this._element,
         readPseudoElement: () => this._pseudoElement || null,
-        readComposite: () => this._timing.composite ?? "replace",
+        readComposite: () => this._effectComposite(),
         computeTiming: () => this._computedTiming(),
       }));
       this._replaceEngineHandle();
@@ -335,6 +337,8 @@ export class Animation {
       return frame;
     });
   }
+  // The effect's composite operation (KeyframeEffect.composite).
+  _effectComposite() { return this._timing.composite ?? "replace"; }
   // The EffectTiming dictionary of getTiming() (Web Animations 1, section 6.5).
   _effectTiming() {
     const timing = this._timing;
@@ -358,7 +362,7 @@ export class Animation {
     const easing = typeof this._timing.easing === "string" ? parseCSSEasing(this._timing.easing) : this._timing.easing;
     return {
       ...timing,
-      ...animationComputedTiming(this._animationId, this._surface.currentTime, { ...timing, easing: easing ?? "linear" }),
+      ...animationComputedTiming(this._core, this._animationId, this._surface.currentTime, { ...timing, easing: easing ?? "linear" }),
     };
   }
 
@@ -812,23 +816,25 @@ installAnimationBindings({
   },
 }, Animation.prototype);
 
-// The timing of the CSS animation of an animation definition
-// (StyleSystem.animationDefinitions), with its animation-composition.
-export function cssAnimationTiming(definition) {
-  return { ...definition.timing, composite: definition.composition };
-}
-// The parts of an animation definition that make up a CSS animation's
-// effect: all but its name and play state.
-function cssAnimationEffectText({ keyframes, implicitKeyframe, composition, timing }) {
-  return JSON.stringify({ keyframes, implicitKeyframe, composition, timing });
-}
+// The composite operations of a CSS animation keyframe's composite code
+// (frame_css_animation_keyframes): 0 is the effect's.
+const KEYFRAME_COMPOSITES = Object.freeze(["replace", "add", "accumulate"]);
 
-// A CSS animation: the animation a keyframes rule names in an element's
-// animation-name list (css-animations-2 §4.1).
+// A CSS animation (css-animations-2 §4.1): the Web Animations object of an
+// animation of the render surface's frame surface
+// (frame-css-animations.watpart), which creates its animation record from
+// the element's animation-* lists and @keyframes rule, and declares,
+// controls and ends its engine tracks. `row` holds the record, the element
+// and the animation name; `timing` the timing of its definition.
 export class CSSAnimation extends Animation {
-  constructor(surface, element, keyframes, timing, engineDeclarationOptions) {
-    super(surface, element, keyframes, timing, engineDeclarationOptions);
-    this._cssAnimationName = engineDeclarationOptions.diagnosticAnimationName;
+  constructor(surface, row, timing) {
+    super(surface, row.element, [], timing, { coreRecord: row.animation, cssAnimationRow: row });
+    this._cssAnimationName = row.name;
+    // The animation's place in its element's animation-name list, which
+    // the composite order reads (FrameTransitions.animationViews).
+    this._cssListIndex = -1;
+    if (!this._timelinePending) this._resolveReady(this);
+    if (this._value(ANIMATION_VALUE_PLAY_STATE) === ANIMATION_PLAY_STATE_FINISHED) this._resolveFinished(this);
   }
   // The element's first animation-timeline, animation-range-start and
   // animation-range-end items (computed_field_list_text).
@@ -847,53 +853,69 @@ export class CSSAnimation extends Animation {
   // The style update that the read or operation of script needs (CSS
   // Animations 2 §6.2): it starts, updates and cancels the element's CSS
   // animations, this one among them.
-  _applyPendingStyleChanges() { this._surface._startStyleChangeAnimations(); }
+  _applyPendingStyleChanges() { this._surface._applyStyleChange(); }
   // A script operation, which may override animation-play-state
   // (animation_script_control).
   _scriptControl(operation, value = 0) {
     this._applyPendingStyleChanges();
     return this._control(operation, value, "animation_script_control");
   }
-  // A change of the animation-* properties updates the CSS animation in
-  // place (css-animations-2 §2): the core decides whether its effect
-  // changed and whether it is declared again
-  // (animation_style_effect_actions), and what its play state does
-  // (animation_style_play_state).
-  _updateFromStyle(definition, previousDefinition) {
-    const effect = this._core.status("animation_style_effect_actions", this._animationId,
-      ...this._core.input(cssAnimationEffectText(previousDefinition)), ...this._core.input(cssAnimationEffectText(definition)));
-    if (effect & ANIMATION_STYLE_EFFECT_CHANGED) {
-      this._assignKeyframes(definition.keyframes, definition.implicitKeyframe);
-      this._recordKeyframesFollowElement();
-      const scroll = this._assignTiming(cssAnimationTiming(definition));
-      const actions = this._core.statusRaw("animation_timing_set", this._animationId, this._timing.duration,
-        this._timing.delay, Number(this._timing.iterations), this._timing.endDelay, scroll ? 1 : 0,
-        this._surface.currentTime);
-      // The effects on the properties that other values depend on are
-      // registered again for the new keyframes as the track is declared.
-      if (this._replaceKeyframes(this._computeCanonicalKeyframes())) {
-        this._core.status("animation_dependency_clear", this._animationId);
-      }
-      const redeclare = (effect & ANIMATION_STYLE_EFFECT_REDECLARE) !== 0;
-      this._applyActions(actions | (redeclare ? ACTION.FRAME : 0));
-      if (redeclare) this._redeclareTrack();
+  // The frame surface applies the effects of the properties that computed
+  // resolution owns, records whether the keyframes follow the element,
+  // keeps the animation while it runs, and runs its tracks: the first
+  // handle is its; a change of time, rate or direction declares the
+  // tracks again there.
+  _setDependencyEffects() {}
+  _recordKeyframesFollowElement() {}
+  _leaveHost() {}
+  _rejoinHost() {}
+  _replaceEngineHandle() {
+    const row = this._engineDeclarationOptions.cssAnimationRow;
+    if (row !== undefined) {
+      this._engineDeclarationOptions = {};
+      this._engineHandle = this._surface._frameTransitions.animationTrackHandle(row.animation);
+      return;
     }
-    this._followPlayState(previousDefinition.paused, definition.paused);
+    this._engineHandle.declare(this._surface.currentTime);
   }
-  // animation-play-state going from `previousPaused` to `paused`
-  // (animation_style_play_state).
-  _followPlayState(previousPaused, paused) {
-    this._applyActions(this._core.statusRaw("animation_style_play_state", this._animationId,
-      previousPaused ? 1 : 0, paused ? 1 : 0, this._surface.currentTime));
+  _coreKeyframes() {
+    return this._surface._frameTransitions?.animationKeyframes(this._animationId) ?? [];
+  }
+  // The timing follows the animation-* properties of the element (CSS
+  // Animations 2 §2), which the frame surface keeps; an animation that
+  // left keeps the timing it had.
+  _effectTiming() {
+    const definition = this._surface._frameTransitions?.animationDefinition(this._animationId) ?? null;
+    if (definition !== null) {
+      const { duration, delay, iterations, direction, fill, composite } = definition.timing;
+      Object.assign(this._timing, { duration, delay, iterations, direction, fill, composite });
+      this._authoredDuration = duration;
+      this._authoredFill = fill;
+    }
+    return super._effectTiming();
+  }
+  _effectComposite() {
+    this._effectTiming();
+    return super._effectComposite();
+  }
+  // The keyframes with the canonical values of the frame surface.
+  get _canonicalKeyframes() {
+    return this._coreKeyframes().map(({ offset, easing, composite, values }) => {
+      const frame = { offset, easing: parseCSSEasing(easing) };
+      if (composite !== 0) frame.composite = KEYFRAME_COMPOSITES[composite - 1];
+      for (const { property, text } of values) {
+        const name = animationPropertyName(property);
+        frame[name] = animationValueFromText({ id: property, name }, text, this._element);
+      }
+      return frame;
+    });
   }
   // A CSS animation reports its keyframes with computed values
-  // (css-animations-2 section 4.1): the core's canonical values.
+  // (css-animations-2 section 4.1): the frame surface's canonical values.
   _reportedKeyframes() {
-    return this._canonicalKeyframes.map(({ offset, easing, composite = "auto", ...values }) => {
-      const frame = { offset, easing: easingText(easing), composite };
-      for (const [propertyName, value] of Object.entries(values)) {
-        frame[idlName(propertyName)] = String(value);
-      }
+    return this._coreKeyframes().map(({ offset, easing, composite, values }) => {
+      const frame = { offset, easing: easingText(easing), composite: composite === 0 ? "auto" : KEYFRAME_COMPOSITES[composite - 1] };
+      for (const { property, text } of values) frame[idlName(animationPropertyName(property))] = text;
       frame.computedOffset = offset;
       return frame;
     });
@@ -905,213 +927,50 @@ function idlName(propertyName) {
   return propertyName.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
 }
 
-// A CSS transition (css-transitions-2 §6.1): the Web Animations object over
-// the track the renderer declared for it. Its timing is the core's
-// animation record; its controls drive that same engine track. A record
-// without an engine handle is a transition that a read between frames
-// found a style change to start: it is pending, and its handle queues the
-// host's commands for the track that the next frame declares
-// (_adoptDeclaredTrack). Until that frame, a provisional track applies its
-// effect (_refreshProvisionalTrack).
+// A CSS transition (css-transitions-2 §6.1): the Web Animations object of a
+// transition of the render surface's frame surface
+// (frame-transitions.watpart), which created its animation record and
+// declares, controls and ends its engine track. `row` is the transition's
+// row of frame_transitions_list with its target, property name, start and
+// end values; `timing` its record's timing.
 export class CSSTransition extends Animation {
-  constructor(surface, target, propertyName, record, generation) {
-    const transitionTrack = {
-      propertyName,
-      easing: record.easing,
-      keyframes: [
-        { offset: 0, value: record.trackStartValue },
-        { offset: 1, value: record.endValue },
-      ],
-    };
-    super(surface, target, [], {
-      delay: record.delay,
-      direction: "normal",
-      duration: record.duration,
-      easing: record.easing,
-      endDelay: 0,
-      fill: "backwards",
-      iterationStart: 0,
-      iterations: 1,
-    }, record.engineHandle === undefined
-      ? { timelinePending: true, awaitingDeclaration: true, transitionTrack }
-      : { startTime: record.startTimeMilliseconds, adoptedEngineHandle: record.engineHandle, transitionTrack });
-    this._transitionProperty = propertyName;
-    this._transitionRecord = record;
-    this._transitionGeneration = generation;
-    this._trackAnimationId = record.animationId;
-    this._setDependencyEffects();
-    // The frame that declares a transition starts it.
+  constructor(surface, row, timing) {
+    super(surface, row.target, [], timing, { coreRecord: row.animation, transitionRow: row });
+    this._transitionProperty = row.propertyName;
+    this._transitionGeneration = row.generation;
+    this._transitionValues = [row.startValue, row.endValue];
+    // A declared transition has started; a pending one starts at the
+    // frame that declares it.
     if (!this._timelinePending) this._resolveReady(this);
-    if (this._awaitingDeclaration) this._refreshProvisionalTrack();
+    if (this._value(ANIMATION_VALUE_PLAY_STATE) === ANIMATION_PLAY_STATE_FINISHED) this._resolveFinished(this);
   }
-  // A pending transition holds at its current time, and its effect applies
-  // the value at that time (Web Animations 1, "The current time of an
-  // animation"): the start value, at current time 0. Until the frame that
-  // declares the transition's track, a provisional track at the
-  // transition's state applies that effect over the element's other
-  // tracks (DOMRenderSurface._setProvisionalTrack).
-  _refreshProvisionalTrack() {
-    const surface = this._surface;
-    surface._dropProvisionalTrack(this._animationId);
-    const state = this._value(ANIMATION_VALUE_PLAY_STATE);
-    if (!this._awaitingDeclaration || surface._rendering || state === 0) return;
-    const { transitionTrack } = this._engineDeclarationOptions;
-    const now = surface.currentTime;
-    const track = surface._declareProvisionalTransitionTrack(this._target, transitionTrack.propertyName,
-      transitionTrack.keyframes, this._provisionalTiming(), this._animationId);
-    if (track === null) return;
-    if (state === ANIMATION_PLAY_STATE_PAUSED) track.pause(now);
-    track.captureSamples(now);
-    surface._setProvisionalTrack(this._animationId, track);
-  }
-  // The provisional track of a pending transition of an element that no
-  // frame has rendered, on node `nodeIndex` of the synchronous layout
-  // (DOMRenderSurface._declareUnrenderedEffects); null when it applies no
-  // effect.
-  _declareProvisionalTrack(renderer, nodeIndex) {
-    const state = this._value(ANIMATION_VALUE_PLAY_STATE);
-    if (!this._awaitingDeclaration || state === 0) return null;
-    const { transitionTrack } = this._engineDeclarationOptions;
-    const track = renderer.declareTransitionTrack(nodeIndex, transitionTrack.propertyName, transitionTrack.keyframes,
-      this._provisionalTiming(), { animationId: this._animationId, preserveReplacedTracks: true });
-    if (state === ANIMATION_PLAY_STATE_PAUSED) track.pause(this._surface.currentTime);
-    return track;
-  }
-  _provisionalTiming() {
-    return {
-      duration: this._value(ANIMATION_VALUE_DURATION), delay: this._value(ANIMATION_VALUE_DELAY),
-      startTime: this._value(ANIMATION_VALUE_ENGINE_START_TIME), fill: "backwards",
-      easing: this._engineDeclarationOptions.transitionTrack.easing,
-      direction: this._value(ANIMATION_VALUE_REVERSED) ? "reverse" : "normal",
-    };
-  }
-  // The frame that starts a pending transition declared its track with this
-  // object's identity and timing (DOMRenderSurface._heldTransitionDeclaration).
-  // The transition runs on that track from now on, with the start value
-  // that the engine took and the duration that the declaration gave it (a
-  // reversal shortens it); the commands queued while it was pending reach
-  // the track.
-  _adoptDeclaredTrack(record, generation) {
-    const { transitionTrack } = this._engineDeclarationOptions;
-    transitionTrack.keyframes = [
-      { offset: 0, value: record.trackStartValue },
-      { offset: 1, value: record.endValue },
-    ];
-    this._engineDeclarationOptions = { transitionTrack };
-    this._transitionRecord = record;
-    this._transitionGeneration = generation;
-    this._trackAnimationId = record.animationId;
-    // The core holds the iteration duration; the duration field is it over
-    // the rate.
-    if (record.duration !== this._value(ANIMATION_VALUE_DURATION)) {
-      this._core.statusRaw("animation_control", this._animationId, ANIMATION_CONTROL_ITERATION_DURATION,
-        record.duration * (Math.abs(this._value(ANIMATION_VALUE_PLAYBACK_RATE)) || 1), this._surface.currentTime);
-    }
-    const binding = this._declarationBinding;
-    this._declarationBinding = null;
-    this._engineHandle = record.engineHandle;
-    binding.bind(null, 0);
-    this._setDependencyEffects();
-  }
-  // A transition of a property that other values depend on (font-size)
-  // applies in the core's computed resolution, in the transition origin:
-  // after every animation and over important declarations. Its engine
-  // track holds the timing and sends the events.
-  _setDependencyEffects() {
-    // The base constructor declares before this transition holds its record.
-    if (this._transitionRecord === undefined) return;
-    const property = animationProperty(this._transitionProperty);
-    if (property === null || !isAnimationDependency(property.id)) return;
-    // The renderer starts no transition of such a property on a ::before
-    // or ::after (scene-renderer.js planNodeTransitions).
-    if (this._pseudoElement) {
-      throw new Error(`A ${this._transitionProperty} transition of ${this._pseudoElement} reached computed resolution, which applies it to the element`);
-    }
-    const record = this._transitionRecord;
-    setAnimationDependency({
-      animationId: this._animationId, element: this._element, property, order: 3 * 2 ** 32 + this._sequence,
-      now: this._surface.currentTime, timing: this._timing, transition: true,
-      frames: [
-        { offset: 0, easing: "linear", composite: "auto", value: record.trackStartValue.values[0] },
-        { offset: 1, easing: "linear", composite: "auto", value: record.endValue.values[0] },
-      ],
-    });
-  }
+  // The frame surface applies a transition of a property that computed
+  // resolution owns (font-size) itself.
+  _setDependencyEffects() {}
   // A transition's keyframes are its start and end values; its timing
   // function is the effect's easing.
   _reportedKeyframes() {
-    const record = this._transitionRecord;
-    return [record.trackStartValue, record.endValue].map((value, index) => ({
+    return this._transitionValues.map((value, index) => ({
       offset: index, easing: "linear", composite: "auto",
       [idlName(this._transitionProperty)]: String(value),
       computedOffset: index,
     }));
   }
   _timelineValue() { return "auto"; }
-  // Whether the transition's track still moves on the clock: running at a
-  // nonzero rate, or finished and awaiting the tick that ends its track.
-  _trackAdvances() { return this._needsFrame() || this._value(ANIMATION_VALUE_PLAY_STATE) === ANIMATION_PLAY_STATE_FINISHED; }
-  _ownsEngineAnimationId(animationId) {
-    return animationId === this._animationId || animationId === this._trackAnimationId;
-  }
-  // The renderer's own track serves the first declaration; a change of
-  // time, rate or direction declares the transition's track again. Until
-  // the frame declares a pending transition's track, a deferred binding
-  // queues the commands for it.
+  // The frame surface runs the track: the first handle is its; a change of
+  // time, rate or direction declares the track again there.
   _replaceEngineHandle() {
-    this._setDependencyEffects();
-    const { adoptedEngineHandle, awaitingDeclaration, transitionTrack } = this._engineDeclarationOptions;
-    if (awaitingDeclaration) {
-      this._declarationBinding = deferAnimationBinding(() => this._transitionRecord.engineHandle);
-      this._engineHandle = this._declarationBinding.handle;
+    const row = this._engineDeclarationOptions.transitionRow;
+    if (row !== undefined) {
+      this._engineDeclarationOptions = {};
+      this._engineHandle = this._surface._frameTransitions.trackHandle(row.animation);
       return;
     }
-    if (adoptedEngineHandle) {
-      this._engineDeclarationOptions = { transitionTrack };
-      this._engineHandle = adoptedEngineHandle;
-      return;
-    }
-    this._engineHandle = this._surface._declareTransitionTrack(
-      this._target, transitionTrack.propertyName, transitionTrack.keyframes, {
-        duration: this._value(ANIMATION_VALUE_DURATION), delay: this._value(ANIMATION_VALUE_DELAY),
-        startTime: this._value(ANIMATION_VALUE_ENGINE_START_TIME),
-        easing: transitionTrack.easing, direction: this._value(ANIMATION_VALUE_REVERSED) ? "reverse" : "normal",
-      }, { animationId: this._animationId, trackGeneration: this._value(ANIMATION_VALUE_TRACK_GENERATION) },
-    );
+    this._engineHandle.declare(this._surface.currentTime);
   }
-  // A pending transition is in the surface's pending transitions, not in
-  // its registry, until the frame declares its track.
-  get _awaitingDeclaration() { return this._engineDeclarationOptions.awaitingDeclaration === true; }
-  _leaveHost() { this._surface._unregisterTransition(this); }
-  _rejoinHost() { if (!this._awaitingDeclaration) this._surface._registerTransitionAnimation(this); }
-  _applyActions(actions) {
-    const applied = super._applyActions(actions);
-    // The registry holds the timing the track runs: a running or paused
-    // transition is registered (play() after its end registers it again),
-    // at the start, duration and delay of its current track.
-    const state = this._value(ANIMATION_VALUE_PLAY_STATE);
-    if (!this._awaitingDeclaration && (state === ANIMATION_PLAY_STATE_RUNNING || state === ANIMATION_PLAY_STATE_PAUSED)) {
-      this._surface._registerTransitionAnimation(this);
-    }
-    const record = this._transitionRecord;
-    record.startTimeMilliseconds = this._value(ANIMATION_VALUE_ENGINE_START_TIME);
-    record.duration = this._value(ANIMATION_VALUE_DURATION);
-    record.delay = this._value(ANIMATION_VALUE_DELAY);
-    // A track declared, resumed or seeked now runs from the next tick.
-    if (actions & (ACTION.DECLARE | ACTION.RESUME | ACTION.SEEK)) record.trackAwaitsTick = true;
-    // A control call on a pending transition changes the effect of its
-    // provisional track.
-    if (this._awaitingDeclaration && (actions & (ACTION.CANCEL_SILENTLY | ACTION.DECLARE | ACTION.PAUSE | ACTION.RESUME |
-      ACTION.CANCEL_THROUGH_ENGINE | ACTION.SEEK))) this._refreshProvisionalTrack();
-    return applied;
-  }
-  // The engine replaced this transition's track before the registry saw
-  // its cancel: settle the record as cancelled without touching a track.
-  _settleReplaced() {
-    this._core.statusRaw("animation_control", this._animationId, ANIMATION_CONTROL_CANCEL, 0, this._surface.currentTime);
-    this._applyActions(this._core.statusRaw("animation_control", this._animationId, ANIMATION_CONTROL_CANCEL_GENERATION,
-      this._value(ANIMATION_VALUE_CONTROL_GENERATION), this._surface.currentTime));
-  }
+  // The frame surface keeps the transition while it runs.
+  _leaveHost() {}
+  _rejoinHost() {}
 }
 installCSSTransitionBindings({}, CSSTransition.prototype);
 // Each interface prototype's class string (Web IDL §3.7.3).
@@ -1120,9 +979,7 @@ for (const [name, Interface] of Object.entries({ Animation, CSSAnimation, CSSTra
 }
 
 export function createDOMAnimation(surface, element, keyframes, timing, engineDeclarationOptions = {}) {
-  return engineDeclarationOptions.diagnosticAnimationName == null
-    ? new Animation(surface, element, keyframes, timing, engineDeclarationOptions)
-    : new CSSAnimation(surface, element, keyframes, timing, engineDeclarationOptions);
+  return new Animation(surface, element, keyframes, timing, engineDeclarationOptions);
 }
 
 function compositeClass(animation) {
@@ -1142,8 +999,7 @@ function sortInCompositeOrder(animations) {
     view.setBigUint64(row + ORDER.ELEMENT, BigInt(animation._element._coreHandle ?? 0n), true);
     view.setUint32(row + ORDER.PSEUDO, PSEUDO_ELEMENT_NAMES.indexOf(animation._pseudoElement), true);
     view.setUint32(row + ORDER.CLASS, compositeClass(animation), true);
-    view.setInt32(row + ORDER.NAME_POSITION, animation._surface._cssAnimations?.get(animation._element)
-      ?.findIndex((record) => record.animation === animation) ?? -1, true);
+    view.setInt32(row + ORDER.NAME_POSITION, animation._cssListIndex ?? -1, true);
     view.setFloat64(row + ORDER.SEQUENCE, Number(animation._sequence), true);
     view.setFloat64(row + ORDER.GENERATION, Number(animation._transitionGeneration), true);
     view.setUint32(row + ORDER.PROPERTY_POINTER, properties[index][0], true);
@@ -1229,7 +1085,7 @@ export function documentAnimations(document) {
   const candidates = [];
   for (const surface of document._liveRenderSurfaces ?? []) {
     if (surface._shutdown || surface._root._renderSurface !== surface) continue;
-    surface._startStyleChangeAnimations();
+    surface._applyStyleChange();
     candidates.push(...surface._animationCandidates());
   }
   const pending = pendingAnimationTimelines.get(document);
@@ -1291,7 +1147,7 @@ class PendingAnimationTimeline {
   }
   // No style update runs on a timeline without a renderer: the surface
   // that adopts the element brings its CSS animations up to date.
-  _startStyleChangeAnimations() {}
+  _applyStyleChange() {}
   // A timeline without a renderer has no frame to send events in: an
   // animation's finish and cancel events wait on it for the surface that
   // adopts its element (DOMRenderSurface._adoptPendingAnimations).
@@ -1322,7 +1178,6 @@ class PendingAnimationTimeline {
   // Without a renderer, an animation's effect has no track to declare yet,
   // nor a provisional one.
   _declareAnimation() { return deferAnimationBinding(declareWithoutRenderer).handle; }
-  _declareProvisionalTransitionTrack() { return null; }
   _dropProvisionalTrack() {}
   _takeAnimationsFor(element) {
     const taken = this._animationsByElement.get(element);

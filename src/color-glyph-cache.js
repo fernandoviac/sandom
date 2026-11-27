@@ -1,8 +1,7 @@
 // Native color-glyph layouts, publication and render jobs. The host retains
 // opaque contexts and textures and executes each requested page job.
-import { createRenderContext, render } from './rasterize.js';
-import { createWebgl2ColorGlyphCachePage } from './rasterize-webgl2.js';
-import { releaseRasterPlan } from './raster-plan.js';
+import { createRenderContext, createWebgl2ColorGlyphCachePage, render } from './rasterize.js';
+import { rasterPlanFailure, releaseRasterPlan } from './raster-plan.js';
 import { createGpuBinding } from './gpu-binding.js';
 import { layoutConstant } from './wasm/layout-table.js';
 
@@ -99,7 +98,7 @@ export function createColorGlyphCache({ engine, graphicsStateOwner, pathAtlas,
       let plan;
       try { plan = native.gpu_color_plan(handle); }
       finally { restorePathRasterAtlas(); }
-      if (!plan) throw new Error(`Native color glyph page ${pageNumber} rejected ${length} command bytes`);
+      if (!plan) throw rasterPlanFailure(native, `color glyph cache page ${pageNumber} of ${length} command bytes`);
       try {
         await render(state.scratch, {
           background: TRANSPARENT, images: new Map(), scrollTable: new Float32Array(0),

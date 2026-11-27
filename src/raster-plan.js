@@ -74,6 +74,66 @@ export function clipUniformFloats(clipState) {
 }
 export { MAX_SHADER_CLIP_ENTRIES };
 
+// The rules of raster_plan_failure (core/engine/raster-plan.watpart
+// RASTER_PLAN_FAILURE_*), by code: what broke, and what to change.
+const RASTER_PLAN_FAILURES = Object.freeze([
+  null,
+  ["an unknown command, or a command that the end of the stream cuts (value: the opcode, limit: the bytes left)",
+    "write whole commands of the opcodes of the frame streams"],
+  ["more clip entries in one push clip than the limit", "split the clip state over nested clips"],
+  ["a command that breaks the order of the commands (value: the opcode, limit: the opening opcode it needs, or the command before it)",
+    "nest the clips on the clip stack and the other opening and closing commands on the group stack, and write a mask sequence as push mask, its layers, then a push group with MASK"],
+  ["a text glyph span outside the glyph stream (value: the glyph offset, limit: the glyph stream bytes)",
+    "write the glyph entries of each text command into the glyph stream"],
+  ["a scroll reference outside the scroll table (value: the reference, limit: the scroll entries)",
+    "give each scroll reference an entry of the scroll table"],
+  ["a gradient stop span outside the gradient stops (value: the stop offset, limit: the stop bytes)",
+    "write the stops of each gradient into the gradient stop stream"],
+  ["a color hint at the first or the last stop, or after another hint (value: the stop index, limit: the stop count)",
+    "put a color stop on each side of each hint"],
+  ["a font index at or above the limit", "number the fonts below the limit"],
+  ["a variation key at or above the limit", "number the variation keys below the limit"],
+  ["a text command with units per em 0", "write the unitsPerEm of the font"],
+  ["a glyph without a row in the resource requests (value: the glyph ID, limit: its weight)",
+    "write a glyph row for each glyph of each text command"],
+  ["a path without a row in the resource requests, or without a path atlas (value: the path index)",
+    "write a path row for each path of each SVG path command and path-mask clip entry"],
+  ["a clip entry affine that has no inverse (value: the entry index)", "write an invertible affine"],
+  ["an image index that its GLYPH_BITMAP flag does not match, or a cache page index (value: the index, limit: the first index of the rule)",
+    "set GLYPH_BITMAP exactly on the color glyph indices"],
+  ["a filter segment kind outside 1 to 3", "write matrix, blur or drop shadow segments"],
+  ["a mask layer mode above 2 or composite above 3", "write the mask modes and composites of CSS Masking"],
+  ["a gradient interpolation space above the limit", "write the interpolation spaces 0 to 14"],
+  ["more plan bytes than a plan holds (value: the bytes the frame needs, in KiB, limit: the KiB the plan holds)",
+    "split the frame into less paint"],
+  ["an allocation of the plan that failed (value: the bytes)", "free memory or paint less"],
+  ["a push group composite operator above the limit", "write the composite operators 0 to 13"],
+  ["scrollbar rows outside memory (value: the row count)", "give the rows that lie in the core's memory"],
+]);
+
+// The failure of the last raster_plan_prepare or raster_plan_rescroll of
+// renderer core `exports` (raster_plan_failure), as an Error that names
+// the rule, the command, the value, the limit and the remedy. `operation`
+// names the work that prepared the plan.
+export function rasterPlanFailure(exports, operation) {
+  const code = exports.raster_plan_failure();
+  const offset = exports.raster_plan_failure_offset() >>> 0;
+  const value = exports.raster_plan_failure_value() >>> 0;
+  const limit = exports.raster_plan_failure_limit() >>> 0;
+  const rule = RASTER_PLAN_FAILURES[code];
+  if (rule === undefined || rule === null) {
+    return new Error(`${operation}: raster_plan_prepare rejected the frame with failure code ${code} at command byte ${offset}`);
+  }
+  const error = new Error(
+    `${operation}: raster_plan_prepare rejected the frame: ${rule[0]}, at command byte ${offset}: value ${value}, limit ${limit}. Remedy: ${rule[1]}.`,
+  );
+  error.code = code;
+  error.offset = offset;
+  error.value = value;
+  error.limit = limit;
+  return error;
+}
+
 // Opens the raster plan at address `plan` in the memory of `module`: the
 // renderer core exports that built it, or an object that holds them as
 // `exports` beside its `memory`.

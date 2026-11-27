@@ -573,6 +573,9 @@ export function createGpuBinding(core, device, effects = {}) {
       notifyReadbacks();
     },
     get closed() { return closed; },
+    // Whether GPU work of this binding is still in flight: close() throws
+    // then, and destroy() waits for it.
+    get busy() { return pending.size > 0; },
     readback(slot, operation) {
       if (closed) throw new Error('GPU binding is closed');
       if (readbacks.has(slot)) throw new Error(`GPU readback slot ${slot} already has a completion receiver`);

@@ -1,0 +1,543 @@
+  ;; Paint pools for the engine record writer: a box's background-image
+  ;; gradient layers, their color stops, and its box shadows, as pool
+  ;; blocks after the record (see $engineBlockBegin). Entry layouts follow
+  ;; src/wasm/layout.js (BG_LAYER_*, GRAD_DESC_*, GRADIENT_STOP_*,
+  ;; SHADOW_*); span offsets are relative to their block, and a layer's
+  ;; stop offset is relative to the stop block, which precedes the layers.
+  ;;
+  ;; Layers write bottom to top (the last CSS layer first), as the engine
+  ;; walks its pool forward while painting. Each layer's size, position,
+  ;; repeat, attachment, origin and clip come from the background layer
+  ;; longhands ($backgroundWriteLayerGeometry, background-layers.watpart).
+  ;; Four f64 color components at $pointer as four f32 at $target, the
+  ;; color channels at most $engineColorLimit (dynamic-range-limit,
+  ;; $engineDynamicRangeLimit).
+  (func $paintStoreColor (param $target i32) (param $pointer i32)
+    (f32.store (local.get $target) (f32.demote_f64 (f64.min (global.get $engineColorLimit) (f64.load (local.get $pointer)))))
+    (f32.store offset=4 (local.get $target) (f32.demote_f64 (f64.min (global.get $engineColorLimit) (f64.load offset=8 (local.get $pointer)))))
+    (f32.store offset=8 (local.get $target) (f32.demote_f64 (f64.min (global.get $engineColorLimit) (f64.load offset=16 (local.get $pointer)))))
+    (f32.store offset=12 (local.get $target) (f32.demote_f64 (f64.load offset=24 (local.get $pointer)))))
+
+  ;; The interpolation byte of a gradient's `in` clause: the engine's space
+  ;; index in the low bits, hue method in bits 4-5. Returns -1 for an
+  ;; unknown name.
+  (func $paintInterpolation (param $pointer i32) (param $length i32) (result i32)
+    (local $end i32)
+    (local $space i32)
+    (local $hue i32)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (local.set $space (call $paintInterpolationSpace (call $fieldInterpolationSpace (local.get $pointer) (local.get $length))))
+    (if (i32.lt_s (local.get $space) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $pointer (call $computedTrimStart (global.get $fieldInterpolationSpaceEnd) (local.get $end)))
+    (if (i32.ge_u (local.get $pointer) (local.get $end)) (then (return (local.get $space))))
+    (local.set $hue (call $fieldMatchIndex (i32.const 0x03607990) (i32.const 4) (local.get $pointer)
+      (i32.sub (call $fieldInterpolationWordEnd (local.get $pointer) (local.get $end)) (local.get $pointer)) (i32.const 1)))
+    (if (i32.lt_s (local.get $hue) (i32.const 0)) (then (return (i32.const -1))))
+    (i32.or (local.get $space) (i32.shl (local.get $hue) (i32.const 4))))
+
+  ;; The engine's interpolation space (raster-plan.watpart, gradient.wgsl:
+  ;; 0 srgb, 1 srgb-linear, 2 lab, 3 oklab, 4 xyz-d65, 5 hsl, 6 hwb, 7 lch, 8 oklch,
+  ;; 9 display-p3, 10 display-p3-linear, 11 a98-rgb, 12 prophoto-rgb,
+  ;; 13 rec2020, 14 xyz-d50) of an index in the <color-space> list of
+  ;; field-lists.watpart, or -1. xyz is xyz-d65 (CSS Color 4 §10.8).
+  (data (i32.const 0x03607940) "\00\01\09\0a\0b\0c\0d\02\03\04\0e\04\05\06\07\08")
+  (func $paintInterpolationSpace (param $listIndex i32) (result i32)
+    (if (result i32) (i32.lt_s (local.get $listIndex) (i32.const 0))
+      (then (i32.const -1))
+      (else (i32.load8_u (i32.add (i32.const 0x03607940) (local.get $listIndex))))))
+
+  ;; A gradient descriptor (GRAD_DESC_* at $descriptor) and its stops
+  ;; (appended at $stops, count returned through the descriptor) from a
+  ;; store list item; returns the stop byte length, or -1.
+  (func $paintGradient (param $store i32) (param $item i32) (param $kindOffset i32) (param $descriptor i32) (param $stops i32) (param $stopBase i32) (result i32)
+    (local $arena i32)
+    (local $slot i32)
+    (local $flags i32)
+    (local $kind i32)
+    (local $index i32)
+    (local $count i32)
+    (local $stop i32)
+    (local $entry i32)
+    (local $interpolation i32)
+    (local $sizeKind i32)
+    (local $percent i32)
+    (local.set $arena (call $storeArena (local.get $store)))
+    (if (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 1))) (then (return (i32.const -1))))
+    (local.set $slot (i32.add (local.get $item) (i32.const 4)))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 11)) (then (return (i32.const -1))))
+    (local.set $flags (i32.trunc_f64_s (f64.load offset=16 (local.get $slot))))
+    (local.set $kind (i32.and (i32.shr_u (local.get $flags) (i32.const 1)) (i32.const 3)))
+    ;; Kind byte: 1 linear, 2 radial, 3 conic, 8 the OKLCH plane
+    ;; ($fieldResolveOklchPlane); bit 7 repeating.
+    (i32.store8 (local.get $kindOffset) (i32.or
+      (select (global.get $ENGINE_BG_KIND_OKLCH_PLANE) (i32.add (local.get $kind) (i32.const 1))
+        (i32.eq (local.get $kind) (global.get $FIELD_GRADIENT_OKLCH_PLANE)))
+      (i32.shl (i32.and (local.get $flags) (i32.const 1)) (i32.const 7))))
+    ;; The plane's geometry: its hue in degrees, its mode and its chroma.
+    (if (i32.eq (local.get $kind) (global.get $FIELD_GRADIENT_OKLCH_PLANE))
+      (then
+        (f32.store (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_GEOMETRY))
+          (f32.demote_f64 (f64.load offset=8 (local.get $slot))))
+        (f32.store (i32.add (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_GEOMETRY)) (i32.const 4))
+          (f32.demote_f64 (f64.load offset=24 (local.get $slot))))
+        (f32.store (i32.add (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_GEOMETRY)) (i32.const 8))
+          (f32.demote_f64 (f64.load offset=32 (local.get $slot))))))
+    (local.set $count (i32.load offset=136 (local.get $item)))
+    (if (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 4))) (then (local.set $count (i32.const 0))))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const -1))))
+    (if (i32.gt_u (local.get $count) (i32.const 255)) (then (return (i32.const -1))))
+    (i32.store8 (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_STOP_COUNT)) (local.get $count))
+    (i32.store (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_STOP_OFFSET)) (i32.sub (local.get $stops) (local.get $stopBase)))
+    (if (i32.eqz (local.get $kind))
+      (then
+        (f32.store (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_GEOMETRY))
+          (f32.demote_f64 (f64.div (f64.mul (f64.load offset=8 (local.get $slot)) (f64.const 3.141592653589793)) (f64.const 180))))
+        ;; A corner direction resolves against the painted box: geometry[1]
+        ;; is 0 for an angle, else 1 plus 1 for a right corner plus 2 for a
+        ;; bottom corner.
+        (if (i32.and (local.get $flags) (i32.const 128))
+          (then
+            (f32.store (i32.add (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_GEOMETRY)) (i32.const 4))
+              (f32.convert_i32_u
+                (i32.add (i32.const 1)
+                  (i32.add (i32.shr_u (i32.and (local.get $flags) (i32.const 256)) (i32.const 8))
+                    (i32.shr_u (i32.and (local.get $flags) (i32.const 512)) (i32.const 8))))))))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then (f32.store (i32.add (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_GEOMETRY)) (i32.const 8))
+        (f32.demote_f64 (f64.div (f64.mul (f64.load offset=8 (local.get $slot)) (f64.const 3.141592653589793)) (f64.const 180))))))
+    (if (i32.and (i32.ne (local.get $kind) (i32.const 0)) (i32.ne (local.get $kind) (global.get $FIELD_GRADIENT_OKLCH_PLANE)))
+      (then
+        ;; Center flags (field-lists.watpart, $fieldGradientPosition): 16 x
+        ;; and 32 y in pixels, 1024 and 2048 those pixels from the far edge.
+        (i32.store8 (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_CENTER_X_TAG))
+          (i32.or (select (global.get $ENGINE_SIZE_TAG_LENGTH) (global.get $ENGINE_SIZE_TAG_PERCENT) (i32.and (local.get $flags) (i32.const 16)))
+            (select (global.get $ENGINE_BG_LAYER_POSITION_TAG_FROM_END) (i32.const 0) (i32.and (local.get $flags) (i32.const 1024)))))
+        (i32.store8 (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_CENTER_Y_TAG))
+          (i32.or (select (global.get $ENGINE_SIZE_TAG_LENGTH) (global.get $ENGINE_SIZE_TAG_PERCENT) (i32.and (local.get $flags) (i32.const 32)))
+            (select (global.get $ENGINE_BG_LAYER_POSITION_TAG_FROM_END) (i32.const 0) (i32.and (local.get $flags) (i32.const 2048)))))
+        (f32.store (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_CENTER_X))
+          (f32.demote_f64 (select (call $engineZoomed (f64.load offset=24 (local.get $slot))) (f64.load offset=24 (local.get $slot))
+            (i32.ne (i32.and (local.get $flags) (i32.const 16)) (i32.const 0)))))
+        (f32.store (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_CENTER_Y))
+          (f32.demote_f64 (select (call $engineZoomed (f64.load offset=32 (local.get $slot))) (f64.load offset=32 (local.get $slot))
+            (i32.ne (i32.and (local.get $flags) (i32.const 32)) (i32.const 0)))))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (i32.store8 (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_RADIAL_SHAPE))
+          (select (global.get $ENGINE_RADIAL_SHAPE_CIRCLE) (global.get $ENGINE_RADIAL_SHAPE_ELLIPSE) (i32.and (local.get $flags) (i32.const 8))))
+        (local.set $sizeKind (global.get $ENGINE_RADIAL_SIZE_FARTHEST_CORNER))
+        (if (i32.and (i32.load (local.get $item)) (i32.const 2))
+          (then
+            (local.set $entry (i32.add (local.get $item) (i32.const 68)))
+            ;; Store size kinds: 0 closest-side, 1 closest-corner, 2
+            ;; farthest-side, 3 farthest-corner, 4 explicit.
+            (local.set $sizeKind (i32.load8_u (i32.add (i32.const 0x036079c0) (i32.trunc_f64_s (f64.load offset=8 (local.get $entry))))))
+            ;; A percentage radius stays a percentage; the paint resolves
+            ;; it against the gradient box.
+            (if (i32.eq (local.get $sizeKind) (global.get $ENGINE_RADIAL_SIZE_EXPLICIT))
+              (then
+                (local.set $percent (i32.trunc_f64_u (f64.load offset=32 (local.get $entry))))
+                (f32.store (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_EXPLICIT_RX))
+                  (f32.demote_f64 (select (f64.load offset=16 (local.get $entry)) (call $engineZoomed (f64.load offset=16 (local.get $entry)))
+                    (i32.and (local.get $percent) (i32.const 1)))))
+                (f32.store (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_EXPLICIT_RY))
+                  (f32.demote_f64 (select (f64.load offset=24 (local.get $entry)) (call $engineZoomed (f64.load offset=24 (local.get $entry)))
+                    (i32.and (local.get $percent) (i32.const 2)))))
+                (local.set $sizeKind (i32.or (local.get $sizeKind)
+                  (i32.or
+                    (select (global.get $ENGINE_RADIAL_SIZE_RX_PERCENT) (i32.const 0) (i32.and (local.get $percent) (i32.const 1)))
+                    (select (global.get $ENGINE_RADIAL_SIZE_RY_PERCENT) (i32.const 0) (i32.and (local.get $percent) (i32.const 2))))))))))
+        (i32.store8 (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_RADIAL_SIZE)) (local.get $sizeKind))))
+    (local.set $interpolation (call $paintInterpolation (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))) (i32.load offset=56 (local.get $slot))))
+    (if (i32.lt_s (local.get $interpolation) (i32.const 0)) (then (return (i32.const -1))))
+    ;; The plane shades in linear sRGB (rect.wgsl, sampleOklchPlane).
+    (i32.store8 (i32.add (local.get $descriptor) (global.get $ENGINE_GRAD_DESC_OFFSET_INTERPOLATION))
+      (select (i32.const 1) (local.get $interpolation) (i32.eq (local.get $kind) (global.get $FIELD_GRADIENT_OKLCH_PLANE))))
+    (local.set $index (i32.const 0))
+    (block $done
+      (loop $each
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $stop (i32.add (local.get $arena) (i32.add (i32.load offset=132 (local.get $item)) (i32.mul (local.get $index) (i32.const 64)))))
+        (if (i32.ne (i32.load offset=4 (local.get $stop)) (i32.const 20)) (then (return (i32.const -1))))
+        (local.set $entry (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))))
+        (memory.fill (local.get $entry) (i32.const 0) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))
+        ;; The position stays unresolved (NaN when unpositioned); the raster
+        ;; plan resolves the length against the gradient line of the tile.
+        ;; The length is at the zoom of the record.
+        (f32.store (i32.add (local.get $entry) (global.get $ENGINE_GRADIENT_STOP_OFFSET_POSITION)) (f32.demote_f64 (f64.load offset=8 (local.get $stop))))
+        (f32.store (i32.add (local.get $entry) (global.get $ENGINE_GRADIENT_STOP_OFFSET_LENGTH)) (f32.demote_f64 (call $engineZoomed (f64.load offset=16 (local.get $stop)))))
+        (call $paintStoreColor (i32.add (local.get $entry) (global.get $ENGINE_GRADIENT_STOP_OFFSET_COLOR)) (i32.add (local.get $arena) (i32.load offset=52 (local.get $stop))))
+        ;; A colour hint (slot flag bit 3) is bit 4 of the stop's flags word.
+        (if (i32.and (i32.trunc_f64_u (f64.load offset=24 (local.get $stop))) (i32.const 8))
+          (then (i32.store (i32.add (local.get $entry) (global.get $ENGINE_GRADIENT_STOP_OFFSET_MISSING)) (i32.const 16))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $each)))
+    (i32.mul (local.get $count) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)))
+
+  ;; Set while the record writer writes an SVG text element's record.
+  (global $engineSvgTextRecord (mut i32) (i32.const 0))
+  ;; CSS image layers in background or mask pools, with their gradient stops.
+  (func $paintWriteImageLayers (param $store i32) (param $mask i32) (result i32)
+    (local $entry i32)
+    (local $count i32)
+    (local $index i32)
+    (local $item i32)
+    (local $stops i32)
+    (local $stopBytes i32)
+    (local $layers i32)
+    (local $layer i32)
+    (local $written i32)
+    (local $stopCursor i32)
+    (local $image i32)
+    (local $stopOffset i32)
+    ;; CSS backgrounds do not paint on an SVG shape or SVG text, whose one
+    ;; background layer is its gradient stroke ($directPaintSvg,
+    ;; svgStrokeGradient; $svgPaintCaptureRow).
+    ;; print-color-adjust: economy drops them in print (CSS Color Adjust 1
+    ;; §4, $enginePrintEconomy).
+    (if (i32.and (i32.eqz (local.get $mask))
+          (i32.or (call $enginePrintEconomy)
+            (i32.or (global.get $engineSvgTextRecord)
+              (i32.eq (i32.load8_u (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY)))
+                (global.get $ENGINE_DISPLAY_SVG_SHAPE)))))
+      (then (return (i32.const 1))))
+    (local.set $entry (if (result i32) (local.get $mask)
+      (then (call $storeFind (local.get $store) (call $imagePropertyName (i32.const 5)) (i32.const 9)))
+      (else (call $storeFind (local.get $store) (i32.const 0x03602da0) (i32.const 16)))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 1))))
+    ;; In forced colors mode background-image computes to none unless it
+    ;; contains a url() (CSS Color Adjust 1 §3.1).
+    (if (i32.and (i32.and (i32.eqz (local.get $mask)) (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 3)))
+          (i32.eq (call $engineForcedAdjust) (i32.const 1)))
+      (then
+        (local.set $index (i32.const 0))
+        (block $url
+          (loop $layers
+            (br_if $url (call $paintImageLayerSlot (local.get $store) (local.get $entry) (local.get $index)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br_if $layers (i32.lt_u (local.get $index) (i32.load offset=28 (local.get $entry))))
+            (return (i32.const 1))))
+        (local.set $index (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (then (return (i32.const 1))))
+    (local.set $count (if (result i32) (local.get $mask)
+      (then (call $imageResourceCount (local.get $store) (global.get $IMAGE_RESOURCE_MASK)))
+      (else (i32.load offset=28 (local.get $entry)))))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 1))))
+    (if (i32.gt_u (local.get $count) (i32.const 255)) (then (return (call $gridFail (i32.const 0x036079d0) (i32.const 34)))))
+    ;; Stops first: each layer's descriptor points into this block.
+    (local.set $stopOffset (call $enginePoolBytes (i32.const 3)))
+    (local.set $stops (call $engineBlockBegin (i32.const 3)))
+    (local.set $index (local.get $count))
+    (block $counted
+      (loop $each
+        (br_if $counted (i32.eqz (local.get $index)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))))
+        (if (i32.and (i32.load (local.get $item)) (i32.const 4))
+          (then (local.set $stopBytes (i32.add (local.get $stopBytes) (i32.mul (i32.load offset=136 (local.get $item)) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))))))
+        (br $each)))
+    (if (i32.eqz (call $engineBlockReserve (local.get $stops) (local.get $stopBytes))) (then (return (i32.const 0))))
+    (call $engineBlockEnd (local.get $stops) (local.get $stopBytes))
+    (local.set $layers (call $engineBlockBegin (select (i32.const 8) (i32.const 2) (local.get $mask))))
+    (if (i32.eqz (call $engineBlockReserve (local.get $layers) (i32.mul (local.get $count) (global.get $ENGINE_BG_LAYER_ENTRY_SIZE)))) (then (return (i32.const 0))))
+    (call $engineStoreU8 (select (global.get $ENGINE_LAYOUT_NODE_OFFSET_MASK_LAYER_COUNT) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_LAYER_COUNT) (local.get $mask)) (local.get $count))
+    (call $engineStoreI32 (select (global.get $ENGINE_LAYOUT_NODE_OFFSET_MASK_LAYERS_OFFSET) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_LAYERS_OFFSET) (local.get $mask)) (i32.const 0))
+    (local.set $index (local.get $count))
+    (local.set $layer (local.get $layers))
+    (local.set $stopCursor (local.get $stops))
+    (block $done
+      (loop $each
+        (br_if $done (i32.eqz (local.get $index)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))))
+        (memory.fill (local.get $layer) (i32.const 0) (global.get $ENGINE_BG_LAYER_ENTRY_SIZE))
+        (i32.store16 (i32.add (local.get $layer) (global.get $ENGINE_BG_LAYER_OFFSET_IMAGE_INDEX)) (i32.const 0xffff))
+        ;; An image or `none` layer (value kind 21) has no gradient; the
+        ;; host answers its image index.
+        (local.set $image (i32.and (i32.eq (i32.load offset=4 (i32.add (local.get $item) (i32.const 4))) (i32.const 21))
+          (i32.and (i32.load (local.get $item)) (i32.const 1))))
+        (call $backgroundWriteLayerGeometry (local.get $store) (local.get $layer) (local.get $index) (i32.eqz (local.get $image)) (local.get $mask))
+        (local.set $written (i32.const 0))
+        (if (i32.eqz (local.get $image))
+          (then
+            (local.set $written (call $paintGradient (local.get $store) (local.get $item)
+              (i32.add (local.get $layer) (global.get $ENGINE_BG_LAYER_OFFSET_GRADIENT_KIND))
+              (i32.add (local.get $layer) (global.get $ENGINE_BG_LAYER_OFFSET_GRADIENT))
+              (local.get $stopCursor) (i32.sub (local.get $stops) (local.get $stopOffset))))))
+        (if (i32.lt_s (local.get $written) (i32.const 0)) (then (return (call $gridFail (i32.const 0x036079d0) (i32.const 34)))))
+        (local.set $stopCursor (i32.add (local.get $stopCursor) (local.get $written)))
+        (local.set $layer (i32.add (local.get $layer) (global.get $ENGINE_BG_LAYER_ENTRY_SIZE)))
+        (br $each)))
+    (call $engineBlockEnd (local.get $layers) (i32.mul (local.get $count) (global.get $ENGINE_BG_LAYER_ENTRY_SIZE)))
+    (i32.const 1))
+
+  ;; The url() slot of background layer $index in $store, or 0 for a
+  ;; gradient, none, or absent layer.
+  (func $paintImageLayerSlot (param $store i32) (param $entry i32) (param $index i32) (result i32)
+    (local $item i32)
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $entry))) (then (return (i32.const 0))))
+    (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))))
+    (if (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 1))) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (i32.add (local.get $item) (i32.const 4))) (i32.const 21)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=60 (local.get $item))) (then (return (i32.const 0))))
+    (i32.add (local.get $item) (i32.const 4)))
+
+
+  ;; The box shadows and the text shadows of $store as one shadow block:
+  ;; the box shadows first, then the text shadows (the inherited
+  ;; textShadowList list, text-paint-fields.watpart); the record's two
+  ;; spans.
+  ;; One block keeps both spans relative to the row's one pool cursor.
+  (func $paintWriteShadows (param $store i32) (result i32)
+    (local $boxes i32) (local $texts i32) (local $block i32)
+    (local.set $boxes (call $paintShadowList (local.get $store) (i32.const 0x03606dc0) (i32.const 10)))
+    (local.set $texts (call $paintShadowList (local.get $store) (i32.const 0x036c8800) (i32.const 14)))
+    (if (i32.eqz (i32.or (local.get $boxes) (local.get $texts))) (then (return (i32.const 1))))
+    ;; box-shadow and text-shadow compute to none in forced colors mode
+    ;; (CSS Color Adjust 1 §3.1).
+    (if (i32.eq (call $engineForcedAdjust) (i32.const 1)) (then (return (i32.const 1))))
+    (if (i32.or (i32.gt_u (call $paintShadowCount (local.get $boxes)) (i32.const 255))
+          (i32.gt_u (call $paintShadowCount (local.get $texts)) (i32.const 255)))
+      (then (return (call $gridFail (i32.const 0x036079d0) (i32.const 34)))))
+    (local.set $block (call $engineBlockBegin (i32.const 4)))
+    (if (i32.eqz (call $engineBlockReserve (local.get $block)
+          (i32.mul (i32.add (call $paintShadowCount (local.get $boxes)) (call $paintShadowCount (local.get $texts))) (global.get $ENGINE_SHADOW_ENTRY_SIZE))))
+      (then (return (i32.const 0))))
+    (if (local.get $boxes)
+      (then
+        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SHADOW_COUNT) (call $paintShadowCount (local.get $boxes)))
+        (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SHADOW_OFFSET) (i32.const 0))
+        (if (i32.eqz (call $paintShadowEntries (local.get $store) (local.get $boxes) (local.get $block))) (then (return (i32.const 0))))))
+    (if (local.get $texts)
+      (then
+        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_SHADOW_COUNT) (call $paintShadowCount (local.get $texts)))
+        (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_SHADOW_OFFSET)
+          (i32.mul (call $paintShadowCount (local.get $boxes)) (global.get $ENGINE_SHADOW_ENTRY_SIZE)))
+        (if (i32.eqz (call $paintShadowEntries (local.get $store) (local.get $texts)
+              (i32.add (local.get $block) (i32.mul (call $paintShadowCount (local.get $boxes)) (global.get $ENGINE_SHADOW_ENTRY_SIZE)))))
+          (then (return (i32.const 0))))))
+    (call $engineBlockEnd (local.get $block)
+      (i32.mul (i32.add (call $paintShadowCount (local.get $boxes)) (call $paintShadowCount (local.get $texts))) (global.get $ENGINE_SHADOW_ENTRY_SIZE)))
+    (i32.const 1))
+
+  ;; The non-empty list entry named [$name, $name + $length) of $store, or 0.
+  (func $paintShadowList (param $store i32) (param $name i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $storeFind (local.get $store) (local.get $name) (local.get $length)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=28 (local.get $entry))) (then (return (i32.const 0))))
+    (local.get $entry))
+  (func $paintShadowCount (param $entry i32) (result i32)
+    (if (result i32) (local.get $entry) (then (i32.load offset=28 (local.get $entry))) (else (i32.const 0))))
+
+  ;; Writes the shadows of list $entry as shadow entries from $target.
+  (func $paintShadowEntries (param $store i32) (param $entry i32) (param $target i32) (result i32)
+    (local $count i32) (local $index i32) (local $item i32) (local $slot i32) (local $shadow i32)
+    (local.set $count (i32.load offset=28 (local.get $entry)))
+    (block $done
+      (loop $each
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))))
+        (local.set $slot (i32.add (local.get $item) (i32.const 4)))
+        (if (i32.or (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 1)))
+            (i32.and (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 18)) (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 19))))
+          (then (return (call $gridFail (i32.const 0x036079d0) (i32.const 34)))))
+        (local.set $shadow (i32.add (local.get $target) (i32.mul (local.get $index) (global.get $ENGINE_SHADOW_ENTRY_SIZE))))
+        (memory.fill (local.get $shadow) (i32.const 0) (global.get $ENGINE_SHADOW_ENTRY_SIZE))
+        (f32.store (i32.add (local.get $shadow) (global.get $ENGINE_SHADOW_OFFSET_OFFSET_X)) (f32.demote_f64 (call $engineZoomed (f64.load offset=8 (local.get $slot)))))
+        (f32.store (i32.add (local.get $shadow) (global.get $ENGINE_SHADOW_OFFSET_OFFSET_Y)) (f32.demote_f64 (call $engineZoomed (f64.load offset=16 (local.get $slot)))))
+        (f32.store (i32.add (local.get $shadow) (global.get $ENGINE_SHADOW_OFFSET_BLUR)) (f32.demote_f64 (call $engineZoomed (f64.load offset=24 (local.get $slot)))))
+        (f32.store (i32.add (local.get $shadow) (global.get $ENGINE_SHADOW_OFFSET_SPREAD)) (f32.demote_f64 (call $engineZoomed (f64.load offset=32 (local.get $slot)))))
+        (call $paintStoreColor (i32.add (local.get $shadow) (global.get $ENGINE_SHADOW_OFFSET_COLOR)) (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+        (i32.store8 (i32.add (local.get $shadow) (global.get $ENGINE_SHADOW_OFFSET_INSET)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 19)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $each)))
+    (i32.const 1))
+
+  ;; A CSS filter function becomes the same 32-byte entry as a direct-scene
+  ;; filter. Its argument resolves as the declaration validated it
+  ;; ($fieldFilterArgument): a math function's value outside the range
+  ;; clamps to it, as a drop-shadow() blur clamps to 0 (CSS Values 4
+  ;; §10.12). Unknown or malformed functions fail at the native paint
+  ;; boundary.
+  (func $paintFilterFunction (param $start i32) (param $length i32) (param $target i32) (result i32)
+    (local $end i32) (local $open i32) (local $function i32)
+    (local $argument i32) (local $argumentLength i32)
+    (local $count i32) (local $index i32) (local $lengthCount i32)
+    (local $color i32) (local $colorLength i32) (local $value f64)
+    (local.set $end (i32.add (local.get $start) (local.get $length)))
+    (if (i32.or (i32.eqz (local.get $length)) (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 41)))
+      (then (return (i32.const 0))))
+    (local.set $open (local.get $start))
+    (block $found (loop $name
+      (br_if $found (i32.ge_u (local.get $open) (local.get $end)))
+      (br_if $found (i32.eq (i32.load8_u (local.get $open)) (i32.const 40)))
+      (local.set $open (i32.add (local.get $open) (i32.const 1)))
+      (br $name)))
+    (local.set $function (call $fieldMatchIndex (i32.const 0x03607f20) (i32.const 10)
+      (local.get $start) (i32.sub (local.get $open) (local.get $start)) (i32.const 1)))
+    (if (i32.lt_s (local.get $function) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $function (i32.add (local.get $function) (i32.const 1)))
+    (i32.store8 (local.get $target) (local.get $function))
+    (local.set $argument (call $computedTrimStart (i32.add (local.get $open) (i32.const 1)) (i32.sub (local.get $end) (i32.const 1))))
+    (local.set $end (call $computedTrimEnd (local.get $argument) (i32.sub (local.get $end) (i32.const 1))))
+    (if (i32.eq (local.get $function) (i32.const 10))
+      (then
+        (local.set $count (call $fieldSplitParts (local.get $argument) (local.get $end)))
+        (if (i32.or (i32.lt_u (local.get $count) (i32.const 2)) (i32.gt_u (local.get $count) (i32.const 4)))
+          (then (return (i32.const 0))))
+        (block $done (loop $parts
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (local.set $argument (call $fieldPart (local.get $index)))
+          (local.set $argumentLength (call $fieldPartLength (local.get $index)))
+          (if (call $fieldShadowLength (local.get $argument) (local.get $argumentLength))
+            (then
+              (if (i32.ge_u (local.get $lengthCount) (i32.const 3))
+                (then (return (i32.const 0))))
+              (if (i32.eq (local.get $lengthCount) (i32.const 2))
+                (then (global.set $fieldValueA (f64.max (global.get $fieldValueA) (f64.const 0)))))
+              (f32.store (i32.add (local.get $target) (i32.add (i32.const 4) (i32.mul (local.get $lengthCount) (i32.const 4))))
+                (f32.demote_f64 (call $engineZoomed (global.get $fieldValueA))))
+              (local.set $lengthCount (i32.add (local.get $lengthCount) (i32.const 1))))
+            (else
+              (if (i32.or (local.get $color) (call $fieldNumberWithUnit (local.get $argument) (local.get $argumentLength)))
+                (then (return (i32.const 0))))
+              (local.set $color (local.get $argument))
+              (local.set $colorLength (local.get $argumentLength))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $parts)))
+        (if (i32.lt_u (local.get $lengthCount) (i32.const 2)) (then (return (i32.const 0))))
+        (if (i32.eqz (local.get $color))
+          (then (local.set $color (i32.const 0x03607fa0)) (local.set $colorLength (i32.const 12))))
+        (if (i32.eqz (call $contextParseColor (local.get $color) (local.get $colorLength)))
+          (then (return (i32.const 0))))
+        (call $paintStoreColor (i32.add (local.get $target) (i32.const 16)) (call $colorResult))
+        (return (i32.const 1))))
+    (if (i32.eqz (call $fieldFilterArgument (i32.sub (local.get $function) (i32.const 1))
+          (local.get $argument) (i32.sub (local.get $end) (local.get $argument))))
+      (then (return (i32.const 0))))
+    (local.set $value (global.get $fieldValueA))
+    (if (i32.eq (local.get $function) (i32.const 9))
+      (then
+        (f32.store offset=4 (local.get $target) (f32.demote_f64 (call $engineZoomed (local.get $value))))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $function) (i32.const 7))
+      (then
+        (f32.store offset=4 (local.get $target)
+          (f32.demote_f64 (f64.div (f64.mul (local.get $value) (f64.const 3.141592653589793)) (f64.const 180))))
+        (return (i32.const 1))))
+    (f32.store offset=4 (local.get $target) (f32.demote_f64 (local.get $value)))
+    (i32.const 1))
+
+  ;; The filter functions of the store field [$name, $name + $length) as
+  ;; spans in $paintFilterItems, their count in $paintFilterCount: 0 for
+  ;; none or an absent field, -1 when invalid.
+  (global $paintFilterItems (mut i32) (i32.const 0))
+  (global $paintFilterCount (mut i32) (i32.const 0))
+  (func $paintFilterSpans (param $store i32) (param $name i32) (param $length i32)
+    (local $entry i32) (local $slot i32) (local $start i32) (local $end i32) (local $count i32)
+    (global.set $paintFilterCount (i32.const 0))
+    (local.set $entry (call $storeFind (local.get $store) (local.get $name) (local.get $length)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (local.set $slot (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4))
+      (then (global.set $paintFilterCount (i32.const -1)) (return)))
+    (local.set $start (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+    (local.set $end (i32.add (local.get $start) (i32.load offset=56 (local.get $slot))))
+    (if (call $stringsEqual (local.get $start) (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03602920) (i32.const 4))
+      (then (return)))
+    (local.set $count (call $fieldSplitParts (local.get $start) (local.get $end)))
+    (if (i32.eqz (local.get $count))
+      (then (global.set $paintFilterCount (i32.const -1)) (return)))
+    ;; Parsing an individual function splits its arguments into the same
+    ;; scratch slots. Preserve the outer spans before processing any item.
+    (global.set $paintFilterItems (call $allocateTransient (i32.mul (local.get $count) (i32.const 8))))
+    (memory.copy (global.get $paintFilterItems) (global.get $fieldParts) (i32.mul (local.get $count) (i32.const 8)))
+    ;; Filter Effects 1, "The filter property": a url() that does not name
+    ;; a filter element of the document makes the whole chain apply no
+    ;; filter. A reference to another document is such a url(), as in
+    ;; Chrome. A same-document reference stays, and its function fails as
+    ;; unsupported.
+    (if (call $paintFilterHasExternalReference (global.get $paintFilterItems) (local.get $count))
+      (then (return)))
+    (global.set $paintFilterCount (local.get $count)))
+
+  ;; Whether one of the $count spans at $items is url() whose reference
+  ;; does not start with "#".
+  (func $paintFilterHasExternalReference (param $items i32) (param $count i32) (result i32)
+    (local $index i32) (local $start i32) (local $length i32) (local $cursor i32) (local $byte i32)
+    (block $done (loop $spans
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $start (i32.load (i32.add (local.get $items) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $length (i32.load offset=4 (i32.add (local.get $items) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.and (i32.gt_u (local.get $length) (i32.const 4))
+            (call $htmlEqualInsensitive (local.get $start) (i32.const 4) (i32.const 0x036ffe00) (i32.const 4)))
+        (then
+          ;; The first byte after url( and its whitespace and quote.
+          (local.set $cursor (i32.add (local.get $start) (i32.const 4)))
+          (block $skipped (loop $skip
+            (br_if $skipped (i32.ge_u (local.get $cursor) (i32.add (local.get $start) (local.get $length))))
+            (local.set $byte (i32.load8_u (local.get $cursor)))
+            (br_if $skipped (i32.eqz (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+              (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39))))))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+            (br $skip)))
+          (if (i32.ne (local.get $byte) (i32.const 35)) (then (return (i32.const 1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $spans)))
+    (i32.const 0))
+  (data (i32.const 0x036ffe00) "url(")
+
+  ;; filter, then backdrop-filter, in one filter block: the backdrop
+  ;; entries follow the filter entries.
+  (func $paintWriteFilters (param $store i32) (result i32)
+    (local $filterItems i32) (local $filterCount i32) (local $backdropItems i32) (local $backdropCount i32)
+    (local $count i32) (local $index i32) (local $items i32) (local $item i32) (local $slot i32) (local $block i32)
+    (call $paintFilterSpans (local.get $store) (i32.const 0x03607fb8) (i32.const 6))
+    (local.set $filterItems (global.get $paintFilterItems)) (local.set $filterCount (global.get $paintFilterCount))
+    (call $paintFilterSpans (local.get $store) (i32.const 0x036d4130) (i32.const 14))
+    (local.set $backdropItems (global.get $paintFilterItems)) (local.set $backdropCount (global.get $paintFilterCount))
+    (if (i32.or (i32.lt_s (local.get $filterCount) (i32.const 0)) (i32.lt_s (local.get $backdropCount) (i32.const 0)))
+      (then (return (call $gridFail (i32.const 0x03607f80) (i32.const 27)))))
+    (local.set $count (i32.add (local.get $filterCount) (local.get $backdropCount)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 1))))
+    (local.set $block (call $engineBlockBegin (i32.const 6)))
+    (if (i32.eqz (call $engineBlockReserve (local.get $block) (i32.mul (local.get $count) (global.get $ENGINE_FILTER_ENTRY_SIZE))))
+      (then (return (i32.const 0))))
+    (block $done (loop $functions
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $items (local.get $filterItems)) (local.set $item (local.get $index))
+      (if (i32.ge_u (local.get $index) (local.get $filterCount))
+        (then (local.set $items (local.get $backdropItems)) (local.set $item (i32.sub (local.get $index) (local.get $filterCount)))))
+      (local.set $slot (i32.add (local.get $block) (i32.mul (local.get $index) (global.get $ENGINE_FILTER_ENTRY_SIZE))))
+      (memory.fill (local.get $slot) (i32.const 0) (global.get $ENGINE_FILTER_ENTRY_SIZE))
+      (if (i32.eqz (call $paintFilterFunction
+          (i32.load (i32.add (local.get $items) (i32.mul (local.get $item) (i32.const 8))))
+          (i32.load offset=4 (i32.add (local.get $items) (i32.mul (local.get $item) (i32.const 8))))
+          (local.get $slot)))
+        (then (return (call $gridFail (i32.const 0x03607f80) (i32.const 27)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $functions)))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FILTER_COUNT) (local.get $filterCount))
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FILTER_OFFSET) (i32.const 0))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BACKDROP_FILTER_COUNT) (local.get $backdropCount))
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BACKDROP_FILTER_OFFSET)
+      (i32.mul (local.get $filterCount) (global.get $ENGINE_FILTER_ENTRY_SIZE)))
+    (call $engineBlockEnd (local.get $block) (i32.mul (local.get $count) (global.get $ENGINE_FILTER_ENTRY_SIZE)))
+    (i32.const 1))
+  (data (i32.const 0x03607f20) "\0abrightness\08contrast\08saturate\09grayscale\05sepia\06invert\0ahue-rotate\07opacity\04blur\0bdrop-shadow")
+  (data (i32.const 0x03607f80) "Invalid CSS filter function")
+  (data (i32.const 0x03607fa0) "currentColor")
+  (data (i32.const 0x03607fb0) "deg")
+  (data (i32.const 0x03607fb8) "filter")
+
+  (data (i32.const 0x03607990) "\07shorter\06longer\0aincreasing\0adecreasing")
+  ;; Store radial size kinds to RADIAL_SIZE_* (closest-side, closest-corner,
+  ;; farthest-side, farthest-corner, explicit).
+  (data (i32.const 0x036079c0) "\00\02\01\03\04")
+  (data (i32.const 0x036079d0) "Invalid background layer or shadow")

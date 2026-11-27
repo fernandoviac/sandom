@@ -14,11 +14,6 @@ const ANIMATION_VALUE_PLAYBACK_RATE = layoutConstant("ANIMATION_VALUE_PLAYBACK_R
 const ANIMATION_VALUE_START_TIME = layoutConstant("ANIMATION_VALUE_START_TIME");
 const CANVAS_BITMAP_HEIGHT = layoutConstant("CANVAS_BITMAP_HEIGHT");
 const CANVAS_BITMAP_WIDTH = layoutConstant("CANVAS_BITMAP_WIDTH");
-const CONTROL_RAW_CHECKED = layoutConstant("CONTROL_RAW_CHECKED");
-const CONTROL_RAW_CHECKED_DIRTY = layoutConstant("CONTROL_RAW_CHECKED_DIRTY");
-const CONTROL_RAW_SELECTED = layoutConstant("CONTROL_RAW_SELECTED");
-const CONTROL_RAW_SELECTED_DIRTY = layoutConstant("CONTROL_RAW_SELECTED_DIRTY");
-const CONTROL_RAW_VALUE_DIRTY = layoutConstant("CONTROL_RAW_VALUE_DIRTY");
 const DOCUMENT_CHILD_BODY = layoutConstant("DOCUMENT_CHILD_BODY");
 const DOCUMENT_CHILD_DOCTYPE = layoutConstant("DOCUMENT_CHILD_DOCTYPE");
 const DOCUMENT_CHILD_ELEMENT = layoutConstant("DOCUMENT_CHILD_ELEMENT");
@@ -62,6 +57,18 @@ const SHADOW_ROOT_DELEGATES_FOCUS = layoutConstant("SHADOW_ROOT_DELEGATES_FOCUS"
 const SHADOW_ROOT_MANUAL_SLOTS = layoutConstant("SHADOW_ROOT_MANUAL_SLOTS");
 // Capture callees before conversions without reading authored function.call or allocating argument arrays.
 const callBindingFunction = Function.prototype.call.bind(Function.prototype.call);
+// The interfaces whose prototype or reflections binding each prototype
+// took, in install order: a later one's members replace an earlier one's.
+// tools/write-dom-module-interface.js reads each node's interfaces from them.
+const installedBindingsByPrototype = new WeakMap();
+export function recordInstalledBinding(prototype, name) {
+  const names = installedBindingsByPrototype.get(prototype) ?? [];
+  names.push(name);
+  installedBindingsByPrototype.set(prototype, names);
+}
+export function installedBindings(prototype) {
+  return installedBindingsByPrototype.get(prototype) ?? [];
+}
 export function createEventBindings(runtime) {
   const binding = {
     addEventListener(target, type, callback, options = undefined) {
@@ -101,6 +108,7 @@ export function createXMLSerializerClass(runtime) {
       return runtime["serialize"](node);
     }
   };
+  recordInstalledBinding(binding.prototype, "XMLSerializer");
   Object.defineProperty(binding.prototype, "serializeToString", {"enumerable": true});
   return binding;
 }
@@ -125,6 +133,7 @@ export function createMutationObserverClass(runtime) {
       return this["_transportTakeRecords"]();
     }
   };
+  recordInstalledBinding(binding.prototype, "MutationObserver");
   return binding;
 }
 
@@ -148,6 +157,7 @@ export function createResizeObserverClass(runtime) {
       this["_transportDisconnect"]();
     }
   };
+  recordInstalledBinding(binding.prototype, "ResizeObserver");
   return binding;
 }
 
@@ -173,6 +183,7 @@ export function createIntersectionObserverClass(runtime) {
       return this["_transportTakeRecords"]();
     }
   };
+  recordInstalledBinding(binding.prototype, "IntersectionObserver");
   return binding;
 }
 
@@ -180,35 +191,6 @@ export function createCustomElementRegistryBinding(runtime) {
   const binding = class CustomElementRegistry extends runtime["Base"] {
     constructor(options = {}) {
       super(options);
-    }
-    runHostOperation(callback, reactionContext = null) {
-      return Promise.resolve(this["_bindingRunHostOperation"](callback, reactionContext));
-    }
-    defineHost(input, reactionContext = null) {
-      return Promise.resolve(this["_bindingDefineHost"](input, reactionContext));
-    }
-    createHostElement(document, localName, reactionContext) {
-      let validatedContext = this["_validateReactionContext"](reactionContext);
-      let normalizedName = String(localName);
-      return Promise.resolve(this["_bindingCreateHostElement"](document, normalizedName, reactionContext));
-    }
-    upgradeHost(root, reactionContext) {
-      return Promise.resolve(this["_bindingUpgradeHost"](root, reactionContext));
-    }
-    beginHostConstruction(definition, reactionContext = null) {
-      return Promise.resolve(this["_bindingBeginHostConstruction"](definition, reactionContext));
-    }
-    claimHostConstruction(token, definition, reactionContext) {
-      return this["_bindingClaimHostConstruction"](token, definition, reactionContext);
-    }
-    completeHostConstruction(token, reactionContext) {
-      return Promise.resolve(this["_bindingCompleteHostConstruction"](token, reactionContext));
-    }
-    abortHostConstruction(token, reactionContext) {
-      return Promise.resolve(this["_bindingAbortHostConstruction"](token, reactionContext));
-    }
-    inspectHostOperations() {
-      return this["_bindingInspectHostOperations"]();
     }
     define(name, constructor, options = {}) {
       let normalizedName = String(name);
@@ -236,6 +218,7 @@ export function createCustomElementRegistryBinding(runtime) {
       this["_bindingUpgrade"](root);
     }
   };
+  recordInstalledBinding(binding.prototype, "CustomElementRegistry");
   return binding;
 }
 
@@ -275,6 +258,7 @@ export function createCustomStateSetBinding(runtime) {
       return this["_bindingSize"]();
     }
   };
+  recordInstalledBinding(binding.prototype, "CustomStateSet");
   Object.defineProperty(binding.prototype, Symbol.iterator, { value: binding.prototype["values"], writable: true, configurable: true });
   Object.defineProperty(binding.prototype, "keys", { value: binding.prototype["values"], writable: true, configurable: true });
   return binding;
@@ -651,6 +635,7 @@ export function createElementInternalsBinding(runtime) {
       return this["_shadowRoot"]();
     }
   };
+  recordInstalledBinding(binding.prototype, "ElementInternals");
   return binding;
 }
 
@@ -658,6 +643,9 @@ export function createCSSStyleSheetClass(runtime) {
   const binding = class CSSStyleSheet extends runtime["CSSStyleSheetRuntime"] {
     constructor(options = {}) {
       super(options);
+    }
+    get title() {
+      return this["_getTitle"]();
     }
     get disabled() {
       return this["_getDisabled"]();
@@ -705,6 +693,7 @@ export function createCSSStyleSheetClass(runtime) {
       this["_deleteRuleTransport"](position);
     }
   };
+  recordInstalledBinding(binding.prototype, "CSSStyleSheet");
   return binding;
 }
 
@@ -773,6 +762,7 @@ export function createInlineStyleClass(runtime) {
       return this["_removeProperty"](property);
     }
   };
+  recordInstalledBinding(binding.prototype, "SDStyle");
   return binding;
 }
 
@@ -914,6 +904,7 @@ export function installNodeBindings(runtime, prototype) {
   delete descriptors["parentElement"].set;
   delete descriptors["isConnected"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDNode");
   return prototype;
 }
 
@@ -958,6 +949,7 @@ export function installParentNodeBindings(runtime, prototype) {
   delete descriptors["childElementCount"].set;
   delete descriptors["children"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "ParentNode");
   return prototype;
 }
 
@@ -982,6 +974,7 @@ export function installChildNodeBindings(runtime, prototype) {
   Object.defineProperty(binding, "remove", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "ChildNode");
   return prototype;
 }
 
@@ -1000,6 +993,7 @@ export function installElementSiblingBindings(runtime, prototype) {
   delete descriptors["previousElementSibling"].set;
   delete descriptors["nextElementSibling"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "NonDocumentTypeChildNode");
   return prototype;
 }
 
@@ -1013,6 +1007,7 @@ export function installSlottableBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["assignedSlot"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "Slottable");
   return prototype;
 }
 
@@ -1029,6 +1024,7 @@ export function installElementInlineStyleBindings(runtime, prototype) {
   Object.defineProperty(binding, "style", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "ElementCSSInlineStyle");
   return prototype;
 }
 
@@ -1206,6 +1202,7 @@ export function installDocumentBindings(runtime, prototype) {
   delete descriptors["compatMode"].set;
   delete descriptors["scrollingElement"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDDocument");
   return prototype;
 }
 
@@ -1222,6 +1219,7 @@ export function installTreeWalkerBindings(runtime, prototype) {
   Object.defineProperty(binding, "previousNode", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDTreeWalker");
   return prototype;
 }
 
@@ -1272,6 +1270,7 @@ export function installCSSRuleBindings(runtime, prototype) {
   delete descriptors["parentRule"].set;
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSRule");
   return prototype;
 }
 
@@ -1285,6 +1284,7 @@ export function installCSSStyleRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSStyleRule");
   return prototype;
 }
 
@@ -1298,6 +1298,7 @@ export function installCSSConditionRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["conditionText"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSConditionRule");
   return prototype;
 }
 
@@ -1311,6 +1312,7 @@ export function installCSSMediaRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSMediaRule");
   return prototype;
 }
 
@@ -1324,6 +1326,7 @@ export function installCSSSupportsRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSSupportsRule");
   return prototype;
 }
 
@@ -1347,6 +1350,7 @@ export function installCSSContainerRuleBindings(runtime, prototype) {
   delete descriptors["containerQuery"].set;
   delete descriptors["conditions"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSContainerRule");
   return prototype;
 }
 
@@ -1360,6 +1364,7 @@ export function installCSSFontFaceRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSFontFaceRule");
   return prototype;
 }
 
@@ -1379,6 +1384,7 @@ export function installCSSFontFeatureValuesRuleBindings(runtime, prototype) {
   delete descriptors["type"].set;
   delete descriptors["fontFamily"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSFontFeatureValuesRule");
   return prototype;
 }
 
@@ -1502,6 +1508,7 @@ export function installCSSCounterStyleRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSCounterStyleRule");
   return prototype;
 }
 
@@ -1525,6 +1532,7 @@ export function installCSSKeyframeRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSKeyframeRule");
   return prototype;
 }
 
@@ -1548,6 +1556,7 @@ export function installCSSKeyframesRuleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSKeyframesRule");
   return prototype;
 }
 
@@ -1581,6 +1590,7 @@ export function installElementBindings(runtime, prototype) {
   delete descriptors["part"].set;
   delete descriptors["localName"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDElement");
   return prototype;
 }
 
@@ -1600,6 +1610,7 @@ export function installHiddenBindings(runtime, prototype) {
   Object.defineProperty(binding, "hidden", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -1619,6 +1630,7 @@ export function installInputDefaultCheckedBindings(runtime, prototype) {
   Object.defineProperty(binding, "defaultChecked", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLInputElement");
   return prototype;
 }
 
@@ -1716,6 +1728,7 @@ export function installElementAttributeBindings(runtime, prototype) {
   delete descriptors["prefix"].set;
   delete descriptors["namespaceURI"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDElement");
   return prototype;
 }
 
@@ -1729,6 +1742,7 @@ export function installStylesheetElementBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["sheet"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "LinkStyle");
   return prototype;
 }
 
@@ -1749,6 +1763,7 @@ export function installElementCollectionBindings(runtime, prototype) {
   Object.defineProperty(binding, "getElementsByClassName", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDElement");
   return prototype;
 }
 
@@ -1762,6 +1777,7 @@ export function installDatasetBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["dataset"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLOrSVGElement");
   return prototype;
 }
 
@@ -1795,6 +1811,7 @@ export function installAbstractRangeBindings(runtime, prototype) {
   delete descriptors["endOffset"].set;
   delete descriptors["collapsed"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "AbstractRange");
   return prototype;
 }
 
@@ -1913,6 +1930,7 @@ export function installRangeBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["commonAncestorContainer"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "Range");
   return prototype;
 }
 
@@ -1935,6 +1953,7 @@ export function installCaretPositionBindings(runtime, prototype) {
   delete descriptors["offsetNode"].set;
   delete descriptors["offset"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CaretPosition");
   return prototype;
 }
 
@@ -2043,6 +2062,7 @@ export function installSelectionBindings(runtime, prototype) {
   delete descriptors["isCollapsed"].set;
   delete descriptors["type"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "Selection");
   return prototype;
 }
 
@@ -2235,6 +2255,7 @@ export function installAnimationBindings(runtime, prototype) {
   delete descriptors["ready"].set;
   delete descriptors["finished"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "Animation");
   return prototype;
 }
 
@@ -2270,6 +2291,7 @@ export function installCanvasResourceBindings(runtime, prototype) {
   Object.defineProperty(binding, "getContext", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLCanvasElement");
   return prototype;
 }
 
@@ -2294,6 +2316,7 @@ export function installComputedStyleBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["length"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "ComputedStyleDeclaration");
   return prototype;
 }
 
@@ -2362,6 +2385,7 @@ export function installCharacterDataBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["length"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDCharacterData");
   return prototype;
 }
 
@@ -2375,6 +2399,7 @@ export function installTemplateBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["content"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLTemplateElement");
   return prototype;
 }
 
@@ -2388,6 +2413,7 @@ export function installProcessingInstructionBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["target"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDProcessingInstruction");
   return prototype;
 }
 
@@ -2422,6 +2448,7 @@ export function installDocumentFragmentBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["textContent"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDDocumentFragment");
   return prototype;
 }
 
@@ -2434,17 +2461,9 @@ export function installDocumentTypeBindings(runtime, prototype) {
       let value = this._domCore["nodeString"]("node_aux_a", this._coreHandle);
       return value;
     },
-    set publicId(value) {
-      value = String(value);
-      this._domCore["setDoctypePublicId"](this._coreHandle, value);
-    },
     get systemId() {
       let value = this._domCore["nodeString"]("node_aux_b", this._coreHandle);
       return value;
-    },
-    set systemId(value) {
-      value = String(value);
-      this._domCore["setDoctypeSystemId"](this._coreHandle, value);
     },
   };
   Object.defineProperty(binding, "name", {"enumerable": false});
@@ -2452,7 +2471,10 @@ export function installDocumentTypeBindings(runtime, prototype) {
   Object.defineProperty(binding, "systemId", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["name"].set;
+  delete descriptors["publicId"].set;
+  delete descriptors["systemId"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDDocumentType");
   return prototype;
 }
 
@@ -2671,6 +2693,7 @@ export function installHTMLElementBindings(runtime, prototype) {
   Object.defineProperty(binding, "onpointerup", {"enumerable": true, "configurable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -2690,6 +2713,7 @@ export function installAutofocusBindings(runtime, prototype) {
   Object.defineProperty(binding, "autofocus", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLOrSVGElement");
   return prototype;
 }
 
@@ -2705,6 +2729,7 @@ export function installRelListBindings(runtime, prototype) {
   Object.defineProperty(binding, "relList", {"enumerable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "RelListElement");
   return prototype;
 }
 
@@ -2724,6 +2749,7 @@ export function installOpenElementBindings(runtime, prototype) {
   Object.defineProperty(binding, "open", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "OpenElement");
   return prototype;
 }
 
@@ -2753,6 +2779,7 @@ export function installSVGElementBindings(runtime, prototype) {
   Object.defineProperty(binding, "onerror", {"enumerable": true, "configurable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDSVGElement");
   return prototype;
 }
 
@@ -2797,6 +2824,7 @@ export function installShadowRootBindings(runtime, prototype) {
   delete descriptors["clonable"].set;
   delete descriptors["slotAssignment"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDShadowRoot");
   return prototype;
 }
 
@@ -2870,6 +2898,7 @@ export function installSelectIndexBindings(runtime, prototype) {
   Object.defineProperty(binding, "showPicker", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLSelectElement");
   return prototype;
 }
 
@@ -2885,6 +2914,7 @@ export function installControlValueBindings(runtime, prototype) {
   Object.defineProperty(binding, "value", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "ControlValue");
   return prototype;
 }
 
@@ -2900,6 +2930,7 @@ export function installTextControlDefaultValueBindings(runtime, prototype) {
   Object.defineProperty(binding, "defaultValue", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "TextControlDefaultValue");
   return prototype;
 }
 
@@ -2915,6 +2946,7 @@ export function installControlDisabledBindings(runtime, prototype) {
   Object.defineProperty(binding, "disabled", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "ControlDisabled");
   return prototype;
 }
 
@@ -2937,6 +2969,7 @@ export function installInputCheckedBindings(runtime, prototype) {
   Object.defineProperty(binding, "indeterminate", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLInputElement");
   return prototype;
 }
 
@@ -2952,6 +2985,7 @@ export function installOptionSelectedBindings(runtime, prototype) {
   Object.defineProperty(binding, "selected", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLOptionElement");
   return prototype;
 }
 
@@ -2965,6 +2999,7 @@ export function installControlFormBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["form"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "FormAssociatedElement");
   return prototype;
 }
 
@@ -2980,6 +3015,7 @@ export function installTabIndexBindings(runtime, prototype) {
   Object.defineProperty(binding, "tabIndex", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLOrSVGElement");
   return prototype;
 }
 
@@ -3003,6 +3039,7 @@ export function installTextControlSelectionBindings(runtime, prototype) {
   Object.defineProperty(binding, "setRangeText", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "TextControlSelection");
   return prototype;
 }
 
@@ -3051,6 +3088,7 @@ export function installInputTypeBindings(runtime, prototype) {
   Object.defineProperty(binding, "showPicker", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "InputType");
   return prototype;
 }
 
@@ -3080,56 +3118,7 @@ export function installTextControlSelectionStateBindings(runtime, prototype) {
   Object.defineProperty(binding, "selectionDirection", {"enumerable": true, "configurable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
-  return prototype;
-}
-
-export function installInputControlStateBindings(runtime, prototype) {
-  const binding = {
-    get _value() {
-      return runtime["rawValue"](this);
-    },
-    set _value(value) {
-      runtime["setRawValue"](this, value);
-    },
-    get _checked() {
-      return runtime["raw"](this, "_checked", CONTROL_RAW_CHECKED);
-    },
-    set _checked(value) {
-      runtime["setRaw"](this, "_checked", CONTROL_RAW_CHECKED, value);
-    },
-    get _checkedDirty() {
-      return runtime["raw"](this, "_checkedDirty", CONTROL_RAW_CHECKED_DIRTY);
-    },
-    set _checkedDirty(value) {
-      runtime["setRaw"](this, "_checkedDirty", CONTROL_RAW_CHECKED_DIRTY, value);
-    },
-    get _selected() {
-      return runtime["raw"](this, "_selected", CONTROL_RAW_SELECTED);
-    },
-    set _selected(value) {
-      runtime["setRaw"](this, "_selected", CONTROL_RAW_SELECTED, value);
-    },
-    get _selectedDirty() {
-      return runtime["raw"](this, "_selectedDirty", CONTROL_RAW_SELECTED_DIRTY);
-    },
-    set _selectedDirty(value) {
-      runtime["setRaw"](this, "_selectedDirty", CONTROL_RAW_SELECTED_DIRTY, value);
-    },
-    get _valueDirty() {
-      return runtime["raw"](this, "_valueDirty", CONTROL_RAW_VALUE_DIRTY);
-    },
-    set _valueDirty(value) {
-      runtime["setRaw"](this, "_valueDirty", CONTROL_RAW_VALUE_DIRTY, value);
-    },
-  };
-  Object.defineProperty(binding, "_value", {"enumerable": true, "configurable": true});
-  Object.defineProperty(binding, "_checked", {"enumerable": true, "configurable": true});
-  Object.defineProperty(binding, "_checkedDirty", {"enumerable": true, "configurable": true});
-  Object.defineProperty(binding, "_selected", {"enumerable": true, "configurable": true});
-  Object.defineProperty(binding, "_selectedDirty", {"enumerable": true, "configurable": true});
-  Object.defineProperty(binding, "_valueDirty", {"enumerable": true, "configurable": true});
-  const descriptors = Object.getOwnPropertyDescriptors(binding);
-  Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "TextControlSelection");
   return prototype;
 }
 
@@ -3146,6 +3135,7 @@ export function installFocusBindings(runtime, prototype) {
   Object.defineProperty(binding, "blur", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLOrSVGElement");
   return prototype;
 }
 
@@ -3158,6 +3148,7 @@ export function installHTMLElementActivationBindings(runtime, prototype) {
   Object.defineProperty(binding, "click", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -3174,6 +3165,7 @@ export function installFormSubmissionBindings(runtime, prototype) {
   Object.defineProperty(binding, "submit", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLFormElement");
   return prototype;
 }
 
@@ -3212,6 +3204,7 @@ export function installDialogBindings(runtime, prototype) {
   Object.defineProperty(binding, "closedBy", {"enumerable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLDialogElement");
   return prototype;
 }
 
@@ -3232,6 +3225,7 @@ export function installPopoverBindings(runtime, prototype) {
   Object.defineProperty(binding, "togglePopover", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -3247,222 +3241,18 @@ export function installPopoverTargetBindings(runtime, prototype) {
   Object.defineProperty(binding, "popoverTargetElement", {"enumerable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "PopoverInvokerElement");
   return prototype;
 }
 
+export const ELEMENT_INTERFACES = Object.freeze(["SDElement","MathMLElement","SDSVGElement","SVGAElement","SVGAnimateElement","SVGAnimateMotionElement","SVGAnimateTransformElement","SVGCircleElement","SVGClipPathElement","SVGDefsElement","SVGDescElement","SVGEllipseElement","SVGFEBlendElement","SVGFEColorMatrixElement","SVGFEComponentTransferElement","SVGFECompositeElement","SVGFEConvolveMatrixElement","SVGFEDiffuseLightingElement","SVGFEDisplacementMapElement","SVGFEDistantLightElement","SVGFEDropShadowElement","SVGFEFloodElement","SVGFEFuncAElement","SVGFEFuncBElement","SVGFEFuncGElement","SVGFEFuncRElement","SVGFEGaussianBlurElement","SVGFEImageElement","SVGFEMergeElement","SVGFEMergeNodeElement","SVGFEMorphologyElement","SVGFEOffsetElement","SVGFEPointLightElement","SVGFESpecularLightingElement","SVGFESpotLightElement","SVGFETileElement","SVGFETurbulenceElement","SVGFilterElement","SVGForeignObjectElement","SVGGElement","SVGImageElement","SVGLineElement","SVGLinearGradientElement","SVGMarkerElement","SVGMaskElement","SVGMetadataElement","SVGMPathElement","SVGPathElement","SVGPatternElement","SVGPolygonElement","SVGPolylineElement","SVGRadialGradientElement","SVGRectElement","SVGScriptElement","SVGSetElement","SVGStopElement","SVGStyleElement","SVGSVGElement","SVGSwitchElement","SVGSymbolElement","SVGTextElement","SVGTextPathElement","SVGTitleElement","SVGTSpanElement","SVGUseElement","SVGViewElement","HTMLUnknownElement","SDHTMLElement","HTMLAreaElement","HTMLAudioElement","HTMLBaseElement","HTMLQuoteElement","HTMLBodyElement","HTMLBRElement","HTMLTableCaptionElement","HTMLTableColElement","HTMLDataElement","HTMLModElement","HTMLDetailsElement","HTMLDialogElement","HTMLDirectoryElement","HTMLDivElement","HTMLDListElement","HTMLEmbedElement","HTMLFencedFrameElement","HTMLFontElement","HTMLFrameElement","HTMLFrameSetElement","HTMLHeadingElement","HTMLHeadElement","HTMLHRElement","HTMLHtmlElement","HTMLLegendElement","HTMLLIElement","HTMLLinkElement","HTMLPreElement","HTMLMarqueeElement","HTMLMenuElement","HTMLMetaElement","HTMLMeterElement","HTMLObjectElement","HTMLOListElement","HTMLOptGroupElement","HTMLParagraphElement","HTMLParamElement","HTMLPictureElement","HTMLProgressElement","HTMLSelectedContentElement","HTMLSlotElement","HTMLSpanElement","HTMLStyleElement","HTMLTableSectionElement","HTMLTableCellElement","HTMLTimeElement","HTMLTitleElement","HTMLTrackElement","HTMLUListElement","HTMLVideoElement","SDHTMLTemplateElement","SDHTMLButtonElement","SDHTMLCanvasElement","SDHTMLFormElement","SDHTMLInputElement","SDHTMLDataListElement","SDHTMLTableElement","SDHTMLTableRowElement","SDHTMLMapElement","SDHTMLAnchorElement","SDHTMLSelectElement","SDHTMLTextAreaElement","SDHTMLOptionElement","SDHTMLFieldSetElement","SDHTMLOutputElement","SDHTMLLabelElement","SDHTMLScriptElement","SDHTMLImageElement","SDHTMLSourceElement","SDHTMLIFrameElement"]);
 export function createElementFamily(runtime) {
   return {
-    prototypeFor(localName, namespaceURI) {
-      switch (namespaceURI) {
-        case "http://www.w3.org/1998/Math/MathML":
-          return runtime.MathMLElement.prototype;
-        case "http://www.w3.org/2000/svg":
-          switch (localName) {
-            case "a": return runtime.SVGAElement.prototype;
-            case "animate": return runtime.SVGAnimateElement.prototype;
-            case "animateMotion": return runtime.SVGAnimateMotionElement.prototype;
-            case "animateTransform": return runtime.SVGAnimateTransformElement.prototype;
-            case "circle": return runtime.SVGCircleElement.prototype;
-            case "clipPath": return runtime.SVGClipPathElement.prototype;
-            case "defs": return runtime.SVGDefsElement.prototype;
-            case "desc": return runtime.SVGDescElement.prototype;
-            case "ellipse": return runtime.SVGEllipseElement.prototype;
-            case "feBlend": return runtime.SVGFEBlendElement.prototype;
-            case "feColorMatrix": return runtime.SVGFEColorMatrixElement.prototype;
-            case "feComponentTransfer": return runtime.SVGFEComponentTransferElement.prototype;
-            case "feComposite": return runtime.SVGFECompositeElement.prototype;
-            case "feConvolveMatrix": return runtime.SVGFEConvolveMatrixElement.prototype;
-            case "feDiffuseLighting": return runtime.SVGFEDiffuseLightingElement.prototype;
-            case "feDisplacementMap": return runtime.SVGFEDisplacementMapElement.prototype;
-            case "feDistantLight": return runtime.SVGFEDistantLightElement.prototype;
-            case "feDropShadow": return runtime.SVGFEDropShadowElement.prototype;
-            case "feFlood": return runtime.SVGFEFloodElement.prototype;
-            case "feFuncA": return runtime.SVGFEFuncAElement.prototype;
-            case "feFuncB": return runtime.SVGFEFuncBElement.prototype;
-            case "feFuncG": return runtime.SVGFEFuncGElement.prototype;
-            case "feFuncR": return runtime.SVGFEFuncRElement.prototype;
-            case "feGaussianBlur": return runtime.SVGFEGaussianBlurElement.prototype;
-            case "feImage": return runtime.SVGFEImageElement.prototype;
-            case "feMerge": return runtime.SVGFEMergeElement.prototype;
-            case "feMergeNode": return runtime.SVGFEMergeNodeElement.prototype;
-            case "feMorphology": return runtime.SVGFEMorphologyElement.prototype;
-            case "feOffset": return runtime.SVGFEOffsetElement.prototype;
-            case "fePointLight": return runtime.SVGFEPointLightElement.prototype;
-            case "feSpecularLighting": return runtime.SVGFESpecularLightingElement.prototype;
-            case "feSpotLight": return runtime.SVGFESpotLightElement.prototype;
-            case "feTile": return runtime.SVGFETileElement.prototype;
-            case "feTurbulence": return runtime.SVGFETurbulenceElement.prototype;
-            case "filter": return runtime.SVGFilterElement.prototype;
-            case "foreignObject": return runtime.SVGForeignObjectElement.prototype;
-            case "g": return runtime.SVGGElement.prototype;
-            case "image": return runtime.SVGImageElement.prototype;
-            case "line": return runtime.SVGLineElement.prototype;
-            case "linearGradient": return runtime.SVGLinearGradientElement.prototype;
-            case "marker": return runtime.SVGMarkerElement.prototype;
-            case "mask": return runtime.SVGMaskElement.prototype;
-            case "metadata": return runtime.SVGMetadataElement.prototype;
-            case "mpath": return runtime.SVGMPathElement.prototype;
-            case "path": return runtime.SVGPathElement.prototype;
-            case "pattern": return runtime.SVGPatternElement.prototype;
-            case "polygon": return runtime.SVGPolygonElement.prototype;
-            case "polyline": return runtime.SVGPolylineElement.prototype;
-            case "radialGradient": return runtime.SVGRadialGradientElement.prototype;
-            case "rect": return runtime.SVGRectElement.prototype;
-            case "script": return runtime.SVGScriptElement.prototype;
-            case "set": return runtime.SVGSetElement.prototype;
-            case "stop": return runtime.SVGStopElement.prototype;
-            case "style": return runtime.SVGStyleElement.prototype;
-            case "svg": return runtime.SVGSVGElement.prototype;
-            case "switch": return runtime.SVGSwitchElement.prototype;
-            case "symbol": return runtime.SVGSymbolElement.prototype;
-            case "text": return runtime.SVGTextElement.prototype;
-            case "textPath": return runtime.SVGTextPathElement.prototype;
-            case "title": return runtime.SVGTitleElement.prototype;
-            case "tspan": return runtime.SVGTSpanElement.prototype;
-            case "use": return runtime.SVGUseElement.prototype;
-            case "view": return runtime.SVGViewElement.prototype;
-            default: return runtime.SDSVGElement.prototype;
-          }
-        case "http://www.w3.org/1999/xhtml":
-          switch (localName) {
-            case "abbr": return runtime.SDHTMLElement.prototype;
-            case "acronym": return runtime.SDHTMLElement.prototype;
-            case "address": return runtime.SDHTMLElement.prototype;
-            case "article": return runtime.SDHTMLElement.prototype;
-            case "aside": return runtime.SDHTMLElement.prototype;
-            case "b": return runtime.SDHTMLElement.prototype;
-            case "basefont": return runtime.SDHTMLElement.prototype;
-            case "bdi": return runtime.SDHTMLElement.prototype;
-            case "bdo": return runtime.SDHTMLElement.prototype;
-            case "big": return runtime.SDHTMLElement.prototype;
-            case "center": return runtime.SDHTMLElement.prototype;
-            case "cite": return runtime.SDHTMLElement.prototype;
-            case "code": return runtime.SDHTMLElement.prototype;
-            case "dd": return runtime.SDHTMLElement.prototype;
-            case "dfn": return runtime.SDHTMLElement.prototype;
-            case "dt": return runtime.SDHTMLElement.prototype;
-            case "em": return runtime.SDHTMLElement.prototype;
-            case "figcaption": return runtime.SDHTMLElement.prototype;
-            case "figure": return runtime.SDHTMLElement.prototype;
-            case "footer": return runtime.SDHTMLElement.prototype;
-            case "header": return runtime.SDHTMLElement.prototype;
-            case "hgroup": return runtime.SDHTMLElement.prototype;
-            case "i": return runtime.SDHTMLElement.prototype;
-            case "kbd": return runtime.SDHTMLElement.prototype;
-            case "main": return runtime.SDHTMLElement.prototype;
-            case "mark": return runtime.SDHTMLElement.prototype;
-            case "nav": return runtime.SDHTMLElement.prototype;
-            case "nobr": return runtime.SDHTMLElement.prototype;
-            case "noembed": return runtime.SDHTMLElement.prototype;
-            case "noframes": return runtime.SDHTMLElement.prototype;
-            case "noscript": return runtime.SDHTMLElement.prototype;
-            case "plaintext": return runtime.SDHTMLElement.prototype;
-            case "rb": return runtime.SDHTMLElement.prototype;
-            case "rp": return runtime.SDHTMLElement.prototype;
-            case "rt": return runtime.SDHTMLElement.prototype;
-            case "rtc": return runtime.SDHTMLElement.prototype;
-            case "ruby": return runtime.SDHTMLElement.prototype;
-            case "s": return runtime.SDHTMLElement.prototype;
-            case "samp": return runtime.SDHTMLElement.prototype;
-            case "search": return runtime.SDHTMLElement.prototype;
-            case "section": return runtime.SDHTMLElement.prototype;
-            case "small": return runtime.SDHTMLElement.prototype;
-            case "strike": return runtime.SDHTMLElement.prototype;
-            case "strong": return runtime.SDHTMLElement.prototype;
-            case "sub": return runtime.SDHTMLElement.prototype;
-            case "summary": return runtime.SDHTMLElement.prototype;
-            case "sup": return runtime.SDHTMLElement.prototype;
-            case "tt": return runtime.SDHTMLElement.prototype;
-            case "u": return runtime.SDHTMLElement.prototype;
-            case "var": return runtime.SDHTMLElement.prototype;
-            case "wbr": return runtime.SDHTMLElement.prototype;
-            case "area": return runtime.HTMLAreaElement.prototype;
-            case "audio": return runtime.HTMLAudioElement.prototype;
-            case "base": return runtime.HTMLBaseElement.prototype;
-            case "blockquote": return runtime.HTMLQuoteElement.prototype;
-            case "body": return runtime.HTMLBodyElement.prototype;
-            case "br": return runtime.HTMLBRElement.prototype;
-            case "caption": return runtime.HTMLTableCaptionElement.prototype;
-            case "col": return runtime.HTMLTableColElement.prototype;
-            case "colgroup": return runtime.HTMLTableColElement.prototype;
-            case "data": return runtime.HTMLDataElement.prototype;
-            case "del": return runtime.HTMLModElement.prototype;
-            case "details": return runtime.HTMLDetailsElement.prototype;
-            case "dialog": return runtime.HTMLDialogElement.prototype;
-            case "dir": return runtime.HTMLDirectoryElement.prototype;
-            case "div": return runtime.HTMLDivElement.prototype;
-            case "dl": return runtime.HTMLDListElement.prototype;
-            case "embed": return runtime.HTMLEmbedElement.prototype;
-            case "fencedframe": return runtime.HTMLFencedFrameElement.prototype;
-            case "font": return runtime.HTMLFontElement.prototype;
-            case "frame": return runtime.HTMLFrameElement.prototype;
-            case "frameset": return runtime.HTMLFrameSetElement.prototype;
-            case "h1": return runtime.HTMLHeadingElement.prototype;
-            case "h2": return runtime.HTMLHeadingElement.prototype;
-            case "h3": return runtime.HTMLHeadingElement.prototype;
-            case "h4": return runtime.HTMLHeadingElement.prototype;
-            case "h5": return runtime.HTMLHeadingElement.prototype;
-            case "h6": return runtime.HTMLHeadingElement.prototype;
-            case "head": return runtime.HTMLHeadElement.prototype;
-            case "hr": return runtime.HTMLHRElement.prototype;
-            case "html": return runtime.HTMLHtmlElement.prototype;
-            case "ins": return runtime.HTMLModElement.prototype;
-            case "legend": return runtime.HTMLLegendElement.prototype;
-            case "li": return runtime.HTMLLIElement.prototype;
-            case "link": return runtime.HTMLLinkElement.prototype;
-            case "listing": return runtime.HTMLPreElement.prototype;
-            case "marquee": return runtime.HTMLMarqueeElement.prototype;
-            case "menu": return runtime.HTMLMenuElement.prototype;
-            case "meta": return runtime.HTMLMetaElement.prototype;
-            case "meter": return runtime.HTMLMeterElement.prototype;
-            case "object": return runtime.HTMLObjectElement.prototype;
-            case "ol": return runtime.HTMLOListElement.prototype;
-            case "optgroup": return runtime.HTMLOptGroupElement.prototype;
-            case "p": return runtime.HTMLParagraphElement.prototype;
-            case "param": return runtime.HTMLParamElement.prototype;
-            case "picture": return runtime.HTMLPictureElement.prototype;
-            case "pre": return runtime.HTMLPreElement.prototype;
-            case "progress": return runtime.HTMLProgressElement.prototype;
-            case "q": return runtime.HTMLQuoteElement.prototype;
-            case "selectedcontent": return runtime.HTMLSelectedContentElement.prototype;
-            case "slot": return runtime.HTMLSlotElement.prototype;
-            case "span": return runtime.HTMLSpanElement.prototype;
-            case "style": return runtime.HTMLStyleElement.prototype;
-            case "tbody": return runtime.HTMLTableSectionElement.prototype;
-            case "td": return runtime.HTMLTableCellElement.prototype;
-            case "tfoot": return runtime.HTMLTableSectionElement.prototype;
-            case "th": return runtime.HTMLTableCellElement.prototype;
-            case "thead": return runtime.HTMLTableSectionElement.prototype;
-            case "time": return runtime.HTMLTimeElement.prototype;
-            case "title": return runtime.HTMLTitleElement.prototype;
-            case "track": return runtime.HTMLTrackElement.prototype;
-            case "ul": return runtime.HTMLUListElement.prototype;
-            case "video": return runtime.HTMLVideoElement.prototype;
-            case "xmp": return runtime.HTMLPreElement.prototype;
-            case "template": return runtime.SDHTMLTemplateElement.prototype;
-            case "button": return runtime.SDHTMLButtonElement.prototype;
-            case "canvas": return runtime.SDHTMLCanvasElement.prototype;
-            case "form": return runtime.SDHTMLFormElement.prototype;
-            case "input": return runtime.SDHTMLInputElement.prototype;
-            case "datalist": return runtime.SDHTMLDataListElement.prototype;
-            case "table": return runtime.SDHTMLTableElement.prototype;
-            case "tr": return runtime.SDHTMLTableRowElement.prototype;
-            case "map": return runtime.SDHTMLMapElement.prototype;
-            case "a": return runtime.SDHTMLAnchorElement.prototype;
-            case "select": return runtime.SDHTMLSelectElement.prototype;
-            case "textarea": return runtime.SDHTMLTextAreaElement.prototype;
-            case "option": return runtime.SDHTMLOptionElement.prototype;
-            case "fieldset": return runtime.SDHTMLFieldSetElement.prototype;
-            case "output": return runtime.SDHTMLOutputElement.prototype;
-            case "label": return runtime.SDHTMLLabelElement.prototype;
-            case "script": return runtime.SDHTMLScriptElement.prototype;
-            case "img": return runtime.SDHTMLImageElement.prototype;
-            case "source": return runtime.SDHTMLSourceElement.prototype;
-            case "iframe": return runtime.SDHTMLIFrameElement.prototype;
-            default: return runtime.HTMLUnknownElement.prototype;
-          }
-        default: return runtime.SDElement.prototype;
-      }
+    // The prototype of element interface `index` (element_interface).
+    prototypeAt(index) {
+      const name = ELEMENT_INTERFACES[index];
+      if (name === undefined) throw new RangeError(`element interface ${index} is outside the ${ELEMENT_INTERFACES.length} interfaces`);
+      return runtime[name].prototype;
     },
   };
 }
@@ -3529,6 +3319,7 @@ export function installElementMarkupBindings(runtime, prototype) {
   Object.defineProperty(binding, "setAttributeNS", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDElement");
   return prototype;
 }
 
@@ -3544,6 +3335,7 @@ export function installInnerTextBindings(runtime, prototype) {
   Object.defineProperty(binding, "innerText", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -3559,6 +3351,7 @@ export function installOuterTextBindings(runtime, prototype) {
   Object.defineProperty(binding, "outerText", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -3572,6 +3365,7 @@ export function installFragmentMarkupBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["textContent"].get;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDDocumentFragment");
   return prototype;
 }
 
@@ -3587,6 +3381,7 @@ export function installShadowMarkupBindings(runtime, prototype) {
   Object.defineProperty(binding, "innerHTML", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDShadowRoot");
   return prototype;
 }
 
@@ -3635,6 +3430,7 @@ export function installElementScrollBindings(runtime, prototype) {
   Object.defineProperty(binding, "scrollBy", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDElement");
   return prototype;
 }
 
@@ -3680,6 +3476,7 @@ export function installViewportScrollBindings(runtime, prototype) {
   delete descriptors["pageXOffset"].set;
   delete descriptors["pageYOffset"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SandomViewport");
   return prototype;
 }
 
@@ -3775,6 +3572,15 @@ export function createDatasetTrapsBinding(runtime) {
     deleteProperty(target, property) {
       return runtime["deleteProperty"](target, property);
     },
+    has(target, property) {
+      return runtime["has"](target, property);
+    },
+    ownKeys(target) {
+      return runtime["ownKeys"](target);
+    },
+    getOwnPropertyDescriptor(target, property) {
+      return runtime["getOwnPropertyDescriptor"](target, property);
+    },
   };
   return binding;
 }
@@ -3793,6 +3599,7 @@ export function installShadowElementBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["shadowRoot"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDShadowElement");
   return prototype;
 }
 
@@ -3807,6 +3614,7 @@ export function installElementInternalsBindings(runtime, prototype) {
   Object.defineProperty(binding, "attachInternals", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -3827,18 +3635,7 @@ export function installSlotBindings(runtime, prototype) {
   Object.defineProperty(binding, "assignedElements", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
-  return prototype;
-}
-
-export function installShadowCloneBindings(runtime, prototype) {
-  const binding = {
-    cloneNode(deep = false) {
-      return runtime["cloneNode"](this, deep);
-    },
-  };
-  Object.defineProperty(binding, "cloneNode", {"enumerable": false});
-  const descriptors = Object.getOwnPropertyDescriptors(binding);
-  Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLSlotElement");
   return prototype;
 }
 
@@ -3860,6 +3657,7 @@ export function installDocumentConstructionBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["baseURI"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDDocument");
   return prototype;
 }
 
@@ -3901,6 +3699,7 @@ export function installDOMImplementationBindings(runtime, prototype) {
   Object.defineProperty(binding, "hasFeature", {"enumerable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "DOMImplementation");
   return prototype;
 }
 
@@ -3960,6 +3759,7 @@ export function installStyleDeclarationBindings(runtime, prototype) {
   delete descriptors["length"].set;
   delete descriptors["cssText"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSStyleDeclaration");
   return prototype;
 }
 
@@ -3980,6 +3780,7 @@ export function installSVGGraphicsBindings(runtime, prototype) {
   Object.defineProperty(binding, "getScreenCTM", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SVGGraphicsElement");
   return prototype;
 }
 
@@ -4032,6 +3833,7 @@ export function installElementGeometryBindings(runtime, prototype) {
   delete descriptors["scrollWidth"].set;
   delete descriptors["scrollHeight"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "ElementGeometry");
   return prototype;
 }
 
@@ -4065,6 +3867,7 @@ export function installHTMLElementGeometryBindings(runtime, prototype) {
   delete descriptors["offsetLeft"].set;
   delete descriptors["offsetParent"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "SDHTMLElement");
   return prototype;
 }
 
@@ -4103,6 +3906,7 @@ export function installDocumentGeometryBindings(runtime, prototype) {
   Object.defineProperty(binding, "caretPositionFromPoint", {"enumerable": false, "configurable": true, "writable": true});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "DocumentGeometry");
   return prototype;
 }
 
@@ -4126,6 +3930,7 @@ export function installElementAnimationBindings(runtime, prototype) {
   Object.defineProperty(binding, "getAnimations", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "Element");
   return prototype;
 }
 
@@ -4139,6 +3944,7 @@ export function installCSSAnimationBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["animationName"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSAnimation");
   return prototype;
 }
 
@@ -4152,6 +3958,7 @@ export function installCSSTransitionBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["transitionProperty"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSTransition");
   return prototype;
 }
 
@@ -4169,6 +3976,7 @@ export function installDocumentAnimationBindings(runtime, prototype) {
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["timeline"].set;
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "DocumentAnimation");
   return prototype;
 }
 
@@ -4198,6 +4006,7 @@ export function installRuleStyleDeclarationBindings(runtime, prototype) {
   Object.defineProperty(binding, "cssText", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "CSSStyleDeclaration");
   return prototype;
 }
 
@@ -4208,6 +4017,7 @@ export function installAttributeReflections(interfaces) {
       if (Object.hasOwn(prototype, key)) throw new Error(`${name}.${key} is already defined`);
       Object.defineProperty(prototype, key, { ...descriptor, enumerable: true, configurable: true });
     }
+    recordInstalledBinding(prototype, name);
   };
   define("Element", {
     get id() { return this._domCore.string("element_reflect_string", this._coreHandle, 0); },
@@ -4224,719 +4034,745 @@ export function installAttributeReflections(interfaces) {
   define("HTMLFieldSetElement", {
     get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 4); },
     set name(value) { this.setAttribute("name", `${value}`); },
+    get disabled() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 5) === 1; },
+    set disabled(value) { this._reflectSet(5, value ? 1 : 0); },
   });
   define("HTMLMapElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 5); },
-    set name(value) { this.setAttribute("name", `${value}`); },
-  });
-  define("HTMLOutputElement", {
     get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 6); },
     set name(value) { this.setAttribute("name", `${value}`); },
   });
-  define("HTMLSlotElement", {
+  define("HTMLOutputElement", {
     get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 7); },
     set name(value) { this.setAttribute("name", `${value}`); },
   });
+  define("HTMLSlotElement", {
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 8); },
+    set name(value) { this.setAttribute("name", `${value}`); },
+  });
   define("HTMLElement", {
-    get title() { return this._domCore.string("element_reflect_string", this._coreHandle, 8); },
+    get title() { return this._domCore.string("element_reflect_string", this._coreHandle, 9); },
     set title(value) { this.setAttribute("title", `${value}`); },
-    get lang() { return this._domCore.string("element_reflect_string", this._coreHandle, 9); },
+    get lang() { return this._domCore.string("element_reflect_string", this._coreHandle, 10); },
     set lang(value) { this.setAttribute("lang", `${value}`); },
-    get accessKey() { return this._domCore.string("element_reflect_string", this._coreHandle, 10); },
+    get accessKey() { return this._domCore.string("element_reflect_string", this._coreHandle, 11); },
     set accessKey(value) { this.setAttribute("accesskey", `${value}`); },
-    get dir() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 11); },
+    get dir() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 12); },
     set dir(value) { this.setAttribute("dir", `${value}`); },
-    get translate() { return this._domCore.status("element_reflect_state", this._coreHandle, 12) === 1; },
-    set translate(value) { this.setAttribute("translate", this._domCore.string("element_reflect_state_value", 12, value ? 1 : 0)); },
-    get draggable() { return this._domCore.status("element_reflect_state", this._coreHandle, 13) === 1; },
-    set draggable(value) { this.setAttribute("draggable", this._domCore.string("element_reflect_state_value", 13, value ? 1 : 0)); },
-    get spellcheck() { return this._domCore.status("element_reflect_state", this._coreHandle, 14) === 1; },
-    set spellcheck(value) { this.setAttribute("spellcheck", this._domCore.string("element_reflect_state_value", 14, value ? 1 : 0)); },
-    get writingSuggestions() { return this._domCore.status("element_reflect_state", this._coreHandle, 15) === 1 ? "true" : "false"; },
+    get translate() { return this._domCore.status("element_reflect_state", this._coreHandle, 13) === 1; },
+    set translate(value) { this._reflectSet(13, value ? 1 : 0); },
+    get draggable() { return this._domCore.status("element_reflect_state", this._coreHandle, 14) === 1; },
+    set draggable(value) { this._reflectSet(14, value ? 1 : 0); },
+    get spellcheck() { return this._domCore.status("element_reflect_state", this._coreHandle, 15) === 1; },
+    set spellcheck(value) { this._reflectSet(15, value ? 1 : 0); },
+    get writingSuggestions() { return this._domCore.status("element_reflect_state", this._coreHandle, 16) === 1 ? "true" : "false"; },
     set writingSuggestions(value) { this.setAttribute("writingsuggestions", `${value}`); },
-    get autocapitalize() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 16); },
+    get autocapitalize() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 17); },
     set autocapitalize(value) { this.setAttribute("autocapitalize", `${value}`); },
-    get enterKeyHint() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 17); },
+    get enterKeyHint() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 18); },
     set enterKeyHint(value) { this.setAttribute("enterkeyhint", `${value}`); },
-    get inputMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 18); },
+    get inputMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 19); },
     set inputMode(value) { this.setAttribute("inputmode", `${value}`); },
-    get inert() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 19) === 1; },
-    set inert(value) { if (value) this.setAttribute("inert", ""); else this.removeAttribute("inert"); },
-    get popover() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 20); },
-    set popover(value) { if (value === null) this.removeAttribute("popover"); else this.setAttribute("popover", `${value}`); },
+    get inert() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 20) === 1; },
+    set inert(value) { this._reflectSet(20, value ? 1 : 0); },
+    get popover() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 21); },
+    set popover(value) { this._reflectSet(21, 0, value === null ? null : `${value}`); },
   });
   define("HTMLAnchorElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 21); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 22); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 22); },
+    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 23); },
     set download(value) { this.setAttribute("download", `${value}`); },
-    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 23); },
+    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 24); },
     set ping(value) { this.setAttribute("ping", `${value}`.toWellFormed()); },
-    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 24); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 25); },
     set rel(value) { this.setAttribute("rel", `${value}`); },
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 25); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 26); },
     set target(value) { this.setAttribute("target", `${value}`); },
-    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 26); },
+    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 27); },
     set hreflang(value) { this.setAttribute("hreflang", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 27); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 28); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 28); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 29); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 29); },
+    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 30); },
     set coords(value) { this.setAttribute("coords", `${value}`); },
-    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 30); },
+    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 31); },
     set charset(value) { this.setAttribute("charset", `${value}`); },
-    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 31); },
+    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 32); },
     set rev(value) { this.setAttribute("rev", `${value}`); },
-    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 32); },
+    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 33); },
     set shape(value) { this.setAttribute("shape", `${value}`); },
   });
   define("HTMLAreaElement", {
-    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 33); },
+    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 34); },
     set alt(value) { this.setAttribute("alt", `${value}`); },
-    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 34); },
+    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 35); },
     set coords(value) { this.setAttribute("coords", `${value}`); },
-    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 35); },
+    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 36); },
     set shape(value) { this.setAttribute("shape", `${value}`); },
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 36); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 37); },
     set target(value) { this.setAttribute("target", `${value}`); },
-    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 37); },
+    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 38); },
     set download(value) { this.setAttribute("download", `${value}`); },
-    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 38); },
+    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 39); },
     set ping(value) { this.setAttribute("ping", `${value}`.toWellFormed()); },
-    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 39); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 40); },
     set rel(value) { this.setAttribute("rel", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 40); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 41); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get noHref() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 41) === 1; },
-    set noHref(value) { if (value) this.setAttribute("nohref", ""); else this.removeAttribute("nohref"); },
+    get noHref() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 42) === 1; },
+    set noHref(value) { this._reflectSet(42, value ? 1 : 0); },
   });
   define("HTMLBaseElement", {
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 42); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 43); },
     set target(value) { this.setAttribute("target", `${value}`); },
   });
   define("HTMLBodyElement", {
-    get text() { return this._domCore.string("element_reflect_string", this._coreHandle, 43); },
+    get text() { return this._domCore.string("element_reflect_string", this._coreHandle, 44); },
     set text(value) { this.setAttribute("text", value === null ? "" : `${value}`); },
-    get link() { return this._domCore.string("element_reflect_string", this._coreHandle, 44); },
+    get link() { return this._domCore.string("element_reflect_string", this._coreHandle, 45); },
     set link(value) { this.setAttribute("link", value === null ? "" : `${value}`); },
-    get vLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 45); },
+    get vLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 46); },
     set vLink(value) { this.setAttribute("vlink", value === null ? "" : `${value}`); },
-    get aLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 46); },
+    get aLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 47); },
     set aLink(value) { this.setAttribute("alink", value === null ? "" : `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 47); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 48); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
-    get background() { return this._domCore.string("element_reflect_string", this._coreHandle, 48); },
+    get background() { return this._domCore.string("element_reflect_string", this._coreHandle, 49); },
     set background(value) { this.setAttribute("background", `${value}`); },
   });
   define("HTMLBRElement", {
-    get clear() { return this._domCore.string("element_reflect_string", this._coreHandle, 49); },
+    get clear() { return this._domCore.string("element_reflect_string", this._coreHandle, 50); },
     set clear(value) { this.setAttribute("clear", `${value}`); },
   });
   define("HTMLButtonElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 50); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 51); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 51); },
+    get type() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 52); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 52); },
+    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 53); },
     set formEnctype(value) { this.setAttribute("formenctype", `${value}`); },
-    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 53); },
+    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 54); },
     set formMethod(value) { this.setAttribute("formmethod", `${value}`); },
-    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 54) === 1; },
-    set formNoValidate(value) { if (value) this.setAttribute("formnovalidate", ""); else this.removeAttribute("formnovalidate"); },
-    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 55); },
+    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 55) === 1; },
+    set formNoValidate(value) { this._reflectSet(55, value ? 1 : 0); },
+    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 56); },
     set formTarget(value) { this.setAttribute("formtarget", `${value}`); },
-    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 56); },
+    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 57); },
     set popoverTargetAction(value) { this.setAttribute("popovertargetaction", `${value}`); },
+    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 58); },
+    set value(value) { this.setAttribute("value", `${value}`); },
   });
   define("HTMLDataElement", {
-    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 57); },
+    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 59); },
     set value(value) { this.setAttribute("value", `${value}`); },
   });
   define("HTMLDirectoryElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 58) === 1; },
-    set compact(value) { if (value) this.setAttribute("compact", ""); else this.removeAttribute("compact"); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 60) === 1; },
+    set compact(value) { this._reflectSet(60, value ? 1 : 0); },
   });
   define("HTMLDivElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 59); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 61); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLDListElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 60) === 1; },
-    set compact(value) { if (value) this.setAttribute("compact", ""); else this.removeAttribute("compact"); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 62) === 1; },
+    set compact(value) { this._reflectSet(62, value ? 1 : 0); },
   });
   define("HTMLEmbedElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 61); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 63); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 62); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 64); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 63); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 65); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 64); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 66); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 65); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 67); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 66); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 68); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLFontElement", {
-    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 67); },
+    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 69); },
     set color(value) { this.setAttribute("color", value === null ? "" : `${value}`); },
-    get face() { return this._domCore.string("element_reflect_string", this._coreHandle, 68); },
+    get face() { return this._domCore.string("element_reflect_string", this._coreHandle, 70); },
     set face(value) { this.setAttribute("face", `${value}`); },
-    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 69); },
+    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 71); },
     set size(value) { this.setAttribute("size", `${value}`); },
   });
   define("HTMLFormElement", {
-    get action() { return this._domCore.string("element_reflect_url", this._coreHandle, 70); },
+    get action() { return this._domCore.string("element_reflect_url", this._coreHandle, 72); },
     set action(value) { this.setAttribute("action", `${value}`.toWellFormed()); },
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 71); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 73); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get method() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 72); },
+    get method() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 74); },
     set method(value) { this.setAttribute("method", `${value}`); },
-    get enctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 73); },
+    get enctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 75); },
     set enctype(value) { this.setAttribute("enctype", `${value}`); },
-    get encoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 74); },
+    get encoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 76); },
     set encoding(value) { this.setAttribute("enctype", `${value}`); },
-    get autocomplete() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 75); },
+    get autocomplete() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 77); },
     set autocomplete(value) { this.setAttribute("autocomplete", `${value}`); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 78); },
+    set target(value) { this.setAttribute("target", `${value}`); },
+    get acceptCharset() { return this._domCore.string("element_reflect_string", this._coreHandle, 79); },
+    set acceptCharset(value) { this.setAttribute("accept-charset", `${value}`); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 80); },
+    set rel(value) { this.setAttribute("rel", `${value}`); },
+    get noValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 81) === 1; },
+    set noValidate(value) { this._reflectSet(81, value ? 1 : 0); },
   });
   define("HTMLFrameElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 76); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 82); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 77); },
+    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 83); },
     set scrolling(value) { this.setAttribute("scrolling", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 78); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 84); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 79); },
+    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 85); },
     set frameBorder(value) { this.setAttribute("frameborder", `${value}`); },
-    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 80); },
+    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 86); },
     set longDesc(value) { this.setAttribute("longdesc", `${value}`.toWellFormed()); },
-    get noResize() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 81) === 1; },
-    set noResize(value) { if (value) this.setAttribute("noresize", ""); else this.removeAttribute("noresize"); },
-    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 82); },
+    get noResize() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 87) === 1; },
+    set noResize(value) { this._reflectSet(87, value ? 1 : 0); },
+    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 88); },
     set marginHeight(value) { this.setAttribute("marginheight", value === null ? "" : `${value}`); },
-    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 83); },
+    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 89); },
     set marginWidth(value) { this.setAttribute("marginwidth", value === null ? "" : `${value}`); },
   });
   define("HTMLFrameSetElement", {
-    get cols() { return this._domCore.string("element_reflect_string", this._coreHandle, 84); },
+    get cols() { return this._domCore.string("element_reflect_string", this._coreHandle, 90); },
     set cols(value) { this.setAttribute("cols", `${value}`); },
-    get rows() { return this._domCore.string("element_reflect_string", this._coreHandle, 85); },
+    get rows() { return this._domCore.string("element_reflect_string", this._coreHandle, 91); },
     set rows(value) { this.setAttribute("rows", `${value}`); },
   });
   define("HTMLHeadingElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 86); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 92); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLHRElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 87); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 93); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 88); },
+    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 94); },
     set color(value) { this.setAttribute("color", `${value}`); },
-    get noShade() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 89) === 1; },
-    set noShade(value) { if (value) this.setAttribute("noshade", ""); else this.removeAttribute("noshade"); },
-    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 90); },
+    get noShade() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 95) === 1; },
+    set noShade(value) { this._reflectSet(95, value ? 1 : 0); },
+    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 96); },
     set size(value) { this.setAttribute("size", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 91); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 97); },
     set width(value) { this.setAttribute("width", `${value}`); },
   });
   define("HTMLHtmlElement", {
-    get version() { return this._domCore.string("element_reflect_string", this._coreHandle, 92); },
+    get version() { return this._domCore.string("element_reflect_string", this._coreHandle, 98); },
     set version(value) { this.setAttribute("version", `${value}`); },
   });
   define("HTMLIFrameElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 93); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 99); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 94); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 100); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get allow() { return this._domCore.string("element_reflect_string", this._coreHandle, 95); },
+    get allow() { return this._domCore.string("element_reflect_string", this._coreHandle, 101); },
     set allow(value) { this.setAttribute("allow", `${value}`); },
-    get allowFullscreen() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 96) === 1; },
-    set allowFullscreen(value) { if (value) this.setAttribute("allowfullscreen", ""); else this.removeAttribute("allowfullscreen"); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 97); },
+    get allowFullscreen() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 102) === 1; },
+    set allowFullscreen(value) { this._reflectSet(102, value ? 1 : 0); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 103); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 98); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 104); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 99); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 105); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 100); },
+    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 106); },
     set loading(value) { this.setAttribute("loading", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 101); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 107); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 102); },
+    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 108); },
     set scrolling(value) { this.setAttribute("scrolling", `${value}`); },
-    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 103); },
+    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 109); },
     set frameBorder(value) { this.setAttribute("frameborder", `${value}`); },
-    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 104); },
+    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 110); },
     set longDesc(value) { this.setAttribute("longdesc", `${value}`.toWellFormed()); },
-    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 105); },
+    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 111); },
     set marginHeight(value) { this.setAttribute("marginheight", value === null ? "" : `${value}`); },
-    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 106); },
+    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 112); },
     set marginWidth(value) { this.setAttribute("marginwidth", value === null ? "" : `${value}`); },
   });
   define("HTMLImageElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 107); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 113); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 108); },
-    set crossOrigin(value) { if (value === null) this.removeAttribute("crossorigin"); else this.setAttribute("crossorigin", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 109); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 114); },
+    set crossOrigin(value) { this._reflectSet(114, 0, value === null ? null : `${value}`); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 115); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get decoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 110); },
+    get decoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 116); },
     set decoding(value) { this.setAttribute("decoding", `${value}`); },
-    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 111); },
+    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 117); },
     set loading(value) { this.setAttribute("loading", `${value}`); },
-    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 112); },
+    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 118); },
     set fetchPriority(value) { this.setAttribute("fetchpriority", `${value}`); },
-    get lowsrc() { return this._domCore.string("element_reflect_url", this._coreHandle, 113); },
+    get lowsrc() { return this._domCore.string("element_reflect_url", this._coreHandle, 119); },
     set lowsrc(value) { this.setAttribute("lowsrc", `${value}`.toWellFormed()); },
-    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 114); },
-    set hspace(value) { const number = this._domCore.status("element_reflect_number_value", 114, +value); if (number !== number) throw new DOMException(`hspace: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("hspace", String(number)); },
-    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 115); },
-    set vspace(value) { const number = this._domCore.status("element_reflect_number_value", 115, +value); if (number !== number) throw new DOMException(`vspace: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("vspace", String(number)); },
-    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 116); },
+    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 120); },
+    set hspace(value) { this._reflectSet(120, +value); },
+    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 121); },
+    set vspace(value) { this._reflectSet(121, +value); },
+    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 122); },
     set longDesc(value) { this.setAttribute("longdesc", `${value}`.toWellFormed()); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 117); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 123); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 118); },
+    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 124); },
     set alt(value) { this.setAttribute("alt", `${value}`); },
-    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 119); },
+    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 125); },
     set srcset(value) { this.setAttribute("srcset", `${value}`.toWellFormed()); },
-    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 120); },
+    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 126); },
     set sizes(value) { this.setAttribute("sizes", `${value}`); },
-    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 121); },
+    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 127); },
     set useMap(value) { this.setAttribute("usemap", `${value}`); },
-    get isMap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 122) === 1; },
-    set isMap(value) { if (value) this.setAttribute("ismap", ""); else this.removeAttribute("ismap"); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 123); },
+    get isMap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 128) === 1; },
+    set isMap(value) { this._reflectSet(128, value ? 1 : 0); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 129); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 124); },
+    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 130); },
     set border(value) { this.setAttribute("border", value === null ? "" : `${value}`); },
   });
   define("HTMLInputElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 125); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 131); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get accept() { return this._domCore.string("element_reflect_string", this._coreHandle, 126); },
+    get accept() { return this._domCore.string("element_reflect_string", this._coreHandle, 132); },
     set accept(value) { this.setAttribute("accept", `${value}`); },
-    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 127); },
+    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 133); },
     set alt(value) { this.setAttribute("alt", `${value}`); },
-    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 128); },
+    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 134); },
     set dirName(value) { this.setAttribute("dirname", `${value}`); },
-    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 129); },
+    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 135); },
     set formEnctype(value) { this.setAttribute("formenctype", `${value}`); },
-    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 130); },
+    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 136); },
     set formMethod(value) { this.setAttribute("formmethod", `${value}`); },
-    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 131) === 1; },
-    set formNoValidate(value) { if (value) this.setAttribute("formnovalidate", ""); else this.removeAttribute("formnovalidate"); },
-    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 132); },
+    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 137) === 1; },
+    set formNoValidate(value) { this._reflectSet(137, value ? 1 : 0); },
+    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 138); },
     set formTarget(value) { this.setAttribute("formtarget", `${value}`); },
-    get max() { return this._domCore.string("element_reflect_string", this._coreHandle, 133); },
+    get max() { return this._domCore.string("element_reflect_string", this._coreHandle, 139); },
     set max(value) { this.setAttribute("max", `${value}`); },
-    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 134); },
-    set maxLength(value) { const number = this._domCore.status("element_reflect_number_value", 134, +value); if (number !== number) throw new DOMException(`maxLength: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("maxlength", String(number)); },
-    get min() { return this._domCore.string("element_reflect_string", this._coreHandle, 135); },
+    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 140); },
+    set maxLength(value) { this._reflectSet(140, +value); },
+    get min() { return this._domCore.string("element_reflect_string", this._coreHandle, 141); },
     set min(value) { this.setAttribute("min", `${value}`); },
-    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 136); },
-    set minLength(value) { const number = this._domCore.status("element_reflect_number_value", 136, +value); if (number !== number) throw new DOMException(`minLength: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("minlength", String(number)); },
-    get multiple() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 137) === 1; },
-    set multiple(value) { if (value) this.setAttribute("multiple", ""); else this.removeAttribute("multiple"); },
-    get pattern() { return this._domCore.string("element_reflect_string", this._coreHandle, 138); },
+    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 142); },
+    set minLength(value) { this._reflectSet(142, +value); },
+    get multiple() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 143) === 1; },
+    set multiple(value) { this._reflectSet(143, value ? 1 : 0); },
+    get pattern() { return this._domCore.string("element_reflect_string", this._coreHandle, 144); },
     set pattern(value) { this.setAttribute("pattern", `${value}`); },
-    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 139) === 1; },
-    set readOnly(value) { if (value) this.setAttribute("readonly", ""); else this.removeAttribute("readonly"); },
-    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 140) === 1; },
-    set required(value) { if (value) this.setAttribute("required", ""); else this.removeAttribute("required"); },
-    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 141); },
-    set size(value) { const number = this._domCore.status("element_reflect_number_value", 141, +value); if (number !== number) throw new DOMException(`size: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("size", String(number)); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 142); },
+    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 145) === 1; },
+    set readOnly(value) { this._reflectSet(145, value ? 1 : 0); },
+    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 146) === 1; },
+    set required(value) { this._reflectSet(146, value ? 1 : 0); },
+    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 147); },
+    set size(value) { this._reflectSet(147, +value); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 148); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get step() { return this._domCore.string("element_reflect_string", this._coreHandle, 143); },
+    get step() { return this._domCore.string("element_reflect_string", this._coreHandle, 149); },
     set step(value) { this.setAttribute("step", `${value}`); },
-    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 144); },
+    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 150); },
     set popoverTargetAction(value) { this.setAttribute("popovertargetaction", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 145); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 151); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 146); },
+    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 152); },
     set useMap(value) { this.setAttribute("usemap", `${value}`); },
+    get placeholder() { return this._domCore.string("element_reflect_string", this._coreHandle, 153); },
+    set placeholder(value) { this.setAttribute("placeholder", `${value}`); },
+  });
+  define("HTMLLabelElement", {
+    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 154); },
+    set htmlFor(value) { this.setAttribute("for", `${value}`); },
   });
   define("HTMLLegendElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 147); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 155); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLLIElement", {
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 148); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 156); },
     set type(value) { this.setAttribute("type", `${value}`); },
   });
   define("HTMLLinkElement", {
-    get href() { return this._domCore.string("element_reflect_url", this._coreHandle, 149); },
+    get href() { return this._domCore.string("element_reflect_url", this._coreHandle, 157); },
     set href(value) { this.setAttribute("href", `${value}`.toWellFormed()); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 150); },
-    set crossOrigin(value) { if (value === null) this.removeAttribute("crossorigin"); else this.setAttribute("crossorigin", `${value}`); },
-    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 151); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 158); },
+    set crossOrigin(value) { this._reflectSet(158, 0, value === null ? null : `${value}`); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 159); },
     set rel(value) { this.setAttribute("rel", `${value}`); },
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 152); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 160); },
     set media(value) { this.setAttribute("media", `${value}`); },
-    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 153); },
+    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 161); },
     set integrity(value) { this.setAttribute("integrity", `${value}`); },
-    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 154); },
+    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 162); },
     set hreflang(value) { this.setAttribute("hreflang", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 155); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 163); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get imageSrcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 156); },
+    get imageSrcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 164); },
     set imageSrcset(value) { this.setAttribute("imagesrcset", `${value}`.toWellFormed()); },
-    get imageSizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 157); },
+    get imageSizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 165); },
     set imageSizes(value) { this.setAttribute("imagesizes", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 158); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 166); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 159); },
+    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 167); },
     set fetchPriority(value) { this.setAttribute("fetchpriority", `${value}`); },
-    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 160); },
+    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 168); },
     set charset(value) { this.setAttribute("charset", `${value}`); },
-    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 161); },
+    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 169); },
     set rev(value) { this.setAttribute("rev", `${value}`); },
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 162); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 170); },
     set target(value) { this.setAttribute("target", `${value}`); },
   });
   define("HTMLMarqueeElement", {
-    get behavior() { return this._domCore.string("element_reflect_string", this._coreHandle, 163); },
+    get behavior() { return this._domCore.string("element_reflect_string", this._coreHandle, 171); },
     set behavior(value) { this.setAttribute("behavior", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 164); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 172); },
     set bgColor(value) { this.setAttribute("bgcolor", `${value}`); },
-    get direction() { return this._domCore.string("element_reflect_string", this._coreHandle, 165); },
+    get direction() { return this._domCore.string("element_reflect_string", this._coreHandle, 173); },
     set direction(value) { this.setAttribute("direction", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 166); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 174); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 167); },
-    set hspace(value) { const number = this._domCore.status("element_reflect_number_value", 167, +value); if (number !== number) throw new DOMException(`hspace: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("hspace", String(number)); },
-    get scrollAmount() { return this._domCore.status("element_reflect_number", this._coreHandle, 168); },
-    set scrollAmount(value) { const number = this._domCore.status("element_reflect_number_value", 168, +value); if (number !== number) throw new DOMException(`scrollAmount: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("scrollamount", String(number)); },
-    get scrollDelay() { return this._domCore.status("element_reflect_number", this._coreHandle, 169); },
-    set scrollDelay(value) { const number = this._domCore.status("element_reflect_number_value", 169, +value); if (number !== number) throw new DOMException(`scrollDelay: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("scrolldelay", String(number)); },
-    get trueSpeed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 170) === 1; },
-    set trueSpeed(value) { if (value) this.setAttribute("truespeed", ""); else this.removeAttribute("truespeed"); },
-    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 171); },
-    set vspace(value) { const number = this._domCore.status("element_reflect_number_value", 171, +value); if (number !== number) throw new DOMException(`vspace: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("vspace", String(number)); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 172); },
+    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 175); },
+    set hspace(value) { this._reflectSet(175, +value); },
+    get scrollAmount() { return this._domCore.status("element_reflect_number", this._coreHandle, 176); },
+    set scrollAmount(value) { this._reflectSet(176, +value); },
+    get scrollDelay() { return this._domCore.status("element_reflect_number", this._coreHandle, 177); },
+    set scrollDelay(value) { this._reflectSet(177, +value); },
+    get trueSpeed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 178) === 1; },
+    set trueSpeed(value) { this._reflectSet(178, value ? 1 : 0); },
+    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 179); },
+    set vspace(value) { this._reflectSet(179, +value); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 180); },
     set width(value) { this.setAttribute("width", `${value}`); },
   });
   define("HTMLMediaElement", {
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 173); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 181); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 174); },
-    set crossOrigin(value) { if (value === null) this.removeAttribute("crossorigin"); else this.setAttribute("crossorigin", `${value}`); },
-    get autoplay() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 175) === 1; },
-    set autoplay(value) { if (value) this.setAttribute("autoplay", ""); else this.removeAttribute("autoplay"); },
-    get loop() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 176) === 1; },
-    set loop(value) { if (value) this.setAttribute("loop", ""); else this.removeAttribute("loop"); },
-    get controls() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 177) === 1; },
-    set controls(value) { if (value) this.setAttribute("controls", ""); else this.removeAttribute("controls"); },
-    get defaultMuted() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 178) === 1; },
-    set defaultMuted(value) { if (value) this.setAttribute("muted", ""); else this.removeAttribute("muted"); },
-    get disableRemotePlayback() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 179) === 1; },
-    set disableRemotePlayback(value) { if (value) this.setAttribute("disableremoteplayback", ""); else this.removeAttribute("disableremoteplayback"); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 182); },
+    set crossOrigin(value) { this._reflectSet(182, 0, value === null ? null : `${value}`); },
+    get autoplay() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 183) === 1; },
+    set autoplay(value) { this._reflectSet(183, value ? 1 : 0); },
+    get loop() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 184) === 1; },
+    set loop(value) { this._reflectSet(184, value ? 1 : 0); },
+    get controls() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 185) === 1; },
+    set controls(value) { this._reflectSet(185, value ? 1 : 0); },
+    get defaultMuted() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 186) === 1; },
+    set defaultMuted(value) { this._reflectSet(186, value ? 1 : 0); },
+    get disableRemotePlayback() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 187) === 1; },
+    set disableRemotePlayback(value) { this._reflectSet(187, value ? 1 : 0); },
   });
   define("HTMLMenuElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 180) === 1; },
-    set compact(value) { if (value) this.setAttribute("compact", ""); else this.removeAttribute("compact"); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 188) === 1; },
+    set compact(value) { this._reflectSet(188, value ? 1 : 0); },
   });
   define("HTMLMetaElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 181); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 189); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get httpEquiv() { return this._domCore.string("element_reflect_string", this._coreHandle, 182); },
+    get httpEquiv() { return this._domCore.string("element_reflect_string", this._coreHandle, 190); },
     set httpEquiv(value) { this.setAttribute("http-equiv", `${value}`); },
-    get content() { return this._domCore.string("element_reflect_string", this._coreHandle, 183); },
+    get content() { return this._domCore.string("element_reflect_string", this._coreHandle, 191); },
     set content(value) { this.setAttribute("content", `${value}`); },
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 184); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 192); },
     set media(value) { this.setAttribute("media", `${value}`); },
-    get scheme() { return this._domCore.string("element_reflect_string", this._coreHandle, 185); },
+    get scheme() { return this._domCore.string("element_reflect_string", this._coreHandle, 193); },
     set scheme(value) { this.setAttribute("scheme", `${value}`); },
   });
   define("HTMLModElement", {
-    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 186); },
+    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 194); },
     set cite(value) { this.setAttribute("cite", `${value}`.toWellFormed()); },
-    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 187); },
+    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 195); },
     set dateTime(value) { this.setAttribute("datetime", `${value}`); },
   });
   define("HTMLObjectElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 188); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 196); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get data() { return this._domCore.string("element_reflect_url", this._coreHandle, 189); },
+    get data() { return this._domCore.string("element_reflect_url", this._coreHandle, 197); },
     set data(value) { this.setAttribute("data", `${value}`.toWellFormed()); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 190); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 198); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 191); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 199); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 192); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 200); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 193); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 201); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get archive() { return this._domCore.string("element_reflect_string", this._coreHandle, 194); },
+    get archive() { return this._domCore.string("element_reflect_string", this._coreHandle, 202); },
     set archive(value) { this.setAttribute("archive", `${value}`); },
-    get code() { return this._domCore.string("element_reflect_string", this._coreHandle, 195); },
+    get code() { return this._domCore.string("element_reflect_string", this._coreHandle, 203); },
     set code(value) { this.setAttribute("code", `${value}`); },
-    get declare() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 196) === 1; },
-    set declare(value) { if (value) this.setAttribute("declare", ""); else this.removeAttribute("declare"); },
-    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 197); },
-    set hspace(value) { const number = this._domCore.status("element_reflect_number_value", 197, +value); if (number !== number) throw new DOMException(`hspace: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("hspace", String(number)); },
-    get standby() { return this._domCore.string("element_reflect_string", this._coreHandle, 198); },
+    get declare() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 204) === 1; },
+    set declare(value) { this._reflectSet(204, value ? 1 : 0); },
+    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 205); },
+    set hspace(value) { this._reflectSet(205, +value); },
+    get standby() { return this._domCore.string("element_reflect_string", this._coreHandle, 206); },
     set standby(value) { this.setAttribute("standby", `${value}`); },
-    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 199); },
-    set vspace(value) { const number = this._domCore.status("element_reflect_number_value", 199, +value); if (number !== number) throw new DOMException(`vspace: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("vspace", String(number)); },
-    get codeBase() { return this._domCore.string("element_reflect_url", this._coreHandle, 200); },
+    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 207); },
+    set vspace(value) { this._reflectSet(207, +value); },
+    get codeBase() { return this._domCore.string("element_reflect_url", this._coreHandle, 208); },
     set codeBase(value) { this.setAttribute("codebase", `${value}`); },
-    get codeType() { return this._domCore.string("element_reflect_string", this._coreHandle, 201); },
+    get codeType() { return this._domCore.string("element_reflect_string", this._coreHandle, 209); },
     set codeType(value) { this.setAttribute("codetype", `${value}`); },
-    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 202); },
+    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 210); },
     set useMap(value) { this.setAttribute("usemap", `${value}`); },
-    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 203); },
+    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 211); },
     set border(value) { this.setAttribute("border", value === null ? "" : `${value}`); },
   });
   define("HTMLOListElement", {
-    get reversed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 204) === 1; },
-    set reversed(value) { if (value) this.setAttribute("reversed", ""); else this.removeAttribute("reversed"); },
-    get start() { return this._domCore.status("element_reflect_number", this._coreHandle, 205); },
-    set start(value) { const number = this._domCore.status("element_reflect_number_value", 205, +value); if (number !== number) throw new DOMException(`start: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("start", String(number)); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 206); },
+    get reversed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 212) === 1; },
+    set reversed(value) { this._reflectSet(212, value ? 1 : 0); },
+    get start() { return this._domCore.status("element_reflect_number", this._coreHandle, 213); },
+    set start(value) { this._reflectSet(213, +value); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 214); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 207) === 1; },
-    set compact(value) { if (value) this.setAttribute("compact", ""); else this.removeAttribute("compact"); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 215) === 1; },
+    set compact(value) { this._reflectSet(215, value ? 1 : 0); },
   });
   define("HTMLOptGroupElement", {
-    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 208); },
+    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 216); },
     set label(value) { this.setAttribute("label", `${value}`); },
   });
+  define("HTMLOptionElement", {
+    get defaultSelected() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 217) === 1; },
+    set defaultSelected(value) { this._reflectSet(217, value ? 1 : 0); },
+  });
   define("HTMLParagraphElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 209); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 218); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLParamElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 210); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 219); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 211); },
+    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 220); },
     set value(value) { this.setAttribute("value", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 212); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 221); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get valueType() { return this._domCore.string("element_reflect_string", this._coreHandle, 213); },
+    get valueType() { return this._domCore.string("element_reflect_string", this._coreHandle, 222); },
     set valueType(value) { this.setAttribute("valuetype", `${value}`); },
   });
   define("HTMLPreElement", {
-    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 214); },
-    set width(value) { const number = this._domCore.status("element_reflect_number_value", 214, +value); if (number !== number) throw new DOMException(`width: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("width", String(number)); },
+    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 223); },
+    set width(value) { this._reflectSet(223, +value); },
   });
   define("HTMLQuoteElement", {
-    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 215); },
+    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 224); },
     set cite(value) { this.setAttribute("cite", `${value}`.toWellFormed()); },
   });
   define("HTMLScriptElement", {
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 216); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 225); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 217); },
+    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 226); },
     set charset(value) { this.setAttribute("charset", `${value}`); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 218); },
-    set crossOrigin(value) { if (value === null) this.removeAttribute("crossorigin"); else this.setAttribute("crossorigin", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 219); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 227); },
+    set crossOrigin(value) { this._reflectSet(227, 0, value === null ? null : `${value}`); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 228); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 220); },
+    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 229); },
     set fetchPriority(value) { this.setAttribute("fetchpriority", `${value}`); },
-    get defer() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 221) === 1; },
-    set defer(value) { if (value) this.setAttribute("defer", ""); else this.removeAttribute("defer"); },
-    get noModule() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 222) === 1; },
-    set noModule(value) { if (value) this.setAttribute("nomodule", ""); else this.removeAttribute("nomodule"); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 223); },
+    get defer() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 230) === 1; },
+    set defer(value) { this._reflectSet(230, value ? 1 : 0); },
+    get noModule() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 231) === 1; },
+    set noModule(value) { this._reflectSet(231, value ? 1 : 0); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 232); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 224); },
+    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 233); },
     set integrity(value) { this.setAttribute("integrity", `${value}`); },
-    get event() { return this._domCore.string("element_reflect_string", this._coreHandle, 225); },
+    get event() { return this._domCore.string("element_reflect_string", this._coreHandle, 234); },
     set event(value) { this.setAttribute("event", `${value}`); },
-    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 226); },
+    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 235); },
     set htmlFor(value) { this.setAttribute("for", `${value}`); },
   });
   define("HTMLSelectElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 227); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 236); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 228); },
-    set size(value) { const number = this._domCore.status("element_reflect_number_value", 228, +value); if (number !== number) throw new DOMException(`size: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("size", String(number)); },
-    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 229) === 1; },
-    set required(value) { if (value) this.setAttribute("required", ""); else this.removeAttribute("required"); },
+    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 237); },
+    set size(value) { this._reflectSet(237, +value); },
+    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 238) === 1; },
+    set required(value) { this._reflectSet(238, value ? 1 : 0); },
+    get multiple() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 239) === 1; },
+    set multiple(value) { this._reflectSet(239, value ? 1 : 0); },
   });
   define("HTMLSourceElement", {
-    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 230); },
-    set width(value) { const number = this._domCore.status("element_reflect_number_value", 230, +value); if (number !== number) throw new DOMException(`width: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("width", String(number)); },
-    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 231); },
-    set height(value) { const number = this._domCore.status("element_reflect_number_value", 231, +value); if (number !== number) throw new DOMException(`height: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("height", String(number)); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 232); },
+    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 240); },
+    set width(value) { this._reflectSet(240, +value); },
+    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 241); },
+    set height(value) { this._reflectSet(241, +value); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 242); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 233); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 243); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 234); },
+    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 244); },
     set srcset(value) { this.setAttribute("srcset", `${value}`.toWellFormed()); },
-    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 235); },
+    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 245); },
     set sizes(value) { this.setAttribute("sizes", `${value}`); },
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 236); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 246); },
     set media(value) { this.setAttribute("media", `${value}`); },
   });
   define("HTMLStyleElement", {
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 237); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 247); },
     set media(value) { this.setAttribute("media", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 238); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 248); },
     set type(value) { this.setAttribute("type", `${value}`); },
   });
   define("HTMLTableCaptionElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 239); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 249); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLTableCellElement", {
-    get colSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 240); },
-    set colSpan(value) { const number = this._domCore.status("element_reflect_number_value", 240, +value); if (number !== number) throw new DOMException(`colSpan: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("colspan", String(number)); },
-    get rowSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 241); },
-    set rowSpan(value) { const number = this._domCore.status("element_reflect_number_value", 241, +value); if (number !== number) throw new DOMException(`rowSpan: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("rowspan", String(number)); },
-    get headers() { return this._domCore.string("element_reflect_string", this._coreHandle, 242); },
+    get colSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 250); },
+    set colSpan(value) { this._reflectSet(250, +value); },
+    get rowSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 251); },
+    set rowSpan(value) { this._reflectSet(251, +value); },
+    get headers() { return this._domCore.string("element_reflect_string", this._coreHandle, 252); },
     set headers(value) { this.setAttribute("headers", `${value}`); },
-    get scope() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 243); },
+    get scope() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 253); },
     set scope(value) { this.setAttribute("scope", `${value}`); },
-    get abbr() { return this._domCore.string("element_reflect_string", this._coreHandle, 244); },
+    get abbr() { return this._domCore.string("element_reflect_string", this._coreHandle, 254); },
     set abbr(value) { this.setAttribute("abbr", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 245); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 255); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get axis() { return this._domCore.string("element_reflect_string", this._coreHandle, 246); },
+    get axis() { return this._domCore.string("element_reflect_string", this._coreHandle, 256); },
     set axis(value) { this.setAttribute("axis", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 247); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 257); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 248); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 258); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 249); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 259); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 250); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 260); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get noWrap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 251) === 1; },
-    set noWrap(value) { if (value) this.setAttribute("nowrap", ""); else this.removeAttribute("nowrap"); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 252); },
+    get noWrap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 261) === 1; },
+    set noWrap(value) { this._reflectSet(261, value ? 1 : 0); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 262); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 253); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 263); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
   });
   define("HTMLTableColElement", {
-    get span() { return this._domCore.status("element_reflect_number", this._coreHandle, 254); },
-    set span(value) { const number = this._domCore.status("element_reflect_number_value", 254, +value); if (number !== number) throw new DOMException(`span: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("span", String(number)); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 255); },
+    get span() { return this._domCore.status("element_reflect_number", this._coreHandle, 264); },
+    set span(value) { this._reflectSet(264, +value); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 265); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 256); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 266); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 257); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 267); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 258); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 268); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 259); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 269); },
     set width(value) { this.setAttribute("width", `${value}`); },
   });
   define("HTMLTableElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 260); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 270); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 261); },
+    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 271); },
     set border(value) { this.setAttribute("border", `${value}`); },
-    get frame() { return this._domCore.string("element_reflect_string", this._coreHandle, 262); },
+    get frame() { return this._domCore.string("element_reflect_string", this._coreHandle, 272); },
     set frame(value) { this.setAttribute("frame", `${value}`); },
-    get rules() { return this._domCore.string("element_reflect_string", this._coreHandle, 263); },
+    get rules() { return this._domCore.string("element_reflect_string", this._coreHandle, 273); },
     set rules(value) { this.setAttribute("rules", `${value}`); },
-    get summary() { return this._domCore.string("element_reflect_string", this._coreHandle, 264); },
+    get summary() { return this._domCore.string("element_reflect_string", this._coreHandle, 274); },
     set summary(value) { this.setAttribute("summary", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 265); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 275); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 266); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 276); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
-    get cellPadding() { return this._domCore.string("element_reflect_string", this._coreHandle, 267); },
+    get cellPadding() { return this._domCore.string("element_reflect_string", this._coreHandle, 277); },
     set cellPadding(value) { this.setAttribute("cellpadding", value === null ? "" : `${value}`); },
-    get cellSpacing() { return this._domCore.string("element_reflect_string", this._coreHandle, 268); },
+    get cellSpacing() { return this._domCore.string("element_reflect_string", this._coreHandle, 278); },
     set cellSpacing(value) { this.setAttribute("cellspacing", value === null ? "" : `${value}`); },
   });
   define("HTMLTableRowElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 269); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 279); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 270); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 280); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 271); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 281); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 272); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 282); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 273); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 283); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
   });
   define("HTMLTableSectionElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 274); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 284); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 275); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 285); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 276); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 286); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 277); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 287); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
   });
   define("HTMLTemplateElement", {
-    get shadowRootMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 278); },
+    get shadowRootMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 288); },
     set shadowRootMode(value) { this.setAttribute("shadowrootmode", `${value}`); },
-    get shadowRootDelegatesFocus() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 279) === 1; },
-    set shadowRootDelegatesFocus(value) { if (value) this.setAttribute("shadowrootdelegatesfocus", ""); else this.removeAttribute("shadowrootdelegatesfocus"); },
-    get shadowRootClonable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 280) === 1; },
-    set shadowRootClonable(value) { if (value) this.setAttribute("shadowrootclonable", ""); else this.removeAttribute("shadowrootclonable"); },
-    get shadowRootSerializable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 281) === 1; },
-    set shadowRootSerializable(value) { if (value) this.setAttribute("shadowrootserializable", ""); else this.removeAttribute("shadowrootserializable"); },
-    get shadowRootCustomElementRegistry() { return this._domCore.string("element_reflect_string", this._coreHandle, 282); },
+    get shadowRootDelegatesFocus() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 289) === 1; },
+    set shadowRootDelegatesFocus(value) { this._reflectSet(289, value ? 1 : 0); },
+    get shadowRootClonable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 290) === 1; },
+    set shadowRootClonable(value) { this._reflectSet(290, value ? 1 : 0); },
+    get shadowRootSerializable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 291) === 1; },
+    set shadowRootSerializable(value) { this._reflectSet(291, value ? 1 : 0); },
+    get shadowRootCustomElementRegistry() { return this._domCore.string("element_reflect_string", this._coreHandle, 292); },
     set shadowRootCustomElementRegistry(value) { this.setAttribute("shadowrootcustomelementregistry", `${value}`); },
-    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 283); },
+    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 293); },
     set htmlFor(value) { this.setAttribute("for", `${value}`); },
   });
   define("HTMLTextAreaElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 284); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 294); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get rows() { return this._domCore.status("element_reflect_number", this._coreHandle, 285); },
-    set rows(value) { const number = this._domCore.status("element_reflect_number_value", 285, +value); if (number !== number) throw new DOMException(`rows: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("rows", String(number)); },
-    get cols() { return this._domCore.status("element_reflect_number", this._coreHandle, 286); },
-    set cols(value) { const number = this._domCore.status("element_reflect_number_value", 286, +value); if (number !== number) throw new DOMException(`cols: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("cols", String(number)); },
-    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 287); },
+    get rows() { return this._domCore.status("element_reflect_number", this._coreHandle, 295); },
+    set rows(value) { this._reflectSet(295, +value); },
+    get cols() { return this._domCore.status("element_reflect_number", this._coreHandle, 296); },
+    set cols(value) { this._reflectSet(296, +value); },
+    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 297); },
     set dirName(value) { this.setAttribute("dirname", `${value}`); },
-    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 288); },
-    set maxLength(value) { const number = this._domCore.status("element_reflect_number_value", 288, +value); if (number !== number) throw new DOMException(`maxLength: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("maxlength", String(number)); },
-    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 289); },
-    set minLength(value) { const number = this._domCore.status("element_reflect_number_value", 289, +value); if (number !== number) throw new DOMException(`minLength: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("minlength", String(number)); },
-    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 290) === 1; },
-    set readOnly(value) { if (value) this.setAttribute("readonly", ""); else this.removeAttribute("readonly"); },
-    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 291) === 1; },
-    set required(value) { if (value) this.setAttribute("required", ""); else this.removeAttribute("required"); },
-    get wrap() { return this._domCore.string("element_reflect_string", this._coreHandle, 292); },
+    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 298); },
+    set maxLength(value) { this._reflectSet(298, +value); },
+    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 299); },
+    set minLength(value) { this._reflectSet(299, +value); },
+    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 300) === 1; },
+    set readOnly(value) { this._reflectSet(300, value ? 1 : 0); },
+    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 301) === 1; },
+    set required(value) { this._reflectSet(301, value ? 1 : 0); },
+    get wrap() { return this._domCore.string("element_reflect_string", this._coreHandle, 302); },
     set wrap(value) { this.setAttribute("wrap", `${value}`); },
+    get placeholder() { return this._domCore.string("element_reflect_string", this._coreHandle, 303); },
+    set placeholder(value) { this.setAttribute("placeholder", `${value}`); },
   });
   define("HTMLTimeElement", {
-    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 293); },
+    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 304); },
     set dateTime(value) { this.setAttribute("datetime", `${value}`); },
   });
   define("HTMLTrackElement", {
-    get kind() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 294); },
+    get kind() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 305); },
     set kind(value) { this.setAttribute("kind", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 295); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 306); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get srclang() { return this._domCore.string("element_reflect_string", this._coreHandle, 296); },
+    get srclang() { return this._domCore.string("element_reflect_string", this._coreHandle, 307); },
     set srclang(value) { this.setAttribute("srclang", `${value}`); },
-    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 297); },
+    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 308); },
     set label(value) { this.setAttribute("label", `${value}`); },
-    get default() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 298) === 1; },
-    set default(value) { if (value) this.setAttribute("default", ""); else this.removeAttribute("default"); },
+    get default() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 309) === 1; },
+    set default(value) { this._reflectSet(309, value ? 1 : 0); },
   });
   define("HTMLUListElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 299) === 1; },
-    set compact(value) { if (value) this.setAttribute("compact", ""); else this.removeAttribute("compact"); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 300); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 310) === 1; },
+    set compact(value) { this._reflectSet(310, value ? 1 : 0); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 311); },
     set type(value) { this.setAttribute("type", `${value}`); },
   });
   define("HTMLVideoElement", {
-    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 301); },
-    set width(value) { const number = this._domCore.status("element_reflect_number_value", 301, +value); if (number !== number) throw new DOMException(`width: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("width", String(number)); },
-    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 302); },
-    set height(value) { const number = this._domCore.status("element_reflect_number_value", 302, +value); if (number !== number) throw new DOMException(`height: ${value} is outside the reflected range.`, "IndexSizeError"); this.setAttribute("height", String(number)); },
-    get poster() { return this._domCore.string("element_reflect_url", this._coreHandle, 303); },
+    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 312); },
+    set width(value) { this._reflectSet(312, +value); },
+    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 313); },
+    set height(value) { this._reflectSet(313, +value); },
+    get poster() { return this._domCore.string("element_reflect_url", this._coreHandle, 314); },
     set poster(value) { this.setAttribute("poster", `${value}`.toWellFormed()); },
-    get playsInline() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 304) === 1; },
-    set playsInline(value) { if (value) this.setAttribute("playsinline", ""); else this.removeAttribute("playsinline"); },
-    get disablePictureInPicture() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 305) === 1; },
-    set disablePictureInPicture(value) { if (value) this.setAttribute("disablepictureinpicture", ""); else this.removeAttribute("disablepictureinpicture"); },
+    get playsInline() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 315) === 1; },
+    set playsInline(value) { this._reflectSet(315, value ? 1 : 0); },
+    get disablePictureInPicture() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 316) === 1; },
+    set disablePictureInPicture(value) { this._reflectSet(316, value ? 1 : 0); },
   });
 }

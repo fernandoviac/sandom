@@ -252,6 +252,14 @@ function submitDirectSceneInput(core, nodes, patchIndex, rowRevision, imageScope
 
 // Retained core rows publish from their native publication. Only original
 // authored scene input reaches the generic encoder.
+// The DOM publication (engine_record_publish) whose rows `nodes` are, or
+// null for authored rows or rows of several publications.
+export function domPublicationOf(nodes) {
+  if (nodes.length === 0 || !isDomBackedScene(nodes)) return null;
+  const publication = nodes[0]._corePublication;
+  return publication.authored ? null : publication;
+}
+
 function isDomBackedScene(nodes) {
   if (nodes.length === 0) return nodes._corePublication !== undefined;
   const publication = nodes[0]._corePublication;

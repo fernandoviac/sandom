@@ -19,7 +19,7 @@ import {
   SDEventTarget,
 } from "./events.js";
 import { SandomViewport, scrollBindingRuntime } from "./viewport.js";
-import { installElementScrollBindings } from "./dom-bindings.generated.js";
+import { installElementScrollBindings, recordInstalledBinding } from "./dom-bindings.generated.js";
 import { documentScrollingElement, elementScrollRead, elementScrollSource, scrollRead, scrollStore, scrollRequest, scrollState } from "./scroll-core.js";
 import * as layoutGetters from "./layout-getters.js";
 import { svgGraphicsRuntime } from "./svg-geometry.js";
@@ -27,8 +27,6 @@ import { scheduleMutationObservers } from "./mutation-observer.js";
 import {
   parseHTMLDocument,
   parseHTMLFragment,
-  serializeNode as serializeHTMLNode,
-  serializeNodeContents as serializeHTMLNodeContents,
 } from "./html.js";
 import {
   documentClose,
@@ -65,8 +63,6 @@ import {
 import {
   parseXMLDocument,
   parseXMLFragment,
-  serializeXMLNode,
-  serializeXMLNodeContents,
 } from "./xml.js";
 import { createDOMParserClass } from "./dom-parser.generated.js";
 import {
@@ -112,10 +108,12 @@ import { SDRange, SDSelection } from "./selection.js";
 import { cssNamespaceFor } from "./highlights.js";
 import { blurBeforeRemoval, focusAttributeChanged, queueTopLayerTask, requestSubmit, runInputActivation, scheduleFocusFixup, withFocusGeometry } from "./input-activation.js";
 import { withLiveGeometry } from "./live-geometry.js";
-import { copyControlIdentities, inputControlRuntime } from "./input-controls.js";
+import { inputControlRuntime } from "./input-controls.js";
 import { installConstraintValidationBindings, installElementInternalsFormBindings } from "./constraint-validation.js";
 import { elementLabels, elementWrapper, HTMLCollection, installFormDomBindings, liveCollection, NodeList } from "./form-dom.js";
 import { nodeMember } from "./node-members.js";
+import { runDocumentBatch } from "./document-operations.js";
+import { BatchEncoder } from "../dom-wasm/dom-batch-encoder.js";
 import {
   installDialogBindings,
   installPopoverBindings,
@@ -133,7 +131,6 @@ import {
   installTabIndexBindings,
   installTextControlSelectionBindings,
   installTextControlSelectionStateBindings,
-  installInputControlStateBindings,
   installInputTypeBindings,
 } from "./dom-bindings.generated.js";
 import { installMarkupBindings } from "./element-mutations.js";
@@ -144,7 +141,6 @@ export { SDRange, SDSelection };
 
 const callLanguageFunction = Function.prototype.call.bind(Function.prototype.call);
 const iteratorResultString = String;
-const languageNumber = Number;
 
 function languageIterator(iterable) {
   const iterator = iterable[Symbol.iterator]();
@@ -192,12 +188,7 @@ const NODE_SEQUENCE_REPLACE_WITH = layoutConstant("NODE_SEQUENCE_REPLACE_WITH");
 const NODE_SEQUENCE_REPLACE_CHILDREN = layoutConstant("NODE_SEQUENCE_REPLACE_CHILDREN");
 const NODE_SEQUENCE_REMOVE = layoutConstant("NODE_SEQUENCE_REMOVE");
 const INPUT_FOCUS_FOCUSED = layoutConstant("INPUT_FOCUS_FOCUSED");
-const ATTRIBUTE_TOGGLE_PRESENT = layoutConstant("ATTRIBUTE_TOGGLE_PRESENT");
-const ATTRIBUTE_TOGGLE_SET = layoutConstant("ATTRIBUTE_TOGGLE_SET");
-const ATTRIBUTE_TOGGLE_REMOVE = layoutConstant("ATTRIBUTE_TOGGLE_REMOVE");
 const ATTRIBUTE_TOGGLE_UNFORCED = layoutConstant("ATTRIBUTE_TOGGLE_UNFORCED");
-const CUSTOM_ELEMENT_UNCUSTOMIZED = layoutConstant("CUSTOM_ELEMENT_UNCUSTOMIZED");
-const CUSTOM_ELEMENT_FAILED = layoutConstant("CUSTOM_ELEMENT_FAILED");
 const CALLBACK_EFFECT_RETAIN = layoutConstant("CALLBACK_EFFECT_RETAIN");
 const CALLBACK_EFFECT_CANVAS_ADOPT = layoutConstant("CALLBACK_EFFECT_CANVAS_ADOPT");
 const CALLBACK_EFFECT_IMAGE_ADOPT = layoutConstant("CALLBACK_EFFECT_IMAGE_ADOPT");
@@ -217,6 +208,10 @@ const CALLBACK_EFFECT_POPOVER_ATTRIBUTE = layoutConstant("CALLBACK_EFFECT_POPOVE
 const CALLBACK_NOTIFY_NONE = layoutConstant("CALLBACK_NOTIFY_NONE");
 const CALLBACK_NOTIFY_STRUCTURE = layoutConstant("CALLBACK_NOTIFY_STRUCTURE");
 const CALLBACK_NOTIFY_TEXT = layoutConstant("CALLBACK_NOTIFY_TEXT");
+// A control state record (records.watpart CALLBACK_RECORD_CONTROL_STATE):
+// a form control's value ("property") or the state that its name gives.
+const CALLBACK_NOTIFY_PROPERTY = layoutConstant("CALLBACK_NOTIFY_PROPERTY");
+const CALLBACK_NOTIFY_STATE = layoutConstant("CALLBACK_NOTIFY_STATE");
 // The mutation kinds of the render surface and the document session gate.
 const CALLBACK_NOTIFY_KINDS = new Map([
   [CALLBACK_NOTIFY_STRUCTURE, "structure"],
@@ -224,14 +219,6 @@ const CALLBACK_NOTIFY_KINDS = new Map([
   [layoutConstant("CALLBACK_NOTIFY_CLASS"), "class"],
   [CALLBACK_NOTIFY_TEXT, "text"],
 ]);
-const NODE_SEQUENCE_ACTION_INPUT = layoutConstant("NODE_SEQUENCE_ACTION_INPUT");
-const NODE_SEQUENCE_ACTION_INSERT = layoutConstant("NODE_SEQUENCE_ACTION_INSERT");
-const NODE_SEQUENCE_ACTION_VALIDATE = layoutConstant("NODE_SEQUENCE_ACTION_VALIDATE");
-const NODE_SEQUENCE_ACTION_FRAGMENT = layoutConstant("NODE_SEQUENCE_ACTION_FRAGMENT");
-const NODE_SEQUENCE_ACTION_ASSEMBLE = layoutConstant("NODE_SEQUENCE_ACTION_ASSEMBLE");
-const NODE_SEQUENCE_ACTION_REPLACE = layoutConstant("NODE_SEQUENCE_ACTION_REPLACE");
-const NODE_SEQUENCE_ACTION_REMOVE = layoutConstant("NODE_SEQUENCE_ACTION_REMOVE");
-const NODE_SEQUENCE_ACTION_SHAPE = layoutConstant("NODE_SEQUENCE_ACTION_SHAPE");
 const TREE_WALK_ACTION_CHILDREN = layoutConstant("TREE_WALK_ACTION_CHILDREN");
 const TREE_WALK_ACTION_STEP = layoutConstant("TREE_WALK_ACTION_STEP");
 const TREE_WALK_ACTION_CLOSE = layoutConstant("TREE_WALK_ACTION_CLOSE");
@@ -246,9 +233,6 @@ const MARKUP_FRAGMENT_OUTER = layoutConstant("MARKUP_FRAGMENT_OUTER");
 const MARKUP_FRAGMENT_ADJACENT = layoutConstant("MARKUP_FRAGMENT_ADJACENT");
 const INPUT_ACTIVATION_FOCUS = layoutConstant("INPUT_ACTIVATION_FOCUS");
 const INPUT_ACTIVATION_SELECT = layoutConstant("INPUT_ACTIVATION_SELECT");
-const TITLE_TARGET_NONE = layoutConstant("TITLE_TARGET_NONE");
-const TITLE_TARGET_ELEMENT = layoutConstant("TITLE_TARGET_ELEMENT");
-const TITLE_TARGET_SVG = layoutConstant("TITLE_TARGET_SVG");
 const COLLECTION_NAME_STRING = layoutConstant("COLLECTION_NAME_STRING");
 const COLLECTION_NAME_NULL = layoutConstant("COLLECTION_NAME_NULL");
 const COLLECTION_NAME_OTHER = layoutConstant("COLLECTION_NAME_OTHER");
@@ -402,12 +386,6 @@ function coreOrder(core) {
   return order;
 }
 
-function nodeFrom(value, document) {
-  return value instanceof SDNode
-    ? value
-    : document.createTextNode(String(value));
-}
-
 function initializeNodeHostState(
   node,
   core,
@@ -460,13 +438,7 @@ function wrapExistingNode(core, handle, document) {
   const nodeType = core.nodeType(handle);
   let prototype;
   if (nodeType === 1) {
-    const localName = core.nodeString("node_local_name", handle);
-    const namespaceURI = core.nodeString("node_namespace", handle);
-    prototype = elementFamily.prototypeFor(localName, namespaceURI);
-    if (prototype === additionalElementInterfaces.HTMLUnknownElement.prototype) {
-      const state = core.status("custom_element_state", handle);
-      if (state !== CUSTOM_ELEMENT_UNCUSTOMIZED && state !== CUSTOM_ELEMENT_FAILED) prototype = SDHTMLElement.prototype;
-    }
+    prototype = elementFamily.prototypeAt(core.status("element_interface", handle));
   } else if (nodeType === 2) {
     prototype = Attr.prototype;
   } else if (nodeType === 3) {
@@ -507,7 +479,6 @@ function wrapExistingNode(core, handle, document) {
 
 function copyClonedHostState(source, clone, deep) {
   if (source.nodeType === 1) {
-    copyControlIdentities(source, clone);
     imageCloned(clone);
   }
   if (!deep) return;
@@ -530,9 +501,8 @@ function copyClonedHostState(source, clone, deep) {
 function cloneNodeInto(source, document, deep) {
   const core = source._domCore;
   return withCustomElementReactions(() => {
-    const clone = core.clone(source._coreHandle, document._coreHandle, deep);
+    const clone = core.wrapperFor(core.handle("node_clone_upgrade", source._coreHandle, document._coreHandle, deep ? 1 : 0));
     copyClonedHostState(source, clone, deep);
-    core.status("custom_upgrade", clone._coreHandle);
     return clone;
   }, core);
 }
@@ -766,6 +736,14 @@ export class SDNode extends SDEventTarget {
       if (effects & CALLBACK_EFFECT_SELECTION) target._mutationDocument()?.getSelection()?._takeChange();
       if (effects & CALLBACK_EFFECT_SURFACE_CONNECT) target._renderSurface?._connectSubtree(relatedA);
       if (record.notify === CALLBACK_NOTIFY_NONE) continue;
+      if (record.notify === CALLBACK_NOTIFY_PROPERTY) {
+        target._notifyMutation("property");
+        continue;
+      }
+      if (record.notify === CALLBACK_NOTIFY_STATE) {
+        target._notifyMutation("state", record.name);
+        continue;
+      }
       const mutation = mutationRecordOf(record, target, relatedA, relatedB);
       target._notifyMutation(CALLBACK_NOTIFY_KINDS.get(record.notify), mutation.attributeName, mutation, effects);
     }
@@ -851,10 +829,10 @@ export class SDNode extends SDEventTarget {
   // innerHTML and outerHTML getters: the XML serialization in an XML
   // document, else the HTML serialization.
   _transportInnerHTML() {
-    return nodeMember(this, "ownerDocument")?._xmlDocument ? serializeXMLNodeContents(this) : serializeHTMLNodeContents(this);
+    return this._domCore.string("markup_serialize", this._coreHandle, 0);
   }
   _transportOuterHTML() {
-    return nodeMember(this, "ownerDocument")?._xmlDocument ? serializeXMLNode(this) : serializeHTMLNode(this);
+    return this._domCore.string("markup_serialize", this._coreHandle, 1);
   }
   // The innerHTML and outerHTML setters ([LegacyNullToEmptyString]) and
   // insertAdjacentHTML: the core chooses the context element of the parse
@@ -889,115 +867,38 @@ export class SDNode extends SDEventTarget {
       core.statusRaw("element_insert_adjacent", this._coreHandle, ...core.input(where), element._coreHandle)));
   }
 
+  // append, prepend, before, after, replaceWith, replaceChildren and
+  // remove (DOM ParentNode and ChildNode): one NODE_SEQUENCE batch
+  // operation, which converts the nodes and strings and changes the tree
+  // in the core. A node of another document of the same core is adopted
+  // first; a focused node that leaves the tree is blurred first, as the
+  // other removals do.
   _bindingNodeSequence(mode, values) {
-    let parent;
-    let reference;
-    let present = true;
-    let document;
-    let removeMethod;
-    if (mode === NODE_SEQUENCE_BEFORE || mode === NODE_SEQUENCE_AFTER || mode === NODE_SEQUENCE_REPLACE_WITH) {
-      present = !!nodeMember(this, "parentNode");
-      if (present && mode === NODE_SEQUENCE_AFTER) reference = nodeMember(this, "nextSibling");
-      if (present && mode === NODE_SEQUENCE_REPLACE_WITH) parent = nodeMember(this, "parentNode");
-    } else if (mode === NODE_SEQUENCE_REMOVE) {
-      parent = nodeMember(this, "parentNode");
-      present = parent !== null && parent !== undefined;
-      if (present) removeMethod = nodeMember(parent, "removeChild");
-    } else if (mode === NODE_SEQUENCE_REPLACE_CHILDREN) {
-      document = nodeMember(this, "ownerDocument") ?? this;
-      values = values.map((value) => nodeFrom(value, document));
-    }
-    const core = domCoreForWrapper(this) ?? sharedDomCore;
-    const invocation = core.handle("node_sequence_begin", 0n,
-      mode, mode === NODE_SEQUENCE_REMOVE ? 0 : -1, present ? 1 : 0);
-    let input;
-    let inputOpen = false;
-    let failed = false;
-    let receiver;
-    let method;
-    let candidate;
-    let insertionReference;
-    let replacement = null;
-    try {
-      for (;;) {
-        const token = core.handle("node_sequence_next", invocation);
-        if (token === 0n) return;
-        const action = core.status("node_sequence_action", invocation);
-        if (action === NODE_SEQUENCE_ACTION_INPUT) {
-          inputOpen = false;
-          if (!input) {
-            input = languageIterator(mode === NODE_SEQUENCE_PREPEND ? [...values].reverse() : values);
-          }
-          if (!languageIteratorStep(input)) {
-            input = null;
-            core.status("node_sequence_ack", invocation, token, 0n, 1);
-            continue;
-          }
-          inputOpen = true;
-          if (mode === NODE_SEQUENCE_REPLACE_CHILDREN) {
-            candidate = input.value;
-          } else {
-            const intoTarget = mode === NODE_SEQUENCE_APPEND || mode === NODE_SEQUENCE_PREPEND;
-            receiver = intoTarget ? this : mode === NODE_SEQUENCE_REPLACE_WITH ? parent : nodeMember(this, "parentNode");
-            method = nodeMember(receiver, mode === NODE_SEQUENCE_APPEND ? "appendChild" : "insertBefore");
-            const owner = intoTarget ? nodeMember(this, "ownerDocument") ?? this : nodeMember(this, "ownerDocument");
-            candidate = nodeFrom(input.value, owner);
-            insertionReference = mode === NODE_SEQUENCE_PREPEND ? nodeMember(this, "firstChild") :
-              mode === NODE_SEQUENCE_AFTER ? reference : this;
-          }
-        } else if (action === NODE_SEQUENCE_ACTION_INSERT) {
-          if (mode === NODE_SEQUENCE_APPEND) callLanguageFunction(method, receiver, candidate);
-          else callLanguageFunction(method, receiver, candidate, insertionReference);
-        } else if (action === NODE_SEQUENCE_ACTION_VALIDATE) {
-          this._domCore.validateInsertion(this._coreHandle, candidate._coreHandle, 0n);
-        } else if (action === NODE_SEQUENCE_ACTION_FRAGMENT) {
-          replacement = document.createDocumentFragment();
-        } else if (action === NODE_SEQUENCE_ACTION_ASSEMBLE) {
-          inputOpen = false;
-          if (!input) input = languageIterator(values);
-          if (!languageIteratorStep(input)) {
-            input = null;
-            core.status("node_sequence_ack", invocation, token, 0n, 1);
-            continue;
-          }
-          inputOpen = true;
-          replacement.appendChild(input.value);
-        } else if (action === NODE_SEQUENCE_ACTION_REPLACE) {
-          this._transportReplaceChildren(replacement);
-        } else if (action === NODE_SEQUENCE_ACTION_REMOVE) {
-          if (mode === NODE_SEQUENCE_REMOVE) callLanguageFunction(removeMethod, parent, this);
-          else nodeMember(parent, "removeChild").call(parent, this);
-        } else if (action === NODE_SEQUENCE_ACTION_SHAPE) {
-          replacement = values[0] ?? null;
-          // Number preserves the relational threshold for every primitive,
-          // including BigInt, while the native phase owns length > 1.
-          const length = languageNumber(values.length);
-          core.status("node_sequence_shape", invocation, token, 0n, length);
-          continue;
-        }
-        // This ownerless language invocation holds actual values in its
-        // frame. Do not validate/retain native node handles before the actual
-        // captured public mutation callee, including authored callees.
-        core.status("node_sequence_ack", invocation, token, 0n, 0);
+    const core = this._domCore;
+    const document = this.nodeType === 9 ? this : this.ownerDocument;
+    const batch = new BatchEncoder();
+    // The owner is compared by core handle: a read of the node's
+    // ownerDocument would keep the document wrapper that the node leaves.
+    const documentHandle = document._coreHandle;
+    const items = [...values].map((value) => {
+      if (!(value instanceof SDNode)) return String(value);
+      if (value._domCore !== core) {
+        throw new DOMException("The nodes belong to different DOM core instances", "WrongDocumentError");
       }
-    } catch (error) {
-      failed = true;
-      throw error;
-    } finally {
-      try {
-        if (inputOpen && failed) {
-          try {
-            languageIteratorClose(input, true);
-          } catch {
-            // IteratorClose preserves the original abrupt completion.
-          }
-        } else if (inputOpen) {
-          languageIteratorClose(input, false);
-        }
-      } finally {
-        core.status("node_sequence_release", invocation);
+      if (value.nodeType !== 9 && core.handle("node_owner_document", value._coreHandle) !== documentHandle) {
+        document.adoptNode(value);
       }
+      if (value.parentNode) blurBeforeRemoval(value);
+      return { node: batch.existing(value._coreHandle) };
+    });
+    if ((mode === NODE_SEQUENCE_REPLACE_WITH || mode === NODE_SEQUENCE_REMOVE) && this.parentNode) {
+      blurBeforeRemoval(this);
     }
+    if (mode === NODE_SEQUENCE_REPLACE_CHILDREN) {
+      for (let child = this.firstChild; child !== null; child = child.nextSibling) blurBeforeRemoval(child);
+    }
+    batch.operation("NODE_SEQUENCE", batch.existing(this._coreHandle), mode, items);
+    runDocumentBatch(document, batch);
   }
 
   _transportReplaceChildren(replacement) {
@@ -1099,6 +1000,17 @@ export const SDElement = createElementInterface(class SDElement extends SDNode {
       this._deliverCoreTreeRecords();
     }, this._domCore);
   }
+  // The setter of a reflection whose setter does more than set the value it
+  // gets (element_reflect_set): `number` is the ToBoolean or ToNumber of a
+  // boolean, state or integer value, `value` the string or null of a
+  // nullable enumerated value.
+  _reflectSet(id, number, value = null) {
+    const core = this._domCore;
+    withCustomElementReactions(() => {
+      core.status("element_reflect_set", this._coreHandle, id, number, ...core.nullableInput(value));
+      this._deliverCoreTreeRecords();
+    }, core);
+  }
   _transportRemoveAttributeNS(namespaceURI, localName) {
     withCustomElementReactions(() => {
       this._domCore.removeAttributeNS(this._coreHandle, namespaceURI ?? null, String(localName));
@@ -1114,12 +1026,14 @@ export const SDElement = createElementInterface(class SDElement extends SDNode {
     }, this._domCore);
   }
   _bindingToggleAttribute(name, force) {
-    const present = nodeMember(this, "hasAttribute").call(this, name);
-    const action = sharedDomCore.status("attribute_toggle_plan",
-      present ? 1 : 0, force === undefined ? ATTRIBUTE_TOGGLE_UNFORCED : force ? 1 : 0);
-    if (action & ATTRIBUTE_TOGGLE_SET) nodeMember(this, "setAttribute").call(this, name, "");
-    if (action & ATTRIBUTE_TOGGLE_REMOVE) nodeMember(this, "removeAttribute").call(this, name);
-    return (action & ATTRIBUTE_TOGGLE_PRESENT) !== 0;
+    const core = this._domCore;
+    let present = false;
+    withCustomElementReactions(() => {
+      present = core.status("attribute_toggle_member", this._coreHandle, ...core.input(String(name)),
+        force === undefined ? ATTRIBUTE_TOGGLE_UNFORCED : force ? 1 : 0) === 1;
+      this._deliverCoreTreeRecords();
+    }, core);
+    return present;
   }
   // An input run toggled this element's boolean attribute in the core (the
   // details disclosure, core/dom/input-run.watpart): its callback
@@ -1223,7 +1137,9 @@ function imagePosition(image, axis) {
       surface?.viewport.width ?? 0, surface?.viewport.height ?? 0));
 }
 installElementScrollBindings(scrollBindingRuntime, SDElement.prototype);
-installInputControlStateBindings(inputControlRuntime, SDElement.prototype);
+// scrollIntoView and scrollIntoViewIfNeeded, methods of the class above, as
+// the catalog ElementScrollIntoView describes them to hosts that serve them.
+recordInstalledBinding(SDElement.prototype, "ElementScrollIntoView");
 // focus() of an element that no other focusable kind covers updates layout
 // in Chrome: its focus check tests for a keyboard-focusable scroll container
 // over a synchronous layout (input_focus_scroller_candidate).
@@ -2070,11 +1986,6 @@ export class SDDocument extends SDNode {
     this._viewport = { width, height, deviceScale };
     this._domCore.documentViewport(this._coreHandle, width, height, deviceScale);
   }
-  _validateInsertion(node, referenceNode = null) {
-    super._validateInsertion(node, referenceNode);
-    this._domCore.status("document_validate_children", this._coreHandle,
-      node._coreHandle, referenceNode?._coreHandle ?? 0n);
-  }
   _createUncustomizedElement(tag, namespaceURI = HTML_NS) {
     const core = this._domCore;
     const handle = core.createElement(this._coreHandle, namespaceURI, String(tag));
@@ -2241,6 +2152,12 @@ for (const [name, interfaceObject] of Object.entries({
   Object.defineProperty(interfaceObject.prototype, Symbol.toStringTag, { value: name, configurable: true });
 }
 
+// The prototype of element interface `index` (element_interface): the
+// element wrappers take it, and tools/write-dom-module-interface.js reads the
+// interfaces of each element from its prototype chain.
+export function elementInterfacePrototype(index) {
+  return elementFamily.prototypeAt(index);
+}
 const elementFamily = createElementFamily({
   ...additionalElementInterfaces,
   SDElement, SDHTMLElement, SDSVGElement, SDHTMLTemplateElement,
@@ -2376,16 +2293,19 @@ installAttributeReflections({
   Element: SDElement, HTMLElement: SDHTMLElement, HTMLAnchorElement: SDHTMLAnchorElement, HTMLButtonElement: SDHTMLButtonElement,
   HTMLFieldSetElement: SDHTMLFieldSetElement, HTMLMapElement: SDHTMLMapElement, HTMLOutputElement: SDHTMLOutputElement,
   HTMLFormElement: SDHTMLFormElement, HTMLIFrameElement: SDHTMLIFrameElement, HTMLImageElement: SDHTMLImageElement,
-  HTMLInputElement: SDHTMLInputElement, HTMLScriptElement: SDHTMLScriptElement, HTMLSelectElement: SDHTMLSelectElement,
+  HTMLInputElement: SDHTMLInputElement, HTMLLabelElement: SDHTMLLabelElement, HTMLOptionElement: SDHTMLOptionElement,
+  HTMLScriptElement: SDHTMLScriptElement, HTMLSelectElement: SDHTMLSelectElement,
   HTMLSourceElement: SDHTMLSourceElement, HTMLTemplateElement: SDHTMLTemplateElement,
   HTMLTableElement: SDHTMLTableElement, HTMLTableRowElement: SDHTMLTableRowElement, HTMLTextAreaElement: SDHTMLTextAreaElement,
 });
 installHTMLElementActivationBindings(activationRuntime, SDHTMLElement.prototype);
 installTreeWalkerBindings({}, SDTreeWalker.prototype);
-installPrototypeEventHandlers(SDHTMLElement.prototype, GLOBAL_EVENT_HANDLER_TYPES);
-installPrototypeEventHandlers(SDSVGElement.prototype, GLOBAL_EVENT_HANDLER_TYPES);
 installHTMLElementBindings({ getEventHandler, setEventHandler }, SDHTMLElement.prototype);
 installSVGElementBindings({ getEventHandler, setEventHandler }, SDSVGElement.prototype);
+// After the bindings above, whose handler members these replace: the
+// handlers of every type, from one list (event-handlers.js).
+installPrototypeEventHandlers(SDHTMLElement.prototype, GLOBAL_EVENT_HANDLER_TYPES, "GlobalEventHandlers");
+installPrototypeEventHandlers(SDSVGElement.prototype, GLOBAL_EVENT_HANDLER_TYPES, "GlobalEventHandlers");
 installCharacterDataBindings({}, SDCharacterData.prototype);
 installTemplateBindings({}, SDHTMLTemplateElement.prototype);
 installProcessingInstructionBindings({}, SDProcessingInstruction.prototype);
@@ -2401,25 +2321,10 @@ function documentTitleText(document) {
 }
 
 function setDocumentTitleText(document, value) {
-  const core = document._domCore;
-  const target = core.status("document_title_target", document._coreHandle);
-  let title;
-  if (target === TITLE_TARGET_NONE) return;
-  if (target === TITLE_TARGET_ELEMENT) {
-    title = core.wrapperFor(core.status("document_title_element", document._coreHandle));
-  } else if (target === TITLE_TARGET_SVG) {
-    const root = document.documentElement;
-    title = document.createElementNS(SVG_NS, "title");
-    root.insertBefore(title, root.firstChild);
-  } else {
-    title = document.createElement("title");
-    document.head.appendChild(title);
-  }
-  // The DOM's "string replace all".
-  title.textContent = value;
+  document._domCore.status("document_set_title", document._coreHandle, ...document._domCore.input(value));
 }
 
-installPrototypeEventHandlers(SDDocument.prototype, DOCUMENT_EVENT_HANDLER_TYPES);
+installPrototypeEventHandlers(SDDocument.prototype, DOCUMENT_EVENT_HANDLER_TYPES, "DocumentEventHandlers");
 const documentImplementations = new WeakMap();
 installDocumentBindings({
   SDTextNode, SDComment, SDDocumentFragment, SDCDATASection,
@@ -2495,8 +2400,7 @@ installShadowBindings({
   element: SDElement.prototype,
   htmlElement: SDHTMLElement.prototype,
   slot: additionalElementInterfaces.HTMLSlotElement.prototype,
-  shadow: SDShadowRoot.prototype,
-}, { HTML_NS, SDDocumentFragment, ElementInternals, ensureNode });
+}, { HTML_NS, ElementInternals, ensureNode });
 
 const defaultDocument = new SDDocument();
 

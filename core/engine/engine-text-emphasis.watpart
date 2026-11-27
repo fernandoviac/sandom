@@ -1,0 +1,592 @@
+  ;; ---- Emphasis marks (CSS Text Decoration 3, 3) ----
+  ;;
+  ;; A text node whose NODE_TEXT_EMPHASIS_MARK is not 0 paints the mark
+  ;; over (or under, TEXT_EMPHASIS_UNDER) each character that takes one,
+  ;; as Blink's TextPainter and ShapeResultBloberizer paint it: the mark's
+  ;; glyph from the node's primary face at half the font size (rounded),
+  ;; centred on the middle of the character's advance (half the letter
+  ;; spacing to the left), in the emphasis color, after the text. The
+  ;; mark's baseline is floor(-ascent - d) from the text's baseline over
+  ;; the text, or ceil(descent + a) under it, where a and d are the
+  ;; normalized typo ascent and descent of the mark's font (OS/2
+  ;; sTypoAscender and sTypoDescender scaled to sum to its size). A
+  ;; character takes a mark unless it is a space, a separator, a control,
+  ;; a format character or punctuation (Blink's CanReceiveTextEmphasis).
+  ;; In text of characters up to U+00FF a cluster takes one mark at its
+  ;; middle; in other text each grapheme of a cluster takes one.
+  ;;
+  ;; $emphasisCollect reads the span of a CMD_TEXT just written (its glyphs
+  ;; still in the units of the node's primary face); $emphasisEmit writes
+  ;; the marks' CMD_TEXT after the span's text commands.
+
+  ;; The General_Category P ranges (u32 first, u32 last), which the DOM core
+  ;; gives (text-paint-fields.watpart $textEmphasisWrite).
+  (global $emphasisPunctuationTable (mut i32) (i32.const 0))
+  (global $emphasisPunctuationCount (mut i32) (i32.const 0))
+
+  ;; The marks collected: their x (f32, px from the command's x) and the
+  ;; cluster start of their character (u32), 8 bytes each.
+  (global $emphasisMarks (mut i32) (i32.const 0))
+  (global $emphasisMarkCapacity (mut i32) (i32.const 0))
+  (global $emphasisMarkCount (mut i32) (i32.const 0))
+  ;; A copy of the span's CMD_TEXT, the mark's glyph and size, and the
+  ;; offset of its baseline from the text's.
+  (global $emphasisTemplate (mut i32) (i32.const 0))
+  (global $emphasisNode (mut i32) (i32.const 0))
+  (global $emphasisGlyph (mut i32) (i32.const 0))
+  (global $emphasisSize (mut f32) (f32.const 0))
+  (global $emphasisOffset (mut f32) (f32.const 0))
+
+  ;; Whether Blink's CanReceiveTextEmphasis accepts the character.
+  (func $emphasisReceives (param $scalar i32) (result i32)
+    (local $class i32) (local $low i32) (local $high i32) (local $middle i32) (local $entry i32)
+    ;; The punctuation that takes a mark: # % & @ § ¶ ٪ ؉ ؊ ‰ ‱ ⁊ ⁋ ⁓ 〽
+    ;; and their small and fullwidth forms.
+    (if (i32.or
+          (i32.or
+            (i32.or (i32.or (i32.eq (local.get $scalar) (i32.const 0x23)) (i32.eq (local.get $scalar) (i32.const 0x25)))
+              (i32.or (i32.eq (local.get $scalar) (i32.const 0x26)) (i32.eq (local.get $scalar) (i32.const 0x40))))
+            (i32.or
+              (i32.or (i32.or (i32.eq (local.get $scalar) (i32.const 0xA7)) (i32.eq (local.get $scalar) (i32.const 0xB6)))
+                (i32.or (i32.eq (local.get $scalar) (i32.const 0x60A)) (i32.eq (local.get $scalar) (i32.const 0x609))))
+              (i32.or (i32.or (i32.eq (local.get $scalar) (i32.const 0x66A)) (i32.eq (local.get $scalar) (i32.const 0x2030)))
+                (i32.or (i32.eq (local.get $scalar) (i32.const 0x2031)) (i32.eq (local.get $scalar) (i32.const 0x204A))))))
+          (i32.or
+            (i32.or (i32.or (i32.eq (local.get $scalar) (i32.const 0x204B)) (i32.eq (local.get $scalar) (i32.const 0x2053)))
+              (i32.or (i32.eq (local.get $scalar) (i32.const 0x303D)) (i32.eq (local.get $scalar) (i32.const 0xFE5F))))
+            (i32.or
+              (i32.or (i32.or (i32.eq (local.get $scalar) (i32.const 0xFE60)) (i32.eq (local.get $scalar) (i32.const 0xFE6A)))
+                (i32.or (i32.eq (local.get $scalar) (i32.const 0xFE6B)) (i32.eq (local.get $scalar) (i32.const 0xFF03))))
+              (i32.or (i32.or (i32.eq (local.get $scalar) (i32.const 0xFF05)) (i32.eq (local.get $scalar) (i32.const 0xFF06)))
+                (i32.eq (local.get $scalar) (i32.const 0xFF20))))))
+      (then (return (i32.const 1))))
+    ;; Spaces, separators, controls and format characters: their bidi
+    ;; classes, and the no-break spaces (class CS).
+    (local.set $class (call $bidiClass (local.get $scalar)))
+    (if (i32.or
+          (i32.or (i32.eq (local.get $class) (global.get $BIDI_CLASS_BN))
+            (i32.and (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_B)) (i32.le_u (local.get $class) (global.get $BIDI_CLASS_WS))))
+          (i32.or
+            (i32.and (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_LRE)) (i32.le_u (local.get $class) (global.get $BIDI_CLASS_PDI)))
+            (i32.or (i32.eq (local.get $scalar) (i32.const 0xA0)) (i32.eq (local.get $scalar) (i32.const 0x202F)))))
+      (then (return (i32.const 0))))
+    ;; The word separators of CSS Text 3.
+    (if (i32.or
+          (i32.or (i32.eq (local.get $scalar) (i32.const 0x1361)) (i32.eq (local.get $scalar) (i32.const 0x10100)))
+          (i32.or
+            (i32.or (i32.eq (local.get $scalar) (i32.const 0x10101)) (i32.eq (local.get $scalar) (i32.const 0x1039F)))
+            (i32.or (i32.eq (local.get $scalar) (i32.const 0x0F0B)) (i32.eq (local.get $scalar) (i32.const 0x0F0C)))))
+      (then (return (i32.const 0))))
+    ;; Punctuation.
+    (local.set $high (global.get $emphasisPunctuationCount))
+    (block $missing (loop $search
+      (br_if $missing (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (global.get $emphasisPunctuationTable) (i32.shl (local.get $middle) (i32.const 3))))
+      (if (i32.lt_u (local.get $scalar) (i32.load (local.get $entry)))
+        (then (local.set $high (local.get $middle)))
+        (else
+          (if (i32.le_u (local.get $scalar) (i32.load offset=4 (local.get $entry))) (then (return (i32.const 0))))
+          (local.set $low (i32.add (local.get $middle) (i32.const 1)))))
+      (br $search)))
+    (i32.const 1))
+
+  ;; Whether the scalar starts a grapheme of its own in a cluster: not a
+  ;; mark, a joiner, a variation selector or an emoji modifier.
+  (func $emphasisGraphemeStart (param $scalar i32) (result i32)
+    (i32.eqz (i32.or
+      (i32.or
+        (i32.or
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x300)) (i32.const 0x70))
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x1AB0)) (i32.const 0x50)))
+        (i32.or
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x1DC0)) (i32.const 0x40))
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x20D0)) (i32.const 0x30))))
+      (i32.or
+        (i32.or
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0xFE00)) (i32.const 0x10))
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0xFE20)) (i32.const 0x10)))
+        (i32.or
+          (i32.or (i32.eq (local.get $scalar) (i32.const 0x200D)) (i32.eq (local.get $scalar) (i32.const 0x200C)))
+          (i32.or
+            (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x1F3FB)) (i32.const 5))
+            (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0xE0100)) (i32.const 0xF0))))))))
+
+  ;; The UTF-8 length of the scalar at $pointer.
+  (func $emphasisScalarLength (param $pointer i32) (result i32)
+    (local $byte i32)
+    (local.set $byte (i32.load8_u (local.get $pointer)))
+    (if (i32.lt_u (local.get $byte) (i32.const 0x80)) (then (return (i32.const 1))))
+    (if (i32.lt_u (local.get $byte) (i32.const 0xE0)) (then (return (i32.const 2))))
+    (if (i32.lt_u (local.get $byte) (i32.const 0xF0)) (then (return (i32.const 3))))
+    (i32.const 4))
+
+  (func $emphasisAddMark (param $x f32) (param $cluster i32)
+    (local $grown i32) (local $entry i32)
+    (if (i32.ge_u (global.get $emphasisMarkCount) (global.get $emphasisMarkCapacity))
+      (then
+        (local.set $grown (call $cgAllocate (i32.shl (i32.add (global.get $emphasisMarkCapacity) (i32.const 64)) (i32.const 3))))
+        (if (global.get $emphasisMarks)
+          (then
+            (memory.copy (local.get $grown) (global.get $emphasisMarks) (i32.shl (global.get $emphasisMarkCount) (i32.const 3)))
+            (call $hb_free (global.get $emphasisMarks))))
+        (global.set $emphasisMarks (local.get $grown))
+        (global.set $emphasisMarkCapacity (i32.add (global.get $emphasisMarkCapacity) (i32.const 64)))))
+    (local.set $entry (i32.add (global.get $emphasisMarks) (i32.shl (global.get $emphasisMarkCount) (i32.const 3))))
+    (f32.store (local.get $entry) (local.get $x))
+    (i32.store offset=4 (local.get $entry) (local.get $cluster))
+    (global.set $emphasisMarkCount (i32.add (global.get $emphasisMarkCount) (i32.const 1))))
+
+  ;; A LayoutUnit (1/64 px) rounding of $value.
+  (func $emphasisLayoutUnit (param $value f32) (result f32)
+    (f32.div (f32.floor (f32.add (f32.mul (local.get $value) (f32.const 64)) (f32.const 0.5))) (f32.const 64)))
+
+  ;; Annotation extents from the line top, separate from its CSS line height.
+  ;; Positive space is available to an adjacent line's annotation; negative
+  ;; space is overflow that the line's placement must reserve.
+  (global $annotationOver (mut f32) (f32.const 0))
+  (global $annotationUnder (mut f32) (f32.const 0))
+  (global $annotationHasOver (mut i32) (i32.const 0))
+  (global $annotationHasUnder (mut i32) (i32.const 0))
+  (func $annotationBegin (param $baseline f32)
+    (global.set $annotationOver (local.get $baseline))
+    (global.set $annotationUnder (local.get $baseline))
+    (global.set $annotationHasOver (i32.const 0))
+    (global.set $annotationHasUnder (i32.const 0)))
+
+  (func $annotationText (param $nodePtr i32) (param $glyph i32) (param $count i32) (param $baseline f32)
+    (local $font i32) (local $size f32) (local $scale f32)
+    (local $ascent f32) (local $descent f32) (local $overDiff f32) (local $underDiff f32)
+    (local $over f32) (local $under f32) (local $index i32) (local $face i32)
+    (local $hasText i32) (local $text i32)
+    (local.set $font (call $fontTablePtrFor (local.get $nodePtr)))
+    (local.set $size (call $usedFontSize (local.get $nodePtr)))
+    (local.set $scale (f32.div (local.get $size)
+      (f32.convert_i32_u (i32.load (i32.add (local.get $font) (global.get $FONT_TABLE_OFFSET_UPEM))))))
+    (local.set $ascent (call $fontMetricPx
+      (i32.load (i32.add (local.get $font) (global.get $FONT_TABLE_OFFSET_ASCENDER))) (local.get $scale)))
+    (local.set $descent (call $textDescentPx (local.get $nodePtr)))
+    (local.set $overDiff (call $emphasisEmDiff (local.get $font) (local.get $size) (local.get $ascent) (local.get $descent)))
+    (local.set $underDiff (global.get $emphasisUnderDiff))
+    (local.set $text (i32.load (i32.add
+      (call $textRunPtrOf (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE)))
+      (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (block $done (loop $faces
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.eqz (i32.and
+            (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+            (global.get $SHAPED_GLYPH_FLAG_FORCED_BREAK)))
+        (then
+          (if (i32.ne (i32.load8_u (i32.add (local.get $text)
+                (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))) (i32.const 9))
+            (then (local.set $hasText (i32.const 1))))))
+      (local.set $face (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FONT))))
+      (if (i32.eqz (i32.and (local.get $face) (global.get $SHAPED_GLYPH_FONT_SYNTHESIZED)))
+        (then
+          (local.set $overDiff (f32.min (local.get $overDiff)
+            (call $emphasisEmDiff (call $fontTableEntry (i32.and (local.get $face) (global.get $SHAPED_GLYPH_FONT_INDEX)))
+              (call $usedFontSizeForFace (local.get $nodePtr) (i32.and (local.get $face) (global.get $SHAPED_GLYPH_FONT_INDEX)))
+              (local.get $ascent) (local.get $descent))))
+          (local.set $underDiff (f32.min (local.get $underDiff) (global.get $emphasisUnderDiff)))))
+      (local.set $glyph (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $faces)))
+    (if (i32.eqz (local.get $hasText)) (then (return)))
+    (local.set $over (f32.add (f32.sub (local.get $baseline) (local.get $ascent)) (local.get $overDiff)))
+    (local.set $under (f32.sub (f32.add (local.get $baseline) (local.get $descent)) (local.get $underDiff)))
+    (call $annotationEdges (local.get $nodePtr) (local.get $over) (local.get $under)))
+
+  (func $annotationEdges (param $nodePtr i32) (param $over f32) (param $under f32)
+    (local $markSize f32)
+    (if (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_EMPHASIS_MARK)))
+      (then
+        (local.set $markSize (call $emphasisMarkSize (local.get $nodePtr)))
+        (if (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_EMPHASIS_FLAGS)))
+              (global.get $TEXT_EMPHASIS_UNDER))
+          (then
+            (local.set $under (f32.add (local.get $under) (local.get $markSize)))
+            (global.set $annotationHasUnder (i32.const 1)))
+          (else
+            (local.set $over (f32.sub (local.get $over) (local.get $markSize)))
+            (global.set $annotationHasOver (i32.const 1))))))
+    (global.set $annotationOver (f32.min (global.get $annotationOver) (local.get $over)))
+    (global.set $annotationUnder (f32.max (global.get $annotationUnder) (local.get $under))))
+
+  (func $annotationEnd (param $lineHeight f32) (param $fontSize f32) (param $previousSpace f32) (result f32 f32)
+    (local $leading f32) (local $shift f32)
+    (if (f32.lt (f32.sub (global.get $annotationUnder) (global.get $annotationOver)) (local.get $fontSize))
+      (then
+        (local.set $leading (f32.max (f32.const 0) (call $luToPx
+          (i32.div_s (call $pxToLuFloor (f32.sub (local.get $lineHeight) (local.get $fontSize))) (i32.const 2)))))
+        (global.set $annotationOver (local.get $leading))
+        (global.set $annotationUnder (f32.sub (local.get $lineHeight) (local.get $leading)))))
+    (if (i32.eqz (global.get $annotationHasOver))
+      (then (global.set $annotationOver (f32.max (f32.const 0) (global.get $annotationOver)))))
+    (if (i32.eqz (global.get $annotationHasUnder))
+      (then (global.set $annotationUnder (f32.min (local.get $lineHeight) (global.get $annotationUnder)))))
+    (local.set $shift (f32.max (f32.const 0) (f32.neg (global.get $annotationOver))))
+    (if (f32.lt (local.get $previousSpace) (f32.const 0))
+      (then
+        (if (f32.gt (global.get $annotationOver) (f32.const 0))
+          (then (local.set $shift (f32.neg (f32.min (global.get $annotationOver) (f32.neg (local.get $previousSpace))))))))
+      (else (local.set $shift (f32.max (f32.const 0) (f32.sub (local.get $shift) (local.get $previousSpace))))))
+    (local.get $shift)
+    (f32.sub (local.get $lineHeight) (global.get $annotationUnder)))
+
+  (func $inlineHasEmphasis (param $itemOffset i32) (param $itemCount i32) (result i32)
+    (local $index i32) (local $item i32)
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $index) (local.get $itemCount)))
+      (local.set $item (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul (i32.add (local.get $itemOffset) (local.get $index)) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_KIND))) (global.get $INLINE_ITEM_KIND_TEXT))
+        (then
+          (if (i32.load (i32.add
+                (call $nodePtrOf (i32.load (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX))))
+                (global.get $NODE_TEXT_EMPHASIS_MARK)))
+            (then (return (i32.const 1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $items)))
+    (i32.const 0))
+
+  ;; Derived emphasis faces use the computed CSS size, independently of
+  ;; font-size-adjust, as SimpleFontData::CreateScaledFontData does.
+  (func $emphasisMarkSize (param $nodePtr i32) (result f32)
+    (f32.floor (f32.add (f32.mul
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_FONT_SIZE))) (f32.const 0.5)) (f32.const 0.5))))
+
+  ;; Collects the marks of the CMD_TEXT at $cmdPtr, of $count glyphs, of the
+  ;; text node at $nodePtr.
+  (func $emphasisCollect (param $cmdPtr i32) (param $nodePtr i32) (param $count i32)
+    (local $scalar i32) (local $entry i32) (local $hbFont i32) (local $text i32)
+    (local $extents i32)
+    (local $size f32) (local $markSize f32) (local $upem f32) (local $scale f32) (local $centre f32)
+    (local $overDiff f32) (local $underDiff f32) (local $ascent f32) (local $descent f32)
+    (local $glyph i32) (local $end i32) (local $index i32) (local $cluster i32)
+    (local $left f32) (local $right f32) (local $x f32) (local $advance f32) (local $primaryUpem f32)
+    (local $runText i32) (local $wide i32) (local $character i32) (local $characterEnd i32)
+    (local $graphemes i32) (local $grapheme i32) (local $letterSpacing f32) (local $runPtr i32)
+    (global.set $emphasisMarkCount (i32.const 0))
+    (local.set $scalar (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_EMPHASIS_MARK))))
+    (if (i32.eqz (local.get $scalar)) (then (return)))
+    ;; The mark's glyph and face: the first face of the node's font stack
+    ;; that has a glyph for its character.
+    (if (i32.eqz (call $emphasisFindFace (local.get $nodePtr)
+          (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FONT))) (local.get $scalar)))
+      (then (return)))
+    (local.set $entry (call $fontTableEntry (global.get $emphasisFace)))
+    (local.set $hbFont (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))))
+    (local.set $size (call $usedFontSize (local.get $nodePtr)))
+    (local.set $markSize (call $emphasisMarkSize (local.get $nodePtr)))
+    (if (i32.eqz (f32.gt (local.get $markSize) (f32.const 0))) (then (return)))
+    (global.set $emphasisSize (local.get $markSize))
+    (local.set $scale (f32.div (local.get $markSize)
+      (f32.convert_i32_u (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_UPEM))))))
+    ;; The centre of the mark's ink.
+    (local.set $extents (call $hb_malloc (i32.const 16)))
+    (memory.fill (local.get $extents) (i32.const 0) (i32.const 16))
+    (drop (call $hb_font_get_glyph_extents (local.get $hbFont) (global.get $emphasisGlyph) (local.get $extents)))
+    (local.set $centre (f32.mul (f32.add (f32.convert_i32_s (i32.load (local.get $extents)))
+      (f32.div (f32.convert_i32_s (i32.load offset=8 (local.get $extents))) (f32.const 2))) (local.get $scale)))
+    (call $hb_free (local.get $extents))
+    ;; The text's primary face.
+    (local.set $text (call $fontTableEntry (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FONT)))))
+    (local.set $upem (f32.convert_i32_u (i32.load (i32.add (local.get $text) (global.get $FONT_TABLE_OFFSET_UPEM)))))
+    ;; The mark's baseline from the text's (TextPainter::SetEmphasisMark
+    ;; with the annotation metrics of SetTextEmphasisAnnotationMetrics):
+    ;; over, the text's ascent less the part of it above the em box of
+    ;; each face of the span (AdjustTextOverUnderOffsetsForEmHeight), less
+    ;; the mark font's normalized descent, floored; under, the same with
+    ;; the descents and the mark font's ascent, ceiled.
+    (local.set $ascent (call $fontMetricPx (i32.load (i32.add (local.get $text) (global.get $FONT_TABLE_OFFSET_ASCENDER)))
+      (f32.div (local.get $size) (local.get $upem))))
+    (local.set $descent (call $textDescentPx (local.get $nodePtr)))
+    (local.set $overDiff (call $emphasisEmDiff (local.get $text) (local.get $size) (local.get $ascent) (local.get $descent)))
+    (local.set $underDiff (global.get $emphasisUnderDiff))
+    (if (call $nodeHasGlyphFaces (local.get $nodePtr))
+      (then
+        (block $faced (loop $faces
+          (br_if $faced (i32.ge_u (local.get $index) (local.get $count)))
+          (if (i32.eqz (i32.and (call $glyphFontAt (local.get $index)) (global.get $SHAPED_GLYPH_FONT_SYNTHESIZED)))
+            (then
+              (local.set $overDiff (f32.min (local.get $overDiff)
+                (call $emphasisEmDiff (call $fontTableEntry (i32.and (call $glyphFontAt (local.get $index)) (global.get $SHAPED_GLYPH_FONT_INDEX)))
+                  (call $usedFontSizeForFace (local.get $nodePtr) (i32.and (call $glyphFontAt (local.get $index)) (global.get $SHAPED_GLYPH_FONT_INDEX)))
+                  (local.get $ascent) (local.get $descent))))
+              (local.set $underDiff (f32.min (local.get $underDiff) (global.get $emphasisUnderDiff)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $faces)))
+        (local.set $index (i32.const 0))))
+    (if (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_EMPHASIS_FLAGS))) (global.get $TEXT_EMPHASIS_UNDER))
+      (then (global.set $emphasisOffset (f32.ceil (f32.add (f32.sub (local.get $descent) (local.get $underDiff))
+        (call $emphasisNormalizedAscent (local.get $entry) (local.get $markSize))))))
+      (else
+        (drop (call $emphasisNormalizedAscent (local.get $entry) (local.get $markSize)))
+        (global.set $emphasisOffset (f32.floor (f32.sub (f32.add (f32.neg (local.get $ascent)) (local.get $overDiff))
+          (global.get $emphasisNormalizedDescent))))))
+    ;; The template: the span's command.
+    (if (i32.eqz (global.get $emphasisTemplate))
+      (then (global.set $emphasisTemplate (call $cgAllocate (global.get $CMD_TEXT_SIZE_XFORM)))))
+    (memory.copy (global.get $emphasisTemplate) (local.get $cmdPtr) (global.get $CMD_TEXT_SIZE_XFORM))
+    (global.set $emphasisNode (local.get $nodePtr))
+    ;; The characters: each cluster of the span's glyphs.
+    (local.set $runPtr (call $textRunPtrOf (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE))))
+    (local.set $runText (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (local.set $letterSpacing (f32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_LETTER_SPACING))))
+    (local.set $primaryUpem (f32.convert_i32_u (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_UPEM)))))
+    (local.set $glyph (i32.add (global.get $GLYPH_BUFFER_BASE) (i32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_GOFF)))))
+    (local.set $end (i32.add (local.get $glyph) (i32.mul (local.get $count) (global.get $GLYPH_ENTRY_SIZE))))
+    ;; Text of characters up to U+00FF takes one mark per cluster (Blink's
+    ;; 8-bit strings).
+    (local.set $index (local.get $glyph))
+    (block $scanned (loop $scan
+      (br_if $scanned (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $character (i32.add (local.get $runText) (i32.load (i32.add (local.get $index) (global.get $GLYPH_OFFSET_CLUSTER_START)))))
+      (local.set $characterEnd (i32.add (local.get $runText) (i32.load (i32.add (local.get $index) (global.get $GLYPH_OFFSET_CLUSTER_END)))))
+      (block $charactersDone (loop $characters
+        (br_if $charactersDone (i32.ge_u (local.get $character) (local.get $characterEnd)))
+        (if (i32.gt_u (call $bidiUtf8CodePoint (local.get $character)) (i32.const 0xFF))
+          (then (local.set $wide (i32.const 1)) (br $scanned)))
+        (local.set $character (i32.add (local.get $character) (call $emphasisScalarLength (local.get $character))))
+        (br $characters)))
+      (local.set $index (i32.add (local.get $index) (global.get $GLYPH_ENTRY_SIZE)))
+      (br $scan)))
+    (block $done (loop $clusters
+      (br_if $done (i32.ge_u (local.get $glyph) (local.get $end)))
+      (local.set $cluster (i32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_START))))
+      (local.set $characterEnd (i32.add (local.get $runText) (i32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_END)))))
+      ;; The cluster's advance: its glyphs, from the least x to the
+      ;; greatest x plus advance.
+      (local.set $left (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET))))
+      (local.set $right (f32.add (local.get $left) (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_ADVANCE)))))
+      (local.set $index (i32.add (local.get $glyph) (global.get $GLYPH_ENTRY_SIZE)))
+      (block $clusterEnd (loop $members
+        (br_if $clusterEnd (i32.ge_u (local.get $index) (local.get $end)))
+        (br_if $clusterEnd (i32.ne (i32.load (i32.add (local.get $index) (global.get $GLYPH_OFFSET_CLUSTER_START))) (local.get $cluster)))
+        (local.set $left (f32.min (local.get $left) (f32.load (i32.add (local.get $index) (global.get $GLYPH_OFFSET_X_OFFSET)))))
+        (local.set $right (f32.max (local.get $right) (f32.add (f32.load (i32.add (local.get $index) (global.get $GLYPH_OFFSET_X_OFFSET)))
+          (f32.load (i32.add (local.get $index) (global.get $GLYPH_OFFSET_X_ADVANCE))))))
+        (local.set $index (i32.add (local.get $index) (global.get $GLYPH_ENTRY_SIZE)))
+        (br $members)))
+      (local.set $left (f32.div (f32.mul (local.get $left) (local.get $size)) (local.get $primaryUpem)))
+      (local.set $right (f32.div (f32.mul (local.get $right) (local.get $size)) (local.get $primaryUpem)))
+      (local.set $character (i32.add (local.get $runText) (local.get $cluster)))
+      ;; The graphemes of the cluster in wide text; one otherwise.
+      (local.set $graphemes (i32.const 1))
+      (if (local.get $wide)
+        (then
+          (local.set $graphemes (i32.const 0))
+          (local.set $text (local.get $character))
+          (block $counted (loop $count
+            (br_if $counted (i32.ge_u (local.get $text) (local.get $characterEnd)))
+            (if (call $emphasisGraphemeStart (call $bidiUtf8CodePoint (local.get $text)))
+              (then (local.set $graphemes (i32.add (local.get $graphemes) (i32.const 1)))))
+            (local.set $text (i32.add (local.get $text) (call $emphasisScalarLength (local.get $text))))
+            (br $count)))
+          (if (i32.eqz (local.get $graphemes)) (then (local.set $graphemes (i32.const 1))))))
+      ;; Blink tests the cluster's first character for every grapheme.
+      (if (call $emphasisReceives (call $bidiUtf8CodePoint (local.get $character)))
+        (then
+          (local.set $advance (f32.div (f32.sub (local.get $right) (local.get $left)) (f32.convert_i32_u (local.get $graphemes))))
+          (local.set $grapheme (i32.const 0))
+          (block $marked (loop $marks
+            (br_if $marked (i32.ge_u (local.get $grapheme) (local.get $graphemes)))
+            (local.set $x (f32.sub (f32.sub
+              (f32.add (local.get $left) (f32.mul (local.get $advance) (f32.add (f32.convert_i32_u (local.get $grapheme)) (f32.const 0.5))))
+              (local.get $centre))
+              (f32.div (local.get $letterSpacing) (f32.const 2))))
+            (call $emphasisAddMark (local.get $x) (local.get $cluster))
+            (local.set $grapheme (i32.add (local.get $grapheme) (i32.const 1)))
+            (br $marks)))))
+      (local.set $glyph (local.get $index))
+      (br $clusters))))
+
+  ;; Resolve a mark through authored coverage slots and registry fallback.
+  ;; Unloaded slots publish the same requests as missing text clusters.
+  (global $emphasisFace (mut i32) (i32.const 0))
+  (func $emphasisFindFace (param $nodePtr i32) (param $primary i32) (param $scalar i32) (result i32)
+    (local $stack i32) (local $count i32) (local $index i32) (local $face i32)
+    (local $slots i32) (local $slot i32) (local $pairs i32) (local $pairCount i32)
+    (local $savedPairs i32) (local $savedCount i32) (local $covered i32)
+    (global.set $emphasisGlyph (i32.const 0))
+    (if (i32.eqz (local.get $scalar)) (then (return (i32.const 0))))
+    (local.set $stack (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FONT_STACK))))
+    (if (local.get $stack)
+      (then
+        (local.set $stack (i32.add (global.get $FONT_STACK_TABLE_BASE)
+          (i32.mul (local.get $stack) (global.get $FONT_STACK_ENTRY_SIZE))))
+        (local.set $slots (i32.load (i32.add (local.get $stack) (global.get $FONT_STACK_OFFSET_SLOTS))))
+        (local.set $count (i32.load16_u (i32.add (local.get $stack) (global.get $FONT_STACK_OFFSET_COUNT))))))
+    (if (i32.eqz (local.get $slots))
+      (then
+        (global.set $emphasisFace (local.get $primary))
+        (global.set $emphasisGlyph (call $emphasisShape (local.get $primary) (local.get $scalar)))
+        (if (global.get $emphasisGlyph) (then (return (i32.const 1))))))
+    (block $done (loop $faces
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $covered (i32.const 1))
+      (if (local.get $slots)
+        (then
+          (local.set $slot (i32.add (i32.add (local.get $slots) (global.get $FONT_STACK_SLOT_HEADER_SIZE))
+            (i32.mul (local.get $index) (global.get $FONT_STACK_SLOT_SIZE))))
+          (local.set $face (i32.load16_u (local.get $slot)))
+          (local.set $pairs (i32.add (local.get $slots) (i32.load offset=16 (local.get $slot))))
+          (local.set $pairCount (i32.load offset=4 (local.get $slot)))
+          (if (local.get $pairCount)
+            (then
+              (local.set $savedPairs (global.get $shapeRangePairs))
+              (local.set $savedCount (global.get $shapeRangePairCount))
+              (global.set $shapeRangePairs (local.get $pairs))
+              (global.set $shapeRangePairCount (local.get $pairCount))
+              (local.set $covered (call $shapeRangeContains (local.get $scalar)))
+              (global.set $shapeRangePairs (local.get $savedPairs))
+              (global.set $shapeRangePairCount (local.get $savedCount))))
+          (if (i32.eq (local.get $face) (global.get $FONT_STACK_UNLOADED))
+            (then
+              (if (local.get $covered)
+                (then
+                  (if (i32.load offset=8 (local.get $slot))
+                    (then (call $rangeFaceRequest (i32.load offset=8 (local.get $slot)) (i32.load offset=12 (local.get $slot)))))))
+              (local.set $covered (i32.const 0)))))
+        (else
+          (local.set $face (i32.load16_u (i32.add (i32.add (local.get $stack) (global.get $FONT_STACK_OFFSET_FONTS))
+            (i32.shl (local.get $index) (i32.const 1)))))
+          (if (i32.eq (local.get $face) (local.get $primary)) (then (local.set $covered (i32.const 0))))))
+      (if (local.get $covered)
+        (then
+          (global.set $emphasisGlyph (call $emphasisShape (local.get $face) (local.get $scalar)))
+          (if (global.get $emphasisGlyph)
+            (then
+              (global.set $emphasisFace (local.get $face))
+              (return (i32.const 1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $faces)))
+    (local.set $face (call $registryFallbackFont (local.get $nodePtr) (local.get $scalar)
+      (call $coverageLanguage (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE))))))
+    (if (i32.ge_s (local.get $face) (i32.const 0))
+      (then
+        (global.set $emphasisFace (local.get $face))
+        (global.set $emphasisGlyph (call $emphasisShape (local.get $face) (local.get $scalar)))))
+    (i32.ne (global.get $emphasisGlyph) (i32.const 0)))
+
+  ;; The glyph HarfBuzz shapes for $scalar in the face of FONT_TABLE index
+  ;; $face, or 0.
+  (func $emphasisShape (param $face i32) (param $scalar i32) (result i32)
+    (local $text i32) (local $length i32) (local $buffer i32) (local $glyph i32)
+    (local.set $text (call $hb_malloc (i32.const 8)))
+    (local.set $length (call $mathUtf8 (local.get $text) (local.get $scalar)))
+    (local.set $buffer (call $hb_buffer_create))
+    (call $hb_buffer_add_utf8 (local.get $buffer) (local.get $text) (local.get $length) (i32.const 0) (local.get $length))
+    (call $hb_buffer_guess_segment_properties (local.get $buffer))
+    (call $hb_shape (i32.load (i32.add (call $fontTableEntry (local.get $face)) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR)))
+      (local.get $buffer) (i32.const 0) (i32.const 0))
+    (local.set $glyph (i32.load (call $hb_buffer_get_glyph_infos (local.get $buffer) (local.get $text))))
+    (call $hb_buffer_destroy (local.get $buffer))
+    (call $hb_free (local.get $text))
+    (local.get $glyph))
+
+  (func $emphasisBigEndian16 (param $pointer i32) (result i32)
+    (i32.shr_s (i32.shl (i32.or (i32.shl (i32.load8_u (local.get $pointer)) (i32.const 8))
+      (i32.load8_u offset=1 (local.get $pointer))) (i32.const 16)) (i32.const 16)))
+
+  ;; Writes the CMD_TEXT of the marks $emphasisCollect collected, its glyphs
+  ;; at the glyph cursor.
+  (func $emphasisEmit
+    (local $cmdPtr i32) (local $size i32) (local $glyph i32) (local $index i32) (local $entry i32) (local $count i32)
+    (local $units f32) (local $color i32) (local $flags i32) (local $component i32)
+    (if (i32.eqz (global.get $emphasisMarkCount)) (then (return)))
+    (local.set $size (select (global.get $CMD_TEXT_SIZE_XFORM) (global.get $CMD_TEXT_SIZE)
+      (i32.and (i32.load8_u (i32.add (global.get $emphasisTemplate) (global.get $CMD_TEXT_OFFSET_FLAGS)))
+        (global.get $CMD_TEXT_FLAG_TRANSFORM))))
+    (local.set $cmdPtr (call $commandReserve (local.get $size)))
+    (memory.copy (local.get $cmdPtr) (global.get $emphasisTemplate) (local.get $size))
+    (i32.store16 (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FONT)) (global.get $emphasisFace))
+    (i32.store16 (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_UPEM))
+      (i32.div_u (i32.load (i32.add (call $fontTableEntry (global.get $emphasisFace)) (global.get $FONT_TABLE_OFFSET_UPEM)))
+        (global.get $FONT_UNIT_SUBDIVISION)))
+    ;; The marks' glyphs, at their x in the units of the mark's size.
+    (local.set $units (f32.div
+      (f32.convert_i32_u (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_UPEM))))
+      (call $effectiveFontSize (global.get $emphasisSize))))
+    (local.set $glyph (global.get $glyphCursor))
+    (block $done (loop $marks
+      (br_if $done (i32.ge_u (local.get $index) (global.get $emphasisMarkCount)))
+      (local.set $entry (i32.add (global.get $emphasisMarks) (i32.shl (local.get $index) (i32.const 3))))
+      (call $glyphEnsure (local.get $glyph))
+      (i32.store16 (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_ID)) (global.get $emphasisGlyph))
+      (f32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET)) (f32.mul (f32.load (local.get $entry)) (local.get $units)))
+      (f32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_ADVANCE)) (f32.const 0))
+      (i32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_START)) (i32.load offset=4 (local.get $entry)))
+      (i32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_END)) (i32.load offset=4 (local.get $entry)))
+      (i64.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_X)) (i64.const 0))
+      (local.set $glyph (i32.add (local.get $glyph) (global.get $GLYPH_ENTRY_SIZE)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $marks)))
+    (i32.store16 (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_GCOUNT)) (global.get $emphasisMarkCount))
+    (i32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_GOFF))
+      (i32.sub (global.get $glyphCursor) (global.get $GLYPH_BUFFER_BASE)))
+    (global.set $glyphCursor (local.get $glyph))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FSIZE)) (global.get $emphasisSize))
+    ;; The marks' outlines take the optical size of the mark size, as in
+    ;; Chrome's recorded screenshots (text_decoration_test.js, "a string
+    ;; mark"); the copied text command holds the text's optical size.
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_OPSZ)) (global.get $emphasisSize))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_Y))
+      (f32.add (f32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_Y))) (global.get $emphasisOffset)))
+    ;; The emphasis color, or the text's for currentcolor.
+    (local.set $flags (i32.load8_u (i32.add (global.get $emphasisNode) (global.get $NODE_TEXT_EMPHASIS_FLAGS))))
+    (if (i32.eqz (i32.and (local.get $flags) (global.get $TEXT_EMPHASIS_CURRENT_COLOR)))
+      (then
+        (local.set $color (i32.load (i32.add (global.get $emphasisNode) (global.get $NODE_TEXT_EMPHASIS_COLOR))))
+        (block $copied (loop $components
+          (br_if $copied (i32.ge_u (local.get $component) (i32.const 4)))
+          (f32.store (i32.add (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_COLOR)) (i32.shl (local.get $component) (i32.const 2)))
+            (f32.div (f32.convert_i32_u (i32.and (i32.shr_u (local.get $color) (i32.shl (local.get $component) (i32.const 3))) (i32.const 0xFF)))
+              (f32.const 255)))
+          (local.set $component (i32.add (local.get $component) (i32.const 1)))
+          (br $components)))))
+    (local.set $count (global.get $emphasisMarkCount))
+    (global.set $emphasisMarkCount (i32.const 0))
+    (call $advanceTextCommandSpans (local.get $cmdPtr) (global.get $emphasisNode) (local.get $count)))
+
+  ;; The normalized typo ascent of the face of the FONT_TABLE entry at
+  ;; $entry at $size px (Blink's NormalizedTypoAscentAndDescent: OS/2
+  ;; sTypoAscender and sTypoDescender, else the font's ascent and descent,
+  ;; scaled to sum to the size, in LayoutUnits); its descent in
+  ;; $emphasisNormalizedDescent.
+  (global $emphasisNormalizedDescent (mut f32) (f32.const 0))
+  (func $emphasisNormalizedAscent (param $entry i32) (param $size f32) (result f32)
+    (local $ascender f32) (local $descender f32) (local $face i32) (local $blob i32) (local $length i32) (local $table i32)
+    (local $ascent f32)
+    (local.set $ascender (f32.convert_i32_s (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_ASCENDER)))))
+    (local.set $descender (f32.neg (f32.convert_i32_s (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_DESCENDER))))))
+    (local.set $face (call $hb_font_get_face (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR)))))
+    (local.set $blob (call $hb_face_reference_table (local.get $face) (i32.const 0x4F532F32)))
+    (local.set $length (call $hb_malloc (i32.const 4)))
+    (local.set $table (call $hb_blob_get_data (local.get $blob) (local.get $length)))
+    (if (i32.and (i32.ge_u (i32.load (local.get $length)) (i32.const 72)) (i32.ne (local.get $table) (i32.const 0)))
+      (then
+        (if (i32.gt_s (call $emphasisBigEndian16 (i32.add (local.get $table) (i32.const 68))) (i32.const 0))
+          (then
+            (local.set $ascender (f32.convert_i32_s (call $emphasisBigEndian16 (i32.add (local.get $table) (i32.const 68)))))
+            (local.set $descender (f32.neg (f32.convert_i32_s (call $emphasisBigEndian16 (i32.add (local.get $table) (i32.const 70))))))))))
+    (call $hb_free (local.get $length))
+    (call $hb_blob_destroy (local.get $blob))
+    (if (i32.eqz (f32.gt (f32.add (local.get $ascender) (local.get $descender)) (f32.const 0)))
+      (then
+        (global.set $emphasisNormalizedDescent (f32.const 0))
+        (return (f32.const 0))))
+    (local.set $ascent (call $emphasisLayoutUnit (f32.div (f32.mul (local.get $ascender) (local.get $size))
+      (f32.add (local.get $ascender) (local.get $descender)))))
+    (global.set $emphasisNormalizedDescent (f32.sub (call $emphasisLayoutUnit (local.get $size)) (local.get $ascent)))
+    (local.get $ascent))
+
+  ;; The part of the text's $ascent above the em box of the face at
+  ;; $entry (floored, at least 0); the part of its $descent below it in
+  ;; $emphasisUnderDiff.
+  (global $emphasisUnderDiff (mut f32) (f32.const 0))
+  (func $emphasisEmDiff (param $entry i32) (param $size f32) (param $ascent f32) (param $descent f32) (result f32)
+    (local $em f32)
+    (local.set $em (call $emphasisNormalizedAscent (local.get $entry) (local.get $size)))
+    (global.set $emphasisUnderDiff (f32.floor (f32.max (f32.const 0) (f32.sub (local.get $descent) (global.get $emphasisNormalizedDescent)))))
+    (f32.floor (f32.max (f32.const 0) (f32.sub (local.get $ascent) (local.get $em)))))

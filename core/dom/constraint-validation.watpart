@@ -1,0 +1,1397 @@
+  ;; HTML constraint validation (design/constraint-validation.md): whether
+  ;; an element is a candidate, its validity flags, its validation message
+  ;; and its custom validity error message.
+  ;;
+  ;; The control record (kind 52, input-controls.watpart) keeps the state
+  ;; of this component: the custom validity error message (allocated
+  ;; UTF-8)@96 and its byte length@100, the user validity flag@104, @108,
+  ;; 1 when a user edit changed the value last, and a form's constructing
+  ;; entry list flag@112.
+
+  ;; Attribute names.
+  (data (i32.const 0x036bd000) "maxlength")
+  (data (i32.const 0x036bd010) "minlength")
+  (data (i32.const 0x036bd020) "pattern")
+  (data (i32.const 0x036bd030) "title")
+  (data (i32.const 0x036bd040) "readonly")
+  (data (i32.const 0x036bd050) "required")
+  (data (i32.const 0x036bd060) "multiple")
+  (data (i32.const 0x036bd070) "size")
+  (data (i32.const 0x036bd080) "name")
+  ;; Validation messages (design/constraint-validation.md, "Validation
+  ;; messages").
+  (data (i32.const 0x036bd100) "Check this box.")
+  (data (i32.const 0x036bd120) "Select one of these options.")
+  (data (i32.const 0x036bd140) "Select an item in the list.")
+  (data (i32.const 0x036bd160) "Select a file.")
+  (data (i32.const 0x036bd180) "Fill in this field.")
+  (data (i32.const 0x036bd1a0) "Match the requested format.")
+  (data (i32.const 0x036bd1c0) ": ")
+  (data (i32.const 0x036bd1d0) "Use at most ")
+  (data (i32.const 0x036bd1e0) "Use at least ")
+  (data (i32.const 0x036bd1f0) " characters. It has ")
+  (data (i32.const 0x036bd210) " now.")
+  (data (i32.const 0x036bd670) "Enter an email address.")
+  (data (i32.const 0x036bd690) "Enter email addresses separated by commas.")
+  (data (i32.const 0x036bd6c0) "Enter a URL.")
+  ;; The base URL of $validityAbsoluteUrl.
+  (data (i32.const 0x036bd6d0) "sandom:")
+
+  ;; The validity flags, as the bits of input_control_validity. VALID is
+  ;; set when no other flag is.
+  (global $VALIDITY_VALUE_MISSING i32 (i32.const 1))
+  (global $VALIDITY_TYPE_MISMATCH i32 (i32.const 2))
+  (global $VALIDITY_PATTERN_MISMATCH i32 (i32.const 4))
+  (global $VALIDITY_TOO_LONG i32 (i32.const 8))
+  (global $VALIDITY_TOO_SHORT i32 (i32.const 16))
+  (global $VALIDITY_RANGE_UNDERFLOW i32 (i32.const 32))
+  (global $VALIDITY_RANGE_OVERFLOW i32 (i32.const 64))
+  (global $VALIDITY_STEP_MISMATCH i32 (i32.const 128))
+  (global $VALIDITY_BAD_INPUT i32 (i32.const 256))
+  (global $VALIDITY_CUSTOM_ERROR i32 (i32.const 512))
+  (global $VALIDITY_VALID i32 (i32.const 1024))
+
+  ;; The $selectorInputTypeBit masks: the types whose value can be missing
+  ;; (text, search, email, url, tel, password, date, datetime-local, month,
+  ;; number, time, week), and the types that maxlength and minlength apply
+  ;; to (text, search, email, url, tel, password).
+  (global $VALIDITY_INPUT_VALUE i32 (i32.const 0x318c7e))
+  (global $VALIDITY_INPUT_LENGTH i32 (i32.const 0x7e))
+
+  ;; The value of attribute $name of element $index as a non-negative
+  ;; integer (HTML "rules for parsing non-negative integers"), saturated at
+  ;; 0x7fffffff; -1 when it is absent or does not parse.
+  (func $validityAttributeInteger (param $index i32) (param $name i32) (param $nameLength i32) (result i32)
+    (local $attribute i32) (local $cursor i32) (local $end i32) (local $negative i32) (local $start i32)
+    (local $value i64)
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (local.get $name) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const -1))))
+    (local.set $cursor (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attribute))))
+    (local.set $cursor (i32.add (local.get $cursor)
+      (call $htmlSkipWhitespace (local.get $cursor) (i32.const 0) (i32.sub (local.get $end) (local.get $cursor)))))
+    (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const -1))))
+    (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 45))
+      (then (local.set $negative (i32.const 1)) (local.set $cursor (i32.add (local.get $cursor) (i32.const 1))))
+      (else (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 43))
+        (then (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))))
+    (local.set $start (local.get $cursor))
+    (block $parsed (loop $digits
+      (br_if $parsed (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $parsed (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $cursor)))))
+      (local.set $value (i64.add (i64.mul (local.get $value) (i64.const 10))
+        (i64.extend_i32_u (i32.sub (i32.load8_u (local.get $cursor)) (i32.const 48)))))
+      (if (i64.gt_u (local.get $value) (i64.const 0x7fffffff)) (then (local.set $value (i64.const 0x7fffffff))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $digits)))
+    (if (i32.eq (local.get $cursor) (local.get $start)) (then (return (i32.const -1))))
+    (if (i32.and (local.get $negative) (i64.ne (local.get $value) (i64.const 0))) (then (return (i32.const -1))))
+    (i32.wrap_i64 (local.get $value)))
+
+  (func $validityHasAttribute (param $index i32) (param $name i32) (param $nameLength i32) (result i32)
+    (i32.ne (call $findAttribute (call $selectionNode (local.get $index)) (local.get $name) (local.get $nameLength)) (i32.const 0)))
+
+  ;; Whether the readonly attribute of $index applies and is present: a
+  ;; textarea, or an input of a type that takes readonly. Such an element
+  ;; is not mutable.
+  (func $validityReadOnly (param $index i32) (result i32)
+    (if (i32.eqz (call $validityHasAttribute (local.get $index) (i32.const 0x036bd040) (i32.const 8))) (then (return (i32.const 0))))
+    (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+      (i32.ne (i32.and (call $selectorInputTypeBit (local.get $index)) (global.get $SELECTOR_INPUT_READONLY)) (i32.const 0))))
+
+  ;; A submittable element: button, input, select, textarea or a
+  ;; form-associated custom element.
+  (func $validitySubmittable (param $index i32) (result i32)
+    (i32.or
+      (i32.or
+        (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e581d) (i32.const 6))
+          (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5)))
+        (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))
+          (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))))
+      (call $faceIs (local.get $index))))
+
+  ;; Whether $index is a candidate for constraint validation: a submittable
+  ;; element that no condition bars (design/constraint-validation.md,
+  ;; "Barred from constraint validation").
+  (func $validityCandidate (param $index i32) (result i32)
+    (local $parent i32)
+    (if (i32.eqz (call $validitySubmittable (local.get $index))) (then (return (i32.const 0))))
+    ;; The input types hidden, reset and button.
+    (if (i32.and (call $selectorInputTypeBit (local.get $index)) (i32.const 0x442000)) (then (return (i32.const 0))))
+    ;; A button whose type is reset or button.
+    (if (i32.and (call $inputControlTag (local.get $index) (i32.const 0x036e581d) (i32.const 6))
+          (i32.eqz (call $inputControlSubmitButton (local.get $index))))
+      (then (return (i32.const 0))))
+    ;; A readonly attribute bars a textarea, an input of any type and a
+    ;; form-associated custom element (HTML §4.10.5.3.3, §4.10.11 and
+    ;; §4.13.7).
+    (if (i32.and (call $validityHasAttribute (local.get $index) (i32.const 0x036bd040) (i32.const 8))
+          (i32.or (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))
+            (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8)))
+            (call $faceIs (local.get $index))))
+      (then (return (i32.const 0))))
+    (if (call $inputControlDisabled (local.get $index)) (then (return (i32.const 0))))
+    (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $index))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (call $inputControlTag (local.get $parent) (i32.const 0x036e590d) (i32.const 8)) (then (return (i32.const 0))))
+      (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $parent))))
+      (br $ancestors)))
+    (i32.const 1))
+
+  ;; Whether the value of control $index is the empty string. The output
+  ;; registers keep what they held.
+  (func $validityValueEmpty (param $index i32) (result i32)
+    (call $selectorControlValueEmpty (local.get $index)))
+
+  ;; The radio button group of radio button $index is missing a value: one
+  ;; of its buttons is required, and none is checked (HTML §4.10.5.1.18).
+  ;; A radio button without a name, or with an empty one, is the only
+  ;; element of its group.
+  (func $validityRadioGroupMissing (param $index i32) (result i32)
+    (local $root i32) (local $current i32) (local $name i32) (local $other i32) (local $form i64) (local $required i32)
+    (if (call $inputControlChecked (local.get $index)) (then (return (i32.const 0))))
+    (local.set $required (call $validityHasAttribute (local.get $index) (i32.const 0x036bd050) (i32.const 8)))
+    (local.set $name (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036bd080) (i32.const 4)))
+    (if (i32.or (i32.eqz (local.get $name)) (i32.eqz (i32.load offset=40 (local.get $name))))
+      (then (return (local.get $required))))
+    (local.set $form (call $inputControlForm (local.get $index)))
+    (local.set $root (call $selectionRoot (local.get $index)))
+    (local.set $current (local.get $root))
+    ;; The walk visits the root itself first: a detached radio button is
+    ;; the root of its tree.
+    (block $done (loop $elements
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.eq (call $inputControlType (local.get $current)) (i32.const 8))
+        (then
+          (local.set $other (call $findAttribute (call $selectionNode (local.get $current)) (i32.const 0x036bd080) (i32.const 4)))
+          (if (i32.and (i32.ne (local.get $other) (i32.const 0))
+                (i32.and (call $stringsEqual (i32.load offset=36 (local.get $other)) (i32.load offset=40 (local.get $other))
+                    (i32.load offset=36 (local.get $name)) (i32.load offset=40 (local.get $name)))
+                  (i64.eq (call $inputControlForm (local.get $current)) (local.get $form))))
+            (then
+              (if (call $inputControlChecked (local.get $current)) (then (return (i32.const 0))))
+              (if (call $validityHasAttribute (local.get $current) (i32.const 0x036bd050) (i32.const 8))
+                (then (local.set $required (i32.const 1))))))))
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+      (br $elements)))
+    (local.get $required))
+
+  ;; A required select is missing a value when it selects no option, or
+  ;; when its only selected option is its placeholder label option: the
+  ;; first option of its list of options, a child of the select, with an
+  ;; empty value, while the select has no multiple attribute and a display
+  ;; size of 1.
+  (func $validitySelectMissing (param $index i32) (result i32)
+    (local $option i32) (local $first i32) (local $selected i32) (local $count i32) (local $size i32)
+    (local.set $option (call $inputControlNextOption (local.get $index) (local.get $index)))
+    (local.set $first (local.get $option))
+    (block $done (loop $options
+      (br_if $done (i32.eqz (local.get $option)))
+      (if (call $inputControlSelected (local.get $option)) (then
+        (if (i32.eqz (local.get $count)) (then (local.set $selected (local.get $option))))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $index)))
+      (br $options)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 1))))
+    (if (call $validityHasAttribute (local.get $index) (i32.const 0x036bd060) (i32.const 8)) (then (return (i32.const 0))))
+    (local.set $size (call $validityAttributeInteger (local.get $index) (i32.const 0x036bd070) (i32.const 4)))
+    (if (i32.gt_s (local.get $size) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.or (i32.ne (local.get $count) (i32.const 1)) (i32.ne (local.get $selected) (local.get $first))) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=16 (call $selectionNode (local.get $first))) (local.get $index)) (then (return (i32.const 0))))
+    (call $validityValueEmpty (local.get $first)))
+
+  ;; valueMissing (design/constraint-validation.md, "Missing values").
+  (func $validityValueMissing (param $index i32) (result i32)
+    (local $type i32)
+    (local.set $type (call $selectorInputTypeBit (local.get $index)))
+    (if (i32.eq (local.get $type) (i32.const 0x100)) (then (return (call $validityRadioGroupMissing (local.get $index)))))
+    (if (i32.eqz (call $validityHasAttribute (local.get $index) (i32.const 0x036bd050) (i32.const 8))) (then (return (i32.const 0))))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))
+      (then (return (call $validitySelectMissing (local.get $index)))))
+    (if (i32.eq (local.get $type) (i32.const 0x80)) (then (return (i32.eqz (call $inputControlChecked (local.get $index))))))
+    ;; A file input is missing its value without selected files
+    ;; (input-file.watpart).
+    (if (i32.eq (local.get $type) (i32.const 0x1000)) (then (return (i32.eqz (call $fileSelectionLength (local.get $index))))))
+    (if (i32.eqz (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+          (i32.ne (i32.and (local.get $type) (global.get $VALIDITY_INPUT_VALUE)) (i32.const 0))))
+      (then (return (i32.const 0))))
+    ;; Only a mutable element is missing its value.
+    (if (i32.or (call $inputControlDisabled (local.get $index)) (call $validityReadOnly (local.get $index))) (then (return (i32.const 0))))
+    (call $validityValueEmpty (local.get $index)))
+
+  ;; Whether maxlength and minlength apply to $index.
+  (func $validityLengthApplies (param $index i32) (result i32)
+    (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+      (i32.ne (i32.and (call $selectorInputTypeBit (local.get $index)) (global.get $VALIDITY_INPUT_LENGTH)) (i32.const 0))))
+
+  ;; tooLong and tooShort: only after a user edit changed the value last,
+  ;; with the dirty value flag set.
+  (func $validityLengthFlags (param $index i32) (result i32)
+    (local $entry i32) (local $length i32) (local $limit i32) (local $flags i32)
+    (if (i32.eqz (call $validityLengthApplies (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.load offset=4 (call $selectionNode (local.get $index))) (i32.const 8))) (then (return (i32.const 0))))
+    (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=108 (local.get $entry))) (then (return (i32.const 0))))
+    (local.set $length (call $inputControlValueLength (local.get $index)))
+    (local.set $limit (call $validityAttributeInteger (local.get $index) (i32.const 0x036bd000) (i32.const 9)))
+    (if (i32.and (i32.ge_s (local.get $limit) (i32.const 0)) (i32.gt_s (local.get $length) (local.get $limit)))
+      (then (local.set $flags (global.get $VALIDITY_TOO_LONG))))
+    (local.set $limit (call $validityAttributeInteger (local.get $index) (i32.const 0x036bd010) (i32.const 9)))
+    (if (i32.and (i32.ge_s (local.get $limit) (i32.const 0))
+          (i32.and (i32.gt_s (local.get $length) (i32.const 0)) (i32.lt_s (local.get $length) (local.get $limit))))
+      (then (local.set $flags (i32.or (local.get $flags) (global.get $VALIDITY_TOO_SHORT)))))
+    (local.get $flags))
+
+  ;; The validity flags of element $index (VALIDITY_*). Each flag follows
+  ;; its own definition, whether or not the element is a candidate.
+  (func $validityFlags (param $index i32) (result i32)
+    (local $flags i32) (local $entry i32)
+    ;; A form-associated custom element has the flags of setValidity().
+    (if (call $faceIs (local.get $index)) (then
+      (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+      (if (local.get $entry) (then (local.set $flags (i32.load offset=120 (local.get $entry)))))
+      (return (select (global.get $VALIDITY_VALID) (local.get $flags) (i32.eqz (local.get $flags))))))
+    (if (call $validitySubmittable (local.get $index)) (then
+      (if (call $validityValueMissing (local.get $index))
+        (then (local.set $flags (global.get $VALIDITY_VALUE_MISSING))))
+      (local.set $flags (i32.or (local.get $flags) (call $validityLengthFlags (local.get $index))))
+      (if (call $validityTypeMismatch (local.get $index))
+        (then (local.set $flags (i32.or (local.get $flags) (global.get $VALIDITY_TYPE_MISMATCH)))))
+      (if (call $validityPatternMismatch (local.get $index))
+        (then (local.set $flags (i32.or (local.get $flags) (global.get $VALIDITY_PATTERN_MISMATCH)))))
+      ;; rangeUnderflow, rangeOverflow and stepMismatch (input-number.watpart).
+      (local.set $flags (i32.or (local.get $flags) (call $numberValidityFlags (local.get $index))))))
+    (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (local.get $entry) (then (if (i32.load offset=100 (local.get $entry))
+      (then (local.set $flags (i32.or (local.get $flags) (global.get $VALIDITY_CUSTOM_ERROR)))))))
+    (select (global.get $VALIDITY_VALID) (local.get $flags) (i32.eqz (local.get $flags))))
+
+  ;; typeMismatch (HTML §4.10.5.1.4 and §4.10.5.1.5): an email input whose
+  ;; value is not empty and is not a valid email address, or with multiple,
+  ;; not a valid email address list (each comma-separated token a valid
+  ;; email address); a url input whose value is not empty and is not a
+  ;; valid absolute URL. The value is sanitized: the tokens have no ASCII
+  ;; whitespace around them.
+  (func $validityTypeMismatch (param $index i32) (result i32)
+    (local $type i32) (local $pointer i32) (local $length i32) (local $start i32) (local $end i32)
+    (local.set $type (call $selectorInputTypeBit (local.get $index)))
+    (if (i32.eqz (i32.and (local.get $type) (i32.const 0x18))) (then (return (i32.const 0))))
+    (drop (call $inputControlValue (local.get $index)))
+    (local.set $pointer (global.get $outputPointer))
+    (local.set $length (global.get $outputLength))
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $type) (i32.const 0x10))
+      (then (return (i32.eqz (call $validityAbsoluteUrl (local.get $pointer) (local.get $length))))))
+    (if (i32.eqz (call $validityHasAttribute (local.get $index) (i32.const 0x036bd060) (i32.const 8)))
+      (then (return (i32.eqz (call $validityEmailAddress (local.get $pointer) (local.get $length))))))
+    (block $done (loop $addresses
+      (local.set $end (local.get $start))
+      (block $comma (loop $scan
+        (br_if $comma (i32.ge_u (local.get $end) (local.get $length)))
+        (br_if $comma (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $end))) (i32.const 44)))
+        (local.set $end (i32.add (local.get $end) (i32.const 1)))
+        (br $scan)))
+      (if (i32.eqz (call $validityEmailAddress (i32.add (local.get $pointer) (local.get $start))
+            (i32.sub (local.get $end) (local.get $start))))
+        (then (return (i32.const 1))))
+      (br_if $done (i32.ge_u (local.get $end) (local.get $length)))
+      (local.set $start (i32.add (local.get $end) (i32.const 1)))
+      (br $addresses)))
+    (i32.const 0))
+
+  ;; Whether $byte is an atext character of the local part of an email
+  ;; address: an ASCII letter or digit, or one of .!#$%&'*+/=?^_`{|}~-.
+  (func $validityEmailLocalByte (param $byte i32) (result i32)
+    (if (call $htmlAlphanumeric (local.get $byte)) (then (return (i32.const 1))))
+    ;; The bits of . ! # $ % & ' * + / = ? - from U+0020.
+    (if (i32.lt_u (i32.sub (local.get $byte) (i32.const 32)) (i32.const 32))
+      (then (return (i32.and (i32.shr_u (i32.const 0xa000ecfa) (i32.sub (local.get $byte) (i32.const 32))) (i32.const 1)))))
+    (i32.or (i32.lt_u (i32.sub (local.get $byte) (i32.const 94)) (i32.const 3))
+      (i32.lt_u (i32.sub (local.get $byte) (i32.const 123)) (i32.const 4))))
+
+  ;; Whether the $length bytes at $pointer are a valid email address (HTML
+  ;; §4.10.5.1.5): one or more atext characters, "@", and one or more
+  ;; labels separated by ".". A label has 1 to 63 ASCII letters, digits and
+  ;; "-", and does not start or end with "-".
+  (func $validityEmailAddress (param $pointer i32) (param $length i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $byte i32) (local $label i32)
+    (local.set $cursor (local.get $pointer))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $local (loop $bytes
+      (br_if $local (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $local (i32.eqz (call $validityEmailLocalByte (i32.load8_u (local.get $cursor)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (if (i32.or (i32.eq (local.get $cursor) (local.get $pointer)) (i32.ge_u (local.get $cursor) (local.get $end)))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 64)) (then (return (i32.const 0))))
+    ;; Each label follows the "@" or a ".".
+    (loop $labels
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (local.set $label (local.get $cursor))
+      (block $labelEnd (loop $characters
+        (br_if $labelEnd (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $cursor)))
+        (br_if $labelEnd (i32.eqz (i32.or (call $htmlAlphanumeric (local.get $byte)) (i32.eq (local.get $byte) (i32.const 45)))))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br $characters)))
+      (local.set $length (i32.sub (local.get $cursor) (local.get $label)))
+      (if (i32.or (i32.eqz (local.get $length)) (i32.gt_u (local.get $length) (i32.const 63))) (then (return (i32.const 0))))
+      (if (i32.or (i32.eq (i32.load8_u (local.get $label)) (i32.const 45))
+            (i32.eq (i32.load8_u (i32.sub (local.get $cursor) (i32.const 1))) (i32.const 45)))
+        (then (return (i32.const 0))))
+      (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 1))))
+      (br_if $labels (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 46))))
+    (i32.const 0))
+
+  ;; Whether the $length bytes at $pointer are a valid absolute URL: the URL
+  ;; parser parses them with no base URL (design/constraint-validation.md,
+  ;; "typeMismatch"). The parser of the core takes a base URL. The base
+  ;; "sandom:" has an opaque path, so an input without a scheme fails
+  ;; against it, except an input that starts with "#" after the parser
+  ;; strips the leading C0 controls and spaces and the tabs and newlines.
+  (func $validityAbsoluteUrl (param $pointer i32) (param $length i32) (result i32)
+    (local $cursor i32) (local $end i32)
+    (local.set $cursor (local.get $pointer))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $leading
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.gt_u (i32.load8_u (local.get $cursor)) (i32.const 32)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $leading)))
+    (if (if (result i32) (i32.lt_u (local.get $cursor) (local.get $end))
+          (then (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 35)))
+          (else (i32.const 0)))
+      (then (return (i32.const 0))))
+    (call $urlParse (local.get $pointer) (local.get $length) (i32.const 0x036bd6d0) (i32.const 7)))
+
+  ;; patternMismatch (HTML §4.10.5.3.6): an input of a type that takes
+  ;; pattern (text, search, email, url, tel, password) whose pattern
+  ;; compiles and whose value is not empty, and the value, or one of the
+  ;; comma-separated values of an email input with multiple, does not match
+  ;; it (pattern-regexp.watpart).
+  (func $validityPatternMismatch (param $index i32) (result i32)
+    (local $graph i32) (local $pointer i32) (local $length i32) (local $start i32) (local $end i32) (local $multiple i32)
+    (if (i32.eqz (i32.and (call $selectorInputTypeBit (local.get $index)) (global.get $VALIDITY_INPUT_LENGTH))) (then (return (i32.const 0))))
+    (if (call $validityValueEmpty (local.get $index)) (then (return (i32.const 0))))
+    (local.set $graph (call $rxElementPattern (local.get $index)))
+    (if (i32.eqz (local.get $graph)) (then (return (i32.const 0))))
+    (drop (call $inputControlValue (local.get $index)))
+    (local.set $pointer (global.get $outputPointer))
+    (local.set $length (global.get $outputLength))
+    (local.set $multiple (i32.and (i32.eq (call $selectorInputTypeBit (local.get $index)) (i32.const 0x8))
+      (call $validityHasAttribute (local.get $index) (i32.const 0x036bd060) (i32.const 8))))
+    (if (i32.eqz (local.get $multiple))
+      (then (return (i32.eqz (call $rxMatchesText (local.get $graph) (local.get $pointer) (local.get $length))))))
+    (block $done (loop $values
+      (local.set $end (local.get $start))
+      (block $comma (loop $scan
+        (br_if $comma (i32.ge_u (local.get $end) (local.get $length)))
+        (br_if $comma (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $end))) (i32.const 44)))
+        (local.set $end (i32.add (local.get $end) (i32.const 1)))
+        (br $scan)))
+      (if (i32.eqz (call $rxMatchesText (local.get $graph) (i32.add (local.get $pointer) (local.get $start))
+            (i32.sub (local.get $end) (local.get $start))))
+        (then (return (i32.const 1))))
+      (br_if $done (i32.ge_u (local.get $end) (local.get $length)))
+      (local.set $start (i32.add (local.get $end) (i32.const 1)))
+      (br $values)))
+    (i32.const 0))
+
+  ;; Whether $index is a candidate that does not satisfy its constraints.
+  (func $validityInvalid (param $index i32) (result i32)
+    (i32.and (call $validityCandidate (local.get $index))
+      (i32.eqz (i32.and (call $validityFlags (local.get $index)) (global.get $VALIDITY_VALID)))))
+
+  ;; The validation message of $index as the standard output.
+  (func $validityMessage (param $index i32)
+    (local $flags i32) (local $entry i32) (local $type i32) (local $attribute i32) (local $limit i32)
+    (call $setStringOutput (i32.const 0) (i32.const 0))
+    (if (i32.eqz (call $validityCandidate (local.get $index))) (then (return)))
+    (local.set $flags (call $validityFlags (local.get $index)))
+    (if (i32.and (local.get $flags) (global.get $VALIDITY_VALID)) (then (return)))
+    ;; A form-associated custom element shows its setValidity() message, as
+    ;; does a custom error.
+    (if (i32.or (call $faceIs (local.get $index)) (i32.ne (i32.and (local.get $flags) (global.get $VALIDITY_CUSTOM_ERROR)) (i32.const 0))) (then
+      (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+      (call $setStringOutput (i32.load offset=96 (local.get $entry)) (i32.load offset=100 (local.get $entry)))
+      (return)))
+    (if (i32.and (local.get $flags) (global.get $VALIDITY_VALUE_MISSING)) (then
+      (local.set $type (call $selectorInputTypeBit (local.get $index)))
+      (if (i32.eq (local.get $type) (i32.const 0x80)) (then (call $setStringOutput (i32.const 0x036bd100) (i32.const 15)) (return)))
+      (if (i32.eq (local.get $type) (i32.const 0x100)) (then (call $setStringOutput (i32.const 0x036bd120) (i32.const 28)) (return)))
+      (if (i32.eq (local.get $type) (i32.const 0x1000)) (then (call $setStringOutput (i32.const 0x036bd160) (i32.const 14)) (return)))
+      (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))
+        (then (call $setStringOutput (i32.const 0x036bd140) (i32.const 27)) (return)))
+      (call $setStringOutput (i32.const 0x036bd180) (i32.const 19)) (return)))
+    (if (i32.and (local.get $flags) (global.get $VALIDITY_TYPE_MISMATCH)) (then
+      (if (i32.eq (call $selectorInputTypeBit (local.get $index)) (i32.const 0x10))
+        (then (call $setStringOutput (i32.const 0x036bd6c0) (i32.const 12)) (return)))
+      (if (call $validityHasAttribute (local.get $index) (i32.const 0x036bd060) (i32.const 8))
+        (then (call $setStringOutput (i32.const 0x036bd690) (i32.const 42)) (return)))
+      (call $setStringOutput (i32.const 0x036bd670) (i32.const 23)) (return)))
+    (if (i32.and (local.get $flags) (global.get $VALIDITY_PATTERN_MISMATCH)) (then
+      (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036bd030) (i32.const 5)))
+      (if (i32.eqz (local.get $attribute)) (then (call $setStringOutput (i32.const 0x036bd1a0) (i32.const 27)) (return)))
+      (call $specifiedStart (i32.add (i32.load offset=40 (local.get $attribute)) (i32.const 28)))
+      (call $specifiedAppend (i32.const 0x036bd1a0) (i32.const 26))
+      (call $specifiedAppend (i32.const 0x036bd1c0) (i32.const 2))
+      (call $specifiedAppend (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))
+      (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+      (return)))
+    (if (i32.and (local.get $flags) (i32.or (global.get $VALIDITY_TOO_LONG) (global.get $VALIDITY_TOO_SHORT))) (then
+      (call $specifiedStart (i32.const 64))
+      (if (i32.and (local.get $flags) (global.get $VALIDITY_TOO_LONG))
+        (then
+          (call $specifiedAppend (i32.const 0x036bd1d0) (i32.const 12))
+          (local.set $limit (call $validityAttributeInteger (local.get $index) (i32.const 0x036bd000) (i32.const 9))))
+        (else
+          (call $specifiedAppend (i32.const 0x036bd1e0) (i32.const 13))
+          (local.set $limit (call $validityAttributeInteger (local.get $index) (i32.const 0x036bd010) (i32.const 9)))))
+      (call $specifiedNumber (f64.convert_i32_u (local.get $limit)))
+      (call $specifiedAppend (i32.const 0x036bd1f0) (i32.const 20))
+      (call $specifiedNumber (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+      (call $specifiedAppend (i32.const 0x036bd210) (i32.const 5))
+      (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+      (return)))
+    (drop (call $numberValidityMessage (local.get $index) (local.get $flags))))
+
+  ;; Sets the custom validity error message of $index to the UTF-8 text at
+  ;; $pointer with its newlines normalized (CR LF and CR become LF).
+  (func $validityCustomSet (param $index i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $entry i32) (local $read i32) (local $byte i32) (local $copy i32)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (call $specifiedStart (local.get $length))
+    (block $copied (loop $bytes
+      (br_if $copied (i32.ge_u (local.get $read) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $read))))
+      (local.set $read (i32.add (local.get $read) (i32.const 1)))
+      (if (i32.eq (local.get $byte) (i32.const 13)) (then
+        (local.set $byte (i32.const 10))
+        (if (if (result i32) (i32.lt_u (local.get $read) (local.get $length))
+              (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $read))) (i32.const 10)))
+              (else (i32.const 0)))
+          (then (local.set $read (i32.add (local.get $read) (i32.const 1)))))))
+      (call $specifiedByte (local.get $byte))
+      (br $bytes)))
+    (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (global.get $specifiedLength) (then
+      (local.set $copy (call $copyString (global.get $specifiedPointer) (global.get $specifiedLength) (i32.const 0)))
+      (if (global.get $errorKind) (then (return (i32.const 0))))))
+    (call $free (i32.load offset=96 (local.get $entry)))
+    (i32.store offset=96 (local.get $entry) (local.get $copy))
+    (i32.store offset=100 (local.get $entry) (global.get $specifiedLength))
+    (call $validityInvalidate (local.get $index))
+    (i32.const 1))
+
+  ;; Frees the state of this component in control record $entry before the
+  ;; record is released.
+  (func $validityReleaseRecord (param $entry i32)
+    (call $free (i32.load offset=96 (local.get $entry)))
+    (i32.store offset=96 (local.get $entry) (i32.const 0))
+    (i32.store offset=100 (local.get $entry) (i32.const 0)))
+
+  ;; Records whether a user edit ($user 1) or a script (0) changed the
+  ;; value of control $index last.
+  (func $validityValueChangedBy (param $index i32) (param $user i32)
+    (local $entry i32)
+    (local.set $entry (call $inputControlRecord (local.get $index) (local.get $user)))
+    (if (local.get $entry) (then (i32.store offset=108 (local.get $entry) (local.get $user)))))
+
+  ;; Invalidates the style that the validity of $index can change: the
+  ;; element's own, and the :valid and :invalid states of its ancestor
+  ;; fieldsets and its form owner.
+  (func $validityInvalidate (param $index i32)
+    (drop (call $elementStateInvalidate (call $handleForIndex (local.get $index)) (i32.const 0)))
+    (call $validityInvalidateDependents (local.get $index)))
+  (func $validityInvalidateDependents (param $index i32)
+    (local $parent i32) (local $form i64)
+    (if (i32.eqz (call $validitySubmittable (local.get $index))) (then (return)))
+    (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $index))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (call $inputControlTag (local.get $parent) (i32.const 0x036e58e6) (i32.const 8))
+        (then (drop (call $elementStateInvalidate (call $handleForIndex (local.get $parent)) (global.get $STATE_INVALIDATE_OWN_ONLY)))))
+      (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $parent))))
+      (br $ancestors)))
+    (local.set $form (call $inputControlForm (local.get $index)))
+    (if (i64.ne (local.get $form) (i64.const 0))
+      (then (drop (call $elementStateInvalidate (local.get $form) (global.get $STATE_INVALIDATE_OWN_ONLY))))))
+
+  ;; Node $index joins or leaves its tree (nodes.watpart $insertOne, and
+  ;; $detachNode while the node is still in place): each submittable
+  ;; element of its subtree moves the :valid and :invalid of its ancestor
+  ;; fieldsets and its form owner, and a submit button can move which
+  ;; button of its form is the default (:default) (HTML §4.16.3). The parent
+  ;; of the change can lie anywhere under the form or the fieldset.
+  (func $validityTreeChanged (param $index i32)
+    (local $current i32) (local $form i64)
+    (local.set $current (local.get $index))
+    (loop $elements
+      (if (i32.eq (i32.load (call $selectionNode (local.get $current))) (i32.const 1))
+        (then
+          (call $validityInvalidateDependents (local.get $current))
+          (if (call $inputControlSubmitButton (local.get $current))
+            (then
+              (local.set $form (call $inputControlForm (local.get $current)))
+              (if (i64.ne (local.get $form) (i64.const 0))
+                (then (call $validityInvalidateSubmitButtons (local.get $form))))))))
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $index)))
+      (br_if $elements (local.get $current))))
+  ;; Each submit button whose form owner is $form: the one that is its
+  ;; default button can change ($selectorFormDefaultButton).
+  (func $validityInvalidateSubmitButtons (param $form i64)
+    (local $root i32) (local $current i32)
+    (local.set $root (call $selectionRoot (i32.wrap_i64 (local.get $form))))
+    (local.set $current (local.get $root))
+    (block $done (loop $elements
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.and (call $inputControlSubmitButton (local.get $current))
+            (i64.eq (call $inputControlForm (local.get $current)) (local.get $form)))
+        (then (drop (call $elementStateInvalidate (call $handleForIndex (local.get $current)) (global.get $STATE_INVALIDATE_OWN_ONLY)))))
+      (br $elements))))
+
+  ;; An attribute $attribute of element $handle changed: a control's
+  ;; validity can change with it (required, disabled, readonly, maxlength,
+  ;; minlength, pattern, type, name, multiple, size and others), and so can
+  ;; the validity of the other buttons of a radio button's group.
+  (func $validityAttributeChanged (param $handle i64) (param $attribute i32)
+    (local $index i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    ;; A form attribute change resets the form owner: it ends the form
+    ;; owner that the parser gave (input-controls.watpart).
+    (if (i32.and (i32.eqz (i32.load offset=16 (local.get $attribute)))
+          (call $stringsEqual (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+            (i32.const 0x036e5826) (i32.const 4)))
+      (then (call $inputControlParserFormsEnd (local.get $index))))
+    ;; An id, form or disabled attribute can change the form owner or the
+    ;; disabled state of a form-associated custom element, and the form
+    ;; owner of an element in a form's past names map (form-collections.watpart).
+    (call $faceCheckAll)
+    (call $formPastNamesEnd (i32.const 0))
+    ;; A value, min or max attribute moves a number field's spin limits,
+    ;; and the bar of a progress or meter (gauge.watpart).
+    (call $numberSpinSync (local.get $index))
+    (call $gaugeSync (local.get $index))
+    ;; A label attribute moves an option's children out of its contents
+    ;; slot or back (option-root.watpart), and shows in an optgroup's label
+    ;; element (optgroup-root.watpart).
+    (call $optionLabelChanged (local.get $index) (local.get $attribute))
+    (call $optgroupLabelChanged (local.get $index) (local.get $attribute))
+    ;; A selected attribute of an option, or a select's multiple or size,
+    ;; runs the selectedness setting algorithm (input-controls.watpart); a
+    ;; selected, disabled or multiple attribute, among others, can change
+    ;; what a select's selectedcontent shows (selected-content.watpart).
+    (call $selectAttributeChanged (local.get $index) (local.get $attribute))
+    (call $selectedContentAttributeChanged (local.get $index) (local.get $attribute))
+    (if (i32.eqz (call $validitySubmittable (local.get $index))) (then (return)))
+    (call $validityInvalidateDependents (local.get $index))
+    (if (i32.eq (call $inputControlType (local.get $index)) (i32.const 8))
+      (then (drop (call $inputControlRadioGroupEach (local.get $index) (i32.const 1))))))
+
+  (func (export "input_control_validity") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $validityFlags (i32.wrap_i64 (local.get $handle))))
+  (func (export "input_control_will_validate") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $validityCandidate (i32.wrap_i64 (local.get $handle))))
+  (func (export "input_control_validation_message") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $validityMessage (i32.wrap_i64 (local.get $handle)))
+    (i32.const 1))
+  (func (export "input_control_custom_validity_set") (param $handle i64) (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    ;; The document log has no operation for this change
+    ;; (document-log.watpart): a recording or gated document refuses it.
+    (if (call $logRefusesUnlogged (local.get $handle)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $validityCustomSet (i32.wrap_i64 (local.get $handle)) (local.get $pointer) (local.get $length)))
+
+  ;; Static and interactive validation (HTML §4.10.21.2) as input
+  ;; activations (input-activation.watpart): checkValidity() and
+  ;; reportValidity() of an element or a form, and the interactive
+  ;; validation of a form submission. The activation fires a cancelable
+  ;; invalid event at each invalid control in tree order, reports the
+  ;; first control whose event was not canceled when it is interactive,
+  ;; and ends with a validity result notification (activation action 26,
+  ;; detail 1 when the result is positive). A submission continues with its
+  ;; submit event instead.
+  ;;
+  ;; Activation fields (kind 53): the invalid controls@256 (an allocated
+  ;; array of retained i64 handles), their count@260, the cursor@264, the
+  ;; VALIDATION_* flags@268, and the first control whose invalid event was
+  ;; not canceled@272 (retained).
+  (global $INPUT_ACTIVATION_CHECK_VALIDITY i32 (i32.const 19))
+  (global $INPUT_ACTIVATION_REPORT_VALIDITY i32 (i32.const 20))
+  (global $INPUT_ACTIVATION_LAST i32 (i32.const 24))
+  (global $VALIDATION_INTERACTIVE i32 (i32.const 1))
+  (global $VALIDATION_SUBMISSION i32 (i32.const 2))
+  ;; The activation stages of this component.
+  (global $VALIDATION_STAGE_EVENTS i32 (i32.const 30))
+  (global $VALIDATION_STAGE_REPORT i32 (i32.const 31))
+  (global $VALIDATION_STAGE_RESULT i32 (i32.const 32))
+  (global $VALIDATION_STAGE_SCROLL i32 (i32.const 33))
+  (data (i32.const 0x036bd230) "novalidate")
+  (data (i32.const 0x036bd240) "formnovalidate")
+
+  (func $validationStage (param $stage i32) (result i32)
+    (i32.and (i32.ge_u (local.get $stage) (global.get $VALIDATION_STAGE_EVENTS))
+      (i32.le_u (local.get $stage) (global.get $FORM_RESET_STAGE_CONTROLS))))
+
+  ;; Whether $index is a submittable element whose form owner is $form.
+  (func $validationOwned (param $index i32) (param $form i64) (result i32)
+    (if (i32.eqz (call $validitySubmittable (local.get $index))) (then (return (i32.const 0))))
+    (i64.eq (call $inputControlForm (local.get $index)) (local.get $form)))
+
+  ;; Collects the invalid controls of $target into activation $entry: the
+  ;; submittable elements whose form owner is $target, in tree order, when
+  ;; it is a form; else $target itself. The walk reads every validity
+  ;; before the first invalid event can change the document.
+  (func $validationCollect (param $entry i32) (param $target i64) (param $flags i32)
+    (local $index i32) (local $root i32) (local $current i32) (local $count i32) (local $list i32) (local $pass i32)
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5826) (i32.const 4)))
+      (then
+        (if (call $validityInvalid (local.get $index)) (then
+          (local.set $list (call $allocate (i32.const 8)))
+          (i64.store (local.get $list) (local.get $target))
+          (call $selectionRetainNode (local.get $target) (i32.const 1))
+          (local.set $count (i32.const 1)))))
+      (else
+        (local.set $root (call $selectionRoot (local.get $index)))
+        (loop $passes
+          (local.set $current (local.get $root))
+          (local.set $count (i32.const 0))
+          (block $done (loop $elements
+            (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+            (br_if $done (i32.eqz (local.get $current)))
+            (if (i32.and (call $validationOwned (local.get $current) (local.get $target))
+                  (call $validityInvalid (local.get $current)))
+              (then
+                (if (local.get $pass) (then
+                  (i64.store (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 8))) (call $handleForIndex (local.get $current)))
+                  (call $selectionRetainNode (call $handleForIndex (local.get $current)) (i32.const 1))))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+            (br $elements)))
+          (if (i32.and (i32.eqz (local.get $pass)) (i32.ne (local.get $count) (i32.const 0))) (then
+            (local.set $list (call $allocate (i32.mul (local.get $count) (i32.const 8))))
+            (local.set $pass (i32.const 1))
+            (br $passes))))))
+    (i32.store offset=256 (local.get $entry) (local.get $list))
+    (i32.store offset=260 (local.get $entry) (local.get $count))
+    (i32.store offset=264 (local.get $entry) (i32.const 0))
+    (i32.store offset=268 (local.get $entry) (local.get $flags))
+    (i32.store offset=72 (local.get $entry) (global.get $VALIDATION_STAGE_EVENTS)))
+
+  ;; Stage 0 of checkValidity() and reportValidity().
+  (func $validationStart (param $entry i32)
+    (call $validationCollect (local.get $entry) (i64.load offset=40 (local.get $entry))
+      (select (global.get $VALIDATION_INTERACTIVE) (i32.const 0)
+        (i32.eq (i32.load offset=100 (local.get $entry)) (global.get $INPUT_ACTIVATION_REPORT_VALIDITY)))))
+
+  ;; Whether the submission of activation $entry skips validation: its
+  ;; submitter's no-validate state (HTML §4.10.21.3): a submitter with a
+  ;; formnovalidate attribute, else the form's novalidate attribute.
+  (func $validationSubmissionSkips (param $entry i32) (result i32)
+    (local $submitter i64)
+    (local.set $submitter (call $inputActivationSubmitter (local.get $entry)))
+    (if (i64.ne (local.get $submitter) (i64.const 0)) (then
+      (if (call $validityHasAttribute (i32.wrap_i64 (local.get $submitter)) (i32.const 0x036bd240) (i32.const 14))
+        (then (return (i32.const 1))))))
+    (call $validityHasAttribute (i32.wrap_i64 (i64.load offset=152 (local.get $entry))) (i32.const 0x036bd230) (i32.const 10)))
+
+  ;; Sets the user validity of $index and invalidates the style it changes.
+  (func $validityUserSet (param $index i32) (param $value i32)
+    (local $entry i32)
+    ;; Only input, select and textarea have a user validity flag.
+    (if (i32.eqz (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))
+          (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))
+            (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8)))))
+      (then (return)))
+    (local.set $entry (call $inputControlRecord (local.get $index) (local.get $value)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (if (i32.eq (i32.load offset=104 (local.get $entry)) (local.get $value)) (then (return)))
+    (i32.store offset=104 (local.get $entry) (local.get $value))
+    (call $validityInvalidate (local.get $index)))
+
+  ;; The first steps of a form submission that did not come from submit():
+  ;; each submittable element of the form gets user validity, and, unless
+  ;; the submitter skips validation, the form is validated interactively.
+  ;; 1 when the validation stages run; 0 when the submission goes on.
+  (func $validationSubmission (param $entry i32) (result i32)
+    (local $form i64) (local $root i32) (local $current i32)
+    (local.set $form (i64.load offset=152 (local.get $entry)))
+    (local.set $root (call $selectionRoot (i32.wrap_i64 (local.get $form))))
+    (local.set $current (local.get $root))
+    (block $done (loop $elements
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.and (call $validationOwned (local.get $current) (local.get $form))
+            (i32.eqz (call $inputControlTag (local.get $current) (i32.const 0x036e581d) (i32.const 6))))
+        (then (call $validityUserSet (local.get $current) (i32.const 1))))
+      (br $elements)))
+    (if (call $validationSubmissionSkips (local.get $entry)) (then (return (i32.const 0))))
+    (call $validationCollect (local.get $entry) (local.get $form)
+      (i32.or (global.get $VALIDATION_INTERACTIVE) (global.get $VALIDATION_SUBMISSION)))
+    (i32.const 1))
+
+  ;; The next action of the validation stages: an action kind, -1 to
+  ;; advance, or 0 when the activation ends.
+  (func $validationNext (param $entry i32) (result i32)
+    (local $stage i32) (local $cursor i32) (local $target i64)
+    (local.set $stage (i32.load offset=72 (local.get $entry)))
+    (if (i32.ge_u (local.get $stage) (global.get $FORM_RESET_STAGE_EVENT))
+      (then (return (call $formResetNext (local.get $entry)))))
+    (if (i32.eq (local.get $stage) (global.get $VALIDATION_STAGE_EVENTS)) (then
+      (local.set $cursor (i32.load offset=264 (local.get $entry)))
+      (if (i32.lt_u (local.get $cursor) (i32.load offset=260 (local.get $entry))) (then
+        (i32.store offset=264 (local.get $entry) (i32.add (local.get $cursor) (i32.const 1)))
+        (return (call $inputActivationAction (local.get $entry) (i32.const 25)
+          (i64.load (i32.add (i32.load offset=256 (local.get $entry)) (i32.mul (local.get $cursor) (i32.const 8))))
+          (i64.const 0)))))
+      (i32.store offset=72 (local.get $entry) (global.get $VALIDATION_STAGE_REPORT))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (global.get $VALIDATION_STAGE_REPORT)) (then
+      (i32.store offset=72 (local.get $entry) (global.get $VALIDATION_STAGE_RESULT))
+      (local.set $target (call $faceReportTarget (i64.load offset=272 (local.get $entry))))
+      ;; Reporting runs the focusing steps of the first control whose
+      ;; invalid event was not canceled, then scrolls it into view
+      ;; (design/constraint-validation.md, "Reporting").
+      (if (i32.and (i32.ne (i32.and (i32.load offset=268 (local.get $entry)) (global.get $VALIDATION_INTERACTIVE)) (i32.const 0))
+            (i64.ne (local.get $target) (i64.const 0)))
+        (then
+          (i32.store offset=72 (local.get $entry) (global.get $VALIDATION_STAGE_SCROLL))
+          (return (call $inputActivationAction (local.get $entry) (i32.const 11) (local.get $target) (i64.const 0)))))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (global.get $VALIDATION_STAGE_SCROLL)) (then
+      (i32.store offset=72 (local.get $entry) (global.get $VALIDATION_STAGE_RESULT))
+      (return (call $inputActivationAction (local.get $entry) (i32.const 27) (call $faceReportTarget (i64.load offset=272 (local.get $entry))) (i64.const 0)))))
+    ;; The result. A submission with a positive result goes on to its
+    ;; submit event; a negative one ends the submission.
+    (if (i32.and (i32.load offset=268 (local.get $entry)) (global.get $VALIDATION_SUBMISSION)) (then
+      (if (i32.load offset=260 (local.get $entry))
+        (then (i32.store offset=72 (local.get $entry) (call $inputActivationAfterSubmission (local.get $entry))))
+        (else
+          (i32.store offset=72 (local.get $entry) (i32.const 14))
+          (return (call $inputActivationAction (local.get $entry) (i32.const 15) (i64.load offset=152 (local.get $entry))
+            (call $inputActivationSubmitter (local.get $entry))))))
+      (return (i32.const -1))))
+    (i32.store offset=72 (local.get $entry) (i32.const 9))
+    (call $inputActivationActionDetail (local.get $entry) (i32.const 26) (i64.load offset=40 (local.get $entry)) (i64.const 0)
+      (i32.eqz (i32.load offset=260 (local.get $entry)))))
+
+  ;; The host's answer to an invalid event (action 25): the first control
+  ;; whose event was not canceled is the one to report.
+  (func $validationResumed (param $entry i32) (param $outcome i32)
+    (if (i32.and (i32.eqz (local.get $outcome)) (i64.eqz (i64.load offset=272 (local.get $entry))))
+      (then (call $inputActivationStore (local.get $entry) (i32.const 272) (i64.load offset=120 (local.get $entry))))))
+
+  ;; Releases the fields of this component when activation $entry is
+  ;; released.
+  (func $validationRelease (param $entry i32)
+    (local $index i32) (local $list i32)
+    (local.set $list (i32.load offset=256 (local.get $entry)))
+    (block $done (loop $controls
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=260 (local.get $entry))))
+      (call $selectionRetainNode (i64.load (i32.add (local.get $list) (i32.mul (local.get $index) (i32.const 8)))) (i32.const -1))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $controls)))
+    (call $free (local.get $list))
+    (i32.store offset=256 (local.get $entry) (i32.const 0))
+    (i32.store offset=260 (local.get $entry) (i32.const 0))
+    (call $selectionRetainNode (i64.load offset=272 (local.get $entry)) (i32.const -1))
+    (i64.store offset=272 (local.get $entry) (i64.const 0))
+    (call $formResetUnlock (local.get $entry))
+    (call $selectionRetainNode (i64.load offset=280 (local.get $entry)) (i32.const -1))
+    (i64.store offset=280 (local.get $entry) (i64.const 0)))
+
+  ;; The validity pseudo-classes (HTML §4.16.3, design/constraint-validation.md,
+  ;; "Pseudo-classes"), by their codes of $selectorPseudoClassCode: 56
+  ;; :valid, 57 :invalid, 58 :user-valid, 59 :user-invalid, 60 :in-range,
+  ;; 61 :out-of-range.
+  (func $validityFormInvalid (param $handle i64) (result i32)
+    (local $root i32) (local $current i32)
+    (local.set $root (call $selectionRoot (i32.wrap_i64 (local.get $handle))))
+    (local.set $current (local.get $root))
+    (block $done (loop $elements
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.and (call $validationOwned (local.get $current) (local.get $handle)) (call $validityInvalid (local.get $current)))
+        (then (return (i32.const 1))))
+      (br $elements)))
+    (i32.const 0))
+  (func $validityFieldsetInvalid (param $index i32) (result i32)
+    (local $current i32)
+    (local.set $current (local.get $index))
+    (block $done (loop $elements
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $index)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (call $validityInvalid (local.get $current)) (then (return (i32.const 1))))
+      (br $elements)))
+    (i32.const 0))
+  ;; Whether $index has range limitations: a minimum or a maximum. Only the
+  ;; range type has them before the numeric and date plans: its default
+  ;; minimum is 0 and its default maximum 100.
+  (func $validityRangeLimited (param $index i32) (result i32)
+    (i32.or (i32.eq (call $selectorInputTypeBit (local.get $index)) (i32.const 0x20000))
+      (call $numberRangeLimited (local.get $index))))
+  (func $validitySelectorMatches (param $handle i64) (param $code i32) (result i32)
+    (local $index i32) (local $invalid i32) (local $entry i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.le_u (local.get $code) (i32.const 57)) (then
+      (if (call $inputControlTag (local.get $index) (i32.const 0x036e5826) (i32.const 4))
+        (then (local.set $invalid (call $validityFormInvalid (local.get $handle))))
+        (else (if (call $inputControlTag (local.get $index) (i32.const 0x036e58e6) (i32.const 8))
+          (then (local.set $invalid (call $validityFieldsetInvalid (local.get $index))))
+          (else
+            (if (i32.eqz (call $validityCandidate (local.get $index))) (then (return (i32.const 0))))
+            (local.set $invalid (call $validityInvalid (local.get $index)))))))
+      (return (i32.xor (local.get $invalid) (i32.eq (local.get $code) (i32.const 56))))))
+    (if (i32.eqz (call $validityCandidate (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.le_u (local.get $code) (i32.const 59)) (then
+      (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+      (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+      (if (i32.eqz (i32.load offset=104 (local.get $entry))) (then (return (i32.const 0))))
+      (return (i32.xor (call $validityInvalid (local.get $index)) (i32.eq (local.get $code) (i32.const 58))))))
+    (if (i32.eqz (call $validityRangeLimited (local.get $index))) (then (return (i32.const 0))))
+    (local.set $invalid (i32.ne (i32.and (call $validityFlags (local.get $index))
+      (i32.or (global.get $VALIDITY_RANGE_UNDERFLOW) (global.get $VALIDITY_RANGE_OVERFLOW))) (i32.const 0)))
+    (i32.xor (local.get $invalid) (i32.eq (local.get $code) (i32.const 60))))
+
+  ;; The entry list of a form (HTML §4.10.21.4, "constructing the entry
+  ;; list"), for new FormData(form, submitter) and form submission. The
+  ;; output holds one record per entry: kind (FORM_ENTRY_*), the name's
+  ;; byte length and the value's byte length (u32 each), then the name's
+  ;; and the value's UTF-8 bytes. A file entry's value is the input's
+  ;; handle (8 bytes): the host keeps the files (src/dom/file-list.js),
+  ;; and gives one entry per file, or one empty file without files.
+  ;;
+  ;; The form's constructing entry list flag is control record@112 of the
+  ;; form; form_entry_list_begin sets it and form_entry_list_end clears it
+  ;; after the host fired the formdata event.
+  (global $FORM_ENTRY_STRING i32 (i32.const 0))
+  (global $FORM_ENTRY_FILE i32 (i32.const 1))
+  (global $FORM_ENTRY_HEADER i32 (i32.const 12))
+  (global $formEntryCount (mut i32) (i32.const 0))
+  (data (i32.const 0x036bd260) "dirname")
+  (data (i32.const 0x036bd270) "_charset_")
+  (data (i32.const 0x036bd280) "UTF-8")
+  (data (i32.const 0x036bd290) ".x.y")
+  (data (i32.const 0x036bd2a0) "on")
+  (data (i32.const 0x036bd2b0) "ltrrtl")
+  (data (i32.const 0x036bd2c0) "0")
+
+  (func $formEntryWord (param $value i32)
+    (call $specifiedByte (i32.and (local.get $value) (i32.const 255)))
+    (call $specifiedByte (i32.and (i32.shr_u (local.get $value) (i32.const 8)) (i32.const 255)))
+    (call $specifiedByte (i32.and (i32.shr_u (local.get $value) (i32.const 16)) (i32.const 255)))
+    (call $specifiedByte (i32.shr_u (local.get $value) (i32.const 24))))
+  ;; Appends an entry whose name is [$name, +$nameLength) followed by
+  ;; [$suffix, +$suffixLength), with the value [$value, +$valueLength).
+  (func $formEntryAppend (param $kind i32) (param $name i32) (param $nameLength i32) (param $suffix i32) (param $suffixLength i32)
+    (param $value i32) (param $valueLength i32)
+    (call $formEntryWord (local.get $kind))
+    (call $formEntryWord (i32.add (local.get $nameLength) (local.get $suffixLength)))
+    (call $formEntryWord (local.get $valueLength))
+    (call $specifiedAppend (local.get $name) (local.get $nameLength))
+    (call $specifiedAppend (local.get $suffix) (local.get $suffixLength))
+    (call $specifiedAppend (local.get $value) (local.get $valueLength))
+    (global.set $formEntryCount (i32.add (global.get $formEntryCount) (i32.const 1))))
+
+  ;; Whether $index is a button for the entry list: a button element, or an
+  ;; input of the type submit, image, reset or button.
+  (func $formEntryButton (param $index i32) (result i32)
+    (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e581d) (i32.const 6))
+      (i32.ne (i32.and (call $selectorInputTypeBit (local.get $index)) (i32.const 0x4c4000)) (i32.const 0))))
+
+  ;; Whether $index has a datalist ancestor.
+  (func $formEntryInDatalist (param $index i32) (result i32)
+    (local $parent i32)
+    (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $index))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (call $inputControlTag (local.get $parent) (i32.const 0x036e590d) (i32.const 8)) (then (return (i32.const 1))))
+      (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $parent))))
+      (br $ancestors)))
+    (i32.const 0))
+
+  ;; The entries of field $index with submitter $submitter.
+  (func $formEntryField (param $index i32) (param $submitter i64)
+    (local $node i32) (local $type i32) (local $name i32) (local $pointer i32) (local $length i32) (local $option i32)
+    (local $attribute i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (call $formEntryInDatalist (local.get $index)) (then (return)))
+    (if (call $inputControlDisabled (local.get $index)) (then (return)))
+    (if (i32.and (call $formEntryButton (local.get $index))
+          (i64.ne (call $handleForIndex (local.get $index)) (local.get $submitter)))
+      (then (return)))
+    (local.set $type (call $selectorInputTypeBit (local.get $index)))
+    (if (i32.and (i32.ne (i32.and (local.get $type) (i32.const 0x180)) (i32.const 0))
+          (i32.eqz (call $inputControlChecked (local.get $index))))
+      (then (return)))
+    ;; A form-associated custom element gives the entries of its submission
+    ;; value, which the host keeps: the record names the element (handle,
+    ;; then 1 when it has a name attribute).
+    (if (call $faceIs (local.get $index)) (then
+      (local.set $name (call $findAttribute (local.get $node) (i32.const 0x036bd080) (i32.const 4)))
+      (local.set $attribute (call $allocateTransient (i32.const 9)))
+      (i64.store (local.get $attribute) (call $handleForIndex (local.get $index)))
+      (i32.store8 offset=8 (local.get $attribute) (i32.ne (local.get $name) (i32.const 0)))
+      (call $formEntryAppend (global.get $FORM_ENTRY_CUSTOM)
+        (select (i32.load offset=36 (local.get $name)) (i32.const 0) (local.get $name))
+        (select (i32.load offset=40 (local.get $name)) (i32.const 0) (local.get $name))
+        (i32.const 0) (i32.const 0) (local.get $attribute) (i32.const 9))
+      (return)))
+    (local.set $name (call $findAttribute (local.get $node) (i32.const 0x036bd080) (i32.const 4)))
+    ;; An image button submitter gives its selected coordinate
+    ;; (input-activation.watpart $inputImageCoordinateText).
+    (if (i32.eq (local.get $type) (i32.const 0x4000)) (then
+      (call $inputImageCoordinateText (call $handleForIndex (local.get $index)) (i32.const 0))
+      (local.set $pointer (call $copyString (global.get $outputPointer) (global.get $outputLength) (i32.const 0)))
+      (local.set $length (global.get $outputLength))
+      (call $inputImageCoordinateText (call $handleForIndex (local.get $index)) (i32.const 1))
+      (if (i32.and (i32.ne (local.get $name) (i32.const 0)) (i32.ne (i32.load offset=40 (local.get $name)) (i32.const 0)))
+        (then
+          (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (i32.load offset=36 (local.get $name)) (i32.load offset=40 (local.get $name))
+            (i32.const 0x036bd290) (i32.const 2) (local.get $pointer) (local.get $length))
+          (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (i32.load offset=36 (local.get $name)) (i32.load offset=40 (local.get $name))
+            (i32.const 0x036bd292) (i32.const 2) (global.get $outputPointer) (global.get $outputLength)))
+        (else
+          (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (i32.const 0x036bd291) (i32.const 1) (i32.const 0) (i32.const 0)
+            (local.get $pointer) (local.get $length))
+          (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (i32.const 0x036bd293) (i32.const 1) (i32.const 0) (i32.const 0)
+            (global.get $outputPointer) (global.get $outputLength))))
+      (call $free (local.get $pointer))
+      (return)))
+    (if (i32.or (i32.eqz (local.get $name)) (i32.eqz (i32.load offset=40 (local.get $name)))) (then (return)))
+    (local.set $pointer (i32.load offset=36 (local.get $name)))
+    (local.set $length (i32.load offset=40 (local.get $name)))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6)) (then
+      (local.set $option (call $inputControlNextOption (local.get $index) (local.get $index)))
+      (block $done (loop $options
+        (br_if $done (i32.eqz (local.get $option)))
+        (if (i32.and (call $inputControlSelected (local.get $option)) (i32.eqz (call $inputControlDisabled (local.get $option))))
+          (then
+            (drop (call $inputControlValue (local.get $option)))
+            (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0)
+              (global.get $outputPointer) (global.get $outputLength))))
+        (local.set $option (call $inputControlNextOption (local.get $option) (local.get $index)))
+        (br $options)))
+      (return)))
+    (if (i32.ne (i32.and (local.get $type) (i32.const 0x180)) (i32.const 0)) (then
+      (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036e5830) (i32.const 5)))
+      (if (local.get $attribute)
+        (then (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0)
+          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+        (else (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0)
+          (i32.const 0x036bd2a0) (i32.const 2))))
+      (return)))
+    (if (i32.eq (local.get $type) (i32.const 0x1000)) (then
+      (local.set $attribute (call $allocateTransient (i32.const 8)))
+      (i64.store (local.get $attribute) (call $handleForIndex (local.get $index)))
+      (call $formEntryAppend (global.get $FORM_ENTRY_FILE) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0)
+        (local.get $attribute) (i32.const 8))
+      (return)))
+    (if (i32.and (i32.eq (local.get $type) (i32.const 0x2000))
+          (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036bd270) (i32.const 9)))
+      (then
+        (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0)
+          (i32.const 0x036bd280) (i32.const 5))
+        (return)))
+    ;; A button submitter, a text field or a textarea: its value. A button
+    ;; element has no value IDL state, so its value attribute is its value.
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e581d) (i32.const 6))
+      (then
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036e5830) (i32.const 5)))
+        (if (local.get $attribute)
+          (then (call $setStringOutput (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+          (else (call $setStringOutput (i32.const 0) (i32.const 0)))))
+      (else (drop (call $inputControlApiValue (local.get $index)))))
+    (call $formEntryAppend (global.get $FORM_ENTRY_STRING) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0)
+      (global.get $outputPointer) (global.get $outputLength))
+    ;; dirname gives the directionality of an auto-directionality
+    ;; form-associated element: a textarea, or an input of the type hidden,
+    ;; text, search, tel, url, email, password, submit, reset or button
+    ;; (HTML §3.2.6.4).
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036bd260) (i32.const 7)))
+    (if (i32.and (i32.ne (local.get $attribute) (i32.const 0))
+          (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+            (i32.ne (i32.and (local.get $type) (i32.const 0x4c207e)) (i32.const 0))))
+      (then (if (i32.load offset=40 (local.get $attribute))
+        (then (call $formEntryAppend (global.get $FORM_ENTRY_STRING)
+          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 0) (i32.const 0)
+          (i32.add (i32.const 0x036bd2b0) (i32.mul (call $directionality (local.get $node)) (i32.const 3))) (i32.const 3)))))))
+
+  ;; Begins the entry list of form $handle with submitter $submitter (0 for
+  ;; none): the entry count, with the records as output, or -1 when the
+  ;; form is already constructing its entry list. 0 with the error.
+  (func (export "form_entry_list_begin") (param $handle i64) (param $submitter i64) (result i32)
+    (local $index i32) (local $entry i32) (local $root i32) (local $current i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.load offset=112 (local.get $entry)) (then (return (i32.const -1))))
+    (i32.store offset=112 (local.get $entry) (i32.const 1))
+    (call $specifiedStart (i32.const 256))
+    (global.set $formEntryCount (i32.const 0))
+    (local.set $root (call $selectionRoot (local.get $index)))
+    (local.set $current (local.get $root))
+    (block $done (loop $elements
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (call $validationOwned (local.get $current) (local.get $handle))
+        (then (call $formEntryField (local.get $current) (local.get $submitter))))
+      (br $elements)))
+    (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+    (global.get $formEntryCount))
+  (func (export "form_entry_list_end") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $entry (call $inputControlRecord (i32.wrap_i64 (local.get $handle)) (i32.const 0)))
+    (if (local.get $entry) (then (i32.store offset=112 (local.get $entry) (i32.const 0))))
+    (i32.const 1))
+
+  ;; Form reset (HTML §4.10.22, "Resetting a form"): reset() of a form and
+  ;; the activation of a reset button, as input activation stages. The
+  ;; form, unless it is locked for reset, fires a cancelable reset event;
+  ;; when the event is not canceled, the core runs the reset algorithm of
+  ;; each resettable element whose form owner is the form, and the
+  ;; activation's action rows report what changed: a value (action 30), a
+  ;; checkedness (9), a selectedness (10), and each output element (29),
+  ;; whose default value override the host keeps.
+  ;;
+  ;; Activation fields (kind 53): the form to reset@280 (retained) and @288,
+  ;; 1 while this activation holds the form's lock for reset. The form's
+  ;; locked for reset flag is its control record@116.
+  (global $INPUT_ACTIVATION_RESET i32 (i32.const 21))
+  (global $FORM_RESET_STAGE_EVENT i32 (i32.const 34))
+  (global $FORM_RESET_STAGE_CONTROLS i32 (i32.const 35))
+
+  ;; A reset button: an input of the type reset or a button of the type
+  ;; reset.
+  (func $formResetButton (param $index i32) (result i32)
+    (local $attribute i32)
+    (if (i32.eq (call $selectorInputTypeBit (local.get $index)) (i32.const 0x40000)) (then (return (i32.const 1))))
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e581d) (i32.const 6))) (then (return (i32.const 0))))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036e582b) (i32.const 4)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (call $attributeNameMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+      (i32.const 0x036e58cf) (i32.const 5) (i32.const 1)))
+
+  ;; Starts the reset of $form in activation $entry.
+  (func $formResetStart (param $entry i32) (param $form i64)
+    (call $inputActivationStore (local.get $entry) (i32.const 280) (local.get $form))
+    (i32.store offset=72 (local.get $entry) (global.get $FORM_RESET_STAGE_EVENT)))
+
+  ;; Releases the form's lock for reset that activation $entry holds.
+  (func $formResetUnlock (param $entry i32)
+    (local $record i32)
+    (if (i32.eqz (i32.load offset=288 (local.get $entry))) (then (return)))
+    (i32.store offset=288 (local.get $entry) (i32.const 0))
+    (if (i32.eqz (call $inputFocusLive (i64.load offset=280 (local.get $entry)))) (then (return)))
+    (local.set $record (call $inputControlRecord (i32.wrap_i64 (i64.load offset=280 (local.get $entry))) (i32.const 0)))
+    (if (local.get $record) (then (i32.store offset=116 (local.get $record) (i32.const 0)))))
+
+  ;; The reset algorithm of resettable element $index, whose rows go to
+  ;; activation $entry.
+  (func $formResetControl (param $entry i32) (param $index i32)
+    (local $node i32) (local $record i32) (local $type i32) (local $option i32) (local $before i32)
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e58ef) (i32.const 6)) (then
+      (call $inputActivationAppend (local.get $entry) (i32.const 76) (i32.const 29) (call $handleForIndex (local.get $index)) (i64.const 0))
+      (return)))
+    ;; A form-associated custom element: formResetCallback, enqueued from
+    ;; its row (31) after every built-in control reset ($formResetNext).
+    (if (call $faceIs (local.get $index)) (then (return)))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 0)))
+    ;; The reset discards the user's edits, so no commit follows them, and
+    ;; the value takes the value content attribute. The autofill state ends
+    ;; (autofill.watpart).
+    (if (local.get $record) (then
+      (i32.store offset=104 (local.get $record) (i32.const 0))
+      (i32.store offset=108 (local.get $record) (i32.const 0))
+      (call $inputControlEditEnd (local.get $record))
+      (call $inputControlOverrideEnd (local.get $record))
+      (call $autofillStateEnd (local.get $index))))
+    ;; A revealed password returns to bullets (datalist-popup.watpart).
+    (call $inputConceal (local.get $index))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6)) (then
+      ;; Each option takes its default selectedness; the selectedness
+      ;; setting algorithm then follows from it.
+      (local.set $option (call $inputControlNextOption (local.get $index) (local.get $index)))
+      (block $done (loop $options
+        (br_if $done (i32.eqz (local.get $option)))
+        (local.set $record (call $inputControlRecord (local.get $option) (i32.const 0)))
+        (if (local.get $record) (then
+          (i32.store offset=52 (local.get $record) (i32.const 0))
+          (i32.store offset=272 (local.get $record) (i32.const 0))))
+        (call $inputActivationAppend (local.get $entry) (i32.const 76) (i32.const 10) (call $handleForIndex (local.get $option)) (i64.const 0))
+        (local.set $option (call $inputControlNextOption (local.get $option) (local.get $index)))
+        (br $options)))
+      (call $validityInvalidate (local.get $index))
+      (call $selectedContentMark (local.get $index))
+      (return)))
+    ;; input and textarea: the dirty value flag and the value.
+    (if (i32.and (i32.load offset=4 (local.get $node)) (i32.const 8)) (then
+      (call $free (i32.load offset=100 (local.get $node)))
+      (i32.store offset=100 (local.get $node) (i32.const 0))
+      (i32.store offset=104 (local.get $node) (i32.const 0))
+      (i32.store offset=4 (local.get $node) (i32.and (i32.load offset=4 (local.get $node)) (i32.const -9)))
+      (call $inputActivationAppend (local.get $entry) (i32.const 76) (i32.const 30) (call $handleForIndex (local.get $index)) (i64.const 0))))
+    ;; A date or time input's parts follow (input-date-fields.watpart).
+    (call $dateFieldsReset (local.get $index))
+    ;; A file input's selection empties (input-file.watpart).
+    (call $fileSelectionClear (local.get $index))
+    ;; Pinned: the selection goes to the end of the reset value, as a
+    ;; script's value setter puts it, so a field that the reset empties
+    ;; shows its caret at the start, not where the user's text left it.
+    (if (call $inputTextControl (local.get $index)) (then
+      (call $inputControlSelectionSet (local.get $index) (i32.const 0) (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+      (call $inputControlSelectionSet (local.get $index) (i32.const 1) (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+      (call $inputControlDirectionSet (local.get $index) (f64.const 0))))
+    ;; A checkbox or radio button: the dirty checkedness flag and the
+    ;; checkedness.
+    (local.set $type (call $selectorInputTypeBit (local.get $index)))
+    (if (i32.ne (i32.and (local.get $type) (i32.const 0x180)) (i32.const 0)) (then
+      (local.set $record (call $inputControlRecord (local.get $index) (i32.const 0)))
+      (if (local.get $record) (then
+        (local.set $before (call $inputControlChecked (local.get $index)))
+        (i32.store offset=44 (local.get $record) (i32.const 0))
+        (if (i32.ne (local.get $before) (call $inputControlChecked (local.get $index))) (then
+          ;; The engine record lowers the checkedness (input-controls.watpart).
+          (global.set $computedSerial (i32.add (global.get $computedSerial) (i32.const 1)))
+          (i32.store offset=208 (local.get $node) (global.get $computedSerial))
+          (call $geometryLogNode (local.get $index))
+          (call $inputActivationAppend (local.get $entry) (i32.const 76) (i32.const 9) (call $handleForIndex (local.get $index)) (i64.const 0))))))))
+    (call $validityInvalidate (local.get $index)))
+
+  ;; The reset stages; an action kind, -1 to advance, or 0 to end.
+  (func $formResetNext (param $entry i32) (result i32)
+    (local $form i64) (local $record i32) (local $root i32) (local $current i32)
+    (local.set $form (i64.load offset=280 (local.get $entry)))
+    (if (i32.eq (i32.load offset=72 (local.get $entry)) (global.get $FORM_RESET_STAGE_EVENT)) (then
+      (local.set $record (call $inputControlRecord (i32.wrap_i64 (local.get $form)) (i32.const 1)))
+      (if (i32.or (i32.eqz (local.get $record)) (i32.load offset=116 (local.get $record))) (then
+        (i32.store offset=72 (local.get $entry) (call $inputActivationAfterSubmission (local.get $entry)))
+        (return (i32.const -1))))
+      (i32.store offset=116 (local.get $record) (i32.const 1))
+      (i32.store offset=288 (local.get $entry) (i32.const 1))
+      (i32.store offset=72 (local.get $entry) (global.get $FORM_RESET_STAGE_CONTROLS))
+      (return (call $inputActivationAction (local.get $entry) (i32.const 28) (local.get $form) (i64.const 0)))))
+    ;; The resettable elements: input, output, select and textarea.
+    (local.set $root (call $selectionRoot (i32.wrap_i64 (local.get $form))))
+    (local.set $current (local.get $root))
+    (block $done (loop $elements
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.and
+            (i32.or (call $validitySubmittable (local.get $current)) (call $inputControlTag (local.get $current) (i32.const 0x036e58ef) (i32.const 6)))
+            (i32.eqz (call $inputControlTag (local.get $current) (i32.const 0x036e581d) (i32.const 6))))
+        (then (if (i64.eq (call $inputControlForm (local.get $current)) (local.get $form))
+          (then (call $formResetControl (local.get $entry) (local.get $current))))))
+      (br $elements)))
+    ;; The rows of the form-associated custom elements come last: their
+    ;; formResetCallback reactions are enqueued when every built-in control
+    ;; has reset, so that the callbacks observe those resets.
+    (local.set $current (local.get $root))
+    (block $done (loop $elements
+      (local.set $current (call $selectionNextNode (local.get $current) (local.get $root)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.and (call $faceIs (local.get $current)) (i64.eq (call $inputControlForm (local.get $current)) (local.get $form)))
+        (then (call $inputActivationAppend (local.get $entry) (i32.const 76) (i32.const 31) (call $handleForIndex (local.get $current)) (i64.const 0))))
+      (br $elements)))
+    (call $formResetUnlock (local.get $entry))
+    (i32.store offset=84 (local.get $entry) (i32.load offset=76 (local.get $entry)))
+    (i32.store offset=72 (local.get $entry) (i32.const 8))
+    (i32.const -1))
+
+  ;; The host's answer to the reset event (action 28): a canceled event
+  ;; ends the reset.
+  (func $formResetResumed (param $entry i32) (param $outcome i32)
+    (if (i32.ne (local.get $outcome) (i32.const 1)) (then (return)))
+    (call $formResetUnlock (local.get $entry))
+    (i32.store offset=72 (local.get $entry) (call $inputActivationAfterSubmission (local.get $entry))))
+
+  ;; Row 31 of a form reset: the formResetCallback reaction of a
+  ;; form-associated custom element.
+  (func $formResetCallbackEnqueue (param $handle i64)
+    (local $definition i32)
+    (if (i32.eqz (call $inputFocusLive (local.get $handle))) (then (return)))
+    (local.set $definition (call $faceDefinition (i32.wrap_i64 (local.get $handle))))
+    (if (i32.eqz (local.get $definition)) (then (return)))
+    (call $customEnqueue (local.get $handle) (local.get $definition) (global.get $CUSTOM_REACTION_FORM_RESET)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const -1) (i32.const 0) (i32.const -1) (i64.const 0) (i64.const 0)))
+
+  ;; Form-associated custom elements (HTML §4.13.7): a custom element whose
+  ;; definition is form-associated (definition@40 bit 1, set by
+  ;; custom_definition_form_associated) is listed, labelable, submittable
+  ;; and resettable, can be disabled, and takes its validity from
+  ;; ElementInternals.setValidity(). The core keeps every such element in a
+  ;; list and, after each tree and attribute change, compares its form
+  ;; owner and its disabled state with the ones it reported; a change
+  ;; enqueues formAssociatedCallback (reaction 6) or formDisabledCallback
+  ;; (7 with true, 8 with false). A reset enqueues formResetCallback (9).
+  ;;
+  ;; Control record fields: the validity flags of setValidity()@120, 1 while
+  ;; the element is in the list@124, the validation anchor@128 (retained),
+  ;; the form owner it reported@136, and the disabled state it
+  ;; reported@144.
+  (global $CUSTOM_REACTION_FORM_ASSOCIATED i32 (i32.const 6))
+  (global $CUSTOM_REACTION_FORM_DISABLED i32 (i32.const 7))
+  (global $CUSTOM_REACTION_FORM_ENABLED i32 (i32.const 8))
+  (global $CUSTOM_REACTION_FORM_RESET i32 (i32.const 9))
+  (global $FORM_ENTRY_CUSTOM i32 (i32.const 2))
+  (global $faceList (mut i32) (i32.const 0))
+  (global $faceCount (mut i32) (i32.const 0))
+  (global $faceCapacity (mut i32) (i32.const 0))
+
+  ;; The form-associated definition of element $index, or 0.
+  (func $faceDefinition (param $index i32) (result i32)
+    (local $node i32) (local $sidecar i32) (local $definition i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=200 (local.get $node)) (global.get $CUSTOM_ELEMENT_CUSTOM)) (then (return (i32.const 0))))
+    (local.set $sidecar (i32.load offset=264 (local.get $node)))
+    (if (i32.eqz (local.get $sidecar)) (then (return (i32.const 0))))
+    (local.set $definition (i32.load offset=16 (local.get $sidecar)))
+    (if (i32.eqz (local.get $definition)) (then (return (i32.const 0))))
+    (select (local.get $definition) (i32.const 0) (i32.and (i32.load offset=40 (local.get $definition)) (i32.const 1))))
+  (func $faceIs (param $index i32) (result i32)
+    (i32.ne (call $faceDefinition (local.get $index)) (i32.const 0)))
+
+  ;; Compares the form owner and the disabled state of form-associated
+  ;; element $index with the ones it reported, and enqueues the callbacks
+  ;; of each change.
+  (func $faceCheck (param $index i32)
+    (local $definition i32) (local $record i32) (local $form i64) (local $disabled i32) (local $handle i64)
+    (local.set $definition (call $faceDefinition (local.get $index)))
+    (if (i32.eqz (local.get $definition)) (then (return)))
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 1)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (local.set $form (call $inputControlForm (local.get $index)))
+    (if (i64.ne (local.get $form) (i64.load offset=136 (local.get $record))) (then
+      (i64.store offset=136 (local.get $record) (local.get $form))
+      (call $customEnqueue (local.get $handle) (local.get $definition) (global.get $CUSTOM_REACTION_FORM_ASSOCIATED)
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const -1) (i32.const 0) (i32.const -1) (i64.const 0) (local.get $form))))
+    (local.set $disabled (call $inputControlDisabled (local.get $index)))
+    (if (i32.ne (local.get $disabled) (i32.load offset=144 (local.get $record))) (then
+      (i32.store offset=144 (local.get $record) (local.get $disabled))
+      (call $customEnqueue (local.get $handle) (local.get $definition)
+        (select (global.get $CUSTOM_REACTION_FORM_DISABLED) (global.get $CUSTOM_REACTION_FORM_ENABLED) (local.get $disabled))
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const -1) (i32.const 0) (i32.const -1) (i64.const 0) (i64.const 0)))))
+
+  ;; Checks each listed form-associated element; drops the ones that died.
+  (func $faceCheckAll
+    (local $index i32) (local $handle i64) (local $kept i32)
+    (if (i32.eqz (global.get $faceCount)) (then (return)))
+    (block $done (loop $elements
+      (br_if $done (i32.ge_u (local.get $index) (global.get $faceCount)))
+      (local.set $handle (i64.load (i32.add (global.get $faceList) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (call $inputFocusLive (local.get $handle)) (then
+        (i64.store (i32.add (global.get $faceList) (i32.shl (local.get $kept) (i32.const 3))) (local.get $handle))
+        (local.set $kept (i32.add (local.get $kept) (i32.const 1)))
+        (call $faceCheck (i32.wrap_i64 (local.get $handle)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $elements)))
+    (global.set $faceCount (local.get $kept)))
+
+  ;; Element $handle became custom with definition $definition: a
+  ;; form-associated one joins the list, and its form owner and disabled
+  ;; state report as on an upgrade (HTML "upgrade an element", step 9).
+  (func $faceBecameCustom (param $handle i64) (param $definition i32)
+    (local $index i32) (local $record i32) (local $grown i32)
+    (if (i32.eqz (i32.and (i32.load offset=40 (local.get $definition)) (i32.const 1))) (then (return)))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 1)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (if (i32.eqz (i32.load offset=124 (local.get $record))) (then
+      (i32.store offset=124 (local.get $record) (i32.const 1))
+      (if (i32.ge_u (global.get $faceCount) (global.get $faceCapacity)) (then
+        (global.set $faceCapacity (select (i32.shl (global.get $faceCapacity) (i32.const 1)) (i32.const 16) (global.get $faceCapacity)))
+        (local.set $grown (call $allocate (i32.shl (global.get $faceCapacity) (i32.const 3))))
+        (memory.copy (local.get $grown) (global.get $faceList) (i32.shl (global.get $faceCount) (i32.const 3)))
+        (call $free (global.get $faceList))
+        (global.set $faceList (local.get $grown))))
+      (i64.store (i32.add (global.get $faceList) (i32.shl (global.get $faceCount) (i32.const 3))) (local.get $handle))
+      (global.set $faceCount (i32.add (global.get $faceCount) (i32.const 1)))))
+    (call $faceCheck (local.get $index)))
+
+  ;; ElementInternals.setValidity(): the flags (VALIDITY_* bits without
+  ;; VALID), the validation message and the validation anchor (0 for none)
+  ;; of form-associated element $index. The host checked the arguments.
+  (func $faceValiditySet (param $index i32) (param $flags i32) (param $pointer i32) (param $length i32) (param $anchor i64) (result i32)
+    (local $record i32)
+    (if (i32.eqz (call $faceInternalsHost (local.get $index))) (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (call $validityCustomSet (local.get $index) (local.get $pointer)
+          (select (local.get $length) (i32.const 0) (i32.ne (local.get $flags) (i32.const 0))))) (then (return (i32.const 0))))
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 1)))
+    (i32.store offset=120 (local.get $record) (i32.and (local.get $flags) (i32.const 1023)))
+    (if (i32.eqz (local.get $flags)) (then (local.set $anchor (i64.const 0))))
+    (call $selectionRetainNode (local.get $anchor) (i32.const 1))
+    (call $selectionRetainNode (i64.load offset=128 (local.get $record)) (i32.const -1))
+    (i64.store offset=128 (local.get $record) (local.get $anchor))
+    (call $validityInvalidate (local.get $index))
+    (i32.const 1))
+
+  ;; The element that reporting brings to the user's attention: a
+  ;; form-associated element's validation anchor, else the element.
+  (func $faceReportTarget (param $handle i64) (result i64)
+    (local $record i32) (local $anchor i64)
+    ;; No report target (0) or a dead one has no node to read.
+    (if (i32.eqz (call $inputFocusLive (local.get $handle))) (then (return (local.get $handle))))
+    (if (i32.eqz (call $faceIs (i32.wrap_i64 (local.get $handle)))) (then (return (local.get $handle))))
+    (local.set $record (call $inputControlRecord (i32.wrap_i64 (local.get $handle)) (i32.const 0)))
+    (if (local.get $record) (then (local.set $anchor (i64.load offset=128 (local.get $record)))))
+    (select (local.get $anchor) (local.get $handle)
+      (i32.and (i64.ne (local.get $anchor) (i64.const 0)) (call $inputFocusLive (local.get $anchor)))))
+
+  ;; Releases this component's references in control record $entry.
+  (func $faceReleaseRecord (param $entry i32)
+    (call $selectionRetainNode (i64.load offset=128 (local.get $entry)) (i32.const -1))
+    (i64.store offset=128 (local.get $entry) (i64.const 0)))
+
+  (func (export "custom_definition_form_associated") (param $id i32) (result i32)
+    (local $definition i32)
+    (call $beginOperation)
+    (local.set $definition (call $customDefinition (local.get $id)))
+    (if (i32.eqz (local.get $definition)) (then (return (i32.const 0))))
+    (i32.store offset=40 (local.get $definition) (i32.or (i32.load offset=40 (local.get $definition)) (i32.const 1)))
+    (i32.const 1))
+  ;; Whether $index is a form-associated custom element for the members of
+  ;; ElementInternals: also while its upgrade runs its constructor, as its
+  ;; definition is set when the upgrade begins (HTML "upgrade an element").
+  (func $faceInternalsHost (param $index i32) (result i32)
+    (local $entry i32) (local $handle i64)
+    (if (call $faceIs (local.get $index)) (then (return (i32.const 1))))
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (local.set $entry (global.get $customConstructions))
+    (block $done (loop $constructions
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i64.eq (i64.load offset=64 (local.get $entry)) (local.get $handle))
+        (then (return (i32.and (i32.load offset=40 (i32.load offset=72 (local.get $entry))) (i32.const 1)))))
+      (local.set $entry (i32.load offset=40 (local.get $entry)))
+      (br $constructions)))
+    (i32.const 0))
+  (func (export "custom_form_associated") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $faceInternalsHost (i32.wrap_i64 (local.get $handle))))
+  (func (export "custom_internals_validity_set") (param $handle i64) (param $flags i32) (param $pointer i32) (param $length i32)
+    (param $anchor i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $anchor) (i64.const 0))
+      (then (if (i32.eqz (call $requireNode (local.get $anchor))) (then (return (i32.const 0))))))
+    (call $faceValiditySet (i32.wrap_i64 (local.get $handle)) (local.get $flags) (local.get $pointer) (local.get $length) (local.get $anchor)))

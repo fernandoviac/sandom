@@ -1,0 +1,81 @@
+  ;; The render surface's scroll decisions (binding: the scroll methods of
+  ;; src/dom/render-surface.js): the frame effects of a scrolling input
+  ;; action, the owner of a scroller's motion, the scroll snap plan of a
+  ;; frame, the viewport offset a frame accepts and the focused text control
+  ;; that scroll anchoring keeps in view.
+  (data (i32.const 0x036c9970) "input\00textarea\00")
+
+  ;; The frame effects of an input action that scrolled: a snap check is
+  ;; pending, the surface is dirty, a frame is scheduled. Actions: 7 and 11
+  ;; a scroll step (effects only when it changed a position), 9 the end of
+  ;; an interaction, 10 momentum, which owes frames while it runs.
+  (global $SCROLL_INPUT_EFFECT_SNAP_CHECK i32 (i32.const 1))
+  (global $SCROLL_INPUT_EFFECT_DIRTY i32 (i32.const 2))
+  (global $SCROLL_INPUT_EFFECT_SCHEDULE i32 (i32.const 4))
+  (func (export "scroll_surface_input_effect") (param $action i32) (param $changed i32) (result i32)
+    (if (i32.or (i32.eq (local.get $action) (i32.const 7)) (i32.eq (local.get $action) (i32.const 11)))
+      (then (return (select
+        (i32.or (i32.or (global.get $SCROLL_INPUT_EFFECT_SNAP_CHECK) (global.get $SCROLL_INPUT_EFFECT_DIRTY))
+          (global.get $SCROLL_INPUT_EFFECT_SCHEDULE))
+        (i32.const 0) (local.get $changed)))))
+    (if (i32.eq (local.get $action) (i32.const 9)) (then (return (global.get $SCROLL_INPUT_EFFECT_SCHEDULE))))
+    (if (i32.eq (local.get $action) (i32.const 10))
+      (then (return (select (i32.or (global.get $SCROLL_INPUT_EFFECT_DIRTY) (global.get $SCROLL_INPUT_EFFECT_SCHEDULE))
+        (global.get $SCROLL_INPUT_EFFECT_SCHEDULE) (local.get $changed)))))
+    (i32.const 0))
+
+  ;; The owner of a scroller's motion, in precedence order: 1 a smooth
+  ;; scroll, 2 momentum, 3 a pointer interaction, 4 a pending request, else
+  ;; 0 none. Each argument is nonzero when that owner holds the scroller.
+  (global $SCROLL_ACTIVE_OWNER_NONE i32 (i32.const 0))
+  (global $SCROLL_ACTIVE_OWNER_SMOOTH i32 (i32.const 1))
+  (global $SCROLL_ACTIVE_OWNER_MOMENTUM i32 (i32.const 2))
+  (global $SCROLL_ACTIVE_OWNER_INTERACTION i32 (i32.const 3))
+  (global $SCROLL_ACTIVE_OWNER_REQUEST i32 (i32.const 4))
+  (func (export "scroll_surface_active_owner") (param $smooth i32) (param $momentum i32) (param $interaction i32) (param $request i32) (result i32)
+    (if (local.get $smooth) (then (return (global.get $SCROLL_ACTIVE_OWNER_SMOOTH))))
+    (if (local.get $momentum) (then (return (global.get $SCROLL_ACTIVE_OWNER_MOMENTUM))))
+    (if (local.get $interaction) (then (return (global.get $SCROLL_ACTIVE_OWNER_INTERACTION))))
+    (select (global.get $SCROLL_ACTIVE_OWNER_REQUEST) (global.get $SCROLL_ACTIVE_OWNER_NONE) (local.get $request)))
+
+  ;; The scroll snap plan of a frame: SCROLL_SNAP_PLAN_NONE (a pointer
+  ;; interaction or momentum runs, or no presented geometry),
+  ;; SCROLL_SNAP_PLAN_SNAPPED (snap the scrollers already snapped or owing a
+  ;; snap), SCROLL_SNAP_PLAN_WALK (also walk the tree's snap containers), or
+  ;; SCROLL_SNAP_PLAN_NEEDS_CONTAINERS (the answer needs $containers). A
+  ;; pending check walks the tree when the last build had a snap container
+  ;; ($containers: -1 unknown) or the styles changed since that build.
+  (global $SCROLL_SNAP_PLAN_NONE i32 (i32.const 0))
+  (global $SCROLL_SNAP_PLAN_SNAPPED i32 (i32.const 1))
+  (global $SCROLL_SNAP_PLAN_WALK i32 (i32.const 2))
+  (global $SCROLL_SNAP_PLAN_NEEDS_CONTAINERS i32 (i32.const 3))
+  (func (export "scroll_surface_snap_plan") (param $interaction i32) (param $momentum i32) (param $geometry i32) (param $pending i32)
+      (param $containers i32) (param $stylesChanged i32) (result i32)
+    (if (i32.or (i32.or (local.get $interaction) (local.get $momentum)) (i32.eqz (local.get $geometry)))
+      (then (return (global.get $SCROLL_SNAP_PLAN_NONE))))
+    (if (i32.eqz (local.get $pending)) (then (return (global.get $SCROLL_SNAP_PLAN_SNAPPED))))
+    (if (local.get $stylesChanged) (then (return (global.get $SCROLL_SNAP_PLAN_WALK))))
+    (if (i32.lt_s (local.get $containers) (i32.const 0)) (then (return (global.get $SCROLL_SNAP_PLAN_NEEDS_CONTAINERS))))
+    (select (global.get $SCROLL_SNAP_PLAN_WALK) (global.get $SCROLL_SNAP_PLAN_SNAPPED) (local.get $containers)))
+
+  ;; A viewport that no request moved this frame can still lose scroll
+  ;; range (new content, a resize); its presented box carries the engine's
+  ;; clamped offset, which is what painted. When that offset differs from
+  ;; the effective one, the state accepts it at its own generation. Returns
+  ;; 1 when the accepted offset changed the state.
+  (func (export "scroll_surface_viewport_accept") (param $handle i64) (param $left f64) (param $top f64) (result i32)
+    (local $state i32)
+    (call $beginOperation)
+    (local.set $state (call $scrollStateRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (if (i32.and (f64.eq (local.get $left) (f64.load offset=80 (local.get $state)))
+          (f64.eq (local.get $top) (f64.load offset=88 (local.get $state))))
+      (then (return (i32.const 0))))
+    (call $scrollAcceptState (local.get $state) (f64.load offset=56 (local.get $state)) (local.get $left) (local.get $top)))
+
+  ;; Whether the focused element (host value list: its local name) is a
+  ;; text control that scroll anchoring keeps in view: input or textarea.
+  (func (export "scroll_surface_anchor_focus") (param $values i32) (param $valuesLength i32) (result i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (i32.ge_s (call $scrollKeyword (call $hostValueAt (i32.const 0)) (i32.const 0x036c9970) (i32.const 2)) (i32.const 0)))

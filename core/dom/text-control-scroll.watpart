@@ -1,0 +1,217 @@
+  ;; Text control scrolling (design/interaction.md, "Text control
+  ;; scrolling"). A single-line text field scrolls its value inline in its
+  ;; content box (engine-record.watpart, $engineWriteTextField); a textarea
+  ;; is a scroll container of its own. Both reveal the caret after the
+  ;; user's edits, the user's selection changes and the focusing steps,
+  ;; and a text field scrolls back to its start when it loses focus.
+  ;;
+  ;; A request waits in the control's record (input-controls.watpart,
+  ;; @192: TEXT_REVEAL_*, 0 for none; @200, @208 and @216: the selection's
+  ;; start, end and focus when the request was made, as Blink reveals at
+  ;; once) until a frame presents the control's text: the render surface
+  ;; then runs scroll_text_control_reveal over that frame's geometry,
+  ;; which scrolls the control as Blink's ScrollRectToVisible scrolls its
+  ;; scroller, and the next frame paints the scroll.
+  (global $TEXT_REVEAL_EDIT i32 (i32.const 1))
+  (global $TEXT_REVEAL_USER i32 (i32.const 2))
+  (global $TEXT_REVEAL_FOCUS i32 (i32.const 3))
+  ;; The source of the scroll requests (scroll-core.js SCROLL_SOURCES):
+  ;; scrollIntoView, the programmatic scroll that Blink's reveal is.
+  (global $TEXT_SCROLL_SOURCE i32 (i32.const 10))
+
+  ;; Whether element $index is a text field: an input whose type shows a
+  ;; text field, not a textarea.
+  (func $textScrollField (param $index i32) (result i32)
+    (i32.and (call $inputTextControl (local.get $index))
+      (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5500) (i32.const 8)))))
+
+  ;; Asks text control $index to reveal its selection at the next frame:
+  ;; $kind TEXT_REVEAL_EDIT after an edit by the user (T3),
+  ;; TEXT_REVEAL_USER after a selection change by the user (T4),
+  ;; TEXT_REVEAL_FOCUS after the focusing steps (T5). A later request
+  ;; replaces an earlier one.
+  (func $textRevealRequest (param $index i32) (param $kind i32)
+    (local $entry i32) (local $start f64) (local $end f64)
+    (if (i32.eqz (call $inputTextControl (local.get $index))) (then (return)))
+    (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (local.set $start (call $inputControlSelectionGet (local.get $index) (global.get $SELECTION_FIELD_START)))
+    (local.set $end (call $inputControlSelectionGet (local.get $index) (global.get $SELECTION_FIELD_END)))
+    (i32.store offset=192 (local.get $entry) (local.get $kind))
+    (f64.store offset=200 (local.get $entry) (local.get $start))
+    (f64.store offset=208 (local.get $entry) (local.get $end))
+    (f64.store offset=216 (local.get $entry) (select (local.get $start) (local.get $end)
+      (f64.eq (call $inputControlDirectionGet (local.get $index)) (f64.const 2)))))
+
+  ;; Control $control lost focus: its pending reveal ends, and a text field
+  ;; scrolls back to its start at once (T6): every scroll state of the
+  ;; field requests (0, 0).
+  (func $textScrollBlurred (param $control i64)
+    (local $index i32) (local $entry i32) (local $state i32)
+    (local.set $index (i32.wrap_i64 (local.get $control)))
+    (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (local.get $entry) (then (i32.store offset=192 (local.get $entry) (i32.const 0))))
+    (if (i32.eqz (call $textScrollField (local.get $index))) (then (return)))
+    (if (i32.ge_u (local.get $index) (global.get $scrollNodeCapacity)) (then (return)))
+    (local.set $state (i32.load (i32.add (global.get $scrollNodeHeads) (i32.mul (local.get $index) (i32.const 4)))))
+    (block $done (loop $states
+      (br_if $done (i32.eqz (local.get $state)))
+      (if (i64.eq (i64.load offset=48 (local.get $state)) (local.get $control))
+        (then (drop (call $scrollRequest (local.get $state) (f64.const 0) (f64.const 0) (i32.const 0) (global.get $TEXT_SCROLL_SOURCE)))))
+      (local.set $state (i32.load offset=284 (local.get $state)))
+      (br $states))))
+
+  ;; The scroll along one axis that exposes [$low, $high) in the visible
+  ;; range [$visibleLow, $visibleHigh), as Blink's
+  ;; ScrollAlignment::GetScrollOffsetToExpose decides it: none when the
+  ;; range shows whole or covers the visible range; the closest edge when
+  ;; it shows in part, and when it is hidden unless $center; the centre
+  ;; when it is hidden and $center.
+  (func $textRevealDelta (param $low f64) (param $high f64) (param $visibleLow f64) (param $visibleHigh f64) (param $center i32) (result f64)
+    (local $width f64) (local $visibleWidth f64) (local $shown f64)
+    (local.set $width (f64.sub (local.get $high) (local.get $low)))
+    (local.set $visibleWidth (f64.sub (local.get $visibleHigh) (local.get $visibleLow)))
+    (local.set $shown (f64.max (f64.const 0)
+      (f64.sub (f64.min (local.get $high) (local.get $visibleHigh)) (f64.max (local.get $low) (local.get $visibleLow)))))
+    (if (i32.or (f64.eq (local.get $shown) (local.get $width)) (f64.eq (local.get $shown) (local.get $visibleWidth)))
+      (then (return (f64.const 0))))
+    (if (i32.and (f64.eq (local.get $shown) (f64.const 0)) (local.get $center))
+      (then (return (f64.add (f64.sub (local.get $low) (local.get $visibleLow))
+        (f64.mul (f64.sub (local.get $width) (local.get $visibleWidth)) (f64.const 0.5))))))
+    (if (i32.or
+          (i32.and (f64.gt (local.get $high) (local.get $visibleHigh)) (f64.lt (local.get $width) (local.get $visibleWidth)))
+          (i32.and (f64.lt (local.get $high) (local.get $visibleHigh)) (f64.gt (local.get $width) (local.get $visibleWidth))))
+      (then (return (f64.sub (local.get $high) (local.get $visibleHigh)))))
+    (f64.sub (local.get $low) (local.get $visibleLow)))
+
+  ;; The bounds of the text that $count selection rectangles at $rects
+  ;; cover, in $textRevealLeft..$textRevealBottom.
+  (global $textRevealLeft (mut f64) (f64.const 0))
+  (global $textRevealTop (mut f64) (f64.const 0))
+  (global $textRevealRight (mut f64) (f64.const 0))
+  (global $textRevealBottom (mut f64) (f64.const 0))
+  (func $textRevealUnion (param $rects i32) (param $count i32)
+    (local $i i32) (local $r i32)
+    (global.set $textRevealLeft (f64.const inf)) (global.set $textRevealTop (f64.const inf))
+    (global.set $textRevealRight (f64.const -inf)) (global.set $textRevealBottom (f64.const -inf))
+    (block $done (loop $rectangles
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $r (i32.add (local.get $rects) (i32.mul (local.get $i) (global.get $GEOMETRY_SELECTION_RECTANGLE_SIZE))))
+      (global.set $textRevealLeft (f64.min (global.get $textRevealLeft) (f64.load (local.get $r))))
+      (global.set $textRevealTop (f64.min (global.get $textRevealTop) (f64.load offset=8 (local.get $r))))
+      (global.set $textRevealRight (f64.max (global.get $textRevealRight) (f64.add (f64.load (local.get $r)) (f64.load offset=16 (local.get $r)))))
+      (global.set $textRevealBottom (f64.max (global.get $textRevealBottom) (f64.add (f64.load offset=8 (local.get $r)) (f64.load offset=24 (local.get $r)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $rectangles))))
+
+  ;; Runs the pending reveal of the focused text control of the document
+  ;; of $root over the presented frame geometry $snapshot, with the scroll
+  ;; states of render surface scroll owner $owner (T3 to T5). The rectangle
+  ;; to expose is the caret of the selection's focus, one bar caret (1px)
+  ;; wide, after a selection change by the user (Blink's kRevealExtent),
+  ;; else the bounds of the selection. The visible rectangle is a text
+  ;; field's content box (its inner editor) or a textarea's client box (its
+  ;; scrollport). A request whose control has no caret stop in the frame
+  ;; waits for a later one. Returns 1 when it requested a scroll; the host
+  ;; renders again.
+  (func (export "scroll_text_control_reveal") (param $ownerHandle i64) (param $snapshot i64) (param $root i64) (result i32)
+    (local $owner i32) (local $s i32) (local $document i64) (local $control i64) (local $index i32) (local $entry i32)
+    (local $kind i32) (local $start f64) (local $end f64) (local $focus f64) (local $r i32) (local $span i32) (local $count i32)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (local $visibleLeft f64) (local $visibleTop f64) (local $visibleRight f64) (local $visibleBottom f64)
+    (local $center i32) (local $scrollLeft f64) (local $scrollTop f64) (local $nextLeft f64) (local $nextTop f64) (local $state i32)
+    (local $length f64)
+    (call $beginOperation)
+    (local.set $owner (call $scrollOwnerRequire (local.get $ownerHandle)))
+    (if (i32.eqz (local.get $owner)) (then (return (i32.const 0))))
+    (local.set $s (call $geometryRequire (local.get $snapshot)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (local.set $document (call $inputActivationDocument (i32.wrap_i64 (local.get $root))))
+    (if (i64.eqz (local.get $document)) (then (return (i32.const 0))))
+    (local.set $control (call $inputFocusGet (local.get $document) (i32.const 1)))
+    (if (i64.eqz (local.get $control)) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $control)))
+    (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $kind (i32.load offset=192 (local.get $entry)))
+    (if (i32.eqz (local.get $kind)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputTextControl (local.get $index)))
+      (then (i32.store offset=192 (local.get $entry) (i32.const 0)) (return (i32.const 0))))
+    (if (i32.lt_s (call $geometryFind (local.get $s) (local.get $control)) (i32.const 0)) (then (return (i32.const 0))))
+    ;; The selection of the request, inside the value a script may have
+    ;; shortened since.
+    (local.set $length (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+    (local.set $start (f64.min (f64.load offset=200 (local.get $entry)) (local.get $length)))
+    (local.set $end (f64.min (f64.load offset=208 (local.get $entry)) (local.get $length)))
+    (local.set $focus (f64.min (f64.load offset=216 (local.get $entry)) (local.get $length)))
+    ;; The selection's bounds.
+    (if (i32.and (i32.ne (local.get $kind) (global.get $TEXT_REVEAL_USER)) (f64.lt (local.get $start) (local.get $end)))
+      (then
+        (local.set $span (call $allocateTransient (global.get $GEOMETRY_SPAN_SIZE)))
+        (if (i32.eqz (local.get $span)) (then (return (i32.const 0))))
+        (memory.fill (local.get $span) (i32.const 0) (global.get $GEOMETRY_SPAN_SIZE))
+        (i64.store (local.get $span) (local.get $control))
+        (f64.store offset=8 (local.get $span) (local.get $start))
+        (f64.store offset=16 (local.get $span) (local.get $end))
+        (local.set $count (call $geometrySelectionRects (call $geometryGlyphBase (local.get $s)) (i32.load offset=144 (local.get $s))
+          (local.get $s) (local.get $span) (i32.const 1) (i32.const 0) (f64.const 1)))
+        (if (local.get $count) (then
+          (call $textRevealUnion (global.get $outputPointer) (local.get $count))
+          (local.set $left (global.get $textRevealLeft)) (local.set $top (global.get $textRevealTop))
+          (local.set $right (global.get $textRevealRight)) (local.set $bottom (global.get $textRevealBottom))))))
+    ;; The caret of the selection's focus.
+    (if (i32.eqz (local.get $count))
+      (then
+        (local.set $r (call $geometryCaretStop (local.get $s) (local.get $control) (local.get $focus)
+          (call $inputCaretUpstreamAt (local.get $control) (local.get $focus))))
+        (if (i32.eqz (local.get $r)) (then (return (i32.const 0))))
+        (local.set $left (f64.add (f64.load offset=16 (local.get $r))
+          (call $geometryTextTranslation (local.get $s) (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r))
+            (i32.load offset=40 (local.get $r)) (i32.const 0))))
+        (local.set $right (f64.add (local.get $left) (f64.const 1)))
+        (local.set $top (f64.add (f64.load offset=24 (local.get $r))
+          (call $geometryTextTranslation (local.get $s) (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r))
+            (i32.load offset=40 (local.get $r)) (i32.const 1))))
+        (local.set $bottom (f64.add (local.get $top) (f64.sub (f64.load offset=32 (local.get $r)) (f64.load offset=24 (local.get $r)))))))
+    (if (call $textScrollField (local.get $index))
+      (then
+        (local.set $visibleLeft (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CONTENT_X)))
+        (local.set $visibleTop (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CONTENT_Y)))
+        (local.set $visibleRight (f64.add (local.get $visibleLeft)
+          (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CONTENT_WIDTH))))
+        (local.set $visibleBottom (f64.add (local.get $visibleTop)
+          (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CONTENT_HEIGHT)))))
+      (else
+        (local.set $visibleLeft (f64.add (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_BOX_X))
+          (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CLIENT_LEFT))))
+        (local.set $visibleTop (f64.add (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_BOX_Y))
+          (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CLIENT_TOP))))
+        (local.set $visibleRight (f64.add (local.get $visibleLeft)
+          (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CLIENT_WIDTH))))
+        (local.set $visibleBottom (f64.add (local.get $visibleTop)
+          (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_CLIENT_HEIGHT))))))
+    ;; Blink's alignments: ToEdgeIfNeeded after an edit; CenterIfNeeded
+    ;; after the focusing steps; after a selection change by the user,
+    ;; CenterIfNeeded on macOS and ToEdgeIfNeeded elsewhere.
+    (local.set $center (i32.or (i32.eq (local.get $kind) (global.get $TEXT_REVEAL_FOCUS))
+      (i32.and (i32.eq (local.get $kind) (global.get $TEXT_REVEAL_USER))
+        (i32.eqz (call $inputDocumentPlatform (call $computedOwnerDocument (local.get $index)))))))
+    (i32.store offset=192 (local.get $entry) (i32.const 0))
+    (local.set $scrollLeft (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_SCROLL_LEFT)))
+    (local.set $scrollTop (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_SCROLL_TOP)))
+    (local.set $nextLeft (call $scrollClamp
+      (f64.nearest (f64.add (local.get $scrollLeft)
+        (call $textRevealDelta (local.get $left) (local.get $right) (local.get $visibleLeft) (local.get $visibleRight) (local.get $center))))
+      (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_SCROLL_MIN_LEFT))
+      (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_SCROLL_MAX_LEFT))))
+    (local.set $nextTop (call $scrollClamp
+      (f64.nearest (f64.add (local.get $scrollTop)
+        (call $textRevealDelta (local.get $top) (local.get $bottom) (local.get $visibleTop) (local.get $visibleBottom) (local.get $center))))
+      (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_SCROLL_MIN_TOP))
+      (call $geometry_value (local.get $snapshot) (local.get $control) (global.get $GEOMETRY_SCROLL_MAX_TOP))))
+    (if (i32.and (f64.eq (local.get $nextLeft) (local.get $scrollLeft)) (f64.eq (local.get $nextTop) (local.get $scrollTop)))
+      (then (return (i32.const 0))))
+    (local.set $state (call $scrollGeometryState (local.get $owner) (local.get $snapshot) (local.get $control)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (call $scrollRequest (local.get $state) (local.get $nextLeft) (local.get $nextTop) (i32.const 0) (global.get $TEXT_SCROLL_SOURCE)))

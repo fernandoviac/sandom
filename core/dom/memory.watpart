@@ -1,0 +1,410 @@
+  ;; The memory is the module's imported memory (imports.watpart).
+  (export "memory" (memory 0))
+  ;; @sandom/color's manifest reserves 9,728 bytes at $COLOR_BASE for its
+  ;; embeddable kernel scratch, matrices, keywords, and parse buffers.
+  (global $COLOR_BASE i32 (i32.const 0x03608000))
+
+  ;; Segregated free-list allocator. Every block carries an eight-byte header:
+  ;; capacity at -8 and a link at -4. The link threads free blocks through
+  ;; their size class and threads transient blocks through their generation.
+  ;;
+  ;; Sizes up to 256 bytes use 32 exact classes in steps of eight; larger
+  ;; sizes round up to a power of two. Size-classed blocks never coalesce:
+  ;; document, attribute, and string records repeat their sizes, so freed
+  ;; blocks are reused by later allocations of the same class.
+  ;;
+  ;; Transient blocks live for one operation plus the host's read of that
+  ;; operation's output. $clearTransientState frees the generation before
+  ;; the previous one and rotates, so any output pointer or host input stays
+  ;; valid across exactly one operation boundary.
+  ;; Blocks past $largeThreshold are not size-classed: their capacity is
+  ;; the request plus an eighth of headroom, rounded to 64 KB, and they live
+  ;; on one list (class 63, unused by the power-of-two classes, which end at
+  ;; 2 GB = class 54), reused best-fit for any request they hold ($largeTake).
+  ;; A 25 MB text pool or a 14 MB geometry snapshot cost themselves, not the
+  ;; next power of two. A large request that no free block holds first
+  ;; merges adjacent free large blocks ($largeCoalesce).
+  (global $largeThreshold i32 (i32.const 0x00100000))
+  (global $largeClass i32 (i32.const 63))
+  (global $heapBase i32 (i32.const 0x03700000))
+  ;; The heap's ceiling, and with it the memory maximum (32768 pages, 2 GB):
+  ;; every address the allocator hands out stays below 2^31, so a signed and
+  ;; an unsigned comparison of any pointer in this memory agree. HarfBuzz's
+  ;; imported-memory maximum is the wasm32 ceiling, 65536 pages
+  ;; (vendor/README-hb-wasm.md), so this limit is the only policy.
+  (global $heapLimit i32 (i32.const 0x80000000))
+  ;; The allocator's mutable state is exported as globals, so a host reads it
+  ;; without a call, also after a trap (src/dom-wasm/core.js
+  ;; wasmExportFailureState).
+  (global $heapCursor (export "abi_heap_cursor_value") (mut i32) (i32.const 0x03700000))
+  (global $freeListBase i32 (i32.const 0x036f0000))
+  (global $freeListClassCount i32 (i32.const 64))
+  (global $transientCurrent (export "abi_transient_current_value") (mut i32) (i32.const 0))
+  (global $transientPrevious (export "abi_transient_previous_value") (mut i32) (i32.const 0))
+  (global $retainedBytes (export "abi_retained_bytes_value") (mut i32) (i32.const 0))
+
+  (func $ensureMemory (param $requiredEnd i32)
+    (local $currentBytes i32)
+    (local $requiredPages i32)
+    (local $additionalPages i32)
+    (local.set $currentBytes (i32.shl (memory.size) (i32.const 16)))
+    (if (i32.gt_u (local.get $requiredEnd) (local.get $currentBytes))
+      (then
+        (local.set $requiredPages
+          (i32.shr_u
+            (i32.add (local.get $requiredEnd) (i32.const 65535))
+            (i32.const 16)))
+        (local.set $additionalPages
+          (i32.sub (local.get $requiredPages) (memory.size)))
+        (if
+          (i32.eq (memory.grow (local.get $additionalPages)) (i32.const -1))
+          (then (unreachable))))))
+
+  ;; Size class index for a requested byte length.
+  (func $blockClass (param $byteLength i32) (result i32)
+    (local $class i32)
+    (if (i32.le_u (local.get $byteLength) (i32.const 256))
+      (then
+        (return
+          (i32.shr_u
+            (i32.sub (i32.add (local.get $byteLength) (i32.const 7)) (i32.const 8))
+            (i32.const 3)))))
+    ;; 32 + ceil(log2(byteLength)) - 9; class 32 holds 512 bytes.
+    (local.set $class
+      (i32.sub (i32.const 32)
+        (i32.sub
+          (i32.clz (i32.sub (local.get $byteLength) (i32.const 1)))
+          (i32.const 23))))
+    (if (i32.ge_u (local.get $class) (global.get $freeListClassCount))
+      (then (unreachable)))
+    (local.get $class))
+
+  (func $blockClassCapacity (param $class i32) (result i32)
+    (if (result i32) (i32.lt_u (local.get $class) (i32.const 32))
+      (then (i32.mul (i32.add (local.get $class) (i32.const 1)) (i32.const 8)))
+      (else (i32.shl (i32.const 1) (i32.sub (local.get $class) (i32.const 23))))))
+
+  (func $blockCapacity (param $pointer i32) (result i32)
+    (i32.load (i32.sub (local.get $pointer) (i32.const 8))))
+
+  ;; Nontrapping allocation for recoverable ABI operations. Failure leaves the
+  ;; arena, free lists, and retained accounting unchanged.
+  (func $tryAllocate (param $byteLength i32) (result i32)
+    (local $class i32)
+    (local $capacity i32)
+    (local $head i32)
+    (local $pointer i32)
+    (local $requiredEnd i32)
+    (local $requiredPages i32)
+    (local $need i32)
+    ;; The memory maximum is 32768 pages. Check before size-class rounding,
+    ;; whose shifts would otherwise wrap for an unrepresentable request.
+    (if (i32.gt_u (local.get $byteLength) (global.get $heapLimit))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $byteLength))
+      (then (local.set $byteLength (i32.const 1))))
+    (if (i32.gt_u (local.get $byteLength) (global.get $largeThreshold))
+      (then
+        ;; An eighth of headroom: a frame's snapshot or publication grows
+        ;; a little as a page grows, and the block it freed last frame
+        ;; must still hold the next one, or every frame bumps the heap. A
+        ;; free block serves the request itself ($need); the headroom is
+        ;; what a new or split block keeps ($capacity).
+        (local.set $need (i32.and (i32.add (local.get $byteLength) (i32.const 65535)) (i32.const -65536)))
+        (local.set $capacity (i32.and (i32.add (i32.add (local.get $byteLength) (i32.shr_u (local.get $byteLength) (i32.const 3))) (i32.const 65535)) (i32.const -65536)))
+        (local.set $pointer (call $largeTake (local.get $need) (local.get $capacity)))
+        ;; A miss would take new arena: merge the free large blocks first
+        ;; ($largeCoalesce), so that freed frame buffers serve a larger
+        ;; request, and a free block at the top returns to the arena.
+        (if (i32.eqz (local.get $pointer))
+          (then
+            (call $largeCoalesce)
+            (local.set $pointer (call $largeTake (local.get $need) (local.get $capacity)))))
+        (if (local.get $pointer)
+          (then
+            (global.set $retainedBytes
+              (i32.add (global.get $retainedBytes) (call $blockCapacity (local.get $pointer))))
+            (return (local.get $pointer)))))
+      (else
+        (local.set $class (call $blockClass (local.get $byteLength)))
+        (local.set $capacity (call $blockClassCapacity (local.get $class)))
+        (local.set $head
+          (i32.add (global.get $freeListBase) (i32.mul (local.get $class) (i32.const 4))))
+        (local.set $pointer (i32.load (local.get $head)))
+        (if (local.get $pointer)
+          (then
+            (i32.store (local.get $head)
+              (i32.load (i32.sub (local.get $pointer) (i32.const 4))))
+            (i32.store (i32.sub (local.get $pointer) (i32.const 4)) (i32.const 0))
+            (global.set $retainedBytes
+              (i32.add (global.get $retainedBytes) (local.get $capacity)))
+            (return (local.get $pointer))))))
+    (local.set $pointer (i32.add (global.get $heapCursor) (i32.const 8)))
+    (local.set $requiredEnd (i32.add (local.get $pointer) (local.get $capacity)))
+    (if
+      (i32.or (i32.lt_u (local.get $requiredEnd) (local.get $pointer))
+        (i32.gt_u (local.get $requiredEnd) (global.get $heapLimit)))
+      (then (return (i32.const 0))))
+    (local.set $requiredPages
+      (i32.shr_u (i32.add (local.get $requiredEnd) (i32.const 65535)) (i32.const 16)))
+    (if (i32.gt_u (local.get $requiredPages) (memory.size))
+      (then
+        (if
+          (i32.eq
+            (memory.grow (i32.sub (local.get $requiredPages) (memory.size)))
+            (i32.const -1))
+          (then (return (i32.const 0))))))
+    (global.set $heapCursor (local.get $requiredEnd))
+    (i32.store (i32.sub (local.get $pointer) (i32.const 8)) (local.get $capacity))
+    (i32.store (i32.sub (local.get $pointer) (i32.const 4)) (i32.const 0))
+    (global.set $retainedBytes
+      (i32.add (global.get $retainedBytes) (local.get $capacity)))
+    (local.get $pointer))
+
+  ;; Best fit from the large list: the smallest free block holding $need.
+  ;; A block with more than a large block to spare over $capacity (the need
+  ;; and its headroom) splits, and its remainder returns to the list;
+  ;; $largeCoalesce joins a remainder with its free neighbour again, so
+  ;; splitting does not fragment the heap. A block between $need and
+  ;; $capacity serves whole: last frame's block, with its headroom, holds
+  ;; this frame's slightly larger need. Unlinks and returns the block, or 0.
+  (func $largeTake (param $need i32) (param $capacity i32) (result i32)
+    (local $head i32) (local $cursor i32) (local $previous i32)
+    (local $best i32) (local $bestPrevious i32) (local $bestSize i32) (local $size i32)
+    (local $remainder i32)
+    (local.set $head (i32.add (global.get $freeListBase) (i32.mul (global.get $largeClass) (i32.const 4))))
+    (local.set $cursor (i32.load (local.get $head)))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $cursor)))
+      (local.set $size (call $blockCapacity (local.get $cursor)))
+      (if (i32.ge_u (local.get $size) (local.get $need))
+        (then
+          (if (i32.or (i32.eqz (local.get $best)) (i32.lt_u (local.get $size) (local.get $bestSize)))
+            (then
+              (local.set $best (local.get $cursor))
+              (local.set $bestSize (local.get $size))
+              (local.set $bestPrevious (local.get $previous))))))
+      (local.set $previous (local.get $cursor))
+      (local.set $cursor (i32.load (i32.sub (local.get $cursor) (i32.const 4))))
+      (br $walk)))
+    (if (i32.eqz (local.get $best)) (then (return (i32.const 0))))
+    (if (local.get $bestPrevious)
+      (then (i32.store (i32.sub (local.get $bestPrevious) (i32.const 4)) (i32.load (i32.sub (local.get $best) (i32.const 4)))))
+      (else (i32.store (local.get $head) (i32.load (i32.sub (local.get $best) (i32.const 4))))))
+    (i32.store (i32.sub (local.get $best) (i32.const 4)) (i32.const 0))
+    (if (i32.gt_u (local.get $bestSize)
+          (i32.add (local.get $capacity) (i32.add (global.get $largeThreshold) (i32.const 8))))
+      (then
+        (i32.store (i32.sub (local.get $best) (i32.const 8)) (local.get $capacity))
+        (local.set $remainder (i32.add (i32.add (local.get $best) (local.get $capacity)) (i32.const 8)))
+        (i32.store (i32.sub (local.get $remainder) (i32.const 8))
+          (i32.sub (i32.sub (local.get $bestSize) (local.get $capacity)) (i32.const 8)))
+        (i32.store (i32.sub (local.get $remainder) (i32.const 4)) (i32.load (local.get $head)))
+        (i32.store (local.get $head) (local.get $remainder))))
+    (local.get $best))
+
+  ;; Removes $block from the large free list.
+  (func $largeUnlink (param $block i32)
+    (local $head i32) (local $cursor i32) (local $previous i32)
+    (local.set $head (i32.add (global.get $freeListBase) (i32.mul (global.get $largeClass) (i32.const 4))))
+    (local.set $cursor (i32.load (local.get $head)))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $cursor)))
+      (if (i32.eq (local.get $cursor) (local.get $block))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (i32.sub (local.get $previous) (i32.const 4)) (i32.load (i32.sub (local.get $block) (i32.const 4)))))
+            (else (i32.store (local.get $head) (i32.load (i32.sub (local.get $block) (i32.const 4))))))
+          (i32.store (i32.sub (local.get $block) (i32.const 4)) (i32.const 0))
+          (return)))
+      (local.set $previous (local.get $cursor))
+      (local.set $cursor (i32.load (i32.sub (local.get $cursor) (i32.const 4))))
+      (br $walk))))
+
+  ;; The free large block whose header starts at $address, or 0.
+  (func $largeFreeAt (param $address i32) (result i32)
+    (local $cursor i32)
+    (local.set $cursor (i32.load (i32.add (global.get $freeListBase) (i32.mul (global.get $largeClass) (i32.const 4)))))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $cursor)))
+      (if (i32.eq (i32.sub (local.get $cursor) (i32.const 8)) (local.get $address))
+        (then (return (local.get $cursor))))
+      (local.set $cursor (i32.load (i32.sub (local.get $cursor) (i32.const 4))))
+      (br $walk)))
+    (i32.const 0))
+
+  ;; Large blocks are frame-sized buffers (readback spans, snapshots, text
+  ;; pools) whose sizes change with the page: without merging, each freed
+  ;; block serves only a request near its own size, and pages of other
+  ;; sizes take new arena until the heap reaches its limit. On a large
+  ;; miss, each free large block takes the free large blocks that follow it
+  ;; in memory, and a free large block that ends at the arena cursor returns
+  ;; to the arena. The large list holds few blocks; the walk runs only on a
+  ;; miss.
+  (func $largeCoalesce
+    (local $block i32) (local $follower i32) (local $top i32)
+    (local.set $block (i32.load (i32.add (global.get $freeListBase) (i32.mul (global.get $largeClass) (i32.const 4)))))
+    (block $blocksDone (loop $blocks
+      (br_if $blocksDone (i32.eqz (local.get $block)))
+      (local.set $follower (call $largeFreeAt (i32.add (local.get $block) (call $blockCapacity (local.get $block)))))
+      (if (local.get $follower)
+        (then
+          (call $largeUnlink (local.get $follower))
+          (i32.store (i32.sub (local.get $block) (i32.const 8))
+            (i32.add (i32.add (call $blockCapacity (local.get $block)) (i32.const 8))
+              (call $blockCapacity (local.get $follower))))
+          (br $blocks)))
+      (local.set $block (i32.load (i32.sub (local.get $block) (i32.const 4))))
+      (br $blocks)))
+    (block $trimmed (loop $trim
+      (local.set $top (i32.const 0))
+      (local.set $block (i32.load (i32.add (global.get $freeListBase) (i32.mul (global.get $largeClass) (i32.const 4)))))
+      (block $found (loop $walk
+        (br_if $found (i32.eqz (local.get $block)))
+        (if (i32.eq (i32.add (local.get $block) (call $blockCapacity (local.get $block))) (global.get $heapCursor))
+          (then (local.set $top (local.get $block)) (br $found)))
+        (local.set $block (i32.load (i32.sub (local.get $block) (i32.const 4))))
+        (br $walk)))
+      (br_if $trimmed (i32.eqz (local.get $top)))
+      (call $largeUnlink (local.get $top))
+      (global.set $heapCursor (i32.sub (local.get $top) (i32.const 8)))
+      (br $trim))))
+
+  ;; Existing callers retain their trapping exhaustion contract.
+  (func $allocate (param $byteLength i32) (result i32)
+    (local $pointer i32)
+    (local.set $pointer (call $tryAllocate (local.get $byteLength)))
+    (if (i32.eqz (local.get $pointer)) (then (unreachable)))
+    (local.get $pointer))
+
+  ;; The C allocator surface HarfBuzz links against (vendor/hb.wasm is built
+  ;; with -sMALLOC=none): the DOM core is the one allocator authority of the
+  ;; shared memory. Blocks are 8-byte aligned; failure returns 0.
+  (func (export "abi_malloc") (param $byteLength i32) (result i32)
+    (call $tryAllocate (local.get $byteLength)))
+  (func (export "abi_free") (param $pointer i32)
+    (call $free (local.get $pointer)))
+  (func (export "abi_calloc") (param $count i32) (param $size i32) (result i32)
+    (local $bytes i64) (local $pointer i32)
+    (local.set $bytes (i64.mul (i64.extend_i32_u (local.get $count)) (i64.extend_i32_u (local.get $size))))
+    (if (i64.gt_u (local.get $bytes) (i64.extend_i32_u (global.get $heapLimit))) (then (return (i32.const 0))))
+    (local.set $pointer (call $tryAllocate (i32.wrap_i64 (local.get $bytes))))
+    (if (local.get $pointer)
+      (then (memory.fill (local.get $pointer) (i32.const 0) (call $blockCapacity (local.get $pointer)))))
+    (local.get $pointer))
+  (func (export "abi_realloc") (param $pointer i32) (param $byteLength i32) (result i32)
+    (local $grown i32) (local $capacity i32)
+    (if (i32.eqz (local.get $pointer)) (then (return (call $tryAllocate (local.get $byteLength)))))
+    (if (i32.eqz (local.get $byteLength)) (then (call $free (local.get $pointer)) (return (i32.const 0))))
+    (local.set $capacity (call $blockCapacity (local.get $pointer)))
+    (if (i32.le_u (local.get $byteLength) (local.get $capacity)) (then (return (local.get $pointer))))
+    (local.set $grown (call $tryAllocate (local.get $byteLength)))
+    (if (i32.eqz (local.get $grown)) (then (return (i32.const 0))))
+    (memory.copy (local.get $grown) (local.get $pointer) (local.get $capacity))
+    (call $free (local.get $pointer))
+    (local.get $grown))
+
+  ;; Return a block to its size class. Pointers outside the heap are static
+  ;; data or zero and are ignored, so callers can free any string pointer.
+  (func $free (param $pointer i32)
+    (local $class i32)
+    (local $head i32)
+    (if (i32.lt_u (local.get $pointer) (global.get $heapBase)) (then (return)))
+    (local.set $class
+      (select (global.get $largeClass)
+        (call $blockClass (call $blockCapacity (local.get $pointer)))
+        (i32.gt_u (call $blockCapacity (local.get $pointer)) (global.get $largeThreshold))))
+    (local.set $head
+      (i32.add (global.get $freeListBase) (i32.mul (local.get $class) (i32.const 4))))
+    (i32.store (i32.sub (local.get $pointer) (i32.const 4)) (i32.load (local.get $head)))
+    (i32.store (local.get $head) (local.get $pointer))
+    (global.set $retainedBytes
+      (i32.sub (global.get $retainedBytes) (call $blockCapacity (local.get $pointer)))))
+
+  ;; Mark a retained block as transient: it is freed after the next operation
+  ;; completes. Used for host inputs, decode buffers, result lists, and the
+  ;; old values that callback records still reference.
+  (func $releaseTransient (param $pointer i32) (result i32)
+    (if (i32.lt_u (local.get $pointer) (global.get $heapBase))
+      (then (return (local.get $pointer))))
+    (i32.store (i32.sub (local.get $pointer) (i32.const 4)) (global.get $transientCurrent))
+    (global.set $transientCurrent (local.get $pointer))
+    (local.get $pointer))
+
+  ;; Blocks that callback records still name (old attribute, style, and text
+  ;; values) are freed when the record batch is discarded or acknowledged.
+  (global $recordOwnedHead (export "abi_record_owned_head_value") (mut i32) (i32.const 0))
+
+  (func $releaseWithRecords (param $pointer i32) (result i32)
+    (if (i32.lt_u (local.get $pointer) (global.get $heapBase))
+      (then (return (local.get $pointer))))
+    (i32.store (i32.sub (local.get $pointer) (i32.const 4)) (global.get $recordOwnedHead))
+    (global.set $recordOwnedHead (local.get $pointer))
+    (local.get $pointer))
+
+  (func $freeRecordOwned
+    (local $pointer i32)
+    (local $next i32)
+    (local.set $pointer (global.get $recordOwnedHead))
+    (block $done
+      (loop $blocks
+        (br_if $done (i32.eqz (local.get $pointer)))
+        (local.set $next (i32.load (i32.sub (local.get $pointer) (i32.const 4))))
+        (call $free (local.get $pointer))
+        (local.set $pointer (local.get $next))
+        (br $blocks)))
+    (global.set $recordOwnedHead (i32.const 0)))
+
+  (func $allocateTransient (param $byteLength i32) (result i32)
+    (call $releaseTransient (call $allocate (local.get $byteLength))))
+
+  (func $rotateTransient
+    (local $pointer i32)
+    (local $next i32)
+    (local.set $pointer (global.get $transientPrevious))
+    (block $done
+      (loop $blocks
+        (br_if $done (i32.eqz (local.get $pointer)))
+        (local.set $next (i32.load (i32.sub (local.get $pointer) (i32.const 4))))
+        (call $free (local.get $pointer))
+        (local.set $pointer (local.get $next))
+        (br $blocks)))
+    (global.set $transientPrevious (global.get $transientCurrent))
+    (global.set $transientCurrent (i32.const 0)))
+
+  (func (export "abi_allocate") (param $byteLength i32) (result i32)
+    (call $allocateTransient (local.get $byteLength)))
+
+  ;; Bytes currently held by live blocks, retained and transient.
+  (func (export "abi_allocated_bytes") (result i32)
+    (global.get $retainedBytes))
+
+  ;; Bytes the arena has taken from linear memory, including free blocks.
+  (func (export "abi_arena_bytes") (result i32)
+    (i32.sub (global.get $heapCursor) (global.get $heapBase)))
+
+  ;; Instrumentation reader: live block capacities owned by the two transient
+  ;; generations. Deliberately does not begin/rotate an operation or change the
+  ;; output/error registers. Headers and free arena capacity are not included.
+  (func (export "abi_transient_bytes") (result i32)
+    (local $pointer i32)
+    (local $bytes i32)
+    (local.set $pointer (global.get $transientCurrent))
+    (block $currentDone
+      (loop $current
+        (br_if $currentDone (i32.eqz (local.get $pointer)))
+        (local.set $bytes
+          (i32.add (local.get $bytes) (call $blockCapacity (local.get $pointer))))
+        (local.set $pointer
+          (i32.load (i32.sub (local.get $pointer) (i32.const 4))))
+        (br $current)))
+    (local.set $pointer (global.get $transientPrevious))
+    (block $previousDone
+      (loop $previous
+        (br_if $previousDone (i32.eqz (local.get $pointer)))
+        (local.set $bytes
+          (i32.add (local.get $bytes) (call $blockCapacity (local.get $pointer))))
+        (local.set $pointer
+          (i32.load (i32.sub (local.get $pointer) (i32.const 4))))
+        (br $previous)))
+    (local.get $bytes))

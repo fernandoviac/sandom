@@ -1,0 +1,760 @@
+  ;; Native image resources and frame publication (plans/dom/
+  ;; PLAN-host-neutral-dom-authoring-abi.md, step 6c-4). The core lists the
+  ;; images of the last scene build that a renderer scope has no engine
+  ;; image for: replaced-element images and background-image url() layers
+  ;; of elements and their ::before and ::after boxes. A host loads each
+  ;; one's bytes, decodes them and supplies the pixel size; the core assigns
+  ;; the engine image index, sizes the replaced box and joins the resource
+  ;; to the scope. A frame then resolves every row's image and layer images
+  ;; natively. The host uploads the pixels of each engine image index to its
+  ;; raster backend.
+
+  (data (i32.const 0x036af780) "the engine frame failed without an error")
+  (data (i32.const 0x036afb40) "the publication is not the last frame document_frame_publish published")
+  (data (i32.const 0x036afba0) "the scroll owner is not the one the last frame was published with")
+
+  ;; The frame document_frame_publish published last: its DOM publication,
+  ;; its scroll owner and the scroll capture it took of that owner. The
+  ;; next publication releases the publication and the capture. A core
+  ;; keeps one such frame.
+  (global $documentFramePublication (mut i32) (i32.const 0))
+  (global $documentFrameScrollOwner (mut i64) (i64.const 0))
+  (global $documentFrameCapture (mut i64) (i64.const 0))
+  ;; The engine frame ($engineFrameSerial) after which the engine's rows
+  ;; are that frame's rows.
+  (global $documentFrameEngineSerial (mut i32) (i32.const -1))
+  ;; The scroll targets of the last document_frame_present: the nodes (0
+  ;; for the viewport) of the captured states whose effective position the
+  ;; frame changed, in capture order (document_frame_scrolled).
+  (global $documentFrameScrolled (mut i32) (i32.const 0))
+  (global $documentFrameScrolledCount (mut i32) (i32.const 0))
+
+
+  ;; The engine image index scope $scope joins resource $entry to, or -1.
+  (func $imageScopeIndex (param $scope i32) (param $entry i32) (result i32)
+    (local $cell i32)
+    (local.set $cell (i32.load offset=40 (local.get $scope)))
+    (block $missing (loop $scan
+      (br_if $missing (i32.eqz (local.get $cell)))
+      (if (i32.and (i32.eq (i32.load offset=8 (local.get $cell)) (local.get $entry)) (i32.eqz (i32.load offset=12 (local.get $cell))))
+        (then (return (i32.load offset=4 (local.get $cell)))))
+      (local.set $cell (i32.load (local.get $cell))) (br $scan)))
+    (i32.const -1))
+
+  ;; The replaced image resource of scene row $row, bound to its node, or
+  ;; 0: an img element with a src, as scene_resource_node binds it, or the
+  ;; generated image of a marker or a content image box, as
+  ;; scene_resource_generated binds it (generated-images.watpart).
+  (func $imageRowResource (param $row i32) (result i32)
+    (local $handle i64) (local $binding i32) (local $entry i32) (local $resource i64)
+    (if (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_host))) (i32.const 1)))
+      (then (return (i32.const 0))))
+    (if (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_generatedImage)))
+      (then
+        (local.set $resource (call $sceneRowGeneratedImage (local.get $row)))
+        (if (i64.eqz (local.get $resource)) (then (return (i32.const 0))))
+        (return (call $continuationRequire (local.get $resource) (i32.const 64)))))
+    (local.set $handle (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle))))
+    (drop (call $sceneResourceNodeExport (local.get $handle)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $binding (call $resourceBinding (local.get $handle)))
+    (if (i32.eqz (local.get $binding)) (then (return (i32.const 0))))
+    (local.set $entry (i32.load offset=4 (local.get $binding)))
+    ;; Kind 1 is an image; a canvas (kind 2) paints from its own bitmap.
+    (if (i32.ne (i32.load offset=44 (local.get $entry)) (i32.const 1)) (then (return (i32.const 0))))
+    (local.get $entry))
+
+  ;; The background layer count of scene row $row when one of its layers is
+  ;; a url() image, else 0; -1 with the error. scene_resource_layers binds
+  ;; each url() layer's image resource, as the JavaScript scene serializer
+  ;; does. An svg shape box (display 22) or svg text box (display 23)
+  ;; paints no CSS background: its one record layer is its gradient stroke.
+  (func $imageRowLayerCount (param $row i32) (result i32)
+    (if (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_host))) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))) (i32.const 1))
+          (i32.or (i32.eq (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_display))) (i32.const 22))
+            (i32.eq (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_display))) (i32.const 23))))
+      (then (return (i32.const 0))))
+    (call $sceneResourceLayersExport
+      (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle)))
+      (call $imageRowPseudo (local.get $row))))
+
+  ;; The image resource of background layer $index (CSS order) of scene row
+  ;; $row, or 0 for a gradient or none layer. $imageRowLayerCount binds it.
+  (func $imageRowLayerResource (param $row i32) (param $index i32) (result i32)
+    (local $binding i32)
+    (local.set $binding (call $resourceBindingAt
+      (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle)))
+      (call $imageRowPseudo (local.get $row))
+      (i32.add (local.get $index) (i32.const 1))))
+    (if (i32.eqz (local.get $binding)) (then (return (i32.const 0))))
+    (i32.load offset=4 (local.get $binding)))
+
+  ;; The replaced canvas resource of scene row $row, bound to its node, or
+  ;; 0: a canvas element paints from its own bitmap, which the host joins
+  ;; as a canvas image (IMAGE_KIND_CANVAS) under the resource's identifier.
+  (func $imageRowCanvas (param $row i32) (result i32)
+    (local $binding i32) (local $entry i32)
+    (if (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_host))) (i32.const 1)))
+      (then (return (i32.const 0))))
+    (if (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_generatedImage)))
+      (then (return (i32.const 0))))
+    (drop (call $sceneResourceNodeExport (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle)))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $binding (call $resourceBinding (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle)))))
+    (if (i32.eqz (local.get $binding)) (then (return (i32.const 0))))
+    (local.set $entry (i32.load offset=4 (local.get $binding)))
+    (if (i32.ne (i32.load offset=44 (local.get $entry)) (i32.const 2)) (then (return (i32.const 0))))
+    (local.get $entry))
+
+  ;; The engine image index of a join of scope $scope: an encoded image
+  ;; resource $entry the scope joined, a canvas resource $entry's bitmap,
+  ;; or the broken image icon ($entry 0 with $icon). IMAGE_INDEX_NONE when
+  ;; the host has not supplied it.
+  (func $imageJoinedIndex (param $scope i32) (param $entry i32) (param $kind i32) (result i32)
+    (local $identity i32) (local $information i32) (local $index i32)
+    (if (i32.eq (local.get $kind) (global.get $IMAGE_KIND_ENCODED))
+      (then
+        (local.set $index (call $imageScopeIndex (local.get $scope) (local.get $entry)))
+        (return (select (global.get $IMAGE_INDEX_NONE) (local.get $index) (i32.lt_s (local.get $index) (i32.const 0))))))
+    (local.set $identity
+      (if (result i32) (i32.eq (local.get $kind) (global.get $IMAGE_KIND_CANVAS))
+        (then (call $imageJoinOpen (i64.load offset=8 (local.get $scope)) (i32.load offset=40 (local.get $entry))
+          (i32.const 0) (i32.const 0) (global.get $IMAGE_KIND_CANVAS)))
+        (else (call $imageJoinOpen (i64.load offset=8 (local.get $scope)) (i32.const 0)
+          (i32.const 0x036b81e0) (i32.const 30) (global.get $IMAGE_KIND_ICON)))))
+    (if (i32.eqz (local.get $identity)) (then (return (global.get $IMAGE_INDEX_NONE))))
+    (local.set $information (call $allocateTransient (global.get $ImageJoinInfo_SIZE)))
+    (call $imageJoinInfo (call $imageJoinRequire (local.get $identity)) (local.get $information))
+    (i32.load (i32.add (local.get $information) (global.get $ImageJoinInfo_imageIndex))))
+
+  ;; The background, mask and border image layer counts of the last
+  ;; $imageRowLayerCount (scene_resource_layers), by IMAGE_RESOURCE_* kind.
+  (global $imageRowLayerKinds (mut i32) (i32.const 0))
+
+  ;; The image requests of the rows of DOM publication $publicationHandle
+  ;; (engine_record_publish) that renderer scope $scopeHandle has no image
+  ;; for yet, as ImageRequest records with the row as their node, in row
+  ;; order: the replaced-element image (an img or a generated image), the
+  ;; broken image icon, the canvas bitmap, then the background, mask and
+  ;; border image layers. A request's requiredDecode names the effect the
+  ;; host owes (0 none). The rows are the scene build's that the
+  ;; publication keeps, so a later scene build does not change them.
+  ;; Returns the count; output holds the records. -1 with the error.
+  (func $engineRecordImageRequests (param $scopeHandle i64) (param $publicationHandle i32) (result i32)
+    (local $record i32) (local $boxes i32) (local $count i32) (local $index i32) (local $row i32)
+    (local $entry i32) (local $layer i32) (local $layers i32) (local $kind i32) (local $first i32) (local $within i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $continuationRequire (local.get $scopeHandle) (i32.const 66))) (then (return (i32.const -1))))
+    (local.set $record (call $publicationFind (local.get $publicationHandle)))
+    (if (i32.or (i32.eqz (local.get $record)) (i32.eqz (i32.load offset=156 (local.get $record))))
+      (then (call $resourceError) (return (i32.const -1))))
+    (local.set $boxes (i32.load offset=156 (local.get $record)))
+    (local.set $count (i32.load offset=4 (local.get $record)))
+    (global.set $imagePreparationCount (i32.const 0))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (local.get $boxes) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (local.set $entry (call $imageRowResource (local.get $row)))
+      (if (global.get $errorKind) (then (return (i32.const -1))))
+      (if (local.get $entry)
+        (then (call $imagePreparationAdd (local.get $scopeHandle) (i32.load offset=40 (local.get $entry))
+          (i32.load offset=80 (local.get $entry)) (i32.load offset=108 (local.get $entry)) (global.get $IMAGE_KIND_ENCODED)
+          (local.get $index) (global.get $IMAGE_PROPERTY_SRC) (i32.const 0))))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))) (global.get $SCENE_BOX_BROKEN_IMAGE_ICON))
+        (then (call $imagePreparationAdd (local.get $scopeHandle) (i32.const 0) (i32.const 0x036b81e0) (i32.const 30)
+          (global.get $IMAGE_KIND_ICON) (local.get $index) (global.get $IMAGE_PROPERTY_ICON) (i32.const 0))))
+      (local.set $entry (call $imageRowCanvas (local.get $row)))
+      (if (global.get $errorKind) (then (return (i32.const -1))))
+      (if (local.get $entry)
+        (then (call $imagePreparationAdd (local.get $scopeHandle) (i32.load offset=40 (local.get $entry))
+          (i32.const 0) (i32.const 0) (global.get $IMAGE_KIND_CANVAS) (local.get $index) (global.get $IMAGE_PROPERTY_CANVAS) (i32.const 0))))
+      (local.set $layers (call $imageRowLayerCount (local.get $row)))
+      (if (i32.lt_s (local.get $layers) (i32.const 0)) (then (return (i32.const -1))))
+      (local.set $layer (i32.const 0))
+      (local.set $kind (i32.const 0))
+      (local.set $first (i32.const 0))
+      (block $layersDone (loop $each
+        (br_if $layersDone (i32.ge_u (local.get $layer) (local.get $layers)))
+        ;; The kind of flat layer $layer: background, then mask, then border.
+        (block $kindFound (loop $kinds
+          (br_if $kindFound (i32.lt_u (local.get $layer)
+            (i32.add (local.get $first) (i32.load (i32.add (global.get $imageRowLayerKinds) (i32.shl (local.get $kind) (i32.const 2)))))))
+          (local.set $first (i32.add (local.get $first)
+            (i32.load (i32.add (global.get $imageRowLayerKinds) (i32.shl (local.get $kind) (i32.const 2))))))
+          (local.set $kind (i32.add (local.get $kind) (i32.const 1)))
+          (br $kinds)))
+        (local.set $within (i32.sub (local.get $layer) (local.get $first)))
+        (local.set $entry (call $imageRowLayerResource (local.get $row) (local.get $layer)))
+        (if (local.get $entry)
+          (then (call $imagePreparationAdd (local.get $scopeHandle) (i32.load offset=40 (local.get $entry))
+            (i32.load offset=80 (local.get $entry)) (i32.load offset=108 (local.get $entry)) (global.get $IMAGE_KIND_ENCODED)
+            (local.get $index) (i32.add (global.get $IMAGE_PROPERTY_BACKGROUND) (local.get $kind)) (local.get $within))))
+        (local.set $layer (i32.add (local.get $layer) (i32.const 1))) (br $each)))
+      (br_if $done (global.get $errorKind))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $rows)))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (call $setStringOutput (global.get $imagePreparationRows) (i32.mul (global.get $imagePreparationCount) (global.get $ImageRequest_SIZE)))
+    (global.get $imagePreparationCount))
+
+  ;; The outcome of engine_record_frame_publish: the engine_record_frame
+  ;; outcome (ENGINE_FRAME_RECORDED, ENGINE_FRAME_DECLINED for a patch the
+  ;; row's pool spans cannot hold), or 0 with the error.
+  ;;
+  ;; Publishes the rows of DOM publication $publicationHandle into the
+  ;; engine as a frame of generation $generation: every row ($row -1) or
+  ;; the one row $row as a patch, at the publication's current row
+  ;; revision (its scroll and transform restatements). Each row resolves
+  ;; its images natively from the scene build's boxes the publication
+  ;; keeps: the replaced-element image, the broken image icon and a
+  ;; canvas bitmap to the engine image renderer scope $scopeHandle joins
+  ;; them to, and each url() background, mask or border layer likewise; a
+  ;; gradient or none layer and an image the host has not supplied
+  ;; resolve to IMAGE_INDEX_NONE, which paints no image. SVG rows join
+  ;; their retained path identities to native source bounds and completed
+  ;; stroke atlas metrics.
+  (func $engineRecordFramePublish (param $publicationHandle i32) (param $scopeHandle i64) (param $row i32)
+    (param $generation i32) (result i32)
+    (local $scope i32) (local $record i32) (local $boxes i32) (local $first i32) (local $count i32)
+    (local $direct i32) (local $input i32) (local $index i32) (local $box i32) (local $res i32)
+    (local $flags i32) (local $entry i32) (local $image i32) (local $layer i32) (local $layerCount i32)
+    (local $imageCount i32) (local $images i32) (local $revision i32)
+    (call $beginOperation)
+    (local.set $scope (call $continuationRequire (local.get $scopeHandle) (i32.const 66)))
+    (if (i32.eqz (local.get $scope)) (then (return (i32.const 0))))
+    (local.set $record (call $publicationFind (local.get $publicationHandle)))
+    (if (i32.or (i32.eqz (local.get $record)) (i32.eqz (i32.load offset=156 (local.get $record))))
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $boxes (i32.load offset=156 (local.get $record)))
+    (local.set $count (i32.load offset=4 (local.get $record)))
+    (if (i32.ge_s (local.get $row) (i32.const 0))
+      (then
+        (if (i32.ge_u (local.get $row) (local.get $count)) (then (call $resourceError) (return (i32.const 0))))
+        (local.set $first (local.get $row))
+        (local.set $count (i32.const 1))))
+    (local.set $revision (select (i32.load offset=116 (local.get $record)) (i32.const 0) (i32.load offset=112 (local.get $record))))
+    ;; Layer counts first: the frame input holds every row's layer images.
+    (block $counted (loop $counting
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $layerCount (call $imageRowLayerCount
+        (i32.add (local.get $boxes) (i32.mul (i32.add (local.get $first) (local.get $index)) (global.get $SceneBuildBox_SIZE)))))
+      (if (i32.lt_s (local.get $layerCount) (i32.const 0)) (then (return (i32.const 0))))
+      (local.set $imageCount (i32.add (local.get $imageCount) (local.get $layerCount)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $counting)))
+    (if (i32.lt_s (local.get $row) (i32.const 0))
+      (then
+        (local.set $direct (call $engineDirectPublishSceneExport (local.get $publicationHandle) (local.get $revision)))
+        (if (i32.eqz (local.get $direct)) (then (return (i32.const 0))))
+        (local.set $input (call $engineRecordFrameInputExport (local.get $count) (local.get $imageCount))))
+      (else
+        (local.set $direct (call $engineDirectPublishSceneRowExport (local.get $publicationHandle) (local.get $row) (local.get $revision)))
+        (if (i32.eqz (local.get $direct)) (then (return (i32.const 0))))
+        (local.set $input (call $engineRecordFramePatchInputExport (local.get $direct) (local.get $row) (local.get $imageCount)))))
+    (if (i32.eqz (local.get $input)) (then (return (i32.const 0))))
+    (call $coreWrite (local.get $input) (global.get $EngineFrameInput_count) (local.get $count))
+    (call $coreWrite (local.get $input) (global.get $EngineFrameInput_imageCount) (local.get $imageCount))
+    (call $coreWrite (local.get $input) (global.get $EngineFrameInput_publication) (local.get $direct))
+    (call $coreWrite (local.get $input) (global.get $EngineFrameInput_flags) (global.get $ENGINE_FRAME_INPUT_DIRECT))
+    (call $coreWrite (local.get $input) (global.get $EngineFrameInput_sceneGeneration) (local.get $generation))
+    (local.set $images (i32.add (i32.add (local.get $input) (global.get $EngineFrameInput_SIZE))
+      (i32.mul (local.get $count) (global.get $EngineFrameResolution_SIZE))))
+    (local.set $imageCount (i32.const 0))
+    (local.set $index (i32.const 0))
+    (block $resolved (loop $rows
+      (br_if $resolved (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $box (i32.add (local.get $boxes) (i32.mul (i32.add (local.get $first) (local.get $index)) (global.get $SceneBuildBox_SIZE))))
+      (local.set $res (i32.add (i32.add (local.get $input) (global.get $EngineFrameInput_SIZE))
+        (i32.mul (local.get $index) (global.get $EngineFrameResolution_SIZE))))
+      (local.set $flags (i32.const 0))
+      (local.set $image (global.get $IMAGE_INDEX_NONE))
+      (local.set $entry (call $imageRowResource (local.get $box)))
+      (if (global.get $errorKind) (then (return (i32.const 0))))
+      (if (local.get $entry)
+        (then (local.set $image (call $imageJoinedIndex (local.get $scope) (local.get $entry) (global.get $IMAGE_KIND_ENCODED)))))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $box) (global.get $SceneBuildBox_kind))) (global.get $SCENE_BOX_BROKEN_IMAGE_ICON))
+        (then (local.set $image (call $imageJoinedIndex (local.get $scope) (i32.const 0) (global.get $IMAGE_KIND_ICON)))))
+      (local.set $entry (call $imageRowCanvas (local.get $box)))
+      (if (global.get $errorKind) (then (return (i32.const 0))))
+      (if (local.get $entry)
+        (then (local.set $image (call $imageJoinedIndex (local.get $scope) (local.get $entry) (global.get $IMAGE_KIND_CANVAS)))))
+      (if (i32.ne (local.get $image) (global.get $IMAGE_INDEX_NONE))
+        (then
+          (local.set $flags (global.get $ENGINE_RESOLUTION_IMAGE))
+          (call $coreWrite (local.get $res) (global.get $EngineFrameResolution_imageIndex) (local.get $image))))
+      (local.set $layerCount (call $imageRowLayerCount (local.get $box)))
+      (if (i32.lt_s (local.get $layerCount) (i32.const 0)) (then (return (i32.const 0))))
+      (if (local.get $layerCount)
+        (then
+          (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_RESOLUTION_LAYERS)))
+          (call $coreWrite (local.get $res) (global.get $EngineFrameResolution_backgroundImages) (local.get $imageCount))
+          (call $coreWrite (local.get $res) (global.get $EngineFrameResolution_backgroundImageCount) (local.get $layerCount))
+          (local.set $layer (i32.const 0))
+          (block $layersDone (loop $layers
+            (br_if $layersDone (i32.ge_u (local.get $layer) (local.get $layerCount)))
+            (local.set $entry (call $imageRowLayerResource (local.get $box) (local.get $layer)))
+            (local.set $image (global.get $IMAGE_INDEX_NONE))
+            (if (local.get $entry)
+              (then (local.set $image (call $imageJoinedIndex (local.get $scope) (local.get $entry) (global.get $IMAGE_KIND_ENCODED)))))
+            (i32.store (i32.add (local.get $images) (i32.shl (local.get $imageCount) (i32.const 2))) (local.get $image))
+            (local.set $imageCount (i32.add (local.get $imageCount) (i32.const 1)))
+            (local.set $layer (i32.add (local.get $layer) (i32.const 1))) (br $layers)))))
+      (call $coreWrite (local.get $res) (global.get $EngineFrameResolution_flags) (local.get $flags))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $rows)))
+    (local.set $index (call $engineRecordFrameExport))
+    (if (i32.and (i32.ne (local.get $index) (global.get $ENGINE_FRAME_RECORDED)) (i32.ne (local.get $index) (global.get $ENGINE_FRAME_DECLINED)))
+      (then
+        (if (i32.eqz (global.get $errorKind))
+          (then (call $setError (i32.const 9) (i32.const 0x036af780) (i32.const 40) (i32.const -1) (i32.const 0))))
+        (return (i32.const 0))))
+    (local.get $index))
+
+  ;; Publishes every row of DOM publication $publication as the frame of
+  ;; a host without its own row resolutions (engine_record_frame_publish,
+  ;; with a new generation). Each row records the requested scroll offsets
+  ;; of its state in $scrollOwner (0: none), and the frame keeps a scroll
+  ;; capture of that owner, which document_frame_present accepts against
+  ;; the laid-out boxes. Releases the publication and the capture of the
+  ;; previous frame. Returns the DOM publication; 0 with the error.
+  (func $documentFramePublishExport (param $publication i32) (param $scopeHandle i64)
+    (param $scrollOwner i64) (result i32)
+    (if (i32.ne (call $engineRecordFramePublish (local.get $publication) (local.get $scopeHandle) (i32.const -1)
+          (call $renderer_engine_advanceGeneration))
+          (global.get $ENGINE_FRAME_RECORDED))
+      (then
+        (if (i32.eqz (global.get $errorKind))
+          (then (call $setError (i32.const 9) (i32.const 0x036af780) (i32.const 40) (i32.const -1) (i32.const 0))))
+        (return (i32.const 0))))
+    (if (i32.eqz (call $documentFrameKeep (local.get $publication) (local.get $scrollOwner))) (then (return (i32.const 0))))
+    (local.get $publication))
+
+  ;; Keeps DOM publication $publication, whose rows the engine now holds,
+  ;; as the document frame, with a scroll capture of $scrollOwner (0: none),
+  ;; and releases the previous frame's publication and capture. Nothing
+  ;; runs between the publication and the capture, so the capture holds
+  ;; the offsets the rows recorded. Returns 1; 0 with the error.
+  (func $documentFrameKeep (param $publication i32) (param $scrollOwner i64) (result i32)
+    (local $capture i64)
+    (if (i64.ne (local.get $scrollOwner) (i64.const 0))
+      (then
+        (local.set $capture (call $scrollCaptureExport (local.get $scrollOwner)))
+        (if (i64.eqz (local.get $capture)) (then (return (i32.const 0))))))
+    (if (i64.ne (global.get $documentFrameCapture) (i64.const 0))
+      (then (call $scrollCaptureReleaseExport (global.get $documentFrameCapture))))
+    (if (i32.and (i32.ne (global.get $documentFramePublication) (i32.const 0))
+          (i32.ne (global.get $documentFramePublication) (local.get $publication)))
+      (then (drop (call $engineRecordRelease (global.get $documentFramePublication)))))
+    (global.set $documentFramePublication (local.get $publication))
+    (global.set $documentFrameScrollOwner (local.get $scrollOwner))
+    (global.set $documentFrameCapture (local.get $capture))
+    (global.set $documentFrameEngineSerial (global.get $engineFrameSerial))
+    (i32.const 1))
+
+  ;; The text re-preparations past which document_frame_publish_changed
+  ;; publishes every row instead.
+  (global $DOCUMENT_FRAME_TEXT_REPREPARATIONS i32 (i32.const 8))
+
+  ;; Whether the changed rows of the frame can reach the engine as patches
+  ;; finished with text batch $text: the frame kept the scene
+  ;; (frame_scene_retained) and restyled or scrolled it, $publication and $scrollOwner
+  ;; are the document frame's, the engine holds that frame's rows (no
+  ;; engine frame since), and $text is the live batch of the last text
+  ;; preparation, of those rows.
+  (func $documentFrameRowsHeld (param $publication i32) (param $scrollOwner i64) (param $text i32) (result i32)
+    (local $record i32)
+    (if (i32.or (i32.eqz (global.get $frameSceneKept))
+          (i32.and (i32.ne (global.get $frameRowsMode) (global.get $FRAME_MODE_RESTYLE))
+            (i32.ne (global.get $frameRowsMode) (global.get $FRAME_MODE_PURE_SCROLL))))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.or (i32.eqz (local.get $publication)) (i32.ne (local.get $publication) (global.get $documentFramePublication)))
+          (i32.or (i64.ne (local.get $scrollOwner) (global.get $documentFrameScrollOwner))
+            (i32.ne (global.get $engineFrameSerial) (global.get $documentFrameEngineSerial))))
+      (then (return (i32.const 0))))
+    (local.set $record (call $publicationFind (local.get $publication)))
+    (if (i32.or (i32.eqz (local.get $record)) (i32.ne (i32.load offset=4 (local.get $record)) (global.get $directInputCount)))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.or (i32.eqz (local.get $text)) (i32.ne (local.get $text) (global.get $directTextRunBatch)))
+          (i32.ne (global.get $directTextRunCount) (global.get $directInputCount)))
+      (then (return (i32.const 0))))
+    (i32.ne (call $renderer_engine_textPrepareOwner (local.get $text)) (i32.const 0)))
+
+  ;; Publishes the frame's DOM publication $publication, taking the
+  ;; host's text batch $text (engine_record_prepare_text of the last
+  ;; frame, 0 for none). While the rows are held
+  ;; ($documentFrameRowsHeld), each row the frame changed
+  ;; (frame_scene_row) reaches the engine as a patch at one new
+  ;; generation (engine_record_frame_publish) and is finished at once
+  ;; (engine_record_finish), since a patch exposes only its own fact and
+  ;; input; a pure-scroll frame finishes its restated rows as scroll-only,
+  ;; as frame_rows_finish writes them. A row whose run the core cannot prove unchanged
+  ;; (engine_record_text_run_prepared) prepares the text again first,
+  ;; which replaces $text. The frame's rows are then finished
+  ;; (frame_rows_finish writes none). Returns the text batch they were
+  ;; finished with, which the host owns. Else, and when a patch declines
+  ;; or more than DOCUMENT_FRAME_TEXT_REPREPARATIONS runs change, every
+  ;; row is published (document_frame_publish) and the batch released:
+  ;; returns 0. -1 with the error, the batch released.
+  (func $documentFramePublishChanged (param $publication i32) (param $scopeHandle i64)
+    (param $scrollOwner i64) (param $text i32) (result i32)
+    (local $index i32) (local $row i32) (local $generation i32) (local $finish i32) (local $outcome i32)
+    (local $prepared i32) (local $rebuilt i32)
+    (block $full
+      (br_if $full (i32.eqz (call $documentFrameRowsHeld (local.get $publication) (local.get $scrollOwner) (local.get $text))))
+      (local.set $generation (call $renderer_engine_advanceGeneration))
+      (local.set $finish (call $allocate (global.get $EngineFrameFinishRow_SIZE)))
+      (call $coreWrite (local.get $finish) (global.get $EngineFrameFinishRow_flags)
+        (select (global.get $ENGINE_FINISH_SCROLL_ONLY) (i32.const 0)
+          (i32.eq (global.get $frameRowsMode) (global.get $FRAME_MODE_PURE_SCROLL))))
+      (block $failed
+        (block $declined
+          (block $published (loop $rows
+            (br_if $published (i32.ge_u (local.get $index) (global.get $frameSceneRowCount)))
+            (local.set $row (i32.load (i32.add (global.get $frameSceneRows) (i32.shl (local.get $index) (i32.const 2)))))
+            (local.set $outcome (call $engineRecordFramePublish (local.get $publication) (local.get $scopeHandle)
+              (local.get $row) (local.get $generation)))
+            (br_if $failed (global.get $errorKind))
+            (br_if $declined (i32.ne (local.get $outcome) (global.get $ENGINE_FRAME_RECORDED)))
+            (if (i32.eqz (call $engineRecordTextRunPrepared (local.get $row)))
+              (then
+                (br_if $failed (global.get $errorKind))
+                (local.set $rebuilt (i32.add (local.get $rebuilt) (i32.const 1)))
+                (br_if $declined (i32.gt_u (local.get $rebuilt) (global.get $DOCUMENT_FRAME_TEXT_REPREPARATIONS)))
+                ;; A failed preparation fails again in the full frame's,
+                ;; which reports it.
+                (local.set $prepared (call $engineRecordPrepareText))
+                (br_if $declined (i32.eqz (local.get $prepared)))
+                (drop (call $renderer_engine_textPrepareReleaseInternal (local.get $text)))
+                (local.set $text (local.get $prepared))))
+            (call $coreWrite (local.get $finish) (global.get $EngineFrameFinishRow_index) (local.get $row))
+            (drop (call $engineRecordFinish (i32.load offset=8 (call $renderer_engine_textPrepareOwner (local.get $text)))
+              (global.get $directInputCount) (i32.const 1) (local.get $finish) (i32.const 1)))
+            (br_if $failed (global.get $errorKind))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $rows)))
+          (call $free (local.get $finish))
+          (if (i32.eqz (call $documentFrameKeep (local.get $publication) (local.get $scrollOwner)))
+            (then
+              (drop (call $renderer_engine_textPrepareReleaseInternal (local.get $text)))
+              (return (i32.const -1))))
+          (global.set $frameRowsFinished (i32.const 1))
+          (return (local.get $text)))
+        (call $free (local.get $finish))
+        (br $full))
+      (call $free (local.get $finish))
+      (drop (call $renderer_engine_textPrepareReleaseInternal (local.get $text)))
+      (return (i32.const -1)))
+    (if (local.get $text) (then (drop (call $renderer_engine_textPrepareReleaseInternal (local.get $text)))))
+    (select (i32.const 0) (i32.const -1)
+      (i32.ne (call $documentFramePublishExport (local.get $publication) (local.get $scopeHandle) (local.get $scrollOwner)) (i32.const 0))))
+
+  ;; Builds the presented geometry (kind 12) of the frame
+  ;; document_frame_publish published last, after engine_record_finish and
+  ;; emission: the box snapshot of its rows at $scale and geometry_build
+  ;; with presented = 1, the root as the viewport's client, an empty tail
+  ;; and the text geometry store $textStore (0 for none), whose caret stops
+  ;; and glyphs caret placement and caret motion read. The geometry then
+  ;; takes its scrollbars, which the core builds from it (scrollbars_tail),
+  ;; as a scroll successor (geometry_scroll_successor) with the same boxes
+  ;; and text store. With a scroll owner, each captured state accepts
+  ;; the offsets its box laid out at (scroll_accept with the captured
+  ;; generation); a state whose effective position changed is a scroll
+  ;; target of the frame (document_frame_scrolled) and owes a scrollend
+  ;; (scroll_end_begin). The owner takes the geometry as its presented
+  ;; frame (scroll_presented); document_frame_anchor then runs its scroll
+  ;; anchoring. The build can
+  ;; raise font family requests: the host answers them, releases the
+  ;; geometry and presents again. Returns an owned geometry handle; 0 with
+  ;; the error.
+  (func $documentFramePresentExport (param $publication i32) (param $root i64) (param $width f64) (param $height f64)
+    (param $scale f64) (param $scrollOwner i64) (param $textStore i32) (param $predecessor i64) (result i64)
+    (local $record i32) (local $boxes i32) (local $tail i32) (local $snapshot i64) (local $document i64)
+    (local $owner i32) (local $capture i32) (local $count i32) (local $index i32) (local $entry i32)
+    (local $state i32) (local $node i64) (local $focused i64) (local $successor i64) (local $revisions i32) (local $s i32)
+    (call $beginOperation)
+    (if (i32.or (i32.eqz (local.get $publication)) (i32.ne (local.get $publication) (global.get $documentFramePublication)))
+      (then (call $setError (i32.const 9) (i32.const 0x036afb40) (i32.const 70) (local.get $publication)
+          (global.get $documentFramePublication))
+        (return (i64.const 0))))
+    (if (i64.ne (local.get $scrollOwner) (global.get $documentFrameScrollOwner))
+      (then (call $setError (i32.const 9) (i32.const 0x036afba0) (i32.const 65) (i32.wrap_i64 (local.get $scrollOwner))
+          (i32.wrap_i64 (global.get $documentFrameScrollOwner)))
+        (return (i64.const 0))))
+    (local.set $record (call $publicationFind (local.get $publication)))
+    (local.set $boxes (call $engineBoxesSnapshotExport (i32.load offset=4 (local.get $record)) (local.get $scale)))
+    (if (i32.eqz (local.get $boxes)) (then (return (i64.const 0))))
+    (local.set $tail (call $allocate (i32.const 16)))
+    (memory.fill (local.get $tail) (i32.const 0) (i32.const 16))
+    (local.set $document (call $handleForIndex (call $scopeDocumentIndex (i32.wrap_i64 (local.get $root)))))
+    ;; A frame of the publication, root and viewport that the predecessor
+    ;; presented, whose text is the frame's text store's at most translated
+    ;; ($documentFramePresentPredecessor), derives its geometry from the
+    ;; predecessor: a pure-scroll frame (frame_rows_finish's mode) while the
+    ;; predecessor's document and resource revisions are current
+    ;; (geometry_scroll_successor), with the text block of its own store
+    ;; when the store does not hold the predecessor's text at the same
+    ;; translations (a sticky box moved); another frame while the core proves the
+    ;; flat tree, the rows and the fragment counts the predecessor's, taking
+    ;; the facts of each element resolved again
+    ;; (geometry_restyle_successor). A frame without such a predecessor, or
+    ;; whose proof refuses, builds its geometry.
+    (local.set $s (call $documentFramePresentPredecessor (local.get $predecessor) (local.get $publication) (local.get $root)
+      (local.get $width) (local.get $height) (local.get $scale) (local.get $document) (local.get $textStore)
+      (i32.eq (global.get $frameRowsMode) (global.get $FRAME_MODE_PURE_SCROLL))))
+    (if (i32.and (i32.ne (local.get $s) (i32.const 0)) (i32.eq (global.get $frameRowsMode) (global.get $FRAME_MODE_PURE_SCROLL)))
+      (then
+        (if (i32.or
+              (i64.ne (i64.load offset=72 (local.get $s))
+                (i64.extend_i32_u (i32.load offset=188 (call $scopeNode (call $scopeDocumentIndex (i32.wrap_i64 (local.get $root)))))))
+              (i64.ne (i64.load offset=88 (local.get $s)) (i64.extend_i32_u (global.get $resourceRevision))))
+          (then (local.set $s (i32.const 0))))))
+    (if (i32.and (i32.ne (local.get $s) (i32.const 0)) (i32.eq (global.get $frameRowsMode) (global.get $FRAME_MODE_PURE_SCROLL)))
+      (then
+        (local.set $revisions (call $allocate (i32.const 48)))
+        (memory.copy (local.get $revisions) (i32.add (local.get $s) (i32.const 72)) (i32.const 48))
+        (local.set $snapshot (call $geometryScrollSuccessor (local.get $document) (local.get $predecessor) (local.get $boxes)
+          (local.get $revisions) (local.get $tail) (i32.const 16) (local.get $textStore)
+          (i32.ne (call $textStoreHolds (call $textStoreOfSnapshot (local.get $s)) (local.get $textStore)) (i32.const 2))))
+        (call $free (local.get $revisions)))
+      (else
+        (if (local.get $s)
+          (then
+            ;; The revisions a build stamps: the document's style
+            ;; generation, the resource revision and the publication's
+            ;; revision for the viewport, scene and presentation fields.
+            (local.set $revisions (call $allocate (i32.const 48)))
+            (i64.store (local.get $revisions)
+              (i64.extend_i32_u (i32.load offset=188 (call $scopeNode (call $scopeDocumentIndex (i32.wrap_i64 (local.get $root)))))))
+            (i64.store offset=8 (local.get $revisions) (i64.load (local.get $revisions)))
+            (i64.store offset=16 (local.get $revisions) (i64.extend_i32_u (global.get $resourceRevision)))
+            (i64.store offset=24 (local.get $revisions) (i64.load offset=24 (local.get $record)))
+            (i64.store offset=32 (local.get $revisions) (i64.load offset=24 (local.get $record)))
+            (i64.store offset=40 (local.get $revisions) (i64.load offset=24 (local.get $record)))
+            (local.set $snapshot (call $geometryRestyleSuccessorExport (local.get $document) (local.get $predecessor)
+              (local.get $publication) (local.get $root) (local.get $boxes) (i32.const 1) (i32.const -1)
+              (local.get $revisions) (local.get $tail) (i32.const 16) (local.get $textStore)))
+            (call $free (local.get $revisions))
+            (if (global.get $errorKind) (then (return (i64.const 0))))
+            ;; A refusal (1 to 3) builds.
+            (if (i64.lt_u (local.get $snapshot) (i64.const 4)) (then (local.set $snapshot (i64.const 0))))))
+        (if (i64.eqz (local.get $snapshot))
+          (then
+            (local.set $snapshot (call $geometryBuildExport (local.get $document) (local.get $publication) (local.get $root)
+              (local.get $boxes) (local.get $width) (local.get $height) (local.get $scale) (i32.const 1) (i32.const 1)
+              (i32.const -1) (i32.const 0) (i64.load offset=24 (local.get $record)) (local.get $tail) (i32.const 16) (local.get $textStore)))))))
+    (local.set $s (i32.const 0))
+    (call $free (local.get $tail))
+    ;; The scrollbars of the frame, from its own geometry.
+    (if (i64.ne (local.get $snapshot) (i64.const 0))
+      (then
+        (local.set $tail (call $scrollbarsTailOwned (local.get $snapshot) (local.get $root)))
+        (if (i32.eqz (local.get $tail))
+          (then (drop (call $geometryRelease (local.get $snapshot))) (local.set $snapshot (i64.const 0)))
+          (else
+            (if (global.get $scrollbarsTailCount)
+              (then
+                (local.set $s (call $continuationRequire (local.get $snapshot) (i32.const 12)))
+                (local.set $revisions (call $allocate (i32.const 48)))
+                (memory.copy (local.get $revisions) (i32.add (local.get $s) (i32.const 72)) (i32.const 48))
+                (local.set $successor (call $geometryScrollSuccessor (local.get $document) (local.get $snapshot) (local.get $boxes)
+                  (local.get $revisions) (local.get $tail) (call $scrollbarsTailLength (global.get $scrollbarsTailCount))
+                  (call $textStoreOfSnapshot (local.get $s)) (i32.const 0)))
+                (call $free (local.get $revisions))
+                (drop (call $geometryRelease (local.get $snapshot)))
+                (local.set $snapshot (local.get $successor))))
+            (call $free (local.get $tail))))))
+    ;; Freed through the live list, which the path collection walks;
+    ;; geometry_boxes_release would clear the build's error.
+    (call $geometryBoxesFree (local.get $boxes))
+    (if (i64.eqz (local.get $snapshot)) (then (return (i64.const 0))))
+    (global.set $documentFramePresented (local.get $snapshot))
+    (global.set $documentFramePresentedPublication (local.get $publication))
+    (global.set $documentFramePresentedRoot (local.get $root))
+    (global.set $documentFramePresentedWidth (local.get $width))
+    (global.set $documentFramePresentedHeight (local.get $height))
+    (global.set $documentFramePresentedScale (local.get $scale))
+    (if (i64.eqz (local.get $scrollOwner)) (then (return (local.get $snapshot))))
+    (local.set $owner (call $scrollOwnerRequire (local.get $scrollOwner)))
+    (local.set $capture (call $continuationRequire (global.get $documentFrameCapture) (i32.const 47)))
+    (if (i32.or (i32.eqz (local.get $owner)) (i32.eqz (local.get $capture)))
+      (then (drop (call $geometryRelease (local.get $snapshot))) (return (i64.const 0))))
+    (local.set $count (i32.load offset=40 (local.get $capture)))
+    (call $free (global.get $documentFrameScrolled))
+    (global.set $documentFrameScrolled (call $allocate (i32.add (i32.shl (local.get $count) (i32.const 3)) (i32.const 8))))
+    (global.set $documentFrameScrolledCount (i32.const 0))
+    (block $accepted (loop $entries
+      (br_if $accepted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (i32.add (local.get $capture) (i32.add (i32.const 56) (i32.mul (local.get $index) (i32.const 40)))))
+      (local.set $node (i64.load (local.get $entry)))
+      (local.set $state (call $scrollFind (local.get $owner) (local.get $node)))
+      (if (i32.and (i32.ne (local.get $state) (i32.const 0))
+            (i32.ge_s (call $geometry_index (local.get $snapshot) (local.get $node)) (i32.const 0)))
+        (then
+          (if (call $scrollAcceptState (local.get $state) (f64.load offset=8 (local.get $entry))
+                (call $geometry_value (local.get $snapshot) (local.get $node) (i32.const 8))
+                (call $geometry_value (local.get $snapshot) (local.get $node) (i32.const 9)))
+            (then
+              (call $scrollEndTargetAdd (local.get $state))
+              (i64.store (i32.add (global.get $documentFrameScrolled) (i32.shl (global.get $documentFrameScrolledCount) (i32.const 3)))
+                (local.get $node))
+              (global.set $documentFrameScrolledCount (i32.add (global.get $documentFrameScrolledCount) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (call $scrollPresentedExport (local.get $scrollOwner) (local.get $snapshot))
+    ;; The host anchors the presented frame once its presentation settles
+    ;; (document_frame_anchor).
+    (if (global.get $errorKind)
+      (then (drop (call $geometryRelease (local.get $snapshot))) (return (i64.const 0))))
+    (local.get $snapshot))
+
+  ;; The scene_resource_layers pseudo of a row: 1 for ::before, 2 for
+  ;; ::after, 0 for the element.
+  (func $imageRowPseudo (param $row i32) (result i32)
+    (local $kind i32)
+    (local.set $kind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))))
+    (if (i32.eq (local.get $kind) (i32.const 14)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 15)) (then (return (i32.const 2))))
+    (i32.const 0))
+
+  (func (export "engine_record_image_requests") (param $scopeHandle i64) (param $publication i32) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $engineRecordImageRequests (local.get $scopeHandle) (local.get $publication)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "engine_record_frame_publish") (param $publication i32) (param $scopeHandle i64) (param $row i32)
+    (param $generation i32) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $engineRecordFramePublish (local.get $publication) (local.get $scopeHandle) (local.get $row)
+      (local.get $generation)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "document_frame_publish") (param $publication i32) (param $scopeHandle i64)
+    (param $scrollOwner i64) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $documentFramePublishExport (local.get $publication)
+      (local.get $scopeHandle) (local.get $scrollOwner)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func (export "document_frame_publish_changed") (param $publication i32) (param $scopeHandle i64)
+    (param $scrollOwner i64) (param $text i32) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $documentFramePublishChanged (local.get $publication)
+      (local.get $scopeHandle) (local.get $scrollOwner) (local.get $text)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+;; The text geometry store of the frame document_frame_publish published
+  ;; last, after its emission: a pure-scroll frame (frame_rows_finish's
+  ;; mode) carries the store of the presented geometry $predecessor
+  ;; (geometry_text_store_carry): a translation holds no scroll, so a
+  ;; scroll changes none of it. Another frame captures the emission's text
+  ;; (geometry_text_capture of $bytes command bytes, the text results
+  ;; $results and publication $publication) and makes its store
+  ;; (geometry_text_store); a frame that kept the scene reuses the
+  ;; predecessor's entries whose rows it did not lower again, so that its
+  ;; geometry can derive from the predecessor's. Returns the store, which the caller releases
+  ;; (geometry_text_store_release); 0 with the error.
+  (func (export "document_frame_text_store") (param $bytes i32) (param $results i32) (param $publication i32)
+    (param $predecessor i64) (result i32)
+    (local $s i32) (local $capture i32) (local $store i32)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $s (call $continuationFind (local.get $predecessor) (i32.const 12)))
+    ;; The carried entries take the sticky shifts of the frame's layout
+    ;; (geometry_text_store_carry).
+    (if (i32.and (i32.eq (global.get $frameRowsMode) (global.get $FRAME_MODE_PURE_SCROLL))
+          (i32.and (i32.ne (local.get $s) (i32.const 0)) (i32.ne (call $textStoreOfSnapshot (local.get $s)) (i32.const 0))))
+      (then
+        (local.set $store (call $geometryTextStoreCarry (call $textStoreOfSnapshot (local.get $s))))
+        (global.set $operationNested (i32.const 0))
+        (return (local.get $store))))
+    (local.set $capture (call $geometryTextCaptureExport (local.get $bytes) (local.get $results) (local.get $publication)))
+    (if (local.get $capture)
+      (then
+        ;; A frame that kept the scene keeps the text entries of the
+        ;; predecessor's store whose rows it did not lower again
+        ;; (frame_scene_row); a frame that built the scene keeps none.
+        (local.set $store (call $geometryTextStoreExport (local.get $capture)
+          (select (call $textStoreOfSnapshot (local.get $s)) (i32.const 0) (i32.ne (local.get $s) (i32.const 0)))
+          (global.get $frameSceneRows) (global.get $frameSceneRowCount)
+          (i32.and (i32.ne (local.get $s) (i32.const 0)) (global.get $frameSceneKept))))
+        (call $textCaptureFree (local.get $capture))))
+    (global.set $operationNested (i32.const 0))
+    (local.get $store))
+
+  ;; The geometry document_frame_present gave last, and the publication,
+  ;; root and viewport it presented.
+  (global $documentFramePresented (mut i64) (i64.const 0))
+  (global $documentFramePresentedPublication (mut i32) (i32.const 0))
+  (global $documentFramePresentedRoot (mut i64) (i64.const 0))
+  (global $documentFramePresentedWidth (mut f64) (f64.const 0))
+  (global $documentFramePresentedHeight (mut f64) (f64.const 0))
+  (global $documentFramePresentedScale (mut f64) (f64.const 0))
+  ;; The snapshot record of $predecessor when a frame may derive its
+  ;; presented geometry from it (document_frame_present): the predecessor
+  ;; presented the same publication, root and viewport, and its text is the
+  ;; frame's text store's at most translated, or, with $anyText, any text.
+  ;; Else 0.
+  (func $documentFramePresentPredecessor (param $predecessor i64) (param $publication i32) (param $root i64)
+    (param $width f64) (param $height f64) (param $scale f64) (param $document i64) (param $textStore i32) (param $anyText i32)
+    (result i32)
+    (local $s i32) (local $doc i32)
+    (if (i32.or (i64.eqz (local.get $predecessor)) (i64.ne (local.get $predecessor) (global.get $documentFramePresented)))
+      (then (return (i32.const 0))))
+    (if (i32.or
+          (i32.or (i32.ne (local.get $publication) (global.get $documentFramePresentedPublication))
+            (i64.ne (local.get $root) (global.get $documentFramePresentedRoot)))
+          (i32.or (i32.or (f64.ne (local.get $width) (global.get $documentFramePresentedWidth))
+              (f64.ne (local.get $height) (global.get $documentFramePresentedHeight)))
+            (f64.ne (local.get $scale) (global.get $documentFramePresentedScale))))
+      (then (return (i32.const 0))))
+    (local.set $s (call $continuationFind (local.get $predecessor) (i32.const 12)))
+    (local.set $doc (call $requireDocument (local.get $document)))
+    (if (i32.or (i32.eqz (local.get $s)) (i32.eqz (local.get $doc))) (then (return (i32.const 0))))
+    (if (i32.and (i32.eqz (local.get $anyText))
+          (i32.eqz (call $textStoreHolds (call $textStoreOfSnapshot (local.get $s)) (local.get $textStore))))
+      (then (return (i32.const 0))))
+    (local.get $s))
+  (func (export "document_frame_present") (param $publication i32) (param $root i64) (param $width f64) (param $height f64)
+    (param $scale f64) (param $scrollOwner i64) (param $textStore i32) (param $predecessor i64) (result i64)
+    (local $result i64)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $documentFramePresentExport (local.get $publication) (local.get $root) (local.get $width)
+      (local.get $height) (local.get $scale) (local.get $scrollOwner) (local.get $textStore) (local.get $predecessor)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  ;; The scroll targets of the last document_frame_present, whose scroll
+  ;; event is due (CSSOM View, "run the scroll steps"): one u64 node handle
+  ;; each (0 for the viewport, whose event goes to the document) as the
+  ;; standard output. Returns their count.
+  (func (export "document_frame_scrolled") (result i32)
+    (call $beginOperation)
+    (call $setStringOutput (global.get $documentFrameScrolled) (i32.shl (global.get $documentFrameScrolledCount) (i32.const 3)))
+    (global.get $documentFrameScrolledCount))
+  ;; Scroll anchoring of the frame that document_frame_present gave as
+  ;; $geometry, once the host's presentation settles. A frame that
+  ;; scrolled a scroller (document_frame_scrolled) moved the anchors of the
+  ;; scrollers inside it by the scroll, which is no layout change: it only
+  ;; refreshes the anchors, as a frame that only scrolls skips the
+  ;; anchoring of the JavaScript host's frame. Else a layout change that
+  ;; moved a scroller's anchor scrolls it by the shift
+  ;; (scroll_anchor_apply); that scroller keeps its anchor, since its
+  ;; adjusted scroll lays out at the next frame. The other anchors refresh
+  ;; from the frame, with the focused text control excluded
+  ;; (scroll_anchor_refresh). Returns 1 when a scroller moved, which owes
+  ;; the host a frame; else 0.
+  (func (export "document_frame_anchor") (param $geometry i64) (param $root i64) (result i32)
+    (local $document i64) (local $focused i64) (local $anchored i32)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (if (i64.eqz (global.get $documentFrameScrollOwner))
+      (then (global.set $operationNested (i32.const 0)) (return (i32.const 0))))
+    (local.set $document (call $handleForIndex (call $scopeDocumentIndex (i32.wrap_i64 (local.get $root)))))
+    (local.set $focused (call $inputFocusGet (local.get $document) (i32.const 1)))
+    (if (i64.ne (local.get $focused) (i64.const 0))
+      (then
+        (if (i32.eqz (i32.or (call $inputActivationTag (i32.wrap_i64 (local.get $focused)) (i32.const 6) (i32.const 5))
+              (call $inputActivationTag (i32.wrap_i64 (local.get $focused)) (i32.const 17) (i32.const 8))))
+          (then (local.set $focused (i64.const 0))))))
+    (if (i32.eqz (global.get $documentFrameScrolledCount))
+      (then (local.set $anchored (call $scrollAnchorApplyExport (global.get $documentFrameScrollOwner) (local.get $geometry)
+        (global.get $documentFrameCapture)))))
+    (call $scrollAnchorRefreshExport (global.get $documentFrameScrollOwner) (local.get $geometry) (local.get $root)
+      (local.get $focused))
+    (global.set $operationNested (i32.const 0))
+    (local.get $anchored))

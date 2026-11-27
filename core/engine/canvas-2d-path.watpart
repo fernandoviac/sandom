@@ -1,0 +1,1473 @@
+  ;; ================================================================ paths
+  ;;
+  ;; A path is a verb stream of f64 values in a growable array. Slot 0 is
+  ;; the context's current path; its points are in device space, mapped by
+  ;; the transform when each call adds them, as the canvas path is defined
+  ;; (HTML "current default path"). Slot 1 holds a Path2D that the facade
+  ;; imports for one call; its points are in the Path2D's own space. Slot 2
+  ;; holds the dashes of a dashed stroke (canvas-2d-dash.watpart), in the
+  ;; stroke's local space. The Path2D builder instance builds a Path2D in
+  ;; its slot 0 with the identity transform.
+  ;;
+  ;; Verbs: 0 move (x, y), 1 line (x, y), 2 quadratic (x1, y1, x, y),
+  ;; 3 conic (x1, y1, x, y, w), 4 cubic (x1, y1, x2, y2, x, y), 5 close.
+  ;; The geometry follows Chrome (Blink's CanvasPath and Skia's SkPath):
+  ;; arcs and ellipses become conics of at most 90 degrees, a closePath
+  ;; starts the next segment at the subpath's start point.
+  ;;
+  ;; Path slot header (160 bytes at PATHS + slot * 160):
+  ;;   0 base, 4 capacity, 8 count (f64 values of the verb stream)
+  ;;   12 flags: 1 a current point exists, 2 the next segment starts a new
+  ;;      subpath at the start point (after closePath)
+  ;;   16 last x, 24 last y, 32 start x, 40 start y (f64)
+  ;;   48 shape (i32): 0 general; 1 a full circle that arc() added to an
+  ;;      empty path (Chrome draws it as an analytic circle); 2 a partial
+  ;;      arc of radius 1 or more that arc() added to an empty path, open
+  ;;      (Blink's CanvasPath arc builder: Chrome draws it with drawArc)
+  ;;   52 index + 1 of the last verb, or 0
+  ;;   56 circle x, 64 y, 72 radius; 80 to 127 the transform a to f that
+  ;;      mapped the circle into the path's space
+  ;;   128 arc start angle, 132 arc sweep (f32 radians, Blink's values)
+  ;;   136 x, 144 y of the last point in the stream (SkPath's last point,
+  ;;      which a close does not change)
+  ;;
+  ;; A Path2D travels between instances as the header followed by the
+  ;; stream (path_header_pointer, path_load).
+
+  (global $PATH_HEADER_SIZE i32 (i32.const 160))
+  ;; The current path's slot (a Path2D builder's own path) and the slot of
+  ;; an imported Path2D.
+  (global $PATH_SLOT_CURRENT i32 (i32.const 0))
+  (global $PATH_SLOT_PATH2D i32 (i32.const 1))
+  ;; The bytes of one stream item (an f64).
+  (global $PATH_DATA_SIZE i32 (i32.const 8))
+  (global $NEARLY_ZERO f64 (f64.const 0.000244140625))
+  (global $ROOT2_OVER_2 f64 (f64.const 0.7071067690849304))
+  (global $PI f64 (f64.const 3.141592653589793))
+  ;; kTwoPiFloat and kPiOverTwoFloat of Blink, in single precision.
+  (global $TWO_PI_FLOAT f32 (f32.const 6.2831855))
+  (global $PI_OVER_TWO_FLOAT f32 (f32.const 1.5707964))
+
+  ;; The unit quadrant points of SkConic::BuildUnitArc.
+  (data (i32.const 0x0300)
+    "\00\00\00\00\00\00\f0\3f" "\00\00\00\00\00\00\00\00"
+    "\00\00\00\00\00\00\f0\3f" "\00\00\00\00\00\00\f0\3f"
+    "\00\00\00\00\00\00\00\00" "\00\00\00\00\00\00\f0\3f"
+    "\00\00\00\00\00\00\f0\bf" "\00\00\00\00\00\00\f0\3f"
+    "\00\00\00\00\00\00\f0\bf" "\00\00\00\00\00\00\00\00"
+    "\00\00\00\00\00\00\f0\bf" "\00\00\00\00\00\00\f0\bf"
+    "\00\00\00\00\00\00\00\00" "\00\00\00\00\00\00\f0\bf"
+    "\00\00\00\00\00\00\f0\3f" "\00\00\00\00\00\00\f0\bf")
+
+  ;; The mapping that the building calls apply: path space from user space.
+  (global $ma (mut f64) (f64.const 1)) (global $mb (mut f64) (f64.const 0))
+  (global $mc (mut f64) (f64.const 0)) (global $md (mut f64) (f64.const 1))
+  (global $me (mut f64) (f64.const 0)) (global $mf (mut f64) (f64.const 0))
+
+  ;; The arc in construction: its oval, the ellipse rotation, the start
+  ;; vector, the direction, and the last mapped point (and that point in
+  ;; user space).
+  (global $arcCx (mut f64) (f64.const 0)) (global $arcCy (mut f64) (f64.const 0))
+  (global $arcRx (mut f64) (f64.const 0)) (global $arcRy (mut f64) (f64.const 0))
+  (global $arcRotCos (mut f64) (f64.const 1)) (global $arcRotSin (mut f64) (f64.const 0))
+  (global $arcStartCos (mut f64) (f64.const 1)) (global $arcStartSin (mut f64) (f64.const 0))
+  (global $arcFlip (mut f64) (f64.const 1))
+  (global $arcX (mut f64) (f64.const 0)) (global $arcY (mut f64) (f64.const 0))
+  (global $arcU (mut f64) (f64.const 0)) (global $arcV (mut f64) (f64.const 0))
+
+  (func $single (param $value f64) (result f64)
+    (f64.promote_f32 (f32.demote_f64 (local.get $value))))
+
+  (func $pathHeader (param $slot i32) (result i32)
+    (i32.add (global.get $PATHS) (i32.mul (local.get $slot) (global.get $PATH_HEADER_SIZE))))
+
+  (func $mapCurrent
+    (global.set $ma (f64.load offset=0 (global.get $CURRENT)))
+    (global.set $mb (f64.load offset=8 (global.get $CURRENT)))
+    (global.set $mc (f64.load offset=16 (global.get $CURRENT)))
+    (global.set $md (f64.load offset=24 (global.get $CURRENT)))
+    (global.set $me (f64.load offset=32 (global.get $CURRENT)))
+    (global.set $mf (f64.load offset=40 (global.get $CURRENT))))
+
+  (func $mx (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (global.get $ma) (local.get $x)) (f64.mul (global.get $mc) (local.get $y))) (global.get $me)))
+  (func $my (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (global.get $mb) (local.get $x)) (f64.mul (global.get $md) (local.get $y))) (global.get $mf)))
+
+  ;; Building calls map user space by the transform; a call under a
+  ;; transform that maps no area adds nothing (Blink).
+  (func $buildAllowed (result i32)
+    (if (i32.eqz (call $invertible)) (then (return (i32.const 0))))
+    (call $mapCurrent)
+    (i32.const 1))
+
+  ;; -------------------------------------------------------- the stream
+
+  (func $pathClear (export "path_clear") (param $slot i32)
+    (local $header i32)
+    (local.set $header (call $pathHeader (local.get $slot)))
+    (call $flatteningStale (local.get $slot))
+    (i32.store offset=8 (local.get $header) (i32.const 0))
+    (i32.store offset=12 (local.get $header) (i32.const 0))
+    (i32.store offset=48 (local.get $header) (i32.const 0))
+    (i32.store offset=52 (local.get $header) (i32.const 0)))
+
+  (func $pathCount (param $slot i32) (result i32)
+    (i32.load offset=8 (call $pathHeader (local.get $slot))))
+
+  (func $pathFlags (param $slot i32) (result i32)
+    (i32.load offset=12 (call $pathHeader (local.get $slot))))
+
+  (func $pathValue (param $slot i32) (param $index i32) (result f64)
+    (f64.load (i32.add (i32.load (call $pathHeader (local.get $slot))) (i32.shl (local.get $index) (i32.const 3)))))
+
+  ;; The verb at stream index $index.
+  (func $pathVerb (param $slot i32) (param $index i32) (result i32)
+    (i32.trunc_f64_u (call $pathValue (local.get $slot) (local.get $index))))
+
+  ;; The number of values that follow verb $verb.
+  (func $verbValues (param $verb i32) (result i32)
+    (if (i32.le_u (local.get $verb) (i32.const 1)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $verb) (i32.const 2)) (then (return (i32.const 4))))
+    (if (i32.eq (local.get $verb) (i32.const 3)) (then (return (i32.const 5))))
+    (if (i32.eq (local.get $verb) (i32.const 4)) (then (return (i32.const 6))))
+    (i32.const 0))
+
+  (func $lastVerb (param $slot i32) (result i32)
+    (local $index i32)
+    (local.set $index (i32.load offset=52 (call $pathHeader (local.get $slot))))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const -1))))
+    (call $pathVerb (local.get $slot) (i32.sub (local.get $index) (i32.const 1))))
+
+  ;; Appends a verb and room for its values. Returns the address of the
+  ;; first value, or 0 when memory cannot grow.
+  (func $pathAppend (param $slot i32) (param $verb i32) (result i32)
+    (local $header i32) (local $values i32) (local $pointer i32)
+    (local.set $header (call $pathHeader (local.get $slot)))
+    (call $flatteningStale (local.get $slot))
+    (local.set $values (call $verbValues (local.get $verb)))
+    (local.set $pointer (call $reserve (local.get $header) (i32.const 8) (i32.add (local.get $values) (i32.const 1))))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const 0))))
+    (f64.store (local.get $pointer) (f64.convert_i32_u (local.get $verb)))
+    (i32.store offset=52 (local.get $header)
+      (i32.sub (i32.load offset=8 (local.get $header)) (local.get $values)))
+    (i32.store offset=48 (local.get $header) (i32.const 0))
+    (i32.add (local.get $pointer) (i32.const 8)))
+
+  ;; The current point after a segment that ends at (x, y).
+  (func $setLast (param $slot i32) (param $x f64) (param $y f64)
+    (local $header i32)
+    (local.set $header (call $pathHeader (local.get $slot)))
+    (f64.store offset=16 (local.get $header) (local.get $x))
+    (f64.store offset=24 (local.get $header) (local.get $y))
+    (f64.store offset=136 (local.get $header) (local.get $x))
+    (f64.store offset=144 (local.get $header) (local.get $y))
+    (i32.store offset=12 (local.get $header) (i32.or (i32.load offset=12 (local.get $header)) (i32.const 1))))
+
+  ;; moveTo in path space. A move that follows a move replaces it.
+  (func $pathMove (param $slot i32) (param $x f64) (param $y f64) (result i32)
+    (local $header i32) (local $pointer i32)
+    (local.set $header (call $pathHeader (local.get $slot)))
+    (call $flatteningStale (local.get $slot))
+    (if (i32.eqz (call $lastVerb (local.get $slot)))
+      (then
+        (local.set $pointer
+          (i32.add (i32.load (local.get $header)) (i32.shl (i32.load offset=52 (local.get $header)) (i32.const 3))))
+        (i32.store offset=48 (local.get $header) (i32.const 0)))
+      (else
+        (local.set $pointer (call $pathAppend (local.get $slot) (i32.const 0)))
+        (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))))
+    (f64.store offset=0 (local.get $pointer) (local.get $x))
+    (f64.store offset=8 (local.get $pointer) (local.get $y))
+    (f64.store offset=32 (local.get $header) (local.get $x))
+    (f64.store offset=40 (local.get $header) (local.get $y))
+    (i32.store offset=12 (local.get $header) (i32.const 1))
+    (call $setLast (local.get $slot) (local.get $x) (local.get $y))
+    (i32.const 1))
+
+  ;; After closePath the next segment starts at the subpath's start point.
+  (func $injectMove (param $slot i32) (result i32)
+    (local $header i32)
+    (local.set $header (call $pathHeader (local.get $slot)))
+    (if (i32.and (i32.load offset=12 (local.get $header)) (i32.const 2))
+      (then
+        (return (call $pathMove (local.get $slot)
+          (f64.load offset=32 (local.get $header)) (f64.load offset=40 (local.get $header))))))
+    (i32.const 1))
+
+  (func $pathLine (param $slot i32) (param $x f64) (param $y f64) (result i32)
+    (local $pointer i32)
+    (if (i32.lt_s (call $injectMove (local.get $slot)) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $pointer (call $pathAppend (local.get $slot) (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f64.store offset=0 (local.get $pointer) (local.get $x))
+    (f64.store offset=8 (local.get $pointer) (local.get $y))
+    (call $setLast (local.get $slot) (local.get $x) (local.get $y))
+    (i32.const 1))
+
+  (func $pathQuad (param $slot i32) (param $x1 f64) (param $y1 f64) (param $x f64) (param $y f64) (result i32)
+    (local $pointer i32)
+    (if (i32.lt_s (call $injectMove (local.get $slot)) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $pointer (call $pathAppend (local.get $slot) (i32.const 2)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f64.store offset=0 (local.get $pointer) (local.get $x1))
+    (f64.store offset=8 (local.get $pointer) (local.get $y1))
+    (f64.store offset=16 (local.get $pointer) (local.get $x))
+    (f64.store offset=24 (local.get $pointer) (local.get $y))
+    (call $setLast (local.get $slot) (local.get $x) (local.get $y))
+    (i32.const 1))
+
+  (func $pathConic (param $slot i32) (param $x1 f64) (param $y1 f64) (param $x f64) (param $y f64) (param $w f64)
+    (result i32)
+    (local $pointer i32)
+    (if (i32.lt_s (call $injectMove (local.get $slot)) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $pointer (call $pathAppend (local.get $slot) (i32.const 3)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f64.store offset=0 (local.get $pointer) (local.get $x1))
+    (f64.store offset=8 (local.get $pointer) (local.get $y1))
+    (f64.store offset=16 (local.get $pointer) (local.get $x))
+    (f64.store offset=24 (local.get $pointer) (local.get $y))
+    (f64.store offset=32 (local.get $pointer) (local.get $w))
+    (call $setLast (local.get $slot) (local.get $x) (local.get $y))
+    (i32.const 1))
+
+  (func $pathCubic (param $slot i32) (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (param $x f64) (param $y f64) (result i32)
+    (local $pointer i32)
+    (if (i32.lt_s (call $injectMove (local.get $slot)) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $pointer (call $pathAppend (local.get $slot) (i32.const 4)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f64.store offset=0 (local.get $pointer) (local.get $x1))
+    (f64.store offset=8 (local.get $pointer) (local.get $y1))
+    (f64.store offset=16 (local.get $pointer) (local.get $x2))
+    (f64.store offset=24 (local.get $pointer) (local.get $y2))
+    (f64.store offset=32 (local.get $pointer) (local.get $x))
+    (f64.store offset=40 (local.get $pointer) (local.get $y))
+    (call $setLast (local.get $slot) (local.get $x) (local.get $y))
+    (i32.const 1))
+
+  ;; closePath. The full circle of arc() stays a circle (Blink closes its
+  ;; arc builder, and a closed full arc draws as an oval); a partial arc
+  ;; becomes a general path (a closed partial arc draws as a path).
+  (func $pathClose (param $slot i32) (result i32)
+    (local $header i32) (local $shape i32)
+    (local.set $header (call $pathHeader (local.get $slot)))
+    (if (i32.eqz (i32.load offset=8 (local.get $header))) (then (return (i32.const 1))))
+    (if (i32.eq (call $lastVerb (local.get $slot)) (i32.const 5)) (then (return (i32.const 1))))
+    (local.set $shape (i32.load offset=48 (local.get $header)))
+    (if (i32.eqz (call $pathAppend (local.get $slot) (i32.const 5))) (then (return (i32.const -1))))
+    (if (i32.eq (local.get $shape) (i32.const 1)) (then (i32.store offset=48 (local.get $header) (i32.const 1))))
+    ;; The current point returns to the start; the stream's last point
+    ;; stays.
+    (f64.store offset=16 (local.get $header) (f64.load offset=32 (local.get $header)))
+    (f64.store offset=24 (local.get $header) (f64.load offset=40 (local.get $header)))
+    (i32.store offset=12 (local.get $header) (i32.or (i32.load offset=12 (local.get $header)) (i32.const 3)))
+    (i32.const 1))
+
+  (func $hasCurrentPoint (result i32)
+    (i32.and (call $pathFlags (i32.const 0)) (i32.const 1)))
+
+  ;; Blink's LineTo for the arcs: a path without a current point starts a
+  ;; subpath at the point first. User space.
+  (func $userLine (param $x f64) (param $y f64) (result i32)
+    (local $px f64) (local $py f64)
+    (local.set $px (call $mx (local.get $x) (local.get $y)))
+    (local.set $py (call $my (local.get $x) (local.get $y)))
+    (if (i32.eqz (call $hasCurrentPoint))
+      (then
+        (if (i32.lt_s (call $pathMove (i32.const 0) (local.get $px) (local.get $py)) (i32.const 0))
+          (then (return (i32.const -1))))))
+    (call $pathLine (i32.const 0) (local.get $px) (local.get $py)))
+
+  ;; ------------------------------------------------- building calls
+
+  (func (export "move_to") (param $x f64) (param $y f64) (result i32)
+    (if (i32.eqz (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $x (call $single (local.get $x)))
+    (local.set $y (call $single (local.get $y)))
+    (call $pathMove (i32.const 0) (call $mx (local.get $x) (local.get $y)) (call $my (local.get $x) (local.get $y))))
+
+  (func (export "line_to") (param $x f64) (param $y f64) (result i32)
+    (if (i32.eqz (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (call $userLine (call $single (local.get $x)) (call $single (local.get $y))))
+
+  (func (export "quadratic_curve_to") (param $cpx f64) (param $cpy f64) (param $x f64) (param $y f64) (result i32)
+    (if (i32.eqz (i32.and (i32.and (call $finite (local.get $cpx)) (call $finite (local.get $cpy)))
+          (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $cpx (call $single (local.get $cpx)))
+    (local.set $cpy (call $single (local.get $cpy)))
+    (local.set $x (call $single (local.get $x)))
+    (local.set $y (call $single (local.get $y)))
+    (if (i32.eqz (call $hasCurrentPoint))
+      (then
+        (if (i32.lt_s (call $pathMove (i32.const 0)
+              (call $mx (local.get $cpx) (local.get $cpy)) (call $my (local.get $cpx) (local.get $cpy)))
+              (i32.const 0))
+          (then (return (i32.const -1))))))
+    (call $pathQuad (i32.const 0)
+      (call $mx (local.get $cpx) (local.get $cpy)) (call $my (local.get $cpx) (local.get $cpy))
+      (call $mx (local.get $x) (local.get $y)) (call $my (local.get $x) (local.get $y))))
+
+  (func (export "bezier_curve_to") (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (param $x f64) (param $y f64) (result i32)
+    (if (i32.eqz (call $allFinite (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2) (local.get $x) (local.get $y)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $x1 (call $single (local.get $x1)))
+    (local.set $y1 (call $single (local.get $y1)))
+    (local.set $x2 (call $single (local.get $x2)))
+    (local.set $y2 (call $single (local.get $y2)))
+    (local.set $x (call $single (local.get $x)))
+    (local.set $y (call $single (local.get $y)))
+    (if (i32.eqz (call $hasCurrentPoint))
+      (then
+        (if (i32.lt_s (call $pathMove (i32.const 0)
+              (call $mx (local.get $x1) (local.get $y1)) (call $my (local.get $x1) (local.get $y1)))
+              (i32.const 0))
+          (then (return (i32.const -1))))))
+    (call $pathCubic (i32.const 0)
+      (call $mx (local.get $x1) (local.get $y1)) (call $my (local.get $x1) (local.get $y1))
+      (call $mx (local.get $x2) (local.get $y2)) (call $my (local.get $x2) (local.get $y2))
+      (call $mx (local.get $x) (local.get $y)) (call $my (local.get $x) (local.get $y))))
+
+  (func (export "close_path") (result i32)
+    (call $pathClose (i32.const 0)))
+
+  ;; SkPath::addRect: move to the first corner, three lines, close.
+  (func $addRect (param $left f64) (param $top f64) (param $right f64) (param $bottom f64) (result i32)
+    (if (i32.lt_s (call $pathMove (i32.const 0)
+          (call $mx (local.get $left) (local.get $top)) (call $my (local.get $left) (local.get $top))) (i32.const 0))
+      (then (return (i32.const -1))))
+    (if (i32.lt_s (call $pathLine (i32.const 0)
+          (call $mx (local.get $right) (local.get $top)) (call $my (local.get $right) (local.get $top))) (i32.const 0))
+      (then (return (i32.const -1))))
+    (if (i32.lt_s (call $pathLine (i32.const 0)
+          (call $mx (local.get $right) (local.get $bottom)) (call $my (local.get $right) (local.get $bottom))) (i32.const 0))
+      (then (return (i32.const -1))))
+    (if (i32.lt_s (call $pathLine (i32.const 0)
+          (call $mx (local.get $left) (local.get $bottom)) (call $my (local.get $left) (local.get $bottom))) (i32.const 0))
+      (then (return (i32.const -1))))
+    (call $pathClose (i32.const 0)))
+
+  (func (export "rect") (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (i32.eqz (i32.and (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))
+          (i32.and (call $finite (local.get $width)) (call $finite (local.get $height)))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $x (call $single (local.get $x)))
+    (local.set $y (call $single (local.get $y)))
+    (local.set $width (call $single (local.get $width)))
+    (local.set $height (call $single (local.get $height)))
+    (call $addRect (local.get $x) (local.get $y)
+      (call $single (f64.add (local.get $x) (local.get $width)))
+      (call $single (f64.add (local.get $y) (local.get $height)))))
+
+  ;; ------------------------------------------------------------- arcs
+
+  ;; A unit-circle point of the arc in construction, mapped to path space:
+  ;; the direction flip, the rotation to the start vector, the radii, the
+  ;; ellipse rotation, the center, then the building transform.
+  (func $arcMap (param $px f64) (param $py f64)
+    (local $x f64) (local $y f64)
+    (local.set $py (f64.mul (local.get $py) (global.get $arcFlip)))
+    (local.set $x (f64.sub (f64.mul (local.get $px) (global.get $arcStartCos)) (f64.mul (local.get $py) (global.get $arcStartSin))))
+    (local.set $y (f64.add (f64.mul (local.get $px) (global.get $arcStartSin)) (f64.mul (local.get $py) (global.get $arcStartCos))))
+    (call $arcMapOval (local.get $x) (local.get $y)))
+
+  ;; A point of the unit oval (no start rotation) mapped to path space.
+  ;; The point before the building transform stays in $arcU and $arcV.
+  (func $arcMapOval (param $x f64) (param $y f64)
+    (local $u f64) (local $v f64)
+    (local.set $x (f64.mul (local.get $x) (global.get $arcRx)))
+    (local.set $y (f64.mul (local.get $y) (global.get $arcRy)))
+    (local.set $u (f64.add (global.get $arcCx)
+      (f64.sub (f64.mul (local.get $x) (global.get $arcRotCos)) (f64.mul (local.get $y) (global.get $arcRotSin)))))
+    (local.set $v (f64.add (global.get $arcCy)
+      (f64.add (f64.mul (local.get $x) (global.get $arcRotSin)) (f64.mul (local.get $y) (global.get $arcRotCos)))))
+    (global.set $arcU (local.get $u))
+    (global.set $arcV (local.get $v))
+    (global.set $arcX (call $mx (local.get $u) (local.get $v)))
+    (global.set $arcY (call $my (local.get $u) (local.get $v))))
+
+  ;; moveTo or lineTo the last mapped point (the lone point of an arc).
+  (func $arcMoveOrLine (param $forceMove i32) (result i32)
+    (if (local.get $forceMove)
+      (then (return (call $pathMove (i32.const 0) (global.get $arcX) (global.get $arcY)))))
+    (call $pathLine (i32.const 0) (global.get $arcX) (global.get $arcY)))
+
+  ;; SkPathBuilder::arcTo's addPt: moveTo the last mapped point, or lineTo
+  ;; it unless it is nearly equal (SkScalarNearlyEqual, 1/4096 in x and in
+  ;; y) to the path's last point. Skia compares in the space of Blink's
+  ;; path, the user space of the call. Without the skip, the second half of
+  ;; a full circle starts with a line of a few ulps, whose miter join pokes
+  ;; out of a square-capped stroke.
+  (func $arcAddPoint (param $forceMove i32) (result i32)
+    (local $header i32) (local $x f64) (local $y f64)
+    (if (local.get $forceMove) (then (return (call $arcMoveOrLine (i32.const 1)))))
+    (local.set $header (call $pathHeader (i32.const 0)))
+    (local.set $x (global.get $arcX))
+    (local.set $y (global.get $arcY))
+    (call $unmap (f64.load offset=136 (local.get $header)) (f64.load offset=144 (local.get $header)))
+    (if (i32.and
+          (f64.le (f64.abs (f64.sub (call $single (global.get $arcX)) (call $single (global.get $arcU)))) (global.get $NEARLY_ZERO))
+          (f64.le (f64.abs (f64.sub (call $single (global.get $arcY)) (call $single (global.get $arcV)))) (global.get $NEARLY_ZERO)))
+      (then
+        (global.set $arcX (local.get $x))
+        (global.set $arcY (local.get $y))
+        (return (i32.const 1))))
+    (global.set $arcX (local.get $x))
+    (global.set $arcY (local.get $y))
+    (call $pathLine (i32.const 0) (local.get $x) (local.get $y)))
+
+  (func $snapToZero (param $value f64) (result f64)
+    (select (f64.const 0) (local.get $value) (f64.le (f64.abs (local.get $value)) (global.get $NEARLY_ZERO))))
+
+  (func $quadrantX (param $index i32) (result f64)
+    (f64.load (i32.add (i32.const 0x0300) (i32.shl (local.get $index) (i32.const 4)))))
+  (func $quadrantY (param $index i32) (result f64)
+    (f64.load offset=8 (i32.add (i32.const 0x0300) (i32.shl (local.get $index) (i32.const 4)))))
+
+  ;; SkPath::arcTo(oval, startAngle, sweepAngle, forceMoveTo) with the
+  ;; oval in the arc globals; angles in degrees.
+  (func $arcTo (param $startDegrees f64) (param $sweepDegrees f64) (param $forceMove i32) (result i32)
+    (local $startRadians f64) (local $stopRadians f64) (local $sx f64) (local $sy f64) (local $ex f64) (local $ey f64)
+    (local $x f64) (local $y f64) (local $ccw i32) (local $quadrant i32) (local $index i32)
+    (local $lastX f64) (local $lastY f64) (local $dot f64) (local $offX f64) (local $offY f64)
+    (local $cosHalf f64) (local $length f64) (local $final i32) (local $delta f64) (local $result i32)
+    (local $fx f32) (local $fy f32) (local $fdot f32) (local $foffX f32) (local $foffY f32) (local $fcos f32)
+    (if (i32.eqz (call $pathCount (i32.const 0))) (then (local.set $forceMove (i32.const 1))))
+    ;; arc_is_lone_point
+    (if (i32.and (f64.eq (local.get $sweepDegrees) (f64.const 0))
+          (i32.or (f64.eq (local.get $startDegrees) (f64.const 0)) (f64.eq (local.get $startDegrees) (f64.const 360))))
+      (then
+        (call $arcMapOval (f64.const 1) (f64.const 0))
+        (return (call $arcMoveOrLine (local.get $forceMove)))))
+    (if (i32.and (f64.eq (global.get $arcRx) (f64.const 0)) (f64.eq (global.get $arcRy) (f64.const 0)))
+      (then
+        (call $arcMapOval (f64.const 1) (f64.const -1))
+        (return (call $arcMoveOrLine (local.get $forceMove)))))
+    ;; angles_to_unit_vectors
+    (local.set $startRadians (f64.mul (local.get $startDegrees) (f64.div (global.get $PI) (f64.const 180))))
+    (local.set $stopRadians
+      (f64.mul (f64.add (local.get $startDegrees) (local.get $sweepDegrees)) (f64.div (global.get $PI) (f64.const 180))))
+    (local.set $sy (call $snapToZero (call $single (call $sin (local.get $startRadians)))))
+    (local.set $sx (call $snapToZero (call $single (call $cos (local.get $startRadians)))))
+    (local.set $ey (call $snapToZero (call $single (call $sin (local.get $stopRadians)))))
+    (local.set $ex (call $snapToZero (call $single (call $cos (local.get $stopRadians)))))
+    (if (i32.and (f64.eq (local.get $sx) (local.get $ex)) (f64.eq (local.get $sy) (local.get $ey)))
+      (then
+        (if (i32.and (f64.lt (f64.abs (local.get $sweepDegrees)) (f64.const 360))
+              (f64.gt (f64.abs (local.get $sweepDegrees)) (f64.const 359)))
+          (then
+            (local.set $delta (f64.copysign (f64.const 0.001953125) (local.get $sweepDegrees)))
+            (block $differ (loop $tweak
+              (local.set $stopRadians (f64.sub (local.get $stopRadians) (local.get $delta)))
+              (local.set $ey (call $snapToZero (call $single (call $sin (local.get $stopRadians)))))
+              (local.set $ex (call $snapToZero (call $single (call $cos (local.get $stopRadians)))))
+              (br_if $tweak (i32.and (f64.eq (local.get $sx) (local.get $ex)) (f64.eq (local.get $sy) (local.get $ey))))))))))
+    (local.set $ccw (i32.eqz (f64.gt (local.get $sweepDegrees) (f64.const 0))))
+    (global.set $arcStartCos (local.get $sx))
+    (global.set $arcStartSin (local.get $sy))
+    (global.set $arcFlip (select (f64.const -1) (f64.const 1) (local.get $ccw)))
+    ;; SkConic::BuildUnitArc, in single precision step by step as Skia
+    ;; computes it (the unit vectors are single-precision values): the
+    ;; dot and cross products, the quadrant, the remaining arc's dot with
+    ;; the last quadrant point, and SkPoint::setLength of the off-curve
+    ;; point (its magnitude and scale in double, the product rounded to
+    ;; single). In double precision a half turn's x is -0.99999998566, not
+    ;; -1, and a final conic of one ulp would turn the end cap.
+    (local.set $fx (f32.add (f32.mul (f32.demote_f64 (local.get $sx)) (f32.demote_f64 (local.get $ex)))
+      (f32.mul (f32.demote_f64 (local.get $sy)) (f32.demote_f64 (local.get $ey)))))
+    (local.set $fy (f32.sub (f32.mul (f32.demote_f64 (local.get $sx)) (f32.demote_f64 (local.get $ey)))
+      (f32.mul (f32.demote_f64 (local.get $sy)) (f32.demote_f64 (local.get $ex)))))
+    (if (i32.and (i32.and (f32.le (f32.abs (local.get $fy)) (f32.const 0.000244140625)) (f32.gt (local.get $fx) (f32.const 0)))
+          (i32.or (i32.and (f32.ge (local.get $fy) (f32.const 0)) (i32.eqz (local.get $ccw)))
+            (i32.and (f32.le (local.get $fy) (f32.const 0)) (local.get $ccw))))
+      (then
+        (call $arcMapOval (local.get $ex) (local.get $ey))
+        (return (call $arcAddPoint (local.get $forceMove)))))
+    (if (local.get $ccw) (then (local.set $fy (f32.neg (local.get $fy)))))
+    (if (f32.eq (local.get $fy) (f32.const 0))
+      (then (local.set $quadrant (i32.const 2)))
+      (else
+        (if (f32.eq (local.get $fx) (f32.const 0))
+          (then (local.set $quadrant (select (i32.const 1) (i32.const 3) (f32.gt (local.get $fy) (f32.const 0)))))
+          (else
+            (if (f32.lt (local.get $fy) (f32.const 0)) (then (local.set $quadrant (i32.const 2))))
+            (if (i32.ne (f32.lt (local.get $fx) (f32.const 0)) (f32.lt (local.get $fy) (f32.const 0)))
+              (then (local.set $quadrant (i32.add (local.get $quadrant) (i32.const 1)))))))))
+    (local.set $x (f64.promote_f32 (local.get $fx)))
+    (local.set $y (f64.promote_f32 (local.get $fy)))
+    (local.set $lastX (call $quadrantX (i32.shl (local.get $quadrant) (i32.const 1))))
+    (local.set $lastY (call $quadrantY (i32.shl (local.get $quadrant) (i32.const 1))))
+    (local.set $fdot (f32.add (f32.mul (f32.demote_f64 (local.get $lastX)) (local.get $fx))
+      (f32.mul (f32.demote_f64 (local.get $lastY)) (local.get $fy))))
+    (if (f32.lt (local.get $fdot) (f32.const 1))
+      (then
+        (local.set $foffX (f32.add (f32.demote_f64 (local.get $lastX)) (local.get $fx)))
+        (local.set $foffY (f32.add (f32.demote_f64 (local.get $lastY)) (local.get $fy)))
+        (local.set $fcos (f32.sqrt (f32.div (f32.add (f32.const 1) (local.get $fdot)) (f32.const 2))))
+        ;; setLength(SkScalarInvert(cosThetaOver2))
+        (local.set $length (f64.sqrt (f64.add
+          (f64.mul (f64.promote_f32 (local.get $foffX)) (f64.promote_f32 (local.get $foffX)))
+          (f64.mul (f64.promote_f32 (local.get $foffY)) (f64.promote_f32 (local.get $foffY))))))
+        (local.set $length (f64.div (f64.promote_f32 (f32.div (f32.const 1) (local.get $fcos))) (local.get $length)))
+        (local.set $foffX (f32.demote_f64 (f64.mul (f64.promote_f32 (local.get $foffX)) (local.get $length))))
+        (local.set $foffY (f32.demote_f64 (f64.mul (f64.promote_f32 (local.get $foffY)) (local.get $length))))
+        (if (i32.or
+              (i32.or (f32.ne (f32.sub (local.get $foffX) (local.get $foffX)) (f32.const 0))
+                (f32.ne (f32.sub (local.get $foffY) (local.get $foffY)) (f32.const 0)))
+              (i32.and (f32.eq (local.get $foffX) (f32.const 0)) (f32.eq (local.get $foffY) (f32.const 0))))
+          (then (local.set $foffX (f32.const 0)) (local.set $foffY (f32.const 0))))
+        ;; !SkPointPriv::EqualsWithinTolerance(lastQ, offCurve): the
+        ;; differences are not both zero.
+        (local.set $final (i32.or
+          (f32.ne (f32.sub (f32.demote_f64 (local.get $lastX)) (local.get $foffX)) (f32.const 0))
+          (f32.ne (f32.sub (f32.demote_f64 (local.get $lastY)) (local.get $foffY)) (f32.const 0))))
+        (local.set $offX (f64.promote_f32 (local.get $foffX)))
+        (local.set $offY (f64.promote_f32 (local.get $foffY)))
+        (local.set $cosHalf (f64.promote_f32 (local.get $fcos)))))
+    (if (i32.eqz (i32.add (local.get $quadrant) (local.get $final)))
+      (then
+        (call $arcMapOval (local.get $ex) (local.get $ey))
+        (return (call $arcAddPoint (local.get $forceMove)))))
+    (call $arcMap (f64.const 1) (f64.const 0))
+    (if (i32.lt_s (call $arcAddPoint (local.get $forceMove)) (i32.const 0)) (then (return (i32.const -1))))
+    (block $quadrants (loop $each
+      (br_if $quadrants (i32.ge_u (local.get $index) (local.get $quadrant)))
+      (call $arcMap
+        (call $quadrantX (i32.add (i32.shl (local.get $index) (i32.const 1)) (i32.const 1)))
+        (call $quadrantY (i32.add (i32.shl (local.get $index) (i32.const 1)) (i32.const 1))))
+      (local.set $lastX (global.get $arcX))
+      (local.set $lastY (global.get $arcY))
+      (call $arcMap
+        (call $quadrantX (i32.add (i32.shl (local.get $index) (i32.const 1)) (i32.const 2)))
+        (call $quadrantY (i32.add (i32.shl (local.get $index) (i32.const 1)) (i32.const 2))))
+      (if (i32.lt_s (call $pathConic (i32.const 0) (local.get $lastX) (local.get $lastY)
+            (global.get $arcX) (global.get $arcY) (global.get $ROOT2_OVER_2)) (i32.const 0))
+        (then (return (i32.const -1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (local.get $final)
+      (then
+        (call $arcMap (local.get $offX) (local.get $offY))
+        (local.set $offX (global.get $arcX))
+        (local.set $offY (global.get $arcY))
+        (call $arcMap (local.get $x) (local.get $y))
+        (return (call $pathConic (i32.const 0) (local.get $offX) (local.get $offY)
+          (global.get $arcX) (global.get $arcY) (call $single (local.get $cosHalf))))))
+    (i32.const 1))
+
+  ;; fmodf in double precision; exact for single-precision operands.
+  (func $remainder (param $value f64) (param $modulus f64) (result f64)
+    (f64.sub (local.get $value)
+      (f64.mul (f64.trunc (f64.div (local.get $value) (local.get $modulus))) (local.get $modulus))))
+
+  ;; Blink's CanonicalizeAngle and AdjustEndAngle, in single precision.
+  ;; Writes the start and the adjusted end to $canonicalStart and
+  ;; $canonicalEnd.
+  (global $canonicalStart (mut f64) (f64.const 0))
+  (global $canonicalEnd (mut f64) (f64.const 0))
+  (func $canonicalizeAngles (param $start f64) (param $end f64) (param $ccw i32)
+    (local $newStart f32) (local $delta f32) (local $s f32) (local $e f32) (local $twoPi f32)
+    (local.set $twoPi (global.get $TWO_PI_FLOAT))
+    (local.set $s (f32.demote_f64 (local.get $start)))
+    (local.set $e (f32.demote_f64 (local.get $end)))
+    (local.set $newStart
+      (f32.demote_f64 (call $remainder (f64.promote_f32 (local.get $s)) (f64.promote_f32 (local.get $twoPi)))))
+    (if (f32.lt (local.get $newStart) (f32.const 0))
+      (then
+        (local.set $newStart (f32.add (local.get $newStart) (local.get $twoPi)))
+        (if (f32.ge (local.get $newStart) (local.get $twoPi))
+          (then (local.set $newStart (f32.sub (local.get $newStart) (local.get $twoPi)))))))
+    (local.set $delta (f32.sub (local.get $newStart) (local.get $s)))
+    (local.set $s (local.get $newStart))
+    (local.set $e (f32.add (local.get $e) (local.get $delta)))
+    (global.set $canonicalStart (f64.promote_f32 (local.get $s)))
+    (if (i32.and (i32.eqz (local.get $ccw)) (f32.ge (f32.sub (local.get $e) (local.get $s)) (local.get $twoPi)))
+      (then (global.set $canonicalEnd (f64.promote_f32 (f32.add (local.get $s) (local.get $twoPi)))) (return)))
+    (if (i32.and (local.get $ccw) (f32.ge (f32.sub (local.get $s) (local.get $e)) (local.get $twoPi)))
+      (then (global.set $canonicalEnd (f64.promote_f32 (f32.sub (local.get $s) (local.get $twoPi)))) (return)))
+    (if (i32.and (i32.eqz (local.get $ccw)) (f32.gt (local.get $s) (local.get $e)))
+      (then
+        (global.set $canonicalEnd (f64.promote_f32
+          (f32.add (local.get $s) (f32.sub (local.get $twoPi)
+            (f32.demote_f64 (call $remainder (f64.promote_f32 (f32.sub (local.get $s) (local.get $e)))
+              (f64.promote_f32 (local.get $twoPi))))))))
+        (return)))
+    (if (i32.and (local.get $ccw) (f32.lt (local.get $s) (local.get $e)))
+      (then
+        (global.set $canonicalEnd (f64.promote_f32
+          (f32.sub (local.get $s) (f32.sub (local.get $twoPi)
+            (f32.demote_f64 (call $remainder (f64.promote_f32 (f32.sub (local.get $e) (local.get $s)))
+              (f64.promote_f32 (local.get $twoPi))))))))
+        (return)))
+    (global.set $canonicalEnd (f64.promote_f32 (local.get $e))))
+
+  ;; Blink's Path::AddEllipse for the oval in the arc globals: a sweep of
+  ;; 360 degrees is two arcs of 180. Returns the result and sets
+  ;; $fullTurn when the sweep is a full turn.
+  (global $fullTurn (mut i32) (i32.const 0))
+  (func $addEllipse (param $start f64) (param $end f64) (result i32)
+    (local $startDegrees f64) (local $sweepDegrees f64)
+    (local.set $startDegrees (call $single (f64.mul (local.get $start) (f64.div (f64.const 180) (global.get $PI)))))
+    (local.set $sweepDegrees
+      (call $single (f64.mul (call $single (f64.sub (local.get $end) (local.get $start))) (f64.div (f64.const 180) (global.get $PI)))))
+    (global.set $fullTurn (i32.const 0))
+    (if (f64.le (f64.abs (f64.sub (local.get $sweepDegrees) (f64.const 360))) (global.get $NEARLY_ZERO))
+      (then
+        (global.set $fullTurn (i32.const 1))
+        (if (i32.lt_s (call $arcTo (local.get $startDegrees) (f64.const 180) (i32.const 0)) (i32.const 0))
+          (then (return (i32.const -1))))
+        (return (call $arcTo (call $single (f64.add (local.get $startDegrees) (f64.const 180))) (f64.const 180) (i32.const 0)))))
+    (if (f64.le (f64.abs (f64.add (local.get $sweepDegrees) (f64.const 360))) (global.get $NEARLY_ZERO))
+      (then
+        (global.set $fullTurn (i32.const 1))
+        (if (i32.lt_s (call $arcTo (local.get $startDegrees) (f64.const -180) (i32.const 0)) (i32.const 0))
+          (then (return (i32.const -1))))
+        (return (call $arcTo (call $single (f64.sub (local.get $startDegrees) (f64.const 180))) (f64.const -180) (i32.const 0)))))
+    (call $arcTo (local.get $startDegrees) (local.get $sweepDegrees) (i32.const 0)))
+
+  (func $setOval (param $x f64) (param $y f64) (param $rx f64) (param $ry f64) (param $rotation f64)
+    (global.set $arcCx (local.get $x))
+    (global.set $arcCy (local.get $y))
+    (global.set $arcRx (local.get $rx))
+    (global.set $arcRy (local.get $ry))
+    (if (f64.eq (local.get $rotation) (f64.const 0))
+      (then (global.set $arcRotCos (f64.const 1)) (global.set $arcRotSin (f64.const 0)))
+      (else
+        (global.set $arcRotCos (call $cos (local.get $rotation)))
+        (global.set $arcRotSin (call $sin (local.get $rotation))))))
+
+  ;; The results of a path call with a negative radius (HTML "arc",
+  ;; "arcTo", "ellipse", "roundRect": IndexSizeError, or RangeError for
+  ;; roundRect), with the radius in single precision (f64) at OUTPUT, and
+  ;; of a roundRect radii list of a length outside 1 to 4.
+  (global $PATH_NEGATIVE_RADIUS i32 (i32.const -3))
+  (global $PATH_NEGATIVE_RADIUS_X i32 (i32.const -4))
+  (global $PATH_NEGATIVE_RADIUS_Y i32 (i32.const -5))
+  (global $PATH_RADII_COUNT i32 (i32.const -6))
+
+  (func $negativeRadius (param $code i32) (param $radius f64) (result i32)
+    (f64.store (global.get $OUTPUT) (call $single (local.get $radius)))
+    (local.get $code))
+
+  ;; arc(x, y, radius, startAngle, endAngle, anticlockwise).
+  (func (export "arc") (param $x f64) (param $y f64) (param $radius f64) (param $start f64) (param $end f64)
+    (param $ccw i32) (result i32)
+    (local $wasEmpty i32) (local $result i32) (local $header i32)
+    (if (i32.eqz (call $allFinite (local.get $x) (local.get $y) (local.get $radius) (local.get $start)
+          (local.get $end) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (if (f64.lt (local.get $radius) (f64.const 0))
+      (then (return (call $negativeRadius (global.get $PATH_NEGATIVE_RADIUS) (local.get $radius)))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $x (call $single (local.get $x)))
+    (local.set $y (call $single (local.get $y)))
+    (local.set $radius (call $single (local.get $radius)))
+    (local.set $start (call $single (local.get $start)))
+    (local.set $end (call $single (local.get $end)))
+    (if (i32.or (f64.eq (local.get $radius) (f64.const 0)) (f64.eq (local.get $start) (local.get $end)))
+      (then
+        (return (call $userLine
+          (call $single (f64.add (local.get $x) (f64.mul (local.get $radius) (call $single (call $cos (local.get $start))))))
+          (call $single (f64.add (local.get $y) (f64.mul (local.get $radius) (call $single (call $sin (local.get $start))))))))))
+    (call $canonicalizeAngles (local.get $start) (local.get $end) (local.get $ccw))
+    (local.set $wasEmpty (i32.eqz (call $pathCount (i32.const 0))))
+    (call $setOval (local.get $x) (local.get $y) (local.get $radius) (local.get $radius) (f64.const 0))
+    (local.set $result (call $addEllipse (global.get $canonicalStart) (global.get $canonicalEnd)))
+    ;; A full circle on an empty path, or (Blink's arc builder) a partial
+    ;; arc of radius 1 or more on an empty path.
+    (if (i32.and (i32.eq (local.get $result) (i32.const 1))
+          (i32.and (local.get $wasEmpty) (i32.or (global.get $fullTurn) (f64.ge (local.get $radius) (f64.const 1)))))
+      (then
+        (local.set $header (call $pathHeader (i32.const 0)))
+        (i32.store offset=48 (local.get $header) (select (i32.const 1) (i32.const 2) (global.get $fullTurn)))
+        (f64.store offset=56 (local.get $header) (local.get $x))
+        (f64.store offset=64 (local.get $header) (local.get $y))
+        (f64.store offset=72 (local.get $header) (local.get $radius))
+        (f64.store offset=80 (local.get $header) (global.get $ma))
+        (f64.store offset=88 (local.get $header) (global.get $mb))
+        (f64.store offset=96 (local.get $header) (global.get $mc))
+        (f64.store offset=104 (local.get $header) (global.get $md))
+        (f64.store offset=112 (local.get $header) (global.get $me))
+        (f64.store offset=120 (local.get $header) (global.get $mf))
+        (f32.store offset=128 (local.get $header) (f32.demote_f64 (global.get $canonicalStart)))
+        (f32.store offset=132 (local.get $header)
+          (f32.sub (f32.demote_f64 (global.get $canonicalEnd)) (f32.demote_f64 (global.get $canonicalStart))))))
+    (local.get $result))
+
+  ;; Blink's DegenerateEllipse: lines through the quadrant points.
+  (func $degenerateEllipse (param $x f64) (param $y f64) (param $rx f64) (param $ry f64) (param $start f64)
+    (param $end f64) (param $ccw i32) (result i32)
+    (local $angle f32) (local $endAngle f32) (local $step f32)
+    (if (i32.lt_s (call $ellipsePointLine (local.get $start)) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.or (i32.and (f64.eq (local.get $rx) (f64.const 0)) (f64.eq (local.get $ry) (f64.const 0)))
+          (f64.eq (local.get $start) (local.get $end)))
+      (then (return (i32.const 1))))
+    (local.set $step (global.get $PI_OVER_TWO_FLOAT))
+    (local.set $endAngle (f32.demote_f64 (local.get $end)))
+    (local.set $angle (f32.demote_f64 (local.get $start)))
+    (local.set $angle (f32.sub (local.get $angle)
+      (f32.demote_f64 (call $remainder (local.get $start) (f64.promote_f32 (local.get $step))))))
+    (if (i32.eqz (local.get $ccw))
+      (then
+        (local.set $angle (f32.add (local.get $angle) (local.get $step)))
+        (block $done (loop $forward
+          (br_if $done (i32.eqz (f32.lt (local.get $angle) (local.get $endAngle))))
+          (if (i32.lt_s (call $ellipsePointLine (f64.promote_f32 (local.get $angle))) (i32.const 0))
+            (then (return (i32.const -1))))
+          (local.set $angle (f32.add (local.get $angle) (local.get $step)))
+          (br $forward))))
+      (else
+        (block $done (loop $backward
+          (br_if $done (i32.eqz (f32.gt (local.get $angle) (local.get $endAngle))))
+          (if (i32.lt_s (call $ellipsePointLine (f64.promote_f32 (local.get $angle))) (i32.const 0))
+            (then (return (i32.const -1))))
+          (local.set $angle (f32.sub (local.get $angle) (local.get $step)))
+          (br $backward)))))
+    (call $ellipsePointLine (local.get $end)))
+
+  ;; A line to the point at $angle on the oval in the arc globals.
+  (func $ellipsePointLine (param $angle f64) (result i32)
+    (local $px f64) (local $py f64) (local $u f64) (local $v f64)
+    (local.set $px (f64.mul (global.get $arcRx) (call $cos (local.get $angle))))
+    (local.set $py (f64.mul (global.get $arcRy) (call $sin (local.get $angle))))
+    (local.set $u (call $single (f64.add (global.get $arcCx)
+      (f64.sub (f64.mul (local.get $px) (global.get $arcRotCos)) (f64.mul (local.get $py) (global.get $arcRotSin))))))
+    (local.set $v (call $single (f64.add (global.get $arcCy)
+      (f64.add (f64.mul (local.get $px) (global.get $arcRotSin)) (f64.mul (local.get $py) (global.get $arcRotCos))))))
+    (call $userLine (local.get $u) (local.get $v)))
+
+  ;; ellipse(x, y, radiusX, radiusY, rotation, startAngle, endAngle,
+  ;; anticlockwise).
+  (func (export "ellipse") (param $x f64) (param $y f64) (param $rx f64) (param $ry f64) (param $rotation f64)
+    (param $start f64) (param $end f64) (param $ccw i32) (result i32)
+    (if (i32.eqz (i32.and
+          (call $allFinite (local.get $x) (local.get $y) (local.get $rx) (local.get $ry) (local.get $rotation) (local.get $start))
+          (call $finite (local.get $end))))
+      (then (return (i32.const 0))))
+    (if (f64.lt (local.get $rx) (f64.const 0))
+      (then (return (call $negativeRadius (global.get $PATH_NEGATIVE_RADIUS_X) (local.get $rx)))))
+    (if (f64.lt (local.get $ry) (f64.const 0))
+      (then (return (call $negativeRadius (global.get $PATH_NEGATIVE_RADIUS_Y) (local.get $ry)))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $x (call $single (local.get $x)))
+    (local.set $y (call $single (local.get $y)))
+    (local.set $rx (call $single (local.get $rx)))
+    (local.set $ry (call $single (local.get $ry)))
+    (local.set $rotation (call $single (local.get $rotation)))
+    (call $canonicalizeAngles (call $single (local.get $start)) (call $single (local.get $end)) (local.get $ccw))
+    (call $setOval (local.get $x) (local.get $y) (local.get $rx) (local.get $ry) (local.get $rotation))
+    (if (i32.or (i32.or (f64.eq (local.get $rx) (f64.const 0)) (f64.eq (local.get $ry) (f64.const 0)))
+          (f64.eq (global.get $canonicalStart) (global.get $canonicalEnd)))
+      (then
+        (return (call $degenerateEllipse (local.get $x) (local.get $y) (local.get $rx) (local.get $ry)
+          (global.get $canonicalStart) (global.get $canonicalEnd) (local.get $ccw)))))
+    (call $addEllipse (global.get $canonicalStart) (global.get $canonicalEnd)))
+
+  ;; The inverse of the building transform applied to a path-space point,
+  ;; into $arcX and $arcY.
+  (func $unmap (param $x f64) (param $y f64)
+    (local $determinant f64) (local $dx f64) (local $dy f64)
+    (local.set $determinant (f64.sub (f64.mul (global.get $ma) (global.get $md)) (f64.mul (global.get $mb) (global.get $mc))))
+    (local.set $dx (f64.sub (local.get $x) (global.get $me)))
+    (local.set $dy (f64.sub (local.get $y) (global.get $mf)))
+    (global.set $arcX (f64.div (f64.sub (f64.mul (global.get $md) (local.get $dx)) (f64.mul (global.get $mc) (local.get $dy)))
+      (local.get $determinant)))
+    (global.set $arcY (f64.div (f64.sub (f64.mul (global.get $ma) (local.get $dy)) (f64.mul (global.get $mb) (local.get $dx)))
+      (local.get $determinant))))
+
+  ;; arcTo(x1, y1, x2, y2, radius): Blink's checks, then SkPath::arcTo with
+  ;; tangent points.
+  (func (export "arc_to") (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64) (param $radius f64) (result i32)
+    (local $header i32) (local $sx f64) (local $sy f64) (local $bx f64) (local $by f64) (local $ax f64) (local $ay f64)
+    (local $length f64) (local $cosh f64) (local $sinh f64) (local $distance f64) (local $xx f64) (local $yy f64)
+    (local $weight f64)
+    (if (i32.eqz (call $allFinite (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2) (local.get $radius)
+          (f64.const 0)))
+      (then (return (i32.const 0))))
+    (if (f64.lt (local.get $radius) (f64.const 0))
+      (then (return (call $negativeRadius (global.get $PATH_NEGATIVE_RADIUS) (local.get $radius)))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $x1 (call $single (local.get $x1)))
+    (local.set $y1 (call $single (local.get $y1)))
+    (local.set $x2 (call $single (local.get $x2)))
+    (local.set $y2 (call $single (local.get $y2)))
+    (local.set $radius (call $single (local.get $radius)))
+    (if (i32.eqz (call $hasCurrentPoint))
+      (then
+        (return (call $pathMove (i32.const 0)
+          (call $mx (local.get $x1) (local.get $y1)) (call $my (local.get $x1) (local.get $y1))))))
+    (local.set $header (call $pathHeader (i32.const 0)))
+    (call $unmap (f64.load offset=16 (local.get $header)) (f64.load offset=24 (local.get $header)))
+    (local.set $sx (call $single (global.get $arcX)))
+    (local.set $sy (call $single (global.get $arcY)))
+    (if (i32.or (i32.or (i32.and (f64.eq (local.get $x1) (local.get $sx)) (f64.eq (local.get $y1) (local.get $sy)))
+          (i32.and (f64.eq (local.get $x1) (local.get $x2)) (f64.eq (local.get $y1) (local.get $y2))))
+          (f64.eq (local.get $radius) (f64.const 0)))
+      (then (return (call $userLine (local.get $x1) (local.get $y1)))))
+    (local.set $bx (f64.sub (local.get $x1) (local.get $sx)))
+    (local.set $by (f64.sub (local.get $y1) (local.get $sy)))
+    (local.set $length (f64.sqrt (f64.add (f64.mul (local.get $bx) (local.get $bx)) (f64.mul (local.get $by) (local.get $by)))))
+    (local.set $bx (f64.div (local.get $bx) (local.get $length)))
+    (local.set $by (f64.div (local.get $by) (local.get $length)))
+    (local.set $ax (f64.sub (local.get $x2) (local.get $x1)))
+    (local.set $ay (f64.sub (local.get $y2) (local.get $y1)))
+    (local.set $length (f64.sqrt (f64.add (f64.mul (local.get $ax) (local.get $ax)) (f64.mul (local.get $ay) (local.get $ay)))))
+    (local.set $ax (f64.div (local.get $ax) (local.get $length)))
+    (local.set $ay (f64.div (local.get $ay) (local.get $length)))
+    (local.set $cosh (f64.add (f64.mul (local.get $bx) (local.get $ax)) (f64.mul (local.get $by) (local.get $ay))))
+    (local.set $sinh (f64.sub (f64.mul (local.get $bx) (local.get $ay)) (f64.mul (local.get $by) (local.get $ax))))
+    (if (i32.or (i32.eqz (i32.and (i32.and (call $finite (local.get $bx)) (call $finite (local.get $by)))
+          (i32.and (call $finite (local.get $ax)) (call $finite (local.get $ay)))))
+          (f64.le (f64.abs (call $single (local.get $sinh))) (global.get $NEARLY_ZERO)))
+      (then (return (call $userLine (local.get $x1) (local.get $y1)))))
+    (local.set $distance (f64.abs (call $single (f64.div (f64.mul (local.get $radius) (f64.sub (f64.const 1) (local.get $cosh)))
+      (local.get $sinh)))))
+    (local.set $xx (call $single (f64.sub (local.get $x1) (f64.mul (local.get $distance) (local.get $bx)))))
+    (local.set $yy (call $single (f64.sub (local.get $y1) (f64.mul (local.get $distance) (local.get $by)))))
+    (if (i32.lt_s (call $userLine (local.get $xx) (local.get $yy)) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $weight (call $single (f64.sqrt (f64.add (f64.const 0.5) (f64.mul (local.get $cosh) (f64.const 0.5))))))
+    (local.set $ax (f64.add (local.get $x1) (f64.mul (local.get $ax) (local.get $distance))))
+    (local.set $ay (f64.add (local.get $y1) (f64.mul (local.get $ay) (local.get $distance))))
+    (call $pathConic (i32.const 0)
+      (call $mx (local.get $x1) (local.get $y1)) (call $my (local.get $x1) (local.get $y1))
+      (call $mx (local.get $ax) (local.get $ay)) (call $my (local.get $ax) (local.get $ay))
+      (local.get $weight)))
+
+  ;; A rounded-rectangle corner: a line to its first point, then a conic
+  ;; through the rectangle corner (cx, cy) to (x, y). A corner with a zero
+  ;; radius is the rectangle corner.
+  (func $roundCorner (param $x0 f64) (param $y0 f64) (param $cx f64) (param $cy f64) (param $x f64) (param $y f64)
+    (param $round i32) (result i32)
+    (if (i32.eqz (local.get $round))
+      (then (return (call $pathLine (i32.const 0) (call $mx (local.get $cx) (local.get $cy)) (call $my (local.get $cx) (local.get $cy))))))
+    (if (i32.lt_s (call $pathLine (i32.const 0) (call $mx (local.get $x0) (local.get $y0)) (call $my (local.get $x0) (local.get $y0)))
+          (i32.const 0))
+      (then (return (i32.const -1))))
+    (call $pathConic (i32.const 0)
+      (call $mx (local.get $cx) (local.get $cy)) (call $my (local.get $cx) (local.get $cy))
+      (call $mx (local.get $x) (local.get $y)) (call $my (local.get $x) (local.get $y))
+      (global.get $ROOT2_OVER_2)))
+
+  ;; The roundRect radii (HTML "roundRect" steps 2 to 5, Blink's checks):
+  ;; the import buffer holds $count entries of three f64, 1 for a
+  ;; DOMPointInit or 0 for a number, then x and y (y unused for a number).
+  ;; Writes the four corners, upper-left, upper-right, lower-right,
+  ;; lower-left, each x and y (f64), at OUTPUT and returns 1; returns 0
+  ;; when a radius is infinite or NaN (the call does nothing), or a
+  ;; PATH_ code.
+  (func $roundRectRadii (param $count i32) (result i32)
+    (local $source i32) (local $index i32) (local $point i32) (local $x f64) (local $y f64)
+    (if (i32.or (i32.lt_s (local.get $count) (i32.const 1)) (i32.gt_s (local.get $count) (i32.const 4)))
+      (then (return (global.get $PATH_RADII_COUNT))))
+    (local.set $source (call $arrayBase (global.get $IMPORT)))
+    (block $done (loop $radii
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $point (f64.ne (f64.load (local.get $source)) (f64.const 0)))
+      (local.set $x (call $single (f64.load offset=8 (local.get $source))))
+      (local.set $y (select (call $single (f64.load offset=16 (local.get $source))) (local.get $x) (local.get $point)))
+      (if (i32.eqz (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))) (then (return (i32.const 0))))
+      (if (local.get $point)
+        (then
+          (if (f64.lt (local.get $x) (f64.const 0))
+            (then (return (call $negativeRadius (global.get $PATH_NEGATIVE_RADIUS_X) (local.get $x)))))
+          (if (f64.lt (local.get $y) (f64.const 0))
+            (then (return (call $negativeRadius (global.get $PATH_NEGATIVE_RADIUS_Y) (local.get $y))))))
+        (else
+          (if (f64.lt (local.get $x) (f64.const 0))
+            (then (return (call $negativeRadius (global.get $PATH_NEGATIVE_RADIUS) (local.get $x)))))))
+      (f64.store (i32.add (global.get $OUTPUT) (i32.shl (local.get $index) (i32.const 4))) (local.get $x))
+      (f64.store offset=8 (i32.add (global.get $OUTPUT) (i32.shl (local.get $index) (i32.const 4))) (local.get $y))
+      (local.set $source (i32.add (local.get $source) (i32.const 24)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $radii)))
+    ;; One radius for every corner; two for the diagonals; three with the
+    ;; upper-right radius for the lower-left corner.
+    (if (i32.eq (local.get $count) (i32.const 1))
+      (then (memory.copy (i32.add (global.get $OUTPUT) (i32.const 16)) (global.get $OUTPUT) (i32.const 16))))
+    (if (i32.le_u (local.get $count) (i32.const 2))
+      (then (memory.copy (i32.add (global.get $OUTPUT) (i32.const 32)) (global.get $OUTPUT) (i32.const 32))))
+    (if (i32.eq (local.get $count) (i32.const 3))
+      (then (memory.copy (i32.add (global.get $OUTPUT) (i32.const 48)) (i32.add (global.get $OUTPUT) (i32.const 16)) (i32.const 16))))
+    (i32.const 1))
+
+  ;; roundRect(x, y, w, h, radii): the radii as $roundRectRadii reads them
+  ;; ($count entries in the import buffer), then steps 6 to 13 with
+  ;; Blink's direction: a flip reverses the direction of the contour.
+  (func (export "round_rect") (param $x f64) (param $y f64) (param $w f64) (param $h f64) (param $count i32) (result i32)
+    (local $ulx f64) (local $uly f64) (local $urx f64) (local $ury f64)
+    (local $lrx f64) (local $lry f64) (local $llx f64) (local $lly f64)
+    (local $swap f64) (local $clockwise i32) (local $scale f64) (local $sum f64)
+    (local $right f64) (local $bottom f64) (local $radii i32)
+    (local.set $radii (call $roundRectRadii (local.get $count)))
+    (if (i32.ne (local.get $radii) (i32.const 1)) (then (return (local.get $radii))))
+    (if (i32.eqz (i32.and (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))
+          (i32.and (call $finite (local.get $w)) (call $finite (local.get $h)))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $buildAllowed)) (then (return (i32.const 0))))
+    (local.set $x (call $single (local.get $x)))
+    (local.set $y (call $single (local.get $y)))
+    (local.set $w (call $single (local.get $w)))
+    (local.set $h (call $single (local.get $h)))
+    (local.set $ulx (f64.load offset=0 (global.get $OUTPUT)))
+    (local.set $uly (f64.load offset=8 (global.get $OUTPUT)))
+    (local.set $urx (f64.load offset=16 (global.get $OUTPUT)))
+    (local.set $ury (f64.load offset=24 (global.get $OUTPUT)))
+    (local.set $lrx (f64.load offset=32 (global.get $OUTPUT)))
+    (local.set $lry (f64.load offset=40 (global.get $OUTPUT)))
+    (local.set $llx (f64.load offset=48 (global.get $OUTPUT)))
+    (local.set $lly (f64.load offset=56 (global.get $OUTPUT)))
+    (local.set $clockwise (i32.const 1))
+    (if (f64.lt (local.get $w) (f64.const 0))
+      (then
+        (local.set $clockwise (i32.const 0))
+        (local.set $x (call $single (f64.add (local.get $x) (local.get $w))))
+        (local.set $w (f64.neg (local.get $w)))
+        (local.set $swap (local.get $ulx)) (local.set $ulx (local.get $urx)) (local.set $urx (local.get $swap))
+        (local.set $swap (local.get $uly)) (local.set $uly (local.get $ury)) (local.set $ury (local.get $swap))
+        (local.set $swap (local.get $lrx)) (local.set $lrx (local.get $llx)) (local.set $llx (local.get $swap))
+        (local.set $swap (local.get $lry)) (local.set $lry (local.get $lly)) (local.set $lly (local.get $swap))))
+    (if (f64.lt (local.get $h) (f64.const 0))
+      (then
+        (local.set $clockwise (i32.eqz (local.get $clockwise)))
+        (local.set $y (call $single (f64.add (local.get $y) (local.get $h))))
+        (local.set $h (f64.neg (local.get $h)))
+        (local.set $swap (local.get $ulx)) (local.set $ulx (local.get $llx)) (local.set $llx (local.get $swap))
+        (local.set $swap (local.get $uly)) (local.set $uly (local.get $lly)) (local.set $lly (local.get $swap))
+        (local.set $swap (local.get $urx)) (local.set $urx (local.get $lrx)) (local.set $lrx (local.get $swap))
+        (local.set $swap (local.get $ury)) (local.set $ury (local.get $lry)) (local.set $lry (local.get $swap))))
+    ;; Step 10: scale the radii down so that adjacent radii fit.
+    (local.set $scale (f64.const 1))
+    (local.set $sum (f64.add (local.get $ulx) (local.get $urx)))
+    (if (f64.gt (local.get $sum) (f64.const 0)) (then (local.set $scale (f64.min (local.get $scale) (f64.div (local.get $w) (local.get $sum))))))
+    (local.set $sum (f64.add (local.get $ury) (local.get $lry)))
+    (if (f64.gt (local.get $sum) (f64.const 0)) (then (local.set $scale (f64.min (local.get $scale) (f64.div (local.get $h) (local.get $sum))))))
+    (local.set $sum (f64.add (local.get $lrx) (local.get $llx)))
+    (if (f64.gt (local.get $sum) (f64.const 0)) (then (local.set $scale (f64.min (local.get $scale) (f64.div (local.get $w) (local.get $sum))))))
+    (local.set $sum (f64.add (local.get $lly) (local.get $uly)))
+    (if (f64.gt (local.get $sum) (f64.const 0)) (then (local.set $scale (f64.min (local.get $scale) (f64.div (local.get $h) (local.get $sum))))))
+    (if (f64.lt (local.get $scale) (f64.const 1))
+      (then
+        (local.set $ulx (call $single (f64.mul (local.get $ulx) (local.get $scale))))
+        (local.set $uly (call $single (f64.mul (local.get $uly) (local.get $scale))))
+        (local.set $urx (call $single (f64.mul (local.get $urx) (local.get $scale))))
+        (local.set $ury (call $single (f64.mul (local.get $ury) (local.get $scale))))
+        (local.set $lrx (call $single (f64.mul (local.get $lrx) (local.get $scale))))
+        (local.set $lry (call $single (f64.mul (local.get $lry) (local.get $scale))))
+        (local.set $llx (call $single (f64.mul (local.get $llx) (local.get $scale))))
+        (local.set $lly (call $single (f64.mul (local.get $lly) (local.get $scale))))))
+    ;; SkRRect: a corner with one zero radius has no curve.
+    (if (i32.or (f64.eq (local.get $ulx) (f64.const 0)) (f64.eq (local.get $uly) (f64.const 0)))
+      (then (local.set $ulx (f64.const 0)) (local.set $uly (f64.const 0))))
+    (if (i32.or (f64.eq (local.get $urx) (f64.const 0)) (f64.eq (local.get $ury) (f64.const 0)))
+      (then (local.set $urx (f64.const 0)) (local.set $ury (f64.const 0))))
+    (if (i32.or (f64.eq (local.get $lrx) (f64.const 0)) (f64.eq (local.get $lry) (f64.const 0)))
+      (then (local.set $lrx (f64.const 0)) (local.set $lry (f64.const 0))))
+    (if (i32.or (f64.eq (local.get $llx) (f64.const 0)) (f64.eq (local.get $lly) (f64.const 0)))
+      (then (local.set $llx (f64.const 0)) (local.set $lly (f64.const 0))))
+    (local.set $right (call $single (f64.add (local.get $x) (local.get $w))))
+    (local.set $bottom (call $single (f64.add (local.get $y) (local.get $h))))
+    (if (i32.eqz (i32.or (i32.or (f64.ne (local.get $ulx) (f64.const 0)) (f64.ne (local.get $urx) (f64.const 0)))
+          (i32.or (f64.ne (local.get $lrx) (f64.const 0)) (f64.ne (local.get $llx) (f64.const 0)))))
+      (then
+        (if (i32.lt_s (call $addRect (local.get $x) (local.get $y) (local.get $right) (local.get $bottom)) (i32.const 0))
+          (then (return (i32.const -1))))
+        (return (call $pathMove (i32.const 0) (call $mx (local.get $x) (local.get $y)) (call $my (local.get $x) (local.get $y))))))
+    (if (i32.lt_s (call $pathMove (i32.const 0)
+          (call $mx (f64.add (local.get $x) (local.get $ulx)) (local.get $y))
+          (call $my (f64.add (local.get $x) (local.get $ulx)) (local.get $y))) (i32.const 0))
+      (then (return (i32.const -1))))
+    (if (local.get $clockwise)
+      (then
+        (if (i32.lt_s (call $roundCorner (f64.sub (local.get $right) (local.get $urx)) (local.get $y)
+              (local.get $right) (local.get $y) (local.get $right) (f64.add (local.get $y) (local.get $ury))
+              (f64.ne (local.get $urx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1))))
+        (if (i32.lt_s (call $roundCorner (local.get $right) (f64.sub (local.get $bottom) (local.get $lry))
+              (local.get $right) (local.get $bottom) (f64.sub (local.get $right) (local.get $lrx)) (local.get $bottom)
+              (f64.ne (local.get $lrx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1))))
+        (if (i32.lt_s (call $roundCorner (f64.add (local.get $x) (local.get $llx)) (local.get $bottom)
+              (local.get $x) (local.get $bottom) (local.get $x) (f64.sub (local.get $bottom) (local.get $lly))
+              (f64.ne (local.get $llx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1))))
+        (if (i32.lt_s (call $roundCorner (local.get $x) (f64.add (local.get $y) (local.get $uly))
+              (local.get $x) (local.get $y) (f64.add (local.get $x) (local.get $ulx)) (local.get $y)
+              (f64.ne (local.get $ulx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1)))))
+      (else
+        (if (i32.lt_s (call $roundCorner (f64.add (local.get $x) (local.get $ulx)) (local.get $y)
+              (local.get $x) (local.get $y) (local.get $x) (f64.add (local.get $y) (local.get $uly))
+              (f64.ne (local.get $ulx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1))))
+        (if (i32.lt_s (call $roundCorner (local.get $x) (f64.sub (local.get $bottom) (local.get $lly))
+              (local.get $x) (local.get $bottom) (f64.add (local.get $x) (local.get $llx)) (local.get $bottom)
+              (f64.ne (local.get $llx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1))))
+        (if (i32.lt_s (call $roundCorner (f64.sub (local.get $right) (local.get $lrx)) (local.get $bottom)
+              (local.get $right) (local.get $bottom) (local.get $right) (f64.sub (local.get $bottom) (local.get $lry))
+              (f64.ne (local.get $lrx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1))))
+        (if (i32.lt_s (call $roundCorner (local.get $right) (f64.add (local.get $y) (local.get $ury))
+              (local.get $right) (local.get $y) (f64.sub (local.get $right) (local.get $urx)) (local.get $y)
+              (f64.ne (local.get $urx) (f64.const 0))) (i32.const 0))
+          (then (return (i32.const -1))))))
+    (if (i32.lt_s (call $pathClose (i32.const 0)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $pathMove (i32.const 0) (call $mx (local.get $x) (local.get $y)) (call $my (local.get $x) (local.get $y))))
+
+  ;; ------------------------------------------------- Path2D transport
+
+  (func (export "path_header_pointer") (param $slot i32) (result i32) (call $pathHeader (local.get $slot)))
+  (func (export "path_data_pointer") (param $slot i32) (result i32) (i32.load (call $pathHeader (local.get $slot))))
+  (func (export "path_data_count") (param $slot i32) (result i32) (call $pathCount (local.get $slot)))
+  (func (export "path_header_size") (result i32) (global.get $PATH_HEADER_SIZE))
+
+  ;; Room for $length bytes that the facade writes before path_load or
+  ;; parse_svg_path. Returns the address, or 0.
+  (func (export "import_buffer") (param $length i32) (result i32)
+    (call $arraySetCount (global.get $IMPORT) (i32.const 0))
+    (call $reserve (global.get $IMPORT) (i32.const 1) (local.get $length)))
+
+  ;; Loads a path (header and stream, $length bytes) from the import
+  ;; buffer into $slot.
+  (func (export "path_load") (param $slot i32) (param $length i32) (result i32)
+    (local $header i32) (local $source i32) (local $count i32) (local $pointer i32)
+    (local.set $header (call $pathHeader (local.get $slot)))
+    (call $flatteningStale (local.get $slot))
+    (local.set $source (call $arrayBase (global.get $IMPORT)))
+    (local.set $count (i32.shr_u (i32.sub (local.get $length) (global.get $PATH_HEADER_SIZE)) (i32.const 3)))
+    (i32.store offset=8 (local.get $header) (i32.const 0))
+    (if (local.get $count)
+      (then
+        (local.set $pointer (call $reserve (local.get $header) (i32.const 8) (local.get $count)))
+        (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+        (local.set $source (call $arrayBase (global.get $IMPORT)))
+        (memory.copy (local.get $pointer) (i32.add (local.get $source) (global.get $PATH_HEADER_SIZE))
+          (i32.shl (local.get $count) (i32.const 3)))))
+    (memory.copy (i32.add (local.get $header) (i32.const 12)) (i32.add (local.get $source) (i32.const 12))
+      (i32.sub (global.get $PATH_HEADER_SIZE) (i32.const 12)))
+    (i32.const 1))
+
+  ;; Path2D.addPath: appends slot 1 to slot 0, mapped by the matrix
+  ;; (SkPath::addPath, append mode).
+  (func (export "path_add_path") (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (result i32)
+    (local $index i32) (local $count i32) (local $verb i32) (local $result i32)
+    (if (i32.eqz (call $allFinite (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $e) (local.get $f)))
+      (then (return (i32.const 0))))
+    (global.set $ma (local.get $a)) (global.set $mb (local.get $b))
+    (global.set $mc (local.get $c)) (global.set $md (local.get $d))
+    (global.set $me (local.get $e)) (global.set $mf (local.get $f))
+    (local.set $count (call $pathCount (i32.const 1)))
+    (local.set $result (i32.const 1))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $verb (call $pathVerb (i32.const 1) (local.get $index)))
+      (if (i32.eqz (local.get $verb))
+        (then (local.set $result (call $pathMove (i32.const 0) (call $mapSlotX (local.get $index) (i32.const 1))
+          (call $mapSlotY (local.get $index) (i32.const 1))))))
+      (if (i32.eq (local.get $verb) (i32.const 1))
+        (then (local.set $result (call $pathLine (i32.const 0) (call $mapSlotX (local.get $index) (i32.const 1))
+          (call $mapSlotY (local.get $index) (i32.const 1))))))
+      (if (i32.eq (local.get $verb) (i32.const 2))
+        (then (local.set $result (call $pathQuad (i32.const 0)
+          (call $mapSlotX (local.get $index) (i32.const 1)) (call $mapSlotY (local.get $index) (i32.const 1))
+          (call $mapSlotX (local.get $index) (i32.const 3)) (call $mapSlotY (local.get $index) (i32.const 3))))))
+      (if (i32.eq (local.get $verb) (i32.const 3))
+        (then (local.set $result (call $pathConic (i32.const 0)
+          (call $mapSlotX (local.get $index) (i32.const 1)) (call $mapSlotY (local.get $index) (i32.const 1))
+          (call $mapSlotX (local.get $index) (i32.const 3)) (call $mapSlotY (local.get $index) (i32.const 3))
+          (call $pathValue (i32.const 1) (i32.add (local.get $index) (i32.const 5)))))))
+      (if (i32.eq (local.get $verb) (i32.const 4))
+        (then (local.set $result (call $pathCubic (i32.const 0)
+          (call $mapSlotX (local.get $index) (i32.const 1)) (call $mapSlotY (local.get $index) (i32.const 1))
+          (call $mapSlotX (local.get $index) (i32.const 3)) (call $mapSlotY (local.get $index) (i32.const 3))
+          (call $mapSlotX (local.get $index) (i32.const 5)) (call $mapSlotY (local.get $index) (i32.const 5))))))
+      (if (i32.eq (local.get $verb) (i32.const 5))
+        (then (local.set $result (call $pathClose (i32.const 0)))))
+      (if (i32.lt_s (local.get $result) (i32.const 0)) (then (return (i32.const -1))))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $each)))
+    (i32.const 1))
+
+  ;; The point at stream offset $index + $offset of slot 1, mapped.
+  (func $mapSlotX (param $index i32) (param $offset i32) (result f64)
+    (local $x f64) (local $y f64)
+    (local.set $x (call $pathValue (i32.const 1) (i32.add (local.get $index) (local.get $offset))))
+    (local.set $y (call $pathValue (i32.const 1) (i32.add (i32.add (local.get $index) (local.get $offset)) (i32.const 1))))
+    (call $mx (local.get $x) (local.get $y)))
+  (func $mapSlotY (param $index i32) (param $offset i32) (result f64)
+    (local $x f64) (local $y f64)
+    (local.set $x (call $pathValue (i32.const 1) (i32.add (local.get $index) (local.get $offset))))
+    (local.set $y (call $pathValue (i32.const 1) (i32.add (i32.add (local.get $index) (local.get $offset)) (i32.const 1))))
+    (call $my (local.get $x) (local.get $y)))
+
+  ;; -------------------------------------------------------- flattening
+  ;;
+  ;; A fill, a clip or a hit test of a path winds polylines: POLY_POINTS
+  ;; holds x, y (f64); POLY_CONTOURS holds the first point and the point
+  ;; count of each contour. Points are mapped by the target transform ($ta
+  ;; to $tf). The number of segments of a curve follows Wang's formula with
+  ;; Graphite's precision of four segments per pixel of deviation, on the
+  ;; curve mapped to device space by the device transform ($da to $df).
+  ;; $flatten also gives the device bounds of every point, control points
+  ;; included, as SkPath::getBounds does.
+  ;;
+  ;; The flattening stays with its path slot until the path changes, so a
+  ;; hit test after a draw (or a draw after a hit test) does not flatten
+  ;; again. Flattening record (FLATTENING_SIZE bytes at FLATTENINGS + slot
+  ;; * FLATTENING_SIZE): 0 the POLY_POINTS array header, 16 the
+  ;; POLY_CONTOURS array header, 32 valid (i32), 40 to 87 the transform a
+  ;; to f that mapped it (the fill space: target and device are the same
+  ;; transform), 88 to 119 the device bounds left, top, right, bottom.
+  ;; Every change to the slot's stream marks the record stale.
+
+  (global $FLATTENINGS i32 (i32.const 0x1C80))
+  (global $FLATTENING_SIZE i32 (i32.const 128))
+  ;; The array headers of the flattening in use.
+  (global $POLY_POINTS (mut i32) (i32.const 0x1C80))
+  (global $POLY_CONTOURS (mut i32) (i32.const 0x1C90))
+  (global $ta (mut f64) (f64.const 1)) (global $tb (mut f64) (f64.const 0))
+  (global $tc (mut f64) (f64.const 0)) (global $td (mut f64) (f64.const 1))
+  (global $te (mut f64) (f64.const 0)) (global $tf (mut f64) (f64.const 0))
+  (global $da (mut f64) (f64.const 1)) (global $db (mut f64) (f64.const 0))
+  (global $dc (mut f64) (f64.const 0)) (global $dd (mut f64) (f64.const 1))
+  (global $de (mut f64) (f64.const 0)) (global $df (mut f64) (f64.const 0))
+  (global $boundLeft (mut f64) (f64.const 0)) (global $boundTop (mut f64) (f64.const 0))
+  (global $boundRight (mut f64) (f64.const 0)) (global $boundBottom (mut f64) (f64.const 0))
+  (global $contourStart (mut i32) (i32.const 0))
+  (global $POLY_POINT_SIZE i32 (i32.const 16))
+  (global $CONTOUR_SIZE i32 (i32.const 8))
+
+  (func $flattening (param $slot i32) (result i32)
+    (i32.add (global.get $FLATTENINGS) (i32.mul (local.get $slot) (global.get $FLATTENING_SIZE))))
+
+  (func $flatteningStale (param $slot i32)
+    (i32.store offset=32 (call $flattening (local.get $slot)) (i32.const 0)))
+
+  ;; Flattens path $slot in fill space (canvas-2d-draw.watpart,
+  ;; $setFillSpace) into its flattening record, unless the record already
+  ;; holds this path under this transform, and makes it the flattening in
+  ;; use. Returns 1 or -1 when memory cannot grow.
+  (func $flattenFill (param $slot i32) (result i32)
+    (local $record i32)
+    (call $setFillSpace (local.get $slot))
+    (local.set $record (call $flattening (local.get $slot)))
+    (global.set $POLY_POINTS (local.get $record))
+    (global.set $POLY_CONTOURS (i32.add (local.get $record) (i32.const 16)))
+    (if (i32.and (i32.load offset=32 (local.get $record))
+          (i32.and
+            (i32.and (i32.and (f64.eq (f64.load offset=40 (local.get $record)) (global.get $ta))
+                (f64.eq (f64.load offset=48 (local.get $record)) (global.get $tb)))
+              (i32.and (f64.eq (f64.load offset=56 (local.get $record)) (global.get $tc))
+                (f64.eq (f64.load offset=64 (local.get $record)) (global.get $td))))
+            (i32.and (f64.eq (f64.load offset=72 (local.get $record)) (global.get $te))
+              (f64.eq (f64.load offset=80 (local.get $record)) (global.get $tf)))))
+      (then
+        (global.set $boundLeft (f64.load offset=88 (local.get $record)))
+        (global.set $boundTop (f64.load offset=96 (local.get $record)))
+        (global.set $boundRight (f64.load offset=104 (local.get $record)))
+        (global.set $boundBottom (f64.load offset=112 (local.get $record)))
+        (return (i32.const 1))))
+    (i32.store offset=32 (local.get $record) (i32.const 0))
+    (if (i32.lt_s (call $flatten (local.get $slot)) (i32.const 0)) (then (return (i32.const -1))))
+    (f64.store offset=40 (local.get $record) (global.get $ta))
+    (f64.store offset=48 (local.get $record) (global.get $tb))
+    (f64.store offset=56 (local.get $record) (global.get $tc))
+    (f64.store offset=64 (local.get $record) (global.get $td))
+    (f64.store offset=72 (local.get $record) (global.get $te))
+    (f64.store offset=80 (local.get $record) (global.get $tf))
+    (f64.store offset=88 (local.get $record) (global.get $boundLeft))
+    (f64.store offset=96 (local.get $record) (global.get $boundTop))
+    (f64.store offset=104 (local.get $record) (global.get $boundRight))
+    (f64.store offset=112 (local.get $record) (global.get $boundBottom))
+    (i32.store offset=32 (local.get $record) (i32.const 1))
+    (i32.const 1))
+
+  (func $targetX (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (global.get $ta) (local.get $x)) (f64.mul (global.get $tc) (local.get $y))) (global.get $te)))
+  (func $targetY (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (global.get $tb) (local.get $x)) (f64.mul (global.get $td) (local.get $y))) (global.get $tf)))
+  (func $deviceX (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (global.get $da) (local.get $x)) (f64.mul (global.get $dc) (local.get $y))) (global.get $de)))
+  (func $deviceY (param $x f64) (param $y f64) (result f64)
+    (f64.add (f64.add (f64.mul (global.get $db) (local.get $x)) (f64.mul (global.get $dd) (local.get $y))) (global.get $df)))
+
+  (func $setTarget (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (global.set $ta (local.get $a)) (global.set $tb (local.get $b)) (global.set $tc (local.get $c))
+    (global.set $td (local.get $d)) (global.set $te (local.get $e)) (global.set $tf (local.get $f)))
+  (func $setDevice (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (global.set $da (local.get $a)) (global.set $db (local.get $b)) (global.set $dc (local.get $c))
+    (global.set $dd (local.get $d)) (global.set $de (local.get $e)) (global.set $df (local.get $f)))
+
+  (func $bound (param $x f64) (param $y f64)
+    (local $px f64) (local $py f64)
+    (local.set $px (call $deviceX (local.get $x) (local.get $y)))
+    (local.set $py (call $deviceY (local.get $x) (local.get $y)))
+    (global.set $boundLeft (f64.min (global.get $boundLeft) (local.get $px)))
+    (global.set $boundTop (f64.min (global.get $boundTop) (local.get $py)))
+    (global.set $boundRight (f64.max (global.get $boundRight) (local.get $px)))
+    (global.set $boundBottom (f64.max (global.get $boundBottom) (local.get $py))))
+
+  ;; Appends a path-space point mapped by the target transform.
+  (func $polyPoint (param $x f64) (param $y f64) (result i32)
+    (local $pointer i32)
+    (local.set $pointer (call $reserve (global.get $POLY_POINTS) (global.get $POLY_POINT_SIZE) (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f64.store offset=0 (local.get $pointer) (call $targetX (local.get $x) (local.get $y)))
+    (f64.store offset=8 (local.get $pointer) (call $targetY (local.get $x) (local.get $y)))
+    (i32.const 1))
+
+  ;; Ends the contour that began at $contourStart.
+  (func $endContour (result i32)
+    (local $count i32) (local $pointer i32)
+    (local.set $count (i32.sub (call $arrayCount (global.get $POLY_POINTS)) (global.get $contourStart)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 1))))
+    (local.set $pointer (call $reserve (global.get $POLY_CONTOURS) (global.get $CONTOUR_SIZE) (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (i32.store offset=0 (local.get $pointer) (global.get $contourStart))
+    (i32.store offset=4 (local.get $pointer) (local.get $count))
+    (global.set $contourStart (call $arrayCount (global.get $POLY_POINTS)))
+    (i32.const 1))
+
+  ;; Wang's formula segment counts (Skia's wangs_formula, precision 4).
+  (func $quadSegments (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (result i32)
+    (local $vx f64) (local $vy f64)
+    (local.set $vx (f64.add (f64.sub (local.get $x0) (f64.mul (f64.const 2) (local.get $x1))) (local.get $x2)))
+    (local.set $vy (f64.add (f64.sub (local.get $y0) (f64.mul (f64.const 2) (local.get $y1))) (local.get $y2)))
+    (call $segmentCount (f64.sqrt (f64.sqrt (f64.add (f64.mul (local.get $vx) (local.get $vx)) (f64.mul (local.get $vy) (local.get $vy)))))))
+
+  (func $cubicSegments (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (param $x3 f64) (param $y3 f64) (result i32)
+    (local $ax f64) (local $ay f64) (local $bx f64) (local $by f64) (local $m f64)
+    (local.set $ax (f64.add (f64.sub (local.get $x0) (f64.mul (f64.const 2) (local.get $x1))) (local.get $x2)))
+    (local.set $ay (f64.add (f64.sub (local.get $y0) (f64.mul (f64.const 2) (local.get $y1))) (local.get $y2)))
+    (local.set $bx (f64.add (f64.sub (local.get $x1) (f64.mul (f64.const 2) (local.get $x2))) (local.get $x3)))
+    (local.set $by (f64.add (f64.sub (local.get $y1) (f64.mul (f64.const 2) (local.get $y2))) (local.get $y3)))
+    (local.set $m (f64.max (f64.add (f64.mul (local.get $ax) (local.get $ax)) (f64.mul (local.get $ay) (local.get $ay)))
+      (f64.add (f64.mul (local.get $bx) (local.get $bx)) (f64.mul (local.get $by) (local.get $by)))))
+    (call $segmentCount (f64.sqrt (f64.mul (f64.const 3) (f64.sqrt (local.get $m))))))
+
+  (func $conicSegments (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (param $w f64) (result i32)
+    (local $cx f64) (local $cy f64) (local $maxLength f64) (local $dpx f64) (local $dpy f64) (local $dw f64)
+    (local $rpMinus1 f64) (local $numerator f64) (local $denominator f64)
+    (local.set $cx (f64.mul (f64.const 0.5) (f64.add (f64.min (f64.min (local.get $x0) (local.get $x1)) (local.get $x2))
+      (f64.max (f64.max (local.get $x0) (local.get $x1)) (local.get $x2)))))
+    (local.set $cy (f64.mul (f64.const 0.5) (f64.add (f64.min (f64.min (local.get $y0) (local.get $y1)) (local.get $y2))
+      (f64.max (f64.max (local.get $y0) (local.get $y1)) (local.get $y2)))))
+    (local.set $x0 (f64.sub (local.get $x0) (local.get $cx))) (local.set $y0 (f64.sub (local.get $y0) (local.get $cy)))
+    (local.set $x1 (f64.sub (local.get $x1) (local.get $cx))) (local.set $y1 (f64.sub (local.get $y1) (local.get $cy)))
+    (local.set $x2 (f64.sub (local.get $x2) (local.get $cx))) (local.set $y2 (f64.sub (local.get $y2) (local.get $cy)))
+    (local.set $maxLength (f64.sqrt (f64.max (f64.max
+      (f64.add (f64.mul (local.get $x0) (local.get $x0)) (f64.mul (local.get $y0) (local.get $y0)))
+      (f64.add (f64.mul (local.get $x1) (local.get $x1)) (f64.mul (local.get $y1) (local.get $y1))))
+      (f64.add (f64.mul (local.get $x2) (local.get $x2)) (f64.mul (local.get $y2) (local.get $y2))))))
+    (local.set $dpx (f64.add (f64.add (f64.mul (f64.mul (f64.const -2) (local.get $w)) (local.get $x1)) (local.get $x0)) (local.get $x2)))
+    (local.set $dpy (f64.add (f64.add (f64.mul (f64.mul (f64.const -2) (local.get $w)) (local.get $y1)) (local.get $y0)) (local.get $y2)))
+    (local.set $dw (f64.abs (f64.add (f64.mul (f64.const -2) (local.get $w)) (f64.const 2))))
+    (local.set $rpMinus1 (f64.max (f64.const 0) (f64.sub (f64.mul (local.get $maxLength) (f64.const 4)) (f64.const 1))))
+    (local.set $numerator (f64.add
+      (f64.mul (f64.sqrt (f64.add (f64.mul (local.get $dpx) (local.get $dpx)) (f64.mul (local.get $dpy) (local.get $dpy)))) (f64.const 4))
+      (f64.mul (local.get $rpMinus1) (local.get $dw))))
+    (local.set $denominator (f64.mul (f64.const 4) (f64.min (local.get $w) (f64.const 1))))
+    (call $segmentCount (f64.sqrt (f64.div (local.get $numerator) (local.get $denominator)))))
+
+  ;; Fills tessellate middle-out (Graphite's fixed-count curves): the
+  ;; segment count is the next power of two.
+  (func $segmentCount (param $value f64) (result i32)
+    (local $n i32)
+    (if (i32.eqz (f64.ge (local.get $value) (f64.const 1))) (then (return (i32.const 1))))
+    (if (f64.gt (local.get $value) (f64.const 1024)) (then (return (i32.const 1024))))
+    (local.set $n (i32.trunc_f64_u (f64.ceil (local.get $value))))
+    (i32.shl (i32.const 1) (i32.sub (i32.const 32) (i32.clz (i32.sub (local.get $n) (i32.const 1))))))
+
+  ;; Flattens path $slot into the flattening in use. Returns 1 or -1 when
+  ;; memory cannot grow.
+  (func $flatten (param $slot i32) (result i32)
+    (local $index i32) (local $count i32) (local $verb i32) (local $base i32) (local $at i32)
+    (local $x0 f64) (local $y0 f64) (local $x1 f64) (local $y1 f64) (local $x2 f64) (local $y2 f64)
+    (local $x3 f64) (local $y3 f64) (local $w f64) (local $n i32) (local $i i32) (local $t f64) (local $u f64)
+    (local $px f64) (local $py f64) (local $pw f64) (local $startX f64) (local $startY f64)
+    (call $arraySetCount (global.get $POLY_POINTS) (i32.const 0))
+    (call $arraySetCount (global.get $POLY_CONTOURS) (i32.const 0))
+    (global.set $contourStart (i32.const 0))
+    (global.set $boundLeft (f64.const inf)) (global.set $boundTop (f64.const inf))
+    (global.set $boundRight (f64.const -inf)) (global.set $boundBottom (f64.const -inf))
+    (local.set $count (call $pathCount (local.get $slot)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $base (i32.load (call $pathHeader (local.get $slot))))
+      (local.set $at (i32.add (local.get $base) (i32.shl (local.get $index) (i32.const 3))))
+      (local.set $verb (i32.trunc_f64_u (f64.load (local.get $at))))
+      (if (i32.eqz (local.get $verb))
+        (then
+          (if (i32.lt_s (call $endContour) (i32.const 0)) (then (return (i32.const -1))))
+          (local.set $x0 (f64.load offset=8 (local.get $at)))
+          (local.set $y0 (f64.load offset=16 (local.get $at)))
+          (local.set $startX (local.get $x0))
+          (local.set $startY (local.get $y0))
+          (call $bound (local.get $x0) (local.get $y0))
+          (if (i32.lt_s (call $polyPoint (local.get $x0) (local.get $y0)) (i32.const 0))
+            (then (return (i32.const -1))))))
+      (if (i32.eq (local.get $verb) (i32.const 1))
+        (then
+          (local.set $x0 (f64.load offset=8 (local.get $at)))
+          (local.set $y0 (f64.load offset=16 (local.get $at)))
+          (call $bound (local.get $x0) (local.get $y0))
+          (if (i32.lt_s (call $polyPoint (local.get $x0) (local.get $y0)) (i32.const 0))
+            (then (return (i32.const -1))))
+          (local.set $startX (local.get $x0))
+          (local.set $startY (local.get $y0))))
+      (if (i32.and (i32.ge_u (local.get $verb) (i32.const 2)) (i32.le_u (local.get $verb) (i32.const 4)))
+        (then
+          ;; The current point is the curve's first point.
+          (local.set $x0 (local.get $startX))
+          (local.set $y0 (local.get $startY))
+          (local.set $x1 (f64.load offset=8 (local.get $at)))
+          (local.set $y1 (f64.load offset=16 (local.get $at)))
+          (local.set $x2 (f64.load offset=24 (local.get $at)))
+          (local.set $y2 (f64.load offset=32 (local.get $at)))
+          (call $bound (local.get $x1) (local.get $y1))
+          (call $bound (local.get $x2) (local.get $y2))
+          (if (i32.eq (local.get $verb) (i32.const 2))
+            (then
+              (local.set $n (call $quadSegments
+                (call $deviceX (local.get $x0) (local.get $y0)) (call $deviceY (local.get $x0) (local.get $y0))
+                (call $deviceX (local.get $x1) (local.get $y1)) (call $deviceY (local.get $x1) (local.get $y1))
+                (call $deviceX (local.get $x2) (local.get $y2)) (call $deviceY (local.get $x2) (local.get $y2))))))
+          (if (i32.eq (local.get $verb) (i32.const 3))
+            (then
+              (local.set $w (f64.load offset=40 (local.get $at)))
+              (local.set $n (call $conicSegments
+                (call $deviceX (local.get $x0) (local.get $y0)) (call $deviceY (local.get $x0) (local.get $y0))
+                (call $deviceX (local.get $x1) (local.get $y1)) (call $deviceY (local.get $x1) (local.get $y1))
+                (call $deviceX (local.get $x2) (local.get $y2)) (call $deviceY (local.get $x2) (local.get $y2))
+                (local.get $w)))))
+          (if (i32.eq (local.get $verb) (i32.const 4))
+            (then
+              (local.set $x3 (f64.load offset=40 (local.get $at)))
+              (local.set $y3 (f64.load offset=48 (local.get $at)))
+              (call $bound (local.get $x3) (local.get $y3))
+              (local.set $n (call $cubicSegments
+                (call $deviceX (local.get $x0) (local.get $y0)) (call $deviceY (local.get $x0) (local.get $y0))
+                (call $deviceX (local.get $x1) (local.get $y1)) (call $deviceY (local.get $x1) (local.get $y1))
+                (call $deviceX (local.get $x2) (local.get $y2)) (call $deviceY (local.get $x2) (local.get $y2))
+                (call $deviceX (local.get $x3) (local.get $y3)) (call $deviceY (local.get $x3) (local.get $y3))))))
+          (local.set $i (i32.const 1))
+          (block $points (loop $point
+            (br_if $points (i32.gt_u (local.get $i) (local.get $n)))
+            (local.set $t (f64.div (f64.convert_i32_u (local.get $i)) (f64.convert_i32_u (local.get $n))))
+            (local.set $u (f64.sub (f64.const 1) (local.get $t)))
+            (if (i32.eq (local.get $i) (local.get $n))
+              (then
+                (if (i32.eq (local.get $verb) (i32.const 4))
+                  (then (local.set $px (local.get $x3)) (local.set $py (local.get $y3)))
+                  (else (local.set $px (local.get $x2)) (local.set $py (local.get $y2)))))
+              (else
+                (if (i32.eq (local.get $verb) (i32.const 2))
+                  (then
+                    (local.set $px (f64.add (f64.add (f64.mul (f64.mul (local.get $u) (local.get $u)) (local.get $x0))
+                      (f64.mul (f64.mul (f64.mul (f64.const 2) (local.get $u)) (local.get $t)) (local.get $x1)))
+                      (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $x2))))
+                    (local.set $py (f64.add (f64.add (f64.mul (f64.mul (local.get $u) (local.get $u)) (local.get $y0))
+                      (f64.mul (f64.mul (f64.mul (f64.const 2) (local.get $u)) (local.get $t)) (local.get $y1)))
+                      (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $y2))))))
+                (if (i32.eq (local.get $verb) (i32.const 3))
+                  (then
+                    (local.set $pw (f64.add (f64.add (f64.mul (local.get $u) (local.get $u))
+                      (f64.mul (f64.mul (f64.mul (f64.const 2) (local.get $w)) (local.get $u)) (local.get $t)))
+                      (f64.mul (local.get $t) (local.get $t))))
+                    (local.set $px (f64.div (f64.add (f64.add (f64.mul (f64.mul (local.get $u) (local.get $u)) (local.get $x0))
+                      (f64.mul (f64.mul (f64.mul (f64.mul (f64.const 2) (local.get $w)) (local.get $u)) (local.get $t)) (local.get $x1)))
+                      (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $x2))) (local.get $pw)))
+                    (local.set $py (f64.div (f64.add (f64.add (f64.mul (f64.mul (local.get $u) (local.get $u)) (local.get $y0))
+                      (f64.mul (f64.mul (f64.mul (f64.mul (f64.const 2) (local.get $w)) (local.get $u)) (local.get $t)) (local.get $y1)))
+                      (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $y2))) (local.get $pw)))))
+                (if (i32.eq (local.get $verb) (i32.const 4))
+                  (then
+                    (local.set $px (f64.add (f64.add
+                      (f64.mul (f64.mul (f64.mul (local.get $u) (local.get $u)) (local.get $u)) (local.get $x0))
+                      (f64.mul (f64.mul (f64.mul (f64.const 3) (f64.mul (local.get $u) (local.get $u))) (local.get $t)) (local.get $x1)))
+                      (f64.add
+                        (f64.mul (f64.mul (f64.mul (f64.const 3) (local.get $u)) (f64.mul (local.get $t) (local.get $t))) (local.get $x2))
+                        (f64.mul (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $t)) (local.get $x3)))))
+                    (local.set $py (f64.add (f64.add
+                      (f64.mul (f64.mul (f64.mul (local.get $u) (local.get $u)) (local.get $u)) (local.get $y0))
+                      (f64.mul (f64.mul (f64.mul (f64.const 3) (f64.mul (local.get $u) (local.get $u))) (local.get $t)) (local.get $y1)))
+                      (f64.add
+                        (f64.mul (f64.mul (f64.mul (f64.const 3) (local.get $u)) (f64.mul (local.get $t) (local.get $t))) (local.get $y2))
+                        (f64.mul (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $t)) (local.get $y3)))))))))
+            (if (i32.lt_s (call $polyPoint (local.get $px) (local.get $py)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $point)))
+          (local.set $startX (local.get $px))
+          (local.set $startY (local.get $py))))
+      (if (i32.eq (local.get $verb) (i32.const 5))
+        (then
+          (if (i32.lt_s (call $endContour) (i32.const 0)) (then (return (i32.const -1))))))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $each)))
+    (call $endContour))
+
+  (func $polyX (param $index i32) (result f64)
+    (f64.load offset=0 (i32.add (call $arrayBase (global.get $POLY_POINTS)) (i32.mul (local.get $index) (global.get $POLY_POINT_SIZE)))))
+  (func $polyY (param $index i32) (result f64)
+    (f64.load offset=8 (i32.add (call $arrayBase (global.get $POLY_POINTS)) (i32.mul (local.get $index) (global.get $POLY_POINT_SIZE)))))
+  (func $contour (param $header i32) (param $index i32) (result i32)
+    (i32.add (call $arrayBase (local.get $header)) (i32.mul (local.get $index) (global.get $CONTOUR_SIZE))))
+
+  ;; Whether the fill of the flattened contours (each closed) contains
+  ;; (x, y) under $rule (0 nonzero, 1 evenodd). A point on an edge, a
+  ;; vertex included, is inside under both rules, as the pinned Chrome
+  ;; answers (measured 2026-10-11 on the sides and corners of rectangles
+  ;; and triangles, also under a transform and for Path2D). Elsewhere the
+  ;; winding number counts crossings with the half-open rule.
+  (func $fillContains (param $x f64) (param $y f64) (param $rule i32) (result i32)
+    (local $contours i32) (local $c i32) (local $record i32) (local $start i32) (local $count i32) (local $i i32)
+    (local $ax f64) (local $ay f64) (local $bx f64) (local $by f64) (local $winding i32) (local $side f64) (local $next i32)
+    (local.set $contours (call $arrayCount (global.get $POLY_CONTOURS)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $c) (local.get $contours)))
+      (local.set $record (call $contour (global.get $POLY_CONTOURS) (local.get $c)))
+      (local.set $start (i32.load offset=0 (local.get $record)))
+      (local.set $count (i32.load offset=4 (local.get $record)))
+      (local.set $i (i32.const 0))
+      (block $edges (loop $edge
+        (br_if $edges (i32.ge_u (local.get $i) (local.get $count)))
+        (local.set $next (i32.add (local.get $i) (i32.const 1)))
+        (if (i32.eq (local.get $next) (local.get $count)) (then (local.set $next (i32.const 0))))
+        (local.set $ax (call $polyX (i32.add (local.get $start) (local.get $i))))
+        (local.set $ay (call $polyY (i32.add (local.get $start) (local.get $i))))
+        (local.set $bx (call $polyX (i32.add (local.get $start) (local.get $next))))
+        (local.set $by (call $polyY (i32.add (local.get $start) (local.get $next))))
+        (local.set $side (f64.sub (f64.mul (f64.sub (local.get $bx) (local.get $ax)) (f64.sub (local.get $y) (local.get $ay)))
+          (f64.mul (f64.sub (local.get $x) (local.get $ax)) (f64.sub (local.get $by) (local.get $ay)))))
+        (if (i32.and (f64.eq (local.get $side) (f64.const 0))
+              (i32.and
+                (i32.and (f64.ge (local.get $x) (f64.min (local.get $ax) (local.get $bx)))
+                  (f64.le (local.get $x) (f64.max (local.get $ax) (local.get $bx))))
+                (i32.and (f64.ge (local.get $y) (f64.min (local.get $ay) (local.get $by)))
+                  (f64.le (local.get $y) (f64.max (local.get $ay) (local.get $by))))))
+          (then (return (i32.const 1))))
+        (if (f64.le (local.get $ay) (local.get $y))
+          (then
+            (if (i32.and (f64.gt (local.get $by) (local.get $y)) (f64.gt (local.get $side) (f64.const 0)))
+              (then (local.set $winding (i32.add (local.get $winding) (i32.const 1))))))
+          (else
+            (if (i32.and (f64.le (local.get $by) (local.get $y)) (f64.lt (local.get $side) (f64.const 0)))
+              (then (local.set $winding (i32.sub (local.get $winding) (i32.const 1)))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $edge)))
+      (local.set $c (i32.add (local.get $c) (i32.const 1)))
+      (br $each)))
+    (if (local.get $rule) (then (return (i32.and (local.get $winding) (i32.const 1)))))
+    (i32.ne (local.get $winding) (i32.const 0)))

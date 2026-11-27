@@ -1,0 +1,579 @@
+  ;; The undo history of editing (design/interaction.md, "Editing commands"):
+  ;; as Chrome's undo stack of a frame, one list of undo steps and one of redo
+  ;; steps, latest first, each step of one document. An edit of an editing
+  ;; host (editing.watpart) records the mutations that it makes; an edit of a
+  ;; text control records the values and selections before and after it.
+  ;; Undo applies the inverses of the mutations of the document's last step,
+  ;; latest first, and redo applies them again, first first. A mutation
+  ;; whose nodes a script changed since applies where it still can, as
+  ;; Chrome's simple edit commands do: an insertion goes before its next
+  ;; sibling when that is still a child of the parent, else at the end, and
+  ;; nothing goes into a parent in the document that is no longer editable.
+  ;; Consecutive typing is one step, as Chrome's open typing command makes
+  ;; it: an insertion continues the last step when it typed in the same
+  ;; place, and a deletion when it also deleted in the same direction
+  ;; there. On macOS the undo of a deletion at a caret selects what the step
+  ;; deleted (Blink's ShouldUndoOfDeleteSelectText). A step retains each
+  ;; node that it names, and names it by handle: a script can adopt a node
+  ;; into another document, whose disposal frees the node whatever its
+  ;; retains, and a mutation of a node that is gone does not apply. A new
+  ;; edit drops the redo steps, and the undo list keeps Chrome's 1000 steps
+  ;; at most.
+  ;;
+  ;; Step (144 bytes): next@0, document index@4, target handle i64@8 (the
+  ;; editing host or the text control), kind@16 (0 an editing host, 1 a text
+  ;; control), entries@20, count@24, capacity@28, typing kind@32
+  ;; ($editTypingKind). An editing host's step: the Selection before
+  ;; (anchor i64@40, offset f64@48, focus i64@56, offset f64@64) and after
+  ;; (@72 to @96); the typing kind of the deletion at a caret that it
+  ;; recorded (@104, 0 for none) and the deleted range as a Selection
+  ;; (@112 to @136, not retained: it lives until the step ends). A text
+  ;; control's step: the value before (pointer@40, length@44, selection
+  ;; start f64@48, end f64@56) and after (@64, @68, @72, @80).
+  ;;
+  ;; Entry (64 bytes): kind@0, a@4, b@8, node handles i64 at node@16,
+  ;; parent@24 and other@32, strings at p@40/pl@44, q@48/ql@52, r@56/rl@60
+  ;; (length -1 null). Kinds: 1 node inserted into parent before other (0
+  ;; at the end); 2 node removed from parent before other; 3 data of node
+  ;; replaced at offset a (code units): old text p, new text q of b code
+  ;; units; 4 node split at offset a into it and new node other; 5
+  ;; attribute named p of element node changed from q to r.
+  ;; The codes of the history and clipboard commands in the command table
+  ;; (editing.watpart).
+  (global $CMD_UNDO i32 (i32.const 36))
+  (global $CMD_REDO i32 (i32.const 37))
+  (global $CMD_COPY i32 (i32.const 38))
+  (global $CMD_CUT i32 (i32.const 39))
+  (global $editHistoryUndo (mut i32) (i32.const 0))
+  (global $editHistoryRedo (mut i32) (i32.const 0))
+  ;; The step that the running edit records, or 0; $editLogQuiet keeps the
+  ;; mutations of one logged change out.
+  (global $editStep (mut i32) (i32.const 0))
+  (global $editLogQuiet (mut i32) (i32.const 0))
+  ;; The typing kind of the deletion at a caret that the running edit
+  ;; makes on macOS (2 backward, 3 forward), or 0.
+  (global $editDeletion (mut i32) (i32.const 0))
+  (global $EDIT_HISTORY_DEPTH i32 (i32.const 1000))
+  (global $EDIT_ENTRY_SIZE i32 (i32.const 64))
+  (global $EDIT_STEP_SIZE i32 (i32.const 144))
+
+  ;; Stores the handle of node $index (0 for none) at $at, retained.
+  (func $editStoreNode (param $at i32) (param $index i32)
+    (local $handle i64)
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (i64.store (local.get $at) (local.get $handle))
+    (call $editRetainHandle (local.get $handle) (i32.const 1)))
+  ;; The node of the handle at $at while it lives, else 0.
+  (func $editLoadNode (param $at i32) (result i32)
+    (call $slotLiveIndexForHandle (i64.load (local.get $at))))
+  (func $editRetainHandle (param $handle i64) (param $delta i32)
+    (if (i64.ne (local.get $handle) (i64.const 0)) (then (call $selectionRetainNode (local.get $handle) (local.get $delta)))))
+  ;; An owned copy of a string (0 for null).
+  (func $editOwned (param $pointer i32) (param $length i32) (result i32)
+    (local $copy i32)
+    (if (i32.lt_s (local.get $length) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $copy (call $allocate (i32.add (local.get $length) (i32.const 1))))
+    (memory.copy (local.get $copy) (local.get $pointer) (local.get $length))
+    (local.get $copy))
+  (func $editStepNew (param $document i32) (param $target i64) (param $kind i32) (result i32)
+    (local $step i32)
+    (local.set $step (call $allocate (global.get $EDIT_STEP_SIZE)))
+    (memory.fill (local.get $step) (i32.const 0) (global.get $EDIT_STEP_SIZE))
+    (i32.store offset=4 (local.get $step) (local.get $document))
+    (i64.store offset=8 (local.get $step) (local.get $target))
+    (call $editRetainHandle (local.get $target) (i32.const 1))
+    (i32.store offset=16 (local.get $step) (local.get $kind))
+    (local.get $step))
+  (func $editEntryAt (param $step i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=20 (local.get $step)) (i32.mul (local.get $index) (global.get $EDIT_ENTRY_SIZE))))
+  ;; Releases the retains and the strings of entry $entry. A node that is
+  ;; gone has a new generation, so its handle releases nothing.
+  (func $editEntryFree (param $entry i32)
+    (call $editRetainHandle (i64.load offset=16 (local.get $entry)) (i32.const -1))
+    (call $editRetainHandle (i64.load offset=24 (local.get $entry)) (i32.const -1))
+    (call $editRetainHandle (i64.load offset=32 (local.get $entry)) (i32.const -1))
+    (if (i32.load offset=40 (local.get $entry)) (then (call $free (i32.load offset=40 (local.get $entry)))))
+    (if (i32.load offset=48 (local.get $entry)) (then (call $free (i32.load offset=48 (local.get $entry)))))
+    (if (i32.load offset=56 (local.get $entry)) (then (call $free (i32.load offset=56 (local.get $entry))))))
+  (func $editStepFree (param $step i32)
+    (local $index i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=24 (local.get $step))))
+      (call $editEntryFree (call $editEntryAt (local.get $step) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.load offset=20 (local.get $step)) (then (call $free (i32.load offset=20 (local.get $step)))))
+    (call $editRetainHandle (i64.load offset=8 (local.get $step)) (i32.const -1))
+    (if (i32.load offset=16 (local.get $step))
+      (then
+        (if (i32.load offset=40 (local.get $step)) (then (call $free (i32.load offset=40 (local.get $step)))))
+        (if (i32.load offset=64 (local.get $step)) (then (call $free (i32.load offset=64 (local.get $step))))))
+      (else
+        (call $editRetainHandle (i64.load offset=40 (local.get $step)) (i32.const -1))
+        (call $editRetainHandle (i64.load offset=56 (local.get $step)) (i32.const -1))
+        (call $editRetainHandle (i64.load offset=72 (local.get $step)) (i32.const -1))
+        (call $editRetainHandle (i64.load offset=88 (local.get $step)) (i32.const -1))))
+    (call $free (local.get $step)))
+  ;; Frees the steps of list $step.
+  (func $editStepsFree (param $step i32)
+    (local $next i32)
+    (block $done (loop $steps
+      (br_if $done (i32.eqz (local.get $step)))
+      (local.set $next (i32.load (local.get $step)))
+      (call $editStepFree (local.get $step))
+      (local.set $step (local.get $next))
+      (br $steps))))
+  ;; Stores Selection boundaries ($a, $ao, $b, $bo) at $at of a step,
+  ;; retaining their nodes.
+  (func $editStepSelection (param $at i32) (param $a i64) (param $ao f64) (param $b i64) (param $bo f64)
+    (call $editRetainHandle (local.get $a) (i32.const 1))
+    (call $editRetainHandle (local.get $b) (i32.const 1))
+    (call $editRetainHandle (i64.load (local.get $at)) (i32.const -1))
+    (call $editRetainHandle (i64.load offset=16 (local.get $at)) (i32.const -1))
+    (i64.store (local.get $at) (local.get $a))
+    (f64.store offset=8 (local.get $at) (local.get $ao))
+    (i64.store offset=16 (local.get $at) (local.get $b))
+    (f64.store offset=24 (local.get $at) (local.get $bo)))
+
+  ;; A new entry of kind $kind in the recorded step that names nodes
+  ;; $node, $parent and $other (0 for none); 0 when no step records.
+  (func $editLogEntry (param $kind i32) (param $node i32) (param $parent i32) (param $other i32) (result i32)
+    (local $step i32) (local $entries i32) (local $entry i32)
+    (local.set $step (global.get $editStep))
+    (if (i32.or (i32.eqz (local.get $step)) (global.get $editLogQuiet)) (then (return (i32.const 0))))
+    (if (i32.ge_u (i32.load offset=24 (local.get $step)) (i32.load offset=28 (local.get $step)))
+      (then
+        (i32.store offset=28 (local.get $step) (i32.add (i32.shl (i32.load offset=28 (local.get $step)) (i32.const 1)) (i32.const 8)))
+        (local.set $entries (call $allocate (i32.mul (i32.load offset=28 (local.get $step)) (global.get $EDIT_ENTRY_SIZE))))
+        (if (i32.load offset=20 (local.get $step))
+          (then
+            (memory.copy (local.get $entries) (i32.load offset=20 (local.get $step))
+              (i32.mul (i32.load offset=24 (local.get $step)) (global.get $EDIT_ENTRY_SIZE)))
+            (call $free (i32.load offset=20 (local.get $step)))))
+        (i32.store offset=20 (local.get $step) (local.get $entries))))
+    (local.set $entry (call $editEntryAt (local.get $step) (i32.load offset=24 (local.get $step))))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $EDIT_ENTRY_SIZE))
+    (i32.store offset=24 (local.get $step) (i32.add (i32.load offset=24 (local.get $step)) (i32.const 1)))
+    (i32.store (local.get $entry) (local.get $kind))
+    (call $editStoreNode (i32.add (local.get $entry) (i32.const 16)) (local.get $node))
+    (call $editStoreNode (i32.add (local.get $entry) (i32.const 24)) (local.get $parent))
+    (call $editStoreNode (i32.add (local.get $entry) (i32.const 32)) (local.get $other))
+    (local.get $entry))
+  (func $editLogInsert (param $parent i32) (param $node i32) (param $reference i32)
+    (drop (call $editLogEntry (i32.const 1) (local.get $node) (local.get $parent) (local.get $reference))))
+  (func $editLogRemove (param $parent i32) (param $node i32) (param $next i32)
+    (drop (call $editLogEntry (i32.const 2) (local.get $node) (local.get $parent) (local.get $next))))
+  ;; Before data of node $index changes: $count code units at $offset take
+  ;; the $length bytes at $pointer.
+  (func $editLogData (param $index i32) (param $offset i32) (param $count i32) (param $pointer i32) (param $length i32)
+    (local $entry i32) (local $node i32) (local $from i32) (local $to i32)
+    (local.set $entry (call $editLogEntry (i32.const 3) (local.get $index) (i32.const 0) (i32.const 0)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (i32.store offset=4 (local.get $entry) (local.get $offset))
+    (i32.store offset=8 (local.get $entry) (call $inputUtf16Length (local.get $pointer) (local.get $length)))
+    (local.set $node (call $slotNode (local.get $index)))
+    (local.set $from (call $inputUtf16ByteOffset (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (local.get $offset)))
+    (local.set $to (call $inputUtf16ByteOffset (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))
+      (i32.add (local.get $offset) (local.get $count))))
+    (if (i32.lt_s (local.get $from) (i32.const 0)) (then (local.set $from (i32.load offset=80 (local.get $node)))))
+    (if (i32.lt_s (local.get $to) (local.get $from)) (then (local.set $to (i32.load offset=80 (local.get $node)))))
+    (i32.store offset=40 (local.get $entry) (call $editOwned (i32.add (i32.load offset=76 (local.get $node)) (local.get $from))
+      (i32.sub (local.get $to) (local.get $from))))
+    (i32.store offset=44 (local.get $entry) (i32.sub (local.get $to) (local.get $from)))
+    (i32.store offset=48 (local.get $entry) (call $editOwned (local.get $pointer) (local.get $length)))
+    (i32.store offset=52 (local.get $entry) (local.get $length)))
+  (func $editLogSplit (param $index i32) (param $offset i32) (param $new i32)
+    (local $entry i32)
+    (local.set $entry (call $editLogEntry (i32.const 4) (local.get $index) (i32.const 0) (local.get $new)))
+    (if (local.get $entry) (then (i32.store offset=4 (local.get $entry) (local.get $offset)))))
+  ;; Before attribute $name of element $index changes to the value at
+  ;; ($value, $valueLength) (length -1 to remove it).
+  (func $editLogAttribute (param $index i32) (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32)
+    (local $entry i32) (local $old i32) (local $oldLength i32)
+    (if (i32.or (i32.eqz (global.get $editStep)) (global.get $editLogQuiet)) (then (return)))
+    (call $editAttributeValue (local.get $index) (local.get $name) (local.get $nameLength))
+    (local.set $oldLength) (local.set $old)
+    (call $editLogAttributeChange (local.get $index) (local.get $name) (local.get $nameLength) (local.get $old) (local.get $oldLength)
+      (local.get $value) (local.get $valueLength)))
+  (func $editLogAttributeChange (param $index i32) (param $name i32) (param $nameLength i32) (param $old i32) (param $oldLength i32)
+    (param $value i32) (param $valueLength i32)
+    (local $entry i32)
+    (local.set $entry (call $editLogEntry (i32.const 5) (local.get $index) (i32.const 0) (i32.const 0)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (i32.store offset=40 (local.get $entry) (call $editOwned (local.get $name) (local.get $nameLength)))
+    (i32.store offset=44 (local.get $entry) (local.get $nameLength))
+    (i32.store offset=48 (local.get $entry) (call $editOwned (local.get $old) (local.get $oldLength)))
+    (i32.store offset=52 (local.get $entry) (local.get $oldLength))
+    (i32.store offset=56 (local.get $entry) (call $editOwned (local.get $value) (local.get $valueLength)))
+    (i32.store offset=60 (local.get $entry) (local.get $valueLength)))
+  ;; Before a deletion of the range ($sc, $so) to ($ec, $eo): the first
+  ;; one of a deletion at a caret on macOS ($editDeletion) is what the
+  ;; step's undo selects, backward for a backward deletion.
+  (func $editLogDeletion (param $sc i32) (param $so i32) (param $ec i32) (param $eo i32)
+    (local $step i32) (local $backward i32)
+    (local.set $step (global.get $editStep))
+    (if (i32.or (i32.eqz (local.get $step)) (i32.eqz (global.get $editDeletion))) (then (return)))
+    (if (i32.load offset=104 (local.get $step)) (then (return)))
+    (i32.store offset=104 (local.get $step) (global.get $editDeletion))
+    (local.set $backward (i32.eq (global.get $editDeletion) (i32.const 2)))
+    (i64.store offset=112 (local.get $step) (call $handleForIndex (select (local.get $ec) (local.get $sc) (local.get $backward))))
+    (f64.store offset=120 (local.get $step) (f64.convert_i32_u (select (local.get $eo) (local.get $so) (local.get $backward))))
+    (i64.store offset=128 (local.get $step) (call $handleForIndex (select (local.get $sc) (local.get $ec) (local.get $backward))))
+    (f64.store offset=136 (local.get $step) (f64.convert_i32_u (select (local.get $so) (local.get $eo) (local.get $backward)))))
+
+  ;; Whether a step may change the children of $parent: it is editable, an
+  ;; editing host, or outside its document, as a node that the step made
+  ;; is before the step inserts it (Chrome's AppendNodeCommand applies to
+  ;; a parent without a layout object).
+  (func $editHistoryEditable (param $parent i32) (result i32)
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (i32.ne (call $selectionRoot (local.get $parent)) (i32.load offset=12 (call $slotNode (local.get $parent))))
+      (then (return (i32.const 1))))
+    (i32.or (call $editIsEditable (local.get $parent)) (call $editIsEditingHost (local.get $parent))))
+  ;; Inserts $node into $parent before $reference when that is still its
+  ;; child, else at the end.
+  (func $editHistoryInsert (param $parent i32) (param $node i32) (param $reference i32)
+    (if (i32.eqz (call $editHistoryEditable (local.get $parent))) (then (return)))
+    (if (i32.and (i32.ne (local.get $reference) (i32.const 0)) (i32.ne (call $editParent (local.get $reference)) (local.get $parent)))
+      (then (local.set $reference (i32.const 0))))
+    (drop (call $editInsertBefore (local.get $parent) (local.get $node) (local.get $reference))))
+  (func $editHistoryRemove (param $parent i32) (param $node i32)
+    (if (i32.ne (call $editParent (local.get $node)) (local.get $parent)) (then (return)))
+    (if (i32.eqz (call $editHistoryEditable (local.get $parent))) (then (return)))
+    (drop (call $editRemove (local.get $node))))
+  (func $editHistoryData (param $node i32) (param $offset i32) (param $count i32) (param $pointer i32) (param $length i32)
+    (if (i32.gt_u (i32.add (local.get $offset) (local.get $count)) (call $editLength (local.get $node))) (then (return)))
+    (drop (call $editReplaceData (local.get $node) (local.get $offset) (local.get $count) (local.get $pointer) (local.get $length))))
+  (func $editHistoryAttribute (param $node i32) (param $name i32) (param $nameLength i32) (param $value i32) (param $length i32)
+    (if (i32.lt_s (local.get $length) (i32.const 0))
+      (then (call $editRemoveAttribute (local.get $node) (local.get $name) (local.get $nameLength)))
+      (else (call $editSetAttribute (local.get $node) (local.get $name) (local.get $nameLength) (local.get $value) (local.get $length)))))
+  ;; Undoes ($redo 0) or redoes ($redo 1) entry $entry. An entry whose
+  ;; node, parent or new node is gone does nothing; a reference node that is
+  ;; gone puts the node at the end.
+  (func $editHistoryEntry (param $entry i32) (param $redo i32)
+    (local $kind i32) (local $node i32) (local $parent i32) (local $other i32) (local $a i32) (local $data i32)
+    (local.set $kind (i32.load (local.get $entry)))
+    (local.set $a (i32.load offset=4 (local.get $entry)))
+    (local.set $node (call $editLoadNode (i32.add (local.get $entry) (i32.const 16))))
+    (local.set $parent (call $editLoadNode (i32.add (local.get $entry) (i32.const 24))))
+    (local.set $other (call $editLoadNode (i32.add (local.get $entry) (i32.const 32))))
+    (if (i32.eqz (local.get $node)) (then (return)))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 2)))
+      (then
+        (if (i32.eqz (local.get $parent)) (then (return)))
+        (if (i32.eq (i32.eq (local.get $kind) (i32.const 1)) (i32.eqz (local.get $redo)))
+          (then (call $editHistoryRemove (local.get $parent) (local.get $node)))
+          (else (call $editHistoryInsert (local.get $parent) (local.get $node) (local.get $other))))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then
+        (if (local.get $redo)
+          (then (call $editHistoryData (local.get $node) (local.get $a)
+            (call $inputUtf16Length (i32.load offset=40 (local.get $entry)) (i32.load offset=44 (local.get $entry)))
+            (i32.load offset=48 (local.get $entry)) (i32.load offset=52 (local.get $entry))))
+          (else (call $editHistoryData (local.get $node) (local.get $a) (i32.load offset=8 (local.get $entry))
+            (i32.load offset=40 (local.get $entry)) (i32.load offset=44 (local.get $entry)))))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then
+        (if (i32.eqz (local.get $other)) (then (return)))
+        (if (local.get $redo)
+          (then
+            (if (i32.eqz (call $editParent (local.get $node))) (then (return)))
+            (if (i32.gt_u (local.get $a) (call $editLength (local.get $node))) (then (return)))
+            (call $editHistoryData (local.get $node) (local.get $a) (i32.sub (call $editLength (local.get $node)) (local.get $a)) (i32.const 0) (i32.const 0))
+            (call $editHistoryInsert (call $editParent (local.get $node)) (local.get $other) (call $editNextSibling (local.get $node))))
+          (else
+            (if (i32.eqz (call $editParent (local.get $other))) (then (return)))
+            (local.set $data (call $slotNode (local.get $other)))
+            (call $editHistoryData (local.get $node) (call $editLength (local.get $node)) (i32.const 0)
+              (call $editOwnedTransient (i32.load offset=76 (local.get $data)) (i32.load offset=80 (local.get $data)))
+              (i32.load offset=80 (local.get $data)))
+            (call $editHistoryRemove (call $editParent (local.get $other)) (local.get $other))))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 5))
+      (then
+        (if (local.get $redo)
+          (then (call $editHistoryAttribute (local.get $node) (i32.load offset=40 (local.get $entry)) (i32.load offset=44 (local.get $entry))
+            (i32.load offset=56 (local.get $entry)) (i32.load offset=60 (local.get $entry))))
+          (else (call $editHistoryAttribute (local.get $node) (i32.load offset=40 (local.get $entry)) (i32.load offset=44 (local.get $entry))
+            (i32.load offset=48 (local.get $entry)) (i32.load offset=52 (local.get $entry))))))))
+  (func $editOwnedTransient (param $pointer i32) (param $length i32) (result i32)
+    (call $editCopy (local.get $pointer) (local.get $length)) (drop))
+
+  ;; The first step of list $list for document $document, and the list
+  ;; without it ($editHistoryTake).
+  (func $editHistoryFind (param $list i32) (param $document i32) (result i32)
+    (block $done (loop $steps
+      (br_if $done (i32.eqz (local.get $list)))
+      (if (i32.eq (i32.load offset=4 (local.get $list)) (local.get $document)) (then (return (local.get $list))))
+      (local.set $list (i32.load (local.get $list)))
+      (br $steps)))
+    (i32.const 0))
+  (func $editHistoryUnlink (param $list i32) (param $step i32) (result i32)
+    (local $previous i32) (local $at i32)
+    (if (i32.eq (local.get $list) (local.get $step)) (then (return (i32.load (local.get $step)))))
+    (local.set $at (local.get $list))
+    (block $done (loop $steps
+      (br_if $done (i32.eqz (local.get $at)))
+      (if (i32.eq (i32.load (local.get $at)) (local.get $step))
+        (then (i32.store (local.get $at) (i32.load (local.get $step))) (br $done)))
+      (local.set $at (i32.load (local.get $at)))
+      (br $steps)))
+    (local.get $list))
+  ;; Whether document $document has an undo ($redo 0) or redo step.
+  (func $editHistoryHas (param $document i32) (param $redo i32) (result i32)
+    (i32.ne (call $editHistoryFind (select (global.get $editHistoryRedo) (global.get $editHistoryUndo) (local.get $redo))
+      (local.get $document)) (i32.const 0)))
+  ;; Drops the steps of document $document (its disposal).
+  (func $editHistoryDispose (param $document i32)
+    (local $step i32)
+    (loop $undo
+      (local.set $step (call $editHistoryFind (global.get $editHistoryUndo) (local.get $document)))
+      (if (local.get $step)
+        (then
+          (global.set $editHistoryUndo (call $editHistoryUnlink (global.get $editHistoryUndo) (local.get $step)))
+          (call $editStepFree (local.get $step))
+          (br $undo))))
+    (loop $redo
+      (local.set $step (call $editHistoryFind (global.get $editHistoryRedo) (local.get $document)))
+      (if (local.get $step)
+        (then
+          (global.set $editHistoryRedo (call $editHistoryUnlink (global.get $editHistoryRedo) (local.get $step)))
+          (call $editStepFree (local.get $step))
+          (br $redo)))))
+
+  ;; Begins the step of an edit of editing host $host whose Selection is
+  ;; ($a, $ao, $b, $bo); $kind is its typing kind ($editTypingKind).
+  (func $editStepBegin (param $host i32) (param $a i64) (param $ao f64) (param $b i64) (param $bo f64) (param $kind i32)
+    (if (global.get $editStep) (then (call $editStepFree (global.get $editStep))))
+    (global.set $editStep (call $editStepNew (i32.load offset=12 (call $slotNode (local.get $host))) (call $handleForIndex (local.get $host)) (i32.const 0)))
+    (i32.store offset=32 (global.get $editStep) (local.get $kind))
+    (call $editStepSelection (i32.add (global.get $editStep) (i32.const 40)) (local.get $a) (local.get $ao) (local.get $b) (local.get $bo)))
+  ;; Ends the recorded step with the Selection after it: a step that changed
+  ;; the DOM joins the undo list (or the typing step it continues); the redo
+  ;; steps go.
+  (func $editStepEnd (param $changed i32) (param $a i64) (param $ao f64) (param $b i64) (param $bo f64)
+    (local $step i32)
+    (local.set $step (global.get $editStep))
+    (global.set $editStep (i32.const 0))
+    (if (i32.eqz (local.get $step)) (then (return)))
+    (if (i32.or (i32.eqz (local.get $changed)) (i32.eqz (i32.load offset=24 (local.get $step))))
+      (then (call $editStepFree (local.get $step)) (return)))
+    (call $editStepSelection (i32.add (local.get $step) (i32.const 72)) (local.get $a) (local.get $ao) (local.get $b) (local.get $bo))
+    (call $editHistoryRecorded (local.get $step)))
+  ;; Step $step was recorded: it continues the typing of the last undo step,
+  ;; or joins the undo list. The undo of a step that deleted at a caret
+  ;; selects what it deleted.
+  (func $editHistoryRecorded (param $step i32)
+    (local $top i32) (local $index i32) (local $count i32)
+    (call $editStepsFree (global.get $editHistoryRedo))
+    (global.set $editHistoryRedo (i32.const 0))
+    (local.set $top (global.get $editHistoryUndo))
+    (if (i32.and (i32.ne (local.get $top) (i32.const 0)) (call $editStepContinues (local.get $top) (local.get $step)))
+      (then
+        (if (i32.load offset=16 (local.get $step))
+          (then
+            (call $free (i32.load offset=64 (local.get $top)))
+            (i32.store offset=64 (local.get $top) (i32.load offset=64 (local.get $step)))
+            (i32.store offset=68 (local.get $top) (i32.load offset=68 (local.get $step)))
+            (f64.store offset=72 (local.get $top) (f64.load offset=72 (local.get $step)))
+            (f64.store offset=80 (local.get $top) (f64.load offset=80 (local.get $step)))
+            (i32.store offset=64 (local.get $step) (i32.const 0)))
+          (else
+            (local.set $count (i32.load offset=24 (local.get $step)))
+            (block $done (loop $entries
+              (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+              (call $editHistoryAppend (local.get $top) (call $editEntryAt (local.get $step) (local.get $index)))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))
+              (br $entries)))
+            (i32.store offset=24 (local.get $step) (i32.const 0))
+            (call $editStepSelection (i32.add (local.get $top) (i32.const 72)) (i64.load offset=72 (local.get $step)) (f64.load offset=80 (local.get $step))
+              (i64.load offset=88 (local.get $step)) (f64.load offset=96 (local.get $step)))
+            (call $editStepWiden (local.get $top) (local.get $step))))
+        (i32.store offset=32 (local.get $top) (i32.load offset=32 (local.get $step)))
+        (call $editStepFree (local.get $step))
+        (return)))
+    (if (i32.and (i32.eqz (i32.load offset=16 (local.get $step))) (i32.ne (i32.load offset=104 (local.get $step)) (i32.const 0)))
+      (then (call $editStepSelection (i32.add (local.get $step) (i32.const 40)) (i64.load offset=112 (local.get $step)) (f64.load offset=120 (local.get $step))
+        (i64.load offset=128 (local.get $step)) (f64.load offset=136 (local.get $step)))))
+    (i32.store (local.get $step) (global.get $editHistoryUndo))
+    (global.set $editHistoryUndo (local.get $step))
+    (call $editHistoryTrim))
+  ;; Deletion step $step continues step $top: what the undo selects grows
+  ;; by what $step deleted. A backward deletion moves its focus to the new
+  ;; start; a forward one in the same Text node moves it on by the deleted
+  ;; length, as the deleted text that follows came after it.
+  (func $editStepWiden (param $top i32) (param $step i32)
+    (local $focus i64) (local $offset f64)
+    (if (i32.eqz (i32.load offset=104 (local.get $step))) (then (return)))
+    (local.set $focus (i64.load offset=128 (local.get $step)))
+    (local.set $offset (f64.load offset=136 (local.get $step)))
+    (if (i32.eq (i32.load offset=104 (local.get $step)) (i32.const 3))
+      (then
+        (if (i32.or (i64.ne (i64.load offset=56 (local.get $top)) (i64.load offset=112 (local.get $step)))
+            (i64.ne (i64.load offset=112 (local.get $step)) (i64.load offset=128 (local.get $step))))
+          (then (return)))
+        (local.set $focus (i64.load offset=56 (local.get $top)))
+        (local.set $offset (f64.add (f64.load offset=64 (local.get $top))
+          (f64.sub (f64.load offset=136 (local.get $step)) (f64.load offset=120 (local.get $step)))))))
+    (call $editStepSelection (i32.add (local.get $top) (i32.const 40)) (i64.load offset=40 (local.get $top)) (f64.load offset=48 (local.get $top))
+      (local.get $focus) (local.get $offset)))
+  ;; Moves entry $entry (its retains and strings) to the end of step $step.
+  (func $editHistoryAppend (param $step i32) (param $entry i32)
+    (local $saved i32) (local $target i32)
+    (local.set $saved (global.get $editStep))
+    (global.set $editStep (local.get $step))
+    (local.set $target (call $editLogEntry (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (global.set $editStep (local.get $saved))
+    (memory.copy (local.get $target) (local.get $entry) (global.get $EDIT_ENTRY_SIZE)))
+  ;; Whether step $step continues the typing of step $top: both type in
+  ;; the same target and document, $step begins where $top ended, and an
+  ;; insertion continues any typing, a deletion only one of its direction.
+  (func $editStepContinues (param $top i32) (param $step i32) (result i32)
+    (local $kind i32)
+    (local.set $kind (i32.load offset=32 (local.get $step)))
+    (if (i32.or (i32.eqz (local.get $kind)) (i32.eqz (i32.load offset=32 (local.get $top)))) (then (return (i32.const 0))))
+    (if (i32.and (i32.ne (local.get $kind) (i32.const 1)) (i32.ne (local.get $kind) (i32.load offset=32 (local.get $top))))
+      (then (return (i32.const 0))))
+    (if (i64.ne (i64.load offset=8 (local.get $top)) (i64.load offset=8 (local.get $step))) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=16 (local.get $top)) (i32.load offset=16 (local.get $step))) (then (return (i32.const 0))))
+    (if (i32.load offset=16 (local.get $step))
+      (then (return (i32.and (f64.eq (f64.load offset=72 (local.get $top)) (f64.load offset=48 (local.get $step)))
+        (i32.and (f64.eq (f64.load offset=80 (local.get $top)) (f64.load offset=56 (local.get $step)))
+          (call $stringsEqual (i32.load offset=64 (local.get $top)) (i32.load offset=68 (local.get $top))
+            (i32.load offset=40 (local.get $step)) (i32.load offset=44 (local.get $step))))))))
+    (i32.and (i32.and (i64.eq (i64.load offset=72 (local.get $top)) (i64.load offset=40 (local.get $step)))
+        (f64.eq (f64.load offset=80 (local.get $top)) (f64.load offset=48 (local.get $step))))
+      (i32.and (i64.eq (i64.load offset=88 (local.get $top)) (i64.load offset=56 (local.get $step)))
+        (f64.eq (f64.load offset=96 (local.get $top)) (f64.load offset=64 (local.get $step))))))
+  ;; Keeps the first $EDIT_HISTORY_DEPTH undo steps.
+  (func $editHistoryTrim
+    (local $step i32) (local $count i32)
+    (local.set $step (global.get $editHistoryUndo))
+    (block $done (loop $steps
+      (br_if $done (i32.eqz (local.get $step)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (if (i32.eq (local.get $count) (global.get $EDIT_HISTORY_DEPTH))
+        (then
+          (call $editStepsFree (i32.load (local.get $step)))
+          (i32.store (local.get $step) (i32.const 0))
+          (br $done)))
+      (local.set $step (i32.load (local.get $step)))
+      (br $steps))))
+  ;; Records an edit of text control $index from the value ($old,
+  ;; $oldLength) with selection [$start, $end] to ($new, $newLength) with
+  ;; selection [$newStart, $newEnd]; $kind is its typing kind.
+  (func $editHistoryControl (param $index i32) (param $old i32) (param $oldLength i32) (param $start f64) (param $end f64)
+    (param $new i32) (param $newLength i32) (param $newStart f64) (param $newEnd f64) (param $kind i32)
+    (local $step i32)
+    (if (call $stringsEqual (local.get $old) (local.get $oldLength) (local.get $new) (local.get $newLength)) (then (return)))
+    (local.set $step (call $editStepNew (i32.load offset=12 (call $slotNode (local.get $index))) (call $handleForIndex (local.get $index)) (i32.const 1)))
+    (i32.store offset=32 (local.get $step) (local.get $kind))
+    (i32.store offset=40 (local.get $step) (call $editOwned (local.get $old) (local.get $oldLength)))
+    (i32.store offset=44 (local.get $step) (local.get $oldLength))
+    (f64.store offset=48 (local.get $step) (local.get $start))
+    (f64.store offset=56 (local.get $step) (local.get $end))
+    (i32.store offset=64 (local.get $step) (call $editOwned (local.get $new) (local.get $newLength)))
+    (i32.store offset=68 (local.get $step) (local.get $newLength))
+    (f64.store offset=72 (local.get $step) (local.get $newStart))
+    (f64.store offset=80 (local.get $step) (local.get $newEnd))
+    (call $editHistoryRecorded (local.get $step)))
+  ;; The typing kind of an edit of inputType $type, as Chrome's typing
+  ;; commands (typing and the text commands of execCommand) are: 1 an
+  ;; insertion (insertText, insertCompositionText, insertLineBreak,
+  ;; insertParagraph), 2 a backward deletion (deleteContentBackward,
+  ;; deleteWordBackward), 3 a forward deletion, 0 no typing.
+  (func $editTypingKind (param $type i32) (result i32)
+    (if (i32.or (i32.or (i32.eq (local.get $type) (i32.const 4)) (i32.eq (local.get $type) (i32.const 5)))
+        (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 12))))
+      (then (return (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 1)) (i32.eq (local.get $type) (i32.const 10))) (then (return (i32.const 2))))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 2)) (i32.eq (local.get $type) (i32.const 11))) (then (return (i32.const 3))))
+    (i32.const 0))
+
+  ;; Begins an undo ($redo 0) or redo of the last step of document
+  ;; $document as an edit of batch $batch (inputType historyUndo or
+  ;; historyRedo, beforeinput unless $quiet) in the step's target. 0 when
+  ;; the document has no such step.
+  (func $editHistoryBegin (param $batch i32) (param $document i32) (param $redo i32) (param $quiet i32) (result i32)
+    (local $step i32)
+    (local.set $step (call $editHistoryFind (select (global.get $editHistoryRedo) (global.get $editHistoryUndo) (local.get $redo))
+      (local.get $document)))
+    (if (i32.eqz (local.get $step)) (then (return (i32.const 0))))
+    (call $editBegin (local.get $batch) (select (i32.const 14) (i32.const 13) (local.get $redo)) (i32.wrap_i64 (i64.load offset=8 (local.get $step)))
+      (local.get $quiet) (i32.const 99))
+    (i32.store offset=280 (local.get $batch) (select (global.get $CMD_REDO) (global.get $CMD_UNDO) (local.get $redo)))
+    (i32.const 1))
+  ;; Input action 22 of an undo ($redo 0) or redo: the last step of the
+  ;; document of the target applies, moves to the other list, and puts the
+  ;; Selection (the value and the selection of a text control) where it was
+  ;; before (undo) or after (redo) the step. 0 with the error.
+  (func $editRunHistory (param $run i32) (param $batch i32) (param $action i32) (param $record i32) (param $redo i32) (result i32)
+    (local $target i64) (local $document i32) (local $step i32) (local $index i32) (local $count i32) (local $at i32)
+    (local $changed i32) (local $result i32)
+    (local.set $target (i64.load offset=16 (local.get $action)))
+    (if (i32.eqz (call $requireNode (local.get $target))) (then (return (i32.const 0))))
+    (local.set $document (i32.load offset=12 (call $slotNode (i32.wrap_i64 (local.get $target)))))
+    (local.set $step (call $editHistoryFind (select (global.get $editHistoryRedo) (global.get $editHistoryUndo) (local.get $redo))
+      (local.get $document)))
+    (if (i32.eqz (local.get $step)) (then (return (call $inputRunSourceResume (local.get $run) (i32.const 0)))))
+    (if (local.get $redo)
+      (then
+        (global.set $editHistoryRedo (call $editHistoryUnlink (global.get $editHistoryRedo) (local.get $step)))
+        (i32.store (local.get $step) (global.get $editHistoryUndo))
+        (global.set $editHistoryUndo (local.get $step)))
+      (else
+        (global.set $editHistoryUndo (call $editHistoryUnlink (global.get $editHistoryUndo) (local.get $step)))
+        (i32.store (local.get $step) (global.get $editHistoryRedo))
+        (global.set $editHistoryRedo (local.get $step))))
+    (call $startRecords)
+    (if (i32.load offset=16 (local.get $step))
+      (then
+        (i32.store offset=276 (local.get $batch) (i32.const 1))
+        (local.set $at (select (i32.const 64) (i32.const 40) (local.get $redo)))
+        (return (call $inputRunEditValue (local.get $run) (i64.load offset=8 (local.get $step))
+          (i32.load (i32.add (local.get $step) (local.get $at))) (i32.load offset=4 (i32.add (local.get $step) (local.get $at)))
+          (f64.load offset=8 (i32.add (local.get $step) (local.get $at))) (f64.load offset=16 (i32.add (local.get $step) (local.get $at)))
+          (i32.const 1) (local.get $record) (f64.const 0)))))
+    (global.set $editChanged (i32.const 0))
+    (local.set $count (i32.load offset=24 (local.get $step)))
+    (if (local.get $redo)
+      (then
+        (block $done (loop $entries
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (call $editHistoryEntry (call $editEntryAt (local.get $step) (local.get $index)) (i32.const 1))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $entries))))
+      (else
+        (local.set $index (local.get $count))
+        (block $done (loop $entries
+          (br_if $done (i32.eqz (local.get $index)))
+          (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+          (call $editHistoryEntry (call $editEntryAt (local.get $step) (local.get $index)) (i32.const 0))
+          (br $entries)))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $changed (global.get $editChanged))
+    (i32.store offset=276 (local.get $batch) (local.get $changed))
+    (if (local.get $changed)
+      (then (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_STATE) (global.get $INPUT_STATE_CONTENT_EDITED) (i32.const 0) (i32.const 0)
+        (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)
+        (local.get $record) (i32.const 0) (i32.const 0))))
+    (local.set $at (i32.add (local.get $step) (select (i32.const 72) (i32.const 40) (local.get $redo))))
+    (if (i32.or (i32.eqz (call $inputRunSelectionEntry (local.get $run)))
+        (i32.or (i32.eqz (call $editHistoryConnected (i64.load (local.get $at)) (local.get $document)))
+          (i32.eqz (call $editHistoryConnected (i64.load offset=16 (local.get $at)) (local.get $document)))))
+      (then (return (call $inputRunSourceResume (local.get $run) (i32.const 0)))))
+    (local.set $result (call $inputRunSelection (local.get $run) (i64.load (local.get $at)) (f64.load offset=8 (local.get $at))
+      (i64.load offset=16 (local.get $at)) (f64.load offset=24 (local.get $at)) (local.get $record)))
+    (if (i32.lt_s (local.get $result) (i32.const 0)) (then (return (i32.const 0))))
+    (if (local.get $result) (then (return (i32.const 1))))
+    (call $inputRunSourceResume (local.get $run) (i32.const 0)))
+  ;; Whether node $handle is in document $document's tree, with an offset
+  ;; that its length holds ($editHistoryRun leaves a Selection whose node
+  ;; left the tree).
+  (func $editHistoryConnected (param $handle i64) (param $document i32) (result i32)
+    (if (i64.eqz (local.get $handle)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (global.set $errorKind (i32.const 0)) (return (i32.const 0))))
+    (i32.eq (call $selectionRoot (i32.wrap_i64 (local.get $handle))) (local.get $document)))

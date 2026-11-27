@@ -1,0 +1,389 @@
+  ;; The SVG overlay of a render artifact (layout, paint, display-list or
+  ;; invalidation) as a list of element operations: create an element,
+  ;; set an attribute, append a child. Layout boxes carry their node index
+  ;; drawn in seven-segment digits (segments a to g of a 6 by 12 cell,
+  ;; digits 9 pixels apart).
+  ;;
+  ;; Output records: u8 operation (1 create, 2 set attribute, 3 append),
+  ;; then texts as u32 byte length and UTF-8 bytes. Create: identifier,
+  ;; namespace, name. Set attribute: identifier, attribute, value. Append:
+  ;; u8 1 when there is a parent, the parent identifier when there is one,
+  ;; the child identifier.
+  (data (i32.const 0x036c4800)
+    "http://www.w3.org/2000/svg\00" "svg\00" "rect\00" "path\00" "line\00"
+    "xmlns\00" "viewBox\00" "width\00" "height\00" "role\00" "aria-label\00"
+    "x\00" "y\00" "fill\00" "stroke\00" "stroke-width\00" "none\00" "#e7edf2\00" "1\00"
+    "data-node-index\00" "d\00" "x1\00" "y1\00" "x2\00" "y2\00" "stroke-dasharray\00" "4 4\00"
+    "class\00" "text-run\00" "shape\00" "data-paint-box-index\00" "transform\00" "matrix(\00" ")\00" " \00"
+    "data-command-index\00" "2 2\00" "6 3\00" "data-tile-index\00" "img\00" "0 0 \00" " artifact overlay\00"
+    "element-\00" "layout\00" "paint\00" "display-list\00" "invalidation\00"
+    "SVG artifact renderer: unknown artifact kind \00" "artifact must have a viewport\00"
+    "SVG artifact renderer: node index \00" " is not a whole number of decimal digits\00"
+    "M\00" "L\00")
+  ;; Seven-segment digits: a mask of segments a to g (bit 0 a) per digit,
+  ;; and each segment's line x1 y1 x2 y2 in its cell.
+  (data (i32.const 0x036c4b00) "\3f\06\5b\4f\66\6d\7d\07\7f\6f")
+  (data (i32.const 0x036c4b10)
+    "\00\00\06\00" "\06\00\06\06" "\06\06\06\0c" "\00\0c\06\0c" "\00\06\00\0c" "\00\00\00\06" "\00\06\06\06")
+
+  (func $svgPiece (param $index i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.const 0x036c4800))
+    (block $found (loop $pieces
+      (br_if $found (i32.eqz (local.get $index)))
+      (loop $text
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br_if $text (i32.load8_u (i32.sub (local.get $at) (i32.const 1)))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $pieces)))
+    (local.get $at))
+
+  (global $svgElements (mut i32) (i32.const 0))
+  (global $svgStringStart (mut i32) (i32.const 0))
+
+  ;; A length-prefixed text: open it, append its bytes, close it.
+  (func $svgOpen
+    (global.set $svgStringStart (global.get $textLength))
+    (call $textAppend (i32.const 0x036c4b10) (i32.const 4)))
+  (func $svgClose
+    (i32.store (i32.add (global.get $textBuffer) (global.get $svgStringStart))
+      (i32.sub (i32.sub (global.get $textLength) (global.get $svgStringStart)) (i32.const 4))))
+
+  (func $svgPieceString (param $index i32)
+    (call $svgOpen) (call $textAppendPiece (call $svgPiece (local.get $index))) (call $svgClose))
+
+  (func $svgIdentifierText (param $element i32)
+    (call $textAppendPiece (call $svgPiece (i32.const 42)))
+    (call $textAppendNumber (f64.convert_i32_u (local.get $element))))
+
+  (func $svgIdentifier (param $element i32)
+    (call $svgOpen) (call $svgIdentifierText (local.get $element)) (call $svgClose))
+
+  ;; The ECMAScript String() text of a host value: a number's text, a
+  ;; string, or the JSON text of a primitive.
+  (func $svgValueText (param $value i32)
+    (local $tag i32)
+    (local.set $tag (call $hostValueTag (local.get $value)))
+    (if (i32.eq (local.get $tag) (i32.const 2))
+      (then (call $textAppendNumber (call $hostValueNumber (local.get $value))) (return)))
+    (if (i32.eq (local.get $tag) (i32.const 3))
+      (then (call $textAppend (call $hostValueText (local.get $value)) (call $hostValueTextLength (local.get $value))) (return)))
+    (call $textAppend (call $hostValueJson (local.get $value)) (call $hostValueJsonLength (local.get $value))))
+
+  ;; The operation bytes of the output, and the byte of an append with a
+  ;; parent.
+  (global $ARTIFACT_SVG_CREATE i32 (i32.const 1))
+  (global $ARTIFACT_SVG_SET_ATTRIBUTE i32 (i32.const 2))
+  (global $ARTIFACT_SVG_APPEND i32 (i32.const 3))
+  (global $ARTIFACT_SVG_HAS_PARENT i32 (i32.const 1))
+
+  ;; Create an element and append it to the root (or to no parent for the
+  ;; root); returns its number.
+  (func $svgCreate (param $name i32) (result i32)
+    (local $element i32)
+    (local.set $element (global.get $svgElements))
+    (global.set $svgElements (i32.add (local.get $element) (i32.const 1)))
+    (call $textAppendByte (global.get $ARTIFACT_SVG_CREATE))
+    (call $svgIdentifier (local.get $element))
+    (call $svgPieceString (i32.const 0))
+    (call $svgPieceString (local.get $name))
+    (local.get $element))
+
+  (func $svgAppend (param $element i32)
+    (call $textAppendByte (global.get $ARTIFACT_SVG_APPEND))
+    (if (local.get $element)
+      (then (call $textAppendByte (global.get $ARTIFACT_SVG_HAS_PARENT)) (call $svgIdentifier (i32.const 0)))
+      (else (call $textAppendByte (i32.const 0))))
+    (call $svgIdentifier (local.get $element)))
+
+  (func $svgAttributeStart (param $element i32) (param $attribute i32)
+    (call $textAppendByte (global.get $ARTIFACT_SVG_SET_ATTRIBUTE))
+    (call $svgIdentifier (local.get $element))
+    (call $svgPieceString (local.get $attribute))
+    (call $svgOpen))
+
+  (func $svgAttributePiece (param $element i32) (param $attribute i32) (param $piece i32)
+    (call $svgAttributeStart (local.get $element) (local.get $attribute))
+    (call $textAppendPiece (call $svgPiece (local.get $piece)))
+    (call $svgClose))
+
+  (func $svgAttributeValue (param $element i32) (param $attribute i32) (param $value i32)
+    (call $svgAttributeStart (local.get $element) (local.get $attribute))
+    (call $svgValueText (local.get $value))
+    (call $svgClose))
+
+  (func $svgAttributeNumber (param $element i32) (param $attribute i32) (param $number f64)
+    (call $svgAttributeStart (local.get $element) (local.get $attribute))
+    (call $textAppendNumber (local.get $number))
+    (call $svgClose))
+
+  ;; fill none, stroke #e7edf2, stroke-width 1.
+  (func $svgStroke (param $element i32) (param $fill i32)
+    (if (local.get $fill) (then (call $svgAttributePiece (local.get $element) (i32.const 13) (i32.const 16))))
+    (call $svgAttributePiece (local.get $element) (i32.const 14) (i32.const 17))
+    (call $svgAttributePiece (local.get $element) (i32.const 15) (i32.const 18)))
+
+  ;; A rectangle with x, y, width and height from four host values.
+  (func $svgRectangle (param $x i32) (result i32)
+    (local $element i32)
+    (local.set $element (call $svgCreate (i32.const 2)))
+    (call $svgAttributeValue (local.get $element) (i32.const 11) (local.get $x))
+    (call $svgAttributeValue (local.get $element) (i32.const 12) (call $hostValueNext (local.get $x)))
+    (call $svgAttributeValue (local.get $element) (i32.const 7) (call $hostValueNext (call $hostValueNext (local.get $x))))
+    (call $svgAttributeValue (local.get $element) (i32.const 8)
+      (call $hostValueNext (call $hostValueNext (call $hostValueNext (local.get $x)))))
+    (call $svgStroke (local.get $element) (i32.const 1))
+    (local.get $element))
+
+  (func $svgSkip (param $value i32) (param $count i32) (result i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $count)))
+      (local.set $value (call $hostValueNext (local.get $value)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $entries)))
+    (local.get $value))
+
+  (func $svgIsPiece (param $value i32) (param $piece i32) (result i32)
+    (local $text i32) (local $length i32)
+    (if (i32.ne (call $hostValueTag (local.get $value)) (i32.const 3)) (then (return (i32.const 0))))
+    (local.set $text (call $svgPiece (local.get $piece)))
+    (block $done (loop $bytes
+      (br_if $done (i32.eqz (i32.load8_u (i32.add (local.get $text) (local.get $length)))))
+      (local.set $length (i32.add (local.get $length) (i32.const 1)))
+      (br $bytes)))
+    (call $stringsEqual (call $hostValueText (local.get $value)) (call $hostValueTextLength (local.get $value))
+      (local.get $text) (local.get $length)))
+
+  (func $svgCopy (param $text i32) (param $length i32) (result i32)
+    (local $copy i32)
+    (local.set $copy (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $copy) (local.get $text) (local.get $length))
+    (local.get $copy))
+
+  ;; The node index label path: each decimal digit's lit segments as
+  ;; M x1 y1 L x2 y2 moves.
+  (func $svgDigitPath (param $element i32) (param $index i32) (param $x f64) (param $y f64) (result i32)
+    (local $text i32) (local $length i32) (local $digit i32) (local $at i32) (local $segment i32) (local $line i32)
+    (local $offset f64)
+    (call $svgAttributeStart (local.get $element) (i32.const 20))
+    (local.set $text (call $cssNumberText (call $hostValueNumber (local.get $index))))
+    (local.set $length (global.get $cssNumberTextLength))
+    ;; Keep the digits: the number text is scratch until the next text.
+    (local.set $text (call $svgCopy (local.get $text) (local.get $length)))
+    (if (i32.ne (call $hostValueTag (local.get $index)) (i32.const 2)) (then (return (i32.const 0))))
+    (block $done (loop $digits
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $digit (i32.sub (i32.load8_u (i32.add (local.get $text) (local.get $at))) (i32.const 0x30)))
+      (if (i32.gt_u (local.get $digit) (i32.const 9)) (then (return (i32.const 0))))
+      (local.set $offset (f64.add (local.get $x) (f64.convert_i32_u (i32.mul (local.get $at) (i32.const 9)))))
+      (local.set $segment (i32.const 0))
+      (block $segmentsDone (loop $segments
+        (br_if $segmentsDone (i32.ge_u (local.get $segment) (i32.const 7)))
+        (if (i32.and (i32.load8_u (i32.add (i32.const 0x036c4b00) (local.get $digit))) (i32.shl (i32.const 1) (local.get $segment)))
+          (then
+            (local.set $line (i32.add (i32.const 0x036c4b10) (i32.shl (local.get $segment) (i32.const 2))))
+            (call $textAppendPiece (call $svgPiece (i32.const 51)))
+            (call $textAppendNumber (f64.add (f64.convert_i32_u (i32.load8_u (local.get $line))) (local.get $offset)))
+            (call $textAppendPiece (call $svgPiece (i32.const 34)))
+            (call $textAppendNumber (f64.add (f64.convert_i32_u (i32.load8_u offset=1 (local.get $line))) (local.get $y)))
+            (call $textAppendPiece (call $svgPiece (i32.const 52)))
+            (call $textAppendNumber (f64.add (f64.convert_i32_u (i32.load8_u offset=2 (local.get $line))) (local.get $offset)))
+            (call $textAppendPiece (call $svgPiece (i32.const 34)))
+            (call $textAppendNumber (f64.add (f64.convert_i32_u (i32.load8_u offset=3 (local.get $line))) (local.get $y)))))
+        (local.set $segment (i32.add (local.get $segment) (i32.const 1)))
+        (br $segments)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $digits)))
+    (call $svgClose)
+    (i32.const 1))
+
+  (func $svgFailIndex (param $index i32) (result i32)
+    (call $textBegin)
+    (call $textAppendPiece (call $svgPiece (i32.const 49)))
+    (call $svgValueText (local.get $index))
+    (call $textAppendPiece (call $svgPiece (i32.const 50)))
+    (call $textFail (i32.const 18))
+    (i32.const 0))
+
+  ;; The operations of an artifact. The host value list holds: 0 whether
+  ;; the artifact has a viewport, 1 its kind, 2 and 3 the viewport width
+  ;; and height, then the kind's entries (see src/render-artifact-svg.js).
+  (func (export "output_artifact_svg") (param $values i32) (param $valuesLength i32) (result i32)
+    (local $kind i32) (local $root i32) (local $element i32) (local $value i32) (local $count i32) (local $index i32)
+    (local $clips i32) (local $columns f64) (local $tileSize f64) (local $column f64) (local $row f64)
+    (local $width f64) (local $height f64)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (if (f64.eq (call $hostValueNumber (call $hostValueAt (i32.const 0))) (f64.const 0))
+      (then
+        (call $setError (i32.const 2) (call $svgPiece (i32.const 48)) (i32.const 29) (i32.const 0) (i32.const 0))
+        (return (i32.const 0))))
+    (local.set $kind (call $hostValueAt (i32.const 1)))
+    (call $textBegin)
+    (global.set $svgElements (i32.const 0))
+    (local.set $root (call $svgCreate (i32.const 1)))
+    (call $svgAttributePiece (local.get $root) (i32.const 5) (i32.const 0))
+    (call $svgAttributeStart (local.get $root) (i32.const 6))
+    (call $textAppendPiece (call $svgPiece (i32.const 40)))
+    (call $svgValueText (call $hostValueAt (i32.const 2)))
+    (call $textAppendPiece (call $svgPiece (i32.const 34)))
+    (call $svgValueText (call $hostValueAt (i32.const 3)))
+    (call $svgClose)
+    (call $svgAttributeValue (local.get $root) (i32.const 7) (call $hostValueAt (i32.const 2)))
+    (call $svgAttributeValue (local.get $root) (i32.const 8) (call $hostValueAt (i32.const 3)))
+    (call $svgAttributePiece (local.get $root) (i32.const 9) (i32.const 39))
+    (call $svgAttributeStart (local.get $root) (i32.const 10))
+    (call $svgValueText (local.get $kind))
+    (call $textAppendPiece (call $svgPiece (i32.const 41)))
+    (call $svgClose)
+    (call $svgAppend (local.get $root))
+    (local.set $value (call $hostValueAt (i32.const 4)))
+    (if (call $svgIsPiece (local.get $kind) (i32.const 43))
+      (then
+        ;; Boxes: node index, border box x, y, width, height.
+        (local.set $count (i32.trunc_sat_f64_u (call $hostValueNumber (local.get $value))))
+        (local.set $value (call $hostValueNext (local.get $value)))
+        (block $boxesDone (loop $boxes
+          (br_if $boxesDone (i32.eqz (local.get $count)))
+          (local.set $element (call $svgRectangle (call $hostValueNext (local.get $value))))
+          (call $svgAttributeValue (local.get $element) (i32.const 19) (local.get $value))
+          (call $svgAppend (local.get $element))
+          (local.set $element (call $svgCreate (i32.const 3)))
+          (if (i32.eqz (call $svgDigitPath (local.get $element) (local.get $value)
+                (f64.add (call $hostValueNumber (call $svgSkip (local.get $value) (i32.const 1))) (f64.const 2))
+                (f64.add (call $hostValueNumber (call $svgSkip (local.get $value) (i32.const 2))) (f64.const 2))))
+            (then (return (call $svgFailIndex (local.get $value)))))
+          (call $svgStroke (local.get $element) (i32.const 1))
+          (call $svgAppend (local.get $element))
+          (local.set $value (call $svgSkip (local.get $value) (i32.const 5)))
+          (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+          (br $boxes)))
+        ;; Line boxes: x, baseline, width, node index.
+        (local.set $count (i32.trunc_sat_f64_u (call $hostValueNumber (local.get $value))))
+        (local.set $value (call $hostValueNext (local.get $value)))
+        (block $linesDone (loop $lines
+          (br_if $linesDone (i32.eqz (local.get $count)))
+          (local.set $element (call $svgCreate (i32.const 4)))
+          (call $svgAttributeValue (local.get $element) (i32.const 21) (local.get $value))
+          (call $svgAttributeValue (local.get $element) (i32.const 22) (call $svgSkip (local.get $value) (i32.const 1)))
+          (call $svgAttributeNumber (local.get $element) (i32.const 23)
+            (f64.add (call $hostValueNumber (local.get $value)) (call $hostValueNumber (call $svgSkip (local.get $value) (i32.const 2)))))
+          (call $svgAttributeValue (local.get $element) (i32.const 24) (call $svgSkip (local.get $value) (i32.const 1)))
+          (call $svgStroke (local.get $element) (i32.const 0))
+          (call $svgAttributePiece (local.get $element) (i32.const 25) (i32.const 26))
+          (call $svgAttributeValue (local.get $element) (i32.const 19) (call $svgSkip (local.get $value) (i32.const 3)))
+          (call $svgAppend (local.get $element))
+          (local.set $value (call $svgSkip (local.get $value) (i32.const 4)))
+          (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+          (br $lines)))
+        (call $textOutput)
+        (return (i32.const 1))))
+    (if (call $svgIsPiece (local.get $kind) (i32.const 44))
+      (then
+        ;; Paint boxes: kind, box x, y, width, height, affine.
+        (local.set $count (i32.trunc_sat_f64_u (call $hostValueNumber (local.get $value))))
+        (local.set $value (call $hostValueNext (local.get $value)))
+        (block $paintDone (loop $paint
+          (br_if $paintDone (i32.ge_u (local.get $index) (local.get $count)))
+          (local.set $element (call $svgRectangle (call $hostValueNext (local.get $value))))
+          (call $svgAttributePiece (local.get $element) (i32.const 27)
+            (select (i32.const 28) (i32.const 29) (call $svgIsPiece (local.get $value) (i32.const 28))))
+          (call $svgAttributeNumber (local.get $element) (i32.const 30) (f64.convert_i32_u (local.get $index)))
+          (local.set $clips (call $svgSkip (local.get $value) (i32.const 5)))
+          (if (i32.eq (call $hostValueTag (local.get $clips)) (i32.const 6))
+            (then
+              (call $svgAttributeStart (local.get $element) (i32.const 31))
+              (call $textAppendPiece (call $svgPiece (i32.const 32)))
+              (local.set $row (call $hostValueNumber (local.get $clips)))
+              (local.set $element (call $hostValueFirstChild (local.get $clips)))
+              (local.set $column (f64.const 0))
+              (block $affineDone (loop $affine
+                (br_if $affineDone (f64.ge (local.get $column) (local.get $row)))
+                (if (f64.gt (local.get $column) (f64.const 0)) (then (call $textAppendPiece (call $svgPiece (i32.const 34)))))
+                (call $svgValueText (local.get $element))
+                (local.set $element (call $hostValueNext (local.get $element)))
+                (local.set $column (f64.add (local.get $column) (f64.const 1)))
+                (br $affine)))
+              (call $textAppendPiece (call $svgPiece (i32.const 33)))
+              (call $svgClose)
+              (local.set $element (i32.sub (global.get $svgElements) (i32.const 1)))))
+          (call $svgAppend (local.get $element))
+          (local.set $value (call $hostValueNext (local.get $clips)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $paint)))
+        (call $textOutput)
+        (return (i32.const 1))))
+    (if (call $svgIsPiece (local.get $kind) (i32.const 45))
+      (then
+        ;; Commands: whether the geometry has a width, geometry x, y,
+        ;; width, height, command index, clip depth, clip count, clips.
+        (local.set $count (i32.trunc_sat_f64_u (call $hostValueNumber (local.get $value))))
+        (local.set $value (call $hostValueNext (local.get $value)))
+        (block $commandsDone (loop $commands
+          (br_if $commandsDone (i32.eqz (local.get $count)))
+          (if (f64.ne (call $hostValueNumber (local.get $value)) (f64.const 0))
+            (then
+              (local.set $element (call $svgRectangle (call $hostValueNext (local.get $value))))
+              (call $svgAttributeValue (local.get $element) (i32.const 35) (call $svgSkip (local.get $value) (i32.const 5)))
+              (call $svgAttributePiece (local.get $element) (i32.const 25)
+                (select (i32.const 26) (i32.const 16) (f64.gt (call $hostValueNumber (call $svgSkip (local.get $value) (i32.const 6))) (f64.const 0))))
+              (call $svgAppend (local.get $element))))
+          (local.set $clips (i32.trunc_sat_f64_u (call $hostValueNumber (call $svgSkip (local.get $value) (i32.const 7)))))
+          (local.set $element (call $svgSkip (local.get $value) (i32.const 8)))
+          (block $clipsDone (loop $clipLoop
+            (br_if $clipsDone (i32.eqz (local.get $clips)))
+            (local.set $row (f64.convert_i32_u (call $svgRectangle (local.get $element))))
+            (call $svgAttributeValue (i32.trunc_f64_u (local.get $row)) (i32.const 35) (call $svgSkip (local.get $value) (i32.const 5)))
+            (call $svgAttributePiece (i32.trunc_f64_u (local.get $row)) (i32.const 25) (i32.const 36))
+            (call $svgAppend (i32.trunc_f64_u (local.get $row)))
+            (local.set $element (call $svgSkip (local.get $element) (i32.const 4)))
+            (local.set $clips (i32.sub (local.get $clips) (i32.const 1)))
+            (br $clipLoop)))
+          (local.set $value (local.get $element))
+          (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+          (br $commands)))
+        (call $textOutput)
+        (return (i32.const 1))))
+    (if (call $svgIsPiece (local.get $kind) (i32.const 46))
+      (then
+        ;; Tiles: tile count, columns, tile size, then whether each tile
+        ;; is dirty.
+        (local.set $count (i32.trunc_sat_f64_u (call $hostValueNumber (local.get $value))))
+        (local.set $columns (call $hostValueNumber (call $svgSkip (local.get $value) (i32.const 1))))
+        (local.set $tileSize (call $hostValueNumber (call $svgSkip (local.get $value) (i32.const 2))))
+        (local.set $width (call $hostValueNumber (call $hostValueAt (i32.const 2))))
+        (local.set $height (call $hostValueNumber (call $hostValueAt (i32.const 3))))
+        (local.set $value (call $svgSkip (local.get $value) (i32.const 3)))
+        (block $tilesDone (loop $tiles
+          (br_if $tilesDone (i32.ge_u (local.get $index) (local.get $count)))
+          (if (f64.ne (call $hostValueNumber (local.get $value)) (f64.const 0))
+            (then
+              ;; ECMAScript %: the remainder with the dividend's sign.
+              (local.set $column (call $svgRemainder (f64.convert_i32_u (local.get $index)) (local.get $columns)))
+              (local.set $row (f64.floor (f64.div (f64.convert_i32_u (local.get $index)) (local.get $columns))))
+              (local.set $element (call $svgCreate (i32.const 2)))
+              (call $svgAttributeNumber (local.get $element) (i32.const 11) (f64.mul (local.get $column) (local.get $tileSize)))
+              (call $svgAttributeNumber (local.get $element) (i32.const 12) (f64.mul (local.get $row) (local.get $tileSize)))
+              (call $svgAttributeNumber (local.get $element) (i32.const 7)
+                (f64.min (local.get $tileSize) (f64.sub (local.get $width) (f64.mul (local.get $column) (local.get $tileSize)))))
+              (call $svgAttributeNumber (local.get $element) (i32.const 8)
+                (f64.min (local.get $tileSize) (f64.sub (local.get $height) (f64.mul (local.get $row) (local.get $tileSize)))))
+              (call $svgStroke (local.get $element) (i32.const 1))
+              (call $svgAttributePiece (local.get $element) (i32.const 25) (i32.const 37))
+              (call $svgAttributeNumber (local.get $element) (i32.const 38) (f64.convert_i32_u (local.get $index)))
+              (call $svgAppend (local.get $element))))
+          (local.set $value (call $hostValueNext (local.get $value)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $tiles)))
+        (call $textOutput)
+        (return (i32.const 1))))
+    (call $textBegin)
+    (call $textAppendPiece (call $svgPiece (i32.const 47)))
+    (call $svgValueText (local.get $kind))
+    (call $textFail (i32.const 18))
+    (i32.const 0))
+
+  ;; ECMAScript % of two numbers (fmod: the dividend's sign).
+  (func $svgRemainder (param $dividend f64) (param $divisor f64) (result f64)
+    (f64.sub (local.get $dividend)
+      (f64.mul (f64.trunc (f64.div (local.get $dividend) (local.get $divisor))) (local.get $divisor))))

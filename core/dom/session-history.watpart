@@ -1,0 +1,159 @@
+  ;; The session history of a document (HTML "session history"), its
+  ;; visibility state, and the screen of a component environment. The core
+  ;; keeps the entry count and the current entry of each document; the
+  ;; host keeps each entry's URL and state at the same index.
+  ;;
+  ;; Document cell (32 bytes): next0, document8 (i64), count16, index20,
+  ;; hidden24 (the visibility state is hidden), dateFacts28 (the date and
+  ;; time facts of the document's language, input-date-fields.watpart).
+  (global $historyCells (mut i32) (i32.const 0))
+
+  ;; history_go: HISTORY_GO_RELOAD (a delta of 0 reloads), HISTORY_GO_NONE
+  ;; (the entry is out of range), else the index of the entry it moves to.
+  (global $HISTORY_GO_RELOAD i32 (i32.const -2))
+  (global $HISTORY_GO_NONE i32 (i32.const -1))
+
+  (func $historyCell (param $document i64) (result i32)
+    (local $cell i32)
+    (local.set $cell (global.get $historyCells))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $document)) (then (return (local.get $cell))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (local.set $cell (call $allocate (i32.const 32)))
+    (i32.store (local.get $cell) (global.get $historyCells))
+    (i64.store offset=8 (local.get $cell) (local.get $document))
+    (i32.store offset=16 (local.get $cell) (i32.const 1))
+    (i32.store offset=20 (local.get $cell) (i32.const 0))
+    (i32.store offset=24 (local.get $cell) (i32.const 0))
+    (i32.store offset=28 (local.get $cell) (i32.const 0))
+    (global.set $historyCells (local.get $cell))
+    (local.get $cell))
+
+  (func $historyRequire (param $document i64) (result i32)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))
+    (call $historyCell (local.get $document)))
+
+  ;; Sets the visibility state of document $document ($hidden 1: hidden).
+  ;; Returns 1 when it changed: the host fires visibilitychange.
+  (func (export "document_visibility_set") (param $document i64) (param $hidden i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (local.set $hidden (i32.ne (local.get $hidden) (i32.const 0)))
+    (if (i32.eq (i32.load offset=24 (local.get $cell)) (local.get $hidden)) (then (return (i32.const 0))))
+    (i32.store offset=24 (local.get $cell) (local.get $hidden))
+    (i32.const 1))
+
+  ;; Whether the visibility state of document $document is hidden (visible
+  ;; by default).
+  (func (export "document_hidden") (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.load offset=24 (local.get $cell)))
+
+  ;; A new session history of document $document: one entry, current.
+  (func (export "history_start") (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.store offset=16 (local.get $cell) (i32.const 1))
+    (i32.store offset=20 (local.get $cell) (i32.const 0))
+    (i32.const 1))
+
+  ;; Pushes an entry after the current one: the entries after it are
+  ;; dropped. Returns the index of the new current entry, which is also
+  ;; the number of entries the host keeps before it adds the new one.
+  (func (export "history_push") (param $document i64) (result i32)
+    (local $cell i32) (local $index i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (local.set $index (i32.add (i32.load offset=20 (local.get $cell)) (i32.const 1)))
+    (i32.store offset=20 (local.get $cell) (local.get $index))
+    (i32.store offset=16 (local.get $cell) (i32.add (local.get $index) (i32.const 1)))
+    (local.get $index))
+
+  ;; The index of the current entry.
+  (func (export "history_index") (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.load offset=20 (local.get $cell)))
+
+  ;; history.length.
+  (func (export "history_length") (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.load offset=16 (local.get $cell)))
+
+  ;; history.go($delta): a delta that is not finite is 0 and the rest is
+  ;; truncated; 0 reloads; an entry out of range does nothing; else the
+  ;; entry becomes current. Returns HISTORY_GO_RELOAD, HISTORY_GO_NONE or
+  ;; the index of the new current entry.
+  (func (export "history_go") (param $document i64) (param $delta f64) (result i32)
+    (local $cell i32) (local $target f64)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $HISTORY_GO_NONE))))
+    (if (f64.ne (f64.sub (local.get $delta) (local.get $delta)) (f64.const 0)) (then (local.set $delta (f64.const 0))))
+    (local.set $delta (f64.trunc (local.get $delta)))
+    (if (f64.eq (local.get $delta) (f64.const 0)) (then (return (global.get $HISTORY_GO_RELOAD))))
+    (local.set $target (f64.add (f64.convert_i32_u (i32.load offset=20 (local.get $cell))) (local.get $delta)))
+    (if (i32.or (f64.lt (local.get $target) (f64.const 0))
+          (f64.ge (local.get $target) (f64.convert_i32_u (i32.load offset=16 (local.get $cell)))))
+      (then (return (global.get $HISTORY_GO_NONE))))
+    (i32.store offset=20 (local.get $cell) (i32.trunc_f64_u (local.get $target)))
+    (i32.trunc_f64_u (local.get $target)))
+
+  ;; The screen of an environment without a configured screen: width and
+  ;; availWidth the viewport width, height and availHeight the viewport
+  ;; height, colorDepth and pixelDepth 24 (SCREEN_FIELD_*).
+  (global $SCREEN_FIELD_WIDTH i32 (i32.const 0))
+  (global $SCREEN_FIELD_HEIGHT i32 (i32.const 1))
+  (global $SCREEN_FIELD_AVAIL_WIDTH i32 (i32.const 2))
+  (global $SCREEN_FIELD_AVAIL_HEIGHT i32 (i32.const 3))
+  (global $SCREEN_FIELD_COLOR_DEPTH i32 (i32.const 4))
+  (global $SCREEN_FIELD_PIXEL_DEPTH i32 (i32.const 5))
+  (func (export "screen_default") (param $field i32) (param $width f64) (param $height f64) (result f64)
+    (call $beginOperation)
+    (if (i32.or (i32.eq (local.get $field) (global.get $SCREEN_FIELD_WIDTH)) (i32.eq (local.get $field) (global.get $SCREEN_FIELD_AVAIL_WIDTH)))
+      (then (return (local.get $width))))
+    (if (i32.or (i32.eq (local.get $field) (global.get $SCREEN_FIELD_HEIGHT)) (i32.eq (local.get $field) (global.get $SCREEN_FIELD_AVAIL_HEIGHT)))
+      (then (return (local.get $height))))
+    (f64.const 24))
+
+  ;; The orientation of a screen without a configured orientation:
+  ;; SCREEN_LANDSCAPE_PRIMARY when it is at least as wide as high, else
+  ;; SCREEN_PORTRAIT_PRIMARY; the angle is 0.
+  (global $SCREEN_LANDSCAPE_PRIMARY i32 (i32.const 0))
+  (global $SCREEN_PORTRAIT_PRIMARY i32 (i32.const 1))
+  (func (export "screen_orientation") (param $width f64) (param $height f64) (result i32)
+    (call $beginOperation)
+    (select (global.get $SCREEN_LANDSCAPE_PRIMARY) (global.get $SCREEN_PORTRAIT_PRIMARY)
+      (f64.ge (local.get $width) (local.get $height))))
+
+  ;; A freed document drops its history.
+  (func $historyDisposeNode (param $handle i64)
+    (local $cell i32) (local $previous i32) (local $next i32)
+    (local.set $cell (global.get $historyCells))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $next (i32.load (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $historyCells (local.get $next))))
+          (call $free (local.get $cell)))
+        (else (local.set $previous (local.get $cell))))
+      (local.set $cell (local.get $next))
+      (br $cells))))

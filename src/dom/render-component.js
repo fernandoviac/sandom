@@ -37,6 +37,8 @@ import {
   readRasterArtifact,
 } from "./document-observation.js";
 import { compareObservations } from "./artifact-comparison.js";
+import { renderBackdrop } from "./render-animation.js";
+import { fitContentViewport } from "./render-planning.js";
 
 function positiveDimension(value, name) {
   const number = Number(value);
@@ -131,6 +133,7 @@ const COMPONENT_OPTION_NAMES = new Set([
   "requestFrame",
   "cancelFrame",
   "timeOrigin",
+  "background",
 ]);
 
 export async function renderComponent(
@@ -228,6 +231,10 @@ export async function renderComponent(
     options.environment,
     globalThis,
   );
+  // The color under the document's canvas: CSS color text, such as
+  // "transparent" for a component that sits on its host's own background;
+  // the renderer's white when omitted.
+  const background = renderBackdrop(options.background, false);
   if (!["auto", "webgpu", "webgl2"].includes(graphicsBackend)) {
     throw new RangeError(
       `Unknown graphicsBackend ${JSON.stringify(graphicsBackend)}`,
@@ -356,6 +363,7 @@ export async function renderComponent(
     surface = backend.createRenderSurface(document.documentElement, {
       capturePaintArtifact: true,
       graphicsBackend,
+      background,
       viewport: componentViewport,
       initializePersistentRenderer: false,
       // A high-dynamic-range display switches the working encoding to the
@@ -736,6 +744,16 @@ export async function renderComponent(
       }
     };
 
+    // The viewport takes the size, and the component hears resize as a
+    // page does when its window resizes.
+    const resizeViewport = (nextWidth, nextHeight, nextDeviceScale) => {
+      surface.viewport.resizeTo(nextWidth, nextHeight, nextDeviceScale);
+      enterComponentCode(document, () => {
+        componentEnvironment.viewportDidResize();
+        dispatchEvent(globalThis, createEvent("resize"));
+        dispatchEvent(globalThis.visualViewport, createEvent("resize"));
+      }, undefined, []);
+    };
     const session = Object.freeze({
       render(request = {}) {
         if (!request || typeof request !== "object" || Array.isArray(request)) {
@@ -809,22 +827,54 @@ export async function renderComponent(
           ) {
             throw new TypeError("resize environment must be an object");
           }
-          const nextWidth = positiveDimension(environment.width, "width");
-          const nextHeight = positiveDimension(environment.height, "height");
-          const nextDeviceScale = positiveDimension(
-            environment.deviceScale ?? surface.viewport.deviceScale,
-            "deviceScale",
+          resizeViewport(
+            positiveDimension(environment.width, "width"),
+            positiveDimension(environment.height, "height"),
+            positiveDimension(
+              environment.deviceScale ?? surface.viewport.deviceScale,
+              "deviceScale",
+            ),
           );
-          surface.viewport.resizeTo(
-            nextWidth,
-            nextHeight,
-            nextDeviceScale,
-          );
-          enterComponentCode(document, () => {
-            componentEnvironment.viewportDidResize();
-            dispatchEvent(globalThis, createEvent("resize"));
-            dispatchEvent(globalThis.visualViewport, createEvent("resize"));
-          }, undefined, []);
+          return await renderCurrentSurface();
+        });
+      },
+      // The paint extent of the component's root container in CSS px
+      // ({ x, y, width, height }: its ink, shadows and outlines included),
+      // or null when it paints nothing, after a frame renders the current
+      // state.
+      paintExtent() {
+        return runOperation(async () => {
+          await renderCurrentSurface();
+          return surface.paintExtent(container);
+        });
+      },
+      // Fits the viewport to the component, as `sandom render` fits a
+      // page (fitContentViewport): each measurement resizes the viewport,
+      // as resize() does, and reads the paint extent. `start`, { width,
+      // height } in CSS px, is the first viewport and caps the width (the
+      // column that holds the component); 1280 by 720 without it. The
+      // frames then show the fitted region alone. Returns { width, height,
+      // region, measurements, frame }: the fit and the frame at it.
+      fit(request = {}) {
+        return runOperation(async () => {
+          validateClosedRecord(request, new Set(["start"]), "fit request");
+          surface.setVisibleRectangle(null);
+          const deviceScale = surface.viewport.deviceScale;
+          const fitted = await fitContentViewport(async ({ width, height }) => {
+            resizeViewport(width, height, deviceScale);
+            await renderCurrentSurface();
+            return surface.paintExtent(container);
+          }, request.start === undefined ? {} : { start: request.start });
+          resizeViewport(fitted.width, fitted.height, deviceScale);
+          surface.setVisibleRectangle(fitted.region);
+          return Object.freeze({ ...fitted, frame: await renderCurrentSurface() });
+        });
+      },
+      // The rectangle of the viewport that frames show, in CSS px, or null
+      // for the whole viewport (fit() sets the fitted region).
+      setVisibleRectangle(rectangle) {
+        return runOperation(async () => {
+          surface.setVisibleRectangle(rectangle);
           return await renderCurrentSurface();
         });
       },

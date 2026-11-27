@@ -1,0 +1,124 @@
+  ;; ==========================================================================
+  ;; Mutable state
+  ;; ==========================================================================
+
+  ;; Write cursors — current byte offset into output buffers.
+  (global $commandCursor (mut i32) (i32.const 0))
+  (global $glyphCursor   (mut i32) (i32.const 0))
+  (global $batchCursor   (mut i32) (i32.const 0))
+
+  ;; Stack depths.
+  (global $walkDepth    (mut i32) (i32.const 0))
+  (global $clipDepth    (mut i32) (i32.const 0))
+  (global $opacityDepth (mut i32) (i32.const 0))
+
+  ;; Margin-collapsing return scratch (Slice 3). $layoutBlock writes its
+  ;; collapsed top/bottom margin sets here just before returning; the parent
+  ;; reads them immediately after the call (before any further $layoutBlock call
+  ;; clobbers them — WAT has no concurrency, so a single slot is safe). A margin
+  ;; set is {posMax, negMin}; the collapse-through flag means the box is empty so
+  ;; its top and bottom sets are one adjoining set. (See PLAN Slice 3 design.)
+  (global $retTopPos   (mut f32) (f32.const 0))   ;; collapsed top margin: max of positives
+  (global $retTopNeg   (mut f32) (f32.const 0))   ;; collapsed top margin: min of negatives
+  (global $retBotPos   (mut f32) (f32.const 0))
+  (global $retBotNeg   (mut f32) (f32.const 0))
+  (global $retCollapseThrough (mut i32) (i32.const 0))
+  ;; F4 finding #29 (fuzz tree #1386): would this box's layout have
+  ;; ABORTED in Blink — an interior non-adjoining-flavor clearance hit
+  ;; fired while adjoining floats were already riding the chain (the
+  ;; HandleFloat abort flag, bla.cc:1737-1739, then the resolve ≠
+  ;; expected aborts). The hit-site ordering test is exclSnap >
+  ;; childBaseCount (riding entries existed BEFORE the hit child).
+  ;; Propagates up through chain-link sites (Blink: the abort cascades
+  ;; through unresolved ancestors); reported by ct and non-ct boxes
+  ;; alike (a swallowed interior pin makes the PROVISIONAL report
+  ;; non-ct, but the abort info must survive to the outer pin). The
+  ;; consumer is the outer resolved-flavor pin: it re-derives the
+  ;; relayout (gen bump) so interior hits at the inherited line
+  ;; evaporate (Blink's estimate test at the forced offset,
+  ;; bla.cc:2406-2414) — and a re-derived relayout that comes back
+  ;; collapse-through is a flow PASS-THROUGH.
+  (global $retChainAbort (mut i32) (i32.const 0))
+  ;; #36 (fuzz tree #2871): did the reporting box's own top stay OPEN and
+  ;; UNRESOLVED through its whole layout (topOpen && never sawInFlow)?
+  ;; Its interior floats are then still ADJOINING when it returns —
+  ;; Blink's unpositioned floats escape it, and a clearance resolve at
+  ;; an ancestor ABORTS on them (the #28 forced-line ride's only
+  ;; source). A box that resolved internally (any in-flow child, or a
+  ;; solid top) positioned its own floats at its resolved offset — no
+  ;; abort, no line, no ride. Set unconditionally at report time
+  ;; (stale-leak rule); zeroed for abs.
+  (global $retTopNeverResolved (mut i32) (i32.const 0))
+  ;; #38 (fuzz tree #4103): an UNPINNED resolved-flavor clearance hit
+  ;; (#18b) inside this collapse-through box froze the deferred chain's
+  ;; PLACEMENT strut at the hit moment — the parent folds this box's
+  ;; retPreAppend (the frozen value), NEVER its retBot, into its own
+  ;; placement union, and freezes onward. Margins appended after the
+  ;; hit still propagate FORWARD (retBot), they just cannot move the
+  ;; chain (Blink: the box resolved itself mid-layout at the hit;
+  ;; #29's rule extended to the unpinned flavor's placement).
+  (global $retCtHitFroze (mut i32) (i32.const 0))
+  ;; F3 step 4 (collapse-through boxes only): the riding strut WITHOUT the
+  ;; box's own block-end margin — union(own top set incl. folded internals,
+  ;; the trailing internal run). Blink computes a cleared self-collapsing
+  ;; box's clearance against EndMarginStrut() BEFORE the block-end append
+  ;; (bla.cc:2906), and max/min folding makes that set unrecoverable from
+  ;; retTop/retBot after the fact — Chrome-probed: float 100-bottom,
+  ;; #zero{mt:-20,[mt:40,mb:-30]} then a follower → follower at 100
+  ;; (base 90 = C − Sum({40,-30})), where retTop's sum (20) puts it at 90
+  ;; and retBot coincides only when the box's own block-end is 0.
+  (global $retPreAppendPos (mut f32) (f32.const 0))
+  (global $retPreAppendNeg (mut f32) (f32.const 0))
+  ;; F4 finding #18c: the DEAD-margin report channel. Margins of an
+  ;; unpinned affected cleared child (chain-site resolved-flavor hit
+  ;; blocked by adjoining floats — see $ctNoPin) are POSITION-DEAD:
+  ;; excluded from the escape, preAppend, and same-level sibling gaps
+  ;; (Chrome probes D1/D2), but once reported UP through an open bottom
+  ;; they join the PARENT-level sibling gaps (probe D3: a root-level
+  ;; solid after the wrapper gaps by collapse(strut, dead)) — while
+  ;; still never placing collapse-through wrappers (fuzz tree #394:
+  ;; the wrapper chain sits at the strut-only position). A closed
+  ;; bottom drops them. Reported separately from retBot so the
+  ;; parent's run/preAppend never absorb them.
+  (global $retDeadPos (mut f32) (f32.const 0))
+  (global $retDeadNeg (mut f32) (f32.const 0))
+  ;; One past the highest node index this $layoutBlock call laid out (itself +
+  ;; all in-flow + absolute descendants). Lets the parent shift a child's whole
+  ;; subtree when a post-layout margin collapse changes its Y. Tracked as a
+  ;; high-water mark in a mutable global because nodes aren't strictly contiguous.
+  (global $maxLaidIndex (mut i32) (i32.const 0))
+
+  ;; Change tracking: how many nodes the intrinsic pass actually RECOMPUTED this
+  ;; run (vs skipped via a valid cache). Reset at the top-level call, read by the
+  ;; cache test to prove "cache hits skip recompute". See
+  ;; design/layout-engine.md.
+  (global $intrinsicComputeCount (mut i32) (i32.const 0))
+
+  ;; $layoutFlex reports the children's total cross-axis extent here, so the
+  ;; flex container's auto cross size (auto height for a row) can pick it up —
+  ;; the flex analogue of cursorY for block flow.
+  (global $flexCrossExtent (mut f32) (f32.const 0))
+  ;; $flexJustify outputs leading offset + per-item spacing here.
+  (global $flexLeading (mut f32) (f32.const 0))
+  (global $flexSpacing (mut f32) (f32.const 0))
+
+  ;; $shapeTextRun outputs the shaped run's min-content (widest unbreakable
+  ;; word) and max-content (whole run, one line) in PX here, for
+  ;; $computeIntrinsic's DISPLAY_TEXT branch to read (Slice 6D).
+  (global $textShapeMinContent (mut f32) (f32.const 0))
+  (global $textShapeMaxContent (mut f32) (f32.const 0))
+  ;; The same scan's first word and the widest of its other words, which a
+  ;; text-indent on the first line takes apart, and its word count.
+  (global $textShapeFirstWord (mut f32) (f32.const 0))
+  (global $textShapeRestMinContent (mut f32) (f32.const 0))
+  (global $textShapeWordCount (mut i32) (i32.const 0))
+  ;; $layoutText reports its stacked-line-boxes content height here, the
+  ;; text analogue of $flexCrossExtent (a leaf content function reporting
+  ;; its own extent back to $layoutBlock's generic auto-height path). Read
+  ;; immediately by the SAME $layoutBlock call that triggered it, so no
+  ;; staleness risk (unlike a hypothetical per-node line-height/baseline
+  ;; global would have — emit_commands runs in a LATER pass over ALL
+  ;; nodes, so it recomputes line-height/baseline itself from the node +
+  ;; font table rather than trusting any $layoutText-time scratch value).
+  (global $textContentHeight (mut f32) (f32.const 0))
+

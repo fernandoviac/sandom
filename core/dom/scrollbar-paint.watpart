@@ -1,0 +1,532 @@
+  ;; Sandom's scrollbar drawing (design/scrollbars.md, "Drawing"; binding:
+  ;; src/dom/scrollbar-paint.js): the backdrop of a scroller's bars, and the
+  ;; painted parts of one bar from its descriptor, its visibility and its
+  ;; colours. The parts go to f64 slots from 0x036c9740 (scroll_bar_value
+  ;; index 8 + part * 10 + field): role (0 corner, 1 track, 2 edge, 3 thumb),
+  ;; x, y, width, height, radius, then the colour's r, g, b and a.
+  ;;
+  ;; - Overlay: a slim, fully rounded thumb inside a 12 px box (10 px thin).
+  ;;   Under the pointer the box widens by 4 px (OVERLAY_SCROLLBAR_EXPANSION)
+  ;;   away from the scroller's edge, the thumb widens with it, and a track
+  ;;   with a 1 px edge line on the content side fades in.
+  ;; - Classic: a 15 px bar (11 px thin): an opaque track with a 1 px edge
+  ;;   line next to the content, and a rounded thumb inset in the bar, darker
+  ;;   under the pointer and darker again while pressed. Two bars of one
+  ;;   scroller fill their corner with the track colour.
+  ;; The thumb's cross-axis inset is 4 px, 3 px in a thin bar.
+
+  ;; The backdrop of the bars of element $handle: 1 dark, 0 light. The
+  ;; layers are background colours: for the viewport ($viewport 1, $handle
+  ;; the root element) the root's and then, for an html root, the body's, of
+  ;; which the first visible one counts; for an element scroller its own and
+  ;; its ancestors' outward (a shadow root's host follows it), each visible
+  ;; one counting up to the first opaque one. The layers composite,
+  ;; outermost first, over the white canvas; as in Chrome an HSL lightness
+  ;; of 0.5 or less is dark.
+  (func $scrollbarBackdrop (export "scroll_bar_backdrop") (param $handle i64) (param $viewport i32) (result i32)
+    (local $count i32) (local $last i32) (local $index i32) (local $alpha f64)
+    (local $red f64) (local $green f64) (local $blue f64)
+    (local $node i32) (local $cursor i32) (local $body i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $cursor (i32.wrap_i64 (local.get $handle)))
+    (if (local.get $viewport)
+      (then
+        (global.set $scrollbarLayers (call $allocateTransient (i32.const 8)))
+        (i32.store (global.get $scrollbarLayers) (call $scrollbarBackground (local.get $cursor)))
+        (local.set $count (i32.const 1))
+        (if (i32.and (call $sceneTagIs (local.get $node) (i32.const 0x03600708) (i32.const 4)) (i32.ne (i32.load offset=12 (local.get $node)) (i32.const 0)))
+          (then
+            (local.set $body (call $documentChildPart (call $slotNode (i32.load offset=12 (local.get $node))) (global.get $DOCUMENT_CHILD_BODY)))
+            (if (local.get $body)
+              (then
+                (i32.store offset=4 (global.get $scrollbarLayers) (call $scrollbarBackground (local.get $body)))
+                (local.set $count (i32.const 2)))))))
+      (else
+        (block $counted (loop $ancestors
+          (br_if $counted (if (result i32) (local.get $cursor)
+            (then (i32.ne (i32.load (call $slotNode (local.get $cursor))) (i32.const 1)))
+            (else (i32.const 1))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (local.set $cursor (call $scrollbarParent (local.get $cursor)))
+          (br $ancestors)))
+        (global.set $scrollbarLayers (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+        (local.set $cursor (i32.wrap_i64 (local.get $handle)))
+        (block $filled (loop $fill
+          (br_if $filled (i32.ge_u (local.get $index) (local.get $count)))
+          (i32.store (i32.add (global.get $scrollbarLayers) (i32.shl (local.get $index) (i32.const 2))) (call $scrollbarBackground (local.get $cursor)))
+          (local.set $cursor (call $scrollbarParent (local.get $cursor)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $fill)))
+        (local.set $index (i32.const 0))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    ;; $last: one past the innermost layer that counts.
+    (local.set $last (i32.const -1))
+    (block $found (loop $scan
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $alpha (call $scrollbarLayer (local.get $index) (i32.const 3)))
+      (if (f64.ne (local.get $alpha) (f64.const 0))
+        (then
+          (local.set $last (local.get $index))
+          (br_if $found (i32.or (local.get $viewport) (f64.ge (local.get $alpha) (f64.const 1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (local.set $red (f64.const 1))
+    (local.set $green (f64.const 1))
+    (local.set $blue (f64.const 1))
+    (local.set $index (local.get $last))
+    (block $composited (loop $composite
+      (br_if $composited (i32.lt_s (local.get $index) (i32.const 0)))
+      (local.set $alpha (call $scrollbarLayer (local.get $index) (i32.const 3)))
+      (if (f64.ne (local.get $alpha) (f64.const 0))
+        (then
+          (local.set $red (call $scrollbarOver (call $scrollbarLayer (local.get $index) (i32.const 0)) (local.get $red) (local.get $alpha)))
+          (local.set $green (call $scrollbarOver (call $scrollbarLayer (local.get $index) (i32.const 1)) (local.get $green) (local.get $alpha)))
+          (local.set $blue (call $scrollbarOver (call $scrollbarLayer (local.get $index) (i32.const 2)) (local.get $blue) (local.get $alpha)))))
+      ;; The viewport counts one layer only.
+      (br_if $composited (local.get $viewport))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $composite)))
+    (f64.le
+      (f64.div
+        (f64.add (f64.max (f64.max (local.get $red) (local.get $green)) (local.get $blue))
+          (f64.min (f64.min (local.get $red) (local.get $green)) (local.get $blue)))
+        (f64.const 2))
+      (f64.const 0.5)))
+
+  ;; Background layers of the last scroll_bar_backdrop: COLOR_RGBA pointers,
+  ;; 0 for none.
+  (global $scrollbarLayers (mut i32) (i32.const 0))
+  (func $scrollbarLayer (param $layer i32) (param $channel i32) (result f64)
+    (local $color i32)
+    (local.set $color (i32.load (i32.add (global.get $scrollbarLayers) (i32.shl (local.get $layer) (i32.const 2)))))
+    (if (i32.eqz (local.get $color)) (then (return (f64.const 0))))
+    (f64.load (i32.add (local.get $color) (i32.shl (local.get $channel) (i32.const 3)))))
+  ;; The background colour (a COLOR_RGBA record) of element slot $index, or
+  ;; 0 for none.
+  (func $scrollbarBackground (param $index i32) (result i32)
+    (local $node i32) (local $slot i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (local.set $slot (call $sceneStoreScalar (call $sceneStore (local.get $node)) (i32.const 0x03606db0) (i32.const 2)))
+    (if (i32.or (i32.eqz (local.get $slot)) (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 17))) (then (return (i32.const 0))))
+    (i32.add (local.get $slot) (i32.const 8)))
+  ;; The parent of slot $index, or the host of a parent shadow root; 0 at a
+  ;; root.
+  (func $scrollbarParent (param $index i32) (result i32)
+    (local $parent i32)
+    (local.set $index (i32.load offset=16 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (local.set $parent (call $slotNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $parent)) (i32.const 11)) (then (return (i32.load offset=40 (local.get $parent)))))
+    (local.get $index))
+
+  ;; The authored scrollbar-color of element $handle: 1 with the thumb and
+  ;; track COLOR_RGBA records (64 bytes) as the output, or 0 for auto.
+  (data (i32.const 0x036e6620) "scrollbarColor")
+  (func $scrollbarAuthorColors (export "scroll_bar_author_colors") (param $handle i64) (result i32)
+    (local $node i32) (local $store i32) (local $entry i32) (local $out i32) (local $index i32) (local $item i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (local.set $store (call $sceneStore (local.get $node)))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x036e6620) (i32.const 14)))
+    (if (i32.or (i32.eqz (local.get $entry))
+          (i32.or (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (i32.lt_u (i32.load offset=28 (local.get $entry)) (i32.const 2))))
+      (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.const 64)))
+    (block $done (loop $colors
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 2)))
+      (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))))
+      (if (i32.or (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 1)))
+            (i32.ne (i32.load offset=8 (local.get $item)) (i32.const 17)))
+        (then (return (i32.const 0))))
+      (memory.copy (i32.add (local.get $out) (i32.shl (local.get $index) (i32.const 5))) (i32.add (local.get $item) (i32.const 12)) (i32.const 32))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $colors)))
+    (call $setStringOutput (local.get $out) (i32.const 64))
+    (i32.const 1))
+
+  ;; The colours of a scroller's bars: five COLOR_RGBA records (thumb,
+  ;; hover, pressed, track, edge) as the output. Authored scrollbar-color
+  ;; gives the thumb (hover and pressed too) and the track, and no edge
+  ;; (SCROLL_BAR_COLORS_AUTHORED); else the palette of the style ($classic)
+  ;; and of the backdrop (SCROLL_BAR_COLORS_PALETTE). $handle is the
+  ;; scroller, or the root element for the viewport's bars ($viewport 1).
+  ;; The palettes: overlay light and dark, classic light and dark; each
+  ;; colour red, green, blue (0-255) and alpha in hundredths.
+  (global $SCROLL_BAR_COLORS_PALETTE i32 (i32.const 1))
+  (global $SCROLL_BAR_COLORS_AUTHORED i32 (i32.const 2))
+  (data (i32.const 0x036e5d90)
+    "\00\00\00\2d\00\00\00\38\00\00\00\46\fa\fa\fa\5a\00\00\00\0c"
+    "\ff\ff\ff\2d\ff\ff\ff\3a\ff\ff\ff\4a\1c\1c\1c\5a\ff\ff\ff\0e"
+    "\c2\c2\c2\64\a8\a8\a8\64\8c\8c\8c\64\f6\f6\f6\64\e2\e2\e2\64"
+    "\6e\6e\6e\64\86\86\86\64\a0\a0\a0\64\2a\2a\2a\64\3b\3b\3b\64")
+  (func $scrollBarColors (param $handle i64) (param $viewport i32) (param $classic i32) (result i32)
+    (local $authored i32) (local $source i32) (local $palette i32) (local $index i32) (local $color i32) (local $out i32)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $authored (call $scrollbarAuthorColors (local.get $handle)))
+    (local.set $source (global.get $outputPointer))
+    (if (i32.eqz (local.get $authored))
+      (then (local.set $palette (i32.add (select (i32.const 2) (i32.const 0) (local.get $classic))
+        (call $scrollbarBackdrop (local.get $handle) (local.get $viewport))))))
+    (local.set $out (call $allocateTransient (i32.mul (i32.const 5) (global.get $COLOR_RGBA_SIZE))))
+    (if (local.get $authored)
+      (then
+        (memory.copy (local.get $out) (local.get $source) (global.get $COLOR_RGBA_SIZE))
+        (memory.copy (i32.add (local.get $out) (global.get $COLOR_RGBA_SIZE)) (local.get $source) (global.get $COLOR_RGBA_SIZE))
+        (memory.copy (i32.add (local.get $out) (i32.mul (i32.const 2) (global.get $COLOR_RGBA_SIZE))) (local.get $source) (global.get $COLOR_RGBA_SIZE))
+        (memory.copy (i32.add (local.get $out) (i32.mul (i32.const 3) (global.get $COLOR_RGBA_SIZE)))
+          (i32.add (local.get $source) (global.get $COLOR_RGBA_SIZE)) (global.get $COLOR_RGBA_SIZE))
+        (memory.fill (i32.add (local.get $out) (i32.mul (i32.const 4) (global.get $COLOR_RGBA_SIZE))) (i32.const 0) (global.get $COLOR_RGBA_SIZE))
+        (call $setStringOutput (local.get $out) (i32.mul (i32.const 5) (global.get $COLOR_RGBA_SIZE)))
+        (return (global.get $SCROLL_BAR_COLORS_AUTHORED))))
+    (block $done (loop $colors
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 5)))
+      (local.set $color (i32.add (i32.const 0x036e5d90) (i32.shl (i32.add (i32.mul (local.get $palette) (i32.const 5)) (local.get $index)) (i32.const 2))))
+      (local.set $source (i32.add (local.get $out) (i32.mul (local.get $index) (global.get $COLOR_RGBA_SIZE))))
+      (f64.store (i32.add (local.get $source) (global.get $COLOR_RGBA_R)) (f64.div (f64.convert_i32_u (i32.load8_u (local.get $color))) (f64.const 255)))
+      (f64.store (i32.add (local.get $source) (global.get $COLOR_RGBA_G)) (f64.div (f64.convert_i32_u (i32.load8_u offset=1 (local.get $color))) (f64.const 255)))
+      (f64.store (i32.add (local.get $source) (global.get $COLOR_RGBA_B)) (f64.div (f64.convert_i32_u (i32.load8_u offset=2 (local.get $color))) (f64.const 255)))
+      (f64.store (i32.add (local.get $source) (global.get $COLOR_RGBA_A)) (f64.div (f64.convert_i32_u (i32.load8_u offset=3 (local.get $color))) (f64.const 100)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $colors)))
+    (call $setStringOutput (local.get $out) (i32.mul (i32.const 5) (global.get $COLOR_RGBA_SIZE)))
+    (global.get $SCROLL_BAR_COLORS_PALETTE))
+
+  (func $scrollbarOver (param $layer f64) (param $under f64) (param $alpha f64) (result f64)
+    (f64.add (f64.mul (local.get $layer) (local.get $alpha))
+      (f64.mul (local.get $under) (f64.sub (f64.const 1) (local.get $alpha)))))
+
+  ;; Input $index of $scrollBarPaint's list of f64 values.
+  (global $scrollbarInputs (mut i32) (i32.const 0))
+  (func $scrollbarInput (param $index i32) (result f64)
+    (f64.load (i32.add (global.get $scrollbarInputs) (i32.shl (local.get $index) (i32.const 3)))))
+  (data (i32.const 0x036e6900) "scroll_bars_paint: a bar of the tail has no visibility in the bar set; advance the set over the tail first")
+  (data (i32.const 0x036e6980) "scroll_bars_paint: a scroller of the tail has no element row in the publication")
+
+  ;; The painted parts of $scrollBarPaint: SCROLL_BAR_PART_SLOTS slots of
+  ;; scroll_bar_value each from slot SCROLL_BAR_PART_FIRST: the role
+  ;; (SCROLL_BAR_PART_*), x, y, width, height, radius and the colour's red,
+  ;; green, blue and alpha.
+  (global $SCROLL_BAR_PART_FIRST i32 (i32.const 8))
+  (global $SCROLL_BAR_PART_SLOTS i32 (i32.const 10))
+  (global $SCROLL_BAR_PART_CORNER i32 (i32.const 0))
+  (global $SCROLL_BAR_PART_TRACK i32 (i32.const 1))
+  (global $SCROLL_BAR_PART_EDGE i32 (i32.const 2))
+  (global $SCROLL_BAR_PART_THUMB i32 (i32.const 3))
+  ;; Writes one part's role, rectangle and radius; its colour follows.
+  (func $scrollbarPart (param $part i32) (param $role i32) (param $x f64) (param $y f64) (param $width f64) (param $height f64) (param $radius f64) (result i32)
+    (local $base i32)
+    (local.set $base (i32.add (i32.const 0x036c9700)
+      (i32.shl (i32.add (global.get $SCROLL_BAR_PART_FIRST) (i32.mul (local.get $part) (global.get $SCROLL_BAR_PART_SLOTS))) (i32.const 3))))
+    (f64.store (local.get $base) (f64.convert_i32_u (local.get $role)))
+    (f64.store offset=8 (local.get $base) (local.get $x))
+    (f64.store offset=16 (local.get $base) (local.get $y))
+    (f64.store offset=24 (local.get $base) (local.get $width))
+    (f64.store offset=32 (local.get $base) (local.get $height))
+    (f64.store offset=40 (local.get $base) (local.get $radius))
+    (local.get $base))
+
+  ;; Stores the colour at input $color (r, g, b, a), mixed toward the colour
+  ;; at $toward by $amount (when not 0) and its alpha scaled by $alpha.
+  (func $scrollbarPartColor (param $base i32) (param $color i32) (param $toward i32) (param $amount f64) (param $alpha f64)
+    (local $channel i32) (local $value f64)
+    (block $done (loop $channels
+      (br_if $done (i32.ge_u (local.get $channel) (i32.const 4)))
+      (local.set $value (call $scrollbarInput (i32.add (local.get $color) (local.get $channel))))
+      (if (f64.ne (local.get $amount) (f64.const 0))
+        (then
+          (local.set $value (f64.add (local.get $value)
+            (f64.mul (f64.sub (call $scrollbarInput (i32.add (local.get $toward) (local.get $channel))) (local.get $value))
+              (local.get $amount))))))
+      (if (i32.and (i32.eq (local.get $channel) (i32.const 3)) (f64.ne (local.get $alpha) (f64.const 1)))
+        (then (local.set $value (f64.mul (local.get $value) (local.get $alpha)))))
+      (f64.store offset=48 (i32.add (local.get $base) (i32.shl (local.get $channel) (i32.const 3))) (local.get $value))
+      (local.set $channel (i32.add (local.get $channel) (i32.const 1)))
+      (br $channels))))
+
+  ;; The painted parts of one bar, back to front, in CSS px of the viewport;
+  ;; returns their count. $values: a list of 41 f64 values: 0 overlay,
+  ;; 1 vertical, 2 content after the bar (a vertical bar on the left),
+  ;; 3 thickness, 4-7 track and 8-11 thumb rectangles, 12 thumb alpha,
+  ;; 13 track alpha, 14 expansion, 15 pointer (0 none, 1 hover, 2 pressed),
+  ;; 16 has an edge colour, 17-36 the thumb, hover, pressed, track and edge
+  ;; colours, 37 the scroller has a horizontal bar beside this vertical
+  ;; one, 38-39 that bar's track y and height, 40 the corner length a
+  ;; resize handle holds after the track.
+  ;; A hidden overlay bar has no parts; a classic vertical bar with a
+  ;; horizontal one paints their corner first.
+  (global $SCROLL_BAR_PAINT_VALUES i32 (i32.const 41))
+  (func $scrollBarPaint (param $values i32) (result i32)
+    (local $overlay i32) (local $vertical i32) (local $contentAfter i32) (local $thickness f64)
+    (local $thumbAlpha f64) (local $trackAlpha f64) (local $expansion f64) (local $pointer i32)
+    (local $inset f64) (local $grow f64) (local $size f64) (local $parts i32) (local $base i32)
+    (local $boxX f64) (local $boxY f64) (local $boxWidth f64) (local $boxHeight f64)
+    (local $length f64) (local $across f64)
+    (global.set $scrollbarInputs (local.get $values))
+    (local.set $overlay (f64.ne (call $scrollbarInput (i32.const 0)) (f64.const 0)))
+    (local.set $vertical (f64.ne (call $scrollbarInput (i32.const 1)) (f64.const 0)))
+    (if (i32.and (i32.and (i32.eqz (local.get $overlay)) (local.get $vertical))
+          (f64.ne (call $scrollbarInput (i32.const 37)) (f64.const 0)))
+      (then
+        (local.set $base (call $scrollbarPart (i32.const 0) (global.get $SCROLL_BAR_PART_CORNER)
+          (call $scrollbarInput (i32.const 4)) (call $scrollbarInput (i32.const 38))
+          (call $scrollbarInput (i32.const 6)) (call $scrollbarInput (i32.const 39)) (f64.const 0)))
+        (call $scrollbarPartColor (local.get $base) (i32.const 29) (i32.const 29) (f64.const 0) (f64.const 1))
+        (local.set $parts (i32.const 1))))
+    (local.set $thumbAlpha (call $scrollbarInput (i32.const 12)))
+    (local.set $trackAlpha (call $scrollbarInput (i32.const 13)))
+    (if (i32.and (f64.eq (local.get $thumbAlpha) (f64.const 0)) (f64.eq (local.get $trackAlpha) (f64.const 0)))
+      (then (return (local.get $parts))))
+    (local.set $contentAfter (i32.and (local.get $vertical) (f64.ne (call $scrollbarInput (i32.const 2)) (f64.const 0))))
+    (local.set $thickness (call $scrollbarInput (i32.const 3)))
+    (local.set $expansion (call $scrollbarInput (i32.const 14)))
+    (local.set $pointer (i32.trunc_f64_s (call $scrollbarInput (i32.const 15))))
+    (local.set $inset (select (f64.const 3) (f64.const 4)
+      (f64.lt (local.get $thickness) (select (f64.const 12) (f64.const 15) (local.get $overlay)))))
+    (local.set $grow (select (f64.mul (f64.const 4) (local.get $expansion)) (f64.const 0) (local.get $overlay)))
+    (local.set $size (f64.add (local.get $thickness) (local.get $grow)))
+    ;; The box keeps its outer edge and widens toward the content.
+    (if (local.get $vertical)
+      (then
+        (local.set $boxX (select (call $scrollbarInput (i32.const 4))
+          (f64.sub (call $scrollbarInput (i32.const 4)) (local.get $grow)) (local.get $contentAfter)))
+        (local.set $boxY (call $scrollbarInput (i32.const 5)))
+        (local.set $boxWidth (local.get $size))
+        (local.set $boxHeight (call $scrollbarInput (i32.const 7))))
+      (else
+        (local.set $boxX (call $scrollbarInput (i32.const 4)))
+        (local.set $boxY (f64.sub (call $scrollbarInput (i32.const 5)) (local.get $grow)))
+        (local.set $boxWidth (call $scrollbarInput (i32.const 6)))
+        (local.set $boxHeight (local.get $size))))
+    ;; The painted track and its edge line run on under a resize handle's
+    ;; corner (input 40, its length), so the track reaches the box's corner
+    ;; and the handle sits on it; the hit track and the thumb stop short.
+    (if (f64.gt (local.get $trackAlpha) (f64.const 0))
+      (then
+        (if (local.get $vertical)
+          (then (local.set $boxHeight (f64.add (local.get $boxHeight) (call $scrollbarInput (i32.const 40)))))
+          (else (local.set $boxWidth (f64.add (local.get $boxWidth) (call $scrollbarInput (i32.const 40))))))
+        (local.set $base (call $scrollbarPart (local.get $parts) (global.get $SCROLL_BAR_PART_TRACK)
+          (local.get $boxX) (local.get $boxY) (local.get $boxWidth) (local.get $boxHeight) (f64.const 0)))
+        (call $scrollbarPartColor (local.get $base) (i32.const 29) (i32.const 29) (f64.const 0) (local.get $trackAlpha))
+        (local.set $parts (i32.add (local.get $parts) (i32.const 1)))
+        (if (f64.ne (call $scrollbarInput (i32.const 16)) (f64.const 0))
+          (then
+            (local.set $base
+              (if (result i32) (local.get $vertical)
+                (then (call $scrollbarPart (local.get $parts) (global.get $SCROLL_BAR_PART_EDGE)
+                  (select (f64.sub (f64.add (local.get $boxX) (local.get $boxWidth)) (f64.const 1)) (local.get $boxX) (local.get $contentAfter))
+                  (local.get $boxY) (f64.const 1) (local.get $boxHeight) (f64.const 0)))
+                (else (call $scrollbarPart (local.get $parts) (global.get $SCROLL_BAR_PART_EDGE)
+                  (local.get $boxX) (local.get $boxY) (local.get $boxWidth) (f64.const 1) (f64.const 0)))))
+            (call $scrollbarPartColor (local.get $base) (i32.const 33) (i32.const 33) (f64.const 0) (local.get $trackAlpha))
+            (local.set $parts (i32.add (local.get $parts) (i32.const 1)))))))
+    (local.set $length (call $scrollbarInput (select (i32.const 11) (i32.const 10) (local.get $vertical))))
+    (local.set $across (f64.sub (local.get $size) (f64.mul (f64.const 2) (local.get $inset))))
+    (if (i32.and (f64.gt (local.get $thumbAlpha) (f64.const 0))
+          (i32.and (f64.gt (local.get $length) (f64.const 0)) (f64.gt (local.get $across) (f64.const 0))))
+      (then
+        (local.set $base
+          (if (result i32) (local.get $vertical)
+            (then (call $scrollbarPart (local.get $parts) (global.get $SCROLL_BAR_PART_THUMB)
+              (f64.add (local.get $boxX) (local.get $inset)) (call $scrollbarInput (i32.const 9))
+              (local.get $across) (local.get $length)
+              (f64.div (f64.min (local.get $across) (local.get $length)) (f64.const 2))))
+            (else (call $scrollbarPart (local.get $parts) (global.get $SCROLL_BAR_PART_THUMB)
+              (call $scrollbarInput (i32.const 8)) (f64.add (local.get $boxY) (local.get $inset))
+              (local.get $length) (local.get $across)
+              (f64.div (f64.min (local.get $across) (local.get $length)) (f64.const 2))))))
+        ;; Pressed takes the pressed colour; an overlay thumb mixes toward
+        ;; the hover colour as it expands; a classic one takes the hover
+        ;; colour under the pointer.
+        (if (i32.eq (local.get $pointer) (i32.const 2))
+          (then (call $scrollbarPartColor (local.get $base) (i32.const 25) (i32.const 25) (f64.const 0) (local.get $thumbAlpha)))
+          (else (if (local.get $overlay)
+            (then (call $scrollbarPartColor (local.get $base) (i32.const 17) (i32.const 21) (local.get $expansion) (local.get $thumbAlpha)))
+            (else (call $scrollbarPartColor (local.get $base)
+              (select (i32.const 21) (i32.const 17) (i32.eq (local.get $pointer) (i32.const 1)))
+              (i32.const 17) (f64.const 0) (local.get $thumbAlpha))))))
+        (local.set $parts (i32.add (local.get $parts) (i32.const 1)))))
+    (local.get $parts))
+
+  ;; The painted parts of the bars of a frame: geometry tail $tail
+  ;; ($tailLength bytes, scrollbars_tail or geometry_scrollbars_tail) at the
+  ;; visibility that the last advance of bar set $set gave each bar
+  ;; (scroll_bars_advance, or scroll_bars_advance_end). The viewport's bars
+  ;; take the colours of root element $root; each scroller names the row
+  ;; of its element in publication $publication. The standard output is
+  ;; one row per part, back to front (RASTER_PLAN_SCROLLBAR_ROW_SIZE: f32
+  ;; the scroller's row, -1 for the viewport's bars, then x, y, width and
+  ;; height in viewport CSS px, red, green, blue, alpha and the corner
+  ;; radius), as raster_plan_prepare takes them, then one
+  ;; SCROLL_BAR_PART_INFO_SIZE record per part: the index of its bar in the
+  ;; tail and its role (SCROLL_BAR_PART_*). Returns the count of parts, -1
+  ;; with the error.
+  (global $SCROLL_BAR_PART_INFO_SIZE i32 (i32.const 8))
+  (global $SCROLL_BAR_PART_INFO_BAR i32 (i32.const 0))
+  (global $SCROLL_BAR_PART_INFO_ROLE i32 (i32.const 4))
+  (func (export "scroll_bars_paint") (param $set i32) (param $tail i32) (param $tailLength i32) (param $root i64)
+    (param $publication i32) (result i32)
+    (local $result i32)
+    (global.set $operationNested (i32.const 0)) (call $beginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $scrollBarsPaint (local.get $set) (local.get $tail) (local.get $tailLength) (local.get $root)
+      (local.get $publication)))
+    (global.set $operationNested (i32.const 0))
+    (local.get $result))
+  (func $scrollBarsPaint (param $set i32) (param $tail i32) (param $tailLength i32) (param $root i64) (param $publication i32)
+    (result i32)
+    (local $count i32) (local $index i32) (local $block i32) (local $element i64) (local $vertical i32) (local $bar i32)
+    (local $owned i32) (local $values i32) (local $rows i32) (local $infos i32) (local $total i32) (local $parts i32)
+    (local $part i32) (local $source i32) (local $colors i32) (local $color i32) (local $channel i32) (local $other i32)
+    (local $row f32) (local $slot i32) (local $out i32) (local $failed i32)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const -1))))
+    (local.set $count (call $scrollbarsTailCount (local.get $tail) (local.get $tailLength)))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $publicationFind (local.get $publication))) (then (call $resourceError) (return (i32.const -1))))
+    ;; The colours allocate in the transient arena: work on owned copies.
+    (local.set $owned (call $allocate (local.get $tailLength)))
+    (memory.copy (local.get $owned) (local.get $tail) (local.get $tailLength))
+    (local.set $values (call $allocate (i32.shl (global.get $SCROLL_BAR_PAINT_VALUES) (i32.const 3))))
+    (local.set $rows (call $allocate (i32.add (i32.mul (i32.shl (local.get $count) (i32.const 2))
+      (global.get $ENGINE_RASTER_PLAN_SCROLLBAR_ROW_SIZE)) (i32.const 1))))
+    (local.set $infos (call $allocate (i32.add (i32.mul (i32.shl (local.get $count) (i32.const 2))
+      (global.get $SCROLL_BAR_PART_INFO_SIZE)) (i32.const 1))))
+    (block $done (loop $bars
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $block (i32.add (i32.add (local.get $owned) (global.get $GEOMETRY_TAIL_HEADER_SIZE))
+        (i32.mul (local.get $index) (global.get $GEOMETRY_SCROLLBAR_SIZE))))
+      (local.set $element (i64.load offset=$GEOMETRY_SCROLLBAR_TARGET (local.get $block)))
+      (local.set $vertical (i32.load offset=$GEOMETRY_SCROLLBAR_VERTICAL (local.get $block)))
+      (local.set $bar (call $scrollBarFind (i32.load offset=48 (local.get $set)) (i32.load offset=52 (local.get $set))
+        (local.get $element) (local.get $vertical)))
+      (if (i32.eqz (local.get $bar))
+        (then
+          (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e6900) (i32.const 106)
+            (local.get $index) (local.get $vertical))
+          (local.set $failed (i32.const 1)) (br $done)))
+      (local.set $row (f32.const -1))
+      (if (i64.ne (local.get $element) (i64.const 0))
+        (then
+          (local.set $slot (call $scrollBarElementRow (local.get $publication) (local.get $element)))
+          (if (i32.lt_s (local.get $slot) (i32.const 0))
+            (then
+              (call $setError (global.get $ERROR_KIND_NOT_FOUND) (i32.const 0x036e6980) (i32.const 79)
+                (i32.wrap_i64 (local.get $element)) (local.get $index))
+              (local.set $failed (i32.const 1)) (br $done)))
+          (local.set $row (f32.convert_i32_s (local.get $slot)))))
+      (local.set $source (call $scrollBarColors (select (local.get $root) (local.get $element) (i64.eqz (local.get $element)))
+        (i64.eqz (local.get $element)) (i32.load offset=4 (local.get $set))))
+      (if (i32.or (i32.eqz (local.get $source)) (i32.ne (global.get $errorKind) (i32.const 0)))
+        (then (local.set $failed (i32.const 1)) (br $done)))
+      (local.set $colors (global.get $outputPointer))
+      ;; The list of $scrollBarPaint.
+      (f64.store (local.get $values) (f64.convert_i32_u (i32.eqz (i32.load offset=4 (local.get $set)))))
+      (f64.store offset=8 (local.get $values) (f64.convert_i32_u (local.get $vertical)))
+      (f64.store offset=16 (local.get $values) (f64.convert_i32_u
+        (i32.eq (i32.load offset=$GEOMETRY_SCROLLBAR_SIDE (local.get $block)) (global.get $SCROLLBAR_SIDE_LEFT))))
+      (f64.store offset=24 (local.get $values) (f64.load (i32.add (local.get $block) (i32.add (global.get $GEOMETRY_SCROLLBAR_VALUES) (i32.const 48)))))
+      (memory.copy (i32.add (local.get $values) (i32.const 32)) (i32.add (local.get $block) (global.get $GEOMETRY_SCROLLBAR_TRACK)) (i32.const 32))
+      (memory.copy (i32.add (local.get $values) (i32.const 64)) (i32.add (local.get $block) (global.get $GEOMETRY_SCROLLBAR_THUMB)) (i32.const 32))
+      (f64.store offset=96 (local.get $values) (f64.load offset=64 (local.get $bar)))
+      (f64.store offset=104 (local.get $values) (f64.load offset=72 (local.get $bar)))
+      (f64.store offset=112 (local.get $values) (f64.load offset=80 (local.get $bar)))
+      (f64.store offset=120 (local.get $values) (f64.convert_i32_u (i32.load offset=60 (local.get $bar))))
+      (f64.store offset=128 (local.get $values) (f64.convert_i32_u (i32.ne (local.get $source) (global.get $SCROLL_BAR_COLORS_AUTHORED))))
+      (local.set $color (i32.const 0))
+      (block $colorsDone (loop $colorsCopy
+        (br_if $colorsDone (i32.ge_u (local.get $color) (i32.const 5)))
+        (local.set $channel (i32.const 0))
+        (block $channelsDone (loop $channels
+          (br_if $channelsDone (i32.ge_u (local.get $channel) (i32.const 4)))
+          (f64.store (i32.add (local.get $values) (i32.shl (i32.add (i32.const 17) (i32.add (i32.shl (local.get $color) (i32.const 2)) (local.get $channel))) (i32.const 3)))
+            (f64.load (i32.add (i32.add (local.get $colors) (i32.mul (local.get $color) (global.get $COLOR_RGBA_SIZE)))
+              (select (global.get $COLOR_RGBA_R) (select (global.get $COLOR_RGBA_G) (select (global.get $COLOR_RGBA_B) (global.get $COLOR_RGBA_A)
+                (i32.eq (local.get $channel) (i32.const 2))) (i32.eq (local.get $channel) (i32.const 1))) (i32.eqz (local.get $channel))))))
+          (local.set $channel (i32.add (local.get $channel) (i32.const 1)))
+          (br $channels)))
+        (local.set $color (i32.add (local.get $color) (i32.const 1)))
+        (br $colorsCopy)))
+      ;; A vertical bar's horizontal sibling: the classic corner between them.
+      (f64.store offset=296 (local.get $values) (f64.const 0))
+      (f64.store offset=304 (local.get $values) (f64.const 0))
+      (f64.store offset=312 (local.get $values) (f64.const 0))
+      (if (local.get $vertical)
+        (then
+          (local.set $other (call $scrollBarTailFind (local.get $owned) (local.get $count) (local.get $element) (i32.const 0)))
+          (if (local.get $other)
+            (then
+              (f64.store offset=296 (local.get $values) (f64.const 1))
+              (f64.store offset=304 (local.get $values) (f64.load (i32.add (local.get $other) (i32.add (global.get $GEOMETRY_SCROLLBAR_TRACK) (i32.const 8)))))
+              (f64.store offset=312 (local.get $values) (f64.load (i32.add (local.get $other) (i32.add (global.get $GEOMETRY_SCROLLBAR_TRACK) (i32.const 24)))))))))
+      (f64.store offset=320 (local.get $values) (f64.load offset=$GEOMETRY_SCROLLBAR_RESIZER (local.get $block)))
+      (local.set $parts (call $scrollBarPaint (local.get $values)))
+      (local.set $part (i32.const 0))
+      (block $partsDone (loop $partsCopy
+        (br_if $partsDone (i32.ge_u (local.get $part) (local.get $parts)))
+        (local.set $slot (i32.add (i32.const 0x036c9700)
+          (i32.shl (i32.add (global.get $SCROLL_BAR_PART_FIRST) (i32.mul (local.get $part) (global.get $SCROLL_BAR_PART_SLOTS))) (i32.const 3))))
+        (local.set $out (i32.add (local.get $rows) (i32.mul (local.get $total) (global.get $ENGINE_RASTER_PLAN_SCROLLBAR_ROW_SIZE))))
+        (f32.store (local.get $out) (local.get $row))
+        ;; x, y, width, height, then red, green, blue and alpha, then the radius.
+        (f32.store offset=4 (local.get $out) (f32.demote_f64 (f64.load offset=8 (local.get $slot))))
+        (f32.store offset=8 (local.get $out) (f32.demote_f64 (f64.load offset=16 (local.get $slot))))
+        (f32.store offset=12 (local.get $out) (f32.demote_f64 (f64.load offset=24 (local.get $slot))))
+        (f32.store offset=16 (local.get $out) (f32.demote_f64 (f64.load offset=32 (local.get $slot))))
+        (f32.store offset=20 (local.get $out) (f32.demote_f64 (f64.load offset=48 (local.get $slot))))
+        (f32.store offset=24 (local.get $out) (f32.demote_f64 (f64.load offset=56 (local.get $slot))))
+        (f32.store offset=28 (local.get $out) (f32.demote_f64 (f64.load offset=64 (local.get $slot))))
+        (f32.store offset=32 (local.get $out) (f32.demote_f64 (f64.load offset=72 (local.get $slot))))
+        (f32.store offset=36 (local.get $out) (f32.demote_f64 (f64.load offset=40 (local.get $slot))))
+        (local.set $out (i32.add (local.get $infos) (i32.mul (local.get $total) (global.get $SCROLL_BAR_PART_INFO_SIZE))))
+        (i32.store offset=$SCROLL_BAR_PART_INFO_BAR (local.get $out) (local.get $index))
+        (i32.store offset=$SCROLL_BAR_PART_INFO_ROLE (local.get $out) (i32.trunc_f64_u (f64.load (local.get $slot))))
+        (local.set $total (i32.add (local.get $total) (i32.const 1)))
+        (local.set $part (i32.add (local.get $part) (i32.const 1)))
+        (br $partsCopy)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bars)))
+    (if (i32.eqz (local.get $failed))
+      (then
+        (local.set $out (call $allocateTransient (i32.add (i32.mul (local.get $total) (global.get $ENGINE_RASTER_PLAN_SCROLLBAR_ROW_SIZE))
+          (i32.mul (local.get $total) (global.get $SCROLL_BAR_PART_INFO_SIZE)))))
+        (memory.copy (local.get $out) (local.get $rows) (i32.mul (local.get $total) (global.get $ENGINE_RASTER_PLAN_SCROLLBAR_ROW_SIZE)))
+        (memory.copy (i32.add (local.get $out) (i32.mul (local.get $total) (global.get $ENGINE_RASTER_PLAN_SCROLLBAR_ROW_SIZE)))
+          (local.get $infos) (i32.mul (local.get $total) (global.get $SCROLL_BAR_PART_INFO_SIZE)))
+        (call $setStringOutput (local.get $out) (i32.add (i32.mul (local.get $total) (global.get $ENGINE_RASTER_PLAN_SCROLLBAR_ROW_SIZE))
+          (i32.mul (local.get $total) (global.get $SCROLL_BAR_PART_INFO_SIZE))))))
+    (call $free (local.get $owned)) (call $free (local.get $values)) (call $free (local.get $rows)) (call $free (local.get $infos))
+    (select (i32.const -1) (local.get $total) (local.get $failed)))
+
+  ;; The block of the bar of $element on axis $vertical (1 vertical) in the
+  ;; $count blocks of geometry tail $tail, or 0.
+  (func $scrollBarTailFind (param $tail i32) (param $count i32) (param $element i64) (param $vertical i32) (result i32)
+    (local $index i32) (local $block i32)
+    (block $done (loop $blocks
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $block (i32.add (i32.add (local.get $tail) (global.get $GEOMETRY_TAIL_HEADER_SIZE))
+        (i32.mul (local.get $index) (global.get $GEOMETRY_SCROLLBAR_SIZE))))
+      (if (i32.and (i64.eq (i64.load offset=$GEOMETRY_SCROLLBAR_TARGET (local.get $block)) (local.get $element))
+            (i32.eq (i32.load offset=$GEOMETRY_SCROLLBAR_VERTICAL (local.get $block)) (local.get $vertical)))
+        (then (return (local.get $block))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $blocks)))
+    (i32.const 0))
+
+  ;; The row of element $element in publication $publication, -1 for none.
+  (func $scrollBarElementRow (param $publication i32) (param $element i64) (result i32)
+    (local $index i32) (local $count i32) (local $identity i32)
+    (local.set $count (i32.load offset=4 (local.get $publication)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $identity (call $publicationIdentity (local.get $publication) (local.get $index)))
+      (if (i32.and (i32.eq (i32.load8_u (local.get $identity)) (i32.const 1))
+            (i64.eq (i64.load offset=8 (local.get $identity)) (local.get $element)))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rows)))
+    (i32.const -1))

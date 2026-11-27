@@ -1,0 +1,918 @@
+  ;; GPU frame comparison (docs/specifications/gpu-command-stream.md#frame-comparison). The
+  ;; owner compares each candidate image with the latest accepted image on
+  ;; the GPU, keeps a history of accepted images and their change masks, and
+  ;; delivers one fixed-size result record per candidate through a ring of
+  ;; host-readable buffers. No image bytes leave the GPU to make the diff.
+  ;; The compute entry points are src/shaders/frame-comparison.wgsl.
+  ;;
+  ;; State (GPU_COMPARISON_STATE_SIZE bytes): stream0, module4,
+  ;; bindLayout8, pipelineLayout12, pipelines16..31 (reset, compare,
+  ;; commit, finalize), bindGroup32; buffers: parameters36, regions40,
+  ;; candidate44, history48, masks52, scratchMask56, record60, state64;
+  ;; epoch image: width68, height72, format76; options: tileSize80,
+  ;; slots84, ringDepth88, policy92; epoch layout: strideWords96,
+  ;; wordsPerPixel100, maskWordsPerRow104, maskWords108, tilesX112,
+  ;; tileWords116, slotWords120, recordBytes124; epoch128, first132,
+  ;; skipped136; ring: entries144, head148, tail152, occupied156;
+  ;; pendingEntry160 (the entry that waits for gpu_comparison_submit, or 0),
+  ;; pending164; error168/observed172/limit176; workgroupLimit192;
+  ;; capacities: slotWords196, maskWords200, tileWords204; regions208
+  ;; (native disjoint rectangles); zeros212 (the GPU state at an epoch
+  ;; start); reads216 (the list of read records); staging220 and read
+  ;; parameters224 (buffers); readPipeline232; work counters240..251
+  ;; (GPU_COMPARISON_STATISTIC_*); parameters256..335; layout
+  ;; entries336..495; pipeline layout span496; entry-point names500..533.
+  ;;
+  ;; Ring entries (32 bytes each): buffer0, state4 (GPU_COMPARISON_ENTRY_*),
+  ;; token8, native record12, record length16. The record length is the
+  ;; entry's own: an entry that an epoch change finds in flight keeps the
+  ;; length of its epoch.
+  (global $GPU_COMPARISON_STATE_SIZE i32 (i32.const 640))
+  (global $GPU_COMPARISON_ERROR_CODE i32 (i32.const 168))
+  (global $GPU_COMPARISON_ERROR_OBSERVED i32 (i32.const 172))
+  (global $GPU_COMPARISON_ERROR_LIMIT i32 (i32.const 176))
+  ;; Error codes: the byte budget, the device's storage binding size, the
+  ;; device's buffer size, the device's workgroups per dimension, a history
+  ;; below the `wait` minimum of ring depth plus two, an image above the
+  ;; owner's capacity, and a failed GPU operation.
+  (global $GPU_COMPARISON_ERROR_BUDGET i32 (i32.const 1))
+  (global $GPU_COMPARISON_ERROR_BINDING_SIZE i32 (i32.const 2))
+  (global $GPU_COMPARISON_ERROR_BUFFER_SIZE i32 (i32.const 3))
+  (global $GPU_COMPARISON_ERROR_WORKGROUPS i32 (i32.const 4))
+  (global $GPU_COMPARISON_ERROR_WAIT_SLOTS i32 (i32.const 5))
+  (global $GPU_COMPARISON_ERROR_CAPACITY i32 (i32.const 6))
+  (global $GPU_COMPARISON_ERROR_GPU i32 (i32.const 7))
+  ;; A read of another epoch or of sequence 0, and a read rectangle outside
+  ;; the image.
+  (global $GPU_COMPARISON_ERROR_NOT_RETAINED i32 (i32.const 8))
+  (global $GPU_COMPARISON_ERROR_REGION i32 (i32.const 9))
+  ;; Full-ring policies.
+  (global $GPU_COMPARISON_POLICY_WAIT i32 (i32.const 0))
+  (global $GPU_COMPARISON_POLICY_DROP i32 (i32.const 1))
+  ;; Working formats: the stream's texture format indices 0 and 1.
+  (global $GPU_COMPARISON_FORMAT_RGBA8UNORM i32 (i32.const 0))
+  (global $GPU_COMPARISON_FORMAT_RGBA16FLOAT i32 (i32.const 1))
+  ;; gpu_comparison_candidate results.
+  (global $GPU_COMPARISON_CANDIDATE_REFUSED i32 (i32.const 0))
+  (global $GPU_COMPARISON_CANDIDATE_RECORDED i32 (i32.const 1))
+  (global $GPU_COMPARISON_CANDIDATE_DROPPED i32 (i32.const 2))
+  ;; Damage counts: -1 means the damage is unknown (compare the full image).
+  (global $GPU_COMPARISON_DAMAGE_UNKNOWN i32 (i32.const -1))
+  ;; Record words (the shader's RECORD_*), in u32 words.
+  (global $GPU_COMPARISON_RECORD_FRAME i32 (i32.const 0))
+  (global $GPU_COMPARISON_RECORD_EPOCH i32 (i32.const 1))
+  (global $GPU_COMPARISON_RECORD_CHANGED i32 (i32.const 2))
+  (global $GPU_COMPARISON_RECORD_CHANGED_PIXELS i32 (i32.const 3))
+  (global $GPU_COMPARISON_RECORD_ACCEPTED i32 (i32.const 4))
+  (global $GPU_COMPARISON_RECORD_COMPARED_PIXELS i32 (i32.const 5))
+  (global $GPU_COMPARISON_RECORD_COVERAGE i32 (i32.const 6))
+  (global $GPU_COMPARISON_RECORD_SKIPPED i32 (i32.const 7))
+  (global $GPU_COMPARISON_RECORD_BOUNDS i32 (i32.const 8))
+  (global $GPU_COMPARISON_RECORD_TILES i32 (i32.const 12))
+  ;; Coverage: the damage regions, the full image, or proven-empty damage.
+  (global $GPU_COMPARISON_COVERAGE_DAMAGE i32 (i32.const 0))
+  (global $GPU_COMPARISON_COVERAGE_FULL i32 (i32.const 1))
+  (global $GPU_COMPARISON_COVERAGE_EMPTY i32 (i32.const 2))
+  ;; Ring entry states: free, recorded and waiting for submission, waiting
+  ;; for its map, mapped, and delivered to the host until release.
+  (global $GPU_COMPARISON_ENTRY_FREE i32 (i32.const 0))
+  (global $GPU_COMPARISON_ENTRY_RECORDED i32 (i32.const 1))
+  (global $GPU_COMPARISON_ENTRY_MAPPING i32 (i32.const 2))
+  (global $GPU_COMPARISON_ENTRY_MAPPED i32 (i32.const 3))
+  (global $GPU_COMPARISON_ENTRY_DELIVERED i32 (i32.const 4))
+  ;; Cumulative work counters (gpu_comparison_statistic): bytes the GPU
+  ;; copies between its own resources, compute workgroups dispatched, and
+  ;; bytes mapped to the host.
+  (global $GPU_COMPARISON_STATISTIC_GPU_COPY_BYTES i32 (i32.const 0))
+  (global $GPU_COMPARISON_STATISTIC_WORKGROUPS i32 (i32.const 1))
+  (global $GPU_COMPARISON_STATISTIC_HOST_BYTES i32 (i32.const 2))
+  ;; The disjoint damage regions that one candidate can compare. More
+  ;; regions compare the full image.
+  (global $GPU_COMPARISON_REGION_LIMIT i32 (i32.const 4096))
+  ;; Damage rectangles above this count compare the full image without
+  ;; partition work.
+  (global $GPU_COMPARISON_DAMAGE_LIMIT i32 (i32.const 1024))
+  (global $GPU_COMPARISON_PARAMETERS_SIZE i32 (i32.const 80))
+  ;; The most workgroups of a reset or commit dispatch. Their invocations
+  ;; loop over the words with the dispatch's stride, so an unchanged
+  ;; candidate launches at most this many workgroups whatever the image.
+  (global $GPU_COMPARISON_STRIDE_GROUP_LIMIT i32 (i32.const 2048))
+  (global $GPU_COMPARISON_READ_PARAMETERS_SIZE i32 (i32.const 48))
+  (data $gpuComparisonEntryPoints "resetcomparecommitfinalizereadSlot")
+
+  (func $gpuComparisonError (param $state i32) (param $code i32) (param $observed i64) (param $limit i64) (result i32)
+    (i32.store offset=168 (local.get $state) (local.get $code))
+    (i32.store offset=172 (local.get $state)
+      (select (i32.const -1) (i32.wrap_i64 (local.get $observed)) (i64.gt_u (local.get $observed) (i64.const 0xffffffff))))
+    (i32.store offset=176 (local.get $state)
+      (select (i32.const -1) (i32.wrap_i64 (local.get $limit)) (i64.gt_u (local.get $limit) (i64.const 0xffffffff))))
+    (i32.const 0))
+
+  (func $gpuComparisonDivideUp (param $value i64) (param $divisor i64) (result i64)
+    (i64.div_u (i64.add (local.get $value) (i64.sub (local.get $divisor) (i64.const 1))) (local.get $divisor)))
+
+  ;; The epoch layout of a width x height image in $format at the owner's
+  ;; tile size: stores it in the state and returns 1, or records the
+  ;; capacity error and returns 0. $capacity 1 also stores the capacities.
+  (func $gpuComparisonLayout (param $state i32) (param $width i32) (param $height i32) (param $format i32) (param $capacity i32) (result i32)
+    (local $bytesPerPixel i64) (local $strideWords i64) (local $maskWordsPerRow i64) (local $tilesX i64)
+    (local $slotWords i64) (local $maskWords i64) (local $tileWords i64) (local $tile i64)
+    (if (i32.or (i32.eqz (local.get $width)) (i32.eqz (local.get $height))) (then (unreachable)))
+    (if (i32.gt_u (local.get $format) (i32.const 1)) (then (unreachable)))
+    (local.set $bytesPerPixel (select (i64.const 8) (i64.const 4) (local.get $format)))
+    (local.set $strideWords (i64.div_u (i64.and (i64.add (i64.mul (i64.extend_i32_u (local.get $width)) (local.get $bytesPerPixel)) (i64.const 255)) (i64.const -256)) (i64.const 4)))
+    (local.set $slotWords (i64.mul (local.get $strideWords) (i64.extend_i32_u (local.get $height))))
+    (local.set $maskWordsPerRow (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $width)) (i64.const 32)))
+    (local.set $maskWords (i64.mul (local.get $maskWordsPerRow) (i64.extend_i32_u (local.get $height))))
+    (local.set $tile (i64.extend_i32_u (i32.load offset=80 (local.get $state))))
+    (local.set $tilesX (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $width)) (local.get $tile)))
+    (local.set $tileWords (call $gpuComparisonDivideUp
+      (i64.mul (local.get $tilesX) (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $height)) (local.get $tile))) (i64.const 32)))
+    (if (i32.eqz (local.get $capacity)) (then
+      (if (i64.gt_u (local.get $slotWords) (i64.extend_i32_u (i32.load offset=196 (local.get $state)))) (then
+        (return (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_CAPACITY)
+          (i64.mul (local.get $slotWords) (i64.const 4)) (i64.mul (i64.extend_i32_u (i32.load offset=196 (local.get $state))) (i64.const 4))))))
+      (if (i64.gt_u (local.get $maskWords) (i64.extend_i32_u (i32.load offset=200 (local.get $state)))) (then
+        (return (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_CAPACITY)
+          (i64.mul (local.get $maskWords) (i64.const 4)) (i64.mul (i64.extend_i32_u (i32.load offset=200 (local.get $state))) (i64.const 4))))))
+      (if (i64.gt_u (local.get $tileWords) (i64.extend_i32_u (i32.load offset=204 (local.get $state)))) (then
+        (return (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_CAPACITY)
+          (i64.mul (local.get $tileWords) (i64.const 4)) (i64.mul (i64.extend_i32_u (i32.load offset=204 (local.get $state))) (i64.const 4))))))))
+    ;; A capacity validated by gpu_comparison_create fits i32 words.
+    (i32.store offset=68 (local.get $state) (local.get $width))
+    (i32.store offset=72 (local.get $state) (local.get $height))
+    (i32.store offset=76 (local.get $state) (local.get $format))
+    (i32.store offset=96 (local.get $state) (i32.wrap_i64 (local.get $strideWords)))
+    (i32.store offset=100 (local.get $state) (i32.wrap_i64 (i64.div_u (local.get $bytesPerPixel) (i64.const 4))))
+    (i32.store offset=104 (local.get $state) (i32.wrap_i64 (local.get $maskWordsPerRow)))
+    (i32.store offset=108 (local.get $state) (i32.wrap_i64 (local.get $maskWords)))
+    (i32.store offset=112 (local.get $state) (i32.wrap_i64 (local.get $tilesX)))
+    (i32.store offset=116 (local.get $state) (i32.wrap_i64 (local.get $tileWords)))
+    (i32.store offset=120 (local.get $state) (i32.wrap_i64 (local.get $slotWords)))
+    (i32.store offset=124 (local.get $state) (i32.wrap_i64 (i64.mul (i64.add (local.get $tileWords) (i64.const 12)) (i64.const 4))))
+    (if (local.get $capacity) (then
+      (i32.store offset=196 (local.get $state) (i32.wrap_i64 (local.get $slotWords)))
+      (i32.store offset=200 (local.get $state) (i32.wrap_i64 (local.get $maskWords)))
+      (i32.store offset=204 (local.get $state) (i32.wrap_i64 (local.get $tileWords)))))
+    (i32.const 1))
+
+  ;; The two-dimensional dispatch of $groups linear workgroups: x in the
+  ;; low word, y in the high word.
+  (func $gpuComparisonLinearGroups (param $state i32) (param $groups i64) (result i64)
+    (local $x i64)
+    (local.set $x (select (local.get $groups) (i64.extend_i32_u (i32.load offset=192 (local.get $state)))
+      (i64.le_u (local.get $groups) (i64.extend_i32_u (i32.load offset=192 (local.get $state))))))
+    (if (i64.eqz (local.get $x)) (then (local.set $x (i64.const 1))))
+    (i64.or (local.get $x) (i64.shl (call $gpuComparisonDivideUp (local.get $groups) (local.get $x)) (i64.const 32))))
+
+  (func $gpuComparisonLayoutEntry (param $entry i32) (param $binding i32) (param $flags i32)
+    (i32.store (local.get $entry) (local.get $binding))
+    (i32.store offset=4 (local.get $entry) (i32.const 4))
+    (i32.store offset=8 (local.get $entry) (i32.const 0))
+    (i32.store offset=12 (local.get $entry) (local.get $flags)))
+
+  ;; Creates a comparison owner for width x height images in $format, with
+  ;; $slots history slots, a ring of $ringDepth result buffers, the
+  ;; full-ring $policy, and changed tiles of $tileSize pixels. Every buffer
+  ;; is sized for this image; a later epoch can use any image that fits
+  ;; those capacities. $budget limits the GPU bytes; the three limits are
+  ;; the device's maxStorageBufferBindingSize, maxBufferSize, and
+  ;; maxComputeWorkgroupsPerDimension. The result is the state: a nonzero
+  ;; GPU_COMPARISON_ERROR_CODE means the owner refused the options and
+  ;; recorded no GPU effect; destroy it with gpu_comparison_destroy.
+  (func (export "gpu_comparison_create") (param $stream i32) (param $shader i32) (param $shaderLength i32)
+    (param $width i32) (param $height i32) (param $format i32) (param $tileSize i32) (param $slots i32)
+    (param $ringDepth i32) (param $policy i32) (param $budget i32)
+    (param $bindingLimit i32) (param $bufferLimit i32) (param $workgroupLimit i32) (param $epoch i32) (param $skipped i32) (result i32)
+    (local $state i32) (local $slotBytes i64) (local $maskBytes i64) (local $recordBytes i64) (local $history i64)
+    (local $masks i64) (local $total i64) (local $largest i64) (local $groups i64) (local $index i32)
+    (local $handle i32) (local $entries i32) (local $name i32) (local $nameLength i32) (local $ring i32) (local $entry i32)
+    (local $record i32) (local $stagingBytes i64)
+    (if (i32.or (i32.lt_u (local.get $slots) (i32.const 2)) (i32.eqz (local.get $ringDepth))) (then (unreachable)))
+    (if (i32.or (i32.eqz (local.get $tileSize)) (i32.gt_u (local.get $policy) (i32.const 1))) (then (unreachable)))
+    (local.set $state (call $gpuAllocate (global.get $GPU_COMPARISON_STATE_SIZE)))
+    (i32.store (local.get $state) (local.get $stream))
+    (i32.store offset=80 (local.get $state) (local.get $tileSize))
+    (i32.store offset=84 (local.get $state) (local.get $slots))
+    (i32.store offset=88 (local.get $state) (local.get $ringDepth))
+    (i32.store offset=92 (local.get $state) (local.get $policy))
+    (i32.store offset=192 (local.get $state) (local.get $workgroupLimit))
+    (if (i32.eqz (local.get $epoch)) (then (unreachable)))
+    (i32.store offset=128 (local.get $state) (i32.sub (local.get $epoch) (i32.const 1)))
+    ;; Results a previous owner dropped and never reported: this owner's
+    ;; first delivered record counts them.
+    (i32.store offset=136 (local.get $state) (local.get $skipped))
+    (if (i32.and (i32.eq (local.get $policy) (global.get $GPU_COMPARISON_POLICY_WAIT))
+      (i32.lt_u (local.get $slots) (i32.add (local.get $ringDepth) (i32.const 2)))) (then
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_WAIT_SLOTS)
+        (i64.extend_i32_u (local.get $slots)) (i64.add (i64.extend_i32_u (local.get $ringDepth)) (i64.const 2))))
+      (return (local.get $state))))
+    ;; Sizes in i64 bytes: a refused size never wraps.
+    (local.set $slotBytes (i64.mul (i64.and (i64.add (i64.mul (i64.extend_i32_u (local.get $width))
+      (select (i64.const 8) (i64.const 4) (local.get $format))) (i64.const 255)) (i64.const -256))
+      (i64.extend_i32_u (local.get $height))))
+    (local.set $maskBytes (i64.mul (i64.mul (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $width)) (i64.const 32)) (i64.const 4))
+      (i64.extend_i32_u (local.get $height))))
+    (local.set $recordBytes (i64.mul (i64.add (i64.const 12) (call $gpuComparisonDivideUp
+      (i64.mul (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $width)) (i64.extend_i32_u (local.get $tileSize)))
+        (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $height)) (i64.extend_i32_u (local.get $tileSize)))) (i64.const 32))) (i64.const 4)))
+    (local.set $history (i64.mul (local.get $slotBytes) (i64.extend_i32_u (local.get $slots))))
+    (local.set $masks (i64.mul (local.get $maskBytes) (i64.extend_i32_u (local.get $slots))))
+    ;; A read's staging: the tag header and the largest packed rectangle.
+    (local.set $stagingBytes (i64.add (i64.const 16) (select (local.get $slotBytes) (local.get $maskBytes)
+      (i64.ge_u (local.get $slotBytes) (local.get $maskBytes)))))
+    (local.set $total (i64.add (i64.add (i64.add (i64.add (local.get $slotBytes) (local.get $history))
+      (i64.add (local.get $stagingBytes) (i64.extend_i32_u (global.get $GPU_COMPARISON_READ_PARAMETERS_SIZE))))
+      (i64.add (local.get $masks) (local.get $maskBytes)))
+      (i64.add (i64.add (i64.mul (local.get $recordBytes) (i64.extend_i32_u (i32.add (local.get $ringDepth) (i32.const 1))))
+        (i64.mul (i64.extend_i32_u (global.get $GPU_COMPARISON_REGION_LIMIT)) (i64.const 16)))
+        (i64.add (i64.extend_i32_u (global.get $GPU_COMPARISON_PARAMETERS_SIZE))
+          (i64.mul (i64.add (i64.const 4) (i64.mul (i64.extend_i32_u (local.get $slots)) (i64.const 2))) (i64.const 4))))))
+    (if (i64.gt_u (local.get $total) (i64.extend_i32_u (local.get $budget))) (then
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_BUDGET)
+        (local.get $total) (i64.extend_i32_u (local.get $budget))))
+      (return (local.get $state))))
+    (local.set $largest (select (local.get $history) (local.get $masks) (i64.ge_u (local.get $history) (local.get $masks))))
+    (if (i64.gt_u (local.get $largest) (i64.extend_i32_u (local.get $bindingLimit))) (then
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_BINDING_SIZE)
+        (local.get $largest) (i64.extend_i32_u (local.get $bindingLimit))))
+      (return (local.get $state))))
+    (if (i64.gt_u (local.get $largest) (i64.extend_i32_u (local.get $bufferLimit))) (then
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_BUFFER_SIZE)
+        (local.get $largest) (i64.extend_i32_u (local.get $bufferLimit))))
+      (return (local.get $state))))
+    ;; The compare dispatch covers 16 x 16 pixels per workgroup; the linear
+    ;; dispatches cover 64 words per workgroup in two dimensions.
+    (local.set $groups (call $gpuComparisonDivideUp (i64.extend_i32_u (select (local.get $width) (local.get $height)
+      (i32.ge_u (local.get $width) (local.get $height)))) (i64.const 16)))
+    (if (i64.gt_u (local.get $groups) (i64.extend_i32_u (local.get $workgroupLimit))) (then
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_WORKGROUPS)
+        (local.get $groups) (i64.extend_i32_u (local.get $workgroupLimit))))
+      (return (local.get $state))))
+    (local.set $groups (i64.shr_u (call $gpuComparisonLinearGroups (local.get $state)
+      (call $gpuComparisonDivideUp (i64.div_u (select (local.get $slotBytes) (local.get $maskBytes)
+        (i64.ge_u (local.get $slotBytes) (local.get $maskBytes))) (i64.const 4)) (i64.const 64))) (i64.const 32)))
+    (if (i64.gt_u (local.get $groups) (i64.extend_i32_u (local.get $workgroupLimit))) (then
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_WORKGROUPS)
+        (local.get $groups) (i64.extend_i32_u (local.get $workgroupLimit))))
+      (return (local.get $state))))
+    (drop (call $gpuComparisonLayout (local.get $state) (local.get $width) (local.get $height) (local.get $format) (i32.const 1)))
+    ;; Shader module, explicit layout, and the four compute pipelines.
+    (local.set $handle (call $gpuHandle))
+    (i32.store offset=4 (local.get $state) (local.get $handle))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 27) (local.get $handle) (local.get $shader) (local.get $shaderLength) (i32.const 0) (i32.const 0)))
+    (local.set $entries (i32.add (local.get $state) (i32.const 336)))
+    ;; Buffer flags: 0 uniform, 1 storage, 2 read-only storage.
+    (call $gpuComparisonLayoutEntry (local.get $entries) (i32.const 0) (i32.const 0))
+    (call $gpuComparisonLayoutEntry (i32.add (local.get $entries) (i32.const 16)) (i32.const 1) (i32.const 2))
+    (call $gpuComparisonLayoutEntry (i32.add (local.get $entries) (i32.const 32)) (i32.const 2) (i32.const 2))
+    (local.set $index (i32.const 3))
+    (loop $storage
+      (call $gpuComparisonLayoutEntry (i32.add (local.get $entries) (i32.shl (local.get $index) (i32.const 4))) (local.get $index) (i32.const 1))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $storage (i32.lt_u (local.get $index) (i32.const 9))))
+    (call $gpuComparisonLayoutEntry (i32.add (local.get $entries) (i32.const 144)) (i32.const 9) (i32.const 0))
+    (local.set $handle (call $gpuHandle))
+    (i32.store offset=8 (local.get $state) (local.get $handle))
+    (i32.store offset=496 (local.get $state) (local.get $handle))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 28) (local.get $handle) (local.get $entries) (i32.const 10) (i32.const 0) (i32.const 0)))
+    (local.set $handle (call $gpuHandle))
+    (i32.store offset=12 (local.get $state) (local.get $handle))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 29) (local.get $handle) (i32.add (local.get $state) (i32.const 496)) (i32.const 1) (i32.const 0) (i32.const 0)))
+    (local.set $name (i32.add (local.get $state) (i32.const 500)))
+    (memory.init $gpuComparisonEntryPoints (local.get $name) (i32.const 0) (i32.const 34))
+    (local.set $index (i32.const 0))
+    (loop $pipelines
+      (local.set $nameLength (select (i32.const 5) (select (i32.const 7) (select (i32.const 6) (i32.const 8)
+        (i32.eq (local.get $index) (i32.const 2))) (i32.eq (local.get $index) (i32.const 1))) (i32.eqz (local.get $index))))
+      (local.set $handle (call $gpuHandle))
+      ;; Pipelines 0-3 at 16..31; readSlot at 232.
+      (i32.store (select (i32.add (local.get $state) (i32.const 232))
+        (i32.add (i32.add (local.get $state) (i32.const 16)) (i32.shl (local.get $index) (i32.const 2)))
+        (i32.eq (local.get $index) (i32.const 4))) (local.get $handle))
+      (drop (call $gpuRecord (local.get $stream) (i32.const 36) (local.get $handle) (i32.load offset=12 (local.get $state))
+        (i32.load offset=4 (local.get $state)) (local.get $name) (local.get $nameLength)))
+      (local.set $name (i32.add (local.get $name) (local.get $nameLength)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $pipelines (i32.lt_u (local.get $index) (i32.const 5))))
+    ;; Usage bits: MAP_READ 1, COPY_SRC 4, COPY_DST 8, UNIFORM 64, STORAGE 128.
+    (i32.store offset=36 (local.get $state) (call $gpuBuffer (local.get $stream) (global.get $GPU_COMPARISON_PARAMETERS_SIZE) (i32.const 72)))
+    (i32.store offset=40 (local.get $state) (call $gpuBuffer (local.get $stream)
+      (i32.mul (global.get $GPU_COMPARISON_REGION_LIMIT) (i32.const 16)) (i32.const 136)))
+    (i32.store offset=44 (local.get $state) (call $gpuBuffer (local.get $stream) (i32.wrap_i64 (local.get $slotBytes)) (i32.const 136)))
+    (i32.store offset=48 (local.get $state) (call $gpuBuffer (local.get $stream) (i32.wrap_i64 (local.get $history)) (i32.const 140)))
+    (i32.store offset=52 (local.get $state) (call $gpuBuffer (local.get $stream) (i32.wrap_i64 (local.get $masks)) (i32.const 140)))
+    (i32.store offset=56 (local.get $state) (call $gpuBuffer (local.get $stream) (i32.wrap_i64 (local.get $maskBytes)) (i32.const 128)))
+    (i32.store offset=60 (local.get $state) (call $gpuBuffer (local.get $stream) (i32.wrap_i64 (local.get $recordBytes)) (i32.const 132)))
+    (i32.store offset=64 (local.get $state) (call $gpuBuffer (local.get $stream)
+      (i32.mul (i32.add (i32.const 4) (i32.shl (local.get $slots) (i32.const 1))) (i32.const 4)) (i32.const 140)))
+    (i32.store offset=220 (local.get $state) (call $gpuBuffer (local.get $stream) (i32.wrap_i64 (local.get $stagingBytes)) (i32.const 132)))
+    (i32.store offset=224 (local.get $state) (call $gpuBuffer (local.get $stream) (global.get $GPU_COMPARISON_READ_PARAMETERS_SIZE) (i32.const 72)))
+    (local.set $handle (call $gpuHandle))
+    (i32.store offset=32 (local.get $state) (local.get $handle))
+    (local.set $record (call $gpuRecord (local.get $stream) (i32.const 15) (local.get $handle)
+      (i32.load offset=8 (local.get $state)) (i32.const 10) (i32.const -1) (i32.const 0)))
+    ;; Bindings 0-7 are the buffers at 36..67; 8 staging and 9 read parameters
+    ;; at 220 and 224.
+    (local.set $index (i32.const 0))
+    (loop $bindings
+      (local.set $entry (i32.add (i32.add (local.get $record) (i32.const 24)) (i32.shl (local.get $index) (i32.const 4))))
+      (i32.store (local.get $entry) (local.get $index))
+      (i32.store offset=8 (local.get $entry) (i32.load (i32.add (local.get $state)
+        (select (i32.add (i32.const 36) (i32.shl (local.get $index) (i32.const 2)))
+          (i32.add (i32.const 188) (i32.shl (local.get $index) (i32.const 2))) (i32.lt_u (local.get $index) (i32.const 8))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $bindings (i32.lt_u (local.get $index) (i32.const 10))))
+    (local.set $ring (call $gpuAllocate (i32.shl (local.get $ringDepth) (i32.const 5))))
+    (i32.store offset=144 (local.get $state) (local.get $ring))
+    (local.set $index (i32.const 0))
+    (loop $entries
+      (local.set $entry (i32.add (local.get $ring) (i32.shl (local.get $index) (i32.const 5))))
+      (i32.store (local.get $entry) (call $gpuBuffer (local.get $stream) (i32.wrap_i64 (local.get $recordBytes)) (i32.const 9)))
+      (i32.store offset=12 (local.get $entry) (call $gpuAllocate (i32.wrap_i64 (local.get $recordBytes))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $entries (i32.lt_u (local.get $index) (local.get $ringDepth))))
+    (i32.store offset=208 (local.get $state) (call $gpuAllocate (i32.mul (global.get $GPU_COMPARISON_REGION_LIMIT) (i32.const 16))))
+    ;; Zeros for the GPU state at each epoch start; the write reads them when
+    ;; the stream executes.
+    (i32.store offset=212 (local.get $state) (call $gpuAllocate
+      (i32.mul (i32.add (i32.const 4) (i32.shl (local.get $slots) (i32.const 1))) (i32.const 4))))
+    (call $gpuComparisonStartEpoch (local.get $state))
+    (local.get $state))
+
+  ;; Starts a comparison epoch: the next candidate has no predecessor, and
+  ;; the GPU state forgets every accepted image and slot tag.
+  (func $gpuComparisonStartEpoch (param $state i32)
+    (i32.store offset=128 (local.get $state) (i32.add (i32.load offset=128 (local.get $state)) (i32.const 1)))
+    (i32.store offset=132 (local.get $state) (i32.const 1))
+    (call $gpuWrite (i32.load (local.get $state)) (i32.load offset=64 (local.get $state)) (i32.const 0)
+      (i32.load offset=212 (local.get $state))
+      (i32.mul (i32.add (i32.const 4) (i32.shl (i32.load offset=84 (local.get $state)) (i32.const 1))) (i32.const 4))))
+
+  ;; Starts a new epoch for a width x height image in $format: a change of
+  ;; dimensions, format, device scale, color encoding, or alpha mode.
+  ;; Returns 1, or 0 with GPU_COMPARISON_ERROR_CAPACITY when the image
+  ;; needs more bytes than the owner allocated at creation; the owner then
+  ;; keeps its current epoch. A failed owner returns 0 with its GPU error.
+  (func (export "gpu_comparison_epoch") (param $state i32) (param $width i32) (param $height i32) (param $format i32) (result i32)
+    (if (i32.load offset=164 (local.get $state)) (then (unreachable)))
+    (if (i32.eq (i32.load offset=168 (local.get $state)) (global.get $GPU_COMPARISON_ERROR_GPU)) (then (return (i32.const 0))))
+    (i32.store offset=168 (local.get $state) (i32.const 0))
+    (if (i32.eqz (call $gpuComparisonLayout (local.get $state) (local.get $width) (local.get $height) (local.get $format) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (call $gpuComparisonStartEpoch (local.get $state))
+    (i32.const 1))
+
+  ;; Clips the damage rectangles at $input (x, y, width, height words) to
+  ;; the image and partitions their union into disjoint regions in x
+  ;; strips, merging equal spans of adjacent strips. Returns the region
+  ;; count, or -1 when the union needs more than the region limit.
+  (func $gpuComparisonPartition (param $state i32) (param $input i32) (param $count i32) (result i32)
+    (local $width i32) (local $height i32) (local $rectangles i32) (local $valid i32) (local $index i32) (local $source i32)
+    (local $x i32) (local $y i32) (local $right i32) (local $bottom i32) (local $target i32) (local $edges i32) (local $edgeCount i32)
+    (local $cursor i32) (local $value i32) (local $strip i32) (local $left i32) (local $stripRight i32) (local $spans i32) (local $spanCount i32)
+    (local $start i32) (local $end i32) (local $regions i32) (local $regionCount i32)
+    (local $merged i32) (local $search i32) (local $region i32)
+    (local.set $width (i32.load offset=68 (local.get $state)))
+    (local.set $height (i32.load offset=72 (local.get $state)))
+    (local.set $regions (i32.load offset=208 (local.get $state)))
+    ;; Clipped rectangles as left, top, right, bottom.
+    (local.set $rectangles (call $gpuAllocate (i32.shl (local.get $count) (i32.const 4))))
+    (local.set $edges (call $gpuAllocate (i32.shl (local.get $count) (i32.const 3))))
+    (local.set $spans (call $gpuAllocate (i32.shl (local.get $count) (i32.const 3))))
+    (block $clipped (loop $clip
+      (br_if $clipped (i32.eq (local.get $index) (local.get $count)))
+      (local.set $source (i32.add (local.get $input) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $x (i32.load (local.get $source)))
+      (local.set $y (i32.load offset=4 (local.get $source)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $clip (i32.or (i32.ge_u (local.get $x) (local.get $width)) (i32.ge_u (local.get $y) (local.get $height))))
+      (local.set $right (select (local.get $width) (i32.add (local.get $x) (i32.load offset=8 (local.get $source)))
+        (i32.gt_u (i32.load offset=8 (local.get $source)) (i32.sub (local.get $width) (local.get $x)))))
+      (local.set $bottom (select (local.get $height) (i32.add (local.get $y) (i32.load offset=12 (local.get $source)))
+        (i32.gt_u (i32.load offset=12 (local.get $source)) (i32.sub (local.get $height) (local.get $y)))))
+      (br_if $clip (i32.or (i32.eq (local.get $right) (local.get $x)) (i32.eq (local.get $bottom) (local.get $y))))
+      (local.set $target (i32.add (local.get $rectangles) (i32.shl (local.get $valid) (i32.const 4))))
+      (i32.store (local.get $target) (local.get $x))
+      (i32.store offset=4 (local.get $target) (local.get $y))
+      (i32.store offset=8 (local.get $target) (local.get $right))
+      (i32.store offset=12 (local.get $target) (local.get $bottom))
+      ;; Insert both x edges in sorted order, without duplicates.
+      (local.set $value (local.get $x))
+      (loop $edge
+        (local.set $cursor (i32.const 0))
+        (block $placed (loop $find
+          (br_if $placed (i32.ge_u (local.get $cursor) (local.get $edgeCount)))
+          (br_if $placed (i32.ge_u (i32.load (i32.add (local.get $edges) (i32.shl (local.get $cursor) (i32.const 2)))) (local.get $value)))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1))) (br $find)))
+        (if (i32.or (i32.eq (local.get $cursor) (local.get $edgeCount))
+          (i32.ne (i32.load (i32.add (local.get $edges) (i32.shl (local.get $cursor) (i32.const 2)))) (local.get $value))) (then
+          (memory.copy (i32.add (local.get $edges) (i32.shl (i32.add (local.get $cursor) (i32.const 1)) (i32.const 2)))
+            (i32.add (local.get $edges) (i32.shl (local.get $cursor) (i32.const 2)))
+            (i32.shl (i32.sub (local.get $edgeCount) (local.get $cursor)) (i32.const 2)))
+          (i32.store (i32.add (local.get $edges) (i32.shl (local.get $cursor) (i32.const 2))) (local.get $value))
+          (local.set $edgeCount (i32.add (local.get $edgeCount) (i32.const 1)))))
+        (if (i32.ne (local.get $value) (local.get $right)) (then (local.set $value (local.get $right)) (br $edge))))
+      (local.set $valid (i32.add (local.get $valid) (i32.const 1)))
+      (br $clip)))
+    (block $done (loop $strips
+      (br_if $done (i32.ge_u (i32.add (local.get $strip) (i32.const 1)) (local.get $edgeCount)))
+      (local.set $left (i32.load (i32.add (local.get $edges) (i32.shl (local.get $strip) (i32.const 2)))))
+      (local.set $stripRight (i32.load (i32.add (local.get $edges) (i32.shl (i32.add (local.get $strip) (i32.const 1)) (i32.const 2)))))
+      ;; The y spans of the rectangles that cover the strip, sorted by top.
+      (local.set $spanCount (i32.const 0))
+      (local.set $index (i32.const 0))
+      (block $gathered (loop $gather
+        (br_if $gathered (i32.eq (local.get $index) (local.get $valid)))
+        (local.set $source (i32.add (local.get $rectangles) (i32.shl (local.get $index) (i32.const 4))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $gather (i32.or (i32.gt_u (i32.load (local.get $source)) (local.get $left))
+          (i32.lt_u (i32.load offset=8 (local.get $source)) (local.get $stripRight))))
+        (local.set $start (i32.load offset=4 (local.get $source)))
+        (local.set $cursor (local.get $spanCount))
+        (block $placed (loop $shift
+          (br_if $placed (i32.eqz (local.get $cursor)))
+          (br_if $placed (i32.le_u (i32.load (i32.add (local.get $spans) (i32.shl (i32.sub (local.get $cursor) (i32.const 1)) (i32.const 3)))) (local.get $start)))
+          (i64.store (i32.add (local.get $spans) (i32.shl (local.get $cursor) (i32.const 3)))
+            (i64.load (i32.add (local.get $spans) (i32.shl (i32.sub (local.get $cursor) (i32.const 1)) (i32.const 3)))))
+          (local.set $cursor (i32.sub (local.get $cursor) (i32.const 1))) (br $shift)))
+        (i32.store (i32.add (local.get $spans) (i32.shl (local.get $cursor) (i32.const 3))) (local.get $start))
+        (i32.store offset=4 (i32.add (local.get $spans) (i32.shl (local.get $cursor) (i32.const 3))) (i32.load offset=12 (local.get $source)))
+        (local.set $spanCount (i32.add (local.get $spanCount) (i32.const 1)))
+        (br $gather)))
+      ;; Merge overlapping and touching spans, and emit each merged span.
+      (local.set $index (i32.const 0))
+      (block $emitted (loop $emit
+        (br_if $emitted (i32.eq (local.get $index) (local.get $spanCount)))
+        (local.set $start (i32.load (i32.add (local.get $spans) (i32.shl (local.get $index) (i32.const 3)))))
+        (local.set $end (i32.load offset=4 (i32.add (local.get $spans) (i32.shl (local.get $index) (i32.const 3)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (block $extended (loop $extend
+          (br_if $extended (i32.eq (local.get $index) (local.get $spanCount)))
+          (br_if $extended (i32.gt_u (i32.load (i32.add (local.get $spans) (i32.shl (local.get $index) (i32.const 3)))) (local.get $end)))
+          (local.set $value (i32.load offset=4 (i32.add (local.get $spans) (i32.shl (local.get $index) (i32.const 3)))))
+          (local.set $end (select (local.get $value) (local.get $end) (i32.gt_u (local.get $value) (local.get $end))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $extend)))
+        ;; A region with the same span that ends at this strip's left edge
+        ;; widens to this strip's right edge.
+        (local.set $merged (i32.const 0))
+        (local.set $search (i32.const 0))
+        (block $searched (loop $previous
+          (br_if $searched (i32.eq (local.get $search) (local.get $regionCount)))
+          (local.set $region (i32.add (local.get $regions) (i32.shl (local.get $search) (i32.const 4))))
+          (if (i32.and (i32.and (i32.eq (i32.load offset=4 (local.get $region)) (local.get $start))
+            (i32.eq (i32.load offset=12 (local.get $region)) (i32.sub (local.get $end) (local.get $start))))
+            (i32.eq (i32.add (i32.load (local.get $region)) (i32.load offset=8 (local.get $region))) (local.get $left))) (then
+            (i32.store offset=8 (local.get $region) (i32.sub (local.get $stripRight) (i32.load (local.get $region))))
+            (local.set $merged (i32.const 1)) (br $searched)))
+          (local.set $search (i32.add (local.get $search) (i32.const 1))) (br $previous)))
+        (if (i32.eqz (local.get $merged)) (then
+          (if (i32.ge_u (local.get $regionCount) (global.get $GPU_COMPARISON_REGION_LIMIT)) (then
+            (call $free (local.get $rectangles)) (call $free (local.get $edges)) (call $free (local.get $spans))
+            (return (i32.const -1))))
+          (local.set $region (i32.add (local.get $regions) (i32.shl (local.get $regionCount) (i32.const 4))))
+          (i32.store (local.get $region) (local.get $left))
+          (i32.store offset=4 (local.get $region) (local.get $start))
+          (i32.store offset=8 (local.get $region) (i32.sub (local.get $stripRight) (local.get $left)))
+          (i32.store offset=12 (local.get $region) (i32.sub (local.get $end) (local.get $start)))
+          (local.set $regionCount (i32.add (local.get $regionCount) (i32.const 1)))))
+        (br $emit)))
+      (local.set $strip (i32.add (local.get $strip) (i32.const 1)))
+      (br $strips)))
+    (call $free (local.get $rectangles)) (call $free (local.get $edges)) (call $free (local.get $spans))
+    (local.get $regionCount))
+
+  ;; Records the GPU work of one candidate on $encoder, after every pass
+  ;; that produced the image in $texture (an imported working texture with
+  ;; COPY_SRC). $count damage rectangles at $input (x, y, width, height
+  ;; words, since the latest compared candidate) select the compared
+  ;; regions; GPU_COMPARISON_DAMAGE_UNKNOWN compares the full image, and 0
+  ;; proves the image unchanged. The first candidate of an epoch compares the
+  ;; full image. The result:
+  ;; - GPU_COMPARISON_CANDIDATE_RECORDED: the candidate has a ring entry;
+  ;;   call gpu_comparison_submit after the encoder's submission.
+  ;; - GPU_COMPARISON_CANDIDATE_DROPPED: under `drop`, the ring is full; the
+  ;;   GPU compares and retains, and the next record counts the skip.
+  ;; - GPU_COMPARISON_CANDIDATE_REFUSED: under `wait`, the ring is full or
+  ;;   the owner failed; no record was written. Render the frame again after
+  ;;   gpu_comparison_release frees an entry.
+  (func (export "gpu_comparison_candidate") (param $state i32) (param $encoder i32) (param $texture i32)
+    (param $frame i32) (param $input i32) (param $count i32) (result i32)
+    (local $stream i32) (local $entry i32) (local $regions i32) (local $regionCount i32) (local $coverage i32)
+    (local $index i32) (local $region i32) (local $compared i64) (local $widest i32) (local $tallest i32)
+    (local $parameters i32) (local $record i32) (local $pass i32) (local $strideBytes i32) (local $bytesPerPixel i32)
+    (local $groups i64) (local $words i32)
+    (if (i32.load offset=164 (local.get $state)) (then (unreachable)))
+    (if (i32.eq (i32.load offset=168 (local.get $state)) (global.get $GPU_COMPARISON_ERROR_GPU))
+      (then (return (global.get $GPU_COMPARISON_CANDIDATE_REFUSED))))
+    (local.set $stream (i32.load (local.get $state)))
+    (if (i32.lt_u (i32.load offset=156 (local.get $state)) (i32.load offset=88 (local.get $state)))
+      (then (local.set $entry (i32.add (i32.load offset=144 (local.get $state)) (i32.shl (i32.load offset=152 (local.get $state)) (i32.const 5)))))
+      (else (if (i32.eq (i32.load offset=92 (local.get $state)) (global.get $GPU_COMPARISON_POLICY_WAIT))
+        (then (return (global.get $GPU_COMPARISON_CANDIDATE_REFUSED))))))
+    (local.set $regions (i32.load offset=208 (local.get $state)))
+    (local.set $coverage (global.get $GPU_COMPARISON_COVERAGE_FULL))
+    (if (i32.eqz (i32.or (i32.load offset=132 (local.get $state)) (i32.eq (local.get $count) (global.get $GPU_COMPARISON_DAMAGE_UNKNOWN)))) (then
+      (if (i32.eqz (local.get $count))
+        (then (local.set $coverage (global.get $GPU_COMPARISON_COVERAGE_EMPTY)))
+        (else (if (i32.le_u (local.get $count) (global.get $GPU_COMPARISON_DAMAGE_LIMIT)) (then
+          (local.set $regionCount (call $gpuComparisonPartition (local.get $state) (local.get $input) (local.get $count)))
+          (if (i32.ge_s (local.get $regionCount) (i32.const 0)) (then
+            (local.set $coverage (select (global.get $GPU_COMPARISON_COVERAGE_DAMAGE) (global.get $GPU_COMPARISON_COVERAGE_EMPTY)
+              (local.get $regionCount)))))))))))
+    (if (i32.eq (local.get $coverage) (global.get $GPU_COMPARISON_COVERAGE_FULL)) (then
+      (i32.store (local.get $regions) (i32.const 0))
+      (i32.store offset=4 (local.get $regions) (i32.const 0))
+      (i32.store offset=8 (local.get $regions) (i32.load offset=68 (local.get $state)))
+      (i32.store offset=12 (local.get $regions) (i32.load offset=72 (local.get $state)))
+      (local.set $regionCount (i32.const 1))))
+    (if (i32.eq (local.get $coverage) (global.get $GPU_COMPARISON_COVERAGE_EMPTY)) (then (local.set $regionCount (i32.const 0))))
+    ;; Copy each region into the candidate buffer at its image position.
+    (local.set $bytesPerPixel (i32.shl (i32.load offset=100 (local.get $state)) (i32.const 2)))
+    (local.set $strideBytes (i32.shl (i32.load offset=96 (local.get $state)) (i32.const 2)))
+    (block $copied (loop $copies
+      (br_if $copied (i32.eq (local.get $index) (local.get $regionCount)))
+      (local.set $region (i32.add (local.get $regions) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $compared (i64.add (local.get $compared)
+        (i64.mul (i64.load32_u offset=8 (local.get $region)) (i64.load32_u offset=12 (local.get $region)))))
+      (local.set $widest (select (i32.load offset=8 (local.get $region)) (local.get $widest)
+        (i32.gt_u (i32.load offset=8 (local.get $region)) (local.get $widest))))
+      (local.set $tallest (select (i32.load offset=12 (local.get $region)) (local.get $tallest)
+        (i32.gt_u (i32.load offset=12 (local.get $region)) (local.get $tallest))))
+      (local.set $record (call $gpuRecord (local.get $stream) (i32.const 21) (local.get $encoder) (local.get $texture)
+        (i32.load offset=44 (local.get $state))
+        (i32.add (i32.mul (i32.load offset=4 (local.get $region)) (local.get $strideBytes))
+          (i32.mul (i32.load (local.get $region)) (local.get $bytesPerPixel)))
+        (local.get $strideBytes)))
+      (memory.copy (i32.add (local.get $record) (i32.const 28)) (local.get $region) (i32.const 16))
+      (call $gpuComparisonCount (local.get $state) (global.get $GPU_COMPARISON_STATISTIC_GPU_COPY_BYTES)
+        (i32.mul (i32.mul (i32.load offset=8 (local.get $region)) (i32.load offset=12 (local.get $region))) (local.get $bytesPerPixel)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $copies)))
+    ;; The parameters (the shader's Parameters struct).
+    (local.set $parameters (i32.add (local.get $state) (i32.const 256)))
+    (i32.store (local.get $parameters) (i32.load offset=68 (local.get $state)))
+    (i32.store offset=4 (local.get $parameters) (i32.load offset=72 (local.get $state)))
+    (i32.store offset=8 (local.get $parameters) (i32.load offset=96 (local.get $state)))
+    (i32.store offset=12 (local.get $parameters) (i32.load offset=100 (local.get $state)))
+    (i32.store offset=16 (local.get $parameters) (i32.load offset=104 (local.get $state)))
+    (i32.store offset=20 (local.get $parameters) (i32.load offset=108 (local.get $state)))
+    (i32.store offset=24 (local.get $parameters) (i32.load offset=80 (local.get $state)))
+    (i32.store offset=28 (local.get $parameters) (i32.load offset=112 (local.get $state)))
+    (i32.store offset=32 (local.get $parameters) (i32.load offset=116 (local.get $state)))
+    (i32.store offset=36 (local.get $parameters) (i32.load offset=120 (local.get $state)))
+    (i32.store offset=40 (local.get $parameters) (i32.load offset=84 (local.get $state)))
+    (i32.store offset=44 (local.get $parameters) (i32.load offset=132 (local.get $state)))
+    (i32.store offset=48 (local.get $parameters) (i32.load offset=128 (local.get $state)))
+    (i32.store offset=52 (local.get $parameters) (local.get $frame))
+    (i32.store offset=56 (local.get $parameters) (i32.load offset=136 (local.get $state)))
+    (i32.store offset=60 (local.get $parameters) (local.get $coverage))
+    (i32.store offset=64 (local.get $parameters)
+      (select (i32.const -1) (i32.wrap_i64 (local.get $compared)) (i64.gt_u (local.get $compared) (i64.const 0xffffffff))))
+    (call $gpuWrite (local.get $stream) (i32.load offset=36 (local.get $state)) (i32.const 0) (local.get $parameters)
+      (global.get $GPU_COMPARISON_PARAMETERS_SIZE))
+    (if (local.get $regionCount) (then
+      (call $gpuWrite (local.get $stream) (i32.load offset=40 (local.get $state)) (i32.const 0) (local.get $regions)
+        (i32.shl (local.get $regionCount) (i32.const 4)))))
+    ;; One compute pass: reset, compare, commit, finalize.
+    (local.set $pass (call $gpuHandle))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 23) (local.get $pass) (local.get $encoder) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (local.set $words (i32.load offset=108 (local.get $state)))
+    (local.set $words (select (i32.load offset=116 (local.get $state)) (local.get $words)
+      (i32.gt_u (i32.load offset=116 (local.get $state)) (local.get $words))))
+    (local.set $groups (call $gpuComparisonLinearGroups (local.get $state)
+      (call $gpuComparisonStrideGroups (local.get $words))))
+    (call $gpuComparisonDispatch (local.get $state) (local.get $pass) (i32.const 0)
+      (i32.wrap_i64 (local.get $groups)) (i32.wrap_i64 (i64.shr_u (local.get $groups) (i64.const 32))) (i32.const 1))
+    (if (local.get $regionCount) (then
+      (call $gpuComparisonDispatch (local.get $state) (local.get $pass) (i32.const 1)
+        (i32.shr_u (i32.add (local.get $widest) (i32.const 15)) (i32.const 4))
+        (i32.shr_u (i32.add (local.get $tallest) (i32.const 15)) (i32.const 4)) (local.get $regionCount))))
+    (local.set $words (i32.load offset=108 (local.get $state)))
+    (local.set $words (select (i32.load offset=120 (local.get $state)) (local.get $words)
+      (i32.gt_u (i32.load offset=120 (local.get $state)) (local.get $words))))
+    (local.set $groups (call $gpuComparisonLinearGroups (local.get $state)
+      (call $gpuComparisonStrideGroups (local.get $words))))
+    (call $gpuComparisonDispatch (local.get $state) (local.get $pass) (i32.const 2)
+      (i32.wrap_i64 (local.get $groups)) (i32.wrap_i64 (i64.shr_u (local.get $groups) (i64.const 32))) (i32.const 1))
+    (call $gpuComparisonDispatch (local.get $state) (local.get $pass) (i32.const 3) (i32.const 1) (i32.const 1) (i32.const 1))
+    (call $gpuEndPass (local.get $stream) (local.get $pass))
+    (i32.store offset=132 (local.get $state) (i32.const 0))
+    (i32.store offset=164 (local.get $state) (i32.const 1))
+    (if (i32.eqz (local.get $entry)) (then
+      (i32.store offset=136 (local.get $state) (i32.add (i32.load offset=136 (local.get $state)) (i32.const 1)))
+      (return (global.get $GPU_COMPARISON_CANDIDATE_DROPPED))))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 25) (local.get $encoder) (i32.load offset=60 (local.get $state))
+      (i32.load (local.get $entry)) (i32.load offset=124 (local.get $state)) (i32.const 0)))
+    (call $gpuComparisonCount (local.get $state) (global.get $GPU_COMPARISON_STATISTIC_GPU_COPY_BYTES) (i32.load offset=124 (local.get $state)))
+    (call $gpuComparisonCount (local.get $state) (global.get $GPU_COMPARISON_STATISTIC_HOST_BYTES) (i32.load offset=124 (local.get $state)))
+    (i32.store offset=4 (local.get $entry) (global.get $GPU_COMPARISON_ENTRY_RECORDED))
+    (i32.store offset=16 (local.get $entry) (i32.load offset=124 (local.get $state)))
+    (i32.store offset=136 (local.get $state) (i32.const 0))
+    (i32.store offset=152 (local.get $state)
+      (i32.rem_u (i32.add (i32.load offset=152 (local.get $state)) (i32.const 1)) (i32.load offset=88 (local.get $state))))
+    (i32.store offset=156 (local.get $state) (i32.add (i32.load offset=156 (local.get $state)) (i32.const 1)))
+    (i32.store offset=160 (local.get $state) (local.get $entry))
+    (global.get $GPU_COMPARISON_CANDIDATE_RECORDED))
+
+  (func $gpuComparisonDispatch (param $state i32) (param $pass i32) (param $pipeline i32) (param $x i32) (param $y i32) (param $z i32)
+    (local $stream i32)
+    (local.set $stream (i32.load (local.get $state)))
+    (call $gpuPipeline (local.get $stream) (local.get $pass)
+      (i32.load offset=16 (i32.add (local.get $state) (i32.shl (local.get $pipeline) (i32.const 2)))))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 8) (local.get $pass) (i32.const 0) (i32.load offset=32 (local.get $state)) (i32.const 0) (i32.const 0)))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 24) (local.get $pass) (local.get $x) (local.get $y) (local.get $z) (i32.const 0)))
+    (call $gpuComparisonCount (local.get $state) (global.get $GPU_COMPARISON_STATISTIC_WORKGROUPS)
+      (i32.mul (i32.mul (local.get $x) (local.get $y)) (local.get $z))))
+
+  ;; Requests the map of the latest candidate's record. Call it after the
+  ;; submission of the candidate's encoder, before the next candidate. The
+  ;; result is the map's completion token, or 0 for a dropped candidate.
+  (func (export "gpu_comparison_submit") (param $state i32) (result i32)
+    (local $entry i32) (local $stream i32) (local $token i32)
+    (if (i32.eqz (i32.load offset=164 (local.get $state))) (then (unreachable)))
+    (i32.store offset=164 (local.get $state) (i32.const 0))
+    (local.set $entry (i32.load offset=160 (local.get $state)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (i32.store offset=160 (local.get $state) (i32.const 0))
+    (local.set $stream (i32.load (local.get $state)))
+    (local.set $token (call $gpuOperation (local.get $stream) (local.get $state)))
+    ;; Operation kind 3 completes through $gpuComparisonCompleted.
+    (i32.store offset=12 (i32.load offset=56 (local.get $stream)) (i32.const 3))
+    (i32.store offset=8 (local.get $entry) (local.get $token))
+    (i32.store offset=4 (local.get $entry) (global.get $GPU_COMPARISON_ENTRY_MAPPING))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 22) (i32.load (local.get $entry)) (i32.load offset=12 (local.get $entry))
+      (i32.load offset=16 (local.get $entry)) (local.get $token) (i32.const 0)))
+    (local.get $token))
+
+  ;; The completion of a record map. A failed map fails the owner.
+  (func $gpuComparisonCompleted (param $state i32) (param $token i32) (param $status i32)
+    (local $index i32) (local $entry i32)
+    (block $found (loop $entries
+      (if (i32.eq (local.get $index) (i32.load offset=88 (local.get $state))) (then (unreachable)))
+      (local.set $entry (i32.add (i32.load offset=144 (local.get $state)) (i32.shl (local.get $index) (i32.const 5))))
+      (br_if $found (i32.and (i32.eq (i32.load offset=8 (local.get $entry)) (local.get $token))
+        (i32.eq (i32.load offset=4 (local.get $entry)) (global.get $GPU_COMPARISON_ENTRY_MAPPING))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $entries)))
+    (i32.store offset=4 (local.get $entry) (global.get $GPU_COMPARISON_ENTRY_MAPPED))
+    (if (local.get $status) (then
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_GPU)
+        (i64.extend_i32_u (local.get $status)) (i64.const 0))))))
+
+  ;; The next record in candidate order: its native address, after which
+  ;; gpu_comparison_delivered_length gives its byte length. The record
+  ;; stays readable until gpu_comparison_release. Returns 0 while the next
+  ;; record is unmapped, while a record is delivered, or after a failure.
+  (func (export "gpu_comparison_next") (param $state i32) (result i32)
+    (local $entry i32)
+    (if (i32.eq (i32.load offset=168 (local.get $state)) (global.get $GPU_COMPARISON_ERROR_GPU)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=156 (local.get $state))) (then (return (i32.const 0))))
+    (local.set $entry (i32.add (i32.load offset=144 (local.get $state)) (i32.shl (i32.load offset=148 (local.get $state)) (i32.const 5))))
+    (if (i32.ne (i32.load offset=4 (local.get $entry)) (global.get $GPU_COMPARISON_ENTRY_MAPPED)) (then (return (i32.const 0))))
+    (i32.store offset=4 (local.get $entry) (global.get $GPU_COMPARISON_ENTRY_DELIVERED))
+    (i32.load offset=12 (local.get $entry)))
+
+  (func (export "gpu_comparison_delivered_length") (param $state i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (i32.add (i32.load offset=144 (local.get $state)) (i32.shl (i32.load offset=148 (local.get $state)) (i32.const 5))))
+    (if (i32.ne (i32.load offset=4 (local.get $entry)) (global.get $GPU_COMPARISON_ENTRY_DELIVERED)) (then (unreachable)))
+    (i32.load offset=16 (local.get $entry)))
+
+  ;; Frees the delivered record's entry for a later candidate.
+  (func (export "gpu_comparison_release") (param $state i32)
+    (local $entry i32)
+    (local.set $entry (i32.add (i32.load offset=144 (local.get $state)) (i32.shl (i32.load offset=148 (local.get $state)) (i32.const 5))))
+    (if (i32.ne (i32.load offset=4 (local.get $entry)) (global.get $GPU_COMPARISON_ENTRY_DELIVERED)) (then (unreachable)))
+    (i32.store offset=4 (local.get $entry) (global.get $GPU_COMPARISON_ENTRY_FREE))
+    (i32.store offset=148 (local.get $state)
+      (i32.rem_u (i32.add (i32.load offset=148 (local.get $state)) (i32.const 1)) (i32.load offset=88 (local.get $state))))
+    (i32.store offset=156 (local.get $state) (i32.sub (i32.load offset=156 (local.get $state)) (i32.const 1))))
+
+  ;; The ring entries free for later candidates.
+  (func (export "gpu_comparison_free_entries") (param $state i32) (result i32)
+    (i32.sub (i32.load offset=88 (local.get $state)) (i32.load offset=156 (local.get $state))))
+
+  ;; The GPU buffers that a host reads only in tests: 0 history, 1 masks,
+  ;; 2 GPU state.
+  (func (export "gpu_comparison_buffer") (param $state i32) (param $which i32) (result i32)
+    (if (i32.gt_u (local.get $which) (i32.const 2)) (then (unreachable)))
+    (i32.load offset=48 (i32.add (local.get $state)
+      (i32.shl (select (i32.const 4) (local.get $which) (i32.eq (local.get $which) (i32.const 2))) (i32.const 2)))))
+
+  ;; Releases the owner: its GPU resources (unless the stream failed, when
+  ;; the binding releases them) and its native memory. No map or read may be
+  ;; in flight: wait for every token that gpu_comparison_submit and
+  ;; gpu_comparison_read returned. Completed, unreleased reads are released.
+  (func (export "gpu_comparison_destroy") (param $state i32)
+    (local $stream i32) (local $index i32) (local $entry i32) (local $ring i32) (local $live i32)
+    (local.set $stream (i32.load (local.get $state)))
+    (local.set $ring (i32.load offset=144 (local.get $state)))
+    (local.set $live (i32.eqz (i32.load offset=40 (local.get $stream))))
+    (block $released (loop $reads
+      (local.set $entry (i32.load offset=216 (local.get $state)))
+      (br_if $released (i32.eqz (local.get $entry)))
+      (if (i32.eqz (i32.load offset=28 (local.get $entry))) (then (unreachable)))
+      (call $gpuComparisonReadFree (local.get $state) (local.get $entry))
+      (br $reads)))
+    (if (local.get $ring) (then
+      (loop $entries
+        (local.set $entry (i32.add (local.get $ring) (i32.shl (local.get $index) (i32.const 5))))
+        (if (i32.eq (i32.load offset=4 (local.get $entry)) (global.get $GPU_COMPARISON_ENTRY_MAPPING)) (then (unreachable)))
+        (if (local.get $live) (then (call $gpuDestroy (local.get $stream) (i32.load (local.get $entry)))))
+        (call $free (i32.load offset=12 (local.get $entry)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $entries (i32.lt_u (local.get $index) (i32.load offset=88 (local.get $state)))))))
+    (if (local.get $live) (then
+      ;; Bind group, buffers, pipelines, then the layouts and the module.
+      (call $gpuDestroy (local.get $stream) (i32.load offset=32 (local.get $state)))
+      (local.set $index (i32.const 0))
+      (loop $buffers
+        (call $gpuDestroy (local.get $stream) (i32.load offset=36 (i32.add (local.get $state) (i32.shl (local.get $index) (i32.const 2)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $buffers (i32.lt_u (local.get $index) (i32.const 8))))
+      (call $gpuDestroy (local.get $stream) (i32.load offset=220 (local.get $state)))
+      (call $gpuDestroy (local.get $stream) (i32.load offset=224 (local.get $state)))
+      (local.set $index (i32.const 0))
+      (loop $pipelines
+        (call $gpuDestroy (local.get $stream) (i32.load offset=16 (i32.add (local.get $state) (i32.shl (local.get $index) (i32.const 2)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $pipelines (i32.lt_u (local.get $index) (i32.const 4))))
+      (call $gpuDestroy (local.get $stream) (i32.load offset=232 (local.get $state)))
+      (call $gpuDestroy (local.get $stream) (i32.load offset=12 (local.get $state)))
+      (call $gpuDestroy (local.get $stream) (i32.load offset=8 (local.get $state)))
+      (call $gpuDestroy (local.get $stream) (i32.load offset=4 (local.get $state)))))
+    (call $free (local.get $ring))
+    (call $free (i32.load offset=208 (local.get $state)))
+    (call $free (i32.load offset=212 (local.get $state)))
+    (call $free (local.get $state)))
+
+  ;; History reads. A read record (GPU_COMPARISON_READ_SIZE bytes): next0,
+  ;; token4, buffer8, native12 (tag header and data), byte length16,
+  ;; epoch20, sequence24, status28 (GPU_COMPARISON_READ_*), parameters48..95
+  ;; (the shader's ReadParameters, kept until the stream executes).
+  (global $GPU_COMPARISON_READ_SIZE i32 (i32.const 96))
+  (global $GPU_COMPARISON_READ_PENDING i32 (i32.const 0))
+  (global $GPU_COMPARISON_READ_READY i32 (i32.const 1))
+  (global $GPU_COMPARISON_READ_EVICTED i32 (i32.const 2))
+  (global $GPU_COMPARISON_READ_FAILED i32 (i32.const 3))
+  ;; Read kinds: the accepted image's packed words, or its change mask.
+  (global $GPU_COMPARISON_READ_IMAGE i32 (i32.const 0))
+  (global $GPU_COMPARISON_READ_MASK i32 (i32.const 1))
+  ;; The 16-byte header before a read's data: the slot's epoch and sequence.
+  (global $GPU_COMPARISON_READ_HEADER i32 (i32.const 16))
+
+  ;; Reads the rectangle (x, y, width, height) of accepted image $sequence
+  ;; of $epoch: its packed words ($kind 0, rows of width x words-per-pixel
+  ;; words) or its change mask ($kind 1, rows of ceil(width / 32) words, bit
+  ;; 0 the rectangle's left pixel). Records its own submission and returns
+  ;; its completion token. Returns 0 with GPU_COMPARISON_ERROR_NOT_RETAINED
+  ;; for another epoch or sequence 0, with GPU_COMPARISON_ERROR_REGION for
+  ;; a rectangle outside the image, and with a failed owner's GPU error.
+  (func (export "gpu_comparison_read") (param $state i32) (param $epoch i32) (param $sequence i32) (param $kind i32)
+    (param $x i32) (param $y i32) (param $width i32) (param $height i32) (result i32)
+    (local $stream i32) (local $read i32) (local $parameters i32) (local $words i64) (local $bytes i32)
+    (local $encoder i32) (local $pass i32) (local $groups i64) (local $token i32)
+    (if (i32.gt_u (local.get $kind) (i32.const 1)) (then (unreachable)))
+    (if (i32.eq (i32.load offset=168 (local.get $state)) (global.get $GPU_COMPARISON_ERROR_GPU)) (then (return (i32.const 0))))
+    (if (i32.or (i32.ne (local.get $epoch) (i32.load offset=128 (local.get $state))) (i32.eqz (local.get $sequence))) (then
+      (return (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_NOT_RETAINED)
+        (i64.extend_i32_u (local.get $epoch)) (i64.extend_i32_u (i32.load offset=128 (local.get $state)))))))
+    (if (i32.or (i32.or (i32.eqz (local.get $width)) (i32.eqz (local.get $height)))
+      (i32.or (i64.gt_u (i64.add (i64.extend_i32_u (local.get $x)) (i64.extend_i32_u (local.get $width))) (i64.load32_u offset=68 (local.get $state)))
+        (i64.gt_u (i64.add (i64.extend_i32_u (local.get $y)) (i64.extend_i32_u (local.get $height))) (i64.load32_u offset=72 (local.get $state))))) (then
+      (return (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_REGION)
+        (i64.add (i64.extend_i32_u (local.get $x)) (i64.extend_i32_u (local.get $width))) (i64.load32_u offset=68 (local.get $state))))))
+    (local.set $stream (i32.load (local.get $state)))
+    ;; Data words: rows of packed pixel words or of 32-pixel mask words.
+    (local.set $words (i64.mul (i64.extend_i32_u (local.get $height))
+      (select (i64.mul (i64.extend_i32_u (local.get $width)) (i64.load32_u offset=100 (local.get $state)))
+        (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $width)) (i64.const 32)) (i32.eqz (local.get $kind)))))
+    (local.set $bytes (i32.add (global.get $GPU_COMPARISON_READ_HEADER) (i32.wrap_i64 (i64.shl (local.get $words) (i64.const 2)))))
+    (local.set $read (call $gpuAllocate (global.get $GPU_COMPARISON_READ_SIZE)))
+    (local.set $parameters (i32.add (local.get $read) (i32.const 48)))
+    (i32.store (local.get $parameters) (i32.rem_u (local.get $sequence) (i32.load offset=84 (local.get $state))))
+    (i32.store offset=4 (local.get $parameters) (local.get $kind))
+    (i32.store offset=8 (local.get $parameters) (local.get $x))
+    (i32.store offset=12 (local.get $parameters) (local.get $y))
+    (i32.store offset=16 (local.get $parameters) (local.get $width))
+    (i32.store offset=20 (local.get $parameters) (local.get $height))
+    (i32.store offset=24 (local.get $parameters) (i32.load offset=96 (local.get $state)))
+    (i32.store offset=28 (local.get $parameters) (i32.load offset=100 (local.get $state)))
+    (i32.store offset=32 (local.get $parameters) (i32.load offset=104 (local.get $state)))
+    ;; Slots sit at the epoch's slot and mask strides, as compare and commit
+    ;; address them.
+    (i32.store offset=36 (local.get $parameters) (i32.load offset=120 (local.get $state)))
+    (i32.store offset=40 (local.get $parameters) (i32.load offset=108 (local.get $state)))
+    (i32.store offset=44 (local.get $parameters) (i32.wrap_i64 (local.get $words)))
+    (i32.store offset=8 (local.get $read) (call $gpuBuffer (local.get $stream) (local.get $bytes) (i32.const 9)))
+    (i32.store offset=12 (local.get $read) (call $gpuAllocate (local.get $bytes)))
+    (i32.store offset=16 (local.get $read) (local.get $bytes))
+    (i32.store offset=20 (local.get $read) (local.get $epoch))
+    (i32.store offset=24 (local.get $read) (local.get $sequence))
+    (call $gpuWrite (local.get $stream) (i32.load offset=224 (local.get $state)) (i32.const 0) (local.get $parameters)
+      (global.get $GPU_COMPARISON_READ_PARAMETERS_SIZE))
+    (local.set $encoder (call $gpuEncoder (local.get $stream)))
+    (local.set $pass (call $gpuHandle))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 23) (local.get $pass) (local.get $encoder) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (call $gpuPipeline (local.get $stream) (local.get $pass) (i32.load offset=232 (local.get $state)))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 8) (local.get $pass) (i32.const 0) (i32.load offset=32 (local.get $state)) (i32.const 0) (i32.const 0)))
+    (local.set $groups (call $gpuComparisonLinearGroups (local.get $state)
+      (call $gpuComparisonDivideUp (select (local.get $words) (i64.const 1) (i64.ne (local.get $words) (i64.const 0))) (i64.const 64))))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 24) (local.get $pass)
+      (i32.wrap_i64 (local.get $groups)) (i32.wrap_i64 (i64.shr_u (local.get $groups) (i64.const 32))) (i32.const 1) (i32.const 0)))
+    (call $gpuComparisonCount (local.get $state) (global.get $GPU_COMPARISON_STATISTIC_WORKGROUPS)
+      (i32.mul (i32.wrap_i64 (local.get $groups)) (i32.wrap_i64 (i64.shr_u (local.get $groups) (i64.const 32)))))
+    (call $gpuComparisonCount (local.get $state) (global.get $GPU_COMPARISON_STATISTIC_GPU_COPY_BYTES) (local.get $bytes))
+    (call $gpuComparisonCount (local.get $state) (global.get $GPU_COMPARISON_STATISTIC_HOST_BYTES) (local.get $bytes))
+    (call $gpuEndPass (local.get $stream) (local.get $pass))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 25) (local.get $encoder) (i32.load offset=220 (local.get $state))
+      (i32.load offset=8 (local.get $read)) (local.get $bytes) (i32.const 0)))
+    (local.set $token (call $gpuOperation (local.get $stream) (local.get $state)))
+    ;; Operation kind 4 completes through $gpuComparisonReadCompleted.
+    (i32.store offset=12 (i32.load offset=56 (local.get $stream)) (i32.const 4))
+    (i32.store offset=4 (local.get $read) (local.get $token))
+    (i32.store (local.get $read) (i32.load offset=216 (local.get $state)))
+    (i32.store offset=216 (local.get $state) (local.get $read))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 26) (call $gpuFinish (local.get $stream) (local.get $encoder))
+      (i32.load offset=8 (local.get $read)) (i32.load offset=12 (local.get $read)) (local.get $bytes) (local.get $token)))
+    (local.get $token))
+
+  (func $gpuComparisonReadFind (param $state i32) (param $token i32) (result i32)
+    (local $read i32)
+    (local.set $read (i32.load offset=216 (local.get $state)))
+    (block $found (loop $reads
+      (if (i32.eqz (local.get $read)) (then (unreachable)))
+      (br_if $found (i32.eq (i32.load offset=4 (local.get $read)) (local.get $token)))
+      (local.set $read (i32.load (local.get $read))) (br $reads)))
+    (local.get $read))
+
+  ;; A read's completion: the tag it copied decides between ready and
+  ;; evicted. A failed read fails the owner.
+  (func $gpuComparisonReadCompleted (param $state i32) (param $token i32) (param $status i32)
+    (local $read i32)
+    (local.set $read (call $gpuComparisonReadFind (local.get $state) (local.get $token)))
+    (if (local.get $status) (then
+      (i32.store offset=28 (local.get $read) (global.get $GPU_COMPARISON_READ_FAILED))
+      (drop (call $gpuComparisonError (local.get $state) (global.get $GPU_COMPARISON_ERROR_GPU)
+        (i64.extend_i32_u (local.get $status)) (i64.const 0)))
+      (return)))
+    (i32.store offset=28 (local.get $read)
+      (select (global.get $GPU_COMPARISON_READ_READY) (global.get $GPU_COMPARISON_READ_EVICTED)
+        (i32.and (i32.eq (i32.load (i32.load offset=12 (local.get $read))) (i32.load offset=20 (local.get $read)))
+          (i32.eq (i32.load offset=4 (i32.load offset=12 (local.get $read))) (i32.load offset=24 (local.get $read)))))))
+
+  ;; The read's GPU_COMPARISON_READ_* status.
+  (func (export "gpu_comparison_read_status") (param $state i32) (param $token i32) (result i32)
+    (i32.load offset=28 (call $gpuComparisonReadFind (local.get $state) (local.get $token))))
+
+  ;; The read's native span: the 16-byte tag header (the found epoch and
+  ;; sequence), then the data.
+  (func (export "gpu_comparison_read_pointer") (param $state i32) (param $token i32) (result i32)
+    (i32.load offset=12 (call $gpuComparisonReadFind (local.get $state) (local.get $token))))
+
+  (func (export "gpu_comparison_read_length") (param $state i32) (param $token i32) (result i32)
+    (i32.load offset=16 (call $gpuComparisonReadFind (local.get $state) (local.get $token))))
+
+  ;; Releases a completed read: its buffer and native span.
+  (func (export "gpu_comparison_read_release") (param $state i32) (param $token i32)
+    (local $read i32)
+    (local.set $read (call $gpuComparisonReadFind (local.get $state) (local.get $token)))
+    (if (i32.eqz (i32.load offset=28 (local.get $read))) (then (unreachable)))
+    (call $gpuComparisonReadFree (local.get $state) (local.get $read)))
+
+  (func $gpuComparisonReadFree (param $state i32) (param $read i32)
+    (local $link i32) (local $stream i32)
+    (local.set $stream (i32.load (local.get $state)))
+    (local.set $link (i32.add (local.get $state) (i32.const 216)))
+    (block $found (loop $find
+      (br_if $found (i32.eq (i32.load (local.get $link)) (local.get $read)))
+      (local.set $link (i32.load (local.get $link))) (br $find)))
+    (i32.store (local.get $link) (i32.load (local.get $read)))
+    (if (i32.eqz (i32.load offset=40 (local.get $stream))) (then
+      (call $gpuDestroy (local.get $stream) (i32.load offset=8 (local.get $read)))))
+    (call $free (i32.load offset=12 (local.get $read)))
+    (call $free (local.get $read)))
+
+  ;; The dropped results that no delivered record has counted yet. A host
+  ;; that replaces this owner passes them to the next owner's creation.
+  (func (export "gpu_comparison_skipped") (param $state i32) (result i32)
+    (i32.load offset=136 (local.get $state)))
+
+  ;; Adds $value to work counter $which (GPU_COMPARISON_STATISTIC_*).
+  (func $gpuComparisonCount (param $state i32) (param $which i32) (param $value i32)
+    (local $address i32)
+    (local.set $address (i32.add (i32.add (local.get $state) (i32.const 240)) (i32.shl (local.get $which) (i32.const 2))))
+    (i32.store (local.get $address) (i32.add (i32.load (local.get $address)) (local.get $value))))
+
+  ;; The cumulative value of work counter $which since creation.
+  (func (export "gpu_comparison_statistic") (param $state i32) (param $which i32) (result i32)
+    (if (i32.gt_u (local.get $which) (i32.const 2)) (then (unreachable)))
+    (i32.load offset=240 (i32.add (local.get $state) (i32.shl (local.get $which) (i32.const 2)))))
+
+  ;; The workgroups of a grid-stride dispatch over $words words: one per 64
+  ;; words, at most GPU_COMPARISON_STRIDE_GROUP_LIMIT.
+  (func $gpuComparisonStrideGroups (param $words i32) (result i64)
+    (local $groups i64)
+    (local.set $groups (call $gpuComparisonDivideUp (i64.extend_i32_u (local.get $words)) (i64.const 64)))
+    (select (local.get $groups) (i64.extend_i32_u (global.get $GPU_COMPARISON_STRIDE_GROUP_LIMIT))
+      (i64.le_u (local.get $groups) (i64.extend_i32_u (global.get $GPU_COMPARISON_STRIDE_GROUP_LIMIT)))))

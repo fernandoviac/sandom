@@ -1,0 +1,903 @@
+  ;; DOM paint servers resolve while the source publication captures its row.
+  ;; Retained publications own the descriptor and stop bytes, independent of
+  ;; later DOM mutations. The GPU consumes the ordinary CSS gradient pools.
+  ;; A gradient whose positioning area or percentage basis is known only
+  ;; after layout keeps its parsed paint input in the shape's geometry span
+  ;; (svg-layout-geometry.watpart); $svgPaintResolve normalizes it there.
+  (data $svgPaintNames
+    "\0dgradientUnits\11gradientTransform\11objectBoundingBox\0euserSpaceOnUse"
+    "\02fx\02fy\06offset\0astop-color\0cstop-opacity\05style\05black"
+    "\4fUnsupported SVG paint server; inspect the named element and gradient attributes"
+    "\53Unsupported SVG paint server; a userSpaceOnUse gradient paints a shape without area"
+    "\0cpatternUnits\13patternContentUnits\10patternTransform"
+    "\09maskUnits\10maskContentUnits\09mask-type\05alpha")
+  (global $svgPaintNamesPointer (mut i32) (i32.const 0))
+  (global $svgPaintChain (mut i32) (i32.const 0))
+  (global $svgPaintChainCount (mut i32) (i32.const 0))
+  (global $svgPaintDescriptors (mut i32) (i32.const 0))
+  (global $svgPaintInputs (mut i32) (i32.const 0))
+  (global $svgPaintPercent (mut i32) (i32.const 0))
+  (global $svgPaintText (mut i32) (i32.const 0))
+  (global $svgPaintTextLength (mut i32) (i32.const 0))
+  (global $svgPaintMinimumX (mut f64) (f64.const 0))
+  (global $svgPaintMinimumY (mut f64) (f64.const 0))
+  (global $svgPaintWidth (mut f64) (f64.const 0))
+  (global $svgPaintHeight (mut f64) (f64.const 0))
+
+  (func $svgPaintName (param $index i32) (result i32)
+    (local $pointer i32)
+    (if (i32.eqz (global.get $svgPaintNamesPointer)) (then
+      (global.set $svgPaintNamesPointer (call $allocate (i32.const 371)))
+      (memory.init $svgPaintNames (global.get $svgPaintNamesPointer) (i32.const 0) (i32.const 371))))
+    (local.set $pointer (global.get $svgPaintNamesPointer))
+    (block $done (loop $names
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.add (i32.const 1) (i32.load8_u (local.get $pointer)))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1))) (br $names)))
+    (i32.add (local.get $pointer) (i32.const 1)))
+
+  (func $svgPaintError (param $node i32) (param $detail i32) (result i32)
+    (local $message i32) (local $output i32) (local $length i32)
+    (local.set $message (call $svgPaintName (i32.const 11)))
+    (local.set $length (i32.load offset=56 (local.get $node)))
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 82))))
+    (memory.copy (local.get $output) (local.get $message) (i32.const 79))
+    (i32.store8 offset=79 (local.get $output) (i32.const 32))
+    (i32.store8 offset=80 (local.get $output) (i32.const 60))
+    (memory.copy (i32.add (local.get $output) (i32.const 81)) (i32.load offset=52 (local.get $node)) (local.get $length))
+    (i32.store8 (i32.add (local.get $output) (i32.add (i32.const 81) (local.get $length))) (i32.const 62))
+    (call $setError (i32.const 9) (local.get $output) (i32.add (local.get $length) (i32.const 82))
+      (call $nodeIndexFromPointer (local.get $node)) (local.get $detail))
+    (i32.const 0))
+
+  ;; A same-tree fragment, including an element root's own id. A missing
+  ;; paint target preserves the row's SVG fallback color.
+  (func $svgPaintTarget (param $node i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $rootIndex i32) (local $parentIndex i32) (local $root i32) (local $attribute i32) (local $target i64)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (local.get $pointer)) (i32.const 35)) (then (return (i32.const 0))))
+    (local.set $rootIndex (call $nodeIndexFromPointer (local.get $node)))
+    (block $found (loop $parents
+      (local.set $parentIndex (i32.load offset=16 (call $scopeNode (local.get $rootIndex))))
+      (br_if $found (i32.eqz (local.get $parentIndex)))
+      (local.set $rootIndex (local.get $parentIndex)) (br $parents)))
+    (local.set $root (call $scopeNode (local.get $rootIndex)))
+    (if (i32.eq (i32.load (local.get $root)) (i32.const 1)) (then
+      (local.set $attribute (call $findAttribute (local.get $root) (i32.const 0x036075a0) (i32.const 2)))
+      (if (local.get $attribute) (then
+        (if (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (i32.add (local.get $pointer) (i32.const 1)) (i32.sub (local.get $length) (i32.const 1)))
+          (then (return (local.get $root))))))))
+    (local.set $target (call $elementByIdIn (local.get $rootIndex)
+      (i32.add (local.get $pointer) (i32.const 1)) (i32.sub (local.get $length) (i32.const 1))))
+    (if (i64.eqz (local.get $target)) (then (return (i32.const 0))))
+    (call $scopeNode (i32.wrap_i64 (local.get $target))))
+
+  (func $svgPaintServer (param $node i32) (param $which i32) (result i32)
+    (if (i32.eqz (call $engineSvgStorePaintServer (call $engineStore)
+      (select (i32.const 0x03607e58) (i32.const 0x03607e50) (local.get $which))
+      (select (i32.const 6) (i32.const 4) (local.get $which)))) (then (return (i32.const 0))))
+    (call $svgPaintTarget (local.get $node) (global.get $cssUrlPointer) (global.get $cssUrlLength)))
+
+  ;; href takes precedence over xlink:href. Every attribute and the first
+  ;; nonempty stop list or pattern content inherit independently. A
+  ;; gradient chain ($patterns 0) holds gradients and a pattern chain
+  ;; ($patterns 1) patterns (SVG 2 14.2, 14.3); another element fails.
+  ;; Cycles fail before traversal can amplify; the same 256-reference limit
+  ;; applies as for SVG use.
+  (func $svgPaintReadChain (param $node i32) (param $patterns i32) (result i32)
+    (local $attribute i32) (local $index i32) (local $tag i32)
+    (if (i32.eqz (global.get $svgPaintChain)) (then (global.set $svgPaintChain (call $allocate (i32.const 1024)))))
+    (global.set $svgPaintChainCount (i32.const 0))
+    (loop $references
+      (local.set $tag (call $sceneSvgTag (local.get $node)))
+      (if (i32.eqz (select (i32.eq (local.get $tag) (i32.const 17))
+          (i32.or (i32.eq (local.get $tag) (i32.const 12)) (i32.eq (local.get $tag) (i32.const 13))) (local.get $patterns)))
+        (then (return (call $svgPaintError (local.get $node) (local.get $tag)))))
+      (local.set $index (i32.const 0))
+      (block $checked (loop $ancestors
+        (br_if $checked (i32.ge_u (local.get $index) (global.get $svgPaintChainCount)))
+        (if (i32.eq (i32.load (i32.add (global.get $svgPaintChain) (i32.mul (local.get $index) (i32.const 4)))) (local.get $node))
+          (then (return (call $svgPaintError (local.get $node) (i32.const 256)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $ancestors)))
+      (if (i32.ge_u (global.get $svgPaintChainCount) (i32.const 256))
+        (then (return (call $svgPaintError (local.get $node) (global.get $svgPaintChainCount)))))
+      (i32.store (i32.add (global.get $svgPaintChain) (i32.mul (global.get $svgPaintChainCount) (i32.const 4))) (local.get $node))
+      (global.set $svgPaintChainCount (i32.add (global.get $svgPaintChainCount) (i32.const 1)))
+      (local.set $attribute (call $findAttributeByNamespace (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0x036ef000) (i32.const 4)))
+      (if (i32.eqz (local.get $attribute)) (then
+        (local.set $attribute (call $findAttributeByNamespace (local.get $node) (i32.const 0x036007a0) (i32.const 28) (i32.const 0x036ef000) (i32.const 4)))))
+      (if (i32.eqz (local.get $attribute)) (then (return (i32.const 1))))
+      (local.set $node (call $svgPaintTarget (local.get $node) (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+      (if (i32.eqz (local.get $node)) (then (return (i32.const 1))))
+      (br $references))
+    (i32.const 1))
+
+  (func $svgPaintAttribute (param $name i32) (param $length i32) (result i32)
+    (local $index i32) (local $attribute i32)
+    (block $done (loop $chain
+      (br_if $done (i32.ge_u (local.get $index) (global.get $svgPaintChainCount)))
+      (local.set $attribute (call $findAttribute
+        (i32.load (i32.add (global.get $svgPaintChain) (i32.mul (local.get $index) (i32.const 4)))) (local.get $name) (local.get $length)))
+      (if (local.get $attribute) (then (return (local.get $attribute))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $chain)))
+    (i32.const 0))
+
+  (func $svgPaintNamedAttribute (param $index i32) (result i32)
+    (local $name i32)
+    (local.set $name (call $svgPaintName (local.get $index)))
+    (call $svgPaintAttribute (local.get $name) (i32.load8_u (i32.sub (local.get $name) (i32.const 1)))))
+
+  ;; The raw stop fields have the same attribute/inline-style precedence as
+  ;; SVG image authoring. They are not fields of the shape's computed store.
+  (func $svgPaintStopValue (param $node i32) (param $nameIndex i32) (result i32)
+    (local $name i32) (local $nameLength i32) (local $attribute i32)
+    (local $cursor i32) (local $end i32) (local $colon i32) (local $finish i32) (local $nameEnd i32)
+    (local.set $name (call $svgPaintName (local.get $nameIndex)))
+    (local.set $nameLength (i32.load8_u (i32.sub (local.get $name) (i32.const 1))))
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $name) (local.get $nameLength)))
+    (if (local.get $attribute) (then
+      (global.set $svgPaintText (i32.load offset=36 (local.get $attribute)))
+      (global.set $svgPaintTextLength (i32.load offset=40 (local.get $attribute)))
+      (return (i32.const 1))))
+    (local.set $attribute (call $findAttribute (local.get $node) (call $svgPaintName (i32.const 9)) (i32.const 5)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $cursor (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attribute))))
+    (block $done (loop $declarations
+      (local.set $cursor (call $computedTrimStart (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $finish (local.get $cursor)) (local.set $colon (i32.const 0))
+      (block $field (loop $bytes
+        (br_if $field (i32.ge_u (local.get $finish) (local.get $end)))
+        (br_if $field (i32.eq (i32.load8_u (local.get $finish)) (i32.const 59)))
+        (if (i32.and (i32.eqz (local.get $colon)) (i32.eq (i32.load8_u (local.get $finish)) (i32.const 58)))
+          (then (local.set $colon (local.get $finish))))
+        (local.set $finish (i32.add (local.get $finish) (i32.const 1))) (br $bytes)))
+      (if (local.get $colon) (then
+        (local.set $nameEnd (call $computedTrimEnd (local.get $cursor) (local.get $colon)))
+        (if (call $htmlEqualInsensitive (local.get $cursor) (i32.sub (local.get $nameEnd) (local.get $cursor)) (local.get $name) (local.get $nameLength)) (then
+          (global.set $svgPaintText (call $computedTrimStart (i32.add (local.get $colon) (i32.const 1)) (local.get $finish)))
+          (global.set $svgPaintTextLength (i32.sub (call $computedTrimEnd (global.get $svgPaintText) (local.get $finish)) (global.get $svgPaintText)))
+          (return (i32.const 1))))))
+      (local.set $cursor (i32.add (local.get $finish) (i32.const 1))) (br $declarations)))
+    (i32.const 0))
+
+  ;; A paint input: Input96, then each stop offset as an f64, padded to
+  ;; whole 24-byte entries. Input96 holds the kind (1 linear, 2 radial),
+  ;; whether the units are objectBoundingBox, the state, the percentage
+  ;; mask and the stop count; gradientTransform a, b, c, d, e and f; and the
+  ;; coordinates x1, y1, x2 and y2, or cx, cy and r. A coordinate with its
+  ;; mask bit is a fraction of the viewport's width, height or normalized
+  ;; diagonal (a userSpaceOnUse percentage); every other coordinate is in
+  ;; the units of the gradient. The state tells which stops a paint that
+  ;; resolves after layout references: 0 its own stops, 1 the solid pair
+  ;; after them, 2 none (it does not paint).
+  (func $svgPaintInputBytes (param $input i32) (result i32)
+    (i32.add (i32.const 96)
+      (i32.mul (i32.div_u (i32.add (i32.load offset=4 (local.get $input)) (i32.const 2)) (i32.const 3)) (i32.const 24))))
+
+  ;; Two inputs of at most 255 stops: the fill's, then the stroke's at 2136.
+  (func $svgPaintInputsAllocate (result i32)
+    (if (i32.eqz (global.get $svgPaintInputs)) (then (global.set $svgPaintInputs (call $allocate (i32.const 4272)))))
+    (global.get $svgPaintInputs))
+
+  ;; A gradient coordinate: a number, a px length, or a percentage, which is
+  ;; a fraction of the bounding box (objectBoundingBox) or of the viewport
+  ;; ($svgPaintPercent). An absent attribute gives $default, a percentage
+  ;; when $percent is set. NaN for any other value.
+  (func $svgPaintLength (param $attribute i32) (param $default f64) (param $percent i32) (param $unitBox i32) (result f64)
+    (local $pointer i32) (local $end i32) (local $numberEnd i32) (local $value f64)
+    (global.set $svgPaintPercent (i32.and (local.get $percent) (i32.eqz (local.get $unitBox))))
+    (if (i32.eqz (local.get $attribute)) (then (return (local.get $default))))
+    (global.set $svgPaintPercent (i32.const 0))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $pointer) (i32.load offset=40 (local.get $attribute))))
+    (local.set $pointer (call $computedTrimStart (local.get $pointer) (local.get $end)))
+    (local.set $end (call $computedTrimEnd (local.get $pointer) (local.get $end)))
+    (local.set $numberEnd (call $svgNumberEnd (local.get $pointer) (local.get $end)))
+    (if (i32.eqz (local.get $numberEnd)) (then (return (f64.const nan))))
+    (local.set $value (call $fieldParseFloat (local.get $pointer) (i32.sub (local.get $numberEnd) (local.get $pointer))))
+    (if (i32.eq (local.get $numberEnd) (local.get $end)) (then (return (local.get $value))))
+    (if (i32.and (i32.eq (i32.add (local.get $numberEnd) (i32.const 1)) (local.get $end))
+      (i32.eq (i32.load8_u (local.get $numberEnd)) (i32.const 37))) (then
+      (global.set $svgPaintPercent (i32.eqz (local.get $unitBox)))
+      (return (f64.div (local.get $value) (f64.const 100)))))
+    (if (i32.and (i32.eq (i32.add (local.get $numberEnd) (i32.const 2)) (local.get $end))
+      (i32.eq (i32.load16_u (local.get $numberEnd)) (i32.const 0x7870))) (then (return (local.get $value))))
+    (f64.const nan))
+
+  (func $svgPaintInputCoordinate (param $input i32) (param $index i32) (param $value f64)
+    (f64.store offset=56 (i32.add (local.get $input) (i32.shl (local.get $index) (i32.const 3))) (local.get $value))
+    (i32.store8 offset=3 (local.get $input) (i32.or (i32.load8_u offset=3 (local.get $input))
+      (i32.shl (global.get $svgPaintPercent) (local.get $index)))))
+
+  ;; Coordinate $index of $input in user or bounding-box units: a viewport
+  ;; percentage takes $basis.
+  (func $svgPaintInputValue (param $input i32) (param $index i32) (param $basis f64) (result f64)
+    (local $value f64)
+    (local.set $value (f64.load offset=56 (i32.add (local.get $input) (i32.shl (local.get $index) (i32.const 3)))))
+    (select (f64.mul (local.get $value) (local.get $basis)) (local.get $value)
+      (i32.and (i32.shr_u (i32.load8_u offset=3 (local.get $input)) (local.get $index)) (i32.const 1))))
+
+  ;; Whether a focal coordinate differs from its center: a different value
+  ;; or a different percentage form.
+  (func $svgPaintFocusDiffers (param $attribute i32) (param $center f64) (param $percent i32) (param $unitBox i32) (result i32)
+    (local $focus f64)
+    (local.set $focus (call $svgPaintLength (local.get $attribute) (local.get $center) (local.get $percent) (local.get $unitBox)))
+    (i32.or (f64.ne (local.get $focus) (local.get $center)) (i32.ne (global.get $svgPaintPercent) (local.get $percent))))
+
+  ;; The positioning area in the svgPaint bounds from a shape's geometry
+  ;; values: a rect's x, y, width and height (kind 0), a circle's cx, cy
+  ;; and r (1), an ellipse's cx, cy, rx and ry (2), or a line's x1, y1, x2
+  ;; and y2 (3).
+  (func $svgPaintBoundsOf (param $kind i32) (param $a f64) (param $b f64) (param $c f64) (param $d f64)
+    (if (i32.eq (local.get $kind) (i32.const 3)) (then
+      (global.set $svgPaintMinimumX (f64.min (local.get $a) (local.get $c)))
+      (global.set $svgPaintMinimumY (f64.min (local.get $b) (local.get $d)))
+      (global.set $svgPaintWidth (f64.abs (f64.sub (local.get $c) (local.get $a))))
+      (global.set $svgPaintHeight (f64.abs (f64.sub (local.get $d) (local.get $b))))
+      (return)))
+    (if (i32.eq (local.get $kind) (i32.const 1)) (then (local.set $d (local.get $c))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 2))) (then
+      (local.set $a (f64.sub (local.get $a) (local.get $c)))
+      (local.set $b (f64.sub (local.get $b) (local.get $d)))
+      (local.set $c (f64.mul (local.get $c) (f64.const 2)))
+      (local.set $d (f64.mul (local.get $d) (f64.const 2)))))
+    (global.set $svgPaintMinimumX (local.get $a)) (global.set $svgPaintMinimumY (local.get $b))
+    (global.set $svgPaintWidth (local.get $c)) (global.set $svgPaintHeight (local.get $d)))
+
+  ;; The positioning area of $node (tag $tag) before layout: a path's fill
+  ;; entry bounds, or the computed geometry of a rect, circle, ellipse or
+  ;; line. A geometry value that depends on layout makes the gradient
+  ;; resolve after layout instead ($svgPaintGeometryInputs).
+  (func $svgPaintShapeBounds (param $node i32) (param $tag i32)
+    (local $path i32) (local $kind i32) (local $index i32) (local $name i32) (local $length i32)
+    (local $valueKind i32) (local $value f64) (local $first f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $autoC i32) (local $autoD i32)
+    (if (i32.ge_u (local.get $tag) (i32.const 6)) (then
+      (local.set $path (call $svgPathEntry (call $engineLoadU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATH_INDEX))))
+      (global.set $svgPaintMinimumX (f64.load offset=48 (local.get $path)))
+      (global.set $svgPaintMinimumY (f64.load offset=56 (local.get $path)))
+      (global.set $svgPaintWidth (f64.sub (f64.load offset=64 (local.get $path)) (global.get $svgPaintMinimumX)))
+      (global.set $svgPaintHeight (f64.sub (f64.load offset=72 (local.get $path)) (global.get $svgPaintMinimumY)))
+      (return)))
+    (local.set $kind (i32.sub (local.get $tag) (i32.const 1)))
+    (loop $fields
+      (call $svgGeometryField (local.get $kind) (local.get $index))
+      (drop) (local.set $length) (local.set $name)
+      (call $svgGeometryParameter (local.get $node) (local.get $name) (local.get $length) (i32.eq (local.get $kind) (i32.const 3)))
+      (drop) (local.set $first) (local.set $valueKind)
+      (local.set $value (select (local.get $first) (f64.const 0) (i32.eq (local.get $valueKind) (i32.const 1))))
+      (if (i32.eqz (local.get $index)) (then (local.set $a (local.get $value))))
+      (if (i32.eq (local.get $index) (i32.const 1)) (then (local.set $b (local.get $value))))
+      (if (i32.eq (local.get $index) (i32.const 2)) (then
+        (local.set $c (local.get $value)) (local.set $autoC (i32.eqz (local.get $valueKind)))))
+      (if (i32.eq (local.get $index) (i32.const 3)) (then
+        (local.set $d (local.get $value)) (local.set $autoD (i32.eqz (local.get $valueKind)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $fields (i32.lt_u (local.get $index) (select (i32.const 3) (i32.const 4) (i32.eq (local.get $kind) (i32.const 1))))))
+    ;; An automatic ellipse radius takes the other radius.
+    (if (i32.eq (local.get $kind) (i32.const 2)) (then
+      (if (local.get $autoC) (then (local.set $c (local.get $d))))
+      (if (local.get $autoD) (then (local.set $d (local.get $c))))))
+    (call $svgPaintBoundsOf (local.get $kind) (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+
+  ;; Parses gradient $server of $shape into $input. With $zeroArea (bounds
+  ;; without area), an objectBoundingBox gradient does not paint (0) and a
+  ;; userSpaceOnUse gradient is refused. With $stops, writes each stop: its
+  ;; offset, its color, and its opacity times $opacity. Returns 1, 0, or
+  ;; -1 after an error.
+  (func $svgPaintParse (param $server i32) (param $shape i32) (param $input i32) (param $zeroArea i32)
+    (param $stops i32) (param $opacity f32) (result i32)
+    (local $attribute i32) (local $unitBox i32) (local $kind i32) (local $index i32)
+    (local $child i32) (local $node i32) (local $stopRoot i32) (local $count i32) (local $entry i32)
+    (local $x f64) (local $y f64) (local $percentX i32) (local $percentY i32)
+    (local $position f64) (local $previous f64) (local $alpha f64)
+    (if (i32.eqz (call $svgPaintReadChain (local.get $server) (i32.const 0))) (then (return (i32.const -1))))
+    (local.set $kind (i32.sub (call $sceneSvgTag (local.get $server)) (i32.const 11)))
+    (local.set $unitBox (i32.const 1))
+    (local.set $attribute (call $svgPaintNamedAttribute (i32.const 0)))
+    (if (local.get $attribute) (then
+      (local.set $unitBox (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+        (call $svgPaintName (i32.const 2)) (i32.const 17)))
+      (if (i32.eqz (i32.or (local.get $unitBox)
+        (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (call $svgPaintName (i32.const 3)) (i32.const 14)))) (then
+        (drop (call $svgPaintError (local.get $server) (i32.const 0))) (return (i32.const -1))))))
+    (if (local.get $zeroArea) (then
+      (if (i32.eqz (local.get $unitBox)) (then
+        (drop (call $svgPaintError (local.get $shape) (i32.const 0))) (return (i32.const -1))))
+      (return (i32.const 0))))
+    (if (i32.eqz (call $engineSvgTransformAttribute (call $svgPaintNamedAttribute (i32.const 1)))) (then (return (i32.const -1))))
+    (if (f64.lt (f64.abs (f64.sub (f64.mul (global.get $transformA) (global.get $transformD))
+      (f64.mul (global.get $transformB) (global.get $transformC)))) (f64.const 1e-12)) (then
+      (drop (call $svgPaintError (local.get $server) (i32.const 1))) (return (i32.const -1))))
+    (memory.fill (local.get $input) (i32.const 0) (i32.const 96))
+    (i32.store8 (local.get $input) (local.get $kind))
+    (i32.store8 offset=1 (local.get $input) (local.get $unitBox))
+    (f64.store offset=8 (local.get $input) (global.get $transformA))
+    (f64.store offset=16 (local.get $input) (global.get $transformB))
+    (f64.store offset=24 (local.get $input) (global.get $transformC))
+    (f64.store offset=32 (local.get $input) (global.get $transformD))
+    (f64.store offset=40 (local.get $input) (global.get $transformE0))
+    (f64.store offset=48 (local.get $input) (global.get $transformF0))
+    (if (i32.eq (local.get $kind) (i32.const 1)) (then
+      (call $svgPaintInputCoordinate (local.get $input) (i32.const 0) (call $svgPaintLength
+        (call $svgPaintAttribute (i32.const 0x03607e3c) (i32.const 2)) (f64.const 0) (i32.const 0) (local.get $unitBox)))
+      (call $svgPaintInputCoordinate (local.get $input) (i32.const 1) (call $svgPaintLength
+        (call $svgPaintAttribute (i32.const 0x03607e40) (i32.const 2)) (f64.const 0) (i32.const 0) (local.get $unitBox)))
+      (call $svgPaintInputCoordinate (local.get $input) (i32.const 2) (call $svgPaintLength
+        (call $svgPaintAttribute (i32.const 0x03607e44) (i32.const 2)) (f64.const 1) (i32.const 1) (local.get $unitBox)))
+      (call $svgPaintInputCoordinate (local.get $input) (i32.const 3) (call $svgPaintLength
+        (call $svgPaintAttribute (i32.const 0x03607e48) (i32.const 2)) (f64.const 0) (i32.const 0) (local.get $unitBox))))
+      (else
+        (local.set $x (call $svgPaintLength (call $svgPaintAttribute (i32.const 0x03607e28) (i32.const 2)) (f64.const 0.5) (i32.const 1) (local.get $unitBox)))
+        (local.set $percentX (global.get $svgPaintPercent))
+        (call $svgPaintInputCoordinate (local.get $input) (i32.const 0) (local.get $x))
+        (local.set $y (call $svgPaintLength (call $svgPaintAttribute (i32.const 0x03607e2c) (i32.const 2)) (f64.const 0.5) (i32.const 1) (local.get $unitBox)))
+        (local.set $percentY (global.get $svgPaintPercent))
+        (call $svgPaintInputCoordinate (local.get $input) (i32.const 1) (local.get $y))
+        (call $svgPaintInputCoordinate (local.get $input) (i32.const 2) (call $svgPaintLength
+          (call $svgPaintAttribute (i32.const 0x03607e30) (i32.const 1)) (f64.const 0.5) (i32.const 1) (local.get $unitBox)))
+        (if (i32.or (i32.or (f64.gt (f64.abs (global.get $transformB)) (f64.const 1e-9)) (f64.gt (f64.abs (global.get $transformC)) (f64.const 1e-9)))
+          (i32.or (call $svgPaintFocusDiffers (call $svgPaintNamedAttribute (i32.const 4)) (local.get $x) (local.get $percentX) (local.get $unitBox))
+            (call $svgPaintFocusDiffers (call $svgPaintNamedAttribute (i32.const 5)) (local.get $y) (local.get $percentY) (local.get $unitBox)))) (then
+          (drop (call $svgPaintError (local.get $server) (i32.const 2))) (return (i32.const -1))))))
+    (loop $coordinates
+      (local.set $x (f64.load offset=56 (i32.add (local.get $input) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (f64.ne (local.get $x) (local.get $x)) (then
+        (drop (call $svgPaintError (local.get $server) (i32.const 3))) (return (i32.const -1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $coordinates (i32.lt_u (local.get $index) (i32.const 4))))
+    (local.set $index (i32.const 0))
+    (block $found (loop $sources
+      (br_if $found (i32.ge_u (local.get $index) (global.get $svgPaintChainCount)))
+      (local.set $stopRoot (i32.load (i32.add (global.get $svgPaintChain) (i32.mul (local.get $index) (i32.const 4)))))
+      (local.set $child (i32.load offset=20 (local.get $stopRoot)))
+      (block $childrenDone (loop $children
+        (br_if $childrenDone (i32.eqz (local.get $child)))
+        (local.set $node (call $scopeNode (local.get $child)))
+        (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then
+          (if (i32.ne (call $sceneSvgTag (local.get $node)) (i32.const 14)) (then
+            (drop (call $svgPaintError (local.get $node) (i32.const 14))) (return (i32.const -1))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+        (local.set $child (i32.load offset=32 (local.get $node))) (br $children)))
+      (br_if $found (local.get $count))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $sources)))
+    (if (i32.or (i32.eqz (local.get $count)) (i32.gt_u (local.get $count) (i32.const 255))) (then
+      (drop (call $svgPaintError (local.get $server) (local.get $count))) (return (i32.const -1))))
+    (i32.store offset=4 (local.get $input) (local.get $count))
+    (local.set $child (i32.load offset=20 (local.get $stopRoot)))
+    (local.set $entry (local.get $stops))
+    (local.set $index (i32.const 0))
+    (block $written (loop $stopList
+      (br_if $written (i32.eqz (local.get $child)))
+      (local.set $node (call $scopeNode (local.get $child)))
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then
+        (local.set $position (f64.const 0))
+        (if (call $svgPaintStopValue (local.get $node) (i32.const 6)) (then
+          (local.set $position (call $fieldParseFloat (global.get $svgPaintText) (global.get $svgPaintTextLength)))
+          (if (i32.and (global.get $svgPaintTextLength)
+            (i32.eq (i32.load8_u (i32.sub (i32.add (global.get $svgPaintText) (global.get $svgPaintTextLength)) (i32.const 1))) (i32.const 37)))
+            (then (local.set $position (f64.div (local.get $position) (f64.const 100)))))))
+        (if (f64.ne (local.get $position) (local.get $position)) (then
+          (drop (call $svgPaintError (local.get $node) (i32.const 6))) (return (i32.const -1))))
+        (local.set $position (f64.min (f64.const 1) (f64.max (local.get $previous) (local.get $position))))
+        (local.set $previous (local.get $position))
+        (f64.store offset=96 (i32.add (local.get $input) (i32.shl (local.get $index) (i32.const 3))) (local.get $position))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (local.set $alpha (f64.const 1))
+        (if (call $svgPaintStopValue (local.get $node) (i32.const 8)) (then
+          (local.set $alpha (call $fieldParseFloat (global.get $svgPaintText) (global.get $svgPaintTextLength)))))
+        (if (f64.ne (local.get $alpha) (local.get $alpha)) (then
+          (drop (call $svgPaintError (local.get $node) (i32.const 8))) (return (i32.const -1))))
+        (if (i32.eqz (call $svgPaintStopValue (local.get $node) (i32.const 7))) (then
+          (global.set $svgPaintText (call $svgPaintName (i32.const 10))) (global.set $svgPaintTextLength (i32.const 5))))
+        (if (i32.eqz (call $contextParseColor (global.get $svgPaintText) (global.get $svgPaintTextLength))) (then
+          (drop (call $svgPaintError (local.get $node) (i32.const 7))) (return (i32.const -1))))
+        (if (local.get $stops) (then
+          (memory.fill (local.get $entry) (i32.const 0) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))
+          (f32.store (i32.add (local.get $entry) (global.get $ENGINE_GRADIENT_STOP_OFFSET_POSITION)) (f32.demote_f64 (local.get $position)))
+          (call $paintStoreColor (i32.add (local.get $entry) (global.get $ENGINE_GRADIENT_STOP_OFFSET_COLOR)) (call $colorResult))
+          ;; Match the existing two precision boundaries: stop opacity at f64,
+          ;; then the shape's already-rounded opacity at f32.
+          (f32.store (i32.add (local.get $entry) (i32.add (global.get $ENGINE_GRADIENT_STOP_OFFSET_COLOR) (i32.const 12)))
+            (f32.mul (f32.demote_f64 (f64.mul (f64.load offset=24 (call $colorResult)) (local.get $alpha))) (local.get $opacity)))
+          (local.set $entry (i32.add (local.get $entry) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)))))))
+      (local.set $child (i32.load offset=32 (local.get $node))) (br $stopList)))
+    (i32.const 1))
+
+  ;; Writes the descriptor of $input at $descriptor, for a positioning area
+  ;; at $minimumX, $minimumY of $width by $height and a viewport of $basisX
+  ;; by $basisY user units, and the positions of its own stops at $stops.
+  ;; The linear parameter is dot(M^-1*p - p0, p1-p0)/|p1-p0|^2; the stop
+  ;; positions take the CSS gradient's centered parameter, so its shader
+  ;; does not change. Returns 0 (its own stops), 1 (one solid color, the
+  ;; last stop's), 2 (no paint: objectBoundingBox without area), -3 (a
+  ;; coordinate without a value) or -1 after an error.
+  (func $svgPaintNormalize (param $input i32) (param $minimumX f64) (param $minimumY f64)
+    (param $width f64) (param $height f64) (param $basisX f64) (param $basisY f64)
+    (param $descriptor i32) (param $stops i32) (result i32)
+    (local $kind i32) (local $unitBox i32) (local $count i32) (local $index i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64)
+    (local $x1 f64) (local $y1 f64) (local $x2 f64) (local $y2 f64) (local $radius f64)
+    (local $determinant f64) (local $squared f64) (local $normalX f64) (local $normalY f64)
+    (local $norm f64) (local $directionX f64) (local $directionY f64) (local $length f64) (local $offset f64)
+    (local $startX f64) (local $startY f64) (local $position f64)
+    (local.set $kind (i32.load8_u (local.get $input)))
+    (local.set $unitBox (i32.load8_u offset=1 (local.get $input)))
+    (local.set $count (i32.load offset=4 (local.get $input)))
+    (if (i32.or (f64.le (local.get $width) (f64.const 0)) (f64.le (local.get $height) (f64.const 0))) (then
+      (if (local.get $unitBox) (then (return (i32.const 2))))
+      (call $setError (i32.const 9) (call $svgPaintName (i32.const 12)) (i32.const 83) (i32.const 0) (i32.const 0))
+      (return (i32.const -1))))
+    (local.set $x1 (call $svgPaintInputValue (local.get $input) (i32.const 0) (local.get $basisX)))
+    (local.set $y1 (call $svgPaintInputValue (local.get $input) (i32.const 1) (local.get $basisY)))
+    (local.set $x2 (call $svgPaintInputValue (local.get $input) (i32.const 2)
+      (select (local.get $basisX)
+        (f64.sqrt (f64.div (f64.add (f64.mul (local.get $basisX) (local.get $basisX)) (f64.mul (local.get $basisY) (local.get $basisY))) (f64.const 2)))
+        (i32.eq (local.get $kind) (i32.const 1)))))
+    (local.set $y2 (call $svgPaintInputValue (local.get $input) (i32.const 3) (local.get $basisY)))
+    (if (i32.or (i32.or (f64.ne (local.get $x1) (local.get $x1)) (f64.ne (local.get $y1) (local.get $y1)))
+      (i32.or (f64.ne (local.get $x2) (local.get $x2)) (f64.ne (local.get $y2) (local.get $y2))))
+      (then (return (i32.const -3))))
+    (local.set $a (f64.load offset=8 (local.get $input)))
+    (local.set $b (f64.load offset=16 (local.get $input)))
+    (local.set $c (f64.load offset=24 (local.get $input)))
+    (local.set $d (f64.load offset=32 (local.get $input)))
+    (local.set $e (f64.load offset=40 (local.get $input)))
+    (local.set $f (f64.load offset=48 (local.get $input)))
+    (local.set $determinant (f64.sub (f64.mul (local.get $a) (local.get $d)) (f64.mul (local.get $b) (local.get $c))))
+    (memory.fill (local.get $descriptor) (i32.const 0) (i32.const 48))
+    (i32.store8 (local.get $descriptor) (local.get $kind))
+    (if (i32.eq (local.get $kind) (i32.const 1)) (then
+      (local.set $x2 (f64.sub (local.get $x2) (local.get $x1))) (local.set $y2 (f64.sub (local.get $y2) (local.get $y1)))
+      (local.set $squared (f64.add (f64.mul (local.get $x2) (local.get $x2)) (f64.mul (local.get $y2) (local.get $y2))))
+      (if (f64.gt (local.get $squared) (f64.const 0)) (then
+        (local.set $normalX (f64.div (f64.sub (f64.mul (local.get $d) (local.get $x2)) (f64.mul (local.get $b) (local.get $y2)))
+          (f64.mul (f64.mul (local.get $determinant) (local.get $squared)) (select (local.get $width) (f64.const 1) (local.get $unitBox)))))
+        (local.set $normalY (f64.div (f64.add (f64.mul (f64.neg (local.get $c)) (local.get $x2)) (f64.mul (local.get $a) (local.get $y2)))
+          (f64.mul (f64.mul (local.get $determinant) (local.get $squared)) (select (local.get $height) (f64.const 1) (local.get $unitBox)))))
+        (local.set $norm (f64.sqrt (f64.add (f64.mul (local.get $normalX) (local.get $normalX)) (f64.mul (local.get $normalY) (local.get $normalY)))))
+        (local.set $directionX (f64.div (local.get $normalX) (local.get $norm))) (local.set $directionY (f64.div (local.get $normalY) (local.get $norm)))
+        (local.set $startX (f64.add (f64.add (f64.mul (local.get $a) (local.get $x1)) (f64.mul (local.get $c) (local.get $y1))) (local.get $e)))
+        (local.set $startY (f64.add (f64.add (f64.mul (local.get $b) (local.get $x1)) (f64.mul (local.get $d) (local.get $y1))) (local.get $f)))
+        (local.set $startX (select (f64.mul (local.get $startX) (local.get $width)) (f64.sub (local.get $startX) (local.get $minimumX)) (local.get $unitBox)))
+        (local.set $startY (select (f64.mul (local.get $startY) (local.get $height)) (f64.sub (local.get $startY) (local.get $minimumY)) (local.get $unitBox)))
+        (local.set $length (f64.add (f64.abs (f64.mul (local.get $width) (local.get $directionX))) (f64.abs (f64.mul (local.get $height) (local.get $directionY)))))
+        (local.set $offset (f64.add (f64.mul (f64.sub (f64.div (local.get $width) (f64.const 2)) (local.get $startX)) (local.get $directionX))
+          (f64.mul (f64.sub (f64.div (local.get $height) (f64.const 2)) (local.get $startY)) (local.get $directionY))))
+        (f32.store offset=16 (local.get $descriptor) (f32.demote_f64 (call $atan2 (local.get $directionX) (f64.neg (local.get $directionY))))))
+        (else (f32.store offset=16 (local.get $descriptor) (f32.const 1.5707963267948966)))))
+      (else
+        (local.set $radius (local.get $x2))
+        (local.set $startX (f64.add (f64.mul (local.get $a) (local.get $x1)) (local.get $e)))
+        (local.set $startY (f64.add (f64.mul (local.get $d) (local.get $y1)) (local.get $f)))
+        (local.set $x2 (f64.abs (f64.mul (f64.mul (local.get $a) (local.get $radius)) (select (local.get $width) (f64.const 1) (local.get $unitBox)))))
+        (local.set $y2 (f64.abs (f64.mul (f64.mul (local.get $d) (local.get $radius)) (select (local.get $height) (f64.const 1) (local.get $unitBox)))))
+        (i32.store8 offset=5 (local.get $descriptor) (global.get $ENGINE_SIZE_TAG_LENGTH))
+        (i32.store8 offset=6 (local.get $descriptor) (global.get $ENGINE_SIZE_TAG_LENGTH))
+        (i32.store8 offset=7 (local.get $descriptor) (select (global.get $ENGINE_RADIAL_SHAPE_CIRCLE) (global.get $ENGINE_RADIAL_SHAPE_ELLIPSE) (f64.eq (local.get $x2) (local.get $y2))))
+        (i32.store8 offset=8 (local.get $descriptor) (global.get $ENGINE_RADIAL_SIZE_EXPLICIT))
+        (f32.store offset=32 (local.get $descriptor) (f32.demote_f64 (select (f64.mul (local.get $startX) (local.get $width)) (f64.sub (local.get $startX) (local.get $minimumX)) (local.get $unitBox))))
+        (f32.store offset=36 (local.get $descriptor) (f32.demote_f64 (select (f64.mul (local.get $startY) (local.get $height)) (f64.sub (local.get $startY) (local.get $minimumY)) (local.get $unitBox))))
+        (f32.store offset=40 (local.get $descriptor) (f32.demote_f64 (local.get $x2)))
+        (f32.store offset=44 (local.get $descriptor) (f32.demote_f64 (local.get $y2)))))
+    (i32.store8 offset=4 (local.get $descriptor) (select (i32.const 2) (local.get $count) (i32.eq (local.get $count) (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $count) (i32.const 1))
+      (i32.and (i32.eq (local.get $kind) (i32.const 1)) (f64.le (local.get $squared) (f64.const 0)))) (then
+      (i32.store8 offset=4 (local.get $descriptor) (i32.const 2))
+      (return (i32.const 1))))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $position (f64.load offset=96 (i32.add (local.get $input) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.eq (local.get $kind) (i32.const 1)) (then
+        (local.set $position (f64.add (f64.const 0.5) (f64.div (f64.sub (f64.div (local.get $position) (local.get $norm)) (local.get $offset)) (local.get $length))))))
+      (f32.store (i32.add (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)))
+        (global.get $ENGINE_GRADIENT_STOP_OFFSET_POSITION)) (f32.demote_f64 (local.get $position)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $positions)))
+    (i32.const 0))
+
+  ;; The paint inputs that the geometry span of $node (kind $kind, 4 for a
+  ;; path) keeps ($svgGeometryCapture, $svgGeometryPathCapture): every
+  ;; gradient fill and stroke when the span has layout-dependent geometry
+  ;; ($parameters), else those when one has a userSpaceOnUse percentage.
+  ;; A path's bounds are unknown before its entry exists: a path gradient
+  ;; that resolves after layout checks its area there. A pattern paints
+  ;; through its template instance and keeps no input. Returns the header
+  ;; flags (32 fill, 64 stroke) with the inputs in $svgPaintInputs, 0, or
+  ;; -1 after an error.
+  (func $svgPaintGeometryInputs (param $node i32) (param $kind i32) (param $parameters i32) (result i32)
+    (local $fill i32) (local $stroke i32) (local $zeroArea i32) (local $flags i32) (local $status i32)
+    (local $layout i32) (local $inputs i32)
+    (if (i32.ne (local.get $kind) (i32.const 3)) (then (local.set $fill (call $svgPaintServer (local.get $node) (i32.const 0)))))
+    (local.set $stroke (call $svgPaintServer (local.get $node) (i32.const 1)))
+    (if (local.get $fill) (then
+      (if (i32.eq (call $sceneSvgTag (local.get $fill)) (i32.const 17)) (then (local.set $fill (i32.const 0))))))
+    (if (local.get $stroke) (then
+      (if (i32.eq (call $sceneSvgTag (local.get $stroke)) (i32.const 17)) (then (local.set $stroke (i32.const 0))))))
+    (if (i32.eqz (i32.or (local.get $fill) (local.get $stroke))) (then (return (i32.const 0))))
+    (local.set $layout (i32.ne (local.get $parameters) (i32.const 0)))
+    (if (i32.and (i32.eqz (local.get $layout)) (i32.ne (local.get $kind) (i32.const 4))) (then
+      (call $svgPaintShapeBounds (local.get $node) (i32.add (local.get $kind) (i32.const 1)))
+      (local.set $zeroArea (i32.or (f64.le (global.get $svgPaintWidth) (f64.const 0)) (f64.le (global.get $svgPaintHeight) (f64.const 0))))))
+    (local.set $inputs (call $svgPaintInputsAllocate))
+    (if (local.get $fill) (then
+      (local.set $status (call $svgPaintParse (local.get $fill) (local.get $node) (local.get $inputs) (local.get $zeroArea) (i32.const 0) (f32.const 0)))
+      (if (i32.lt_s (local.get $status) (i32.const 0)) (then (return (i32.const -1))))
+      (if (local.get $status) (then
+        (local.set $flags (i32.const 32))
+        (local.set $layout (i32.or (local.get $layout) (i32.ne (i32.load8_u offset=3 (local.get $inputs)) (i32.const 0))))))))
+    (if (local.get $stroke) (then
+      (local.set $inputs (i32.add (local.get $inputs) (i32.const 2136)))
+      (local.set $status (call $svgPaintParse (local.get $stroke) (local.get $node) (local.get $inputs) (local.get $zeroArea) (i32.const 0) (f32.const 0)))
+      (if (i32.lt_s (local.get $status) (i32.const 0)) (then (return (i32.const -1))))
+      (if (local.get $status) (then
+        (local.set $flags (i32.or (local.get $flags) (i32.const 64)))
+        (local.set $layout (i32.or (local.get $layout) (i32.ne (i32.load8_u offset=3 (local.get $inputs)) (i32.const 0))))))))
+    (select (local.get $flags) (i32.const 0) (local.get $layout)))
+
+  ;; The paints of SVG text $node that $svgPaintTextInputs found patterns:
+  ;; 1 the fill, 2 the stroke.
+  (global $svgPaintTextPatterns (mut i32) (i32.const 0))
+
+  ;; The paint inputs of SVG text $node: every gradient fill and stroke,
+  ;; since a text's object bounding box is known after layout only. A
+  ;; pattern paints through the template instance the scene build made of
+  ;; it ($sceneSvgPatternTemplates) and keeps no input; it is noted in
+  ;; $svgPaintTextPatterns. Returns the header flags (32 fill, 64 stroke)
+  ;; with the inputs in $svgPaintInputs, 0, or -1 after an error.
+  (func $svgPaintTextInputs (param $node i32) (result i32)
+    (local $which i32) (local $server i32) (local $inputs i32) (local $status i32) (local $flags i32)
+    (local.set $inputs (call $svgPaintInputsAllocate))
+    (global.set $svgPaintTextPatterns (i32.const 0))
+    (loop $paints
+      (local.set $server (call $svgPaintServer (local.get $node) (local.get $which)))
+      (if (local.get $server) (then
+        (if (i32.eq (call $sceneSvgTag (local.get $server)) (i32.const 17))
+          (then
+            (global.set $svgPaintTextPatterns (i32.or (global.get $svgPaintTextPatterns)
+              (i32.shl (i32.const 1) (local.get $which)))))
+          (else
+            (local.set $status (call $svgPaintParse (local.get $server) (local.get $node)
+              (i32.add (local.get $inputs) (i32.mul (local.get $which) (i32.const 2136))) (i32.const 0) (i32.const 0) (f32.const 0)))
+            (if (i32.lt_s (local.get $status) (i32.const 0)) (then (return (i32.const -1))))
+            (if (local.get $status) (then (local.set $flags (i32.or (local.get $flags) (i32.shl (i32.const 32) (local.get $which))))))))))
+      (local.set $which (i32.add (local.get $which) (i32.const 1)))
+      (br_if $paints (i32.lt_u (local.get $which) (i32.const 2))))
+    (local.get $flags))
+
+  ;; One paint of the captured row: parses $server, then writes its
+  ;; descriptor at $descriptor and its stops at $stops. A paint that
+  ;; resolves after layout ($resolved) takes its own stops, then the solid
+  ;; pair (the last stop at 0 and at 1), and a provisional descriptor that
+  ;; $svgPaintResolve replaces before any frame paints it. Returns the stop
+  ;; bytes, 0 for no paint, or -1 after an error.
+  (func $svgPaintCapturePaint (param $server i32) (param $shape i32) (param $input i32) (param $zeroArea i32)
+    (param $resolved i32) (param $descriptor i32) (param $stops i32) (param $stopBase i32) (param $opacity f32) (result i32)
+    (local $status i32) (local $count i32) (local $pair i32) (local $basisX f64) (local $basisY f64)
+    (local.set $status (call $svgPaintParse (local.get $server) (local.get $shape) (local.get $input) (local.get $zeroArea)
+      (local.get $stops) (local.get $opacity)))
+    (if (i32.le_s (local.get $status) (i32.const 0)) (then (return (local.get $status))))
+    (local.set $count (i32.load offset=4 (local.get $input)))
+    (if (local.get $resolved) (then
+      (local.set $pair (i32.add (local.get $stops) (i32.mul (local.get $count) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))))
+      (memory.copy (local.get $pair) (i32.sub (local.get $pair) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))
+      (memory.copy (i32.add (local.get $pair) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (local.get $pair) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))
+      (f32.store (local.get $pair) (f32.const 0))
+      (f32.store (i32.add (local.get $pair) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (f32.const 1))
+      (drop (call $svgPaintNormalize (local.get $input) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 1)
+        (f64.const 1) (f64.const 1) (local.get $descriptor) (local.get $stops)))
+      (i32.store offset=12 (local.get $descriptor) (i32.sub (local.get $stops) (local.get $stopBase)))
+      (return (i32.mul (i32.add (local.get $count) (i32.const 2)) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)))))
+    (local.set $basisX (f64.const 1)) (local.set $basisY (f64.const 1))
+    (if (i32.load8_u offset=3 (local.get $input)) (then
+      (local.set $basisX (call $engineSvgBasis (local.get $shape) (i32.const 0)))
+      (local.set $basisY (call $engineSvgBasis (local.get $shape) (i32.const 1)))))
+    (local.set $status (call $svgPaintNormalize (local.get $input)
+      (global.get $svgPaintMinimumX) (global.get $svgPaintMinimumY) (global.get $svgPaintWidth) (global.get $svgPaintHeight)
+      (local.get $basisX) (local.get $basisY) (local.get $descriptor) (local.get $stops)))
+    (if (i32.eq (local.get $status) (i32.const -3)) (then
+      (drop (call $svgPaintError (local.get $server) (i32.const 3))) (return (i32.const -1))))
+    (if (i32.lt_s (local.get $status) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.eq (local.get $status) (i32.const 2)) (then (return (i32.const 0))))
+    (i32.store offset=12 (local.get $descriptor) (i32.sub (local.get $stops) (local.get $stopBase)))
+    (if (i32.eq (local.get $status) (i32.const 1)) (then
+      (memory.copy (local.get $stops) (i32.add (local.get $stops) (i32.mul (i32.sub (local.get $count) (i32.const 1)) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)))
+        (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))
+      (memory.copy (i32.add (local.get $stops) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (local.get $stops) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))
+      (f32.store (local.get $stops) (f32.const 0))
+      (f32.store (i32.add (local.get $stops) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (f32.const 1))
+      (return (i32.mul (i32.const 2) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)))))
+    (i32.mul (local.get $count) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)))
+
+  (func $svgPaintCaptureRow (param $row i32) (result i32)
+    (local $node i32) (local $tag i32) (local $fill i32) (local $stroke i32)
+    (local $stops i32) (local $fillBytes i32) (local $strokeBytes i32) (local $layer i32)
+    (local $header i32) (local $resolved i32) (local $zeroArea i32) (local $inputs i32)
+    (if (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_host))) (i32.const 12)))
+      (then (return (i32.const 1))))
+    (local.set $node (call $scopeNode (i32.wrap_i64 (i64.load (i32.add (local.get $row)
+      (select (global.get $SceneBuildBox_context) (global.get $SceneBuildBox_handle)
+        (i32.eq (i32.load8_u (local.get $row)) (i32.const 18))))))))
+    (local.set $fill (call $svgPaintServer (local.get $node) (i32.const 0)))
+    (local.set $stroke (call $svgPaintServer (local.get $node) (i32.const 1)))
+    (if (i32.eqz (i32.or (local.get $fill) (local.get $stroke))) (then (return (i32.const 1))))
+    (local.set $tag (call $sceneSvgTag (local.get $node)))
+    ;; Text (tag 9) resolves every gradient after layout ($svgPaintTextInputs).
+    (if (i32.or (i32.lt_s (local.get $tag) (i32.const 1)) (i32.gt_u (local.get $tag) (i32.const 9)))
+      (then (return (call $svgPaintError (local.get $node) (local.get $tag)))))
+    (if (i32.eq (local.get $tag) (i32.const 5)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $tag) (i32.const 4)) (then (local.set $fill (i32.const 0))))
+    ;; A pattern paints through the template instance the scene build made
+    ;; of it ($sceneSvgPatternTemplates), not through a gradient pool.
+    (if (local.get $fill) (then
+      (if (i32.eq (call $sceneSvgTag (local.get $fill)) (i32.const 17)) (then (local.set $fill (i32.const 0))))))
+    (if (local.get $stroke) (then
+      (if (i32.eq (call $sceneSvgTag (local.get $stroke)) (i32.const 17)) (then (local.set $stroke (i32.const 0))))))
+    (if (i32.eqz (i32.or (local.get $fill) (local.get $stroke))) (then (return (i32.const 1))))
+    ;; A geometry span with paint inputs ($svgPaintGeometryInputs) names the
+    ;; paints that resolve after layout; any other paint does not paint.
+    (local.set $header (call $svgGeometrySourceMetadata (global.get $engineRecord) (global.get $engineBlockCursor)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (local.get $header) (then (local.set $resolved (i32.and (i32.load offset=12 (local.get $header)) (i32.const 96)))))
+    (if (local.get $resolved)
+      (then
+        (if (i32.eqz (i32.and (local.get $resolved) (i32.const 32))) (then (local.set $fill (i32.const 0))))
+        (if (i32.eqz (i32.and (local.get $resolved) (i32.const 64))) (then (local.set $stroke (i32.const 0)))))
+      (else
+        ;; Text keeps every gradient it paints in its span.
+        (if (i32.eq (local.get $tag) (i32.const 9)) (then (return (i32.const 1))))
+        (call $svgPaintShapeBounds (local.get $node) (local.get $tag))
+        (local.set $zeroArea (i32.or (f64.le (global.get $svgPaintWidth) (f64.const 0)) (f64.le (global.get $svgPaintHeight) (f64.const 0))))))
+    (local.set $inputs (call $svgPaintInputsAllocate))
+    (if (i32.eqz (global.get $svgPaintDescriptors)) (then (global.set $svgPaintDescriptors (call $allocate (i32.const 96)))))
+    (if (i32.eqz (call $engineEnsureBlockCapacity (i32.add
+      (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord))
+      (i32.add (i32.mul (i32.const 514) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (i32.const 96))))) (then (return (i32.const 0))))
+    (local.set $stops (call $engineBlockBegin (i32.const 3)))
+    (if (local.get $fill) (then
+      (local.set $fillBytes (call $svgPaintCapturePaint (local.get $fill) (local.get $node) (local.get $inputs) (local.get $zeroArea)
+        (i32.and (local.get $resolved) (i32.const 32)) (global.get $svgPaintDescriptors) (local.get $stops) (local.get $stops)
+        (if (result f32) (i32.eq (local.get $tag) (i32.const 9))
+          ;; A text record keeps fill-opacity in no field of its own.
+          (then (f32.demote_f64 (call $enginePixels (call $engineScalar (i32.const 0x03601880) (i32.const 11)) (f64.const 1))))
+          (else (f32.load (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_OPACITY)))))))
+      (if (i32.lt_s (local.get $fillBytes) (i32.const 0)) (then (return (i32.const 0))))
+      (if (local.get $fillBytes) (then (call $paintStoreFusedDescriptor (global.get $svgPaintDescriptors))))))
+    (if (local.get $stroke) (then
+      (local.set $strokeBytes (call $svgPaintCapturePaint (local.get $stroke) (local.get $node) (i32.add (local.get $inputs) (i32.const 2136))
+        (local.get $zeroArea) (i32.and (local.get $resolved) (i32.const 64)) (i32.add (global.get $svgPaintDescriptors) (i32.const 48))
+        (i32.add (local.get $stops) (local.get $fillBytes)) (local.get $stops)
+        (f32.load (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_STROKE_OPACITY)))))
+      (if (i32.lt_s (local.get $strokeBytes) (i32.const 0)) (then (return (i32.const 0))))))
+    (call $engineBlockEnd (local.get $stops) (i32.add (local.get $fillBytes) (local.get $strokeBytes)))
+    (if (local.get $strokeBytes) (then
+      (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_LAYER_COUNT) (i32.const 1))
+      (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_LAYERS_OFFSET) (i32.const 0))
+      (local.set $layer (call $engineBlockBegin (i32.const 2)))
+      (memory.fill (local.get $layer) (i32.const 0) (global.get $ENGINE_BG_LAYER_ENTRY_SIZE))
+      (i32.store16 (local.get $layer) (i32.const 65535))
+      (i32.store8 offset=28 (local.get $layer) (i32.load8_u offset=48 (global.get $svgPaintDescriptors)))
+      (memory.copy (i32.add (local.get $layer) (i32.const 32)) (i32.add (global.get $svgPaintDescriptors) (i32.const 52)) (i32.const 44))
+      (call $engineBlockEnd (local.get $layer) (global.get $ENGINE_BG_LAYER_ENTRY_SIZE))))
+    (i32.eqz (global.get $errorKind)))
+
+  ;; The pattern of the chain that $svgPaintReadChain read whose children
+  ;; are the content (SVG 2 14.3: the first with an element child), or 0.
+  (func $svgPaintPatternContent (result i32)
+    (local $index i32) (local $pattern i32) (local $child i32)
+    (block $done (loop $chain
+      (br_if $done (i32.ge_u (local.get $index) (global.get $svgPaintChainCount)))
+      (local.set $pattern (i32.load (i32.add (global.get $svgPaintChain) (i32.mul (local.get $index) (i32.const 4)))))
+      (local.set $child (i32.load offset=20 (local.get $pattern)))
+      (block $children (loop $siblings
+        (br_if $children (i32.eqz (local.get $child)))
+        (if (i32.eq (i32.load (call $scopeNode (local.get $child))) (i32.const 1)) (then (return (local.get $pattern))))
+        (local.set $child (i32.load offset=32 (call $scopeNode (local.get $child)))) (br $siblings)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $chain)))
+    (i32.const 0))
+
+  ;; Whether a units attribute names objectBoundingBox (1) or
+  ;; userSpaceOnUse (0); $default without the attribute; -1 for another
+  ;; value.
+  (func $svgPaintUnits (param $attribute i32) (param $default i32) (result i32)
+    (if (i32.eqz (local.get $attribute)) (then (return (local.get $default))))
+    (if (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+        (call $svgPaintName (i32.const 2)) (i32.const 17)) (then (return (i32.const 1))))
+    (if (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+        (call $svgPaintName (i32.const 3)) (i32.const 14)) (then (return (i32.const 0))))
+    (i32.const -1))
+
+  ;; A pattern tile length ($svgPaintLength): 0 when absent, and a
+  ;; percentage a fraction of $basis (1 with objectBoundingBox units).
+  (func $svgPaintPatternLength (param $attribute i32) (param $basis f64) (result f64)
+    (local $value f64)
+    (local.set $value (call $svgPaintLength (local.get $attribute) (f64.const 0) (i32.const 0) (i32.const 0)))
+    (select (f64.mul (local.get $value) (local.get $basis)) (local.get $value) (global.get $svgPaintPercent)))
+
+  ;; The record of a pattern template ($sceneSvgPatternTemplates): a
+  ;; display-none SVG_KIND_PATTERN node with the attributes of the
+  ;; referenced pattern $node along its href chain (SVG 2 14.3). x, y,
+  ;; width and height are bounding box fractions with objectBoundingBox
+  ;; patternUnits (the default), else user units of the referencing
+  ;; element, whose viewport resolves a percentage. A viewBox maps the
+  ;; content to the tile and overrides patternContentUnits. The engine
+  ;; resolves the tile against the shape it paints ($emitSvgPattern).
+  (func $svgPaintPatternRecord (param $node i32) (result i32)
+    (local $box i32) (local $flags i32) (local $units i32) (local $context i32) (local $attribute i32)
+    (local $basisX f64) (local $basisY f64) (local $x f64) (local $y f64) (local $width f64) (local $height f64)
+    (local.set $box (call $sceneBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))
+    (local.set $flags (i32.load offset=76 (local.get $box)))
+    (local.set $context (call $scopeRequireElement (i64.load offset=16 (local.get $box))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY) (global.get $ENGINE_DISPLAY_NONE))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND) (global.get $ENGINE_SVG_KIND_PATTERN))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_HAS_VIEW_BOX) (i32.const 0))
+    (if (i32.eqz (call $svgPaintReadChain (local.get $node) (i32.const 1))) (then (return (i32.const 0))))
+    (local.set $units (call $svgPaintUnits (call $svgPaintNamedAttribute (i32.const 13)) (i32.const 1)))
+    (if (i32.lt_s (local.get $units) (i32.const 0)) (then (return (call $svgPaintError (local.get $node) (i32.const 13)))))
+    (if (local.get $units) (then (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_SVG_PATTERN_UNITS_BOX)))))
+    (local.set $units (call $svgPaintUnits (call $svgPaintNamedAttribute (i32.const 14)) (i32.const 0)))
+    (if (i32.lt_s (local.get $units) (i32.const 0)) (then (return (call $svgPaintError (local.get $node) (i32.const 14)))))
+    (if (local.get $units) (then (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_SVG_PATTERN_CONTENT_UNITS_BOX)))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_FLAGS) (local.get $flags))
+    (local.set $basisX (f64.const 1)) (local.set $basisY (f64.const 1))
+    (if (i32.eqz (i32.and (local.get $flags) (global.get $ENGINE_SVG_PATTERN_UNITS_BOX))) (then
+      (local.set $basisX (call $engineSvgBasis (local.get $context) (i32.const 0)))
+      (local.set $basisY (call $engineSvgBasis (local.get $context) (i32.const 1)))))
+    (local.set $x (call $svgPaintPatternLength (call $svgPaintAttribute (i32.const 0x03607e20) (i32.const 1)) (local.get $basisX)))
+    (local.set $y (call $svgPaintPatternLength (call $svgPaintAttribute (i32.const 0x03607e24) (i32.const 1)) (local.get $basisY)))
+    (local.set $width (call $svgPaintPatternLength (call $svgPaintAttribute (i32.const 0x03607280) (i32.const 5)) (local.get $basisX)))
+    (local.set $height (call $svgPaintPatternLength (call $svgPaintAttribute (i32.const 0x03607290) (i32.const 6)) (local.get $basisY)))
+    (if (i32.or (i32.or (f64.ne (local.get $x) (local.get $x)) (f64.ne (local.get $y) (local.get $y)))
+      (i32.or (f64.ne (local.get $width) (local.get $width)) (f64.ne (local.get $height) (local.get $height))))
+      (then (return (call $svgPaintError (local.get $node) (i32.const 3)))))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_X) (local.get $x))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_Y) (local.get $y))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_WIDTH) (local.get $width))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_HEIGHT) (local.get $height))
+    (if (i32.eqz (call $engineSvgViewBoxWrite (call $svgPaintAttribute (i32.const 0x03607d40) (i32.const 7))))
+      (then (return (i32.const 0))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PRESERVE_ASPECT_RATIO)
+      (global.get $ENGINE_PRESERVE_ASPECT_RATIO_X_MID_Y_MID))
+    (local.set $attribute (call $svgPaintAttribute (i32.const 0x03607d70) (i32.const 19)))
+    (if (local.get $attribute) (then
+      (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PRESERVE_ASPECT_RATIO)
+        (call $svgPreserveAspectRatioParse (i32.load offset=36 (local.get $attribute))
+          (i32.add (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))))
+    (if (i32.eqz (call $engineSvgTransformAttribute (call $svgPaintNamedAttribute (i32.const 15)))) (then (return (i32.const 0))))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (global.get $transformA))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 4)) (global.get $transformB))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 8)) (global.get $transformC))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 12)) (global.get $transformD))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 16)) (global.get $transformE0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 20)) (global.get $transformF0))
+    (i32.eqz (global.get $errorKind)))
+
+  ;; The record of a mask template ($sceneSvgMaskTemplate): a display-none
+  ;; SVG_KIND_PATTERN node of role 3 with the attributes of the referenced
+  ;; mask $node (CSS Masking 1 §7.1). maskUnits defaults to
+  ;; objectBoundingBox, whose region x, y, width and height default to
+  ;; -10%, -10%, 120% and 120% of the masked element's bounding box;
+  ;; userSpaceOnUse lengths are user units of the masked element, whose
+  ;; viewport resolves a percentage. maskContentUnits defaults to
+  ;; userSpaceOnUse. mask-type alpha sets bit 4; luminance is the default.
+  ;; The engine resolves the region against the element it masks
+  ;; ($emitSvgMask).
+  (func $svgMaskRecord (param $node i32) (result i32)
+    (local $box i32) (local $flags i32) (local $units i32) (local $context i32) (local $attribute i32)
+    (local $basisX f64) (local $basisY f64) (local $box1 i32)
+    (local $x f64) (local $y f64) (local $width f64) (local $height f64)
+    (local.set $box (call $sceneBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))
+    (local.set $flags (i32.load offset=76 (local.get $box)))
+    (local.set $context (call $scopeRequireElement (i64.load offset=16 (local.get $box))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY) (global.get $ENGINE_DISPLAY_NONE))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND) (global.get $ENGINE_SVG_KIND_PATTERN))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_HAS_VIEW_BOX) (i32.const 0))
+    (local.set $units (call $svgPaintUnits (call $svgMaskAttribute (local.get $node) (i32.const 16)) (i32.const 1)))
+    (if (i32.lt_s (local.get $units) (i32.const 0)) (then (return (call $svgPaintError (local.get $node) (i32.const 16)))))
+    (local.set $box1 (local.get $units))
+    (if (local.get $units) (then (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_SVG_PATTERN_UNITS_BOX)))))
+    (local.set $units (call $svgPaintUnits (call $svgMaskAttribute (local.get $node) (i32.const 17)) (i32.const 0)))
+    (if (i32.lt_s (local.get $units) (i32.const 0)) (then (return (call $svgPaintError (local.get $node) (i32.const 17)))))
+    (if (local.get $units) (then (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_SVG_PATTERN_CONTENT_UNITS_BOX)))))
+    (local.set $attribute (call $svgMaskAttribute (local.get $node) (i32.const 18)))
+    (if (local.get $attribute) (then
+      (if (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (call $svgPaintName (i32.const 19)) (i32.const 5))
+        (then (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_SVG_PATTERN_MASK_TYPE_ALPHA)))))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_FLAGS) (local.get $flags))
+    (local.set $basisX (f64.const 1)) (local.set $basisY (f64.const 1))
+    (if (i32.eqz (local.get $box1)) (then
+      (local.set $basisX (call $engineSvgBasis (local.get $context) (i32.const 0)))
+      (local.set $basisY (call $engineSvgBasis (local.get $context) (i32.const 1)))))
+    (local.set $x (call $svgMaskLength (call $findAttribute (local.get $node) (i32.const 0x03607e20) (i32.const 1)) (local.get $basisX) (f64.const -0.1)))
+    (local.set $y (call $svgMaskLength (call $findAttribute (local.get $node) (i32.const 0x03607e24) (i32.const 1)) (local.get $basisY) (f64.const -0.1)))
+    (local.set $width (call $svgMaskLength (call $findAttribute (local.get $node) (i32.const 0x03607280) (i32.const 5)) (local.get $basisX) (f64.const 1.2)))
+    (local.set $height (call $svgMaskLength (call $findAttribute (local.get $node) (i32.const 0x03607290) (i32.const 6)) (local.get $basisY) (f64.const 1.2)))
+    (if (i32.or (i32.or (f64.ne (local.get $x) (local.get $x)) (f64.ne (local.get $y) (local.get $y)))
+      (i32.or (f64.ne (local.get $width) (local.get $width)) (f64.ne (local.get $height) (local.get $height))))
+      (then (return (call $svgPaintError (local.get $node) (i32.const 3)))))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_X) (local.get $x))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_Y) (local.get $y))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_WIDTH) (local.get $width))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_HEIGHT) (local.get $height))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (f64.const 1))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 4)) (f64.const 0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 8)) (f64.const 0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 12)) (f64.const 1))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 16)) (f64.const 0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_TRANSFORM) (i32.const 20)) (f64.const 0))
+    (i32.eqz (global.get $errorKind)))
+
+  ;; Attribute $index of the paint names on mask $node, or 0.
+  (func $svgMaskAttribute (param $node i32) (param $index i32) (result i32)
+    (local $name i32)
+    (local.set $name (call $svgPaintName (local.get $index)))
+    (call $findAttribute (local.get $node) (local.get $name) (i32.load8_u (i32.sub (local.get $name) (i32.const 1)))))
+
+  ;; A mask region length: $default without the attribute, a fraction of
+  ;; $basis (the bounding box fraction itself with objectBoundingBox
+  ;; units, where $basis is 1; a fraction of the viewport otherwise), and
+  ;; a percentage a fraction of $basis.
+  (func $svgMaskLength (param $attribute i32) (param $basis f64) (param $default f64) (result f64)
+    (local $value f64)
+    (if (i32.eqz (local.get $attribute)) (then (return (f64.mul (local.get $default) (local.get $basis)))))
+    (local.set $value (call $svgPaintLength (local.get $attribute) (f64.const 0) (i32.const 0) (i32.const 0)))
+    (select (f64.mul (local.get $value) (local.get $basis)) (local.get $value) (global.get $svgPaintPercent)))
+
+  ;; Normalizes the paints of runtime record $record that resolve after
+  ;; layout, in place: paint inputs from $input (header flags $flags: 32
+  ;; fill, 64 stroke), the positioning area in the svgPaint bounds, and a
+  ;; viewport of $basisX by $basisY user units. A fill writes the record's
+  ;; gradient fields and stop positions; a stroke writes its background
+  ;; layer. Returns 1, or 0 after an error.
+  (func $svgPaintResolve (param $record i32) (param $input i32) (param $flags i32) (param $basisX f64) (param $basisY f64) (result i32)
+    (local $which i32) (local $state i32) (local $count i32) (local $field i32) (local $layer i32)
+    (local $base i32) (local $status i32) (local $offset i32) (local $descriptor i32)
+    (if (i32.eqz (global.get $svgPaintDescriptors)) (then (global.set $svgPaintDescriptors (call $allocate (i32.const 96)))))
+    (local.set $descriptor (global.get $svgPaintDescriptors))
+    (loop $paints
+      (if (i32.and (local.get $flags) (i32.shl (i32.const 32) (local.get $which))) (then
+        (local.set $state (i32.load8_u offset=2 (local.get $input)))
+        (local.set $count (i32.load offset=4 (local.get $input)))
+        (local.set $field (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_STOP_OFFSET)))
+        (if (local.get $which) (then
+          (local.set $layer (i32.load (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_LAYERS_OFFSET))))
+          (if (i32.gt_u (local.get $layer) (i32.sub (global.get $ENGINE_BG_LAYER_POOL_SIZE) (global.get $ENGINE_BG_LAYER_ENTRY_SIZE)))
+            (then (call $resourceError) (return (i32.const 0))))
+          (local.set $layer (i32.add (global.get $ENGINE_BG_LAYER_POOL_BASE) (local.get $layer)))
+          (local.set $field (i32.add (local.get $layer) (i32.const 40)))))
+        (local.set $base (i32.sub (i32.load (local.get $field))
+          (select (i32.mul (local.get $count) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (i32.const 0) (i32.eq (local.get $state) (i32.const 1)))))
+        (if (i32.gt_u (local.get $base) (i32.sub (global.get $ENGINE_GRADIENT_STOP_POOL_SIZE)
+          (i32.mul (i32.add (local.get $count) (i32.const 2)) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE))))
+          (then (call $resourceError) (return (i32.const 0))))
+        (local.set $status (call $svgPaintNormalize (local.get $input)
+          (global.get $svgPaintMinimumX) (global.get $svgPaintMinimumY) (global.get $svgPaintWidth) (global.get $svgPaintHeight)
+          (local.get $basisX) (local.get $basisY) (local.get $descriptor)
+          (i32.add (global.get $ENGINE_GRADIENT_STOP_POOL_BASE) (local.get $base))))
+        (if (i32.lt_s (local.get $status) (i32.const 0)) (then
+          (if (i32.eqz (global.get $errorKind)) (then (call $resourceError)))
+          (return (i32.const 0))))
+        (i32.store8 offset=2 (local.get $input) (local.get $status))
+        (local.set $offset (i32.add (local.get $base)
+          (select (i32.mul (local.get $count) (global.get $ENGINE_GRADIENT_STOP_ENTRY_SIZE)) (i32.const 0) (i32.eq (local.get $status) (i32.const 1)))))
+        (i32.store offset=12 (local.get $descriptor) (local.get $offset))
+        (if (i32.eqz (local.get $which))
+          (then
+            (if (i32.eq (local.get $status) (i32.const 2))
+              (then (i32.store8 (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_KIND)) (i32.const 0)))
+              (else (call $paintStoreFusedFields (local.get $record) (local.get $descriptor)))))
+          (else
+            (i32.store8 (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_LAYER_COUNT))
+              (i32.ne (local.get $status) (i32.const 2)))
+            (if (i32.ne (local.get $status) (i32.const 2)) (then
+              (i32.store8 offset=28 (local.get $layer) (i32.load8_u (local.get $descriptor)))
+              (memory.copy (i32.add (local.get $layer) (i32.const 32)) (i32.add (local.get $descriptor) (i32.const 4)) (i32.const 44))))))
+        (i32.store (local.get $field) (local.get $offset))
+        (local.set $input (i32.add (local.get $input) (call $svgPaintInputBytes (local.get $input))))))
+      (local.set $which (i32.add (local.get $which) (i32.const 1)))
+      (br_if $paints (i32.lt_u (local.get $which) (i32.const 2))))
+    (i32.const 1))

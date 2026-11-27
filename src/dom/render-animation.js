@@ -26,8 +26,21 @@ import { createSandomDOM } from "./sandom-dom.js";
 const numberOrNaN = (value) => typeof value === "number" ? value : NaN;
 // The render request, plan request and frame metadata outputs of the
 // output-render watparts, by WAT name.
-const OUTPUT_RENDER_REQUEST = Object.freeze(Object.fromEntries(["SIZE", "HIGH_DYNAMIC_RANGE", "GIF_WIDTH", "GIF_HEIGHT"]
+const OUTPUT_RENDER_REQUEST = Object.freeze(Object.fromEntries(["SIZE", "HIGH_DYNAMIC_RANGE", "GIF_WIDTH", "GIF_HEIGHT", "TRANSPARENT_BACKDROP"]
   .map((name) => [name, layoutConstant(`OUTPUT_RENDER_REQUEST_${name}`)])));
+const TRANSPARENT_BACKDROP = Object.freeze({ r: 0, g: 0, b: 0, a: 0 });
+
+// The raster backdrop of `background`, CSS color text, or of the format
+// when it is null or undefined: transparent where the format keeps alpha
+// (output_render_request), else undefined, the renderer's white.
+export function renderBackdrop(background, transparentDefault) {
+  if (background === undefined || background === null) return transparentDefault ? TRANSPARENT_BACKDROP : undefined;
+  const color = typeof background === "string" ? sharedDomCore.parseColor(background) : null;
+  if (color === null || color === "currentColor") {
+    throw new RangeError(`render background must be CSS color text such as "transparent" or "#ffffff"; ${JSON.stringify(background)} is not.`);
+  }
+  return Object.freeze(color);
+}
 const OUTPUT_PLAN_REQUEST = Object.freeze(Object.fromEntries(["SIZE", "LOOP_COUNT"]
   .map((name) => [name, layoutConstant(`OUTPUT_PLAN_REQUEST_${name}`)])));
 const OUTPUT_FRAME_METADATA = Object.freeze(Object.fromEntries(["SIZE", "SEQUENCE", "DURATION"]
@@ -154,16 +167,23 @@ export async function renderDocumentAnimation(document, options = {}) {
     adaptiveCodecOptions = {},
     graphicsBackend = "auto",
     scrollbarStyle = "overlay",
+    // The CSS-px rectangle of the viewport the output holds, or null for
+    // the whole viewport: layout takes the viewport, the raster the region.
+    region = null,
+    // CSS color text under the document's canvas, or null for the
+    // format's backdrop (renderBackdrop).
+    background = null,
   } = options;
   assertScrollbarStyle(scrollbarStyle, "render options");
   const core = sharedDomCore;
   const formatIndex = core.statusRaw("output_render_request",
     ...core.input(typeof format === "string" ? format : ""), ...core.input(String(JSON.stringify(format))),
-    numberOrNaN(width), numberOrNaN(height), numberOrNaN(deviceScale), numberOrNaN(frameBudget));
+    numberOrNaN(region?.width ?? width), numberOrNaN(region?.height ?? height), numberOrNaN(deviceScale), numberOrNaN(frameBudget));
   const checked = core.output("output_render_request");
   const highDynamicRangeStillOutput = checked.getUint32(OUTPUT_RENDER_REQUEST.HIGH_DYNAMIC_RANGE, true) !== 0;
   const gifWidth = checked.getUint32(OUTPUT_RENDER_REQUEST.GIF_WIDTH, true);
   const gifHeight = checked.getUint32(OUTPUT_RENDER_REQUEST.GIF_HEIGHT, true);
+  const transparentBackdrop = checked.getUint32(OUTPUT_RENDER_REQUEST.TRANSPARENT_BACKDROP, true) !== 0;
   if (!(document instanceof SDDocument)) {
     throw new TypeError("renderDocumentAnimation requires an SDDocument");
   }
@@ -180,7 +200,9 @@ export async function renderDocumentAnimation(document, options = {}) {
     renderPrecision: highDynamicRangeStillOutput ? "rgba16float" : undefined,
     graphicsBackend,
     scrollbarStyle,
+    background: renderBackdrop(background, transparentBackdrop),
   });
+  if (region !== null) surface.setVisibleRectangle(region);
   try {
     // A one-shot render runs no loop: a loop frame on the real clock could
     // otherwise race the explicit render.
@@ -509,7 +531,7 @@ function renderRequestFromPlan(plan) {
     numberOrNaN(width), numberOrNaN(height), numberOrNaN(deviceScale), plan.capture?.kind === "still" ? 1 : 0,
     numberOrNaN(durationMilliseconds), numberOrNaN(frameBudget),
     ...core.input(typeof repetition?.kind === "string" ? repetition.kind : ""), numberOrNaN(repetition?.count));
-  const request = { format, width, height, deviceScale, graphicsBackend, scrollbarStyle };
+  const request = { format, width, height, deviceScale, graphicsBackend, scrollbarStyle, region: plan.region ?? null, background: plan.background ?? null };
   if (formatIndex === OUTPUT_CODE.PLAN_FORMAT_JPEG_GAIN_MAP) return { ...request, adaptiveCodecOptions: plan.output.codecOptions ?? {} };
   if (formatIndex !== OUTPUT_CODE.PLAN_FORMAT_GIF) return request;
   const loopCount = core.output("output_render_plan_request").getUint32(OUTPUT_PLAN_REQUEST.LOOP_COUNT, true);

@@ -1657,11 +1657,16 @@ layout(location = 6) in vec2 params;
 layout(location = 7) in vec2 transformCol0;
 layout(location = 8) in vec2 transformCol1;
 layout(location = 9) in vec2 transformCol2;
-out vec2 vUv;
+// The WebGPU text shader's per-fragment glyph-local position (see its
+// comments): flat per-draw values, the fragment's position from
+// gl_FragCoord.
+flat out vec4 vUvRect;
 out vec4 vColor;
 out float vPxRange;
 out vec2 vPixelPos;
-out vec2 vLocalPerUv;
+flat out vec4 vGlyphRect;
+flat out vec4 vInverseLinear;
+flat out vec2 vTranslation;
 void main() {
   vec2 localPixelPos = glyphPos + quadVertex * glyphSize;
   mat3x2 transform = mat3x2(transformCol0, transformCol1, transformCol2);
@@ -1669,16 +1674,25 @@ void main() {
   float clipX = (pixelPos.x / resolution.x) * 2.0 - 1.0;
   float clipY = (pixelPos.y / resolution.y) * 2.0 - 1.0;
   gl_Position = vec4(clipX, clipY, 0.0, 1.0);
-  vUv = uvPos + quadVertex * uvSize;
+  vUvRect = vec4(uvPos, uvSize);
   vColor = color;
   vPxRange = params.x;
   vPixelPos = pixelPos;
-  vLocalPerUv = glyphSize / uvSize;
+  vGlyphRect = vec4(glyphPos, glyphSize);
+  float determinant = transformCol0.x * transformCol1.y - transformCol1.x * transformCol0.y;
+  float inverseDeterminant = determinant != 0.0 ? 1.0 / determinant : 0.0;
+  vInverseLinear = vec4(
+    transformCol1.y * inverseDeterminant,
+    -transformCol0.y * inverseDeterminant,
+    -transformCol1.x * inverseDeterminant,
+    transformCol0.x * inverseDeterminant);
+  vTranslation = transformCol2;
 }
 `;
 
 const TEXT_FRAGMENT_GLSL = `#version 300 es
 precision highp float;
+precision highp int;
 ${CLIP_UNIFORMS_GLSL}
 // Pixel area coverage of the outline with optional per-polarity outline
 // dilation in screen px (textThickening; 0 draws the exact outline). Kept
@@ -1686,15 +1700,37 @@ ${CLIP_UNIFORMS_GLSL}
 uniform float dilateLight;
 uniform float dilateDark;
 uniform sampler2D atlasTex;
-in vec2 vUv;
+flat in vec4 vUvRect;
 in vec4 vColor;
 in float vPxRange;
 in vec2 vPixelPos;
-in vec2 vLocalPerUv;
+flat in vec4 vGlyphRect;
+flat in vec4 vInverseLinear;
+flat in vec2 vTranslation;
 out vec4 fragColor;
 
 float median(float r, float g, float b) {
   return max(min(r, g), min(max(r, g), b));
+}
+
+// The WebGPU text shader's msdfTexel (see its comments): the glyph's
+// entry read bilinearly by hand at a position in its own texels, clamped
+// to it.
+vec4 msdfTexel(ivec2 origin, ivec2 size, vec2 texelPos) {
+  vec2 corner = texelPos - 0.5;
+  vec2 base = floor(corner);
+  vec2 weight = corner - base;
+  ivec2 low = clamp(ivec2(base), ivec2(0), size - 1) + origin;
+  ivec2 high = clamp(ivec2(base) + 1, ivec2(0), size - 1) + origin;
+  vec4 top = mix(
+    texelFetch(atlasTex, low, 0),
+    texelFetch(atlasTex, ivec2(high.x, low.y), 0),
+    weight.x);
+  vec4 bottom = mix(
+    texelFetch(atlasTex, ivec2(low.x, high.y), 0),
+    texelFetch(atlasTex, high, 0),
+    weight.x);
+  return mix(top, bottom, weight.y);
 }
 
 ${SDF_HELPERS_GLSL}
@@ -1707,34 +1743,45 @@ const vec2 SUBPIXEL_BOX_CENTRES[4] = vec2[4](
 void main() {
 ${CLIP_EVAL_GLSL}
 
-  vec2 uvdx = dFdx(vUv);
-  vec2 uvdy = dFdy(vUv);
+  // The fragment's position in the glyph's entry and the texel Jacobian,
+  // as the WebGPU text shader computes them.
+  vec2 fromTranslation = gl_FragCoord.xy - vTranslation;
+  vec2 localPixelPos = vec2(
+    vInverseLinear.x * fromTranslation.x + vInverseLinear.z * fromTranslation.y,
+    vInverseLinear.y * fromTranslation.x + vInverseLinear.w * fromTranslation.y);
+  vec2 atlasSize = vec2(textureSize(atlasTex, 0));
+  ivec2 entryOrigin = ivec2(round(vUvRect.xy * atlasSize));
+  vec2 entrySize = round(vUvRect.zw * atlasSize);
+  ivec2 entryTexels = ivec2(entrySize);
+  vec2 texelPerLocal = entrySize / max(vGlyphRect.zw, vec2(1e-6));
+  vec2 texelPos = (localPixelPos - vGlyphRect.xy) * texelPerLocal;
+  vec2 texelPerScreenX = vInverseLinear.xy * texelPerLocal;
+  vec2 texelPerScreenY = vInverseLinear.zw * texelPerLocal;
+  float texelRange = vPxRange * max(entrySize.x, entrySize.y) / max(max(vGlyphRect.z, vGlyphRect.w), 1e-6);
   // Pixel area coverage from four half-pixel boxes, screen distances
-  // through the uv Jacobian (see the WebGPU text shader).
+  // through the texel Jacobian (see the WebGPU text shader).
   float luma = dot(vColor.rgb, vec3(0.299, 0.587, 0.114));
   float dilate = mix(dilateDark, dilateLight, luma);
   float boxDistances[4];
   for (int i = 0; i < 4; i++) {
     vec2 o = SUBPIXEL_BOX_CENTRES[i];
-    vec4 m = textureLod(atlasTex, vUv + uvdx * o.x + uvdy * o.y, 0.0);
-    boxDistances[i] = (median(m.r, m.g, m.b) - 0.5) * vPxRange;
+    vec4 m = msdfTexel(entryOrigin, entryTexels, texelPos + texelPerScreenX * o.x + texelPerScreenY * o.y);
+    boxDistances[i] = (median(m.r, m.g, m.b) - 0.5) * texelRange;
   }
   vec2 gradient = vec2(
     (boxDistances[1] + boxDistances[3]) - (boxDistances[0] + boxDistances[2]),
     (boxDistances[2] + boxDistances[3]) - (boxDistances[0] + boxDistances[1]));
-  vec2 localPerScreenX = uvdx * vLocalPerUv;
-  vec2 localPerScreenY = uvdy * vLocalPerUv;
-  float determinant = abs(localPerScreenX.x * localPerScreenY.y - localPerScreenX.y * localPerScreenY.x);
+  float determinant = abs(texelPerScreenX.x * texelPerScreenY.y - texelPerScreenX.y * texelPerScreenY.x);
   float gradientLength = length(gradient);
   vec2 inverseTransposeGradient = vec2(
-    localPerScreenY.y * gradient.x - localPerScreenX.y * gradient.y,
-    localPerScreenX.x * gradient.y - localPerScreenY.x * gradient.x);
-  float screenPerLocal = gradientLength > 1e-6
+    texelPerScreenY.y * gradient.x - texelPerScreenX.y * gradient.y,
+    texelPerScreenX.x * gradient.y - texelPerScreenY.x * gradient.x);
+  float screenPerTexel = gradientLength > 1e-6
     ? length(inverseTransposeGradient) / max(determinant * gradientLength, 1e-12)
     : inversesqrt(max(determinant, 1e-12));
   float cov = 0.0;
   for (int i = 0; i < 4; i++) {
-    float d = boxDistances[i] * screenPerLocal + dilate;
+    float d = boxDistances[i] * screenPerTexel + dilate;
     cov += clamp(d * 2.0 + 0.5, 0.0, 1.0);
   }
   float alpha = cov * 0.25;

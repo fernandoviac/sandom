@@ -68,12 +68,12 @@ function shapeBounds(element, node, locator) {
   return { xMin, yMin, xMax, yMax };
 }
 
-async function pathBoundsFor(pathDef, fillRule, runtime, cache, timings) {
-  const key = `${fillRule}\0${pathDef}`;
+async function pathBoundsFor(pathDef, runtime, cache, timings) {
+  const key = pathDef;
   let bounds = cache.get(key);
   if (bounds) return bounds;
   const startedAt = timings ? hostNow() : 0;
-  bounds = await runtime.sharedSvgPathAtlas.measurePathBounds(pathDef, fillRule);
+  bounds = await runtime.sharedSvgPathAtlas.measurePathBounds(pathDef);
   if (timings) {
     timings.pathPreparationMilliseconds += hostNow() - startedAt;
   }
@@ -93,8 +93,7 @@ async function clipTargetMatrix(element, serialized, runtime, cache, locator, ti
     const index = serialized.indexOf.get(leaf);
     if (index == null) continue;
     const node = serialized.nodes[index];
-    const bounds = shapeBounds(leaf, node, locator) ?? await pathBoundsFor(
-      node.d, node._coreSvgRequest?.fillRule ?? "nonzero", runtime, cache, timings);
+    const bounds = shapeBounds(leaf, node, locator) ?? await pathBoundsFor(node.d, runtime, cache, timings);
     rows.push([handle, bounds]);
   }
   const bytes = new Uint8Array(rows.length * SVG_CLIP_LEAF.SIZE);

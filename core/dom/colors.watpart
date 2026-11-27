@@ -1,0 +1,1474 @@
+;; CSS color values for the cascade and scene use @sandom/color's embeddable
+  ;; kernel, then expose extended sign-mirrored encoded sRGB to the DOM core
+  ;; (docs/specifications/color-and-image-data.md). Wide-gamut and
+  ;; high-dynamic-range input keeps components below zero and above one; no
+  ;; gamut map and no channel clamp run here.
+  ;;
+  ;; color_parse writes four f64 (red, green, blue, alpha) as the output
+  ;; bytes and returns 0; 1 for currentcolor (no output); 2 for an invalid
+  ;; value. Missing alpha renders as zero; alpha stays inside [0, 1].
+  (global $colorInitialized (mut i32) (i32.const 0))
+  ;; currentcolor inside color-mix(): the element context sets it.
+  (global $colorCurrentR (mut f64) (f64.const 0))
+  (global $colorCurrentG (mut f64) (f64.const 0))
+  (global $colorCurrentB (mut f64) (f64.const 0))
+  (global $colorCurrentA (mut f64) (f64.const 1))
+  ;; The accent color that -internal-accent-color takes: the element's
+  ;; accent-color while $colorAccentSet is 1, else currentcolor
+  ;; (context.watpart $contextSetCurrentColor).
+  (global $colorAccentSet (mut i32) (i32.const 0))
+  (global $colorAccentR (mut f64) (f64.const 0))
+  (global $colorAccentG (mut f64) (f64.const 0))
+  (global $colorAccentB (mut f64) (f64.const 0))
+  (global $colorAccentA (mut f64) (f64.const 0))
+  (data (i32.const 0x036f96d0) "-internal-accent-color")
+  ;; @supports validates color grammar without resolving var() references.
+  ;; The flag is scoped to one synchronous parse and never reaches computed
+  ;; value resolution.
+  (global $colorSyntaxOnly (mut i32) (i32.const 0))
+  ;; One parsed color-mix() stop: its color span, and its optional
+  ;; percentage with the span of its token and whether that token is a
+  ;; math function.
+  (global $colorMixStopStart (mut i32) (i32.const 0))
+  (global $colorMixStopEnd (mut i32) (i32.const 0))
+  (global $colorMixStopHasPercentage (mut i32) (i32.const 0))
+  (global $colorMixStopPercentage (mut f64) (f64.const 0))
+  (global $colorMixStopPercentageStart (mut i32) (i32.const 0))
+  (global $colorMixStopPercentageEnd (mut i32) (i32.const 0))
+  (global $colorMixStopPercentageMath (mut i32) (i32.const 0))
+  ;; The parsed <color-interpolation-method> ($colorMixMethod): the space,
+  ;; the hue interpolation method, and whether a method keyword was given.
+  (global $colorMixMethodSpace (mut i32) (i32.const 0))
+  (global $colorMixMethodHue (mut i32) (i32.const 0))
+  (global $colorMixMethodHueGiven (mut i32) (i32.const 0))
+  (global $colorMixTextLength (mut i32) (i32.const 0))
+  ;; How the last successful parse serializes (color_parsed_text): 0 a
+  ;; legacy sRGB color (a keyword, hex, rgb(), hsl(), hwb()), from its
+  ;; 8-bit components; 1 the color at $colorOperand in its own space (lab(),
+  ;; lch(), oklab(), oklch(), and a color-mix() or relative color result);
+  ;; 2 a color() at the parser record.
+  (global $colorParsedForm (mut i32) (i32.const 0))
+
+  (global $colorNamedTable i32 (i32.const 0x03606000))
+
+  (func $colorEnsureInit
+    (if (i32.eqz (global.get $colorInitialized))
+      (then
+        (call $colorInit)
+        (global.set $colorInitialized (i32.const 1)))))
+
+  (func $colorResult (result i32) (i32.add (global.get $COLOR_BASE) (i32.const 2816)))
+
+  (func $colorEmit (param $r f64) (param $g f64) (param $b f64) (param $a f64)
+    (f64.store offset=0 (call $colorResult) (local.get $r))
+    (f64.store offset=8 (call $colorResult) (local.get $g))
+    (f64.store offset=16 (call $colorResult) (local.get $b))
+    (f64.store offset=24 (call $colorResult) (local.get $a))
+    (call $setStringOutput (call $colorResult) (i32.const 32)))
+
+  ;; Every successful parse also leaves the color as an @sandom/color
+  ;; interpolation operand: the authored form for the kernel's CSS grammar,
+  ;; sRGB for keywords and currentcolor, and the interpolation result for
+  ;; color-mix(). color-mix() reads its stops from here, and serializes its
+  ;; result from here. The bytes sit in the kernel's initialization-only
+  ;; scratch, after $colorResult.
+  (func $colorOperand (result i32) (i32.add (global.get $COLOR_BASE) (i32.const 2848)))
+
+  (func $colorEmitSrgb (param $r f64) (param $g f64) (param $b f64) (param $a f64)
+    (call $colorEmit (local.get $r) (local.get $g) (local.get $b) (local.get $a))
+    (drop (call $color_mix_operand_from_srgb (call $colorOperand)
+      (local.get $r) (local.get $g) (local.get $b) (local.get $a))))
+
+  ;; Named colors: length-prefixed lowercase name, then red, green, blue.
+  (func $colorNamed (param $pointer i32) (param $length i32) (result i32)
+    (local $cursor i32)
+    (local $nameLength i32)
+    (local.set $cursor (global.get $colorNamedTable))
+    (block $done
+      (loop $names
+        (local.set $nameLength (i32.load8_u (local.get $cursor)))
+        (br_if $done (i32.eqz (local.get $nameLength)))
+        (if (call $stringsEqual (i32.add (local.get $cursor) (i32.const 1)) (local.get $nameLength) (local.get $pointer) (local.get $length))
+          (then
+            (call $colorEmitSrgb
+              (f64.div (f64.convert_i32_u (i32.load8_u (i32.add (local.get $cursor) (i32.add (local.get $nameLength) (i32.const 1))))) (f64.const 255))
+              (f64.div (f64.convert_i32_u (i32.load8_u (i32.add (local.get $cursor) (i32.add (local.get $nameLength) (i32.const 2))))) (f64.const 255))
+              (f64.div (f64.convert_i32_u (i32.load8_u (i32.add (local.get $cursor) (i32.add (local.get $nameLength) (i32.const 3))))) (f64.const 255))
+              (f64.const 1))
+            (return (i32.const 1))))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.add (local.get $nameLength) (i32.const 4))))
+        (br $names)))
+    (i32.const 0))
+
+  ;; HTML's legacy color algorithm, not the CSS color grammar. The result
+  ;; is packed opaque RGB, or -1 for the empty string and transparent.
+  (func $htmlLegacyColor (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $cursor i32) (local $nameLength i32)
+    (local $red i32) (local $green i32) (local $blue i32)
+    (local $buffer i32) (local $count i32) (local $limit i32)
+    (local $byte i32) (local $digit i32) (local $componentLength i32)
+    (local $redPointer i32) (local $greenPointer i32) (local $bluePointer i32)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const -1))))
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (i32.const 0) (local.get $length)))
+    (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $length)))
+    (local.set $pointer (i32.add (local.get $pointer) (local.get $start)))
+    (local.set $length (i32.sub (local.get $end) (local.get $start)))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03606790) (i32.const 11))
+      (then (return (i32.const -1))))
+    (local.set $cursor (global.get $colorNamedTable))
+    (block $unnamed (loop $names
+      (local.set $nameLength (i32.load8_u (local.get $cursor)))
+      (br_if $unnamed (i32.eqz (local.get $nameLength)))
+      (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length)
+            (i32.add (local.get $cursor) (i32.const 1)) (local.get $nameLength))
+        (then
+          (local.set $cursor (i32.add (local.get $cursor) (i32.add (local.get $nameLength) (i32.const 1))))
+          (return (i32.or (i32.shl (i32.load8_u (local.get $cursor)) (i32.const 16))
+            (i32.or (i32.shl (i32.load8_u offset=1 (local.get $cursor)) (i32.const 8))
+              (i32.load8_u offset=2 (local.get $cursor)))))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (local.get $nameLength) (i32.const 4))))
+      (br $names)))
+    (if (i32.and (i32.eq (local.get $length) (i32.const 4)) (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 35)))
+      (then
+        (local.set $red (call $cssHexDigit (i32.load8_u offset=1 (local.get $pointer))))
+        (local.set $green (call $cssHexDigit (i32.load8_u offset=2 (local.get $pointer))))
+        (local.set $blue (call $cssHexDigit (i32.load8_u offset=3 (local.get $pointer))))
+        (if (i32.ge_s (i32.or (local.get $red) (i32.or (local.get $green) (local.get $blue))) (i32.const 0))
+          (then (return (i32.mul (i32.or (i32.shl (local.get $red) (i32.const 16))
+            (i32.or (i32.shl (local.get $green) (i32.const 8)) (local.get $blue))) (i32.const 17)))))))
+    (local.set $buffer (call $allocateTransient (i32.const 132)))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (local.set $limit (i32.const 128))
+    ;; The leading # counts toward the 128-code-point truncation.
+    (if (i32.and (i32.ne (local.get $length) (i32.const 0)) (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 35)))
+      (then
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+        (local.set $limit (i32.const 127))))
+    (block $converted (loop $characters
+      (br_if $converted (i32.ge_u (local.get $pointer) (local.get $end)))
+      (br_if $converted (i32.ge_u (local.get $count) (local.get $limit)))
+      (local.set $byte (i32.load8_u (local.get $pointer)))
+      (local.set $digit (call $cssHexDigit (local.get $byte)))
+      (i32.store8 (i32.add (local.get $buffer) (local.get $count))
+        (select (local.get $digit) (i32.const 0) (i32.ge_s (local.get $digit) (i32.const 0))))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      ;; Attribute strings are UTF-8. A supplementary code point becomes
+      ;; two zeros; each other non-ASCII code point becomes one zero.
+      (if (i32.ge_u (local.get $byte) (i32.const 240))
+        (then
+          (if (i32.lt_u (local.get $count) (local.get $limit))
+            (then
+              (i32.store8 (i32.add (local.get $buffer) (local.get $count)) (i32.const 0))
+              (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+          (local.set $pointer (i32.add (local.get $pointer) (i32.const 4))))
+        (else
+          (local.set $pointer (i32.add (local.get $pointer)
+            (select (i32.const 3) (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 192)))
+              (i32.ge_u (local.get $byte) (i32.const 224)))))))
+      (br $characters)))
+    (block $padded (loop $padding
+      (br_if $padded (i32.and (i32.ne (local.get $count) (i32.const 0)) (i32.eqz (i32.rem_u (local.get $count) (i32.const 3)))))
+      (i32.store8 (i32.add (local.get $buffer) (local.get $count)) (i32.const 0))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $padding)))
+    (local.set $componentLength (i32.div_u (local.get $count) (i32.const 3)))
+    (local.set $redPointer (local.get $buffer))
+    (local.set $greenPointer (i32.add (local.get $buffer) (local.get $componentLength)))
+    (local.set $bluePointer (i32.add (local.get $greenPointer) (local.get $componentLength)))
+    (if (i32.gt_u (local.get $componentLength) (i32.const 8))
+      (then
+        (local.set $start (i32.sub (local.get $componentLength) (i32.const 8)))
+        (local.set $redPointer (i32.add (local.get $redPointer) (local.get $start)))
+        (local.set $greenPointer (i32.add (local.get $greenPointer) (local.get $start)))
+        (local.set $bluePointer (i32.add (local.get $bluePointer) (local.get $start)))
+        (local.set $componentLength (i32.const 8))))
+    (block $significant (loop $zeros
+      (br_if $significant (i32.le_u (local.get $componentLength) (i32.const 2)))
+      (br_if $significant (i32.or (i32.load8_u (local.get $redPointer))
+        (i32.or (i32.load8_u (local.get $greenPointer)) (i32.load8_u (local.get $bluePointer)))))
+      (local.set $redPointer (i32.add (local.get $redPointer) (i32.const 1)))
+      (local.set $greenPointer (i32.add (local.get $greenPointer) (i32.const 1)))
+      (local.set $bluePointer (i32.add (local.get $bluePointer) (i32.const 1)))
+      (local.set $componentLength (i32.sub (local.get $componentLength) (i32.const 1)))
+      (br $zeros)))
+    (local.set $red (i32.load8_u (local.get $redPointer)))
+    (local.set $green (i32.load8_u (local.get $greenPointer)))
+    (local.set $blue (i32.load8_u (local.get $bluePointer)))
+    (if (i32.gt_u (local.get $componentLength) (i32.const 1))
+      (then
+        (local.set $red (i32.add (i32.shl (local.get $red) (i32.const 4)) (i32.load8_u offset=1 (local.get $redPointer))))
+        (local.set $green (i32.add (i32.shl (local.get $green) (i32.const 4)) (i32.load8_u offset=1 (local.get $greenPointer))))
+        (local.set $blue (i32.add (i32.shl (local.get $blue) (i32.const 4)) (i32.load8_u offset=1 (local.get $bluePointer))))))
+    (i32.or (i32.shl (local.get $red) (i32.const 16)) (i32.or (i32.shl (local.get $green) (i32.const 8)) (local.get $blue))))
+
+  ;; Lowercased copy of the value in the kernel's input buffer, as CSS
+  ;; Syntax 3 tokenizes it: a comment drops out (§4.3.2), an escape is its
+  ;; code point (§4.3.7: a backslash and one to six hex digits with one
+  ;; optional white space, or a backslash and any other byte), and the
+  ;; result is trimmed. Returns the length, or -1 when the value does not
+  ;; fit or escapes a code point other than an ASCII letter, digit or
+  ;; hyphen, which no color keyword or function name holds otherwise.
+  (func $colorPrepare (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $byte i32) (local $output i32) (local $digits i32) (local $value i32)
+    (local $start i32) (local $end i32)
+    (if (i32.gt_u (local.get $length) (i32.const 2047)) (then (return (i32.const -1))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        ;; A comment: /* to the next */ or the end. i32.and evaluates both
+        ;; operands, so the byte after the slash is read only inside the
+        ;; value: a value that ends at the end of memory has none.
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 47))
+              (if (result i32) (i32.lt_u (local.get $index) (local.get $length))
+                (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 42)))
+                (else (i32.const 0))))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (block $closed (loop $comment
+              (if (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $length))
+                (then (local.set $index (local.get $length)) (br $closed)))
+              (if (i32.and (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 42))
+                    (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1)))) (i32.const 47)))
+                (then (local.set $index (i32.add (local.get $index) (i32.const 2))) (br $closed)))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))
+              (br $comment)))
+            (br $bytes)))
+        ;; An escape.
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 92)) (i32.lt_u (local.get $index) (local.get $length)))
+          (then
+            (local.set $digits (i32.const 0))
+            (local.set $value (i32.const 0))
+            (block $hex (loop $hexDigits
+              (br_if $hex (i32.or (i32.ge_u (local.get $index) (local.get $length)) (i32.ge_u (local.get $digits) (i32.const 6))))
+              (local.set $byte (i32.or (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 32)))
+              (if (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57)))
+                (then (local.set $value (i32.add (i32.shl (local.get $value) (i32.const 4)) (i32.sub (local.get $byte) (i32.const 48)))))
+                (else
+                  (br_if $hex (i32.or (i32.lt_u (local.get $byte) (i32.const 97)) (i32.gt_u (local.get $byte) (i32.const 102))))
+                  (local.set $value (i32.add (i32.shl (local.get $value) (i32.const 4)) (i32.sub (local.get $byte) (i32.const 87))))))
+              (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))
+              (br $hexDigits)))
+            (if (local.get $digits)
+              (then
+                (if (if (result i32) (i32.lt_u (local.get $index) (local.get $length))
+                      (then (call $computedIsSpace (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+                      (else (i32.const 0)))
+                  (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+                (local.set $byte (local.get $value)))
+              (else
+                (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+            ;; The escape stays part of a name: a letter, a digit or a hyphen.
+            (if (i32.eqz (i32.or (i32.or (call $mathIsLetter (local.get $byte)) (i32.eq (local.get $byte) (i32.const 45)))
+                  (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57)))))
+              (then (return (i32.const -1))))))
+        (if (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 90)))
+          (then (local.set $byte (i32.add (local.get $byte) (i32.const 32)))))
+        (i32.store8 (i32.add (call $INPUT) (local.get $output)) (local.get $byte))
+        (local.set $output (i32.add (local.get $output) (i32.const 1)))
+        (br $bytes)))
+    (local.set $start (call $selectorTrimStart (call $INPUT) (i32.const 0) (local.get $output)))
+    (local.set $end (call $selectorTrimEnd (call $INPUT) (local.get $start) (local.get $output)))
+    (if (local.get $start)
+      (then (memory.copy (call $INPUT) (i32.add (call $INPUT) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))))
+    (i32.sub (local.get $end) (local.get $start)))
+
+  ;; Convert the parser record with the package's tagged-to-standard route.
+  ;; A missing component is zero in its source space. The parser converts
+  ;; lab(), lch(), oklab() and oklch() (forms 5 to 8) into XYZ with a missing
+  ;; component as zero, so the mask applies only to the other forms, whose
+  ;; record is still in the source space. The converted color has no missing
+  ;; component; the authored mask keeps them for serialization.
+  (func $colorConvertParsed
+    (local $alpha f64) (local $form i32)
+    (local.set $form (i32.load (call $OUT_FORM)))
+    (call $store_vec (call $VEC)
+      (f64.load offset=0 (call $OUT_COMP))
+      (f64.load offset=8 (call $OUT_COMP))
+      (f64.load offset=16 (call $OUT_COMP)))
+    (if (i32.eqz
+      (call $color_convert_tagged_to_standard
+        (i32.load (call $OUT_PRIMARIES))
+        (i32.load (call $OUT_TRANSFER))
+        (f64.load (call $OUT_GAMMA))
+        (select (i32.const 0) (i32.load (call $OUT_MISSING))
+          (i32.and (i32.ge_u (local.get $form) (i32.const 5)) (i32.le_u (local.get $form) (i32.const 8))))))
+      (then (return)))
+    (i32.store (call $OUT_MISSING) (i32.const 0))
+    (local.set $alpha
+      (select (f64.const 0)
+        (f64.min (f64.const 1) (f64.max (f64.const 0) (f64.load (call $OUT_ALPHA))))
+        (i32.load (call $OUT_ALPHA_MISSING))))
+    (call $colorEmit
+      (call $load0 (call $VEC))
+      (call $load1 (call $VEC))
+      (call $load2 (call $VEC))
+      (local.get $alpha))
+    (drop (call $color_mix_operand_from_parse (call $colorOperand))))
+
+  ;; A var() is a syntactically valid color placeholder in @supports. Actual
+  ;; computed-value parsing sees only the substituted value.
+  (func $colorVariablePlaceholder (param $length i32) (result i32)
+    (local $input i32)
+    (local $end i32)
+    (local $cursor i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $byte i32)
+    (local.set $input (call $INPUT))
+    (local.set $end (i32.add (local.get $input) (local.get $length)))
+    (if (i32.lt_u (local.get $length) (i32.const 7)) (then (return (i32.const 0))))
+    (if (i32.eqz
+      (call $stringsEqual (local.get $input) (i32.const 4) (i32.const 0x036067e0) (i32.const 4)))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 41))
+      (then (return (i32.const 0))))
+    (local.set $cursor
+      (i32.add (local.get $input)
+        (call $selectorTrimStart (local.get $input) (i32.const 4) (i32.sub (local.get $length) (i32.const 1)))))
+    (if
+      (if (result i32) (i32.ge_u (i32.add (local.get $cursor) (i32.const 2)) (local.get $end))
+        (then (i32.const 1))
+        (else
+          (i32.or
+            (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 45))
+            (i32.ne (i32.load8_u (i32.add (local.get $cursor) (i32.const 1))) (i32.const 45)))))
+      (then (return (i32.const 0))))
+    ;; Require at least one non-separator byte in the custom-property name.
+    (local.set $byte (i32.load8_u (i32.add (local.get $cursor) (i32.const 2))))
+    (if
+      (i32.or (call $selectorWhitespace (local.get $byte))
+        (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 41))))
+      (then (return (i32.const 0))))
+    (local.set $index (i32.add (local.get $input) (i32.const 4)))
+    (local.set $depth (i32.const 1))
+    (block $invalid
+      (loop $bytes
+        (br_if $invalid (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $index)))
+        (if (i32.eq (local.get $byte) (i32.const 40))
+          (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+        (if (i32.eq (local.get $byte) (i32.const 41))
+          (then
+            (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+            (if (i32.eqz (local.get $depth))
+              (then
+                (return
+                  (i32.eq (local.get $index) (i32.sub (local.get $end) (i32.const 1))))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (i32.const 0))
+
+  (func $colorTrimStart (param $start i32) (param $end i32) (result i32)
+    (i32.add (local.get $start)
+      (call $selectorTrimStart (local.get $start) (i32.const 0) (i32.sub (local.get $end) (local.get $start)))))
+
+  (func $colorTrimEnd (param $start i32) (param $end i32) (result i32)
+    (i32.add (local.get $start)
+      (call $selectorTrimEnd (local.get $start) (i32.const 0) (i32.sub (local.get $end) (local.get $start)))))
+
+  ;; Whether the keyword at $cursor ends at an identifier boundary before
+  ;; $end: whitespace, a comma, or the end.
+  (func $colorMixKeyword (param $cursor i32) (param $end i32) (param $keyword i32) (param $length i32) (result i32)
+    (local $after i32)
+    (local.set $after (i32.add (local.get $cursor) (local.get $length)))
+    (if (i32.gt_u (local.get $after) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $stringsEqual (local.get $cursor) (local.get $length) (local.get $keyword) (local.get $length)))
+      (then (return (i32.const 0))))
+    (if (i32.eq (local.get $after) (local.get $end)) (then (return (i32.const 1))))
+    (i32.or (call $selectorWhitespace (i32.load8_u (local.get $after)))
+      (i32.eq (i32.load8_u (local.get $after)) (i32.const 44))))
+
+  ;; The end of the component value at $cursor before $end: a function
+  ;; through its closing parenthesis, any other token through the byte
+  ;; before white space, '/', ',' or ')'.
+  (func $colorTokenEnd (param $cursor i32) (param $end i32) (result i32)
+    (local $byte i32) (local $close i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $cursor)))
+        (if (i32.eq (local.get $byte) (i32.const 40))
+          (then
+            (local.set $close (call $computedClosing (local.get $cursor) (local.get $end)))
+            (if (i32.lt_s (local.get $close) (i32.const 0)) (then (return (local.get $end))))
+            (local.set $cursor (i32.add (local.get $close) (i32.const 1)))
+            (br $bytes)))
+        (br_if $done (call $selectorWhitespace (local.get $byte)))
+        (br_if $done (i32.or (i32.eq (local.get $byte) (i32.const 47))
+          (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 41)))))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br $bytes)))
+    (local.get $cursor))
+
+  ;; The first comma of [$start, $end) outside parentheses, or $end.
+  (func $colorTopLevelComma (param $start i32) (param $end i32) (result i32)
+    (local $depth i32) (local $byte i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $start)))
+        (if (i32.eq (local.get $byte) (i32.const 40))
+          (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+        (if (i32.eq (local.get $byte) (i32.const 41))
+          (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+        (br_if $done (i32.and (i32.eq (local.get $byte) (i32.const 44)) (i32.eqz (local.get $depth))))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (br $bytes)))
+    (local.get $start))
+
+  ;; Reads the <percentage [0,100]> token [$start, $end) of a stop: a
+  ;; literal percentage in [0%, 100%], or a math function that resolves to
+  ;; a percentage (with the lengths of the current length context), which
+  ;; clamps to that range (CSS Values 4 §10.12). Returns 1 and publishes
+  ;; it; 0 when the token is not such a percentage.
+  (func $colorMixPercentage (param $start i32) (param $end i32) (result i32)
+    (local $list i32) (local $entry i32) (local $value f64) (local $kind i32)
+    (global.set $mathCursor (local.get $start))
+    (global.set $mathEnd (local.get $end))
+    (if (call $mathFunctionAt)
+      (then
+        (global.set $mathCursor (local.get $start))
+        (local.set $list (call $mathFactor))
+        (if (i32.and (i32.ne (local.get $list) (i32.const 0)) (i32.ne (global.get $mathCursor) (local.get $end)))
+          (then (return (i32.const 0))))
+        (if (if (result i32) (local.get $list)
+              (then
+                (local.set $entry (call $mathEntry (local.get $list) (i32.const 0)))
+                (i32.and (i32.eq (i32.load (local.get $list)) (i32.const 1)) (i32.eq (i32.load (local.get $entry)) (i32.const 1))))
+              (else (i32.const 0)))
+          (then (local.set $value (f64.load offset=16 (local.get $entry))))
+          (else
+            ;; A percentage that depends on the element's font or viewport
+            ;; resolves as a length does, in the current length context; an
+            ;; expression that does not fold is a percentage when it scales
+            ;; with its percentage basis alone.
+            (local.set $kind (call $lengthResolve (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+            (if (i32.eq (local.get $kind) (global.get $LENGTH_RESULT_PERCENTAGE))
+              (then (local.set $value (global.get $lengthPercentage)))
+              (else
+                (if (i32.ne (local.get $kind) (global.get $LENGTH_RESULT_EXPRESSION)) (then (return (i32.const 0))))
+                (local.set $value (call $lengthExpressionEvaluate (global.get $lengthExpression) (f64.const 100)))
+                (if (f64.ne (call $lengthExpressionEvaluate (global.get $lengthExpression) (f64.const 200))
+                    (f64.mul (local.get $value) (f64.const 2)))
+                  (then (return (i32.const 0))))))))
+        (if (f64.ne (local.get $value) (local.get $value)) (then (local.set $value (f64.const 0))))
+        (global.set $colorMixStopPercentage (f64.min (f64.const 100) (f64.max (f64.const 0) (local.get $value))))
+        (global.set $colorMixStopPercentageMath (i32.const 1))
+        (global.set $colorMixStopHasPercentage (i32.const 1))
+        (global.set $colorMixStopPercentageStart (local.get $start))
+        (global.set $colorMixStopPercentageEnd (local.get $end))
+        (return (i32.const 1))))
+    (if (i32.le_u (i32.sub (local.get $end) (local.get $start)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 37)) (then (return (i32.const 0))))
+    (global.set $pos (local.get $start))
+    (global.set $end (i32.sub (local.get $end) (i32.const 1)))
+    (if (call $read_number) (then (return (i32.const 0))))
+    (if (i32.ne (global.get $pos) (global.get $end)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (f64.ge (global.get $tokValue) (f64.const 0)) (f64.le (global.get $tokValue) (f64.const 100))))
+      (then (return (i32.const 0))))
+    (global.set $colorMixStopHasPercentage (i32.const 1))
+    (global.set $colorMixStopPercentage (global.get $tokValue))
+    (global.set $colorMixStopPercentageStart (local.get $start))
+    (global.set $colorMixStopPercentageEnd (local.get $end))
+    (i32.const 1))
+
+  ;; One color-mix() stop in [$start, $end): a color and an optional
+  ;; percentage before or after it (`<color> && <percentage [0,100]>?`).
+  ;; Publishes the color span and the percentage; returns 0 for an invalid
+  ;; stop.
+  (func $colorMixStop (param $start i32) (param $end i32) (result i32)
+    (local $firstEnd i32) (local $second i32) (local $secondEnd i32)
+    (global.set $colorMixStopHasPercentage (i32.const 0))
+    (global.set $colorMixStopPercentage (f64.const 0))
+    (global.set $colorMixStopPercentageMath (i32.const 0))
+    (local.set $start (call $colorTrimStart (local.get $start) (local.get $end)))
+    (local.set $end (call $colorTrimEnd (local.get $start) (local.get $end)))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+    (local.set $firstEnd (call $colorTokenEnd (local.get $start) (local.get $end)))
+    (if (i32.eq (local.get $firstEnd) (local.get $start)) (then (return (i32.const 0))))
+    (local.set $second (call $colorTrimStart (local.get $firstEnd) (local.get $end)))
+    (if (i32.ge_u (local.get $second) (local.get $end))
+      (then
+        (global.set $colorMixStopStart (local.get $start))
+        (global.set $colorMixStopEnd (local.get $firstEnd))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $second) (local.get $firstEnd)) (then (return (i32.const 0))))
+    (local.set $secondEnd (call $colorTokenEnd (local.get $second) (local.get $end)))
+    (if (i32.ne (local.get $secondEnd) (local.get $end)) (then (return (i32.const 0))))
+    (if (call $colorMixPercentage (local.get $start) (local.get $firstEnd))
+      (then
+        (global.set $colorMixStopStart (local.get $second))
+        (global.set $colorMixStopEnd (local.get $secondEnd))
+        (return (i32.const 1))))
+    (if (i32.eqz (call $colorMixPercentage (local.get $second) (local.get $secondEnd))) (then (return (i32.const 0))))
+    (global.set $colorMixStopStart (local.get $start))
+    (global.set $colorMixStopEnd (local.get $firstEnd))
+    (i32.const 1))
+
+  ;; Parses one stop's color and copies its operand to $operand.
+  (func $colorMixStopOperand (param $operand i32) (result i32)
+    (local $length i32) (local $status i32)
+    (local.set $length (i32.sub (global.get $colorMixStopEnd) (global.get $colorMixStopStart)))
+    (memory.copy (call $INPUT) (global.get $colorMixStopStart) (local.get $length))
+    (local.set $status (call $colorParseValue (local.get $length)))
+    (if (i32.eq (local.get $status) (i32.const 1))
+      (then
+        (call $colorEmitSrgb
+          (global.get $colorCurrentR) (global.get $colorCurrentG)
+          (global.get $colorCurrentB) (global.get $colorCurrentA))
+        (local.set $status (i32.const 0))))
+    (if (local.get $status) (then (return (i32.const 0))))
+    (memory.copy (local.get $operand) (call $colorOperand) (global.get $COLOR_MIX_OPERAND_SIZE))
+    (i32.const 1))
+
+  ;; The name of a predefined interpolation space (7 to 14), as Chrome
+  ;; serializes it, at the returned pointer; its length is
+  ;; $colorMixSpaceNameLength.
+  (func $colorMixSpaceNamePointer (param $space i32) (result i32)
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_SRGB_LINEAR)) (then (return (i32.const 0x03605dc0))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_DISPLAY_P3)) (then (return (i32.const 0x03605d80))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_DISPLAY_P3_LINEAR)) (then (return (i32.const 0x03605e00))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_A98_RGB)) (then (return (i32.const 0x03605d98))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_PROPHOTO_RGB)) (then (return (i32.const 0x03605da0))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_REC2020)) (then (return (i32.const 0x03605d90))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_XYZ_D50)) (then (return (i32.const 0x03605db0))))
+    (i32.const 0x03605db8))
+
+  (func $colorMixSpaceNameLength (param $space i32) (result i32)
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_SRGB_LINEAR)) (then (return (i32.const 11))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_DISPLAY_P3)) (then (return (i32.const 10))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_DISPLAY_P3_LINEAR)) (then (return (i32.const 17))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_PROPHOTO_RGB)) (then (return (i32.const 12))))
+    (i32.const 7))
+
+  ;; The interpolation space named at $cursor ($COLOR_MIX_SPACE_*), or -1.
+  ;; `xyz` is xyz-d65.
+  (func $colorMixSpace (param $cursor i32) (param $end i32) (result i32)
+    (local $space i32)
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x036067c8) (i32.const 4))
+      (then (return (global.get $COLOR_MIX_SPACE_SRGB))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x036067d0) (i32.const 5))
+      (then (return (global.get $COLOR_MIX_SPACE_OKLAB))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x036067d8) (i32.const 3))
+      (then (return (global.get $COLOR_MIX_SPACE_LAB))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d00) (i32.const 5))
+      (then (return (global.get $COLOR_MIX_SPACE_OKLCH))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d08) (i32.const 3))
+      (then (return (global.get $COLOR_MIX_SPACE_LCH))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d10) (i32.const 3))
+      (then (return (global.get $COLOR_MIX_SPACE_HSL))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d18) (i32.const 3))
+      (then (return (global.get $COLOR_MIX_SPACE_HWB))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605db0) (i32.const 3))
+      (then (return (global.get $COLOR_MIX_SPACE_XYZ_D65))))
+    (local.set $space (global.get $COLOR_MIX_SPACE_SRGB_LINEAR))
+    (loop $predefined
+      (if (call $colorMixKeyword (local.get $cursor) (local.get $end)
+          (call $colorMixSpaceNamePointer (local.get $space)) (call $colorMixSpaceNameLength (local.get $space)))
+        (then (return (local.get $space))))
+      (local.set $space (i32.add (local.get $space) (i32.const 1)))
+      (br_if $predefined (i32.le_u (local.get $space) (global.get $COLOR_MIX_SPACE_XYZ_D65))))
+    (i32.const -1))
+
+  ;; The hue interpolation method named at $cursor ($COLOR_MIX_HUE_*), or -1.
+  (func $colorMixHueMethod (param $cursor i32) (param $end i32) (result i32)
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d20) (i32.const 7))
+      (then (return (global.get $COLOR_MIX_HUE_SHORTER))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d28) (i32.const 6))
+      (then (return (global.get $COLOR_MIX_HUE_LONGER))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d30) (i32.const 10))
+      (then (return (global.get $COLOR_MIX_HUE_INCREASING))))
+    (if (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d40) (i32.const 10))
+      (then (return (global.get $COLOR_MIX_HUE_DECREASING))))
+    (i32.const -1))
+
+  ;; The name of any interpolation space ($COLOR_MIX_SPACE_*) in its
+  ;; canonical form (`xyz` is xyz-d65) at the returned pointer; its length
+  ;; is $colorSpaceNameLength.
+  (global $colorSpaceNameLength (mut i32) (i32.const 0))
+  (func $colorSpaceName (param $space i32) (result i32)
+    (global.set $colorSpaceNameLength (i32.const 3))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_LAB)) (then (return (i32.const 0x036067d8))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_LCH)) (then (return (i32.const 0x03605d08))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_HSL)) (then (return (i32.const 0x03605d10))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_HWB)) (then (return (i32.const 0x03605d18))))
+    (global.set $colorSpaceNameLength (i32.const 4))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_SRGB)) (then (return (i32.const 0x036067c8))))
+    (global.set $colorSpaceNameLength (i32.const 5))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_OKLAB)) (then (return (i32.const 0x036067d0))))
+    (if (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_OKLCH)) (then (return (i32.const 0x03605d00))))
+    (global.set $colorSpaceNameLength (call $colorMixSpaceNameLength (local.get $space)))
+    (call $colorMixSpaceNamePointer (local.get $space)))
+
+  ;; The optional <color-interpolation-method> of a color-mix() at $cursor
+  ;; (CSS Color 5 §3.1): `in`, a space, and for a polar space an optional
+  ;; hue interpolation method, then a comma. Publishes the space (OKLab
+  ;; when there is no method) and the hue method (shorter by default);
+  ;; returns the cursor after the comma, the cursor itself without a
+  ;; method, or 0 for an invalid method.
+  (func $colorMixMethod (param $cursor i32) (param $end i32) (result i32)
+    (local $space i32) (local $method i32) (local $byte i32)
+    (global.set $colorMixMethodSpace (global.get $COLOR_MIX_SPACE_OKLAB))
+    (global.set $colorMixMethodHue (global.get $COLOR_MIX_HUE_SHORTER))
+    (global.set $colorMixMethodHueGiven (i32.const 0))
+    (if (if (result i32) (i32.lt_u (i32.add (local.get $cursor) (i32.const 2)) (local.get $end))
+          (then
+            (i32.and
+              (call $stringsEqual (local.get $cursor) (i32.const 2) (i32.const 0x036067c0) (i32.const 2))
+              (call $selectorWhitespace (i32.load8_u (i32.add (local.get $cursor) (i32.const 2))))))
+          (else (i32.const 0)))
+      (then)
+      (else (return (local.get $cursor))))
+    (local.set $cursor (call $colorTrimStart (i32.add (local.get $cursor) (i32.const 2)) (local.get $end)))
+    (local.set $space (call $colorMixSpace (local.get $cursor) (local.get $end)))
+    (if (i32.lt_s (local.get $space) (i32.const 0)) (then (return (i32.const 0))))
+    (block $named
+      (loop $name
+        (br_if $named (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $cursor)))
+        (br_if $named (i32.or (call $selectorWhitespace (local.get $byte)) (i32.eq (local.get $byte) (i32.const 44))))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br $name)))
+    (local.set $cursor (call $colorTrimStart (local.get $cursor) (local.get $end)))
+    (global.set $colorMixMethodSpace (local.get $space))
+    (if (if (result i32) (i32.lt_u (local.get $cursor) (local.get $end))
+          (then (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 44)))
+          (else (i32.const 0)))
+      (then
+        ;; <hue-interpolation-method>: polar spaces only.
+        (if (i32.or (i32.lt_u (local.get $space) (global.get $COLOR_MIX_SPACE_OKLCH))
+            (i32.gt_u (local.get $space) (global.get $COLOR_MIX_SPACE_HWB)))
+          (then (return (i32.const 0))))
+        (local.set $method (call $colorMixHueMethod (local.get $cursor) (local.get $end)))
+        (if (i32.lt_s (local.get $method) (i32.const 0)) (then (return (i32.const 0))))
+        (block $methodNamed
+          (loop $methodName
+            (br_if $methodNamed (i32.ge_u (local.get $cursor) (local.get $end)))
+            (br_if $methodNamed (call $selectorWhitespace (i32.load8_u (local.get $cursor))))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+            (br $methodName)))
+        (local.set $cursor (call $colorTrimStart (local.get $cursor) (local.get $end)))
+        (if (i32.eqz (call $colorMixKeyword (local.get $cursor) (local.get $end) (i32.const 0x03605d50) (i32.const 3)))
+          (then (return (i32.const 0))))
+        (local.set $cursor (call $colorTrimStart (i32.add (local.get $cursor) (i32.const 3)) (local.get $end)))
+        (global.set $colorMixMethodHue (local.get $method))
+        (global.set $colorMixMethodHueGiven (i32.const 1))))
+    (if (if (result i32) (i32.ge_u (local.get $cursor) (local.get $end))
+          (then (i32.const 1))
+          (else (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 44))))
+      (then (return (i32.const 0))))
+    (i32.add (local.get $cursor) (i32.const 1)))
+
+  ;; The stops of a color-mix() from $cursor to $end ($colorMixStop each),
+  ;; as $colorMixStops records of $COLOR_MIX_STOP_SIZE bytes at the returned
+  ;; pointer: the color span at 0 and 4, whether a percentage was given at
+  ;; 8, whether it is a math function at 12, its token span at 16 and 20,
+  ;; its value at 24. 0 when a stop is invalid or the parentheses do not
+  ;; balance.
+  (global $COLOR_MIX_STOP_SIZE i32 (i32.const 32))
+  (global $colorMixStops (mut i32) (i32.const 0))
+  (func $colorMixStopList (param $cursor i32) (param $end i32) (result i32)
+    (local $index i32) (local $depth i32) (local $byte i32) (local $count i32) (local $records i32)
+    (local $stopEnd i32) (local $record i32)
+    (local.set $count (i32.const 1))
+    (local.set $index (local.get $cursor))
+    (block $scanned
+      (loop $scan
+        (br_if $scanned (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $index)))
+        (if (i32.eq (local.get $byte) (i32.const 40))
+          (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+        (if (i32.eq (local.get $byte) (i32.const 41))
+          (then
+            (if (i32.eqz (local.get $depth)) (then (return (i32.const 0))))
+            (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 44)) (i32.eqz (local.get $depth)))
+          (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $scan)))
+    (if (local.get $depth) (then (return (i32.const 0))))
+    (local.set $records (call $allocateTransient (i32.mul (local.get $count) (global.get $COLOR_MIX_STOP_SIZE))))
+    (local.set $index (i32.const 0))
+    (loop $stops
+      (local.set $stopEnd (call $colorTopLevelComma (local.get $cursor) (local.get $end)))
+      (if (i32.eqz (call $colorMixStop (local.get $cursor) (local.get $stopEnd))) (then (return (i32.const 0))))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $index) (global.get $COLOR_MIX_STOP_SIZE))))
+      (i32.store (local.get $record) (global.get $colorMixStopStart))
+      (i32.store offset=4 (local.get $record) (global.get $colorMixStopEnd))
+      (i32.store offset=8 (local.get $record) (global.get $colorMixStopHasPercentage))
+      (i32.store offset=12 (local.get $record) (global.get $colorMixStopPercentageMath))
+      (i32.store offset=16 (local.get $record) (global.get $colorMixStopPercentageStart))
+      (i32.store offset=20 (local.get $record) (global.get $colorMixStopPercentageEnd))
+      (f64.store offset=24 (local.get $record) (global.get $colorMixStopPercentage))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $stopEnd) (i32.const 1)))
+      (br_if $stops (i32.lt_u (local.get $index) (local.get $count))))
+    (global.set $colorMixStops (local.get $records))
+    (local.get $count))
+
+  ;; color-mix() (CSS Color 5 §3): an optional interpolation method, then
+  ;; one or more stops. The method names sRGB, OKLab, Lab, OKLCh, LCh, HSL,
+  ;; HWB or a predefined color() space, and a polar space may add a hue
+  ;; interpolation method; without one the mix is in OKLab. Each stop may
+  ;; carry a percentage before or after its color.
+  ;; The percentages normalize with the force normalization flag (CSS
+  ;; Values 5 §6.1); the stops mix in order, each result with the next
+  ;; stop at the share of that stop in their combined percentage, or half
+  ;; when that is zero (CSS Color 5 §3.3); the leftover percentage scales
+  ;; the final alpha. @sandom/color converts the stops into the space and
+  ;; interpolates them; the result stays in $colorOperand for nesting and
+  ;; serialization.
+  (func $colorMix (param $length i32) (result i32)
+    (local $original i32) (local $contentEnd i32) (local $cursor i32)
+    (local $space i32) (local $method i32) (local $count i32) (local $index i32)
+    (local $stops i32) (local $record i32) (local $operands i32) (local $operand i32)
+    (local $specifiedSum f64) (local $omitted i32) (local $total f64) (local $multiplier f64)
+    (local $combined f64) (local $share f64) (local $accumulated f64)
+    (if (i32.lt_u (local.get $length) (i32.const 12)) (then (return (i32.const 2))))
+    (if (i32.ne
+      (i32.load8_u (i32.add (call $INPUT) (i32.sub (local.get $length) (i32.const 1))))
+      (i32.const 41))
+      (then (return (i32.const 2))))
+    ;; Parsing a stop reuses INPUT, so retain the whole function across
+    ;; recursive color parsing.
+    (local.set $original (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $original) (call $INPUT) (local.get $length))
+    (local.set $contentEnd (i32.sub (i32.add (local.get $original) (local.get $length)) (i32.const 1)))
+    (local.set $cursor (call $colorMixMethod
+      (call $colorTrimStart (i32.add (local.get $original) (i32.const 10)) (local.get $contentEnd))
+      (local.get $contentEnd)))
+    (if (i32.eqz (local.get $cursor)) (then (return (i32.const 2))))
+    (local.set $space (global.get $colorMixMethodSpace))
+    (local.set $method (global.get $colorMixMethodHue))
+    (local.set $count (call $colorMixStopList (local.get $cursor) (local.get $contentEnd)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 2))))
+    (local.set $stops (global.get $colorMixStops))
+    (local.set $operands (call $allocateTransient (i32.mul (local.get $count) (global.get $COLOR_MIX_OPERAND_SIZE))))
+    (loop $parse
+      (local.set $record (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $COLOR_MIX_STOP_SIZE))))
+      (global.set $colorMixStopStart (i32.load (local.get $record)))
+      (global.set $colorMixStopEnd (i32.load offset=4 (local.get $record)))
+      (local.set $operand (i32.add (local.get $operands) (i32.mul (local.get $index) (global.get $COLOR_MIX_OPERAND_SIZE))))
+      (if (i32.eqz (call $colorMixStopOperand (local.get $operand))) (then (return (i32.const 2))))
+      (if (i32.eqz (call $color_mix_convert (local.get $operand) (local.get $space) (local.get $operand)))
+        (then (return (i32.const 2))))
+      (if (i32.load offset=8 (local.get $record))
+        (then (local.set $specifiedSum (f64.add (local.get $specifiedSum) (f64.load offset=24 (local.get $record)))))
+        (else (local.set $omitted (i32.add (local.get $omitted) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $parse (i32.lt_u (local.get $index) (local.get $count))))
+    ;; Normalize mix percentages: each omitted one takes an equal part of
+    ;; what the specified ones (clamped to 100%) leave; a total above 0%
+    ;; scales to 100%; below 100% it leaves the rest, which the alpha loses.
+    (local.set $specifiedSum (f64.min (local.get $specifiedSum) (f64.const 100)))
+    (local.set $index (i32.const 0))
+    (loop $complete
+      (local.set $record (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $COLOR_MIX_STOP_SIZE))))
+      (if (i32.eqz (i32.load offset=8 (local.get $record)))
+        (then
+          (f64.store offset=24 (local.get $record)
+            (f64.div (f64.sub (f64.const 100) (local.get $specifiedSum)) (f64.convert_i32_u (local.get $omitted))))))
+      (local.set $total (f64.add (local.get $total) (f64.load offset=24 (local.get $record))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $complete (i32.lt_u (local.get $index) (local.get $count))))
+    (local.set $multiplier (f64.min (f64.const 1) (f64.div (local.get $total) (f64.const 100))))
+    ;; The first stop is the accumulated mix; each next stop mixes into it.
+    (local.set $accumulated (f64.load offset=24 (local.get $stops)))
+    (local.set $index (i32.const 1))
+    (block $mixed
+      (loop $mix
+        (br_if $mixed (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $record (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $COLOR_MIX_STOP_SIZE))))
+        (local.set $share (f64.load offset=24 (local.get $record)))
+        (local.set $combined (f64.add (local.get $accumulated) (local.get $share)))
+        (if (i32.eqz
+            (call $color_mix_interpolate (local.get $operands)
+              (i32.add (local.get $operands) (i32.mul (local.get $index) (global.get $COLOR_MIX_OPERAND_SIZE)))
+              (local.get $method)
+              (if (result f64) (f64.gt (local.get $combined) (f64.const 0))
+                (then (f64.div (local.get $share) (local.get $combined)))
+                (else (f64.const 0.5)))
+              (select (local.get $multiplier) (f64.const 1)
+                (i32.eq (local.get $index) (i32.sub (local.get $count) (i32.const 1))))
+              (local.get $operands)))
+          (then (return (i32.const 2))))
+        (local.set $accumulated (local.get $combined))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $mix)))
+    ;; One stop: the color converted into the space, its alpha scaled.
+    (if (i32.and (i32.eq (local.get $count) (i32.const 1))
+        (i32.eqz (i32.and (i32.load (i32.add (local.get $operands) (global.get $COLOR_MIX_OPERAND_MISSING)))
+          (global.get $COLOR_MIX_MISSING_ALPHA))))
+      (then
+        (f64.store (i32.add (local.get $operands) (global.get $COLOR_MIX_OPERAND_ALPHA))
+          (f64.promote_f32 (f32.demote_f64
+            (f64.mul (f64.load (i32.add (local.get $operands) (global.get $COLOR_MIX_OPERAND_ALPHA))) (local.get $multiplier)))))))
+    (memory.copy (call $colorOperand) (local.get $operands) (global.get $COLOR_MIX_OPERAND_SIZE))
+    (drop (call $color_mix_to_srgb (call $colorOperand)))
+    (call $colorEmit
+      (call $load0 (call $VEC)) (call $load1 (call $VEC)) (call $load2 (call $VEC))
+      (f64.load (i32.add (call $colorOperand) (global.get $COLOR_MIX_OPERAND_ALPHA))))
+    (i32.const 0))
+
+  ;; The declared value of the valid color-mix() [$pointer, $pointer +
+  ;; $length) in $specifiedPointer (CSS Color 5 §11.1): the method unless it
+  ;; is OKLab, its hue method unless shorter; each color's own declared
+  ;; value; the percentages unless each one is known and 100% / N. A
+  ;; percentage that a math function gives keeps its simplified form, and
+  ;; makes the omitted ones unknown. An omitted percentage is (100% minus
+  ;; the specified sum, clamped to 100% as normalization clamps it) / the
+  ;; omitted count.
+  (func $colorMixSpecified (param $pointer i32) (param $length i32)
+    (local $text i32) (local $end i32) (local $cursor i32) (local $space i32) (local $count i32)
+    (local $stops i32) (local $record i32) (local $index i32) (local $math i32) (local $omitted i32)
+    (local $specifiedSum f64) (local $share f64) (local $equal i32) (local $color i32) (local $colorLength i32)
+    (local $percentage f64)
+    (local.set $text (call $colorLowercaseCopy (local.get $pointer) (local.get $length)))
+    (local.set $end (i32.sub (i32.add (local.get $text) (global.get $colorLowercaseLength)) (i32.const 1)))
+    (local.set $cursor (call $colorMixMethod
+      (call $colorTrimStart (i32.add (local.get $text) (i32.const 10)) (local.get $end)) (local.get $end)))
+    (local.set $space (global.get $colorMixMethodSpace))
+    (local.set $count (call $colorMixStopList (local.get $cursor) (local.get $end)))
+    (local.set $stops (global.get $colorMixStops))
+    (loop $sum
+      (local.set $record (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $COLOR_MIX_STOP_SIZE))))
+      (if (i32.load offset=8 (local.get $record))
+        (then
+          (local.set $math (i32.or (local.get $math) (i32.load offset=12 (local.get $record))))
+          (local.set $specifiedSum (f64.add (local.get $specifiedSum) (f64.load offset=24 (local.get $record)))))
+        (else (local.set $omitted (i32.add (local.get $omitted) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $sum (i32.lt_u (local.get $index) (local.get $count))))
+    (local.set $share
+      (f64.div (f64.sub (f64.const 100) (f64.min (local.get $specifiedSum) (f64.const 100)))
+        (f64.convert_i32_u (select (local.get $omitted) (i32.const 1) (local.get $omitted)))))
+    ;; Whether every effective percentage is 100% / N.
+    (local.set $equal (i32.eqz (local.get $math)))
+    (local.set $index (i32.const 0))
+    (loop $compare
+      (local.set $record (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $COLOR_MIX_STOP_SIZE))))
+      (local.set $percentage
+        (select (f64.load offset=24 (local.get $record)) (local.get $share) (i32.load offset=8 (local.get $record))))
+      (if (f64.ne (local.get $percentage) (f64.div (f64.const 100) (f64.convert_i32_u (local.get $count))))
+        (then (local.set $equal (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $compare (i32.lt_u (local.get $index) (local.get $count))))
+    (call $specifiedStart (i32.add (local.get $length) (i32.const 64)))
+    (call $specifiedAppend (i32.const 0x036067b0) (i32.const 10))
+    (if (i32.ne (local.get $space) (global.get $COLOR_MIX_SPACE_OKLAB))
+      (then
+        (call $specifiedAppend (i32.const 0x036044b8) (i32.const 3))
+        (call $specifiedAppend (call $colorSpaceName (local.get $space)) (global.get $colorSpaceNameLength))
+        (if (i32.and (global.get $colorMixMethodHueGiven)
+            (i32.ne (global.get $colorMixMethodHue) (global.get $COLOR_MIX_HUE_SHORTER)))
+          (then
+            (call $specifiedByte (i32.const 32))
+            (call $specifiedAppend (call $colorHueMethodName (global.get $colorMixMethodHue)) (global.get $colorSpaceNameLength))
+            (call $specifiedAppend (i32.const 0x036044c0) (i32.const 4))))
+        (call $specifiedAppend (i32.const 0x036044c8) (i32.const 2))))
+    (local.set $index (i32.const 0))
+    (loop $stops
+      (local.set $record (i32.add (local.get $stops) (i32.mul (local.get $index) (global.get $COLOR_MIX_STOP_SIZE))))
+      (if (local.get $index) (then (call $specifiedAppend (i32.const 0x036044c8) (i32.const 2))))
+      (local.set $color (call $colorNestedSpecified (i32.load (local.get $record))
+        (i32.sub (i32.load offset=4 (local.get $record)) (i32.load (local.get $record)))))
+      (local.set $colorLength (global.get $specifiedColorLength))
+      (call $specifiedAppend (local.get $color) (local.get $colorLength))
+      (if (i32.eqz (local.get $equal))
+        (then
+          (if (i32.load offset=8 (local.get $record))
+            (then
+              (call $specifiedByte (i32.const 32))
+              (if (i32.load offset=12 (local.get $record))
+                (then
+                  (local.set $color (call $mathRewriteText (i32.load offset=16 (local.get $record))
+                    (i32.sub (i32.load offset=20 (local.get $record)) (i32.load offset=16 (local.get $record)))))
+                  (call $specifiedAppend (local.get $color) (global.get $mathRewriteLength)))
+                (else
+                  (call $specifiedNumber (f64.load offset=24 (local.get $record)))
+                  (call $specifiedByte (i32.const 37)))))
+            (else
+              (if (i32.eqz (local.get $math))
+                (then
+                  (call $specifiedByte (i32.const 32))
+                  (call $specifiedNumber (local.get $share))
+                  (call $specifiedByte (i32.const 37))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $stops (i32.lt_u (local.get $index) (local.get $count))))
+    (call $specifiedByte (i32.const 41)))
+
+  ;; The name of a hue interpolation method ($COLOR_MIX_HUE_*) at the
+  ;; returned pointer; its length is $colorSpaceNameLength.
+  (func $colorHueMethodName (param $method i32) (result i32)
+    (global.set $colorSpaceNameLength (i32.const 10))
+    (if (i32.eq (local.get $method) (global.get $COLOR_MIX_HUE_INCREASING)) (then (return (i32.const 0x03605d30))))
+    (if (i32.eq (local.get $method) (global.get $COLOR_MIX_HUE_DECREASING)) (then (return (i32.const 0x03605d40))))
+    (global.set $colorSpaceNameLength (i32.const 6))
+    (if (i32.eq (local.get $method) (global.get $COLOR_MIX_HUE_LONGER)) (then (return (i32.const 0x03605d28))))
+    (global.set $colorSpaceNameLength (i32.const 7))
+    (i32.const 0x03605d20))
+
+  ;; A trimmed, lowercased transient copy of [$pointer, $pointer +
+  ;; $length); its length is $colorLowercaseLength.
+  (global $colorLowercaseLength (mut i32) (i32.const 0))
+  (func $colorLowercaseCopy (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $copy i32) (local $index i32) (local $byte i32)
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (i32.const 0) (local.get $length)))
+    (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $length)))
+    (global.set $colorLowercaseLength (i32.sub (local.get $end) (local.get $start)))
+    (local.set $copy (call $allocateTransient (i32.add (global.get $colorLowercaseLength) (i32.const 1))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (global.get $colorLowercaseLength)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (local.get $index)))))
+        (if (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 90)))
+          (then (local.set $byte (i32.add (local.get $byte) (i32.const 32)))))
+        (i32.store8 (i32.add (local.get $copy) (local.get $index)) (local.get $byte))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (local.get $copy))
+
+  ;; Appends one serialized color component: six significant digits, as
+  ;; Chrome prints color components. A component that rounds to the
+  ;; largest f32 at six digits (3.40282e+38), where a math channel's
+  ;; infinity clamps ($colorAbsoluteChannelMath), is infinite:
+  ;; calc(infinity) or calc(-infinity) (CSS Values 4 §10.13).
+  (data (i32.const 0x036e0640) "calc(infinity)calc(-infinity)")
+  (func $colorMixTextNumber (param $text i32) (param $value f64)
+    (local $pointer i32)
+    (if (f64.ge (f64.abs (local.get $value)) (f64.const 3.402815e+38))
+      (then
+        (if (f64.gt (local.get $value) (f64.const 0))
+          (then (call $colorMixTextBytes (local.get $text) (i32.const 0x036e0640) (i32.const 14)))
+          (else (call $colorMixTextBytes (local.get $text) (i32.const 0x036e064e) (i32.const 15))))
+        (return)))
+    (local.set $pointer (call $cssNumberTextColor (local.get $value)))
+    (memory.copy (i32.add (local.get $text) (global.get $colorMixTextLength)) (local.get $pointer) (global.get $cssNumberTextLength))
+    (global.set $colorMixTextLength (i32.add (global.get $colorMixTextLength) (global.get $cssNumberTextLength))))
+
+  (func $colorMixTextBytes (param $text i32) (param $pointer i32) (param $length i32)
+    (memory.copy (i32.add (local.get $text) (global.get $colorMixTextLength)) (local.get $pointer) (local.get $length))
+    (global.set $colorMixTextLength (i32.add (global.get $colorMixTextLength) (local.get $length))))
+
+  ;; The computed value of the color-mix() or relative color just parsed
+  ;; (CSS Color 5 §11.1 and §11.3): the space's own function for OKLab,
+  ;; Lab, OKLCh and LCh, color(<space> ...) for a predefined space,
+  ;; color(srgb ...) for sRGB, and for HSL and HWB unless a component or
+  ;; alpha is missing, which keeps hsl() or hwb() with the hue as a number
+  ;; and the other components as percentages; a missing component or alpha
+  ;; is `none`; alpha appears when it is not one. Components have six
+  ;; significant digits.
+  ;; Returns a transient pointer; $colorMixTextLength holds the length.
+  (func $colorMixText (result i32)
+    (local $text i32) (local $operand i32) (local $space i32) (local $mask i32) (local $index i32)
+    (local $percentages i32)
+    (local.set $text (call $allocateTransient (i32.const 128)))
+    (local.set $operand (call $allocateTransient (global.get $COLOR_MIX_OPERAND_SIZE)))
+    (memory.copy (local.get $operand) (call $colorOperand) (global.get $COLOR_MIX_OPERAND_SIZE))
+    (local.set $space (i32.load (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_SPACE))))
+    (local.set $mask (i32.load (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_MISSING))))
+    (global.set $colorMixTextLength (i32.const 0))
+    (if (i32.or (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_OKLAB))
+        (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_OKLCH)))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x036067d0) (i32.const 2))))
+    (if (i32.or (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_LAB))
+        (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_OKLAB)))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x036067d8) (i32.const 3))))
+    (if (i32.or (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_LCH))
+        (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_OKLCH)))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d08) (i32.const 3))))
+    (if (i32.and (i32.ne (local.get $mask) (i32.const 0))
+        (i32.or (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_HSL))
+          (i32.eq (local.get $space) (global.get $COLOR_MIX_SPACE_HWB))))
+      (then
+        (call $colorMixTextBytes (local.get $text) (call $colorSpaceName (local.get $space)) (i32.const 3))
+        (local.set $percentages (i32.const 1))))
+    (if (global.get $colorMixTextLength)
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d65) (i32.const 1)))
+      (else
+        (if (i32.ge_u (local.get $space) (global.get $COLOR_MIX_SPACE_SRGB_LINEAR))
+          (then
+            ;; A predefined space keeps its components and missing ones.
+            (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d60) (i32.const 6))
+            (call $colorMixTextBytes (local.get $text)
+              (call $colorMixSpaceNamePointer (local.get $space)) (call $colorMixSpaceNameLength (local.get $space)))
+            (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d70) (i32.const 1)))
+          (else
+            ;; sRGB keeps its missing components; HSL and HWB without one
+            ;; convert.
+            (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d60) (i32.const 11))
+            (if (local.get $space)
+              (then
+                (drop (call $color_mix_to_srgb (local.get $operand)))
+                (memory.copy (local.get $operand) (call $VEC) (i32.const 24))))))))
+    (loop $components
+      (if (local.get $index) (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d70) (i32.const 1))))
+      (if (i32.and (local.get $mask) (i32.shl (i32.const 1) (local.get $index)))
+        (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d58) (i32.const 4)))
+        (else
+          (if (i32.and (local.get $percentages) (i32.ne (local.get $index) (i32.const 0)))
+            (then
+              (call $colorMixTextNumber (local.get $text)
+                (f64.mul (f64.load (i32.add (local.get $operand) (i32.shl (local.get $index) (i32.const 3)))) (f64.const 100)))
+              (call $colorMixTextBytes (local.get $text) (i32.const 0x036044b0) (i32.const 1)))
+            (else
+              (call $colorMixTextNumber (local.get $text)
+                (f64.load (i32.add (local.get $operand) (i32.shl (local.get $index) (i32.const 3)))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $components (i32.lt_u (local.get $index) (i32.const 3))))
+    (if (i32.and (local.get $mask) (global.get $COLOR_MIX_MISSING_ALPHA))
+      (then
+        (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d70) (i32.const 3))
+        (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d58) (i32.const 4)))
+      (else
+        (if (f64.ne (f64.load (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_ALPHA))) (f64.const 1))
+          (then
+            (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d70) (i32.const 3))
+            (call $colorMixTextNumber (local.get $text)
+              (f64.load (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_ALPHA))))))))
+    (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d73) (i32.const 1))
+    (local.get $text))
+
+  ;; Appends the color() space name of the parser record's primaries and
+  ;; transfer, as Chrome names it: `xyz` is xyz-d65.
+  (func $colorFunctionSpaceName (param $text i32) (param $primaries i32) (param $transfer i32)
+    (local $key i32)
+    (local.set $key (i32.or (i32.shl (local.get $primaries) (i32.const 4)) (local.get $transfer)))
+    (if (i32.eq (local.get $key) (i32.const 0x00))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d66) (i32.const 4)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x01))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605dc0) (i32.const 11)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x10))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d80) (i32.const 10)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x11))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605e00) (i32.const 17)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x22))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d90) (i32.const 7)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x32))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d98) (i32.const 7)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x46))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605da0) (i32.const 12)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x51))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605db0) (i32.const 7)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x61))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605db8) (i32.const 7)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x23))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605dd0) (i32.const 10)) (return)))
+    (if (i32.eq (local.get $key) (i32.const 0x24))
+      (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605de0) (i32.const 11)) (return)))
+    (call $colorMixTextBytes (local.get $text) (i32.const 0x03605df0) (i32.const 14)))
+
+  ;; The color() just parsed, serialized as Chrome serializes it: the space
+  ;; name, the authored components as Chrome stores them (single precision,
+  ;; unclamped, percentages as fractions), `none` for a missing one, and
+  ;; alpha clamped to [0, 1] after " / " when it is not one.
+  ;; Returns a transient pointer; $colorMixTextLength holds the length.
+  (func $colorFunctionText (result i32)
+    (local $text i32) (local $mask i32) (local $index i32) (local $alpha f64)
+    (local.set $text (call $allocateTransient (i32.const 128)))
+    (global.set $colorMixTextLength (i32.const 0))
+    (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d60) (i32.const 6))
+    (call $colorFunctionSpaceName (local.get $text)
+      (i32.load (call $OUT_PRIMARIES)) (i32.load (call $OUT_TRANSFER)))
+    (local.set $mask (i32.load (call $OUT_AUTHORED_MISSING)))
+    (loop $components
+      (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d70) (i32.const 1))
+      (if (i32.and (local.get $mask) (i32.shl (i32.const 1) (local.get $index)))
+        (then (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d58) (i32.const 4)))
+        (else
+          (call $colorMixTextNumber (local.get $text)
+            (f64.promote_f32 (f32.demote_f64
+              (f64.load (i32.add (call $OUT_AUTHORED) (i32.shl (local.get $index) (i32.const 3)))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $components (i32.lt_u (local.get $index) (i32.const 3))))
+    (if (i32.load (call $OUT_ALPHA_MISSING))
+      (then
+        (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d70) (i32.const 3))
+        (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d58) (i32.const 4)))
+      (else
+        (local.set $alpha
+          (f64.promote_f32 (f32.demote_f64
+            (f64.min (f64.const 1) (f64.max (f64.const 0) (f64.load (call $OUT_ALPHA)))))))
+        (if (f64.ne (local.get $alpha) (f64.const 1))
+          (then
+            (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d70) (i32.const 3))
+            (call $colorMixTextNumber (local.get $text) (local.get $alpha))))))
+    (call $colorMixTextBytes (local.get $text) (i32.const 0x03605d73) (i32.const 1))
+    (local.get $text))
+
+  ;; Chrome's serialization of the last successful color parse when it is
+  ;; outside the legacy sRGB forms, as getComputedStyle and a canvas
+  ;; fillStyle report it: lab(), lch(), oklab() and oklch() in their own
+  ;; form with lightness and chroma clamped and hue in degrees in [0, 360),
+  ;; color() in its space, and color-mix() as its result. Returns a
+  ;; transient pointer with the length in $colorMixTextLength, or 0 for a
+  ;; legacy sRGB color, which serializes from its 8-bit components.
+  (func $colorParsedText (result i32)
+    (if (i32.eqz (global.get $colorParsedForm)) (then (return (i32.const 0))))
+    (if (result i32) (i32.eq (global.get $colorParsedForm) (i32.const 1))
+      (then (call $colorMixText))
+      (else (call $colorFunctionText))))
+
+  ;; Returns 1 with $colorParsedText in the standard output, or 0 for a
+  ;; legacy sRGB color.
+  (func (export "color_parsed_text") (result i32)
+    (local $text i32)
+    (call $beginOperation)
+    (local.set $text (call $colorParsedText))
+    (if (i32.eqz (local.get $text)) (then (return (i32.const 0))))
+    (call $setStringOutput (local.get $text) (global.get $colorMixTextLength))
+    (i32.const 1))
+
+  ;; Blink's stop of a gradient that interpolates in OKLab
+  ;; (Gradient::FillSkiaStops) for the last successful color_parse: the
+  ;; color converted to OKLab (Color::ConvertToColorSpaceForInterpolation)
+  ;; and back to encoded sRGB without gamut mapping
+  ;; (Color::ToGradientStopSkColor4f), then the color's own encoded sRGB
+  ;; (Color::ToSRGB, which Blink copies to offset 0 when the first stop
+  ;; is later), as an OKLAB_STOP record of six f64 in the standard output
+  ;; (red, green, blue at OKLAB_STOP_INTERPOLATED and OKLAB_STOP_OWN).
+  ;; Blink's canvas parser keeps a keyword, hex or rgb() color as 8-bit
+  ;; components, so such a color enters as the host's encoded $r $g $b.
+  (global $OKLAB_STOP_SIZE i32 (i32.const 48))
+  (global $OKLAB_STOP_INTERPOLATED i32 (i32.const 0))
+  (global $OKLAB_STOP_OWN i32 (i32.const 24))
+  (func (export "color_parsed_oklab_stop") (param $r f64) (param $g f64) (param $b f64) (result i32)
+    (local $operand i32) (local $output i32)
+    (call $beginOperation)
+    (local.set $operand
+      (call $allocateTransient (i32.add (global.get $COLOR_MIX_OPERAND_SIZE) (global.get $OKLAB_STOP_SIZE))))
+    (local.set $output (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_SIZE)))
+    (memory.copy (local.get $operand) (call $colorOperand) (global.get $COLOR_MIX_OPERAND_SIZE))
+    (if (i32.and (i32.eqz (global.get $colorParsedForm))
+        (i32.eq (i32.load offset=36 (local.get $operand)) (global.get $COLOR_MIX_SPACE_SRGB)))
+      (then
+        (drop (call $color_mix_operand_from_srgb (local.get $operand)
+          (local.get $r) (local.get $g) (local.get $b) (f64.const 1)))))
+    (drop (call $color_mix_to_srgb (local.get $operand)))
+    (memory.copy (i32.add (local.get $output) (global.get $OKLAB_STOP_OWN)) (call $VEC) (i32.const 24))
+    (drop (call $color_mix_convert (local.get $operand) (global.get $COLOR_MIX_SPACE_OKLAB) (local.get $operand)))
+    (drop (call $color_mix_to_srgb (local.get $operand)))
+    (memory.copy (i32.add (local.get $output) (global.get $OKLAB_STOP_INTERPOLATED)) (call $VEC) (i32.const 24))
+    (call $setStringOutput (local.get $output) (global.get $OKLAB_STOP_SIZE))
+    (i32.const 1))
+
+  ;; Whether a color text is an hsl() or hwb() with a `none`: the
+  ;; serialization of a color with a missing component (CSS Color 4
+  ;; §16.2.2), which the computed value keeps.
+  (func $colorNoneForm (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.lt_u (local.get $length) (i32.const 9)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u offset=3 (local.get $pointer)) (i32.const 40)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or
+        (call $htmlEqualInsensitive (local.get $pointer) (i32.const 3) (i32.const 0x03605d10) (i32.const 3))
+        (call $htmlEqualInsensitive (local.get $pointer) (i32.const 3) (i32.const 0x03605d18) (i32.const 3))))
+      (then (return (i32.const 0))))
+    (call $specifiedContains (local.get $pointer) (local.get $length) (i32.const 0x03605d58) (i32.const 4)))
+
+  ;; Whether a color value is a color-mix() function.
+  (func $colorIsMix (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32)
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (i32.const 0) (local.get $length)))
+    (if (result i32) (i32.ge_u (i32.sub (local.get $length) (local.get $start)) (i32.const 10))
+      (then (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.const 10) (i32.const 0x036067b0) (i32.const 10)))
+      (else (i32.const 0))))
+
+  ;; Parses the lowercase trimmed value in the kernel input buffer:
+  ;; COLOR_PARSED with the color emitted, COLOR_CURRENT for currentcolor,
+  ;; COLOR_INVALID for no color.
+  (global $COLOR_PARSED i32 (i32.const 0))
+  (global $COLOR_CURRENT i32 (i32.const 1))
+  (global $COLOR_INVALID i32 (i32.const 2))
+  (func $colorParseValue (param $length i32) (result i32)
+    (local $input i32) (local $status i32) (local $form i32)
+    (local.set $input (call $INPUT))
+    (global.set $colorParsedForm (i32.const 0))
+    (if (i32.eqz (local.get $length))
+      (then
+        (call $colorEmitSrgb (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 0))))
+    (if (call $stringsEqual (local.get $input) (local.get $length) (i32.const 0x036067a0) (i32.const 12))
+      (then (return (i32.const 1))))
+    ;; The user agent's internal accent color: the element's accent-color,
+    ;; or currentcolor while it is auto (context.watpart
+    ;; $contextAccentCompute).
+    (if (call $stringsEqual (local.get $input) (local.get $length) (i32.const 0x036f96d0) (i32.const 22))
+      (then
+        (if (i32.eqz (global.get $colorAccentSet)) (then (return (i32.const 1))))
+        (call $colorEmit (global.get $colorAccentR) (global.get $colorAccentG) (global.get $colorAccentB) (global.get $colorAccentA))
+        (return (i32.const 0))))
+    (if (call $stringsEqual (local.get $input) (local.get $length) (i32.const 0x03606790) (i32.const 11))
+      (then
+        (call $colorEmitSrgb (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 0))))
+    (if (call $colorNamed (local.get $input) (local.get $length)) (then (return (i32.const 0))))
+    (if (call $colorSystem (local.get $input) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.and (i32.ge_u (local.get $length) (i32.const 11))
+        (call $stringsEqual (local.get $input) (i32.const 11) (i32.const 0x036d9400) (i32.const 11)))
+      (then (return (call $colorLightDark (local.get $length)))))
+    (if (i32.and (i32.ge_u (local.get $length) (i32.const 15))
+        (call $stringsEqual (local.get $input) (i32.const 15) (i32.const 0x036d9480) (i32.const 15)))
+      (then (return (call $colorContrast (local.get $length)))))
+    (if (i32.and (global.get $colorSyntaxOnly)
+        (call $colorVariablePlaceholder (local.get $length)))
+      (then
+        (call $colorEmitSrgb (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 0))))
+    (if (i32.and (i32.ge_u (local.get $length) (i32.const 10))
+        (call $stringsEqual (local.get $input) (i32.const 10) (i32.const 0x036067b0) (i32.const 10)))
+      (then
+        (local.set $status (call $colorMix (local.get $length)))
+        (global.set $colorParsedForm (select (i32.const 1) (i32.const 0) (i32.eqz (local.get $status))))
+        (return (local.get $status))))
+    ;; A relative color (CSS Color 5 §4); -1 when the value is no
+    ;; relative color.
+    (local.set $status (call $colorRelative (local.get $length)))
+    (if (i32.ge_s (local.get $status) (i32.const 0))
+      (then
+        (global.set $colorParsedForm (select (i32.const 1) (i32.const 0) (i32.eqz (local.get $status))))
+        (return (local.get $status))))
+    ;; Math functions in the channels of an absolute colour.
+    (local.set $length (call $colorAbsoluteChannelMath (local.get $length)))
+    (if (i32.lt_s (local.get $length) (i32.const 0)) (then (return (i32.const 2))))
+    (if (call $parse_css_color (local.get $length)) (then (return (i32.const 2))))
+    (call $colorConvertParsed)
+    (local.set $form (i32.load (call $OUT_FORM)))
+    ;; rgb(), hsl() and hwb() with a missing component or alpha keep it as
+    ;; color(srgb ...), hsl() or hwb() (CSS Color 4 §16.2.2): they
+    ;; serialize from their operand, as lab() to oklch() do.
+    (global.set $colorParsedForm
+      (select (i32.const 2)
+        (i32.or (i32.and (i32.ge_u (local.get $form) (i32.const 5)) (i32.le_u (local.get $form) (i32.const 8)))
+          (i32.ne (i32.load (i32.add (call $colorOperand) (global.get $COLOR_MIX_OPERAND_MISSING))) (i32.const 0)))
+        (i32.eq (local.get $form) (i32.const 9))))
+    (i32.const 0))
+
+  ;; An absolute colour function (rgb() to oklch(), color()) in the kernel
+  ;; input buffer, of $length bytes, whose channels hold math functions:
+  ;; each such channel resolves as a relative colour's does
+  ;; ($colorChannelMath) and takes its place as a number, a percentage or
+  ;; an angle in degrees, an infinity as the largest finite
+  ;; single-precision value, which the parser clamps to the channel's range
+  ;; as a written value (CSS Color 4 §4 to §10, CSS Values 4 §10.9).
+  ;; Returns the length of the input, or -1 for a math function that the
+  ;; channel does not take.
+  (func $colorAbsoluteChannelMath (param $length i32) (result i32)
+    (local $text i32) (local $end i32) (local $open i32) (local $index i32) (local $kind i32)
+    (local $contentEnd i32) (local $cursor i32) (local $tokenEnd i32) (local $channel i32) (local $byte i32)
+    (local $type i32) (local $value f64) (local $output i32) (local $written i32) (local $number i32)
+    (local.set $end (i32.add (call $INPUT) (local.get $length)))
+    (local.set $open (call $INPUT))
+    (block $named (loop $name
+      (br_if $named (i32.ge_u (local.get $open) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $open)))
+      (br_if $named (i32.eqz (i32.or (call $mathIsLetter (local.get $byte)) (i32.eq (local.get $byte) (i32.const 45)))))
+      (local.set $open (i32.add (local.get $open) (i32.const 1)))
+      (br $name)))
+    (if (i32.ge_u (local.get $open) (local.get $end)) (then (return (local.get $length))))
+    (if (i32.ne (i32.load8_u (local.get $open)) (i32.const 40)) (then (return (local.get $length))))
+    (local.set $index (call $fieldMatchIndex (i32.const 0x03604400) (i32.const 11)
+      (call $INPUT) (i32.sub (local.get $open) (call $INPUT)) (i32.const 0)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (local.get $length))))
+    (local.set $kind (i32.load8_u (i32.add (i32.const 0x036044d8) (local.get $index))))
+    (if (i32.eq (local.get $kind) (i32.const 8)) (then (return (local.get $length))))
+    (if (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 41)) (then (return (local.get $length))))
+    ;; Only an argument with a parenthesis holds a math function.
+    (local.set $cursor (i32.add (local.get $open) (i32.const 1)))
+    (block $found (loop $bytes
+      (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (local.get $length))))
+      (br_if $found (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 40)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    ;; Rewrite from a copy; each literal is at most 26 bytes.
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (call $INPUT) (local.get $length))
+    (local.set $open (i32.add (local.get $text) (i32.sub (local.get $open) (call $INPUT))))
+    (local.set $end (i32.add (local.get $text) (local.get $length)))
+    (local.set $contentEnd (i32.sub (local.get $end) (i32.const 1)))
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 128))))
+    (local.set $cursor (i32.add (local.get $open) (i32.const 1)))
+    ;; color()'s space precedes the channels.
+    (if (i32.eq (local.get $kind) (i32.const 7))
+      (then (local.set $cursor (call $colorTokenEnd (call $colorTrimStart (local.get $cursor) (local.get $contentEnd)) (local.get $contentEnd)))))
+    (local.set $written (i32.sub (local.get $cursor) (local.get $text)))
+    (memory.copy (local.get $output) (local.get $text) (local.get $written))
+    (block $done (loop $tokens
+      ;; The separators as written; a slash starts the alpha.
+      (block $separated (loop $separators
+        (br_if $separated (i32.ge_u (local.get $cursor) (local.get $contentEnd)))
+        (local.set $byte (i32.load8_u (local.get $cursor)))
+        (br_if $separated (i32.eqz (i32.or (call $selectorWhitespace (local.get $byte))
+          (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 47))))))
+        (if (i32.eq (local.get $byte) (i32.const 47)) (then (local.set $channel (i32.const 3))))
+        (i32.store8 (i32.add (local.get $output) (local.get $written)) (local.get $byte))
+        (local.set $written (i32.add (local.get $written) (i32.const 1)))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br $separators)))
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $contentEnd)))
+      (local.set $tokenEnd (call $colorTokenEnd (local.get $cursor) (local.get $contentEnd)))
+      (br_if $done (i32.le_u (local.get $tokenEnd) (local.get $cursor)))
+      (block $copied
+        (if (i32.lt_u (local.get $channel) (i32.const 4))
+          (then
+            (local.set $index (local.get $cursor))
+            (loop $bytes
+              (if (i32.ge_u (local.get $index) (local.get $tokenEnd)) (then (br $copied)))
+              (if (i32.ne (i32.load8_u (local.get $index)) (i32.const 40))
+                (then (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes))))
+            ;; A math function: its value as a literal.
+            (local.set $type (call $colorChannelMath (local.get $cursor) (local.get $tokenEnd)
+              (i32.eq (local.get $channel) (call $colorRelativeHue (local.get $kind))) (i32.const 0) (i32.const 0) (i32.const 0)))
+            (if (i32.eqz (local.get $type)) (then (return (i32.const -1))))
+            (local.set $value (f64.min (f64.const 0x1.fffffep+127)
+              (f64.max (f64.const -0x1.fffffep+127) (global.get $colorChannelMathValue))))
+            (local.set $number (call $cssNumberText (local.get $value)))
+            (memory.copy (i32.add (local.get $output) (local.get $written)) (local.get $number) (global.get $cssNumberTextLength))
+            (local.set $written (i32.add (local.get $written) (global.get $cssNumberTextLength)))
+            (if (i32.eq (local.get $type) (i32.const 2))
+              (then
+                (i32.store8 (i32.add (local.get $output) (local.get $written)) (i32.const 37))
+                (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+            ;; "deg" of the angle units (field-lists.watpart).
+            (if (i32.eq (local.get $type) (i32.const 3))
+              (then
+                (memory.copy (i32.add (local.get $output) (local.get $written)) (i32.const 0x03602cc1) (i32.const 3))
+                (local.set $written (i32.add (local.get $written) (i32.const 3)))))
+            (local.set $cursor (local.get $tokenEnd)))))
+      ;; Another argument as written.
+      (memory.copy (i32.add (local.get $output) (local.get $written)) (local.get $cursor) (i32.sub (local.get $tokenEnd) (local.get $cursor)))
+      (local.set $written (i32.add (local.get $written) (i32.sub (local.get $tokenEnd) (local.get $cursor))))
+      (local.set $cursor (local.get $tokenEnd))
+      (local.set $channel (i32.add (local.get $channel) (i32.const 1)))
+      (br $tokens)))
+    (memory.copy (i32.add (local.get $output) (local.get $written)) (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)))
+    (local.set $written (i32.add (local.get $written) (i32.sub (local.get $end) (local.get $cursor))))
+    (if (i32.gt_u (local.get $written) (i32.const 2047)) (then (return (i32.const -1))))
+    (memory.copy (call $INPUT) (local.get $output) (local.get $written))
+    (local.get $written))
+
+  ;; Parse a declaration color for @supports. var() remains a syntactically
+  ;; valid placeholder, while every concrete color must be computable by this
+  ;; engine, so a true feature query cannot admit an unusable override.
+  (func $colorSupportsValue (param $pointer i32) (param $length i32) (result i32)
+    (local $prepared i32)
+    (local $status i32)
+    (call $colorEnsureInit)
+    (local.set $prepared (call $colorPrepare (local.get $pointer) (local.get $length)))
+    (if (i32.lt_s (local.get $prepared) (i32.const 0)) (then (return (i32.const 0))))
+    (global.set $colorSyntaxOnly (i32.const 1))
+    (local.set $status (call $colorParseValue (local.get $prepared)))
+    (global.set $colorSyntaxOnly (i32.const 0))
+    (i32.ne (local.get $status) (i32.const 2)))
+
+
+  ;; A host parse outside an element context: system colors and
+  ;; light-dark() resolve in the light scheme.
+  (func $colorParseExport (export "color_parse") (param $pointer i32) (param $length i32) (result i32)
+    (local $prepared i32) (local $savedScheme i32) (local $status i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $length))
+        (return (i32.const 2))))
+    (call $colorEnsureInit)
+    (local.set $prepared (call $colorPrepare (local.get $pointer) (local.get $length)))
+    (if (i32.lt_s (local.get $prepared) (i32.const 0)) (then (return (i32.const 2))))
+    (local.set $savedScheme (global.get $colorSchemeDark))
+    (global.set $colorSchemeDark (i32.const 0))
+    (local.set $status (call $colorParseValue (local.get $prepared)))
+    (global.set $colorSchemeDark (local.get $savedScheme))
+    (local.get $status))
+
+  ;; color_parse with currentcolor inside a color-mix() resolved to the
+  ;; given encoded sRGB color (straight alpha) instead of the element
+  ;; context's; the context's currentcolor is restored afterwards.
+  (func (export "color_parse_with_current") (param $pointer i32) (param $length i32)
+    (param $r f64) (param $g f64) (param $b f64) (param $a f64) (result i32)
+    (local $savedR f64) (local $savedG f64) (local $savedB f64) (local $savedA f64) (local $status i32)
+    (local.set $savedR (global.get $colorCurrentR))
+    (local.set $savedG (global.get $colorCurrentG))
+    (local.set $savedB (global.get $colorCurrentB))
+    (local.set $savedA (global.get $colorCurrentA))
+    (global.set $colorCurrentR (local.get $r))
+    (global.set $colorCurrentG (local.get $g))
+    (global.set $colorCurrentB (local.get $b))
+    (global.set $colorCurrentA (local.get $a))
+    (local.set $status (call $colorParseExport (local.get $pointer) (local.get $length)))
+    (global.set $colorCurrentR (local.get $savedR))
+    (global.set $colorCurrentG (local.get $savedG))
+    (global.set $colorCurrentB (local.get $savedB))
+    (global.set $colorCurrentA (local.get $savedA))
+    (local.get $status))
+
+  (data (i32.const 0x03606000)
+    "\09aliceblue\f0\f8\ff\0cantiquewhite\fa\eb\d7\04aqua\00\ff\ff\0aaquamarine\7f\ff\d4\05azure\f0\ff\ff"
+    "\05beige\f5\f5\dc\06bisque\ff\e4\c4\05black\00\00\00\0eblanchedalmond\ff\eb\cd\04blue\00\00\ff\0ablu"
+    "eviolet\8a+\e2\05brown\a5**\09burlywood\de\b8\87\09cadetblue_\9e\a0\0achartreuse\7f\ff\00\09chocolat"
+    "e\d2i\1e\05coral\ff\7fP\0ecornflowerblued\95\ed\08cornsilk\ff\f8\dc\07crimson\dc\14<\04cyan\00\ff\ff"
+    "\08darkblue\00\00\8b\08darkcyan\00\8b\8b\0ddarkgoldenrod\b8\86\0b\08darkgray\a9\a9\a9\09darkgreen\00"
+    "d\00\08darkgrey\a9\a9\a9\09darkkhaki\bd\b7k\0bdarkmagenta\8b\00\8b\0edarkolivegreenUk/\0adarkorange\ff"
+    "\8c\00\0adarkorchid\992\cc\07darkred\8b\00\00\0adarksalmon\e9\96z\0cdarkseagreen\8f\bc\8f\0ddarkslat"
+    "eblueH=\8b\0ddarkslategray/OO\0ddarkslategrey/OO\0ddarkturquoise\00\ce\d1\0adarkviolet\94\00\d3\08de"
+    "eppink\ff\14\93\0bdeepskyblue\00\bf\ff\07dimgrayiii\07dimgreyiii\0adodgerblue\1e\90\ff\09firebrick\b2"
+    "\22\22\0bfloralwhite\ff\fa\f0\0bforestgreen\22\8b\22\07fuchsia\ff\00\ff\09gainsboro\dc\dc\dc\0aghost"
+    "white\f8\f8\ff\04gold\ff\d7\00\09goldenrod\da\a5 \04gray\80\80\80\05green\00\80\00\0bgreenyellow\ad\ff"
+    "/\04grey\80\80\80\08honeydew\f0\ff\f0\07hotpink\ffi\b4\09indianred\cd\5c\5c\06indigoK\00\82\05ivory\ff"
+    "\ff\f0\05khaki\f0\e6\8c\08lavender\e6\e6\fa\0dlavenderblush\ff\f0\f5\09lawngreen|\fc\00\0clemonchiff"
+    "on\ff\fa\cd\09lightblue\ad\d8\e6\0alightcoral\f0\80\80\09lightcyan\e0\ff\ff\14lightgoldenrodyellow\fa"
+    "\fa\d2\09lightgray\d3\d3\d3\0alightgreen\90\ee\90\09lightgrey\d3\d3\d3\09lightpink\ff\b6\c1\0blights"
+    "almon\ff\a0z\0dlightseagreen \b2\aa\0clightskyblue\87\ce\fa\0elightslategrayw\88\99\0elightslategrey"
+    "w\88\99\0elightsteelblue\b0\c4\de\0blightyellow\ff\ff\e0\04lime\00\ff\00\09limegreen2\cd2\05linen\fa"
+    "\f0\e6\07magenta\ff\00\ff\06maroon\80\00\00\10mediumaquamarinef\cd\aa\0amediumblue\00\00\cd\0cmedium"
+    "orchid\baU\d3\0cmediumpurple\93p\db\0emediumseagreen<\b3q\0fmediumslateblue{h\ee\11mediumspringgreen"
+    "\00\fa\9a\0fmediumturquoiseH\d1\cc\0fmediumvioletred\c7\15\85\0cmidnightblue\19\19p\09mintcream\f5\ff"
+    "\fa\09mistyrose\ff\e4\e1\08moccasin\ff\e4\b5\0bnavajowhite\ff\de\ad\04navy\00\00\80\07oldlace\fd\f5\e6"
+    "\05olive\80\80\00\09olivedrabk\8e#\06orange\ff\a5\00\09orangered\ffE\00\06orchid\dap\d6\0dpalegolden"
+    "rod\ee\e8\aa\09palegreen\98\fb\98\0dpaleturquoise\af\ee\ee\0dpalevioletred\dbp\93\0apapayawhip\ff\ef"
+    "\d5\09peachpuff\ff\da\b9\04peru\cd\85?\04pink\ff\c0\cb\04plum\dd\a0\dd\0apowderblue\b0\e0\e6\06purpl"
+    "e\80\00\80\0drebeccapurplef3\99\03red\ff\00\00\09rosybrown\bc\8f\8f\09royalblueAi\e1\0bsaddlebrown\8b"
+    "E\13\06salmon\fa\80r\0asandybrown\f4\a4`\08seagreen.\8bW\08seashell\ff\f5\ee\06sienna\a0R-\06silver\c0"
+    "\c0\c0\07skyblue\87\ce\eb\09slatebluejZ\cd\09slategrayp\80\90\09slategreyp\80\90\04snow\ff\fa\fa\0bs"
+    "pringgreen\00\ff\7f\09steelblueF\82\b4\03tan\d2\b4\8c\04teal\00\80\80\07thistle\d8\bf\d8\06tomato\ff"
+    "cG\09turquoise@\e0\d0\06violet\ee\82\ee\05wheat\f5\de\b3\05white\ff\ff\ff\0awhitesmoke\f5\f5\f5\06ye"
+    "llow\ff\ff\00\0byellowgreen\9a\cd2\00")
+  (data (i32.const 0x03606790) "transparent")
+  (data (i32.const 0x036067a0) "currentcolor")
+  (data (i32.const 0x036067b0) "color-mix(")
+  (data (i32.const 0x036067c0) "in")
+  (data (i32.const 0x036067c8) "srgb")
+  (data (i32.const 0x036067d0) "oklab")
+  (data (i32.const 0x036067d8) "lab")
+  (data (i32.const 0x036067e0) "var(")
+  (data (i32.const 0x03605d00) "oklch")
+  (data (i32.const 0x03605d08) "lch")
+  (data (i32.const 0x03605d10) "hsl")
+  (data (i32.const 0x03605d18) "hwb")
+  (data (i32.const 0x03605d20) "shorter")
+  (data (i32.const 0x03605d28) "longer")
+  (data (i32.const 0x03605d30) "increasing")
+  (data (i32.const 0x03605d40) "decreasing")
+  (data (i32.const 0x03605d50) "hue")
+  (data (i32.const 0x03605d58) "none")
+  (data (i32.const 0x03605d60) "color(srgb ")
+  (data (i32.const 0x03605d70) " / )")
+  ;; color() space names (color_parsed_text); "srgb" is read from
+  ;; "color(srgb " above.
+  (data (i32.const 0x03605d80) "display-p3")
+  (data (i32.const 0x03605d90) "rec2020")
+  (data (i32.const 0x03605d98) "a98-rgb")
+  (data (i32.const 0x03605da0) "prophoto-rgb")
+  (data (i32.const 0x03605db0) "xyz-d50")
+  (data (i32.const 0x03605db8) "xyz-d65")
+  (data (i32.const 0x03605dc0) "srgb-linear")
+  (data (i32.const 0x03605dd0) "rec2100-pq")
+  (data (i32.const 0x03605de0) "rec2100-hlg")
+  (data (i32.const 0x03605df0) "rec2100-linear")
+  (data (i32.const 0x03605e00) "display-p3-linear")
+  ;; Serialization pieces of color-mix() and relative colors.
+  (data (i32.const 0x036044b0) "%")
+  (data (i32.const 0x036044b8) "in ")
+  (data (i32.const 0x036044c0) " hue")
+  (data (i32.const 0x036044c8) ", ")

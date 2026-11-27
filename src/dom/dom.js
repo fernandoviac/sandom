@@ -4,7 +4,7 @@ export { createRenderSurface } from "./render-surface.js";
 export { renderComponent } from "./render-component.js";
 export { recommendMotionCapture } from "./motion-capture-recommendation.js";
 export {
-  planAutomaticViewport,
+  fitContentViewport,
   renderInput,
   RenderPlanningError,
 } from "./render-planning.js";

@@ -6,11 +6,14 @@ import {
   writeDomBatchHeader,
 } from "./record-readers.generated.js";
 import { layoutConstant } from "../wasm/layout-table.js";
+import { domStringCodec } from "./dom-string-transport.js";
 
 export const BATCH_HANDLE_BIT = layoutConstant("DOM_BATCH_HANDLE_BIT");
 export const BATCH_NONE = layoutConstant("DOM_BATCH_NONE") >>> 0;
 
-const encoder = new TextEncoder();
+// Strings travel as the scalar operations' strings do: WTF-8, which keeps
+// a lone surrogate (dom-string-transport.js).
+const encoder = domStringCodec;
 
 // `identifiedNodes`: the handle table holds durable node identifiers
 // (node_identifier) instead of node handles, and existing() takes an
@@ -68,9 +71,32 @@ export class BatchEncoder {
     return [offset, indices.length];
   }
 
+  // An items operand (NODE_SEQUENCE): each item is a node reference word
+  // ({ node }) or a string; the 12-byte items go to the string arena first,
+  // then each string, and the operand is their offset and count.
+  items(entries) {
+    const offset = this.stringBytes;
+    const bytes = new Uint8Array(entries.length * 12);
+    const view = new DataView(bytes.buffer);
+    this.strings.push(bytes);
+    this.stringBytes += bytes.byteLength;
+    entries.forEach((entry, position) => {
+      if (typeof entry === "string") {
+        const [stringOffset, length] = this.string(entry);
+        view.setUint32(position * 12, 1, true);
+        view.setUint32(position * 12 + 4, stringOffset, true);
+        view.setUint32(position * 12 + 8, length, true);
+      } else {
+        view.setUint32(position * 12, 0, true);
+        view.setUint32(position * 12 + 4, entry.node >>> 0, true);
+      }
+    });
+    return [offset, entries.length];
+  }
+
   // Appends one record. A string operand is a JavaScript string, an
-  // index-path operand an array of indices; every other operand is the
-  // encoded u32.
+  // index-path operand an array of indices, an items operand an array of
+  // items (items()); every other operand is the encoded u32.
   operation(name, ...operands) {
     const opcode = domBatchLayout.opcodes[name];
     if (!opcode) throw new Error(`unknown batch opcode ${name}`);
@@ -81,6 +107,7 @@ export class BatchEncoder {
     opcode.operands.forEach((kind, index) => {
       if (kind === "string") this.words.push(...this.string(operands[index]));
       else if (kind === "index-path") this.words.push(...this.indexPath(operands[index]));
+      else if (kind === "items") this.words.push(...this.items(operands[index]));
       else this.words.push(operands[index] >>> 0);
     });
     this.operationCount++;

@@ -1,0 +1,540 @@
+  ;; ==========================================================================
+  ;; The transitions a style change starts
+  ;;
+  ;; animation_transition_plan reads a changed node's before-change and
+  ;; after-change records (the engine row of each publication, followed by
+  ;; its pool blocks), takes the value of each property its transition
+  ;; definitions name, and lists the transitions the change starts
+  ;; (css-transitions-1 §3): a property whose value changes, with a
+  ;; positive combined duration, between two interpolable values, of an
+  ;; element rendered before and after the change.
+  ;;
+  ;; Input (56 bytes):
+  ;;   0 u32 before-change record    4 u32 its length
+  ;;   8 u32 after-change record    12 u32 its length
+  ;;  16 f32 box width              20 f32 box height (the last layout's)
+  ;;  24 u32 flags: 1 both changes carry their CSS transform list
+  ;;  28 u32 before-change transform component count, 32 u32 pointer
+  ;;  36 u32 after-change transform component count, 40 u32 pointer
+  ;;     (components of 28 bytes: u32 kind, f32 parameters[6])
+  ;;  48 u32 definition count      52 u32 pointer to the definitions
+  ;; Definition (24 bytes): 0 u32 property, 8 f64 duration, 16 f64 delay.
+  ;;
+  ;; Result: the count of transitions, or -1 for more than 64 transitions.
+  ;; Transition (200 bytes, at animation_transition_plan_output):
+  ;;   0 u32 property                4 u32 definition index
+  ;;   8 f64 start values[6]        56 u32 start component count
+  ;;  60 u32 pointer to the start components
+  ;;  64 f64 end values[6]         112 u32 end component count
+  ;; 116 u32 pointer to the end components
+  ;; 120 u32 base tag             124 f32 base values[6]: the stack's base
+  ;;     after the change (a transform's resolved matrix)
+  ;; 148 u32 reversal value count 152 f64 reversal end[6]
+  ;; ==========================================================================
+
+  (global $transitionPlanOutput (mut i32) (i32.const 0))
+  (global $transitionPlanComponents (mut i32) (i32.const 0))
+  ;; The tag a value read from a record takes in the stack's base.
+  (global $transitionValueTag (mut i32) (i32.const 0))
+
+  (func (export "animation_transition_plan_output") (result i32)
+    (global.get $transitionPlanOutput))
+
+  ;; Where a property id's value lies in a node row (16 bytes): u32 value
+  ;; offset, u32 tag offset, u32 percentage offset (0 for none), u32 value
+  ;; kind. Traps for an id the engine does not know.
+  (global $propertyLayout (mut i32) (i32.const 0))
+  (func (export "animation_property_layout") (param $property i32) (result i32)
+    (local $offset i32)
+    (if (i32.or (i32.eqz (local.get $property)) (i32.gt_u (local.get $property) (i32.const 38)))
+      (then (unreachable)))
+    (if (i32.eqz (global.get $propertyLayout))
+      (then
+        (global.set $propertyLayout (call $hb_malloc (global.get $ANIMATION_PROPERTY_LAYOUT_SIZE)))
+        (if (i32.eqz (global.get $propertyLayout)) (then (unreachable)))))
+    (i32.store offset=$ANIMATION_PROPERTY_LAYOUT_VALUE (global.get $propertyLayout) (call $animationPropertyValueOffset (local.get $property)))
+    (local.set $offset (call $animationPropertyTagOffset (local.get $property)))
+    (i32.store offset=$ANIMATION_PROPERTY_LAYOUT_TAG (global.get $propertyLayout)
+      (select (local.get $offset) (i32.const 0) (i32.ne (local.get $offset) (i32.const -1))))
+    (local.set $offset (call $animationPropertyPercentageOffset (local.get $property)))
+    (i32.store offset=$ANIMATION_PROPERTY_LAYOUT_PERCENTAGE (global.get $propertyLayout)
+      (select (local.get $offset) (i32.const 0) (i32.ne (local.get $offset) (i32.const -1))))
+    (i32.store offset=$ANIMATION_PROPERTY_LAYOUT_KIND (global.get $propertyLayout) (call $transitionPropertyKind (local.get $property)))
+    (global.get $propertyLayout))
+
+  ;; The value kinds of an animated property (the declaration envelope's).
+  (global $ANIMATION_KIND_SCALAR i32 (i32.const 1))
+  (global $ANIMATION_KIND_LENGTH_PERCENTAGE i32 (i32.const 2))
+  (global $ANIMATION_KIND_COLOR i32 (i32.const 3))
+  (global $ANIMATION_KIND_TRANSFORM i32 (i32.const 4))
+  (global $ANIMATION_KIND_VISIBILITY i32 (i32.const 6))
+  (global $ANIMATION_KIND_SHADOW i32 (i32.const 7))
+  (global $ANIMATION_KIND_LINE_HEIGHT i32 (i32.const 8))
+  (global $ANIMATION_KIND_TRANSLATE i32 (i32.const 9))
+  (global $ANIMATION_KIND_SCALE i32 (i32.const 10))
+  ;; The value kind of a property id.
+  (func $transitionPropertyKind (param $property i32) (result i32)
+    (if (i32.le_u (local.get $property) (i32.const 11)) (then (return (global.get $ANIMATION_KIND_LENGTH_PERCENTAGE))))
+    (if (i32.or (i32.or (i32.eq (local.get $property) (i32.const 13)) (i32.eq (local.get $property) (i32.const 16)))
+          (i32.and (i32.ge_u (local.get $property) (i32.const 27)) (i32.le_u (local.get $property) (i32.const 31))))
+      (then (return (global.get $ANIMATION_KIND_COLOR))))
+    (if (i32.eq (local.get $property) (i32.const 14)) (then (return (global.get $ANIMATION_KIND_VISIBILITY))))
+    (if (i32.eq (local.get $property) (i32.const 15)) (then (return (global.get $ANIMATION_KIND_TRANSFORM))))
+    (if (i32.or (i32.eq (local.get $property) (i32.const 17)) (i32.eq (local.get $property) (i32.const 38)))
+      (then (return (global.get $ANIMATION_KIND_SHADOW))))
+    (if (i32.eq (local.get $property) (i32.const 25)) (then (return (global.get $ANIMATION_KIND_LINE_HEIGHT))))
+    (if (i32.eq (local.get $property) (i32.const 26)) (then (return (global.get $ANIMATION_KIND_TRANSLATE))))
+    (if (i32.eq (local.get $property) (i32.const 32)) (then (return (global.get $ANIMATION_KIND_SCALE))))
+    (global.get $ANIMATION_KIND_SCALAR))
+
+  ;; The count of values in a frame of $kind.
+  (func $transitionValueCount (param $kind i32) (result i32)
+    (if (i32.eq (local.get $kind) (i32.const 2)) (then (return (i32.const 3))))
+    (if (i32.eq (local.get $kind) (i32.const 3)) (then (return (i32.const 4))))
+    (if (i32.eq (local.get $kind) (i32.const 7)) (then (return (i32.const 6))))
+    (if (i32.eq (local.get $kind) (i32.const 8)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $kind) (i32.const 9)) (then (return (i32.const 4))))
+    (if (i32.eq (local.get $kind) (i32.const 10)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $kind) (i32.const 4)) (then (return (i32.const 0))))
+    (i32.const 1))
+
+  ;; The resolved matrix of a record's transform for a box of $boxW by
+  ;; $boxH (the engine's $resolveCssTransform): the box-linear translation
+  ;; applied, and the list folded around transform-origin. Leaves it in
+  ;; $animationA..F.
+  (func $transitionRecordMatrix (param $record i32) (param $boxW f32) (param $boxH f32)
+    (local $transform i32) (local $percent i32) (local $dx f32) (local $dy f32)
+    (local.set $transform (i32.add (local.get $record) (global.get $NODE_TRANSFORM)))
+    (local.set $percent (i32.add (local.get $record) (global.get $NODE_TRANSFORM_PERCENT)))
+    (global.set $animationA (f32.load (local.get $transform)))
+    (global.set $animationB (f32.load offset=4 (local.get $transform)))
+    (global.set $animationC (f32.load offset=8 (local.get $transform)))
+    (global.set $animationD (f32.load offset=12 (local.get $transform)))
+    (global.set $animationE (f32.load offset=16 (local.get $transform)))
+    (global.set $animationF (f32.load offset=20 (local.get $transform)))
+    ;; Kind 0: the record holds the resolved matrix.
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $record) (global.get $NODE_TRANSFORM_KIND)))) (then (return)))
+    (global.set $animationE (f32.add (global.get $animationE)
+      (f32.add (f32.mul (f32.load (local.get $percent)) (local.get $boxW))
+        (f32.mul (f32.load offset=4 (local.get $percent)) (local.get $boxH)))))
+    (global.set $animationF (f32.add (global.get $animationF)
+      (f32.add (f32.mul (f32.load offset=8 (local.get $percent)) (local.get $boxW))
+        (f32.mul (f32.load offset=12 (local.get $percent)) (local.get $boxH)))))
+    (local.set $dx (f32.add (f32.load (i32.add (local.get $record) (global.get $NODE_TRANSFORM_ORIGIN_X)))
+      (f32.mul (f32.sub (f32.load (i32.add (local.get $record) (global.get $NODE_TRANSFORM_ORIGIN_X_PERCENT))) (f32.const 0.5))
+        (local.get $boxW))))
+    (local.set $dy (f32.add (f32.load (i32.add (local.get $record) (global.get $NODE_TRANSFORM_ORIGIN_Y)))
+      (f32.mul (f32.sub (f32.load (i32.add (local.get $record) (global.get $NODE_TRANSFORM_ORIGIN_Y_PERCENT))) (f32.const 0.5))
+        (local.get $boxH))))
+    (global.set $animationE (f32.sub (f32.add (global.get $animationE) (local.get $dx))
+      (f32.add (f32.mul (global.get $animationA) (local.get $dx)) (f32.mul (global.get $animationC) (local.get $dy)))))
+    (global.set $animationF (f32.sub (f32.add (global.get $animationF) (local.get $dy))
+      (f32.add (f32.mul (global.get $animationB) (local.get $dx)) (f32.mul (global.get $animationD) (local.get $dy))))))
+
+  ;; The shadow block of a record (legacy pool 4), or 0 when it has none.
+  (func $transitionRecordShadowBlock (param $record i32) (param $length i32) (result i32)
+    (local $cursor i32) (local $end i32)
+    (local.set $cursor (i32.add (local.get $record) (global.get $NODE_SIZE)))
+    (local.set $end (i32.add (local.get $record) (local.get $length)))
+    (block $done (loop $blocks
+      (br_if $done (i32.gt_u (i32.add (local.get $cursor) (i32.const 8)) (local.get $end)))
+      (if (i32.eq (i32.load (local.get $cursor)) (i32.const 4))
+        (then (return (i32.add (local.get $cursor) (i32.const 8)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.const 8) (i32.load offset=4 (local.get $cursor)))))
+      (br $blocks)))
+    (i32.const 0))
+
+  ;; Writes the value of $property in the record at $record as frame
+  ;; values at $values (f64[6]) and components at $components. Result: the
+  ;; component count, or -1 for a value that does not interpolate (a sizing
+  ;; keyword, a length expression, a normal line height).
+  ;; $transitionValueTag takes the value's base tag.
+  (func $transitionRecordValue
+    (param $record i32) (param $length i32) (param $property i32) (param $boxW f32) (param $boxH f32)
+    (param $values i32) (param $components i32) (result i32)
+    (local $kind i32) (local $tag i32) (local $value f32) (local $percentage f32) (local $index i32)
+    (local $block i32) (local $count i32) (local $shadow i32) (local $component i32) (local $offset i32)
+    (local.set $kind (call $transitionPropertyKind (local.get $property)))
+    (memory.fill (local.get $values) (i32.const 0) (i32.const 48))
+    (global.set $transitionValueTag (i32.const 0))
+    (local.set $offset (call $animationPropertyValueOffset (local.get $property)))
+    (local.set $value (f32.load (i32.add (local.get $record) (local.get $offset))))
+    ;; Lengths: pixels, percentage and pixels again (the calc pair).
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (local.set $tag (i32.load8_u (i32.add (local.get $record) (call $animationPropertyTagOffset (local.get $property)))))
+        (local.set $percentage (f32.const 0))
+        ;; A box size at a size keyword or a calc-size() (CSS Sizing 4 §7.2):
+        ;; values 3 to 5 hold 1, its basis tag plus 1, and its program (-1
+        ;; for `size`, the keyword itself). The plan pairs it with the other
+        ;; endpoint ($transitionCalcSizePair).
+        (local.set $index (i32.sub (call $animationPropertyTagOffset (local.get $property)) (global.get $NODE_WIDTH_TAG)))
+        (if (i32.le_u (local.get $index) (i32.const 5))
+          (then
+            (if (i32.or
+                  (i32.eq (local.get $tag) (global.get $TAG_AUTO))
+                  (i32.or (i32.eq (local.get $tag) (global.get $TAG_MIN_CONTENT))
+                    (i32.or (i32.eq (local.get $tag) (global.get $TAG_MAX_CONTENT)) (i32.eq (local.get $tag) (global.get $TAG_FIT_CONTENT)))))
+              (then
+                ;; A stretch size, and a maximum size of none, take no
+                ;; part.
+                (if (i32.and (i32.load8_u (i32.add (local.get $record) (global.get $NODE_STRETCH_FLAGS)))
+                      (i32.shl (i32.const 1) (local.get $index)))
+                  (then (return (i32.const -1))))
+                (if (i32.and (i32.ge_u (local.get $index) (i32.const 4)) (i32.eq (local.get $tag) (global.get $TAG_AUTO)))
+                  (then (return (i32.const -1))))
+                (f64.store offset=24 (local.get $values) (f64.const 1))
+                (f64.store offset=32 (local.get $values) (f64.convert_i32_u (i32.add (local.get $tag) (i32.const 1))))
+                (f64.store offset=40 (local.get $values)
+                  (if (result f64) (i32.and (i32.load8_u (i32.add (local.get $record) (global.get $NODE_CALC_SIZE_FLAGS)))
+                        (i32.shl (i32.const 1) (local.get $index)))
+                    ;; A sampled interpolation (its progress in the value
+                    ;; field) fixes its progress ($lengthCalcSizeBake).
+                    (then (f64.promote_f32 (call $lengthCalcSizeBake
+                      (f32.load (i32.add (local.get $record) (call $animationPropertyPercentageOffset (local.get $property))))
+                      (local.get $value))))
+                    (else (f64.const -1))))
+                (global.set $transitionValueTag (local.get $tag))
+                (return (i32.const 0))))
+            ;; A calc-size() of a 100% basis changes discretely.
+            (if (i32.and (i32.load8_u (i32.add (local.get $record) (global.get $NODE_CALC_SIZE_FLAGS)))
+                  (i32.shl (i32.const 1) (local.get $index)))
+              (then (return (i32.const -1))))))
+        (if (i32.eq (local.get $tag) (global.get $TAG_PERCENT))
+          (then (local.set $percentage (f32.div (local.get $value) (f32.const 100))) (local.set $value (f32.const 0)))
+          (else
+            (if (i32.eq (local.get $tag) (global.get $TAG_CALC_PAIR))
+              (then
+                (local.set $percentage (f32.load (i32.add (local.get $record)
+                  (call $animationPropertyPercentageOffset (local.get $property)))))
+                ;; A NaN percentage marks a length expression that compares
+                ;; a percentage with another unit (src/wasm/layout.js).
+                (if (f32.ne (local.get $percentage) (local.get $percentage)) (then (return (i32.const -1)))))
+              (else (if (i32.ne (local.get $tag) (global.get $TAG_LENGTH)) (then (return (i32.const -1))))))))
+        (f64.store (local.get $values) (f64.promote_f32 (local.get $value)))
+        (f64.store offset=8 (local.get $values) (f64.promote_f32 (local.get $percentage)))
+        (f64.store offset=16 (local.get $values) (f64.promote_f32 (local.get $value)))
+        (global.set $transitionValueTag (global.get $TAG_CALC_PAIR))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        ;; A gap whose percentage is NaN holds a length expression.
+        (if (i32.eq (local.get $property) (i32.const 22))
+          (then (local.set $percentage (f32.load (i32.add (local.get $record) (global.get $NODE_GRID_ROW_GAP_PERCENTAGE))))
+            (if (f32.ne (local.get $percentage) (local.get $percentage)) (then (return (i32.const -1))))))
+        (if (i32.eq (local.get $property) (i32.const 23))
+          (then (local.set $percentage (f32.load (i32.add (local.get $record) (global.get $NODE_GRID_COLUMN_GAP_PERCENTAGE))))
+            (if (f32.ne (local.get $percentage) (local.get $percentage)) (then (return (i32.const -1))))))
+        ;; An auto margin does not interpolate with a length.
+        (if (i32.and (i32.load8_u (i32.add (local.get $record) (global.get $NODE_MARGIN_AUTO)))
+              (call $animationMarginAutoBit (local.get $property)))
+          (then (return (i32.const -1))))
+        (f64.store (local.get $values) (f64.promote_f32 (local.get $value)))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then
+        (block $done (loop $channels
+          (br_if $done (i32.ge_u (local.get $index) (i32.const 4)))
+          (f64.store (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3)))
+            (f64.promote_f32 (f32.load (i32.add (i32.add (local.get $record) (local.get $offset)) (i32.shl (local.get $index) (i32.const 2))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $channels)))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 6))
+      (then
+        (local.set $tag (i32.load8_u (i32.add (local.get $record) (global.get $NODE_VISIBILITY_HIDDEN))))
+        (f64.store (local.get $values) (f64.convert_i32_u (local.get $tag)))
+        (global.set $transitionValueTag (local.get $tag))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 8))
+      (then
+        (local.set $tag (i32.load8_u (i32.add (local.get $record) (global.get $NODE_LINE_HEIGHT_TAG))))
+        (if (i32.eq (local.get $tag) (global.get $LINE_HEIGHT_NORMAL)) (then (return (i32.const -1))))
+        (f64.store (local.get $values) (f64.promote_f32 (f32.load (i32.add (local.get $record) (global.get $NODE_LINE_HEIGHT)))))
+        (f64.store offset=8 (local.get $values) (f64.convert_i32_u (local.get $tag)))
+        (global.set $transitionValueTag (local.get $tag))
+        (return (i32.const 0))))
+    ;; The individual transforms: translate (9), scale (10) and rotate (1,
+    ;; below), identity in a record without them.
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 9)) (i32.eq (local.get $kind) (i32.const 10)))
+      (then
+        (if (i32.eqz (i32.load8_u (i32.add (local.get $record) (global.get $NODE_INDIVIDUAL_TRANSFORM))))
+          (then
+            (if (i32.eq (local.get $kind) (i32.const 10))
+              (then
+                (f64.store (local.get $values) (f64.const 1))
+                (f64.store offset=8 (local.get $values) (f64.const 1))))
+            (return (i32.const 0))))
+        (block $done (loop $numbers
+          (br_if $done (i32.ge_u (local.get $index) (call $transitionValueCount (local.get $kind))))
+          (f64.store (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3)))
+            (f64.promote_f32 (f32.load (i32.add (i32.add (local.get $record) (local.get $offset)) (i32.shl (local.get $index) (i32.const 2))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $numbers)))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then
+        (call $transitionRecordMatrix (local.get $record) (local.get $boxW) (local.get $boxH))
+        (memory.fill (local.get $components) (i32.const 0) (i32.const 28))
+        (i32.store (local.get $components) (i32.const 5))
+        (f32.store offset=4 (local.get $components) (global.get $animationA))
+        (f32.store offset=8 (local.get $components) (global.get $animationB))
+        (f32.store offset=12 (local.get $components) (global.get $animationC))
+        (f32.store offset=16 (local.get $components) (global.get $animationD))
+        (f32.store offset=20 (local.get $components) (global.get $animationE))
+        (f32.store offset=24 (local.get $components) (global.get $animationF))
+        (return (i32.const 1))))
+    ;; A shadow list: a geometry and a colour component per shadow, and the
+    ;; first shadow's numbers as the values. A box shadow paints only with
+    ;; its flag; a text shadow's span lies after the box shadows in the
+    ;; same block.
+    (if (i32.ne (i32.and (i32.load16_u (i32.add (local.get $record) (global.get $NODE_FLAGS))) (call $animationShadowFlag (local.get $property)))
+          (call $animationShadowFlag (local.get $property)))
+      (then (return (i32.const 0))))
+    (local.set $count (i32.load8_u (i32.add (local.get $record) (call $animationShadowCountField (local.get $property)))))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $count) (i32.const 8)) (then (unreachable)))
+    (local.set $block (call $transitionRecordShadowBlock (local.get $record) (local.get $length)))
+    (if (i32.eqz (local.get $block)) (then (unreachable)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $shadows
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $shadow (i32.add (i32.add (local.get $block) (i32.load (i32.add (local.get $record) (local.get $offset))))
+        (i32.mul (local.get $index) (global.get $SHADOW_ENTRY_SIZE))))
+      (local.set $component (i32.add (local.get $components) (i32.mul (local.get $index) (i32.const 56))))
+      (i32.store (local.get $component)
+        (i32.or (i32.const 0x40) (i32.load8_u (i32.add (local.get $shadow) (global.get $SHADOW_OFFSET_INSET)))))
+      (memory.copy (i32.add (local.get $component) (i32.const 4)) (local.get $shadow) (i32.const 16))
+      (i64.store offset=20 (local.get $component) (i64.const 0))
+      (i32.store offset=28 (local.get $component) (i32.const 0x41))
+      (memory.copy (i32.add (local.get $component) (i32.const 32))
+        (i32.add (local.get $shadow) (global.get $SHADOW_OFFSET_COLOR)) (i32.const 16))
+      (i64.store offset=48 (local.get $component) (i64.const 0))
+      (if (i32.eqz (local.get $index))
+        (then
+          (f64.store (local.get $values) (f64.promote_f32 (f32.load (local.get $shadow))))
+          (f64.store offset=8 (local.get $values) (f64.promote_f32 (f32.load offset=4 (local.get $shadow))))
+          (f64.store offset=16 (local.get $values) (f64.promote_f32 (f32.load offset=8 (local.get $shadow))))
+          (f64.store offset=24 (local.get $values) (f64.promote_f32 (f32.load offset=12 (local.get $shadow))))
+          (f64.store offset=32 (local.get $values)
+            (f64.promote_f32 (f32.load (i32.add (local.get $shadow) (i32.add (global.get $SHADOW_OFFSET_COLOR) (i32.const 12))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $shadows)))
+    (i32.shl (local.get $count) (i32.const 1)))
+
+  ;; Whether two frames differ: their values, or their component lists.
+  (func $transitionFramesDiffer (param $start i32) (param $end i32) (result i32)
+    (local $count i32) (local $index i32)
+    (block $values (loop $compare
+      (br_if $values (i32.ge_u (local.get $index) (i32.const 6)))
+      (if (f64.ne (f64.load (i32.add (local.get $start) (i32.shl (local.get $index) (i32.const 3))))
+            (f64.load (i32.add (local.get $end) (i32.shl (local.get $index) (i32.const 3)))))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $compare)))
+    (local.set $count (i32.load offset=48 (local.get $start)))
+    (if (i32.ne (local.get $count) (i32.load offset=48 (local.get $end))) (then (return (i32.const 1))))
+    (local.set $index (i32.const 0))
+    (block $components (loop $compare
+      (br_if $components (i32.ge_u (local.get $index) (i32.mul (local.get $count) (i32.const 28))))
+      (if (i32.ne (i32.load8_u (i32.add (i32.load offset=52 (local.get $start)) (local.get $index)))
+            (i32.load8_u (i32.add (i32.load offset=52 (local.get $end)) (local.get $index))))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $compare)))
+    (i32.const 0))
+
+  ;; Pairs two length frames, $start and $end (f64 values[6] each), when
+  ;; either holds a size keyword or a calc-size() (values 3 to 5,
+  ;; $transitionRecordValue). CSS Sizing 4 §7.2: the bases must match, or
+  ;; one side is a <length-percentage>, which takes the other's basis; a
+  ;; plain keyword pairs with a length only when $allowKeywords, the
+  ;; element's interpolate-size: allow-keywords (§7.3). Both frames then
+  ;; hold the basis and the interned program that interpolates the two
+  ;; calculations, and value 3 the progress (0 to 1). 0 when the values do
+  ;; not interpolate; 1 otherwise.
+  (func $transitionCalcSizePair (param $start i32) (param $end i32) (param $allowKeywords i32) (result i32)
+    (local $startBasis f64) (local $endBasis f64)
+    (local $keywordProgram f64) (local $lerp f64) (local $basis f64)
+    (local.set $startBasis (f64.load offset=32 (local.get $start)))
+    (local.set $endBasis (f64.load offset=32 (local.get $end)))
+    (if (i32.and (f64.eq (local.get $startBasis) (f64.const 0)) (f64.eq (local.get $endBasis) (f64.const 0)))
+      (then (return (i32.const 1))))
+    (if (i32.and (f64.ne (local.get $startBasis) (f64.const 0)) (f64.ne (local.get $endBasis) (f64.const 0)))
+      (then
+        (if (f64.ne (local.get $startBasis) (local.get $endBasis)) (then (return (i32.const 0))))
+        ;; The same basis and calculation: no change.
+        (if (f64.eq (f64.load offset=40 (local.get $start)) (f64.load offset=40 (local.get $end))) (then (return (i32.const 0)))))
+      (else
+        (local.set $keywordProgram
+          (select (f64.load offset=40 (local.get $end)) (f64.load offset=40 (local.get $start))
+            (f64.eq (local.get $startBasis) (f64.const 0))))
+        (if (i32.and (f64.eq (local.get $keywordProgram) (f64.const -1))
+              (i32.eqz (local.get $allowKeywords)))
+          (then (return (i32.const 0))))))
+    (local.set $basis (f64.max (local.get $startBasis) (local.get $endBasis)))
+    (local.set $lerp (f64.promote_f32 (call $lengthCalcSizeLerp
+      (f32.demote_f64 (select (f64.load offset=40 (local.get $start)) (f64.const 0) (f64.ne (local.get $startBasis) (f64.const 0))))
+      (f32.demote_f64 (f64.load (local.get $start))) (f32.demote_f64 (f64.load offset=8 (local.get $start)))
+      (f32.demote_f64 (select (f64.load offset=40 (local.get $end)) (f64.const 0) (f64.ne (local.get $endBasis) (f64.const 0))))
+      (f32.demote_f64 (f64.load (local.get $end))) (f32.demote_f64 (f64.load offset=8 (local.get $end))))))
+    ;; Value 2 infinite marks a keyword or calc-size() side, which its text
+    ;; names.
+    (if (f64.ne (local.get $startBasis) (f64.const 0)) (then (f64.store offset=16 (local.get $start) (f64.const inf))))
+    (if (f64.ne (local.get $endBasis) (f64.const 0)) (then (f64.store offset=16 (local.get $end) (f64.const inf))))
+    (f64.store offset=24 (local.get $start) (f64.const 0))
+    (f64.store offset=32 (local.get $start) (local.get $basis))
+    (f64.store offset=40 (local.get $start) (local.get $lerp))
+    (f64.store offset=24 (local.get $end) (f64.const 1))
+    (f64.store offset=32 (local.get $end) (local.get $basis))
+    (f64.store offset=40 (local.get $end) (local.get $lerp))
+    (i32.const 1))
+
+  (func $animationTransitionPlan (export "animation_transition_plan") (param $input i32) (result i32)
+    (local $previous i32) (local $next i32) (local $boxW f32) (local $boxH f32) (local $flags i32)
+    (local $definition i32) (local $definitionIndex i32) (local $definitionCount i32)
+    (local $property i32) (local $kind i32) (local $entry i32) (local $count i32) (local $arena i32)
+    (local $startCount i32) (local $endCount i32) (local $index i32)
+    (if (i32.eqz (global.get $transitionPlanOutput))
+      (then
+        (global.set $transitionPlanOutput (call $hb_malloc (i32.const 12800)))
+        (global.set $transitionPlanComponents (call $hb_malloc (i32.const 57344)))
+        (if (i32.or (i32.eqz (global.get $transitionPlanOutput)) (i32.eqz (global.get $transitionPlanComponents)))
+          (then (unreachable)))))
+    (local.set $previous (i32.load (local.get $input)))
+    (local.set $next (i32.load offset=8 (local.get $input)))
+    (local.set $boxW (f32.load offset=16 (local.get $input)))
+    (local.set $boxH (f32.load offset=20 (local.get $input)))
+    (local.set $flags (i32.load offset=24 (local.get $input)))
+    ;; An element that was not rendered has no before-change style, and one
+    ;; that stops being rendered has no after-change style: neither starts
+    ;; a transition. A panel that appears does so at its size.
+    (if (i32.or
+          (i32.eq (i32.load8_u (i32.add (local.get $previous) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_NONE))
+          (i32.eq (i32.load8_u (i32.add (local.get $next) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_NONE)))
+      (then (return (i32.const 0))))
+    (local.set $definitionCount (i32.load offset=48 (local.get $input)))
+    (local.set $arena (global.get $transitionPlanComponents))
+    (block $definitionsDone (loop $definitions
+      (br_if $definitionsDone (i32.ge_u (local.get $definitionIndex) (local.get $definitionCount)))
+      (local.set $definition (i32.add (i32.load offset=52 (local.get $input)) (i32.mul (local.get $definitionIndex) (i32.const 24))))
+      (local.set $definitionIndex (i32.add (local.get $definitionIndex) (i32.const 1)))
+      ;; A combined duration of 0 starts no transition.
+      (br_if $definitions (f64.le
+        (f64.add (f64.load offset=8 (local.get $definition)) (f64.max (f64.const 0) (f64.load offset=16 (local.get $definition))))
+        (f64.const 0)))
+      (local.set $property (i32.load (local.get $definition)))
+      (local.set $kind (call $transitionPropertyKind (local.get $property)))
+      (if (i32.ge_u (local.get $count) (i32.const 64)) (then (return (i32.const -1))))
+      (local.set $entry (i32.add (global.get $transitionPlanOutput) (i32.mul (local.get $count) (i32.const 200))))
+      (memory.fill (local.get $entry) (i32.const 0) (i32.const 200))
+      (i32.store (local.get $entry) (local.get $property))
+      (i32.store offset=4 (local.get $entry) (i32.sub (local.get $definitionIndex) (i32.const 1)))
+      (i32.store offset=60 (local.get $entry) (local.get $arena))
+      (i32.store offset=116 (local.get $entry) (i32.add (local.get $arena) (i32.const 448)))
+      ;; The before-change value, then the after-change one.
+      ;; The end value's base tag: 0 for a CSS transform.
+      (global.set $transitionValueTag (i32.const 0))
+      (if (i32.and (i32.eq (local.get $kind) (i32.const 4)) (i32.and (local.get $flags) (i32.const 1)))
+        (then
+          (local.set $startCount (i32.load offset=28 (local.get $input)))
+          (local.set $endCount (i32.load offset=36 (local.get $input)))
+          (if (i32.or (i32.gt_u (local.get $startCount) (i32.const 16)) (i32.gt_u (local.get $endCount) (i32.const 16)))
+            (then (unreachable)))
+          (memory.copy (local.get $arena) (i32.load offset=32 (local.get $input)) (i32.mul (local.get $startCount) (i32.const 28)))
+          (memory.copy (i32.add (local.get $arena) (i32.const 448)) (i32.load offset=40 (local.get $input))
+            (i32.mul (local.get $endCount) (i32.const 28))))
+        (else
+          (local.set $startCount (call $transitionRecordValue (local.get $previous) (i32.load offset=4 (local.get $input))
+            (local.get $property) (local.get $boxW) (local.get $boxH)
+            (i32.add (local.get $entry) (i32.const 8)) (local.get $arena)))
+          (local.set $index (global.get $transitionValueTag))
+          (local.set $endCount (call $transitionRecordValue (local.get $next) (i32.load offset=12 (local.get $input))
+            (local.get $property) (local.get $boxW) (local.get $boxH)
+            (i32.add (local.get $entry) (i32.const 64)) (i32.add (local.get $arena) (i32.const 448))))
+          ;; css-transitions-1 §3: both values interpolate. A sizing keyword,
+          ;; a length expression or a normal line height changes discretely,
+          ;; and so does a line height that changes its unit.
+          (br_if $definitions (i32.or (i32.lt_s (local.get $startCount) (i32.const 0)) (i32.lt_s (local.get $endCount) (i32.const 0))))
+          (br_if $definitions (i32.and (i32.eq (local.get $kind) (i32.const 8))
+            (i32.ne (local.get $index) (global.get $transitionValueTag))))
+          (if (i32.eq (local.get $kind) (i32.const 2))
+            (then (br_if $definitions (i32.eqz (call $transitionCalcSizePair
+              (i32.add (local.get $entry) (i32.const 8)) (i32.add (local.get $entry) (i32.const 64))
+              (i32.ne (i32.and (i32.load8_u (i32.add (local.get $next) (global.get $NODE_CALC_SIZE_FLAGS))) (i32.const 0x80)) (i32.const 0)))))))))
+      (i32.store offset=56 (local.get $entry) (local.get $startCount))
+      (i32.store offset=112 (local.get $entry) (local.get $endCount))
+      (br_if $definitions (i32.eqz (call $transitionFramesDiffer
+        (i32.add (local.get $entry) (i32.const 8)) (i32.add (local.get $entry) (i32.const 64)))))
+      ;; The base after the change and the reversal's end: the end value, or
+      ;; for a transform the resolved matrix of the after-change record.
+      (if (i32.eq (local.get $kind) (i32.const 4))
+        (then
+          (call $transitionRecordMatrix (local.get $next) (local.get $boxW) (local.get $boxH))
+          (f32.store offset=124 (local.get $entry) (global.get $animationA))
+          (f32.store offset=128 (local.get $entry) (global.get $animationB))
+          (f32.store offset=132 (local.get $entry) (global.get $animationC))
+          (f32.store offset=136 (local.get $entry) (global.get $animationD))
+          (f32.store offset=140 (local.get $entry) (global.get $animationE))
+          (f32.store offset=144 (local.get $entry) (global.get $animationF))
+          (i32.store offset=148 (local.get $entry) (i32.const 6))
+          (local.set $index (i32.const 0))
+          (block $done (loop $matrix
+            (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+            (f64.store (i32.add (i32.add (local.get $entry) (i32.const 152)) (i32.shl (local.get $index) (i32.const 3)))
+              (f64.promote_f32 (f32.load (i32.add (i32.add (local.get $entry) (i32.const 124)) (i32.shl (local.get $index) (i32.const 2))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $matrix))))
+        (else
+          (i32.store offset=120 (local.get $entry) (global.get $transitionValueTag))
+          (local.set $index (i32.const 0))
+          (block $done (loop $copy
+            (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+            (f32.store (i32.add (i32.add (local.get $entry) (i32.const 124)) (i32.shl (local.get $index) (i32.const 2)))
+              (f32.demote_f64 (f64.load (i32.add (i32.add (local.get $entry) (i32.const 64)) (i32.shl (local.get $index) (i32.const 3))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $copy)))
+          (i32.store offset=148 (local.get $entry) (call $transitionValueCount (local.get $kind)))
+          (memory.copy (i32.add (local.get $entry) (i32.const 152)) (i32.add (local.get $entry) (i32.const 64)) (i32.const 48))))
+      ;; A calc-size() interpolation's base is the after-change record's
+      ;; size: its tag, value and percentage field, and whether it is a
+      ;; calc-size() (base value 3), with every frame value for the
+      ;; reversal.
+      (if (i32.and (i32.eq (local.get $kind) (i32.const 2))
+            (f64.ne (f64.load offset=96 (local.get $entry)) (f64.const 0)))
+        (then
+          (local.set $index (i32.sub (call $animationPropertyTagOffset (local.get $property)) (global.get $NODE_WIDTH_TAG)))
+          (i32.store offset=120 (local.get $entry)
+            (i32.load8_u (i32.add (local.get $next) (call $animationPropertyTagOffset (local.get $property)))))
+          (f32.store offset=124 (local.get $entry) (f32.const 0))
+          (f32.store offset=128 (local.get $entry)
+            (f32.load (i32.add (local.get $next) (call $animationPropertyPercentageOffset (local.get $property)))))
+          (f32.store offset=132 (local.get $entry)
+            (f32.load (i32.add (local.get $next) (call $animationPropertyValueOffset (local.get $property)))))
+          (f32.store offset=136 (local.get $entry)
+            (f32.convert_i32_u (i32.ne (i32.and (i32.load8_u (i32.add (local.get $next) (global.get $NODE_CALC_SIZE_FLAGS)))
+              (i32.shl (i32.const 1) (local.get $index))) (i32.const 0))))
+          (i32.store offset=148 (local.get $entry) (i32.const 6))))
+      (local.set $arena (i32.add (local.get $arena) (i32.const 896)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $definitions)))
+    (local.get $count))
+
+  ;; Pairs one keyframe span of a box size of node $node for a CSS or
+  ;; script animation (CSS Sizing 4 §7.2): $frames holds the start's and
+  ;; the end's f64 values[6], a size keyword as 1, its tag plus 1 and -1 in
+  ;; values 3 to 5 ($transitionRecordValue's form). The node's row gives
+  ;; interpolate-size. 1 when the span interpolates (the frames then hold
+  ;; the pairing), 0 when it changes discretely.
+  (func $animationCalcSizeSpan (export "animation_calc_size_span") (param $node i32) (param $property i32) (param $frames i32) (result i32)
+    (local $index i32) (local $row i32)
+    (local.set $index (i32.sub (call $animationPropertyTagOffset (local.get $property)) (global.get $NODE_WIDTH_TAG)))
+    (if (i32.gt_u (local.get $index) (i32.const 5)) (then (return (i32.const 0))))
+    ;; A maximum size takes no auto.
+    (if (i32.and (i32.ge_u (local.get $index) (i32.const 4))
+          (i32.or (f64.eq (f64.load offset=32 (local.get $frames)) (f64.const 1))
+            (f64.eq (f64.load offset=80 (local.get $frames)) (f64.const 1))))
+      (then (return (i32.const 0))))
+    (local.set $row (i32.add (global.get $LAYOUT_BUFFER_BASE) (i32.mul (local.get $node) (global.get $NODE_SIZE))))
+    (call $transitionCalcSizePair (local.get $frames) (i32.add (local.get $frames) (i32.const 48))
+      (i32.ne (i32.and (i32.load8_u (i32.add (local.get $row) (global.get $NODE_CALC_SIZE_FLAGS))) (i32.const 0x80)) (i32.const 0))))

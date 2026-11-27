@@ -1,0 +1,882 @@
+  ;; Sandom-owned animation frame sequencing. The sibling Color and GIF parts
+  ;; provide palette indexing and byte encoding; this part owns canvas state,
+  ;; dirty bounds, timing, coalescing, and transparency transitions.
+  (global $frameSequenceState i32 (i32.const 917504))
+  (global $frameSequencePaletteConfig i32 (i32.const 917568))
+  (global $frameSequencePalette i32 (i32.const 917600))
+  (global $frameSequenceDynamicBase i32 (i32.const 918368))
+  (global $frameSequenceMaximumRectangles i32 (i32.const 4096))
+  (global $frameSequenceMaximumBytes i32 (i32.const 268435456))
+
+  (global $frameSequenceWidth (mut i32) (i32.const 0))
+  (global $frameSequenceHeight (mut i32) (i32.const 0))
+  (global $frameSequencePixels (mut i32) (i32.const 0))
+  (global $frameSequenceFrameBytes (mut i32) (i32.const 0))
+  (global $frameSequenceInput (mut i32) (i32.const 0))
+  (global $frameSequenceCurrent (mut i32) (i32.const 0))
+  (global $frameSequencePrevious (mut i32) (i32.const 0))
+  (global $frameSequenceIndices (mut i32) (i32.const 0))
+  (global $frameSequenceRectangles (mut i32) (i32.const 0))
+  (global $frameSequenceOutput (mut i32) (i32.const 0))
+  (global $frameSequenceOutputCapacity (mut i32) (i32.const 0))
+  (global $frameSequenceFrameCount (mut i32) (i32.const 0))
+  (global $frameSequenceAlphaThreshold (mut i32) (i32.const 0))
+  (global $frameSequenceDurationRemainder (mut f64) (f64.const 0))
+  (global $frameSequenceCreated (mut i32) (i32.const 0))
+  (global $frameSequenceFinished (mut i32) (i32.const 0))
+  ;; Domains: 1 frame sequence, 2 Color, 3 GIF.
+  (global $frameSequenceErrorDomain (mut i32) (i32.const 0))
+  (global $frameSequenceErrorCode (mut i32) (i32.const 0))
+  (global $frameSequenceErrorField (mut i32) (i32.const 0))
+
+  (func $frameSequenceFail (param $code i32) (param $field i32) (result i32)
+    (global.set $frameSequenceErrorDomain (i32.const 1))
+    (global.set $frameSequenceErrorCode (local.get $code))
+    (global.set $frameSequenceErrorField (local.get $field))
+    (i32.const 0))
+
+  (func $frameSequenceColorFail (result i32)
+    (global.set $frameSequenceErrorDomain (i32.const 2))
+    (global.set $frameSequenceErrorCode (call $color_error_code))
+    (global.set $frameSequenceErrorField (call $color_error_field))
+    (i32.const 0))
+
+  (func $frameSequenceGifFail (result i32)
+    (global.set $frameSequenceErrorDomain (i32.const 3))
+    (global.set $frameSequenceErrorCode
+      (call $gif_error_code_at (global.get $frameSequenceState)))
+    (global.set $frameSequenceErrorField
+      (call $gif_error_field_at (global.get $frameSequenceState)))
+    (i32.const 0))
+
+  (func $frameSequenceClearError
+    (global.set $frameSequenceErrorDomain (i32.const 0))
+    (global.set $frameSequenceErrorCode (i32.const 0))
+    (global.set $frameSequenceErrorField (i32.const 0)))
+
+  (func $frameSequenceEnsureBytes (param $end i32) (result i32)
+    (local $requiredPages i32)
+    (local $currentPages i32)
+    (if (i32.gt_u (local.get $end) (global.get $frameSequenceMaximumBytes))
+      (then (return (call $frameSequenceFail (i32.const 2) (i32.const 0)))))
+    (local.set $requiredPages
+      (i32.add
+        (i32.shr_u
+          (i32.sub (local.get $end) (i32.const 1))
+          (i32.const 16))
+        (i32.const 1)))
+    (local.set $currentPages (memory.size))
+    (if (i32.gt_u (local.get $requiredPages) (local.get $currentPages))
+      (then
+        (if
+          (i32.eq
+            (memory.grow
+              (i32.sub (local.get $requiredPages) (local.get $currentPages)))
+            (i32.const -1))
+          (then (return (call $frameSequenceFail (i32.const 2) (i32.const 0)))))))
+    (i32.const 1))
+
+  (func $frameSequenceGrowOutput (param $required i32) (result i32)
+    (local $capacity i32)
+    (local $end i64)
+    (local.set $capacity
+      (select
+        (local.get $required)
+        (i32.shl (global.get $frameSequenceOutputCapacity) (i32.const 1))
+        (i32.gt_u
+          (local.get $required)
+          (i32.shl (global.get $frameSequenceOutputCapacity) (i32.const 1)))))
+    (local.set $end
+      (i64.add
+        (i64.extend_i32_u (global.get $frameSequenceOutput))
+        (i64.extend_i32_u (local.get $capacity))))
+    (if
+      (i64.gt_u
+        (local.get $end)
+        (i64.extend_i32_u (global.get $frameSequenceMaximumBytes)))
+      (then (return (call $frameSequenceFail (i32.const 2) (i32.const 0)))))
+    (if
+      (i32.eqz
+        (call $frameSequenceEnsureBytes (i32.wrap_i64 (local.get $end))))
+      (then (return (i32.const 0))))
+    (if
+      (i32.ne
+        (call $gif_set_output_capacity_at
+          (global.get $frameSequenceState)
+          (local.get $capacity))
+        (i32.const 0))
+      (then (return (call $frameSequenceGifFail))))
+    (global.set $frameSequenceOutputCapacity (local.get $capacity))
+    (i32.const 1))
+
+  (func $frameSequenceFinite (param $value f64) (result i32)
+    (i32.and
+      (f64.eq (local.get $value) (local.get $value))
+      (f64.lt (f64.abs (local.get $value)) (f64.const inf))))
+
+  ;; Exact nonnegative Math.round behavior used by Color signal packing.
+  (func $frameSequenceRound (param $value f64) (result i32)
+    (local $floor f64)
+    (local.set $floor (f64.floor (local.get $value)))
+    (i32.add
+      (i32.trunc_f64_u (local.get $floor))
+      (f64.ge
+        (f64.sub (local.get $value) (local.get $floor))
+        (f64.const 0.5))))
+
+  (func $frameSequenceQuantize (param $value f32) (result i32)
+    (local $promoted f64)
+    (local.set $promoted (f64.promote_f32 (local.get $value)))
+    (if
+      (i32.or
+        (f64.ne (local.get $promoted) (local.get $promoted))
+        (f64.le (local.get $promoted) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (if (f64.ge (local.get $promoted) (f64.const 1))
+      (then (return (i32.const 255))))
+    (call $frameSequenceRound
+      (f64.mul (local.get $promoted) (f64.const 255))))
+
+  (func $frameSequenceCopyPixel (param $pixel i32) (param $format i32)
+    (local $source i32)
+    (local $destination i32)
+    (local $channel i32)
+    (local.set $destination
+      (i32.add
+        (global.get $frameSequenceCurrent)
+        (i32.shl (local.get $pixel) (i32.const 2))))
+    (if (i32.eqz (local.get $format))
+      (then
+        (local.set $source
+          (i32.add
+            (global.get $frameSequenceInput)
+            (i32.shl (local.get $pixel) (i32.const 2))))
+        (i32.store (local.get $destination) (i32.load (local.get $source))))
+      (else
+        (local.set $source
+          (i32.add
+            (global.get $frameSequenceInput)
+            (i32.shl (local.get $pixel) (i32.const 4))))
+        (loop $channels
+          (i32.store8
+            (i32.add (local.get $destination) (local.get $channel))
+            (call $frameSequenceQuantize
+              (f32.load
+                (i32.add
+                  (local.get $source)
+                  (i32.shl (local.get $channel) (i32.const 2))))))
+          (local.set $channel (i32.add (local.get $channel) (i32.const 1)))
+          (br_if $channels (i32.lt_u (local.get $channel) (i32.const 4)))))))
+
+  ;; Validate and normalize each f64 {x,y,width,height} record in place to
+  ;; i32 {left,top,right,bottom}. The source values remain host data only.
+  (func $frameSequenceNormalizeRectangles (param $count i32) (result i32)
+    (local $index i32)
+    (local $address i32)
+    (local $x f64) (local $y f64) (local $width f64) (local $height f64)
+    (local $rightValue f64) (local $bottomValue f64)
+    (local $left i32) (local $top i32) (local $right i32) (local $bottom i32)
+    (loop $records
+      (if (i32.ge_u (local.get $index) (local.get $count))
+        (then (return (i32.const 1))))
+      (local.set $address
+        (i32.add
+          (global.get $frameSequenceRectangles)
+          (i32.shl (local.get $index) (i32.const 5))))
+      (local.set $x (f64.load (local.get $address)))
+      (local.set $y (f64.load (i32.add (local.get $address) (i32.const 8))))
+      (local.set $width (f64.load (i32.add (local.get $address) (i32.const 16))))
+      (local.set $height (f64.load (i32.add (local.get $address) (i32.const 24))))
+      (if
+        (i32.eqz
+          (i32.and
+            (i32.and
+              (call $frameSequenceFinite (local.get $x))
+              (call $frameSequenceFinite (local.get $y)))
+            (i32.and
+              (i32.and
+                (call $frameSequenceFinite (local.get $width))
+                (call $frameSequenceFinite (local.get $height)))
+              (i32.and
+                (f64.ge (local.get $width) (f64.const 0))
+                (f64.ge (local.get $height) (f64.const 0))))))
+        (then (return (call $frameSequenceFail (i32.const 1) (i32.const 3)))))
+      (local.set $rightValue (f64.add (local.get $x) (local.get $width)))
+      (local.set $bottomValue (f64.add (local.get $y) (local.get $height)))
+      (local.set $left
+        (if (result i32) (f64.le (local.get $x) (f64.const 0))
+          (then (i32.const 0))
+          (else
+            (if (result i32)
+              (f64.ge
+                (local.get $x)
+                (f64.convert_i32_u (global.get $frameSequenceWidth)))
+              (then (global.get $frameSequenceWidth))
+              (else (i32.trunc_f64_u (f64.floor (local.get $x))))))))
+      (local.set $top
+        (if (result i32) (f64.le (local.get $y) (f64.const 0))
+          (then (i32.const 0))
+          (else
+            (if (result i32)
+              (f64.ge
+                (local.get $y)
+                (f64.convert_i32_u (global.get $frameSequenceHeight)))
+              (then (global.get $frameSequenceHeight))
+              (else (i32.trunc_f64_u (f64.floor (local.get $y))))))))
+      (local.set $right
+        (if (result i32) (f64.le (local.get $rightValue) (f64.const 0))
+          (then (i32.const 0))
+          (else
+            (if (result i32)
+              (f64.ge
+                (local.get $rightValue)
+                (f64.convert_i32_u (global.get $frameSequenceWidth)))
+              (then (global.get $frameSequenceWidth))
+              (else (i32.trunc_f64_u (f64.ceil (local.get $rightValue))))))))
+      (local.set $bottom
+        (if (result i32) (f64.le (local.get $bottomValue) (f64.const 0))
+          (then (i32.const 0))
+          (else
+            (if (result i32)
+              (f64.ge
+                (local.get $bottomValue)
+                (f64.convert_i32_u (global.get $frameSequenceHeight)))
+              (then (global.get $frameSequenceHeight))
+              (else (i32.trunc_f64_u (f64.ceil (local.get $bottomValue))))))))
+      (i32.store (local.get $address) (local.get $left))
+      (i32.store (i32.add (local.get $address) (i32.const 4)) (local.get $top))
+      (i32.store (i32.add (local.get $address) (i32.const 8)) (local.get $right))
+      (i32.store (i32.add (local.get $address) (i32.const 12)) (local.get $bottom))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records))
+    (i32.const 1))
+
+  (func $frameSequenceIndexRows
+    (param $left i32) (param $top i32)
+    (param $imageWidth i32) (param $imageHeight i32)
+    (param $partial i32) (param $threshold i32)
+    (result i32)
+    (local $x i32) (local $y i32)
+    (local $canvasPixel i32) (local $rowIndices i32)
+    (loop $rows
+      (if (i32.ge_u (local.get $y) (local.get $imageHeight))
+        (then (return (i32.const 1))))
+      (local.set $canvasPixel
+        (i32.add
+          (i32.mul
+            (i32.add (local.get $top) (local.get $y))
+            (global.get $frameSequenceWidth))
+          (local.get $left)))
+      (local.set $rowIndices
+        (i32.add
+          (global.get $frameSequenceIndices)
+          (i32.mul (local.get $y) (local.get $imageWidth))))
+      (if
+        (i32.eqz
+          (call $color_index_palette
+            (global.get $frameSequencePaletteConfig)
+            (i32.add
+              (global.get $frameSequenceCurrent)
+              (i32.shl (local.get $canvasPixel) (i32.const 2)))
+            (i32.shl (local.get $imageWidth) (i32.const 2))
+            (local.get $threshold)
+            (local.get $rowIndices)
+            (local.get $imageWidth)))
+        (then (return (call $frameSequenceColorFail))))
+      (if (local.get $partial)
+        (then
+          (local.set $x (i32.const 0))
+          (loop $mask
+            (if (i32.ge_u (local.get $x) (local.get $imageWidth))
+              (then
+                (local.set $y (i32.add (local.get $y) (i32.const 1)))
+                (br $rows)))
+            (if
+              (i32.eq
+                (i32.load
+                  (i32.add
+                    (global.get $frameSequenceCurrent)
+                    (i32.shl
+                      (i32.add (local.get $canvasPixel) (local.get $x))
+                      (i32.const 2))))
+                (i32.load
+                  (i32.add
+                    (global.get $frameSequencePrevious)
+                    (i32.shl
+                      (i32.add (local.get $canvasPixel) (local.get $x))
+                      (i32.const 2)))))
+              (then
+                (i32.store8
+                  (i32.add (local.get $rowIndices) (local.get $x))
+                  (i32.const 0))))
+            (local.set $x (i32.add (local.get $x) (i32.const 1)))
+            (br $mask))))
+      (local.set $y (i32.add (local.get $y) (i32.const 1)))
+      (br $rows))
+    (i32.const 1))
+
+  (func (export "frame_sequence_create")
+    (param $width i32) (param $height i32)
+    (param $loopCount i32) (param $alphaThreshold i32)
+    (result i32)
+    (local $pixels i64)
+    (local $cursor i64)
+    (local $end i64)
+    (call $frameSequenceClearError)
+    (if
+      (i32.or
+        (i32.or
+          (i32.le_s (local.get $width) (i32.const 0))
+          (i32.le_s (local.get $height) (i32.const 0)))
+        (i32.or
+          (i32.gt_u (local.get $width) (i32.const 65535))
+          (i32.gt_u (local.get $height) (i32.const 65535))))
+      (then (return (call $frameSequenceFail (i32.const 1) (i32.const 0)))))
+    (if
+      (i32.or
+        (i32.gt_u (local.get $loopCount) (i32.const 65535))
+        (i32.gt_u (local.get $alphaThreshold) (i32.const 255)))
+      (then (return (call $frameSequenceFail (i32.const 1) (i32.const 1)))))
+    (local.set $pixels
+      (i64.mul
+        (i64.extend_i32_u (local.get $width))
+        (i64.extend_i32_u (local.get $height))))
+    (local.set $cursor (i64.extend_i32_u (global.get $frameSequenceDynamicBase)))
+    (global.set $frameSequenceInput (i32.wrap_i64 (local.get $cursor)))
+    (local.set $cursor
+      (i64.add (local.get $cursor) (i64.shl (local.get $pixels) (i64.const 4))))
+    (local.set $cursor
+      (i64.and (i64.add (local.get $cursor) (i64.const 15)) (i64.const -16)))
+    (global.set $frameSequenceCurrent (i32.wrap_i64 (local.get $cursor)))
+    (local.set $cursor
+      (i64.add (local.get $cursor) (i64.shl (local.get $pixels) (i64.const 2))))
+    (global.set $frameSequencePrevious (i32.wrap_i64 (local.get $cursor)))
+    (local.set $cursor
+      (i64.add (local.get $cursor) (i64.shl (local.get $pixels) (i64.const 2))))
+    (global.set $frameSequenceIndices (i32.wrap_i64 (local.get $cursor)))
+    (local.set $cursor (i64.add (local.get $cursor) (local.get $pixels)))
+    (local.set $cursor
+      (i64.and (i64.add (local.get $cursor) (i64.const 15)) (i64.const -16)))
+    (global.set $frameSequenceRectangles (i32.wrap_i64 (local.get $cursor)))
+    (local.set $cursor (i64.add (local.get $cursor) (i64.const 131072)))
+    (local.set $cursor
+      (i64.and (i64.add (local.get $cursor) (i64.const 15)) (i64.const -16)))
+    (global.set $frameSequenceOutput (i32.wrap_i64 (local.get $cursor)))
+    (global.set $frameSequenceOutputCapacity (i32.const 65536))
+    (local.set $end (i64.add (local.get $cursor) (i64.const 65536)))
+    (if
+      (i64.gt_u
+        (local.get $end)
+        (i64.extend_i32_u (global.get $frameSequenceMaximumBytes)))
+      (then (return (call $frameSequenceFail (i32.const 2) (i32.const 0)))))
+    (if
+      (i32.eqz (call $frameSequenceEnsureBytes (i32.wrap_i64 (local.get $end))))
+      (then (return (i32.const 0))))
+    (global.set $frameSequenceWidth (local.get $width))
+    (global.set $frameSequenceHeight (local.get $height))
+    (global.set $frameSequencePixels (i32.wrap_i64 (local.get $pixels)))
+    (global.set $frameSequenceFrameBytes
+      (i32.shl (i32.wrap_i64 (local.get $pixels)) (i32.const 2)))
+    (memory.fill (global.get $frameSequenceState) (i32.const 0) (i32.const 64))
+    (i32.store (global.get $frameSequencePaletteConfig) (i32.const 6))
+    (i32.store
+      (i32.add (global.get $frameSequencePaletteConfig) (i32.const 4))
+      (i32.const 7))
+    (global.set $frameSequenceAlphaThreshold (local.get $alphaThreshold))
+    (i32.store
+      (i32.add (global.get $frameSequencePaletteConfig) (i32.const 8))
+      (i32.const 6))
+    (i32.store
+      (i32.add (global.get $frameSequencePaletteConfig) (i32.const 12))
+      (i32.const 0))
+    (i32.store
+      (i32.add (global.get $frameSequencePaletteConfig) (i32.const 16))
+      (i32.const 0))
+    (call $colorInit)
+    (if
+      (i32.eqz
+        (call $color_palette_uniform
+          (global.get $frameSequencePaletteConfig)
+          (global.get $frameSequencePalette)
+          (i32.const 768)))
+      (then (return (call $frameSequenceColorFail))))
+    (if
+      (i32.ne
+        (call $gif_create_at
+          (global.get $frameSequenceState)
+          (global.get $frameSequenceOutput)
+          (global.get $frameSequenceOutputCapacity)
+          (local.get $width)
+          (local.get $height)
+          (global.get $frameSequencePalette)
+          (i32.load
+            (i32.add
+              (global.get $frameSequencePaletteConfig)
+              (i32.const 16)))
+          (i32.const 0)
+          (local.get $loopCount))
+        (i32.const 0))
+      (then (return (call $frameSequenceGifFail))))
+    (global.set $frameSequenceFrameCount (i32.const 0))
+    (global.set $frameSequenceDurationRemainder (f64.const 0))
+    (global.set $frameSequenceFinished (i32.const 0))
+    (global.set $frameSequenceCreated (i32.const 1))
+    (i32.const 1))
+
+  (func (export "frame_sequence_input_address") (result i32)
+    (global.get $frameSequenceInput))
+  (func (export "frame_sequence_rectangle_address") (result i32)
+    (global.get $frameSequenceRectangles))
+  (func (export "frame_sequence_rectangle_capacity") (result i32)
+    (global.get $frameSequenceMaximumRectangles))
+  (func (export "frame_sequence_output_address") (result i32)
+    (global.get $frameSequenceOutput))
+  (func (export "frame_sequence_output_length") (result i32)
+    (if (result i32) (global.get $frameSequenceCreated)
+      (then (call $gif_output_length_at (global.get $frameSequenceState)))
+      (else (i32.const 0))))
+  (func (export "frame_sequence_error_domain") (result i32)
+    (global.get $frameSequenceErrorDomain))
+  (func (export "frame_sequence_error_code") (result i32)
+    (global.get $frameSequenceErrorCode))
+  (func (export "frame_sequence_error_field") (result i32)
+    (global.get $frameSequenceErrorField))
+
+  (func (export "frame_sequence_add_frame")
+    (param $format i32) (param $inputLength i32)
+    (param $durationMilliseconds f64) (param $rectangleCount i32)
+    (result i32)
+    (local $expectedLength i32)
+    (local $index i32) (local $address i32)
+    (local $left i32) (local $top i32) (local $right i32) (local $bottom i32)
+    (local $x i32) (local $y i32) (local $pixel i32)
+    (local $minimumX i32) (local $minimumY i32)
+    (local $maximumX i32) (local $maximumY i32)
+    (local $clearsAlpha i32) (local $changed i32)
+    (local $total f64) (local $remainder f64) (local $delay i32)
+    (local $imageWidth i32) (local $imageHeight i32) (local $partial i32)
+    (call $frameSequenceClearError)
+    (if
+      (i32.or
+        (i32.eqz (global.get $frameSequenceCreated))
+        (global.get $frameSequenceFinished))
+      (then (return (call $frameSequenceFail (i32.const 3) (i32.const 0)))))
+    (if
+      (i32.and
+        (i32.ne (local.get $format) (i32.const 0))
+        (i32.ne (local.get $format) (i32.const 1)))
+      (then (return (call $frameSequenceFail (i32.const 1) (i32.const 0)))))
+    (local.set $expectedLength
+      (select
+        (global.get $frameSequenceFrameBytes)
+        (i32.shl (global.get $frameSequenceFrameBytes) (i32.const 2))
+        (i32.eqz (local.get $format))))
+    (if (i32.ne (local.get $inputLength) (local.get $expectedLength))
+      (then (return (call $frameSequenceFail (i32.const 1) (i32.const 1)))))
+    (if
+      (i32.eqz
+        (i32.and
+          (f64.gt (local.get $durationMilliseconds) (f64.const 0))
+          (call $frameSequenceFinite (local.get $durationMilliseconds))))
+      (then (return (call $frameSequenceFail (i32.const 1) (i32.const 2)))))
+    (if
+      (i32.or
+        (i32.lt_s (local.get $rectangleCount) (i32.const -1))
+        (i32.gt_s
+          (local.get $rectangleCount)
+          (global.get $frameSequenceMaximumRectangles)))
+      (then (return (call $frameSequenceFail (i32.const 1) (i32.const 3)))))
+    (if
+      (i32.gt_s (local.get $rectangleCount) (i32.const 0))
+      (then
+        (if
+          (i32.eqz
+            (call $frameSequenceNormalizeRectangles
+              (local.get $rectangleCount)))
+          (then (return (i32.const 0))))))
+    (memory.copy
+      (global.get $frameSequenceCurrent)
+      (global.get $frameSequencePrevious)
+      (global.get $frameSequenceFrameBytes))
+    (local.set $minimumX (global.get $frameSequenceWidth))
+    (local.set $minimumY (global.get $frameSequenceHeight))
+    (local.set $maximumX (i32.const -1))
+    (local.set $maximumY (i32.const -1))
+    (if (i32.eqz (global.get $frameSequenceFrameCount))
+      (then
+        (local.set $pixel (i32.const 0))
+        (loop $firstFrame
+          (call $frameSequenceCopyPixel (local.get $pixel) (local.get $format))
+          (local.set $pixel (i32.add (local.get $pixel) (i32.const 1)))
+          (br_if $firstFrame
+            (i32.lt_u (local.get $pixel) (global.get $frameSequencePixels))))
+        (local.set $minimumX (i32.const 0))
+        (local.set $minimumY (i32.const 0))
+        (local.set $maximumX
+          (i32.sub (global.get $frameSequenceWidth) (i32.const 1)))
+        (local.set $maximumY
+          (i32.sub (global.get $frameSequenceHeight) (i32.const 1))))
+      (else
+        (if (i32.eq (local.get $rectangleCount) (i32.const -1))
+          (then
+            (local.set $rectangleCount (i32.const 1))
+            (local.set $address (global.get $frameSequenceRectangles))
+            (i32.store (local.get $address) (i32.const 0))
+            (i32.store (i32.add (local.get $address) (i32.const 4)) (i32.const 0))
+            (i32.store
+              (i32.add (local.get $address) (i32.const 8))
+              (global.get $frameSequenceWidth))
+            (i32.store
+              (i32.add (local.get $address) (i32.const 12))
+              (global.get $frameSequenceHeight))))
+        (local.set $index (i32.const 0))
+        (block $rectanglesDone
+          (loop $rectangles
+            (br_if $rectanglesDone
+              (i32.ge_u (local.get $index) (local.get $rectangleCount)))
+            (local.set $address
+              (i32.add
+                (global.get $frameSequenceRectangles)
+                (i32.shl (local.get $index) (i32.const 5))))
+            (local.set $left (i32.load (local.get $address)))
+            (local.set $top
+              (i32.load (i32.add (local.get $address) (i32.const 4))))
+            (local.set $right
+              (i32.load (i32.add (local.get $address) (i32.const 8))))
+            (local.set $bottom
+              (i32.load (i32.add (local.get $address) (i32.const 12))))
+            (local.set $y (local.get $top))
+            (block $rectangleDone
+              (loop $rows
+                (br_if $rectangleDone
+                  (i32.ge_u (local.get $y) (local.get $bottom)))
+                (local.set $x (local.get $left))
+                (loop $columns
+                  (if (i32.ge_u (local.get $x) (local.get $right))
+                    (then
+                      (local.set $y (i32.add (local.get $y) (i32.const 1)))
+                      (br $rows)))
+                  (local.set $pixel
+                    (i32.add
+                      (i32.mul
+                        (local.get $y)
+                        (global.get $frameSequenceWidth))
+                      (local.get $x)))
+                  (call $frameSequenceCopyPixel
+                    (local.get $pixel)
+                    (local.get $format))
+                  (local.set $changed
+                    (i32.ne
+                      (i32.load
+                        (i32.add
+                          (global.get $frameSequenceCurrent)
+                          (i32.shl (local.get $pixel) (i32.const 2))))
+                      (i32.load
+                        (i32.add
+                          (global.get $frameSequencePrevious)
+                          (i32.shl (local.get $pixel) (i32.const 2))))))
+                  (if (local.get $changed)
+                    (then
+                      (if (i32.lt_u (local.get $x) (local.get $minimumX))
+                        (then (local.set $minimumX (local.get $x))))
+                      (if (i32.lt_u (local.get $y) (local.get $minimumY))
+                        (then (local.set $minimumY (local.get $y))))
+                      (if (i32.gt_s (local.get $x) (local.get $maximumX))
+                        (then (local.set $maximumX (local.get $x))))
+                      (if (i32.gt_s (local.get $y) (local.get $maximumY))
+                        (then (local.set $maximumY (local.get $y))))
+                      (if
+                        (i32.and
+                          (i32.gt_u
+                            (i32.load8_u
+                              (i32.add
+                                (i32.add
+                                  (global.get $frameSequencePrevious)
+                                  (i32.shl (local.get $pixel) (i32.const 2)))
+                                (i32.const 3)))
+                            (global.get $frameSequenceAlphaThreshold))
+                          (i32.le_u
+                            (i32.load8_u
+                              (i32.add
+                                (i32.add
+                                  (global.get $frameSequenceCurrent)
+                                  (i32.shl (local.get $pixel) (i32.const 2)))
+                                (i32.const 3)))
+                            (global.get $frameSequenceAlphaThreshold)))
+                        (then (local.set $clearsAlpha (i32.const 1))))))
+                  (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                  (br $columns))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $rectangles)))))
+    (local.set $total
+      (f64.add
+        (local.get $durationMilliseconds)
+        (global.get $frameSequenceDurationRemainder)))
+    (local.set $delay
+      (if (result i32) (f64.le (local.get $total) (f64.const 0))
+        (then (i32.const 0))
+        (else
+          (if (result i32) (f64.ge (local.get $total) (f64.const 655355))
+            (then (i32.const 65536))
+            (else
+              (call $frameSequenceRound
+                (f64.div (local.get $total) (f64.const 10))))))))
+    (if (i32.eqz (local.get $delay))
+      (then (local.set $delay (i32.const 1))))
+    (local.set $remainder
+      (f64.sub
+        (local.get $total)
+        (f64.mul (f64.convert_i32_u (local.get $delay)) (f64.const 10))))
+    (if (i32.lt_s (local.get $maximumX) (local.get $minimumX))
+      (then
+        (if
+          (i32.ne
+            (call $gif_extend_previous_delay_at
+              (global.get $frameSequenceState)
+              (local.get $delay))
+            (i32.const 0))
+          (then (return (call $frameSequenceGifFail))))
+        (global.set $frameSequenceDurationRemainder (local.get $remainder))
+        (return (i32.const 1))))
+    (if (local.get $clearsAlpha)
+      (then
+        (local.set $minimumX (i32.const 0))
+        (local.set $minimumY (i32.const 0))
+        (local.set $maximumX
+          (i32.sub (global.get $frameSequenceWidth) (i32.const 1)))
+        (local.set $maximumY
+          (i32.sub (global.get $frameSequenceHeight) (i32.const 1)))))
+    (local.set $left (local.get $minimumX))
+    (local.set $top (local.get $minimumY))
+    (local.set $imageWidth
+      (i32.add
+        (i32.sub (local.get $maximumX) (local.get $left))
+        (i32.const 1)))
+    (local.set $imageHeight
+      (i32.add
+        (i32.sub (local.get $maximumY) (local.get $top))
+        (i32.const 1)))
+    (local.set $partial
+      (i32.and
+        (i32.gt_u (global.get $frameSequenceFrameCount) (i32.const 0))
+        (i32.eqz (local.get $clearsAlpha))))
+    (if
+      (i32.eqz
+        (call $frameSequenceIndexRows
+          (local.get $left)
+          (local.get $top)
+          (local.get $imageWidth)
+          (local.get $imageHeight)
+          (local.get $partial)
+          (global.get $frameSequenceAlphaThreshold)))
+      (then (return (i32.const 0))))
+    (if (local.get $clearsAlpha)
+      (then
+        (if
+          (i32.ne
+            (call $gif_rewrite_previous_disposal_at
+              (global.get $frameSequenceState)
+              (i32.const 2))
+            (i32.const 0))
+          (then (return (call $frameSequenceGifFail))))))
+    (block $written
+      (loop $write
+        (if
+          (i32.eqz
+            (call $gif_write_frame_at
+              (global.get $frameSequenceState)
+              (global.get $frameSequenceIndices)
+              (i32.mul (local.get $imageWidth) (local.get $imageHeight))
+              (local.get $left)
+              (local.get $top)
+              (local.get $imageWidth)
+              (local.get $imageHeight)
+              (local.get $delay)
+              (i32.const 1)))
+          (then (br $written)))
+        (if
+          (i32.ne
+            (call $gif_error_code_at (global.get $frameSequenceState))
+            (i32.const 6))
+          (then (return (call $frameSequenceGifFail))))
+        (if
+          (i32.eqz
+            (call $frameSequenceGrowOutput
+              (call $gif_required_length_at
+                (global.get $frameSequenceState))))
+          (then (return (i32.const 0))))
+        (br $write)))
+    (memory.copy
+      (global.get $frameSequencePrevious)
+      (global.get $frameSequenceCurrent)
+      (global.get $frameSequenceFrameBytes))
+    (global.set $frameSequenceFrameCount
+      (i32.add (global.get $frameSequenceFrameCount) (i32.const 1)))
+    (global.set $frameSequenceDurationRemainder (local.get $remainder))
+    (i32.const 1))
+
+  (func (export "frame_sequence_finish") (result i32)
+    (call $frameSequenceClearError)
+    (if
+      (i32.or
+        (i32.eqz (global.get $frameSequenceCreated))
+        (global.get $frameSequenceFinished))
+      (then (return (call $frameSequenceFail (i32.const 3) (i32.const 0)))))
+    (block $finished
+      (loop $finish
+        (if
+          (i32.eqz
+            (call $gif_finish_at (global.get $frameSequenceState)))
+          (then (br $finished)))
+        (if
+          (i32.ne
+            (call $gif_error_code_at (global.get $frameSequenceState))
+            (i32.const 6))
+          (then (return (call $frameSequenceGifFail))))
+        (if
+          (i32.eqz
+            (call $frameSequenceGrowOutput
+              (call $gif_required_length_at
+                (global.get $frameSequenceState))))
+          (then (return (i32.const 0))))
+        (br $finish)))
+    (global.set $frameSequenceFinished (i32.const 1))
+    (i32.const 1))
+
+  ;; The failure message of the last failed call: the message of its domain
+  ;; (1 frame sequence, 2 Color, otherwise GIF) and code, or "<owner> error
+  ;; <code>" for a code without one, then " (field <field>)". Messages are
+  ;; length-prefixed by code from 1; the text is written at
+  ;; $frameSequenceMessageText (page 0, which no other component uses),
+  ;; after the opening of the failed call (frame_sequence_failure_message).
+  (data (i32.const 0x0100) "\1cinvalid frame-sequence input\21WebAssembly memory limit exceeded\25invalid frame-sequence lifecycle call")
+  (data (i32.const 0x0180) "\16invalid palette levels\17invalid alpha threshold\14invalid palette span\16invalid palette record")
+  (data (i32.const 0x0200) "\16invalid GIF dimensions\13invalid GIF palette\19invalid GIF palette index\11invalid GIF frame\2aGIF frame delay exceeds 65535 centiseconds\1eGIF output buffer is too short\19GIF memory limit exceeded\1ainvalid GIF lifecycle call")
+  (data (i32.const 0x0300) "\0eframe sequence\05Color\03GIF")
+  (data (i32.const 0x0320) " error  (field ")
+  (global $frameSequenceMessageText i32 (i32.const 0x0400))
+  (func $frameSequenceWriteInteger (param $at i32) (param $value i32) (result i32)
+    (local $digits i32) (local $divisor i32) (local $magnitude i32)
+    (if (i32.lt_s (local.get $value) (i32.const 0))
+      (then (i32.store8 (local.get $at) (i32.const 45)) (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+    (local.set $magnitude (select (i32.sub (i32.const 0) (local.get $value)) (local.get $value) (i32.lt_s (local.get $value) (i32.const 0))))
+    (local.set $divisor (i32.const 1))
+    (block $sized (loop $size
+      (br_if $sized (i32.lt_u (i32.div_u (local.get $magnitude) (local.get $divisor)) (i32.const 10)))
+      (local.set $divisor (i32.mul (local.get $divisor) (i32.const 10)))
+      (br $size)))
+    (loop $digit
+      (i32.store8 (local.get $at) (i32.add (i32.const 48) (i32.div_u (local.get $magnitude) (local.get $divisor))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (local.set $magnitude (i32.rem_u (local.get $magnitude) (local.get $divisor)))
+      (local.set $divisor (i32.div_u (local.get $divisor) (i32.const 10)))
+      (br_if $digit (local.get $divisor)))
+    (local.get $at))
+  (func $frameSequenceListEntry (param $list i32) (param $index i32) (result i32)
+    (block $found (loop $skip
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $list (i32.add (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $skip)))
+    (local.get $list))
+  (func (export "frame_sequence_error_text") (result i32) (global.get $frameSequenceMessageText))
+  ;; Writes the failure message of the last failed call at $at; returns
+  ;; the end of the text.
+  (func $frameSequenceComposeError (param $at i32) (result i32)
+    (local $domain i32) (local $code i32) (local $list i32) (local $count i32) (local $entry i32) (local $owner i32)
+    (local.set $domain (global.get $frameSequenceErrorDomain))
+    (local.set $code (global.get $frameSequenceErrorCode))
+    (if (i32.eq (local.get $domain) (i32.const 1))
+      (then (local.set $list (i32.const 0x0100)) (local.set $count (i32.const 3)) (local.set $owner (i32.const 0)))
+      (else (if (i32.eq (local.get $domain) (i32.const 2))
+        (then (local.set $list (i32.const 0x0180)) (local.set $count (i32.const 4)) (local.set $owner (i32.const 1))
+          (local.set $code (i32.sub (local.get $code) (i32.const 16))))
+        (else (local.set $list (i32.const 0x0200)) (local.set $count (i32.const 8)) (local.set $owner (i32.const 2))))))
+    (if (i32.and (i32.ge_s (local.get $code) (i32.const 1)) (i32.le_s (local.get $code) (local.get $count)))
+      (then
+        (local.set $entry (call $frameSequenceListEntry (local.get $list) (i32.sub (local.get $code) (i32.const 1))))
+        (memory.copy (local.get $at) (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry)))
+        (local.set $at (i32.add (local.get $at) (i32.load8_u (local.get $entry)))))
+      (else
+        (local.set $entry (call $frameSequenceListEntry (i32.const 0x0300) (local.get $owner)))
+        (memory.copy (local.get $at) (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry)))
+        (local.set $at (i32.add (local.get $at) (i32.load8_u (local.get $entry))))
+        (memory.copy (local.get $at) (i32.const 0x0320) (i32.const 7))
+        (local.set $at (call $frameSequenceWriteInteger (i32.add (local.get $at) (i32.const 7)) (global.get $frameSequenceErrorCode)))))
+    (memory.copy (local.get $at) (i32.const 0x0327) (i32.const 8))
+    (local.set $at (call $frameSequenceWriteInteger (i32.add (local.get $at) (i32.const 8)) (global.get $frameSequenceErrorField)))
+    (i32.store8 (local.get $at) (i32.const 41))
+    (i32.add (local.get $at) (i32.const 1)))
+
+  ;; Option names, the failure context of each call (FRAME_SEQUENCE_CONTEXT_*:
+  ;; create, add a frame, finish) and the binding's argument rules.
+  (data (i32.const 0x0800) "\05width\06height\09loopCount\0ealphaThreshold")
+  (data (i32.const 0x0840) "\1cCannot create GIF recorder: \19Cannot encode GIF frame: \1cCannot finish GIF recorder: ")
+  (global $FRAME_SEQUENCE_CONTEXT_CREATE i32 (i32.const 0))
+  (global $FRAME_SEQUENCE_CONTEXT_ADD_FRAME i32 (i32.const 1))
+  (global $FRAME_SEQUENCE_CONTEXT_FINISH i32 (i32.const 2))
+  (data (i32.const 0x08a0) "\19 must be an integer from \09 through \1cpixels must contain exactly \0d RGBA samples")
+  (data (i32.const 0x0900) "candidateRectangles exceeds the WebAssembly capacity")
+
+  (func $frameSequenceAppendEntry (param $at i32) (param $list i32) (param $index i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $frameSequenceListEntry (local.get $list) (local.get $index)))
+    (memory.copy (local.get $at) (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry)))
+    (i32.add (local.get $at) (i32.load8_u (local.get $entry))))
+
+  ;; The failure message of the last failed call, after the context's
+  ;; opening; returns its length at frame_sequence_error_text.
+  (func (export "frame_sequence_failure_message") (param $context i32) (result i32)
+    (i32.sub
+      (call $frameSequenceComposeError
+        (call $frameSequenceAppendEntry (global.get $frameSequenceMessageText) (i32.const 0x0840) (local.get $context)))
+      (global.get $frameSequenceMessageText)))
+
+  (func $frameSequenceIntegerIn (param $value f64) (param $minimum f64) (param $maximum f64) (result i32)
+    (i32.and (f64.eq (f64.trunc (local.get $value)) (local.get $value))
+      (i32.and (f64.ge (local.get $value) (local.get $minimum)) (f64.le (local.get $value) (local.get $maximum)))))
+
+  ;; "<option> must be an integer from <minimum> through <maximum>".
+  (func $frameSequenceOptionFail (param $option i32) (param $minimum i32) (param $maximum i32) (result i32)
+    (local $at i32)
+    (local.set $at (call $frameSequenceAppendEntry (global.get $frameSequenceMessageText) (i32.const 0x0800) (local.get $option)))
+    (local.set $at (call $frameSequenceAppendEntry (local.get $at) (i32.const 0x08a0) (i32.const 0)))
+    (local.set $at (call $frameSequenceWriteInteger (local.get $at) (local.get $minimum)))
+    (local.set $at (call $frameSequenceAppendEntry (local.get $at) (i32.const 0x08a0) (i32.const 1)))
+    (local.set $at (call $frameSequenceWriteInteger (local.get $at) (local.get $maximum)))
+    (i32.sub (local.get $at) (global.get $frameSequenceMessageText)))
+
+  ;; Checks the recorder options (NaN for a value that is not a number):
+  ;; width and height from 1 through 65535, loop count from 0 through
+  ;; 65535, alpha threshold from 0 through 255. Returns 0, or the length of
+  ;; the RangeError message at frame_sequence_error_text.
+  (func (export "frame_sequence_option_check") (param $width f64) (param $height f64) (param $loopCount f64) (param $alphaThreshold f64) (result i32)
+    (if (i32.eqz (call $frameSequenceIntegerIn (local.get $width) (f64.const 1) (f64.const 65535)))
+      (then (return (call $frameSequenceOptionFail (i32.const 0) (i32.const 1) (i32.const 65535)))))
+    (if (i32.eqz (call $frameSequenceIntegerIn (local.get $height) (f64.const 1) (f64.const 65535)))
+      (then (return (call $frameSequenceOptionFail (i32.const 1) (i32.const 1) (i32.const 65535)))))
+    (if (i32.eqz (call $frameSequenceIntegerIn (local.get $loopCount) (f64.const 0) (f64.const 65535)))
+      (then (return (call $frameSequenceOptionFail (i32.const 2) (i32.const 0) (i32.const 65535)))))
+    (if (i32.eqz (call $frameSequenceIntegerIn (local.get $alphaThreshold) (f64.const 0) (f64.const 255)))
+      (then (return (call $frameSequenceOptionFail (i32.const 3) (i32.const 0) (i32.const 255)))))
+    (i32.const 0))
+
+  ;; Checks a frame's sample byte length for its format (0 eight-bit RGBA,
+  ;; 1 f32 RGBA). Returns 0, or the length of the RangeError message.
+  (func (export "frame_sequence_samples_check") (param $format i32) (param $byteLength i32) (result i32)
+    (local $at i32)
+    (if (i32.eq (local.get $byteLength)
+          (select (global.get $frameSequenceFrameBytes) (i32.shl (global.get $frameSequenceFrameBytes) (i32.const 2))
+            (i32.eqz (local.get $format))))
+      (then (return (i32.const 0))))
+    (local.set $at (call $frameSequenceAppendEntry (global.get $frameSequenceMessageText) (i32.const 0x08a0) (i32.const 2)))
+    (local.set $at (call $frameSequenceWriteInteger (local.get $at) (global.get $frameSequenceFrameBytes)))
+    (local.set $at (call $frameSequenceAppendEntry (local.get $at) (i32.const 0x08a0) (i32.const 3)))
+    (i32.sub (local.get $at) (global.get $frameSequenceMessageText)))
+
+  ;; Checks a candidate rectangle count against the capacity. Returns 0, or
+  ;; the length of the RangeError message.
+  (func (export "frame_sequence_rectangle_count_check") (param $count i32) (result i32)
+    (if (i32.le_u (local.get $count) (global.get $frameSequenceMaximumRectangles)) (then (return (i32.const 0))))
+    (memory.copy (global.get $frameSequenceMessageText) (i32.const 0x0900) (i32.const 52))
+    (i32.const 52))

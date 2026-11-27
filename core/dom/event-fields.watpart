@@ -1,0 +1,389 @@
+  ;; The init members of an event whose host keeps no Event object of its
+  ;; own (the `dom` swarm module of sandom-mothership-capability): the core keeps
+  ;; them in the event record of event-state.watpart, after its flags and
+  ;; phase. A JavaScript host builds its Event objects from the same
+  ;; notifications itself (src/dom/input-controller.js eventFor,
+  ;; src/dom/input-activation.js activationEvent).
+  ;;
+  ;; Event record payload: flags@40 and phase@44 (event-state.watpart), the
+  ;; present fields@48 (i64, bit n: field n), the values@56 (f64 per field:
+  ;; a number, 1 or 0 for a boolean, a node handle, a TOGGLE_STATE_* code, or
+  ;; the address of a string's bytes), the string lengths@360 (i32 per
+  ;; field; -1 for null) and the strings that the record owns@512 (i64, bit
+  ;; n: the event frees field n's bytes).
+  ;;
+  ;; Fields (EVENT_FIELD_*): 0 shiftKey, 1 altKey, 2 ctrlKey, 3 metaKey, 4
+  ;; button, 5 buttons, 6 clientX, 7 clientY, 8 pointerId, 9 pressure, 10
+  ;; tiltX, 11 tiltY, 12 twist, 13 width, 14 height, 15 tangentialPressure,
+  ;; 16 pointerType, 17 isPrimary, 18 relatedTarget, 19 deltaX, 20 deltaY,
+  ;; 21 deltaMode, 22 key, 23 code, 24 location, 25 repeat, 26 data, 27
+  ;; inputType, 28 isComposing, 29 detail, 30 oldState, 31 newState, 32
+  ;; source, 33 submitter, 34 elapsedTime, 35 animationName, 36
+  ;; propertyName, 37 pseudoElement.
+  (global $EVENT_FIELDS_BYTES i32 (i32.const 480))
+  (global $EVENT_FIELD_COUNT i32 (i32.const 38))
+  ;; The kinds of a field's value (event_state_field).
+  (global $EVENT_FIELD_ABSENT i32 (i32.const 0))
+  (global $EVENT_FIELD_NUMBER i32 (i32.const 1))
+  (global $EVENT_FIELD_STRING i32 (i32.const 2))
+  (global $EVENT_FIELD_NULL i32 (i32.const 3))
+  (global $EVENT_FIELD_BOOLEAN i32 (i32.const 4))
+  (global $EVENT_FIELD_NODE i32 (i32.const 5))
+  (global $EVENT_FIELD_TOGGLE_STATE i32 (i32.const 6))
+
+  ;; The kind of field $index's value when it is present.
+  (func $eventFieldKind (param $index i32) (result i32)
+    (local $bit i64)
+    (local.set $bit (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $index))))
+    ;; Booleans: 0 to 3, 17, 25, 28; strings: 16, 22, 23, 26, 27; nodes:
+    ;; 18, 32, 33; toggle states: 30, 31.
+    (if (i64.ne (i64.and (local.get $bit) (i64.const 0x1202000f)) (i64.const 0)) (then (return (global.get $EVENT_FIELD_BOOLEAN))))
+    (if (i64.ne (i64.and (local.get $bit) (i64.const 0x380cc10000)) (i64.const 0)) (then (return (global.get $EVENT_FIELD_STRING))))
+    (if (i64.ne (i64.and (local.get $bit) (i64.const 0x300040000)) (i64.const 0)) (then (return (global.get $EVENT_FIELD_NODE))))
+    (if (i64.ne (i64.and (local.get $bit) (i64.const 0xc0000000)) (i64.const 0)) (then (return (global.get $EVENT_FIELD_TOGGLE_STATE))))
+    (global.get $EVENT_FIELD_NUMBER))
+
+  (func $eventFieldPresent (param $e i32) (param $index i32)
+    (i64.store offset=48 (local.get $e)
+      (i64.or (i64.load offset=48 (local.get $e)) (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $index))))))
+
+  (func $eventFieldNumberSet (param $e i32) (param $index i32) (param $value f64)
+    (call $eventFieldPresent (local.get $e) (local.get $index))
+    (f64.store offset=56 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 3))) (local.get $value)))
+
+  (func $eventFieldBooleanSet (param $e i32) (param $index i32) (param $value i32)
+    (call $eventFieldNumberSet (local.get $e) (local.get $index) (f64.convert_i32_u (i32.ne (local.get $value) (i32.const 0)))))
+
+  (func $eventFieldNodeSet (param $e i32) (param $index i32) (param $node i64)
+    (call $eventFieldNumberSet (local.get $e) (local.get $index) (f64.convert_i64_u (local.get $node))))
+
+  ;; Field $index is a copy of the bytes [$pointer, +$length), or null for
+  ;; $length -1.
+  (func $eventFieldTextSet (param $e i32) (param $index i32) (param $pointer i32) (param $length i32)
+    (local $copy i32)
+    (call $eventFieldRelease (local.get $e) (local.get $index))
+    (call $eventFieldPresent (local.get $e) (local.get $index))
+    (i32.store offset=360 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 2))) (local.get $length))
+    (if (i32.le_s (local.get $length) (i32.const 0)) (then (return)))
+    (local.set $copy (call $allocate (local.get $length)))
+    (memory.copy (local.get $copy) (local.get $pointer) (local.get $length))
+    (f64.store offset=56 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 3))) (f64.convert_i32_u (local.get $copy)))
+    (i64.store offset=512 (local.get $e)
+      (i64.or (i64.load offset=512 (local.get $e)) (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $index))))))
+
+  ;; Field $index is name $code of the scene name list at $list ($count
+  ;; names), or "" for a code without a name.
+  (func $eventFieldNameSet (param $e i32) (param $index i32) (param $list i32) (param $count i32) (param $code i32)
+    (if (call $sceneListName (local.get $list) (local.get $count) (local.get $code))
+      (then (call $eventFieldTextSet (local.get $e) (local.get $index) (global.get $outputPointer) (global.get $outputLength)))
+      (else (call $eventFieldTextSet (local.get $e) (local.get $index) (i32.const 0) (i32.const 0)))))
+
+  ;; Frees the bytes of field $index when the event owns them.
+  (func $eventFieldRelease (param $e i32) (param $index i32)
+    (local $bit i64)
+    (local.set $bit (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $index))))
+    (if (i64.eqz (i64.and (i64.load offset=512 (local.get $e)) (local.get $bit))) (then (return)))
+    (call $free (i32.trunc_f64_u (f64.load offset=56 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 3))))))
+    (i64.store offset=512 (local.get $e) (i64.and (i64.load offset=512 (local.get $e)) (i64.xor (local.get $bit) (i64.const -1)))))
+
+  ;; Frees every string of event record $e (event_state_release).
+  (func $eventFieldsRelease (param $e i32)
+    (local $index i32)
+    (block $done (loop $fields
+      (br_if $done (i32.ge_u (local.get $index) (global.get $EVENT_FIELD_COUNT)))
+      (call $eventFieldRelease (local.get $e) (local.get $index))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fields))))
+
+  ;; The kind of field $index of event $h (EVENT_FIELD_*), 0 when the event
+  ;; has no such field. event_state_field_text gives a string's bytes.
+  (func (export "event_state_field") (param $h i64) (param $index i32) (result i32)
+    (local $e i32) (local $kind i32)
+    (call $beginOperation)
+    (local.set $e (call $eventStateRequire (local.get $h)))
+    (if (i32.eqz (local.get $e)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $index) (global.get $EVENT_FIELD_COUNT)) (then (return (global.get $EVENT_FIELD_ABSENT))))
+    (if (i64.eqz (i64.and (i64.load offset=48 (local.get $e)) (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $index)))))
+      (then (return (global.get $EVENT_FIELD_ABSENT))))
+    (local.set $kind (call $eventFieldKind (local.get $index)))
+    (if (i32.and (i32.eq (local.get $kind) (global.get $EVENT_FIELD_STRING))
+          (i32.lt_s (i32.load offset=360 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 2)))) (i32.const 0)))
+      (then (return (global.get $EVENT_FIELD_NULL))))
+    (local.get $kind))
+
+  ;; The bytes of string field $index of event $h as the standard output
+  ;; (1), or 0 when the field is not a string.
+  (func (export "event_state_field_text") (param $h i64) (param $index i32) (result i32)
+    (local $e i32) (local $length i32)
+    (call $beginOperation)
+    (local.set $e (call $eventStateRequire (local.get $h)))
+    (if (i32.eqz (local.get $e)) (then (return (i32.const 0))))
+    (if (i32.or (i32.ge_u (local.get $index) (global.get $EVENT_FIELD_COUNT))
+          (i32.ne (call $eventFieldKind (local.get $index)) (global.get $EVENT_FIELD_STRING)))
+      (then (return (i32.const 0))))
+    (local.set $length (i32.load offset=360 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 2)))))
+    (if (i32.le_s (local.get $length) (i32.const 0))
+      (then (call $setStringOutput (local.get $e) (i32.const 0)) (return (i32.const 1))))
+    (call $setStringOutput (i32.trunc_f64_u (f64.load offset=56 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.get $length))
+    (i32.const 1))
+
+  ;; The value of field $index of event $h that is not a string: a number,
+  ;; 1 or 0 for a boolean, a node handle, or a TOGGLE_STATE_* code.
+  (func (export "event_state_field_number") (param $h i64) (param $index i32) (result f64)
+    (local $e i32)
+    (call $beginOperation)
+    (local.set $e (call $eventStateRequire (local.get $h)))
+    (if (i32.or (i32.eqz (local.get $e)) (i32.ge_u (local.get $index) (global.get $EVENT_FIELD_COUNT)))
+      (then (return (f64.const 0))))
+    (f64.load offset=56 (i32.add (local.get $e) (i32.shl (local.get $index) (i32.const 3)))))
+
+  ;; The fields of the event of run $run's current notification (the one
+  ;; that input_run_next published), as eventFor and activationEvent give
+  ;; them: an input batch event takes the fields that input_event_fields
+  ;; names from its record; an activation event its related target, click
+  ;; count, submitter or toggle states.
+  (func (export "event_state_input_fields") (param $h i64) (param $run i64) (result i32)
+    (local $e i32) (local $entry i32) (local $notification i32) (local $source i32) (local $code i32) (local $aux i32)
+    (local $fields i32) (local $batch i32) (local $record i32) (local $flags i32) (local $pointer i32)
+    (call $beginOperation)
+    (local.set $e (call $eventStateRequire (local.get $h)))
+    (if (i32.eqz (local.get $e)) (then (return (i32.const 0))))
+    (local.set $entry (call $inputRunRequire (local.get $run)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ge_u (i32.load offset=84 (local.get $entry)) (i32.load offset=80 (local.get $entry)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $notification (i32.add (i32.load offset=76 (local.get $entry)) (i32.mul (i32.load offset=84 (local.get $entry)) (i32.const 88))))
+    (local.set $source (i32.load offset=$INPUT_NOTIFICATION_SOURCE (local.get $notification)))
+    (local.set $code (i32.load offset=$INPUT_NOTIFICATION_CODE (local.get $notification)))
+    (local.set $aux (i32.load offset=$INPUT_NOTIFICATION_AUX (local.get $notification)))
+    (if (i32.eq (local.get $source) (global.get $INPUT_SOURCE_ACTIVATION))
+      (then
+        ;; blur, focusout, focus and focusin: relatedTarget; click: detail;
+        ;; submit: submitter; beforetoggle: oldState, newState and source.
+        (if (i32.and (i32.ge_u (local.get $code) (global.get $INPUT_EVENT_BLUR)) (i32.le_u (local.get $code) (global.get $INPUT_EVENT_FOCUSIN)))
+          (then (call $eventFieldNodeSet (local.get $e) (i32.const 18) (i64.load offset=$INPUT_NOTIFICATION_RELATED (local.get $notification)))))
+        (if (i32.eq (local.get $code) (global.get $INPUT_EVENT_CLICK))
+          (then (call $eventFieldNumberSet (local.get $e) (i32.const 29) (f64.load offset=$INPUT_NOTIFICATION_A (local.get $notification)))))
+        (if (i32.eq (local.get $code) (global.get $INPUT_EVENT_SUBMIT))
+          (then (call $eventFieldNodeSet (local.get $e) (i32.const 33) (i64.load offset=$INPUT_NOTIFICATION_RELATED (local.get $notification)))))
+        (if (i32.eq (local.get $code) (global.get $INPUT_EVENT_BEFORETOGGLE))
+          (then
+            (call $eventFieldNumberSet (local.get $e) (i32.const 30)
+              (f64.convert_i32_u (i32.and (local.get $aux) (global.get $TOGGLE_DETAIL_STATE_MASK))))
+            (call $eventFieldNumberSet (local.get $e) (i32.const 31)
+              (f64.convert_i32_u (i32.and (i32.shr_u (local.get $aux) (global.get $TOGGLE_DETAIL_NEW_SHIFT)) (global.get $TOGGLE_DETAIL_STATE_MASK))))
+            (call $eventFieldNodeSet (local.get $e) (i32.const 32) (i64.load offset=$INPUT_NOTIFICATION_RELATED (local.get $notification)))))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $source) (global.get $INPUT_SOURCE_BATCH)) (then (return (i32.const 1))))
+    (local.set $batch (call $inputBatchRequire (i64.load offset=40 (local.get $entry))))
+    (if (i32.eqz (local.get $batch)) (then (return (i32.const 0))))
+    (local.set $record (i32.add (i32.load offset=56 (local.get $batch))
+      (i32.mul (i32.load offset=$INPUT_NOTIFICATION_RECORD (local.get $notification)) (global.get $INPUT_RECORD_SIZE))))
+    (local.set $flags (i32.load offset=8 (local.get $record)))
+    (local.set $fields (call $inputEventFields (local.get $code) (local.get $aux)))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_MODIFIERS))
+      (then
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 0) (i32.and (local.get $flags) (global.get $INPUT_FLAG_SHIFT)))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 1) (i32.and (local.get $flags) (global.get $INPUT_FLAG_ALT)))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 2) (i32.and (local.get $flags) (global.get $INPUT_FLAG_CTRL)))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 3) (i32.and (local.get $flags) (global.get $INPUT_FLAG_META)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_BUTTON))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 4) (f64.load offset=72 (local.get $record)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_BUTTON_NONE))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 4) (f64.const -1))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_BUTTONS))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 5) (f64.load offset=80 (local.get $record)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_BUTTONS_NONE))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 5) (f64.const 0))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_BUTTONS_PRIMARY))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 5) (f64.const 1))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_CLIENT))
+      (then
+        (call $eventFieldNumberSet (local.get $e) (i32.const 6) (f64.load offset=24 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 7) (f64.load offset=32 (local.get $record)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_CLIENT_ZERO))
+      (then
+        (call $eventFieldNumberSet (local.get $e) (i32.const 6) (f64.const 0))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 7) (f64.const 0))))
+    (if (i32.and (local.get $fields) (i32.or (global.get $INPUT_EVENT_FIELD_POINTER_ID) (global.get $INPUT_EVENT_FIELD_POINTER)))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 8) (f64.load offset=16 (local.get $record)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_POINTER))
+      (then
+        (call $eventFieldNameSet (local.get $e) (i32.const 16) (i32.const 0x036ba5e0) (i32.const 4) (i32.load offset=4 (local.get $record)))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 17) (i32.and (local.get $flags) (global.get $INPUT_FLAG_PRIMARY)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 9) (f64.load offset=64 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 10) (f64.load offset=144 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 11) (f64.load offset=152 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 12) (f64.load offset=160 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 13) (f64.load offset=168 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 14) (f64.load offset=176 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 15) (f64.load offset=184 (local.get $record)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_POINTER_TYPE_CORE))
+      (then
+        (call $eventFieldNameSet (local.get $e) (i32.const 16) (i32.const 0x036ba5e0) (i32.const 4)
+          (i32.trunc_f64_u (f64.load offset=$INPUT_NOTIFICATION_C (local.get $notification))))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 17)
+          (f64.ne (f64.load offset=$INPUT_NOTIFICATION_D (local.get $notification)) (f64.const 0)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_RELATED_TARGET))
+      (then (call $eventFieldNodeSet (local.get $e) (i32.const 18) (i64.load offset=$INPUT_NOTIFICATION_RELATED (local.get $notification)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_WHEEL))
+      (then
+        (call $eventFieldNumberSet (local.get $e) (i32.const 19) (f64.load offset=40 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 20) (f64.load offset=48 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 21) (f64.convert_i32_u (i32.load offset=132 (local.get $record))))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_KEY))
+      (then
+        (call $eventFieldTextSet (local.get $e) (i32.const 22)
+          (i32.add (local.get $record) (i32.load offset=96 (local.get $record))) (i32.load offset=100 (local.get $record)))
+        (call $eventFieldTextSet (local.get $e) (i32.const 23)
+          (i32.add (local.get $record) (i32.load offset=104 (local.get $record))) (i32.load offset=108 (local.get $record)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 24) (f64.convert_i32_u (i32.load offset=132 (local.get $record))))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 25) (i32.and (local.get $flags) (global.get $INPUT_FLAG_REPEAT)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_INPUT_TYPE))
+      (then
+        (call $eventFieldNameSet (local.get $e) (i32.const 27) (i32.const 0x036be400) (global.get $INPUT_TYPE_COUNT)
+          (i32.and (local.get $aux) (global.get $INPUT_AUX_INPUT_TYPE_MASK)))
+        (call $eventFieldTextSet (local.get $e) (i32.const 26) (i32.const 0) (i32.const -1))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 28) (i32.and (local.get $aux) (global.get $INPUT_AUX_COMPOSING)))))
+    (if (i32.and (local.get $fields) (i32.or (global.get $INPUT_EVENT_FIELD_DATA) (global.get $INPUT_EVENT_FIELD_INSERTED_TEXT)))
+      (then (call $eventFieldTextSet (local.get $e) (i32.const 26)
+        (i32.add (local.get $record) (i32.load offset=96 (local.get $record))) (i32.load offset=100 (local.get $record)))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_DATA_EMPTY))
+      (then (call $eventFieldTextSet (local.get $e) (i32.const 26) (i32.const 0) (i32.const 0))))
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_DETAIL))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 29) (f64.load offset=$INPUT_NOTIFICATION_A (local.get $notification)))))
+    ;; The pointer's last pointer event (input_run_pointer_last).
+    (if (i32.and (local.get $fields) (global.get $INPUT_EVENT_FIELD_POINTER_LAST))
+      (then
+        (local.set $pointer (call $continuationFind (i64.load offset=104 (local.get $batch)) (i32.const 54)))
+        (if (i32.eqz (local.get $pointer)) (then (call $continuationError) (return (i32.const 0))))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 6) (f64.load offset=328 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 7) (f64.load offset=336 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 9) (f64.load offset=320 (local.get $pointer)))
+        (call $eventFieldNameSet (local.get $e) (i32.const 16) (i32.const 0x036ba5e0) (i32.const 4) (i32.load offset=68 (local.get $pointer)))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 17) (i32.load offset=72 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 10) (f64.load offset=344 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 11) (f64.load offset=352 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 12) (f64.load offset=360 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 13) (f64.load offset=368 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 14) (f64.load offset=376 (local.get $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 15) (f64.load offset=384 (local.get $pointer)))))
+    (i32.const 1))
+
+  ;; The default values of the init members of the interface of an event
+  ;; of type [$type, +$length) that the user agent creates
+  ;; (event_interface_for_type), as the Event constructor of that
+  ;; interface gives them: 0, false, "", null, and 1 for a pointer's width
+  ;; and height. The fields that event_state_input_fields or
+  ;; event_state_toggle_fields set later replace them. Returns the
+  ;; interface.
+  (func (export "event_state_defaults") (param $h i64) (param $type i32) (param $length i32) (result i32)
+    (local $e i32) (local $interface i32) (local $index i32)
+    (call $beginOperation)
+    (local.set $e (call $eventStateRequire (local.get $h)))
+    (if (i32.eqz (local.get $e)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $validByteRange (local.get $type) (local.get $length)))
+      (then (call $continuationError) (return (i32.const -1))))
+    (local.set $interface (call $eventInterfaceForType (local.get $type) (local.get $length) (i32.const 0)))
+    ;; detail (UIEvent) for the focus, keyboard, mouse and pointer events.
+    (if (i32.or (i32.or (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_FOCUS))
+          (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_KEYBOARD)))
+        (i32.or (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_MOUSE))
+          (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_POINTER))))
+      (then (call $eventFieldNumberSet (local.get $e) (i32.const 29) (f64.const 0))))
+    (if (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_FOCUS))
+      (then (call $eventFieldNodeSet (local.get $e) (i32.const 18) (i64.const 0))))
+    ;; The modifiers of the keyboard, mouse and pointer events.
+    (if (i32.or (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_KEYBOARD))
+          (i32.or (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_MOUSE))
+            (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_POINTER))))
+      (then
+        (local.set $index (i32.const 0))
+        (block $done (loop $modifiers
+          (br_if $done (i32.ge_u (local.get $index) (i32.const 4)))
+          (call $eventFieldBooleanSet (local.get $e) (local.get $index) (i32.const 0))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $modifiers)))))
+    (if (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_KEYBOARD))
+      (then
+        (call $eventFieldTextSet (local.get $e) (i32.const 22) (i32.const 0) (i32.const 0))
+        (call $eventFieldTextSet (local.get $e) (i32.const 23) (i32.const 0) (i32.const 0))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 24) (f64.const 0))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 25) (i32.const 0))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 28) (i32.const 0))))
+    ;; MouseEvent: button, buttons, clientX, clientY and relatedTarget;
+    ;; PointerEvent adds its pointer members.
+    (if (i32.or (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_MOUSE))
+          (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_POINTER)))
+      (then
+        (local.set $index (i32.const 4))
+        (block $done (loop $mouse
+          (br_if $done (i32.ge_u (local.get $index) (i32.const 8)))
+          (call $eventFieldNumberSet (local.get $e) (local.get $index) (f64.const 0))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $mouse)))
+        (call $eventFieldNodeSet (local.get $e) (i32.const 18) (i64.const 0))))
+    (if (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_POINTER))
+      (then
+        (local.set $index (i32.const 8))
+        (block $done (loop $pointer
+          (br_if $done (i32.ge_u (local.get $index) (i32.const 16)))
+          (call $eventFieldNumberSet (local.get $e) (local.get $index) (f64.const 0))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $pointer)))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 13) (f64.const 1))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 14) (f64.const 1))
+        (call $eventFieldTextSet (local.get $e) (i32.const 16) (i32.const 0) (i32.const 0))
+        (call $eventFieldBooleanSet (local.get $e) (i32.const 17) (i32.const 0))))
+    (if (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_SUBMIT))
+      (then (call $eventFieldNodeSet (local.get $e) (i32.const 33) (i64.const 0))))
+    (if (i32.eq (local.get $interface) (global.get $EVENT_INTERFACE_TOGGLE))
+      (then
+        (call $eventFieldNumberSet (local.get $e) (i32.const 30) (f64.const 0))
+        (call $eventFieldNumberSet (local.get $e) (i32.const 31) (f64.const 0))
+        (call $eventFieldNodeSet (local.get $e) (i32.const 32) (i64.const 0))))
+    (local.get $interface))
+
+  ;; The fields of a frame event (frame_animations_events): elapsedTime,
+  ;; pseudoElement ($pseudo 0 "", 1 "::before", 2 "::after", from the
+  ;; names of computed-readback.watpart) and the name [$name, +$length):
+  ;; the propertyName of a transition event ($code
+  ;; INPUT_FRAME_EVENT_TRANSITIONRUN to _TRANSITIONCANCEL), the
+  ;; animationName of a CSS animation event (_ANIMATIONSTART to
+  ;; _ANIMATIONCANCEL). A scroll or scrollend event has none.
+  (func (export "event_state_frame_fields") (param $h i64) (param $code i32) (param $pseudo i32) (param $elapsed f64)
+    (param $name i32) (param $length i32) (result i32)
+    (local $e i32)
+    (call $beginOperation)
+    (local.set $e (call $eventStateRequire (local.get $h)))
+    (if (i32.eqz (local.get $e)) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_u (local.get $code) (global.get $INPUT_FRAME_EVENT_TRANSITIONRUN))
+          (i32.gt_u (local.get $code) (global.get $INPUT_FRAME_EVENT_ANIMATIONCANCEL)))
+      (then (return (i32.const 1))))
+    (if (i32.or (i32.gt_u (local.get $pseudo) (i32.const 2))
+          (i32.eqz (call $validByteRange (local.get $name) (local.get $length))))
+      (then (call $continuationError) (return (i32.const 0))))
+    (call $eventFieldNumberSet (local.get $e) (i32.const 34) (local.get $elapsed))
+    (call $eventFieldTextSet (local.get $e)
+      (select (i32.const 36) (i32.const 35) (i32.le_u (local.get $code) (global.get $INPUT_FRAME_EVENT_TRANSITIONCANCEL)))
+      (local.get $name) (local.get $length))
+    (if (i32.eqz (local.get $pseudo))
+      (then (call $eventFieldTextSet (local.get $e) (i32.const 37) (i32.const 0) (i32.const 0))))
+    (if (i32.eq (local.get $pseudo) (i32.const 1))
+      (then (call $eventFieldTextSet (local.get $e) (i32.const 37) (i32.const 0x036e0fc0) (i32.const 8))))
+    (if (i32.eq (local.get $pseudo) (i32.const 2))
+      (then (call $eventFieldTextSet (local.get $e) (i32.const 37) (i32.const 0x036e0fc8) (i32.const 7))))
+    (i32.const 1))
+
+  ;; The fields of a toggle event of a top layer task (top_layer_task_claim):
+  ;; oldState and newState (TOGGLE_STATE_*) and source.
+  (func (export "event_state_toggle_fields") (param $h i64) (param $old i32) (param $new i32) (param $source i64) (result i32)
+    (local $e i32)
+    (call $beginOperation)
+    (local.set $e (call $eventStateRequire (local.get $h)))
+    (if (i32.eqz (local.get $e)) (then (return (i32.const 0))))
+    (call $eventFieldNumberSet (local.get $e) (i32.const 30) (f64.convert_i32_u (local.get $old)))
+    (call $eventFieldNumberSet (local.get $e) (i32.const 31) (f64.convert_i32_u (local.get $new)))
+    (call $eventFieldNodeSet (local.get $e) (i32.const 32) (local.get $source))
+    (i32.const 1))

@@ -1,0 +1,124 @@
+  ;; Render requests. A render request names the output format (0 png, 1
+  ;; gif, 2 jpeg-xl, 3 jpeg-gain-map), the viewport and device scale, and
+  ;; for GIF output the frame budget, duration and loop count. A render plan
+  ;; (output-plan.watpart) becomes such a request.
+  (data (i32.const 0x036ed8a0) "Unsupported render format ")
+  (data (i32.const 0x036ed8c0) "width and height must be positive numbers")
+  (data (i32.const 0x036ed8f0) "deviceScale must be a positive number")
+  (data (i32.const 0x036ed920) "frameBudget must be a positive integer")
+  (data (i32.const 0x036ed950) "Unsupported render plan version ")
+  (data (i32.const 0x036ed970) "render plan graphics backend is unsupported")
+  (data (i32.const 0x036ed9a0) "render plan output format is unsupported")
+  (data (i32.const 0x036ed9d0) "render plan viewport width, height, and deviceScale must be positive")
+  (data (i32.const 0x036eda20) "non-GIF render plans must describe still capture")
+  (data (i32.const 0x036eda50) "animated render plan durationMilliseconds must be positive")
+  (data (i32.const 0x036eda90) "animated render plan recommendedFrameBudget must be a positive integer")
+  (data (i32.const 0x036edae0) "animated render plan repetition is invalid")
+
+  (func $renderPositive (param $value f64) (result i32)
+    (i32.and (call $motionFinite (local.get $value)) (f64.gt (local.get $value) (f64.const 0))))
+  (func $renderFail (param $message i32) (param $length i32) (result i32)
+    (call $setError (i32.const 14) (local.get $message) (local.get $length) (i32.const 0) (i32.const 0))
+    (i32.const -1))
+
+  ;; Checks a render request: its format text (RangeError 14 naming the
+  ;; JSON text), a positive finite width and height (numbers, NaN
+  ;; otherwise), a positive finite device scale, and for GIF output a
+  ;; positive integer frame budget. Output (OUTPUT_RENDER_REQUEST_*): u32
+  ;; format, u32 1 for high dynamic range still output (jpeg-xl,
+  ;; jpeg-gain-map), u32 GIF width and height in device pixels (the viewport
+  ;; times the device scale, rounded up), u32 1 for a transparent backdrop.
+  ;; PNG output keeps alpha, so a document without a canvas background
+  ;; rasters over transparency; the other formats raster over the
+  ;; renderer's white (GIF holds one bit of alpha, JPEG none). Result: the
+  ;; format; -1 with error.
+  (global $OUTPUT_RENDER_REQUEST_SIZE i32 (i32.const 20))
+  (global $OUTPUT_RENDER_REQUEST_FORMAT i32 (i32.const 0))
+  (global $OUTPUT_RENDER_REQUEST_HIGH_DYNAMIC_RANGE i32 (i32.const 4))
+  (global $OUTPUT_RENDER_REQUEST_GIF_WIDTH i32 (i32.const 8))
+  (global $OUTPUT_RENDER_REQUEST_GIF_HEIGHT i32 (i32.const 12))
+  (global $OUTPUT_RENDER_REQUEST_TRANSPARENT_BACKDROP i32 (i32.const 16))
+  (func (export "output_render_request") (param $format i32) (param $formatLength i32)
+    (param $formatJson i32) (param $formatJsonLength i32) (param $width f64) (param $height f64)
+    (param $deviceScale f64) (param $frameBudget f64) (result i32)
+    (local $index i32) (local $out i32)
+    (call $beginOperation)
+    (local.set $index (call $scrollTokenIndex (local.get $format) (local.get $formatLength) (i32.const 0x036ed840)))
+    (if (i32.lt_s (local.get $index) (i32.const 0))
+      (then (call $planFail (i32.const 14) (i32.const 0x036ed8a0) (i32.const 26) (local.get $formatJson) (local.get $formatJsonLength)
+        (i32.const 0) (i32.const 0)) (return (i32.const -1))))
+    (if (i32.eqz (i32.and (call $renderPositive (local.get $width)) (call $renderPositive (local.get $height))))
+      (then (return (call $renderFail (i32.const 0x036ed8c0) (i32.const 41)))))
+    (if (i32.eqz (call $renderPositive (local.get $deviceScale)))
+      (then (return (call $renderFail (i32.const 0x036ed8f0) (i32.const 37)))))
+    (if (i32.and (i32.eq (local.get $index) (i32.const 1))
+          (i32.eqz (i32.and (call $motionInteger (local.get $frameBudget)) (f64.ge (local.get $frameBudget) (f64.const 1)))))
+      (then (return (call $renderFail (i32.const 0x036ed920) (i32.const 38)))))
+    (local.set $out (call $allocateTransient (global.get $OUTPUT_RENDER_REQUEST_SIZE)))
+    (i32.store offset=$OUTPUT_RENDER_REQUEST_FORMAT (local.get $out) (local.get $index))
+    (i32.store offset=$OUTPUT_RENDER_REQUEST_HIGH_DYNAMIC_RANGE (local.get $out) (i32.ge_u (local.get $index) (i32.const 2)))
+    (i32.store offset=$OUTPUT_RENDER_REQUEST_GIF_WIDTH (local.get $out)
+      (i32.trunc_sat_f64_u (f64.ceil (f64.mul (local.get $width) (local.get $deviceScale)))))
+    (i32.store offset=$OUTPUT_RENDER_REQUEST_GIF_HEIGHT (local.get $out)
+      (i32.trunc_sat_f64_u (f64.ceil (f64.mul (local.get $height) (local.get $deviceScale)))))
+    (i32.store offset=$OUTPUT_RENDER_REQUEST_TRANSPARENT_BACKDROP (local.get $out) (i32.eqz (local.get $index)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $OUTPUT_RENDER_REQUEST_SIZE))
+    (local.get $index))
+
+  ;; Checks the version (1; RangeError 14 naming its text) and the graphics
+  ;; backend (auto when absent) of a render plan.
+  (func (export "output_render_plan_backend") (param $version f64) (param $versionText i32) (param $versionTextLength i32)
+    (param $backend i32) (param $backendLength i32) (result i32)
+    (call $beginOperation)
+    (if (f64.ne (local.get $version) (f64.const 1))
+      (then (call $planFail (i32.const 14) (i32.const 0x036ed950) (i32.const 32) (local.get $versionText) (local.get $versionTextLength)
+        (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (if (i32.lt_s (call $scrollTokenIndex (local.get $backend) (local.get $backendLength) (i32.const 0x036ed820)) (i32.const 0))
+      (then (return (i32.add (call $renderFail (i32.const 0x036ed970) (i32.const 43)) (i32.const 1)))))
+    (i32.const 1))
+
+  ;; The render request of a render plan: its format, a positive finite
+  ;; viewport and device scale, still capture for non-GIF output, and for
+  ;; GIF output a positive finite duration, a positive integer frame budget
+  ;; and a repetition that is infinite (loop count 0) or a positive count.
+  ;; Output (OUTPUT_PLAN_REQUEST_*): u32 format, u32 loop count. Result: the
+  ;; format; -1 with error.
+  (global $OUTPUT_PLAN_REQUEST_SIZE i32 (i32.const 8))
+  (global $OUTPUT_PLAN_REQUEST_FORMAT i32 (i32.const 0))
+  (global $OUTPUT_PLAN_REQUEST_LOOP_COUNT i32 (i32.const 4))
+  (func (export "output_render_plan_request") (param $format i32) (param $formatLength i32)
+    (param $width f64) (param $height f64) (param $deviceScale f64) (param $still i32)
+    (param $duration f64) (param $frameBudget f64)
+    (param $repetition i32) (param $repetitionLength i32) (param $count f64) (result i32)
+    (local $index i32) (local $kind i32) (local $out i32) (local $loops i32)
+    (call $beginOperation)
+    (local.set $index (call $scrollTokenIndex (local.get $format) (local.get $formatLength) (i32.const 0x036ed840)))
+    (if (i32.lt_s (local.get $index) (i32.const 0))
+      (then (return (call $renderFail (i32.const 0x036ed9a0) (i32.const 40)))))
+    (if (i32.eqz (i32.and (call $renderPositive (local.get $width))
+          (i32.and (call $renderPositive (local.get $height)) (call $renderPositive (local.get $deviceScale)))))
+      (then (return (call $renderFail (i32.const 0x036ed9d0) (i32.const 68)))))
+    (if (i32.ne (local.get $index) (i32.const 1))
+      (then
+        (if (i32.eqz (local.get $still)) (then (return (call $renderFail (i32.const 0x036eda20) (i32.const 48)))))))
+    (if (i32.eq (local.get $index) (i32.const 1))
+      (then
+        (if (i32.eqz (call $renderPositive (local.get $duration)))
+          (then (return (call $renderFail (i32.const 0x036eda50) (i32.const 58)))))
+        (if (i32.eqz (i32.and (call $motionInteger (local.get $frameBudget)) (f64.gt (local.get $frameBudget) (f64.const 0))))
+          (then (return (call $renderFail (i32.const 0x036eda90) (i32.const 70)))))
+        (local.set $kind (call $scrollTokenIndex (local.get $repetition) (local.get $repetitionLength) (i32.const 0x036ed860)))
+        (if (i32.eq (local.get $kind) (i32.const 1))
+          (then
+            (if (i32.eqz (i32.and (call $motionInteger (local.get $count)) (f64.gt (local.get $count) (f64.const 0))))
+              (then (return (call $renderFail (i32.const 0x036edae0) (i32.const 42)))))
+            (local.set $loops (i32.trunc_sat_f64_u (local.get $count))))
+          (else
+            (if (local.get $kind) (then (return (call $renderFail (i32.const 0x036edae0) (i32.const 42)))))))))
+    (local.set $out (call $allocateTransient (global.get $OUTPUT_PLAN_REQUEST_SIZE)))
+    (i32.store offset=$OUTPUT_PLAN_REQUEST_FORMAT (local.get $out) (local.get $index))
+    (i32.store offset=$OUTPUT_PLAN_REQUEST_LOOP_COUNT (local.get $out) (local.get $loops))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $OUTPUT_PLAN_REQUEST_SIZE))
+    (local.get $index))

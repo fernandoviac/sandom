@@ -1,0 +1,119 @@
+  ;; Pool: stream0, frames4. Frame: next0, stream4, encoder8,
+  ;; pass count12, active16, arena20, current chunk24, chunk offset28,
+  ;; transient resource list32. Chunks: next0, capacity4, bytes8.
+  (func (export "gpu_canvas_frames_create") (param $stream i32) (result i32)
+    (local $pool i32)
+    (local.set $pool (call $gpuAllocate (i32.const 8)))
+    (i32.store (local.get $pool) (local.get $stream)) (local.get $pool))
+
+  (func $gpuCanvasFrameAcquire (export "gpu_canvas_frame_acquire") (param $pool i32) (result i32)
+    (local $frame i32)
+    (local.set $frame (i32.load offset=4 (local.get $pool)))
+    (block $available (loop $find
+      (br_if $available (i32.eqz (local.get $frame)))
+      (br_if $available (i32.eqz (i32.load offset=16 (local.get $frame))))
+      (local.set $frame (i32.load (local.get $frame))) (br $find)))
+    (if (i32.eqz (local.get $frame)) (then
+      (local.set $frame (call $gpuAllocate (i32.const 40)))
+      (i32.store (local.get $frame) (i32.load offset=4 (local.get $pool)))
+      (i32.store offset=4 (local.get $frame) (i32.load (local.get $pool)))
+      (i32.store offset=4 (local.get $pool) (local.get $frame))))
+    (i32.store offset=8 (local.get $frame) (call $gpuEncoder (i32.load (local.get $pool))))
+    (i32.store offset=12 (local.get $frame) (i32.const 0))
+    (i32.store offset=16 (local.get $frame) (i32.const 1))
+    (i32.store offset=24 (local.get $frame) (i32.load offset=20 (local.get $frame)))
+    (i32.store offset=28 (local.get $frame) (i32.const 0))
+    (local.get $frame))
+
+  (func $gpuCanvasFrameEncoder (export "gpu_canvas_frame_encoder") (param $frame i32) (result i32)
+    (i32.load offset=8 (local.get $frame)))
+
+  ;; Uniform spans stay at fixed addresses until every queued write executes.
+  ;; Retain chunks between frames; growth never copies or invalidates live spans.
+  (func $gpuCanvasFrameBytes (param $frame i32) (param $length i32) (result i32)
+    (local $chunk i32) (local $previous i32) (local $offset i32) (local $capacity i32)
+    (local.set $length (i32.and (i32.add (local.get $length) (i32.const 7)) (i32.const -8)))
+    (local.set $chunk (i32.load offset=24 (local.get $frame)))
+    (local.set $offset (i32.load offset=28 (local.get $frame)))
+    (block $available (loop $find
+      (if (i32.eqz (local.get $chunk)) (then
+        (local.set $capacity (i32.const 4096))
+        (loop $grow
+          (if (i32.lt_u (local.get $capacity) (local.get $length)) (then
+            (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1))) (br $grow))))
+        (local.set $chunk (call $gpuAllocate (i32.add (local.get $capacity) (i32.const 8))))
+        (i32.store offset=4 (local.get $chunk) (local.get $capacity))
+        (if (local.get $previous)
+          (then (i32.store (local.get $previous) (local.get $chunk)))
+          (else (i32.store offset=20 (local.get $frame) (local.get $chunk))))))
+      (br_if $available (i32.le_u (i32.add (local.get $offset) (local.get $length))
+        (i32.load offset=4 (local.get $chunk))))
+      (local.set $previous (local.get $chunk))
+      (local.set $chunk (i32.load (local.get $chunk)))
+      (local.set $offset (i32.const 0)) (br $find)))
+    (i32.store offset=24 (local.get $frame) (local.get $chunk))
+    (i32.store offset=28 (local.get $frame) (i32.add (local.get $offset) (local.get $length)))
+    (i32.add (i32.add (local.get $chunk) (i32.const 8)) (local.get $offset)))
+
+  (func $gpuCanvasFrameOwn (param $frame i32) (param $handle i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $gpuCanvasFrameBytes (local.get $frame) (i32.const 8)))
+    (i32.store (local.get $entry) (i32.load offset=32 (local.get $frame)))
+    (i32.store offset=4 (local.get $entry) (local.get $handle))
+    (i32.store offset=32 (local.get $frame) (local.get $entry))
+    (local.get $handle))
+
+  (func $gpuCanvasFrameRetire (param $frame i32)
+    (local $entry i32)
+    (local.set $entry (i32.load offset=32 (local.get $frame)))
+    (block $done (loop $resources
+      (br_if $done (i32.eqz (local.get $entry)))
+      (call $gpuDestroy (i32.load offset=4 (local.get $frame)) (i32.load offset=4 (local.get $entry)))
+      (local.set $entry (i32.load (local.get $entry))) (br $resources)))
+    (i32.store offset=32 (local.get $frame) (i32.const 0)))
+
+  (func $gpuCanvasFrameSubmit (param $frame i32)
+    (local $stream i32) (local $buffer i32)
+    (local.set $stream (i32.load offset=4 (local.get $frame)))
+    (local.set $buffer (call $gpuFinish (local.get $stream) (i32.load offset=8 (local.get $frame))))
+    (drop (call $gpuRecord (local.get $stream) (i32.const 13) (i32.const 0) (i32.const 0)
+      (local.get $buffer) (i32.const 0) (i32.const 0))))
+
+  ;; A bounded submission avoids superlinear native encoder finish costs.
+  (func $gpuCanvasFramePass (export "gpu_canvas_frame_pass") (param $frame i32) (result i32)
+    (if (i32.ge_u (i32.load offset=12 (local.get $frame)) (i32.const 256)) (then
+      (call $gpuCanvasFrameSubmit (local.get $frame))
+      (i32.store offset=8 (local.get $frame) (call $gpuEncoder (i32.load offset=4 (local.get $frame))))
+      (i32.store offset=12 (local.get $frame) (i32.const 0))))
+    (i32.store offset=12 (local.get $frame) (i32.add (i32.load offset=12 (local.get $frame)) (i32.const 1)))
+    (call $gpuCanvasFrameEncoder (local.get $frame)))
+
+  (func $gpuCanvasFrameComplete (export "gpu_canvas_frame_submit") (param $frame i32)
+    (call $gpuCanvasFrameSubmit (local.get $frame))
+    (call $gpuCanvasFrameRetire (local.get $frame))
+    (i32.store offset=8 (local.get $frame) (i32.const 0))
+    (i32.store offset=16 (local.get $frame) (i32.const 0)))
+
+  (func $gpuCanvasFrameAbort (export "gpu_canvas_frame_abort") (param $frame i32)
+    (call $gpuDestroy (i32.load offset=4 (local.get $frame)) (i32.load offset=8 (local.get $frame)))
+    (call $gpuCanvasFrameRetire (local.get $frame))
+    (i32.store offset=8 (local.get $frame) (i32.const 0))
+    (i32.store offset=16 (local.get $frame) (i32.const 0)))
+
+  (func (export "gpu_canvas_frames_destroy") (param $pool i32)
+    (local $frame i32) (local $next i32) (local $chunk i32) (local $nextChunk i32)
+    (local.set $frame (i32.load offset=4 (local.get $pool)))
+    (block $done (loop $frames
+      (br_if $done (i32.eqz (local.get $frame)))
+      (local.set $next (i32.load (local.get $frame)))
+      (call $gpuDestroy (i32.load (local.get $pool)) (i32.load offset=8 (local.get $frame)))
+      (call $gpuCanvasFrameRetire (local.get $frame))
+      (local.set $chunk (i32.load offset=20 (local.get $frame)))
+      (block $chunksDone (loop $chunks
+        (br_if $chunksDone (i32.eqz (local.get $chunk)))
+        (local.set $nextChunk (i32.load (local.get $chunk)))
+        (call $free (local.get $chunk))
+        (local.set $chunk (local.get $nextChunk)) (br $chunks)))
+      (call $free (local.get $frame))
+      (local.set $frame (local.get $next)) (br $frames)))
+    (call $free (local.get $pool)))

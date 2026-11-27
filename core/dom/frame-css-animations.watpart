@@ -1,0 +1,2432 @@
+  ;; ==========================================================================
+  ;; The CSS animations of a frame surface
+  ;;
+  ;; The frame surface owns the CSS animations of its document (CSS
+  ;; Animations 1 and 2). At a style change (frame_css_animations_update)
+  ;; the surface lists the elements whose animation-name names a @keyframes
+  ;; rule (animation_candidates), plans each element's animations against
+  ;; the ones it runs (animation_css_plan), and creates, updates and
+  ;; cancels them. Each animation is an entry with its Web Animations record
+  ;; (animation.watpart), its keyframes computed from the rule on the
+  ;; element, and one engine track for each property under the surface's
+  ;; animation owner. A page reads and controls the animation through its
+  ;; CSSAnimation object, a view of the entry (frame_css_animation_view).
+  ;;
+  ;; The events of the entries' tracks settle with the transitions'
+  ;; ($frameSettle): animationstart, animationend and animationcancel
+  ;; become notification records (FRAME_NOTE_ANIMATION_*), and each frame
+  ;; adds the animationiteration records of its time
+  ;; (frame_css_animations_frame).
+  ;;
+  ;; State, at frame animations offset 96: entries @96 / count @100 /
+  ;; capacity @104 (u32 entry pointers, each element's entries in the
+  ;; order of its animation-name list), synced style generation u32 @108
+  ;; (plus 1; 0 before the first update).
+  ;; ==========================================================================
+
+  ;; A CSS animation entry: animation record i64 @0, element i64 @8, live
+  ;; u32 @16 (1 an animation of its element's animation-name list, 2 a free
+  ;; one, which left the list and which its object played again, 0 one that
+  ;; left: the operation frees it unless a host object holds its record),
+  ;; list index u32 @20 (-1 for a free one), signature u32 @24 (owned: u32
+  ;; length, then the bytes: the
+  ;; name, a NUL, the paused byte, then the effect), effect offset u32 @28
+  ;; (of the effect in the signature bytes), paused u32 @32, occurrence u32
+  ;; @36, property count u32 @40, properties u32 @44 (owned
+  ;; FRAME_CSS_PROPERTY rows), viewed u32 @48, declaration due u32 @52,
+  ;; texts u32 @56 (owned: the name, direction, fill, easing, composition,
+  ;; timeline, range start and range end texts, each a u32 length then its
+  ;; bytes), duration f64
+  ;; @64, delay f64 @72, iterations f64 @80, pause pending u32 @88, keyframe
+  ;; count u32 @92, unanimated names u32 @96, provisional u32 @100 (the
+  ;; tracks are a synchronous layout's over its own rows
+  ;; (frame_css_animations_unrendered_declare): they report no lifecycle,
+  ;; and the next frame declares them again), bare keyframes u32 @104
+  ;; (owned, or 0: a u32 count, then FRAME_CSS_BARE rows).
+  (global $FRAME_CSS_SIZE i32 (i32.const 112))
+  ;; A keyframe of the rule whose declarations name only properties that
+  ;; Sandom does not animate: getKeyframes() lists it without values.
+  ;; Offset f64 @0, keyframe index i32 @8, composite u32 @12 (as a
+  ;; property keyframe's), easing text u32 @16 (owned: u32 length, then the
+  ;; text).
+  (global $FRAME_CSS_BARE_SIZE i32 (i32.const 24))
+  ;; A property of an entry: property id u32 @0, frame count u32 @4, frames
+  ;; u32 @8 (owned FRAME_CSS_FRAME rows), engine track slot i32 @12 (-1 for
+  ;; none), track identity i64 @16.
+  (global $FRAME_CSS_PROPERTY_SIZE i32 (i32.const 24))
+  ;; A keyframe of a property: offset f64 @0, easing u32 @8 (an owned
+  ;; EASING_RECORD), composite u32 @12 (0 the effect's, else 1 + replace 0,
+  ;; add 1, accumulate 2), value u32 @16 (an owned canonical value),
+  ;; keyframe index i32 @20 (-1 an implicit keyframe before the rule's, the
+  ;; keyframe count one after them), easing text u32 @24 (owned: u32
+  ;; length, then the text).
+  (global $FRAME_CSS_FRAME_SIZE i32 (i32.const 32))
+  ;; The notification records of CSS animations (FRAME_NOTE_*): the
+  ;; animation's track started (animationstart), ended (animationend) or
+  ;; was cancelled (animationcancel), an iteration ended
+  ;; (animationiteration), and an animation whose record a host object
+  ;; holds left the surface's animations.
+  (global $FRAME_NOTE_ANIMATION_START i32 (i32.const 9))
+  (global $FRAME_NOTE_ANIMATION_END i32 (i32.const 10))
+  (global $FRAME_NOTE_ANIMATION_CANCEL i32 (i32.const 11))
+  (global $FRAME_NOTE_ANIMATION_ITERATION i32 (i32.const 12))
+  (global $FRAME_NOTE_ANIMATION_LEFT i32 (i32.const 13))
+  ;; A keyframe declaration of the animation names a property that does not
+  ;; animate: its camelCase name is item @32 of the animation's unanimated
+  ;; names (frame_css_animation_unanimated).
+  (global $FRAME_NOTE_ANIMATION_UNANIMATED i32 (i32.const 14))
+  ;; The frame animations state of the update in progress.
+  (global $frameCssState (mut i32) (i32.const 0))
+
+  ;; Appends the camelCase name of CSS property ($p, $n) to $entry's
+  ;; unanimated names (@96: u32 count, then each name as a u32 length and
+  ;; its bytes) and writes its note at element $element.
+  (func $frameCssUnanimated (param $entry i32) (param $element i64) (param $p i32) (param $n i32)
+    (local $old i32) (local $size i32) (local $camel i32) (local $grown i32) (local $count i32)
+    (local.set $camel (call $frameCssCamel (local.get $p) (local.get $n)))
+    (local.set $old (i32.load offset=96 (local.get $entry)))
+    (local.set $size (i32.const 4))
+    (if (local.get $old)
+      (then
+        (local.set $count (i32.load (local.get $old)))
+        (local.set $size (call $frameCssNamesSize (local.get $old)))))
+    (local.set $grown (call $allocate (i32.add (i32.add (local.get $size) (i32.const 4)) (global.get $frameCssTextLength))))
+    (if (local.get $old) (then (memory.copy (local.get $grown) (local.get $old) (local.get $size)) (call $free (local.get $old))))
+    (i32.store (local.get $grown) (i32.add (local.get $count) (i32.const 1)))
+    (i32.store (i32.add (local.get $grown) (local.get $size)) (global.get $frameCssTextLength))
+    (memory.copy (i32.add (i32.add (local.get $grown) (local.get $size)) (i32.const 4)) (local.get $camel) (global.get $frameCssTextLength))
+    (i32.store offset=96 (local.get $entry) (local.get $grown))
+    (if (global.get $frameCssState)
+      (then (call $frameNote (global.get $frameCssState) (global.get $FRAME_NOTE_ANIMATION_UNANIMATED) (local.get $element) (i32.const 0)
+        (i64.load (local.get $entry)) (f64.const 0) (local.get $count) (i32.const 0)))))
+  ;; The bytes of unanimated names list $names.
+  (func $frameCssNamesSize (param $names i32) (result i32)
+    (local $index i32) (local $at i32)
+    (local.set $at (i32.const 4))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (i32.load (local.get $names))))
+      (local.set $at (i32.add (i32.add (local.get $at) (i32.const 4)) (i32.load (i32.add (local.get $names) (local.get $at)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.get $at))
+  ;; Unanimated name $index of CSS animation $animation, as string output;
+  ;; 0 for none.
+  (func (export "frame_css_animation_unanimated") (param $handle i64) (param $animation i64) (param $index i32) (result i32)
+    (local $state i32) (local $entry i32) (local $names i32) (local $at i32)
+    (call $beginOperation)
+    (local.set $state (call $frameAnimationsRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (local.set $entry (call $frameCssFind (local.get $state) (local.get $animation)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $names (i32.load offset=96 (local.get $entry)))
+    (if (i32.or (i32.eqz (local.get $names)) (i32.ge_u (local.get $index) (i32.load (local.get $names)))) (then (return (i32.const 0))))
+    (local.set $at (i32.const 4))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $at (i32.add (i32.add (local.get $at) (i32.const 4)) (i32.load (i32.add (local.get $names) (local.get $at)))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $outputPointer (i32.add (i32.add (local.get $names) (local.get $at)) (i32.const 4)))
+    (global.set $outputLength (i32.load (i32.add (local.get $names) (local.get $at))))
+    (i32.const 1))
+  ;; A row of frame_css_animations_list: animation record i64 @0, element
+  ;; i64 @8, list index u32 @16, live u32 @20.
+  (global $FRAME_CSS_ROW_SIZE i32 (i32.const 24))
+  ;; A row of frame_css_animation_keyframes: offset f64 @0, keyframe index
+  ;; i32 @8, property u32 @12, composite u32 @16, value text u32 @20 and
+  ;; length @24, easing text u32 @28 and length @32.
+  (global $FRAME_CSS_KEYFRAME_ROW_SIZE i32 (i32.const 40))
+  ;; The output of frame_css_animation_view: duration f64 @0, delay f64 @8,
+  ;; iterations f64 @16, then the name, direction, fill, easing,
+  ;; composition and timeline texts, each a pointer and a length from @24.
+  (global $FRAME_CSS_VIEW_SIZE i32 (i32.const 72))
+
+  (data (i32.const 0x036d3e00) "animation-timing-function")
+  (data (i32.const 0x036d3e20) "animation-composition")
+  (data (i32.const 0x036d3e40) "color")
+  (data (i32.const 0x036d3e48) "replace")
+  (data (i32.const 0x036d3e50) "add")
+  (data (i32.const 0x036d3e58) "accumulate")
+  (data (i32.const 0x036d3e80) "The CSS animation is not an animation of the frame surface")
+  (data (i32.const 0x036d3ec0) "The engine refused the declaration of a CSS animation track")
+  (data (i32.const 0x036d3f00) "linear")
+
+  ;; ==========================================================================
+  ;; Entries
+  ;; ==========================================================================
+
+  (func $frameCssAt (param $state i32) (param $index i32) (result i32)
+    (i32.load (i32.add (i32.load offset=96 (local.get $state)) (i32.shl (local.get $index) (i32.const 2)))))
+
+  ;; The live entry of animation record $animation (of the animation-name
+  ;; list or free), or 0.
+  (func $frameCssFind (param $state i32) (param $animation i64) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $frameCssFindAny (local.get $state) (local.get $animation)))
+    (if (local.get $entry) (then (if (i32.eqz (i32.load offset=16 (local.get $entry))) (then (return (i32.const 0))))))
+    (local.get $entry))
+  ;; The entry of animation record $animation, live or left, or 0.
+  (func $frameCssFindAny (param $state i32) (param $animation i64) (result i32)
+    (local $index i32) (local $entry i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $animation)) (then (return (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; The entry, live or left, of animation record $animation, or 0 with
+  ;; the error set.
+  (func $frameCssRequire (param $state i32) (param $animation i64) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $frameCssFindAny (local.get $state) (local.get $animation)))
+    (if (i32.eqz (local.get $entry))
+      (then (call $setError (i32.const 11) (i32.const 0x036d3e80) (i32.const 58) (i32.const 0) (i32.const 0))))
+    (local.get $entry))
+
+  (func $frameCssProperty (param $entry i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=44 (local.get $entry)) (i32.mul (local.get $index) (global.get $FRAME_CSS_PROPERTY_SIZE))))
+
+  ;; Text $index of the entry's texts (0 name, 1 direction, 2 fill, 3
+  ;; easing, 4 composition, 5 timeline, 6 range start, 7 range end): its
+  ;; pointer; its length in $frameCssTextLength.
+  (global $frameCssTextLength (mut i32) (i32.const 0))
+  (func $frameCssText (param $entry i32) (param $index i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.load offset=56 (local.get $entry)))
+    (block $done (loop $skip
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $at (i32.add (i32.add (local.get $at) (i32.const 4)) (i32.load (local.get $at))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $skip)))
+    (global.set $frameCssTextLength (i32.load (local.get $at)))
+    (i32.add (local.get $at) (i32.const 4)))
+
+  ;; Frees the keyframes of $entry.
+  (func $frameCssKeyframesFree (param $entry i32)
+    (local $index i32) (local $property i32) (local $frame i32) (local $at i32)
+    (block $done (loop $properties
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+      (local.set $frame (i32.const 0))
+      (block $framesDone (loop $frames
+        (br_if $framesDone (i32.ge_u (local.get $frame) (i32.load offset=4 (local.get $property))))
+        (local.set $at (i32.add (i32.load offset=8 (local.get $property)) (i32.mul (local.get $frame) (global.get $FRAME_CSS_FRAME_SIZE))))
+        (if (i32.load offset=8 (local.get $at)) (then (call $free (i32.load offset=8 (local.get $at)))))
+        (if (i32.load offset=16 (local.get $at)) (then (call $free (i32.load offset=16 (local.get $at)))))
+        (if (i32.load offset=24 (local.get $at)) (then (call $free (i32.load offset=24 (local.get $at)))))
+        (local.set $frame (i32.add (local.get $frame) (i32.const 1)))
+        (br $frames)))
+      (call $free (i32.load offset=8 (local.get $property)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $properties)))
+    (if (i32.load offset=44 (local.get $entry)) (then (call $free (i32.load offset=44 (local.get $entry)))))
+    (i32.store offset=40 (local.get $entry) (i32.const 0))
+    (i32.store offset=44 (local.get $entry) (i32.const 0))
+    (local.set $at (i32.load offset=104 (local.get $entry)))
+    (if (local.get $at)
+      (then
+        (local.set $index (i32.const 0))
+        (block $bareDone (loop $bare
+          (br_if $bareDone (i32.ge_u (local.get $index) (i32.load (local.get $at))))
+          (call $free (i32.load offset=16 (i32.add (i32.add (local.get $at) (i32.const 8))
+            (i32.mul (local.get $index) (global.get $FRAME_CSS_BARE_SIZE)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $bare)))
+        (call $free (local.get $at))
+        (i32.store offset=104 (local.get $entry) (i32.const 0)))))
+
+  ;; Frees $entry; its record goes unless a host object holds it.
+  (func $frameCssFree (param $entry i32)
+    (local $record i32)
+    (call $frameCssKeyframesFree (local.get $entry))
+    (call $free (i32.load offset=24 (local.get $entry)))
+    (call $free (i32.load offset=56 (local.get $entry)))
+    (if (i32.load offset=96 (local.get $entry)) (then (call $free (i32.load offset=96 (local.get $entry)))))
+    (if (i32.eqz (i32.load offset=48 (local.get $entry)))
+      (then
+        (call $animationDependencyClear (i64.load (local.get $entry)) (i32.const 1))
+        (local.set $record (call $continuationFind (i64.load (local.get $entry)) (i32.const 28)))
+        (if (local.get $record) (then (call $continuationRelease (local.get $record))))))
+    (call $free (local.get $entry)))
+
+  ;; Frees the entries that left (live 0), keeping the order of the others.
+  ;; A free entry whose animation is idle leaves first. An entry that left
+  ;; and whose record a host object holds stays, so that the object reads
+  ;; its keyframes and can play it again (FRAME_TRACK_DECLARE), until the
+  ;; host releases the record (animation_release).
+  (func $frameCssCollect (param $state i32)
+    (local $index i32) (local $entry i32) (local $kept i32) (local $record i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+      (local.set $record (call $continuationFind (i64.load (local.get $entry)) (i32.const 28)))
+      (if (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 2))
+        (then
+          (if (i32.eqz (local.get $record))
+            (then (call $frameCssLeave (local.get $state) (local.get $entry)))
+            (else
+              (if (i32.eq (call $animationPlayStateOf (local.get $record)) (global.get $ANIMATION_PLAY_STATE_IDLE))
+                (then (call $frameCssLeave (local.get $state) (local.get $entry))))))))
+      (if (i32.or (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 0))
+            (i32.and (i32.ne (i32.load offset=48 (local.get $entry)) (i32.const 0)) (i32.ne (local.get $record) (i32.const 0))))
+        (then
+          (i32.store (i32.add (i32.load offset=96 (local.get $state)) (i32.shl (local.get $kept) (i32.const 2))) (local.get $entry))
+          (local.set $kept (i32.add (local.get $kept) (i32.const 1))))
+        (else (call $frameCssFree (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (i32.store offset=100 (local.get $state) (local.get $kept)))
+
+  ;; Marks $entry as left: a host object that holds its record keeps it.
+  (func $frameCssLeave (param $state i32) (param $entry i32)
+    (if (i32.eqz (i32.load offset=16 (local.get $entry))) (then (return)))
+    (i32.store offset=16 (local.get $entry) (i32.const 0))
+    (if (i32.load offset=48 (local.get $entry))
+      (then (call $frameNote (local.get $state) (global.get $FRAME_NOTE_ANIMATION_LEFT) (i64.load offset=8 (local.get $entry))
+        (i32.const 0) (i64.load (local.get $entry)) (f64.const 0) (i32.const 0) (i32.const 0)))))
+
+  ;; ==========================================================================
+  ;; Keyframes
+  ;; ==========================================================================
+
+  ;; An owned copy of text ($p, $n) as a u32 length, then the bytes.
+  (func $frameCssTextCopy (param $p i32) (param $n i32) (result i32)
+    (local $copy i32)
+    (local.set $copy (call $allocate (i32.add (local.get $n) (i32.const 4))))
+    (i32.store (local.get $copy) (local.get $n))
+    (memory.copy (i32.add (local.get $copy) (i32.const 4)) (local.get $p) (local.get $n))
+    (local.get $copy))
+
+  ;; The camelCase field name of CSS property name ($p, $n), transient; its
+  ;; length in $frameCssTextLength.
+  (func $frameCssCamel (param $p i32) (param $n i32) (result i32)
+    (local $out i32) (local $read i32) (local $write i32) (local $byte i32) (local $upper i32)
+    (local.set $out (call $allocateTransient (i32.add (local.get $n) (i32.const 1))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $read) (local.get $n)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $p) (local.get $read))))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 45)) (i32.ne (local.get $write) (i32.const 0)))
+        (then (local.set $upper (i32.const 1)))
+        (else
+          (if (i32.and (local.get $upper) (i32.and (i32.ge_u (local.get $byte) (i32.const 97)) (i32.le_u (local.get $byte) (i32.const 122))))
+            (then (local.set $byte (i32.sub (local.get $byte) (i32.const 32)))))
+          (if (i32.ne (local.get $byte) (i32.const 45))
+            (then
+              (i32.store8 (i32.add (local.get $out) (local.get $write)) (local.get $byte))
+              (local.set $write (i32.add (local.get $write) (i32.const 1)))))
+          (local.set $upper (i32.const 0))))
+      (local.set $read (i32.add (local.get $read) (i32.const 1)))
+      (br $bytes)))
+    (global.set $frameCssTextLength (local.get $write))
+    (local.get $out))
+
+  ;; The computed value text of animation property $property on element
+  ;; $element (its value beneath the animations: the underlying value of
+  ;; Web Animations 1, 5.3.4), transient; its length in
+  ;; $frameCssTextLength; 0 when the element has none.
+  (func $frameCssUnderlying (param $property i32) (param $element i64) (result i32)
+    (call $frameCssComputed (local.get $property) (local.get $element) (i32.const 0) (i32.const 0)))
+  ;; The computed value text of property $property on element $element
+  ;; when it declares CSS-wide keyword ($keyword, $keywordLength) above
+  ;; its whole cascade (cascade_offer_override: initial, inherit and unset
+  ;; as any declaration, revert to the user agent origin, revert-layer to
+  ;; the element's own cascade), or with no keyword its underlying value;
+  ;; transient, its length in $frameCssTextLength; 0 when the element has
+  ;; none. The keyword's resolution is transient: the element's stored
+  ;; record stays, and its view is its own ("keyword-resolution").
+  (func $frameCssComputed (param $property i32) (param $element i64) (param $keyword i32) (param $keywordLength i32) (result i32)
+    (local $name i32) (local $length i32) (local $view i64) (local $text i32) (local $ok i32) (local $node i32) (local $parent i32)
+    (local $camel i32)
+    (if (i32.eqz (call $animationPropertyNameOperation (local.get $property))) (then (return (i32.const 0))))
+    (local.set $name (global.get $outputPointer))
+    (local.set $length (global.get $outputLength))
+    (local.set $node (call $requireNode (local.get $element)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    ;; The element's computed values without their animation samples
+    ;; (computed_view_capture without samples).
+    (local.set $view (call $computedViewGetOperation (local.get $element)
+      (select (i32.const 0x036d3f50) (i32.const 0) (local.get $keyword)) (select (i32.const 18) (i32.const 0) (local.get $keyword))
+      (global.get $frameCssCatalog)))
+    (if (i64.eqz (local.get $view)) (then (return (i32.const 0))))
+    ;; The capture reads the element's current record.
+    (drop (call $styleElementResolve (local.get $node)))
+    (if (local.get $keyword)
+      (then
+        (local.set $parent (call $slotFlatTreeParentIndex (call $nodeIndexFromPointer (local.get $node))))
+        (if (local.get $parent)
+          (then (if (i32.ne (i32.load (call $slotNode (local.get $parent))) (i32.const 1)) (then (local.set $parent (i32.const 0))))))
+        (local.set $camel (call $frameCssCamel (local.get $name) (local.get $length)))
+        (call $cascadeBegin)
+        (drop (call $cascadeElementCollectOperation (local.get $element) (i32.const 0) (i32.const 0)))
+        (call $cascadeOfferOverrideOperation (local.get $camel) (global.get $frameCssTextLength) (local.get $keyword) (local.get $keywordLength))
+        (drop (call $cascadeFinish))
+        (drop (call $computedStyleResolveOperation (local.get $element) (call $handleForIndex (local.get $parent))
+          (global.get $COMPUTED_RESOLVE_TRANSIENT)))))
+    (if (call $computedViewCaptureOperation (local.get $view) (global.get $frameCssCatalog) (i32.const 0))
+      (then
+        (if (call $computedValueTextOperation (local.get $view) (local.get $name) (local.get $length) (i64.const 0))
+          (then
+            (local.set $text (call $allocateTransient (i32.add (global.get $outputLength) (i32.const 1))))
+            (memory.copy (local.get $text) (global.get $outputPointer) (global.get $outputLength))
+            (global.set $frameCssTextLength (global.get $outputLength))
+            (local.set $ok (i32.const 1))))))
+    (drop (call $computedViewReleaseOperation (local.get $view)))
+    (select (local.get $text) (i32.const 0) (local.get $ok)))
+  (data (i32.const 0x036d3f50) "keyword-resolution")
+  ;; The font catalog of the update in progress, whose faces resolve the
+  ;; computed values (frame_css_animations_update).
+  (global $frameCssCatalog (mut i64) (i64.const 0))
+
+  ;; The canonical value of keyframe value text ($p, $n) of property
+  ;; $property on element $element (animation_value_from_text): a value
+  ;; invalid at computed-value time or a CSS-wide keyword takes the
+  ;; underlying value, currentcolor the element's color or its parent's.
+  ;; An owned copy, or 0 with the error set.
+  (func $frameCssValue (param $property i32) (param $p i32) (param $n i32) (param $element i64) (param $depth i32) (result i32)
+    (local $status i32) (local $text i32) (local $color i32) (local $target i64)
+    (local.set $status (call $animationValueFromText (local.get $property) (local.get $p) (local.get $n) (local.get $element)
+      (i32.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)))
+    (if (i32.eq (local.get $status) (global.get $KEYFRAME_VALUE_READY))
+      (then (return (call $frameValueCopy (global.get $outputPointer)))))
+    (if (i32.or (i32.eqz (local.get $status)) (i32.ge_u (local.get $depth) (i32.const 2))) (then (return (i32.const 0))))
+    (if (i32.or (i32.eq (local.get $status) (global.get $KEYFRAME_VALUE_UNSET)) (i32.eq (local.get $status) (global.get $KEYFRAME_VALUE_KEYWORD)))
+      (then
+        (if (i32.eq (local.get $status) (global.get $KEYFRAME_VALUE_KEYWORD))
+          (then
+            (local.set $color (call $computedTrimStart (local.get $p) (i32.add (local.get $p) (local.get $n))))
+            (local.set $text (call $frameCssComputed (local.get $property) (local.get $element) (local.get $color)
+              (i32.sub (call $computedTrimEnd (local.get $color) (i32.add (local.get $p) (local.get $n))) (local.get $color)))))
+          (else (local.set $text (call $frameCssUnderlying (local.get $property) (local.get $element)))))
+        (if (i32.eqz (local.get $text)) (then (return (i32.const 0))))
+        (return (call $frameCssValue (local.get $property) (local.get $text) (global.get $frameCssTextLength) (local.get $element)
+          (i32.add (local.get $depth) (i32.const 1))))))
+    ;; currentcolor: the color of the element, or of its parent for the
+    ;; color property.
+    (local.set $target (local.get $element))
+    (if (i32.eq (local.get $status) (global.get $KEYFRAME_VALUE_NEEDS_PARENT_COLOR))
+      (then (local.set $target (call $frameCssParentElement (local.get $element)))))
+    (local.set $color (call $animationPropertyId (i32.const 0x036d3e40) (i32.const 5)))
+    (if (i64.eqz (local.get $target)) (then (return (i32.const 0))))
+    (local.set $text (call $frameCssUnderlying (local.get $color) (local.get $target)))
+    (if (i32.eqz (local.get $text)) (then (return (i32.const 0))))
+    (if (i32.ne (call $animationValueFromText (local.get $color) (local.get $text) (global.get $frameCssTextLength) (local.get $target)
+          (i32.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)) (global.get $KEYFRAME_VALUE_READY))
+      (then (return (i32.const 0))))
+    (local.set $color (global.get $outputPointer))
+    (if (i32.ne (call $animationValueFromText (local.get $property) (local.get $p) (local.get $n) (local.get $element) (i32.const 1)
+          (f64.load offset=$VALUE_ENVELOPE_VALUES (local.get $color)) (f64.load offset=8 (i32.add (local.get $color) (global.get $VALUE_ENVELOPE_VALUES)))
+          (f64.load offset=16 (i32.add (local.get $color) (global.get $VALUE_ENVELOPE_VALUES)))
+          (f64.load offset=24 (i32.add (local.get $color) (global.get $VALUE_ENVELOPE_VALUES)))) (global.get $KEYFRAME_VALUE_READY))
+      (then (return (i32.const 0))))
+    (call $frameValueCopy (global.get $outputPointer)))
+
+  ;; The parent element of element $element, or 0.
+  (func $frameCssParentElement (param $element i64) (result i64)
+    (local $node i32) (local $parent i32)
+    (local.set $node (call $requireNode (local.get $element)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (local.set $parent (i32.load offset=12 (local.get $node)))
+    (if (i32.eqz (local.get $parent)) (then (return (i64.const 0))))
+    (if (i32.ne (i32.load (call $slotNode (local.get $parent))) (i32.const 1)) (then (return (i64.const 0))))
+    (call $handleForIndex (local.get $parent)))
+
+  ;; The composite index of composite text ($p, $n): 0 replace, 1 add, 2
+  ;; accumulate; -1 for another text.
+  (func $frameCssComposite (param $p i32) (param $n i32) (result i32)
+    (if (call $stringsEqual (local.get $p) (local.get $n) (i32.const 0x036d3e48) (i32.const 7)) (then (return (i32.const 0))))
+    (if (call $stringsEqual (local.get $p) (local.get $n) (i32.const 0x036d3e50) (i32.const 3)) (then (return (i32.const 1))))
+    (if (call $stringsEqual (local.get $p) (local.get $n) (i32.const 0x036d3e58) (i32.const 10)) (then (return (i32.const 2))))
+    (i32.const -1))
+
+  ;; Computes the keyframes of $entry on element $element from @keyframes
+  ;; rule $rule (CSS Animations 1, 3): each keyframe's declarations, the
+  ;; last of a property at an offset winning, its timing function (the
+  ;; entry's easing by default) and its composition; each property's
+  ;; keyframes at offsets 0 and 1 that the rule lacks take the underlying
+  ;; value, in the rule's keyframe at that offset or in a new keyframe with
+  ;; the entry's easing that replaces (Web Animations 1, 5.3.4). The
+  ;; effects on the properties that other values depend on (font-size and
+  ;; custom properties) register at time $time for computed resolution
+  ;; ($frameCssDependencies). Returns 0 with the error set, else 1.
+  (func $frameCssKeyframes (param $entry i32) (param $element i64) (param $rule i64) (param $time f64) (result i32)
+    (local $records i32) (local $count i32) (local $frames i32) (local $index i32) (local $record i32) (local $frame i32)
+    (local $handle i64) (local $declarations i32) (local $declaration i32) (local $name i32) (local $nameLength i32)
+    (local $value i32) (local $valueLength i32) (local $property i32) (local $decls i32) (local $declCount i32)
+    (local $easings i32) (local $composites i32) (local $offsets i32) (local $ids i32) (local $idCount i32)
+    (local $row i32) (local $properties i32) (local $slots i32) (local $propertyIndex i32) (local $out i32) (local $written i32)
+    (local $at i32) (local $found i32) (local $hasStart i32) (local $hasEnd i32) (local $underlying i32)
+    (local $easingText i32) (local $easingLength i32) (local $composite i32) (local $total i32) (local $keyframe i32)
+    (local $node i32) (local $bare i32) (local $bareCount i32) (local $bareRows i32)
+    ;; The values substitute and compute against the element's current
+    ;; style.
+    (local.set $node (call $requireNode (local.get $element)))
+    (if (local.get $node) (then (drop (call $styleElementResolve (local.get $node)))))
+    (local.set $count (call $cssKeyframesFramesOperation (local.get $rule)))
+    (local.set $records (global.get $outputPointer))
+    (if (local.get $count)
+      (then (local.set $frames (i32.add (i32.load offset=$KEYFRAME_RECORD_FRAME (i32.add (local.get $records)
+        (i32.mul (i32.sub (local.get $count) (i32.const 1)) (global.get $KEYFRAME_RECORD_SIZE)))) (i32.const 1)))))
+    (i32.store offset=92 (local.get $entry) (local.get $frames))
+    (if (i32.load offset=96 (local.get $entry)) (then (call $free (i32.load offset=96 (local.get $entry)))))
+    (i32.store offset=96 (local.get $entry) (i32.const 0))
+    ;; Each keyframe's offset, easing text (pointer, length; 0 for the
+    ;; entry's) and composite index (-1 for the effect's).
+    (local.set $offsets (call $allocateTransient (i32.add (i32.shl (local.get $frames) (i32.const 3)) (i32.const 8))))
+    (local.set $easings (call $allocateTransient (i32.add (i32.shl (local.get $frames) (i32.const 3)) (i32.const 8))))
+    (local.set $composites (call $allocateTransient (i32.add (i32.shl (local.get $frames) (i32.const 2)) (i32.const 4))))
+    (memory.fill (local.get $easings) (i32.const 0) (i32.shl (local.get $frames) (i32.const 3)))
+    (memory.fill (local.get $composites) (i32.const 0xff) (i32.shl (local.get $frames) (i32.const 2)))
+    ;; Whether each keyframe declares a property that Sandom does not
+    ;; animate (a byte each).
+    (local.set $bare (call $allocateTransient (i32.add (local.get $frames) (i32.const 4))))
+    (memory.fill (local.get $bare) (i32.const 0) (local.get $frames))
+    ;; The declarations: property u32 @0, keyframe u32 @4, value text and
+    ;; length @8, property name and length @16.
+    (local.set $total (i32.const 64))
+    (local.set $decls (call $allocateTransient (i32.shl (local.get $total) (i32.const 5))))
+    (local.set $ids (call $allocateTransient (i32.const 256)))
+    (block $collected (loop $records
+      (br_if $collected (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $index) (global.get $KEYFRAME_RECORD_SIZE))))
+      (local.set $frame (i32.load offset=$KEYFRAME_RECORD_FRAME (local.get $record)))
+      (f64.store (i32.add (local.get $offsets) (i32.shl (local.get $frame) (i32.const 3)))
+        (f64.load offset=$KEYFRAME_RECORD_OFFSET (local.get $record)))
+      (local.set $handle (i64.load offset=$KEYFRAME_RECORD_RULE (local.get $record)))
+      (local.set $declarations (call $cssRuleDeclarationCountOperation (local.get $handle)))
+      (local.set $declaration (i32.const 0))
+      (block $declared (loop $each
+        (br_if $declared (i32.ge_u (local.get $declaration) (local.get $declarations)))
+        (drop (call $cssRuleDeclarationPropertyOperation (local.get $handle) (local.get $declaration)))
+        (local.set $name (global.get $outputPointer))
+        (local.set $nameLength (global.get $outputLength))
+        (drop (call $cssRuleDeclarationValueOperation (local.get $handle) (local.get $declaration)))
+        (local.set $value (global.get $outputPointer))
+        (local.set $valueLength (global.get $outputLength))
+        (block $next
+          ;; A keyframe's timing function; one that substitutes is ignored,
+          ;; as browsers ignore it, and the keyframe takes the entry's.
+          (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036d3e00) (i32.const 25))
+            (then
+              (br_if $next (call $cssValueHasSubstitution (local.get $value) (i32.const 0) (local.get $valueLength)))
+              (i32.store (i32.add (local.get $easings) (i32.shl (local.get $frame) (i32.const 3))) (local.get $value))
+              (i32.store offset=4 (i32.add (local.get $easings) (i32.shl (local.get $frame) (i32.const 3))) (local.get $valueLength))
+              (br $next)))
+          (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036d3e20) (i32.const 21))
+            (then
+              (i32.store (i32.add (local.get $composites) (i32.shl (local.get $frame) (i32.const 2)))
+                (call $frameCssComposite (local.get $value) (local.get $valueLength)))
+              (br $next)))
+          ;; A custom property (property 0) animates in computed
+          ;; resolution ($frameCssDependencies).
+          (local.set $property (i32.const 0))
+          (if (i32.eqz (call $frameCssCustomName (local.get $name) (local.get $nameLength)))
+            (then
+              (local.set $property (call $animationPropertyForOperation (local.get $element) (local.get $name) (local.get $nameLength)))
+              (global.set $errorKind (i32.const 0))
+              (if (i32.eqz (local.get $property))
+                (then
+                  (call $frameCssUnanimated (local.get $entry) (local.get $element) (local.get $name) (local.get $nameLength))
+                  ;; A keyframe ignores the animation-* properties (CSS
+                  ;; Animations 1, 3); it keeps one that Sandom does not
+                  ;; animate, without its value.
+                  (if (i32.eqz (i32.and (i32.ge_u (local.get $nameLength) (i32.const 10))
+                        (call $stringsEqual (local.get $name) (i32.const 10) (i32.const 0x036d3e00) (i32.const 10))))
+                    (then (i32.store8 (i32.add (local.get $bare) (local.get $frame)) (i32.const 1))))))
+              (br_if $next (i32.eqz (local.get $property)))))
+          (if (i32.ge_u (local.get $declCount) (local.get $total))
+            (then
+              (local.set $at (call $allocateTransient (i32.shl (local.get $total) (i32.const 6))))
+              (memory.copy (local.get $at) (local.get $decls) (i32.shl (local.get $total) (i32.const 5)))
+              (local.set $decls (local.get $at))
+              (local.set $total (i32.shl (local.get $total) (i32.const 1)))))
+          (local.set $row (i32.add (local.get $decls) (i32.shl (local.get $declCount) (i32.const 5))))
+          (i32.store (local.get $row) (local.get $property))
+          (i32.store offset=4 (local.get $row) (local.get $frame))
+          (i32.store offset=8 (local.get $row) (local.get $value))
+          (i32.store offset=12 (local.get $row) (local.get $valueLength))
+          (i32.store offset=16 (local.get $row) (local.get $name))
+          (i32.store offset=20 (local.get $row) (local.get $nameLength))
+          (local.set $declCount (i32.add (local.get $declCount) (i32.const 1)))
+          ;; The property's first declaration lists it.
+          (local.set $at (i32.const 0)) (local.set $found (i32.const 0))
+          (block $listed (loop $known
+            (br_if $listed (i32.ge_u (local.get $at) (local.get $idCount)))
+            (if (i32.eq (i32.load (i32.add (local.get $ids) (i32.shl (local.get $at) (i32.const 2)))) (local.get $property))
+              (then (local.set $found (i32.const 1)) (br $listed)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $known)))
+          (if (i32.and (i32.and (i32.eqz (local.get $found)) (i32.ne (local.get $property) (i32.const 0)))
+                (i32.lt_u (local.get $idCount) (i32.const 64)))
+            (then
+              (i32.store (i32.add (local.get $ids) (i32.shl (local.get $idCount) (i32.const 2))) (local.get $property))
+              (local.set $idCount (i32.add (local.get $idCount) (i32.const 1))))))
+        (local.set $declaration (i32.add (local.get $declaration) (i32.const 1)))
+        (br $each)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    ;; Whether the keyframes follow the element: a value that substitutes,
+    ;; counts siblings or is a CSS-wide keyword, or the name of a logical
+    ;; longhand (animation_keyframes_follow_element_set).
+    (local.set $at (call $allocateTransient (i32.add (i32.shl (local.get $declCount) (i32.const 4)) (i32.const 8))))
+    (local.set $index (i32.const 0))
+    (block $listedTexts (loop $texts
+      (br_if $listedTexts (i32.ge_u (local.get $index) (local.get $declCount)))
+      (local.set $row (i32.add (local.get $decls) (i32.shl (local.get $index) (i32.const 5))))
+      (i64.store (i32.add (local.get $at) (i32.shl (local.get $index) (i32.const 4))) (i64.load offset=8 (local.get $row)))
+      (i64.store offset=8 (i32.add (local.get $at) (i32.shl (local.get $index) (i32.const 4))) (i64.load offset=16 (local.get $row)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $texts)))
+    (drop (call $animationKeyframesFollowElementSetOperation (i64.load (local.get $entry)) (local.get $at)
+      (i32.shl (local.get $declCount) (i32.const 1))))
+    (local.set $index (i32.const 0))
+    (call $frameCssKeyframesFree (local.get $entry))
+    (local.set $properties (call $allocate (i32.add (i32.mul (local.get $idCount) (global.get $FRAME_CSS_PROPERTY_SIZE)) (i32.const 4))))
+    (i32.store offset=44 (local.get $entry) (local.get $properties))
+    (i32.store offset=40 (local.get $entry) (local.get $idCount))
+    (local.set $slots (call $allocateTransient (i32.add (i32.shl (local.get $frames) (i32.const 2)) (i32.const 4))))
+    (block $propertiesDone (loop $eachProperty
+      (br_if $propertiesDone (i32.ge_u (local.get $propertyIndex) (local.get $idCount)))
+      (local.set $property (i32.load (i32.add (local.get $ids) (i32.shl (local.get $propertyIndex) (i32.const 2)))))
+      ;; The property's declaration in each keyframe: the last one.
+      (memory.fill (local.get $slots) (i32.const 0xff) (i32.shl (local.get $frames) (i32.const 2)))
+      (local.set $index (i32.const 0))
+      (block $scanned (loop $scan
+        (br_if $scanned (i32.ge_u (local.get $index) (local.get $declCount)))
+        (local.set $row (i32.add (local.get $decls) (i32.shl (local.get $index) (i32.const 5))))
+        (if (i32.eq (i32.load (local.get $row)) (local.get $property))
+          (then (i32.store (i32.add (local.get $slots) (i32.shl (i32.load offset=4 (local.get $row)) (i32.const 2))) (local.get $index))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $scan)))
+      ;; Implicit keyframes: offset 0 and 1 without a value of the property.
+      (local.set $hasStart (i32.const 0)) (local.set $hasEnd (i32.const 0)) (local.set $written (i32.const 0))
+      (local.set $index (i32.const 0))
+      (block $counted (loop $count
+        (br_if $counted (i32.ge_u (local.get $index) (local.get $frames)))
+        (if (i32.ge_s (i32.load (i32.add (local.get $slots) (i32.shl (local.get $index) (i32.const 2)))) (i32.const 0))
+          (then
+            (local.set $written (i32.add (local.get $written) (i32.const 1)))
+            (if (f64.eq (f64.load (i32.add (local.get $offsets) (i32.shl (local.get $index) (i32.const 3)))) (f64.const 0))
+              (then (local.set $hasStart (i32.const 1))))
+            (if (f64.eq (f64.load (i32.add (local.get $offsets) (i32.shl (local.get $index) (i32.const 3)))) (f64.const 1))
+              (then (local.set $hasEnd (i32.const 1))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $count)))
+      ;; A keyframe at offset 0 or 1 of the rule takes the underlying value.
+      (local.set $underlying (i32.const 0))
+      (if (i32.or (i32.eqz (local.get $hasStart)) (i32.eqz (local.get $hasEnd)))
+        (then
+          (local.set $underlying (call $frameCssUnderlying (local.get $property) (local.get $element)))
+          (if (i32.eqz (local.get $underlying)) (then (return (i32.const 0))))
+          (local.set $underlying (call $frameCssValue (local.get $property) (local.get $underlying) (global.get $frameCssTextLength)
+            (local.get $element) (i32.const 0)))
+          (if (i32.eqz (local.get $underlying)) (then (return (i32.const 0))))))
+      (if (i32.eqz (local.get $hasStart))
+        (then
+          (if (i32.and (i32.ne (local.get $frames) (i32.const 0))
+                (f64.eq (f64.load (local.get $offsets)) (f64.const 0)))
+            (then (i32.store (local.get $slots) (i32.const -2)))
+            (else (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+          (local.set $written (i32.add (local.get $written) (select (i32.const 1) (i32.const 0)
+            (i32.and (i32.ne (local.get $frames) (i32.const 0)) (f64.eq (f64.load (local.get $offsets)) (f64.const 0))))))))
+      (if (i32.eqz (local.get $hasEnd))
+        (then
+          (if (i32.and (i32.ne (local.get $frames) (i32.const 0))
+                (f64.eq (f64.load (i32.add (local.get $offsets) (i32.shl (i32.sub (local.get $frames) (i32.const 1)) (i32.const 3))))
+                  (f64.const 1)))
+            (then
+              (if (i32.ne (i32.load (i32.add (local.get $slots) (i32.shl (i32.sub (local.get $frames) (i32.const 1)) (i32.const 2))))
+                    (i32.const -2))
+                (then (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+              (i32.store (i32.add (local.get $slots) (i32.shl (i32.sub (local.get $frames) (i32.const 1)) (i32.const 2))) (i32.const -3)))
+            (else (local.set $written (i32.add (local.get $written) (i32.const 1)))))))
+      (local.set $out (call $allocate (i32.add (i32.mul (local.get $written) (global.get $FRAME_CSS_FRAME_SIZE)) (i32.const 4))))
+      (local.set $row (call $frameCssProperty (local.get $entry) (local.get $propertyIndex)))
+      (i32.store (local.get $row) (local.get $property))
+      (i32.store offset=4 (local.get $row) (i32.const 0))
+      (i32.store offset=8 (local.get $row) (local.get $out))
+      (i32.store offset=12 (local.get $row) (i32.const -1))
+      (i64.store offset=16 (local.get $row) (i64.const 0))
+      (local.set $written (i32.const 0))
+      ;; A new keyframe at offset 0.
+      (if (i32.and (i32.eqz (local.get $hasStart))
+            (i32.eqz (i32.and (i32.ne (local.get $frames) (i32.const 0)) (f64.eq (f64.load (local.get $offsets)) (f64.const 0)))))
+        (then
+          (if (i32.eqz (call $frameCssFrameWrite (local.get $entry) (local.get $out) (f64.const 0) (i32.const 0) (i32.const 0) (i32.const 1)
+                (call $frameValueCopy (local.get $underlying)) (i32.const -1)))
+            (then (return (i32.const 0))))
+          (local.set $written (i32.const 1))))
+      (local.set $index (i32.const 0))
+      (block $written (loop $keyframes
+        (br_if $written (i32.ge_u (local.get $index) (local.get $frames)))
+        (local.set $keyframe (i32.load (i32.add (local.get $slots) (i32.shl (local.get $index) (i32.const 2)))))
+        (if (i32.ne (local.get $keyframe) (i32.const -1))
+          (then
+            (local.set $easingText (i32.load (i32.add (local.get $easings) (i32.shl (local.get $index) (i32.const 3)))))
+            (local.set $easingLength (i32.load offset=4 (i32.add (local.get $easings) (i32.shl (local.get $index) (i32.const 3)))))
+            (local.set $composite (i32.add (i32.load (i32.add (local.get $composites) (i32.shl (local.get $index) (i32.const 2)))) (i32.const 1)))
+            (if (i32.lt_s (local.get $keyframe) (i32.const -1))
+              (then (local.set $value (call $frameValueCopy (local.get $underlying))))
+              (else
+                (local.set $row (i32.add (local.get $decls) (i32.shl (local.get $keyframe) (i32.const 5))))
+                (local.set $value (call $frameCssValue (local.get $property) (i32.load offset=8 (local.get $row))
+                  (i32.load offset=12 (local.get $row)) (local.get $element) (i32.const 0)))
+                (if (i32.eqz (local.get $value)) (then (return (i32.const 0))))))
+            (if (i32.eqz (call $frameCssFrameWrite (local.get $entry)
+                  (i32.add (local.get $out) (i32.mul (local.get $written) (global.get $FRAME_CSS_FRAME_SIZE)))
+                  (f64.load (i32.add (local.get $offsets) (i32.shl (local.get $index) (i32.const 3))))
+                  (local.get $easingText) (local.get $easingLength) (local.get $composite) (local.get $value) (local.get $index)))
+              (then (return (i32.const 0))))
+            (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $keyframes)))
+      ;; A new keyframe at offset 1.
+      (if (i32.and (i32.eqz (local.get $hasEnd))
+            (i32.eqz (i32.and (i32.ne (local.get $frames) (i32.const 0))
+              (f64.eq (f64.load (i32.add (local.get $offsets) (i32.shl (i32.sub (local.get $frames) (i32.const 1)) (i32.const 3))))
+                (f64.const 1)))))
+        (then
+          (if (i32.eqz (call $frameCssFrameWrite (local.get $entry)
+                (i32.add (local.get $out) (i32.mul (local.get $written) (global.get $FRAME_CSS_FRAME_SIZE)))
+                (f64.const 1) (i32.const 0) (i32.const 0) (i32.const 1) (call $frameValueCopy (local.get $underlying)) (local.get $frames)))
+            (then (return (i32.const 0))))
+          (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+      (i32.store offset=4 (call $frameCssProperty (local.get $entry) (local.get $propertyIndex)) (local.get $written))
+      (if (local.get $underlying) (then (call $free (local.get $underlying))))
+      (local.set $propertyIndex (i32.add (local.get $propertyIndex) (i32.const 1)))
+      (br $eachProperty)))
+    ;; The keyframes that declare only properties Sandom does not animate.
+    (local.set $index (i32.const 0))
+    (block $bareCounted (loop $bareCount
+      (br_if $bareCounted (i32.ge_u (local.get $index) (local.get $frames)))
+      (if (i32.load8_u (i32.add (local.get $bare) (local.get $index)))
+        (then
+          (local.set $found (i32.const 0))
+          (local.set $at (i32.const 0))
+          (block $animated (loop $declarationsOf
+            (br_if $animated (i32.ge_u (local.get $at) (local.get $declCount)))
+            (local.set $row (i32.add (local.get $decls) (i32.shl (local.get $at) (i32.const 5))))
+            (if (i32.and (i32.ne (i32.load (local.get $row)) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $row)) (local.get $index)))
+              (then (local.set $found (i32.const 1)) (br $animated)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $declarationsOf)))
+          (if (local.get $found)
+            (then (i32.store8 (i32.add (local.get $bare) (local.get $index)) (i32.const 0)))
+            (else (local.set $bareCount (i32.add (local.get $bareCount) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bareCount)))
+    (if (local.get $bareCount)
+      (then
+        (local.set $bareRows (call $allocate (i32.add (i32.mul (local.get $bareCount) (global.get $FRAME_CSS_BARE_SIZE)) (i32.const 8))))
+        (i32.store (local.get $bareRows) (local.get $bareCount))
+        (i32.store offset=104 (local.get $entry) (local.get $bareRows))
+        (local.set $written (i32.const 0))
+        (local.set $index (i32.const 0))
+        (block $bareWritten (loop $bareWrite
+          (br_if $bareWritten (i32.ge_u (local.get $index) (local.get $frames)))
+          (if (i32.load8_u (i32.add (local.get $bare) (local.get $index)))
+            (then
+              (local.set $row (i32.add (i32.add (local.get $bareRows) (i32.const 8)) (i32.mul (local.get $written) (global.get $FRAME_CSS_BARE_SIZE))))
+              (f64.store (local.get $row) (f64.load (i32.add (local.get $offsets) (i32.shl (local.get $index) (i32.const 3)))))
+              (i32.store offset=8 (local.get $row) (local.get $index))
+              (i32.store offset=12 (local.get $row)
+                (i32.add (i32.load (i32.add (local.get $composites) (i32.shl (local.get $index) (i32.const 2)))) (i32.const 1)))
+              (local.set $easingText (i32.load (i32.add (local.get $easings) (i32.shl (local.get $index) (i32.const 3)))))
+              (local.set $easingLength (i32.load offset=4 (i32.add (local.get $easings) (i32.shl (local.get $index) (i32.const 3)))))
+              (if (i32.eqz (local.get $easingText))
+                (then
+                  (local.set $easingText (call $frameCssText (local.get $entry) (i32.const 3)))
+                  (local.set $easingLength (global.get $frameCssTextLength))))
+              (i32.store offset=16 (local.get $row) (call $frameCssTextCopy (local.get $easingText) (local.get $easingLength)))
+              (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $bareWrite)))))
+    (call $frameCssDependencies (local.get $entry) (local.get $element) (local.get $time) (local.get $decls) (local.get $declCount)
+      (local.get $offsets) (local.get $easings) (local.get $composites) (local.get $frames)))
+
+  ;; Writes keyframe $frame of an entry's property: offset $offset, easing
+  ;; text ($easing, $easingLength) or the entry's for 0, composite
+  ;; $composite, owned value $value, keyframe index $keyframe. Returns 0
+  ;; with the error set, else 1.
+  (func $frameCssFrameWrite (param $entry i32) (param $frame i32) (param $offset f64) (param $easing i32) (param $easingLength i32)
+    (param $composite i32) (param $value i32) (param $keyframe i32) (result i32)
+    (memory.fill (local.get $frame) (i32.const 0) (global.get $FRAME_CSS_FRAME_SIZE))
+    (if (i32.eqz (local.get $easing))
+      (then
+        (local.set $easing (call $frameCssText (local.get $entry) (i32.const 3)))
+        (local.set $easingLength (global.get $frameCssTextLength))))
+    (f64.store (local.get $frame) (local.get $offset))
+    (i32.store offset=12 (local.get $frame) (local.get $composite))
+    (i32.store offset=16 (local.get $frame) (local.get $value))
+    (i32.store offset=20 (local.get $frame) (local.get $keyframe))
+    (i32.store offset=24 (local.get $frame) (call $frameCssTextCopy (local.get $easing) (local.get $easingLength)))
+    (i32.store offset=8 (local.get $frame) (call $frameEasing (local.get $easing) (local.get $easingLength)))
+    (i32.ne (i32.load offset=8 (local.get $frame)) (i32.const 0)))
+
+  ;; Whether property name ($p, $n) names a custom property.
+  (func $frameCssCustomName (param $p i32) (param $n i32) (result i32)
+    (i32.and (i32.ge_u (local.get $n) (i32.const 2)) (i32.eq (i32.load16_u (local.get $p)) (i32.const 0x2d2d))))
+
+  ;; The composite keyword of composite code $code (0 the effect's "auto",
+  ;; 1 replace, 2 add, 3 accumulate): its pointer; its length in
+  ;; $frameCssTextLength.
+  (func $frameCssCompositeText (param $code i32) (result i32)
+    (local $at i32)
+    ;; The keyword list "\04auto\07replace\03add\0aaccumulate".
+    (local.set $at (i32.const 0x036e5e21))
+    (block $done (loop $skip
+      (br_if $done (i32.eqz (local.get $code)))
+      (local.set $at (i32.add (i32.add (local.get $at) (i32.const 1)) (i32.load8_u (local.get $at))))
+      (local.set $code (i32.sub (local.get $code) (i32.const 1)))
+      (br $skip)))
+    (global.set $frameCssTextLength (i32.load8_u (local.get $at)))
+    (i32.add (local.get $at) (i32.const 1)))
+
+  ;; The effects of $entry on the properties that other values depend on
+  ;; apply in computed resolution (animation_dependency_set): a property
+  ;; that the engine computes (font-size) from its keyframes, and each
+  ;; custom property from its specified values ($decls rows of property 0)
+  ;; at the rule's $frames keyframes ($offsets, $easings, $composites), a
+  ;; missing keyframe at offset 0 or 1 taking the underlying value. Their
+  ;; engine tracks, if any, hold the timing and send the events. Returns 0
+  ;; with the error set, else 1.
+  (func $frameCssDependencies (param $entry i32) (param $element i64) (param $time f64) (param $decls i32) (param $declCount i32)
+    (param $offsets i32) (param $easings i32) (param $composites i32) (param $frames i32) (result i32)
+    (local $index i32) (local $property i32) (local $id i32) (local $count i32) (local $rows i32) (local $row i32) (local $frame i32)
+    (local $keyframe i32) (local $other i32) (local $last i32) (local $written i32) (local $result i32)
+    (local $easingText i32) (local $easingLength i32) (local $records i32)
+    (block $done (loop $properties
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+      (local.set $id (i32.load (local.get $property)))
+      (if (call $renderer_engine_animationPropertyComputed (local.get $id))
+        (then
+          (local.set $count (i32.load offset=4 (local.get $property)))
+          (local.set $rows (call $allocateTransient (i32.add (i32.mul (local.get $count) (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE)) (i32.const 8))))
+          (memory.fill (local.get $rows) (i32.const 0) (i32.mul (local.get $count) (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE)))
+          (local.set $frame (i32.const 0))
+          (block $written (loop $each
+            (br_if $written (i32.ge_u (local.get $frame) (local.get $count)))
+            (local.set $row (i32.add (local.get $rows) (i32.mul (local.get $frame) (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE))))
+            (local.set $keyframe (i32.add (i32.load offset=8 (local.get $property)) (i32.mul (local.get $frame) (global.get $FRAME_CSS_FRAME_SIZE))))
+            (f64.store offset=$ANIMATION_DEPENDENCY_FRAME_OFFSET (local.get $row) (f64.load (local.get $keyframe)))
+            (f64.store offset=$ANIMATION_DEPENDENCY_FRAME_VALUE (local.get $row)
+              (f64.load offset=$VALUE_ENVELOPE_VALUES (i32.load offset=16 (local.get $keyframe))))
+            (call $frameCssDependencyFrame (local.get $row) (i32.load offset=8 (local.get $keyframe)) (i32.load offset=12 (local.get $keyframe)))
+            (local.set $frame (i32.add (local.get $frame) (i32.const 1)))
+            (br $each)))
+          (drop (call $animationPropertyNameOperation (local.get $id)))
+          (if (i32.eqz (call $frameCssDependencySet (local.get $entry) (local.get $element) (local.get $id) (global.get $outputPointer)
+                (global.get $outputLength) (local.get $time) (local.get $rows) (local.get $count)))
+            (then (return (i32.const 0))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $properties)))
+    ;; Each custom property, at its first declaration.
+    (local.set $index (i32.const 0))
+    (block $customDone (loop $custom
+      (br_if $customDone (i32.ge_u (local.get $index) (local.get $declCount)))
+      (block $next
+        (local.set $row (i32.add (local.get $decls) (i32.shl (local.get $index) (i32.const 5))))
+        (br_if $next (i32.load (local.get $row)))
+        (local.set $other (i32.const 0))
+        (block $seen (loop $earlier
+          (br_if $seen (i32.ge_u (local.get $other) (local.get $index)))
+          (local.set $frame (i32.add (local.get $decls) (i32.shl (local.get $other) (i32.const 5))))
+          (br_if $next (i32.and (i32.eqz (i32.load (local.get $frame)))
+            (call $stringsEqual (i32.load offset=16 (local.get $frame)) (i32.load offset=20 (local.get $frame))
+              (i32.load offset=16 (local.get $row)) (i32.load offset=20 (local.get $row)))))
+          (local.set $other (i32.add (local.get $other) (i32.const 1)))
+          (br $earlier)))
+        (local.set $rows (call $allocateTransient (i32.add (i32.mul (i32.add (local.get $frames) (i32.const 2))
+          (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE)) (i32.const 8))))
+        (local.set $records (call $allocateTransient (i32.add (i32.shl (i32.add (local.get $frames) (i32.const 2)) (i32.const 2)) (i32.const 4))))
+        (local.set $written (i32.const 0))
+        (local.set $keyframe (i32.const 0))
+        (block $keyframesDone (loop $keyframes
+          (br_if $keyframesDone (i32.ge_u (local.get $keyframe) (local.get $frames)))
+          ;; The last declaration of the property in the keyframe.
+          (local.set $last (i32.const -1))
+          (local.set $other (i32.const 0))
+          (block $scanned (loop $scan
+            (br_if $scanned (i32.ge_u (local.get $other) (local.get $declCount)))
+            (local.set $frame (i32.add (local.get $decls) (i32.shl (local.get $other) (i32.const 5))))
+            (if (i32.and (i32.and (i32.eqz (i32.load (local.get $frame))) (i32.eq (i32.load offset=4 (local.get $frame)) (local.get $keyframe)))
+                  (call $stringsEqual (i32.load offset=16 (local.get $frame)) (i32.load offset=20 (local.get $frame))
+                    (i32.load offset=16 (local.get $row)) (i32.load offset=20 (local.get $row))))
+              (then (local.set $last (local.get $other))))
+            (local.set $other (i32.add (local.get $other) (i32.const 1)))
+            (br $scan)))
+          (if (i32.ge_s (local.get $last) (i32.const 0))
+            (then
+              ;; An implicit keyframe at offset 0 comes first.
+              (if (i32.and (i32.eqz (local.get $written))
+                    (f64.ne (f64.load (i32.add (local.get $offsets) (i32.shl (local.get $keyframe) (i32.const 3)))) (f64.const 0)))
+                (then
+                  (drop (call $frameCssCustomFrame (local.get $rows) (local.get $records) (local.get $written) (f64.const 0) (i32.const 0)
+                    (i32.const -1) (i32.const 0) (i32.const 0) (i32.const 0)))
+                  (local.set $written (i32.const 1))))
+              (local.set $frame (i32.add (local.get $decls) (i32.shl (local.get $last) (i32.const 5))))
+              (local.set $easingText (i32.load (i32.add (local.get $easings) (i32.shl (local.get $keyframe) (i32.const 3)))))
+              (local.set $easingLength (i32.load offset=4 (i32.add (local.get $easings) (i32.shl (local.get $keyframe) (i32.const 3)))))
+              (if (i32.eqz (local.get $easingText))
+                (then
+                  (local.set $easingText (call $frameCssText (local.get $entry) (i32.const 3)))
+                  (local.set $easingLength (global.get $frameCssTextLength))))
+              (if (i32.eqz (call $frameCssCustomFrame (local.get $rows) (local.get $records) (local.get $written)
+                    (f64.load (i32.add (local.get $offsets) (i32.shl (local.get $keyframe) (i32.const 3))))
+                    (i32.load offset=8 (local.get $frame)) (i32.load offset=12 (local.get $frame))
+                    (local.get $easingText) (local.get $easingLength)
+                    (i32.add (i32.load (i32.add (local.get $composites) (i32.shl (local.get $keyframe) (i32.const 2)))) (i32.const 1))))
+                (then (call $frameCssCustomFree (local.get $records) (local.get $written)) (return (i32.const 0))))
+              (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+          (local.set $keyframe (i32.add (local.get $keyframe) (i32.const 1)))
+          (br $keyframes)))
+        ;; An implicit keyframe at offset 1 comes last.
+        (if (f64.ne (f64.load offset=$ANIMATION_DEPENDENCY_FRAME_OFFSET (i32.add (local.get $rows)
+              (i32.mul (i32.sub (local.get $written) (i32.const 1)) (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE)))) (f64.const 1))
+          (then
+            (drop (call $frameCssCustomFrame (local.get $rows) (local.get $records) (local.get $written) (f64.const 1) (i32.const 0)
+              (i32.const -1) (i32.const 0) (i32.const 0) (i32.const 0)))
+            (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+        (local.set $result (call $frameCssDependencySet (local.get $entry) (local.get $element) (global.get $ANIMATION_DEPENDENCY_CUSTOM)
+          (i32.load offset=16 (local.get $row)) (i32.load offset=20 (local.get $row)) (local.get $time) (local.get $rows) (local.get $written)))
+        (call $frameCssCustomFree (local.get $records) (local.get $written))
+        (if (i32.eqz (local.get $result)) (then (return (i32.const 0)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $custom)))
+    (i32.const 1))
+
+  ;; Writes the easing of easing record $easing (0 for linear) and the
+  ;; composite keyword of code $composite into dependency frame row $row.
+  (func $frameCssDependencyFrame (param $row i32) (param $easing i32) (param $composite i32)
+    (if (local.get $easing)
+      (then
+        (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_EASING_KIND (local.get $row) (call $frameEasingKind (local.get $easing)))
+        (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_EASING_POINTER (local.get $row) (call $frameEasingInput (local.get $easing)))
+        (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_EASING_COUNT (local.get $row) (call $frameEasingCount (local.get $easing))))
+      (else
+        (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_EASING_KIND (local.get $row) (global.get $EASING_KIND_KEYWORD))
+        (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_EASING_POINTER (local.get $row) (i32.const 0x036ae001))
+        (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_EASING_COUNT (local.get $row) (i32.const 6))))
+    (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_COMPOSITE_POINTER (local.get $row) (call $frameCssCompositeText (local.get $composite)))
+    (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_COMPOSITE_LENGTH (local.get $row) (global.get $frameCssTextLength)))
+
+  ;; Writes custom property frame $index of $rows: offset $offset, the
+  ;; specified text ($text, $length; length -1 for the underlying value),
+  ;; easing text ($easing, $easingLength; 0 for linear), whose owned
+  ;; record goes to $records[$index], and composite code $composite.
+  ;; Returns 0 with the error set, else 1.
+  (func $frameCssCustomFrame (param $rows i32) (param $records i32) (param $index i32) (param $offset f64) (param $text i32)
+    (param $length i32) (param $easing i32) (param $easingLength i32) (param $composite i32) (result i32)
+    (local $row i32) (local $record i32)
+    (local.set $row (i32.add (local.get $rows) (i32.mul (local.get $index) (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE))))
+    (memory.fill (local.get $row) (i32.const 0) (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE))
+    (f64.store offset=$ANIMATION_DEPENDENCY_FRAME_OFFSET (local.get $row) (local.get $offset))
+    (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_TEXT_POINTER (local.get $row) (local.get $text))
+    (i32.store offset=$ANIMATION_DEPENDENCY_FRAME_TEXT_LENGTH (local.get $row) (local.get $length))
+    (if (local.get $easing)
+      (then
+        (local.set $record (call $frameEasing (local.get $easing) (local.get $easingLength)))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))))
+    (i32.store (i32.add (local.get $records) (i32.shl (local.get $index) (i32.const 2))) (local.get $record))
+    (call $frameCssDependencyFrame (local.get $row) (local.get $record) (local.get $composite))
+    (i32.const 1))
+  (func $frameCssCustomFree (param $records i32) (param $count i32)
+    (local $index i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.load (i32.add (local.get $records) (i32.shl (local.get $index) (i32.const 2))))
+        (then (call $free (i32.load (i32.add (local.get $records) (i32.shl (local.get $index) (i32.const 2)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; Registers the effect of $entry on property $property (named ($name,
+  ;; $nameLength)) with $count dependency frame rows at $rows: in the
+  ;; animation origin, after the transitions' class and in creation order,
+  ;; with the entry's direction, fill and composition and the linear
+  ;; effect easing of a CSS animation. Returns 0 with the error set, else 1.
+  (func $frameCssDependencySet (param $entry i32) (param $element i64) (param $property i32) (param $name i32) (param $nameLength i32)
+    (param $time f64) (param $rows i32) (param $count i32) (result i32)
+    (local $direction i32) (local $directionLength i32) (local $fill i32) (local $fillLength i32) (local $composite i32)
+    (local $compositeLength i32)
+    (local.set $direction (call $frameCssText (local.get $entry) (i32.const 1)))
+    (local.set $directionLength (global.get $frameCssTextLength))
+    (local.set $fill (call $frameCssText (local.get $entry) (i32.const 2)))
+    (local.set $fillLength (global.get $frameCssTextLength))
+    (local.set $composite (call $frameCssText (local.get $entry) (i32.const 4)))
+    (local.set $compositeLength (global.get $frameCssTextLength))
+    (if (i32.lt_s (call $frameCssComposite (local.get $composite) (local.get $compositeLength)) (i32.const 0))
+      (then
+        (local.set $composite (call $frameCssCompositeText (i32.const 1)))
+        (local.set $compositeLength (global.get $frameCssTextLength))))
+    (call $animationDependencySetOperation (i64.load (local.get $entry)) (local.get $element) (local.get $property)
+      (local.get $name) (local.get $nameLength) (i32.const 0)
+      (f64.add (f64.mul (f64.convert_i32_u (global.get $ANIMATION_ORDER_CSS_ANIMATION)) (f64.const 4294967296))
+        (f64.convert_i64_u (i64.shr_u (i64.load (local.get $entry)) (i64.const 32))))
+      (f64.const 0) (local.get $time)
+      (local.get $direction) (local.get $directionLength) (local.get $fill) (local.get $fillLength)
+      (global.get $EASING_KIND_KEYWORD) (i32.const 0x036ae001) (i32.const 6)
+      (local.get $composite) (local.get $compositeLength)
+      (local.get $rows) (local.get $count)))
+
+  ;; ==========================================================================
+  ;; Tracks
+  ;; ==========================================================================
+
+  ;; The row of element $element in the last frame's publication, or -1.
+  (func $frameCssRowOf (param $state i32) (param $element i64) (result i32)
+    (if (i32.eqz (i32.load offset=88 (local.get $state))) (then (return (i32.const -1))))
+    (call $framePublicationRow (i32.load offset=88 (local.get $state)) (local.get $element) (i32.const 0)))
+
+  ;; Cancels the tracks of $entry, with their cancel events when $events.
+  (func $frameCssTracksCancel (param $state i32) (param $entry i32) (param $events i32) (param $now f64)
+    (local $index i32) (local $property i32) (local $slot i32)
+    (block $done (loop $properties
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+      (local.set $slot (i32.load offset=12 (local.get $property)))
+      (i32.store offset=12 (local.get $property) (i32.const -1))
+      (if (i32.ge_s (local.get $slot) (i32.const 0))
+        (then
+          (if (i64.eq (call $animationTracksIdentityOperation (i64.load offset=8 (local.get $state)) (local.get $slot))
+                (i64.load offset=16 (local.get $property)))
+            (then
+              (call $renderer_engine_animationAcquire (i32.load (local.get $state)))
+              (drop (call $renderer_engine_cancelAnimation (local.get $slot) (global.get $frameRowsOwned)))
+              (drop (call $frameSettle (local.get $state) (i32.const 0) (local.get $events) (local.get $now)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $properties))))
+
+  ;; Runs engine operation $operation (FRAME_TRACK_PAUSE, _RESUME or _SEEK)
+  ;; on each live track of $entry. The tracks of an animation on a scroll
+  ;; or view timeline hold the time of their last seek: its time is the
+  ;; timeline's progress, not the frame clock's (Scroll-driven Animations
+  ;; 1, 4.1), so a seek pauses them and a resume leaves them held.
+  (func $frameCssTracksOperate (param $state i32) (param $entry i32) (param $operation i32) (param $value f64) (param $sample f64)
+    (local $index i32) (local $property i32) (local $slot i32) (local $held i32)
+    (local.set $held (call $frameCssScrollDriven (local.get $entry)))
+    (block $done (loop $properties
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+      (local.set $slot (i32.load offset=12 (local.get $property)))
+      (if (i32.ge_s (local.get $slot) (i32.const 0))
+        (then
+          (if (i64.eq (call $animationTracksIdentityOperation (i64.load offset=8 (local.get $state)) (local.get $slot))
+                (i64.load offset=16 (local.get $property)))
+            (then
+              (call $renderer_engine_animationAcquire (i32.load (local.get $state)))
+              (if (i32.eq (local.get $operation) (global.get $FRAME_TRACK_PAUSE))
+                (then
+                  ;; A track that its declaration paused stays paused.
+                  (if (i32.ne (i32.load8_u offset=4 (call $frameTrackRecord (local.get $slot))) (i32.const 2))
+                    (then (call $renderer_engine_pauseAnimation (local.get $slot) (local.get $value))))))
+              (if (i32.and (i32.eq (local.get $operation) (global.get $FRAME_TRACK_RESUME)) (i32.eqz (local.get $held)))
+                (then
+                  (if (i32.eq (i32.load8_u offset=4 (call $frameTrackRecord (local.get $slot))) (i32.const 2))
+                    (then (call $renderer_engine_resumeAnimation (local.get $slot) (local.get $value))))))
+              (if (i32.eq (local.get $operation) (global.get $FRAME_TRACK_SEEK))
+                (then
+                  (call $renderer_engine_seekAnimation (local.get $slot) (local.get $value) (local.get $sample))
+                  (if (local.get $held) (then (call $renderer_engine_pauseAnimation (local.get $slot) (local.get $sample)))))))
+            (else (i32.store offset=12 (local.get $property) (i32.const -1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $properties))))
+
+  ;; Declares the tracks of $entry at its animation's state at time $time
+  ;; on row $row (-1: the element's row of the last frame; without one the
+  ;; declaration waits for the frame that gives the element a row). The
+  ;; tracks of later items of the element's animation-name list on the same
+  ;; property stay above them. Returns 0 with the error set, else 1.
+  (func $frameCssDeclare (param $state i32) (param $entry i32) (param $row i32) (param $time f64) (param $rowsOwned i32) (result i32)
+    (local $animation i64) (local $record i32) (local $playState i32) (local $start f64) (local $duration f64) (local $delay f64)
+    (local $iterations f64) (local $reversed i32) (local $direction i32) (local $fill i32) (local $composite i32)
+    (local $text i32) (local $index i32) (local $property i32) (local $slot i32) (local $owner i32)
+    (call $frameCssTracksCancel (local.get $state) (local.get $entry) (i32.const 0) (local.get $time))
+    (i32.store offset=100 (local.get $entry) (i32.const 0))
+    (local.set $animation (i64.load (local.get $entry)))
+    (local.set $record (call $continuationFind (local.get $animation) (i32.const 28)))
+    (if (i32.eqz (local.get $record)) (then (i32.store offset=52 (local.get $entry) (i32.const 0)) (return (i32.const 1))))
+    (local.set $playState (call $animationPlayStateOf (local.get $record)))
+    (if (i32.or (i32.eq (local.get $playState) (global.get $ANIMATION_PLAY_STATE_IDLE))
+          (f64.ne (call $animationValueOperation (local.get $animation) (global.get $ANIMATION_VALUE_EFFECT_WITHHELD) (local.get $time))
+            (f64.const 0)))
+      (then (i32.store offset=52 (local.get $entry) (i32.const 0)) (return (i32.const 1))))
+    (if (i32.lt_s (local.get $row) (i32.const 0))
+      (then (local.set $row (call $frameCssRowOf (local.get $state) (i64.load offset=8 (local.get $entry))))))
+    (if (i32.lt_s (local.get $row) (i32.const 0))
+      (then (i32.store offset=52 (local.get $entry) (i32.const 1)) (return (i32.const 1))))
+    (i32.store offset=52 (local.get $entry) (i32.const 0))
+    (local.set $start (call $animationValueOperation (local.get $animation) (global.get $ANIMATION_VALUE_ENGINE_START_TIME) (local.get $time)))
+    (local.set $duration (call $animationValueOperation (local.get $animation) (global.get $ANIMATION_VALUE_DURATION) (local.get $time)))
+    (local.set $delay (call $animationValueOperation (local.get $animation) (global.get $ANIMATION_VALUE_DELAY) (local.get $time)))
+    (local.set $iterations (call $animationValueOperation (local.get $animation) (global.get $ANIMATION_VALUE_TRACK_ITERATIONS) (local.get $time)))
+    (local.set $reversed (f64.ne (call $animationValueOperation (local.get $animation) (global.get $ANIMATION_VALUE_REVERSED) (local.get $time))
+      (f64.const 0)))
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 1)))
+    (drop (call $animationTrackDirectionOperation (local.get $text) (global.get $frameCssTextLength) (local.get $reversed)))
+    (local.set $direction (call $animationDirectionModeOperation (global.get $outputPointer) (global.get $outputLength)))
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 2)))
+    (drop (call $animationTrackFillOperation (local.get $text) (global.get $frameCssTextLength) (local.get $reversed)))
+    (local.set $fill (call $animationFillModeOperation (global.get $outputPointer) (global.get $outputLength)))
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 4)))
+    (local.set $composite (call $frameCssComposite (local.get $text) (global.get $frameCssTextLength)))
+    (if (i32.lt_s (local.get $composite) (i32.const 0)) (then (local.set $composite (i32.const 0))))
+    (local.set $owner (i32.load (local.get $state)))
+    (if (i32.eqz (call $frameCssCompositionCheck (local.get $entry) (local.get $composite))) (then (return (i32.const 0))))
+
+    (block $done (loop $properties
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+      (local.set $slot (call $frameCssDeclareTrack (local.get $state) (local.get $entry) (local.get $property) (local.get $row)
+        (local.get $start) (local.get $duration) (local.get $delay) (local.get $iterations) (local.get $direction) (local.get $fill)
+        (local.get $composite) (local.get $rowsOwned)))
+      (if (i32.lt_s (local.get $slot) (i32.const 0)) (then (return (i32.const 0))))
+      (i32.store offset=12 (local.get $property) (local.get $slot))
+      (i64.store offset=16 (local.get $property)
+        (call $animationTracksBindOperation (i64.load offset=8 (local.get $state)) (local.get $slot) (local.get $animation)
+          (i32.load offset=132 (local.get $record))))
+      (if (i32.eq (local.get $playState) (global.get $ANIMATION_PLAY_STATE_PAUSED))
+        (then
+          (call $renderer_engine_animationAcquire (local.get $owner))
+          (call $renderer_engine_pauseAnimation (local.get $slot) (local.get $time))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $properties)))
+    ;; A declaration between frames samples the tracks at once; a frame's
+    ;; tick samples them.
+    (if (i32.eqz (global.get $frameCssDeferDeclare))
+      (then (call $frameCssCapture (local.get $state) (local.get $entry) (local.get $time) (local.get $rowsOwned))))
+    (call $frameSettle (local.get $state) (i32.const 0) (i32.const 1) (local.get $time)))
+
+  ;; The computed samples of $entry's tracks at time $time
+  ;; ($frameCaptureSample): a style read sees their effects.
+  (func $frameCssCapture (param $state i32) (param $entry i32) (param $time f64) (param $rowsOwned i32)
+    (local $index i32) (local $property i32)
+    (block $sampled (loop $samples
+      (br_if $sampled (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+      (if (i32.ge_s (i32.load offset=12 (local.get $property)) (i32.const 0))
+        (then (call $frameCaptureSample (local.get $state) (i32.load offset=12 (local.get $property)) (i64.load offset=8 (local.get $entry))
+          (i32.const 0) (local.get $time) (local.get $rowsOwned))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $samples))))
+
+  ;; The slots of the live tracks of $property's property in the entries of
+  ;; $entry's element after it in its animation-name list, as u32 at
+  ;; $out; their count.
+  (func $frameCssPrecedes (param $state i32) (param $entry i32) (param $property i32) (param $out i32) (result i32)
+    (local $index i32) (local $other i32) (local $at i32) (local $row i32) (local $count i32) (local $slot i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $other (call $frameCssAt (local.get $state) (local.get $index)))
+      (if (i32.and (i32.and (i32.ne (i32.load offset=16 (local.get $other)) (i32.const 0)) (i64.eq (i64.load offset=8 (local.get $other)) (i64.load offset=8 (local.get $entry))))
+            (i32.gt_u (i32.load offset=20 (local.get $other)) (i32.load offset=20 (local.get $entry))))
+        (then
+          (local.set $at (i32.const 0))
+          (block $found (loop $properties
+            (br_if $found (i32.ge_u (local.get $at) (i32.load offset=40 (local.get $other))))
+            (local.set $row (call $frameCssProperty (local.get $other) (local.get $at)))
+            (local.set $slot (i32.load offset=12 (local.get $row)))
+            (if (i32.and (i32.eq (i32.load (local.get $row)) (local.get $property)) (i32.ge_s (local.get $slot) (i32.const 0)))
+              (then
+                (if (i64.eq (call $animationTracksIdentityOperation (i64.load offset=8 (local.get $state)) (local.get $slot))
+                      (i64.load offset=16 (local.get $row)))
+                  (then
+                    (i32.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 2))) (local.get $slot))
+                    (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $properties)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $count))
+
+  ;; Declares the track of entry property $property on row $node under the
+  ;; surface's owner (animation_track_declare): its keyframes, the effect's
+  ;; linear easing, and the timing, under the tracks of the later items of
+  ;; the element's animation-name list.
+  ;; Returns the slot, or -1 with the error set.
+  (func $frameCssDeclareTrack (param $state i32) (param $entry i32) (param $property i32) (param $node i32) (param $start f64)
+    (param $duration f64) (param $delay f64) (param $iterations f64) (param $direction i32) (param $fill i32) (param $composite i32)
+    (param $rowsOwned i32) (result i32)
+    (local $id i32) (local $count i32) (local $frames i32) (local $index i32) (local $frame i32) (local $bytes i32)
+    (local $envelope i32) (local $target i32) (local $extra i32) (local $stack i32) (local $nodeBase i32) (local $kinds i32)
+    (local $kind i32) (local $owner i32) (local $precedes i32) (local $track i32) (local $value i32) (local $replacements i32)
+    (local.set $owner (i32.load (local.get $state)))
+    (local.set $id (i32.load (local.get $property)))
+    (local.set $count (i32.load offset=4 (local.get $property)))
+    (local.set $frames (i32.load offset=8 (local.get $property)))
+    (local.set $replacements (call $frameCssCalcSize (local.get $node) (local.get $id) (local.get $frames) (local.get $count)))
+    ;; The bytes of the frames' components and easing points.
+    (local.set $kinds (call $allocateTransient (i32.add (i32.shl (local.get $count) (i32.const 2)) (i32.const 4))))
+    (block $sized (loop $size
+      (br_if $sized (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $frame (i32.add (local.get $frames) (i32.mul (local.get $index) (global.get $FRAME_CSS_FRAME_SIZE))))
+      (local.set $value (select (i32.load (i32.add (local.get $replacements) (i32.shl (local.get $index) (i32.const 2))))
+        (i32.load offset=16 (local.get $frame)) (local.get $replacements)))
+      (i32.store (i32.add (local.get $kinds) (i32.shl (local.get $index) (i32.const 2))) (i32.load offset=$VALUE_ENVELOPE_KIND (local.get $value)))
+      (local.set $bytes (i32.add (local.get $bytes) (i32.add (i32.mul (i32.load offset=$ANIMATION_VALUE_COMPONENT_COUNT (local.get $value)) (i32.const 28))
+        (i32.shl (i32.load offset=$EASING_RECORD_POINT_COUNT (i32.load offset=8 (local.get $frame))) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $size)))
+    (local.set $kind (call $animationTrackKindOperation (call $renderer_engine_transitionPropertyKind (local.get $id)) (local.get $composite)
+      (local.get $kinds) (local.get $count)))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (call $renderer_engine_animationAcquire (local.get $owner))
+    (if (local.get $rowsOwned) (then (call $renderer_engine_animationOwnerReadBases (local.get $owner))))
+    ;; An animation composites over the tracks before it; it never cancels
+    ;; another animation's or a transition's track.
+    (call $renderer_engine_animationAcquire (local.get $owner))
+    (local.set $stack (call $renderer_engine_animationOwnerStack (local.get $owner) (local.get $node) (local.get $id)))
+    (local.set $envelope (call $allocateTransient (i32.add (i32.add (i32.const 144) (i32.mul (local.get $count) (global.get $renderer_engine_ANIMATION_FRAME_SIZE)))
+      (i32.add (local.get $bytes) (i32.shl (i32.add (i32.load offset=100 (local.get $state)) (i32.mul (i32.load offset=40 (local.get $entry)) (i32.const 0))) (i32.const 4))))))
+    (memory.fill (local.get $envelope) (i32.const 0) (i32.const 144))
+    (local.set $extra (i32.add (i32.add (local.get $envelope) (i32.const 144)) (i32.mul (local.get $count) (global.get $renderer_engine_ANIMATION_FRAME_SIZE))))
+    (i32.store offset=0 (local.get $envelope) (local.get $node))
+    (i32.store offset=4 (local.get $envelope) (local.get $id))
+    (i32.store offset=8 (local.get $envelope) (local.get $fill))
+    (i32.store offset=12 (local.get $envelope) (local.get $direction))
+    (i32.store offset=16 (local.get $envelope) (i32.const 0))
+    (i32.store offset=20 (local.get $envelope) (local.get $composite))
+    (i32.store offset=24 (local.get $envelope) (local.get $kind))
+    (i32.store offset=28 (local.get $envelope) (local.get $count))
+    (f64.store offset=32 (local.get $envelope) (local.get $start))
+    (f64.store offset=40 (local.get $envelope) (local.get $duration))
+    (f64.store offset=48 (local.get $envelope) (local.get $delay))
+    (f64.store offset=56 (local.get $envelope) (local.get $iterations))
+    (drop (call $frameEasingBlock (i32.const 0) (i32.add (local.get $envelope) (i32.const 64)) (local.get $extra)))
+    (if (i32.and (i32.eq (local.get $stack) (global.get $renderer_engine_ANIMATION_NO_STACK)) (local.get $rowsOwned))
+      (then
+        (local.set $nodeBase (call $renderer_engine_animationNodeBase (local.get $node) (local.get $id)))
+        (i32.store offset=92 (local.get $envelope) (i32.load (local.get $nodeBase)))
+        (memory.copy (i32.add (local.get $envelope) (i32.const 96)) (i32.add (local.get $nodeBase) (i32.const 4)) (i32.const 24))))
+    (i32.store offset=120 (local.get $envelope) (local.get $stack))
+    (i32.store offset=128 (local.get $envelope) (local.get $owner))
+    (i32.store offset=132 (local.get $envelope) (i32.add (local.get $envelope) (i32.const 144)))
+    (i32.store offset=140 (local.get $envelope)
+      (select (global.get $renderer_engine_ANIMATION_DECLARATION_DEFERRED_BASE) (i32.const 0)
+        (i32.and (i32.eq (local.get $stack) (global.get $renderer_engine_ANIMATION_NO_STACK)) (i32.eqz (local.get $rowsOwned)))))
+    (local.set $index (i32.const 0))
+    (block $written (loop $write
+      (br_if $written (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $frame (i32.add (local.get $frames) (i32.mul (local.get $index) (global.get $FRAME_CSS_FRAME_SIZE))))
+      (local.set $target (i32.add (i32.add (local.get $envelope) (i32.const 144)) (i32.mul (local.get $index) (global.get $renderer_engine_ANIMATION_FRAME_SIZE))))
+      (local.set $extra (i32.add (local.get $extra) (call $frameValueFrame
+        (select (i32.load (i32.add (local.get $replacements) (i32.shl (local.get $index) (i32.const 2)))) (i32.load offset=16 (local.get $frame))
+          (local.get $replacements)) (local.get $target)
+        (f64.load (local.get $frame)) (local.get $extra))))
+      (local.set $extra (i32.add (local.get $extra) (call $frameEasingBlock (i32.load offset=8 (local.get $frame))
+        (i32.add (local.get $target) (i32.const 8)) (local.get $extra))))
+      ;; ANIMATION_FRAME_COMPOSITE (engine-constants.watpart).
+      (i32.store offset=96 (local.get $target) (i32.load offset=12 (local.get $frame)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $write)))
+    (local.set $precedes (local.get $extra))
+    (i32.store offset=124 (local.get $envelope) (call $frameCssPrecedes (local.get $state) (local.get $entry) (local.get $id) (local.get $precedes)))
+    (i32.store offset=136 (local.get $envelope) (local.get $precedes))
+    (local.set $track (call $renderer_engine_animationTrackDeclare (local.get $envelope)))
+    (if (i32.lt_s (local.get $track) (i32.const 0))
+      (then
+        (call $setError (i32.const 11) (i32.const 0x036d3ec0) (i32.const 59) (local.get $track) (local.get $id))
+        (call $frameCssReplacementsFree (local.get $replacements) (local.get $count))
+        (return (i32.const -1))))
+    (call $frameCssReplacementsFree (local.get $replacements) (local.get $count))
+    (local.get $track))
+
+  ;; The keyframe values of a box size track between a size keyword and a
+  ;; length, as calc-size() spans (CSS Sizing 4 §7.2-7.3): when the engine
+  ;; pairs each span (animation_calc_size_span: the element's
+  ;; interpolate-size allows it and the bases match), the u32 owned values
+  ;; of the $count keyframes at $frames, transient; otherwise 0, and the
+  ;; keyframes stay as declared, a keyword changing discretely.
+  (func $frameCssCalcSize (param $node i32) (param $property i32) (param $frames i32) (param $count i32) (result i32)
+    (local $index i32) (local $keyword i32) (local $span i32) (local $paired i32) (local $out i32) (local $value i32)
+    (if (i32.or (i32.ne (call $renderer_engine_transitionPropertyKind (local.get $property)) (i32.const 2))
+          (i32.lt_u (local.get $count) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (block $found (loop $frames
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.eq (i32.load offset=$VALUE_ENVELOPE_KIND (call $frameCssFrameValue (local.get $frames) (local.get $index))) (i32.const 5))
+        (then (local.set $keyword (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $frames)))
+    (if (i32.eqz (local.get $keyword)) (then (return (i32.const 0))))
+    (local.set $paired (call $allocateTransient (i32.mul (local.get $count) (i32.const 48))))
+    (local.set $span (call $allocateTransient (i32.const 96)))
+    (local.set $index (i32.const 0))
+    (block $spans (loop $each
+      (br_if $spans (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $count)))
+      (if (i32.eqz (call $frameCssEndpoint (call $frameCssFrameValue (local.get $frames) (local.get $index)) (local.get $span)))
+        (then (return (i32.const 0))))
+      (if (i32.eqz (call $frameCssEndpoint (call $frameCssFrameValue (local.get $frames) (i32.add (local.get $index) (i32.const 1)))
+            (i32.add (local.get $span) (i32.const 48))))
+        (then (return (i32.const 0))))
+      (if (i32.eqz (call $renderer_engine_animationCalcSizeSpan (local.get $node) (local.get $property) (local.get $span)))
+        (then (return (i32.const 0))))
+      ;; A span between two lengths stays a length span: mixed spans
+      ;; change discretely.
+      (if (f64.eq (f64.load offset=80 (local.get $span)) (f64.const 0)) (then (return (i32.const 0))))
+      (if (i32.eqz (local.get $index)) (then (memory.copy (local.get $paired) (local.get $span) (i32.const 48))))
+      (memory.copy (i32.add (local.get $paired) (i32.mul (i32.add (local.get $index) (i32.const 1)) (i32.const 48)))
+        (i32.add (local.get $span) (i32.const 48)) (i32.const 48))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.set $out (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (local.set $index (i32.const 0))
+    (block $composed (loop $compose
+      (br_if $composed (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $value (call $frameValueCompose (local.get $property) (i32.const 5)
+        (i32.add (local.get $paired) (i32.mul (local.get $index) (i32.const 48))) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (if (i32.eqz (local.get $value))
+        (then (call $frameCssReplacementsFree (local.get $out) (local.get $index)) (return (i32.const 0))))
+      (i32.store (i32.add (local.get $out) (i32.shl (local.get $index) (i32.const 2))) (local.get $value))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $compose)))
+    (local.get $out))
+  (func $frameCssFrameValue (param $frames i32) (param $index i32) (result i32)
+    (i32.load offset=16 (i32.add (local.get $frames) (i32.mul (local.get $index) (global.get $FRAME_CSS_FRAME_SIZE)))))
+  ;; Writes the calc-size endpoint of canonical value $value (six f64) at
+  ;; $at: a size keyword [0, 0, 0, 1, tag + 1, -1], a length [pixels,
+  ;; percentage, pixels, 0, 0, 0]. Returns 0 for another value.
+  (func $frameCssEndpoint (param $value i32) (param $at i32) (result i32)
+    (memory.fill (local.get $at) (i32.const 0) (i32.const 48))
+    (if (i32.eq (i32.load offset=$VALUE_ENVELOPE_KIND (local.get $value)) (i32.const 5))
+      (then
+        (f64.store offset=24 (local.get $at) (f64.const 1))
+        (f64.store offset=32 (local.get $at) (f64.convert_i32_u (i32.add (i32.load offset=$VALUE_ENVELOPE_TAG (local.get $value)) (i32.const 1))))
+        (f64.store offset=40 (local.get $at) (f64.const -1))
+        (return (i32.const 1))))
+    (if (i32.ne (i32.load offset=$VALUE_ENVELOPE_KIND (local.get $value)) (i32.const 2)) (then (return (i32.const 0))))
+    (f64.store (local.get $at) (f64.load offset=$VALUE_ENVELOPE_VALUES (local.get $value)))
+    (f64.store offset=8 (local.get $at) (f64.load offset=8 (i32.add (local.get $value) (global.get $VALUE_ENVELOPE_VALUES))))
+    (f64.store offset=16 (local.get $at) (f64.load offset=$VALUE_ENVELOPE_VALUES (local.get $value)))
+    (i32.const 1))
+  (func $frameCssReplacementsFree (param $values i32) (param $count i32)
+    (local $index i32)
+    (if (i32.eqz (local.get $values)) (then (return)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (call $free (i32.load (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; Whether every property of $entry composes by composite operation
+  ;; $composite: a property of value kind 3, 5, 6, 7 or 8 composes by
+  ;; replace only (animation_track_check). Returns 0 with the error set,
+  ;; which names the animation.
+  (func $frameCssCompositionCheck (param $entry i32) (param $composite i32) (result i32)
+    (local $index i32) (local $kind i32) (local $start i32) (local $name i32) (local $nameLength i32) (local $id i32)
+    (if (i32.eqz (local.get $composite)) (then (return (i32.const 1))))
+    (block $done (loop $properties
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $id (i32.load (call $frameCssProperty (local.get $entry) (local.get $index))))
+      (local.set $kind (call $renderer_engine_transitionPropertyKind (local.get $id)))
+      (if (i32.or (i32.eq (local.get $kind) (i32.const 3)) (i32.and (i32.ge_u (local.get $kind) (i32.const 5)) (i32.le_u (local.get $kind) (i32.const 8))))
+        (then
+          (local.set $name (call $frameCssText (local.get $entry) (i32.const 0)))
+          (local.set $nameLength (global.get $frameCssTextLength))
+          (drop (call $animationPropertyNameOperation (local.get $id)))
+          (call $trackCheckMessageBegin (i32.add (i32.add (local.get $nameLength) (global.get $outputLength)) (i32.const 80)))
+          (local.set $start (global.get $keyframeTextCursor))
+          (call $keyframeTextBytes (i32.const 0x036d3f20) (i32.const 15))
+          (call $keyframeTextBytes (local.get $name) (local.get $nameLength))
+          (call $keyframeTextBytes (i32.const 0x036d3f30) (i32.const 22))
+          (call $keyframeTextBytes (global.get $outputPointer) (global.get $outputLength))
+          (call $keyframeTextBytes (i32.const 0x036ff4b0) (i32.const 34))
+          (call $trackCheckFail (i32.const 2) (local.get $start))
+          (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $properties)))
+    (i32.const 1))
+  (data (i32.const 0x036d3f20) "CSS animation \22")
+  (data (i32.const 0x036d3f30) "\22 declaration failed: ")
+
+  ;; Applies the actions of $entry's animation record that concern its
+  ;; tracks (ANIMATION_ACTION_*): cancels through the engine or silently,
+  ;; declares, pauses, resumes and seeks them, and commits a pending pause
+  ;; at the next frame. Returns the actions for its host object.
+  (func $frameCssActions (param $state i32) (param $entry i32) (param $actions i32) (param $now f64) (result i32)
+    (local $generation i32) (local $record i32) (local $animation i64)
+    (local.set $animation (i64.load (local.get $entry)))
+    (local.set $record (call $continuationFind (local.get $animation) (i32.const 28)))
+    (if (i32.eqz (local.get $record)) (then (return (local.get $actions))))
+    (if (i32.and (local.get $actions) (global.get $ANIMATION_ACTION_CANCEL_THROUGH_ENGINE))
+      (then
+        (local.set $generation (i32.load offset=136 (local.get $record)))
+        (call $frameCssTracksCancel (local.get $state) (local.get $entry) (i32.const 1) (local.get $now))
+        (local.set $actions (i32.or (i32.xor (local.get $actions) (global.get $ANIMATION_ACTION_CANCEL_THROUGH_ENGINE))
+          (call $animationControlChecked (local.get $animation) (local.get $record)
+            (global.get $ANIMATION_CONTROL_CANCEL_GENERATION) (f64.convert_i32_u (local.get $generation)) (local.get $now))))))
+    (if (i32.and (local.get $actions) (global.get $ANIMATION_ACTION_CANCEL_SILENTLY))
+      (then (call $frameCssTracksCancel (local.get $state) (local.get $entry) (i32.const 0) (local.get $now))))
+    (if (i32.and (local.get $actions) (global.get $ANIMATION_ACTION_DECLARE))
+      (then
+        ;; An update of a frame declares the tracks over the frame's rows.
+        (if (global.get $frameCssDeferDeclare)
+          (then (i32.store offset=52 (local.get $entry) (i32.const 1)))
+          (else (drop (call $frameCssDeclare (local.get $state) (local.get $entry) (i32.const -1) (local.get $now) (global.get $frameRowsOwned)))))))
+    (if (i32.and (local.get $actions) (global.get $ANIMATION_ACTION_PAUSE))
+      (then (call $frameCssTracksOperate (local.get $state) (local.get $entry) (global.get $FRAME_TRACK_PAUSE) (local.get $now) (local.get $now))))
+    (if (i32.and (local.get $actions) (global.get $ANIMATION_ACTION_RESUME))
+      (then (call $frameCssTracksOperate (local.get $state) (local.get $entry) (global.get $FRAME_TRACK_RESUME) (local.get $now) (local.get $now))))
+    (if (i32.and (local.get $actions) (global.get $ANIMATION_ACTION_SEEK))
+      (then (call $frameCssTracksOperate (local.get $state) (local.get $entry) (global.get $FRAME_TRACK_SEEK)
+        (call $animationValueOperation (local.get $animation) (global.get $ANIMATION_VALUE_SCROLL_TIME) (local.get $now)) (local.get $now))))
+    (if (i32.and (local.get $actions) (global.get $ANIMATION_ACTION_PEND_PAUSE))
+      (then (i32.store offset=88 (local.get $entry) (i32.const 1))))
+    (i32.and (local.get $actions)
+      (i32.xor (i32.or (i32.or (i32.or (global.get $ANIMATION_ACTION_CANCEL_THROUGH_ENGINE) (global.get $ANIMATION_ACTION_CANCEL_SILENTLY))
+        (i32.or (global.get $ANIMATION_ACTION_DECLARE) (global.get $ANIMATION_ACTION_PAUSE)))
+        (i32.or (i32.or (global.get $ANIMATION_ACTION_RESUME) (global.get $ANIMATION_ACTION_SEEK)) (global.get $ANIMATION_ACTION_PEND_PAUSE)))
+        (i32.const -1))))
+
+  ;; Runs $actions of $entry's record and writes the rest as a note for
+  ;; its host object.
+  (func $frameCssApply (param $state i32) (param $entry i32) (param $actions i32) (param $now f64)
+    (local.set $actions (call $frameCssActions (local.get $state) (local.get $entry) (local.get $actions) (local.get $now)))
+    (if (local.get $actions)
+      (then (call $frameNote (local.get $state) (global.get $FRAME_NOTE_HOST_ACTIONS) (i64.load offset=8 (local.get $entry)) (i32.const 0)
+        (i64.load (local.get $entry)) (f64.const 0) (i32.const 0) (local.get $actions)))))
+
+  ;; An engine event of type $type (1 start, 2 end, 3 cancel) of a track of
+  ;; $entry of generation $generation: the animation record takes it once
+  ;; (animation_feedback_begin); the note carries the event's elapsed time
+  ;; and animationName (CSS Animations 1, 4.1 and 4.2) and the actions of
+  ;; the feedback.
+  (func $frameCssEvent (param $state i32) (param $entry i32) (param $type i32) (param $generation i32) (param $now f64)
+    (local $feedback i64) (local $token i64) (local $elapsed f64) (local $actions i32)
+    (if (i32.load offset=100 (local.get $entry)) (then (return)))
+    (local.set $feedback (call $animationFeedbackBeginOperation (i64.load (local.get $entry)) (local.get $generation)
+      (local.get $type) (local.get $now)))
+    (if (i64.eqz (local.get $feedback)) (then (return)))
+    (local.set $token (call $animationFeedbackNextOperation (local.get $feedback)))
+    (local.set $elapsed (call $animationElapsedOperation (i64.load (local.get $entry)) (local.get $type) (local.get $now)))
+    (local.set $actions (call $animationFeedbackCompleteOperation (local.get $feedback) (local.get $token) (local.get $now)))
+    (call $animationFeedbackReleaseOperation (local.get $feedback))
+    (call $frameNote (local.get $state) (i32.add (global.get $FRAME_NOTE_ANIMATION_START) (i32.sub (local.get $type) (i32.const 1)))
+      (i64.load offset=8 (local.get $entry)) (i32.const 0) (i64.load (local.get $entry)) (local.get $elapsed) (i32.const 0)
+      (call $frameCssActions (local.get $state) (local.get $entry) (local.get $actions) (local.get $now)))
+    (call $frameCssNoteName (local.get $state) (local.get $entry)))
+
+  ;; Copies the name of $entry, the animationName of its events, to the
+  ;; last note: the entry can leave the surface before the host takes the
+  ;; note.
+  (func $frameCssNoteName (param $state i32) (param $entry i32)
+    (local $name i32)
+    (local.set $name (call $frameCssText (local.get $entry) (i32.const 0)))
+    (call $frameNoteName (local.get $state) (local.get $name) (global.get $frameCssTextLength)))
+
+  ;; The user agent cancels $entry (its name left animation-name, or its
+  ;; element left the rendering) at time $now, and it leaves.
+  (func $frameCssCancel (param $state i32) (param $entry i32) (param $now f64)
+    (local $record i32)
+    (local.set $record (call $continuationFind (i64.load (local.get $entry)) (i32.const 28)))
+    (if (local.get $record)
+      (then (call $frameCssApply (local.get $state) (local.get $entry)
+        (call $animationControlChecked (i64.load (local.get $entry)) (local.get $record) (global.get $ANIMATION_CONTROL_CANCEL)
+          (f64.const 0) (local.get $now)) (local.get $now))))
+    (call $frameCssTracksCancel (local.get $state) (local.get $entry) (i32.const 0) (local.get $now))
+    (call $frameCssLeave (local.get $state) (local.get $entry)))
+
+  ;; ==========================================================================
+  ;; The update of a style change
+  ;; ==========================================================================
+
+  ;; The signature of definition row $row (ANIMATION_DEFINITION) with
+  ;; @keyframes rule $rule, transient: the name, a NUL, the paused byte,
+  ;; then the effect (the composition, easing, direction, fill, timeline and
+  ;; range texts, the duration, delay and iteration count, and the rule's
+  ;; keyframe offsets and declarations). Its length in $frameCssTextLength.
+  (global $frameCssSignature (mut i32) (i32.const 0))
+  (global $frameCssSignatureLength (mut i32) (i32.const 0))
+  (global $frameCssSignatureCapacity (mut i32) (i32.const 0))
+  (func $frameCssSignatureAppend (param $p i32) (param $n i32)
+    (local $grown i32)
+    (if (i32.gt_u (i32.add (global.get $frameCssSignatureLength) (i32.add (local.get $n) (i32.const 4))) (global.get $frameCssSignatureCapacity))
+      (then
+        (global.set $frameCssSignatureCapacity (i32.add (i32.shl (global.get $frameCssSignatureCapacity) (i32.const 1))
+          (i32.add (local.get $n) (i32.const 256))))
+        (local.set $grown (call $allocateTransient (global.get $frameCssSignatureCapacity)))
+        (memory.copy (local.get $grown) (global.get $frameCssSignature) (global.get $frameCssSignatureLength))
+        (global.set $frameCssSignature (local.get $grown))))
+    (i32.store (i32.add (global.get $frameCssSignature) (global.get $frameCssSignatureLength)) (local.get $n))
+    (memory.copy (i32.add (i32.add (global.get $frameCssSignature) (global.get $frameCssSignatureLength)) (i32.const 4)) (local.get $p) (local.get $n))
+    (global.set $frameCssSignatureLength (i32.add (global.get $frameCssSignatureLength) (i32.add (local.get $n) (i32.const 4)))))
+  (func $frameCssSignatureOf (param $row i32) (param $rule i64) (param $paused i32) (result i32)
+    (local $count i32) (local $records i32) (local $index i32) (local $record i32) (local $handle i64) (local $declarations i32)
+    (local $declaration i32) (local $field i32)
+    (global.set $frameCssSignatureLength (i32.const 0))
+    (global.set $frameCssSignatureCapacity (i32.const 256))
+    (global.set $frameCssSignature (call $allocateTransient (i32.const 256)))
+    (call $frameCssSignatureAppend (i32.load offset=$ANIMATION_DEFINITION_NAME (local.get $row))
+      (i32.load offset=4 (local.get $row)))
+    (local.set $record (call $allocateTransient (i32.const 4)))
+    (i32.store (local.get $record) (local.get $paused))
+    (call $frameCssSignatureAppend (local.get $record) (i32.const 4))
+    (global.set $frameCssEffectOffset (global.get $frameCssSignatureLength))
+    (local.set $field (i32.const 8))
+    (block $texts (loop $each
+      (br_if $texts (i32.gt_u (local.get $field) (i32.const 64)))
+      (if (i32.ne (local.get $field) (i32.const 40))
+        (then (call $frameCssSignatureAppend (i32.load (i32.add (local.get $row) (local.get $field)))
+          (i32.load offset=4 (i32.add (local.get $row) (local.get $field))))))
+      (local.set $field (i32.add (local.get $field) (i32.const 8)))
+      (br $each)))
+    (call $frameCssSignatureAppend (i32.add (local.get $row) (global.get $ANIMATION_DEFINITION_DURATION)) (i32.const 24))
+    (local.set $count (call $cssKeyframesFramesOperation (local.get $rule)))
+    (local.set $records (global.get $outputPointer))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $index) (global.get $KEYFRAME_RECORD_SIZE))))
+      (call $frameCssSignatureAppend (local.get $record) (i32.const 8))
+      (local.set $handle (i64.load offset=$KEYFRAME_RECORD_RULE (local.get $record)))
+      (local.set $declarations (call $cssRuleDeclarationCountOperation (local.get $handle)))
+      (local.set $declaration (i32.const 0))
+      (block $declared (loop $declarationsEach
+        (br_if $declared (i32.ge_u (local.get $declaration) (local.get $declarations)))
+        (drop (call $cssRuleDeclarationPropertyOperation (local.get $handle) (local.get $declaration)))
+        (call $frameCssSignatureAppend (global.get $outputPointer) (global.get $outputLength))
+        (drop (call $cssRuleDeclarationValueOperation (local.get $handle) (local.get $declaration)))
+        (call $frameCssSignatureAppend (global.get $outputPointer) (global.get $outputLength))
+        (local.set $declaration (i32.add (local.get $declaration) (i32.const 1)))
+        (br $declarationsEach)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (global.set $frameCssTextLength (global.get $frameCssSignatureLength))
+    (global.get $frameCssSignature))
+  (global $frameCssEffectOffset (mut i32) (i32.const 0))
+
+  ;; The @keyframes rule that animation name ($p, $n) of element $node
+  ;; names, as CSS Scoping resolves a tree-scoped name: the rule of the
+  ;; element's tree scope, else of the scope of its host, and on out to the
+  ;; document's; 0 for none.
+  (func $frameCssRule (param $node i32) (param $p i32) (param $n i32) (result i64)
+    (local $scope i32) (local $rule i64) (local $host i32)
+    (local.set $scope (call $scopeRootIndex (call $nodeIndexFromPointer (local.get $node))))
+    (block $done (loop $scopes
+      (br_if $done (i32.eqz (local.get $scope)))
+      (local.set $rule (call $cssKeyframesRuleOperation (call $handleForIndex (local.get $scope)) (local.get $p) (local.get $n)))
+      (global.set $errorKind (i32.const 0))
+      (if (i64.ne (local.get $rule) (i64.const 0)) (then (return (local.get $rule))))
+      ;; A document has no host; a shadow root's host is in the next scope.
+      (br_if $done (i32.eq (i32.load (call $scopeNode (local.get $scope))) (i32.const 9)))
+      (local.set $host (i32.load offset=40 (call $scopeNode (local.get $scope))))
+      (br_if $done (i32.eqz (local.get $host)))
+      (local.set $scope (call $scopeRootIndex (local.get $host)))
+      (br $scopes)))
+    (i64.const 0))
+
+  ;; Writes an entry's texts: the name, direction, fill, easing,
+  ;; composition, timeline, range start and range end of definition row
+  ;; $row.
+  (func $frameCssTexts (param $entry i32) (param $row i32)
+    (local $size i32) (local $copy i32) (local $at i32) (local $index i32) (local $field i32)
+    (local.set $size (i32.const 32))
+    (block $sized (loop $each
+      (br_if $sized (i32.ge_u (local.get $index) (i32.const 8)))
+      (local.set $field (i32.load8_u (i32.add (i32.const 0x036d3f08) (local.get $index))))
+      (local.set $size (i32.add (local.get $size) (i32.load offset=4 (i32.add (local.get $row) (local.get $field)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (i32.load offset=56 (local.get $entry)) (then (call $free (i32.load offset=56 (local.get $entry)))))
+    (local.set $copy (call $allocate (local.get $size)))
+    (local.set $at (local.get $copy))
+    (local.set $index (i32.const 0))
+    (block $written (loop $write
+      (br_if $written (i32.ge_u (local.get $index) (i32.const 8)))
+      (local.set $field (i32.add (local.get $row) (i32.load8_u (i32.add (i32.const 0x036d3f08) (local.get $index)))))
+      (i32.store (local.get $at) (i32.load offset=4 (local.get $field)))
+      (memory.copy (i32.add (local.get $at) (i32.const 4)) (i32.load (local.get $field)) (i32.load offset=4 (local.get $field)))
+      (local.set $at (i32.add (i32.add (local.get $at) (i32.const 4)) (i32.load offset=4 (local.get $field))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $write)))
+    (i32.store offset=56 (local.get $entry) (local.get $copy))
+    (f64.store offset=64 (local.get $entry) (f64.load offset=$ANIMATION_DEFINITION_DURATION (local.get $row)))
+    (f64.store offset=72 (local.get $entry) (f64.load offset=$ANIMATION_DEFINITION_DELAY (local.get $row)))
+    (f64.store offset=80 (local.get $entry) (f64.load offset=$ANIMATION_DEFINITION_ITERATIONS (local.get $row))))
+  ;; The definition row offsets of the texts: name, direction, fill,
+  ;; easing, composition, timeline, range start, range end.
+  (data (i32.const 0x036d3f08) "\00\18\20\10\08\30\38\40")
+
+  ;; Sets $entry's signature to the transient signature $signature of
+  ;; $length bytes with its effect at $effect.
+  (func $frameCssSignatureStore (param $entry i32) (param $signature i32) (param $length i32) (param $effect i32)
+    (if (i32.load offset=24 (local.get $entry)) (then (call $free (i32.load offset=24 (local.get $entry)))))
+    (i32.store offset=24 (local.get $entry) (call $frameCssTextCopy (local.get $signature) (local.get $length)))
+    (i32.store offset=28 (local.get $entry) (local.get $effect)))
+
+  ;; The update of the CSS animations of element $element (node $node) at
+  ;; time $time: its definitions against its entries (animation_css_plan).
+  ;; New entries are pending unless $frame. Their entries go to $list (a
+  ;; list of u32 entry pointers, pointer @0, count @4, capacity @8) in the
+  ;; element's list order. Returns 0 with the error set, else 1.
+  (func $frameCssElement (param $state i32) (param $element i64) (param $node i32) (param $time f64) (param $frame i32)
+    (param $list i32) (result i32)
+    (local $count i32) (local $rows i32) (local $desired i32) (local $previous i32) (local $previousCount i32)
+    (local $index i32) (local $row i32) (local $rule i64) (local $definitions i32) (local $definitionCount i32)
+    (local $rules i32) (local $signature i32) (local $entry i32) (local $plan i32) (local $retained i32) (local $kind i32)
+    (local $previousTimelines i32) (local $desiredTimelines i32) (local $text i32) (local $paused i32) (local $at i32)
+    (local $cancelled i32) (local $record i32) (local $actions i32) (local $effect i32) (local $length i32) (local $prior i32)
+    (local $occurrence i32)
+    (local.set $count (call $animationDefinitionsOperation (local.get $element) (i32.const 0)))
+    (local.set $rows (global.get $outputPointer))
+    ;; The definitions whose name names a rule.
+    (local.set $definitions (call $allocateTransient (i32.add (i32.mul (local.get $count) (global.get $CSS_DEFINITION_SIZE)) (i32.const 4))))
+    (local.set $rules (call $allocateTransient (i32.add (i32.shl (local.get $count) (i32.const 4)) (i32.const 8))))
+    (block $collected (loop $each
+      (br_if $collected (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (local.get $rows) (i32.mul (local.get $index) (global.get $ANIMATION_DEFINITION_SIZE))))
+      (local.set $rule (i64.const 0))
+      (if (i32.eqz (call $stringsEqual (i32.load (local.get $row)) (i32.load offset=4 (local.get $row)) (i32.const 0x036e67d8) (i32.const 4)))
+        (then (local.set $rule (call $frameCssRule (local.get $node) (i32.load (local.get $row)) (i32.load offset=4 (local.get $row))))))
+      (if (i64.ne (local.get $rule) (i64.const 0))
+        (then
+          (local.set $paused (call $stringsEqual (i32.load offset=$ANIMATION_DEFINITION_PLAY_STATE (local.get $row))
+            (i32.load offset=44 (local.get $row)) (i32.const 0x036d3f10) (i32.const 6)))
+          (local.set $signature (call $frameCssSignatureOf (local.get $row) (local.get $rule) (local.get $paused)))
+          (local.set $at (i32.add (local.get $definitions) (i32.mul (local.get $definitionCount) (global.get $CSS_DEFINITION_SIZE))))
+          (i32.store offset=$CSS_DEFINITION_NAME (local.get $at) (i32.load (local.get $row)))
+          (i32.store offset=$CSS_DEFINITION_NAME_LENGTH (local.get $at) (i32.load offset=4 (local.get $row)))
+          (i32.store offset=$CSS_DEFINITION_SIGNATURE (local.get $at) (local.get $signature))
+          (i32.store offset=$CSS_DEFINITION_SIGNATURE_LENGTH (local.get $at) (global.get $frameCssTextLength))
+          (i32.store offset=$CSS_DEFINITION_OCCURRENCE (local.get $at) (i32.const 0))
+          (i32.store offset=$CSS_DEFINITION_INDEX (local.get $at) (local.get $definitionCount))
+          (i32.store (i32.add (local.get $rules) (i32.shl (local.get $definitionCount) (i32.const 4))) (local.get $row))
+          (i64.store offset=8 (i32.add (local.get $rules) (i32.shl (local.get $definitionCount) (i32.const 4))) (local.get $rule))
+          (i32.store offset=4 (i32.add (local.get $rules) (i32.shl (local.get $definitionCount) (i32.const 4))) (local.get $paused))
+          (i32.store offset=$CSS_DEFINITION_INDEX (local.get $at) (global.get $frameCssEffectOffset))
+          (local.set $definitionCount (i32.add (local.get $definitionCount) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    ;; The element's entries, in list order.
+    (local.set $previous (call $allocateTransient (i32.add (i32.shl (i32.load offset=100 (local.get $state)) (i32.const 2)) (i32.const 4))))
+    (local.set $index (i32.const 0))
+    (block $found (loop $entries
+      (br_if $found (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+      (if (i32.and (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 1)) (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $element)))
+        (then
+          (i32.store (i32.add (local.get $previous) (i32.shl (local.get $previousCount) (i32.const 2))) (local.get $entry))
+          (local.set $previousCount (i32.add (local.get $previousCount) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.set $desired (call $allocateTransient (i32.add (i32.mul (i32.add (local.get $previousCount) (local.get $definitionCount))
+      (global.get $CSS_DEFINITION_SIZE)) (i32.const 4))))
+    (local.set $previousTimelines (call $allocateTransient (i32.add (i32.mul (local.get $previousCount) (global.get $CSS_PREVIOUS_TIMELINE_SIZE)) (i32.const 4))))
+    (local.set $desiredTimelines (call $allocateTransient (i32.add (i32.mul (local.get $definitionCount) (global.get $CSS_DESIRED_TIMELINE_SIZE)) (i32.const 4))))
+    (local.set $index (i32.const 0))
+    (block $previousRows (loop $eachPrevious
+      (br_if $previousRows (i32.ge_u (local.get $index) (local.get $previousCount)))
+      (local.set $entry (i32.load (i32.add (local.get $previous) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $at (i32.add (local.get $desired) (i32.mul (local.get $index) (global.get $CSS_DEFINITION_SIZE))))
+      (local.set $text (call $frameCssText (local.get $entry) (i32.const 0)))
+      (i32.store offset=$CSS_DEFINITION_NAME (local.get $at) (local.get $text))
+      (i32.store offset=$CSS_DEFINITION_NAME_LENGTH (local.get $at) (global.get $frameCssTextLength))
+      (i32.store offset=$CSS_DEFINITION_SIGNATURE (local.get $at) (i32.add (i32.load offset=24 (local.get $entry)) (i32.const 4)))
+      (i32.store offset=$CSS_DEFINITION_SIGNATURE_LENGTH (local.get $at) (i32.load (i32.load offset=24 (local.get $entry))))
+      (i32.store offset=$CSS_DEFINITION_OCCURRENCE (local.get $at) (i32.load offset=36 (local.get $entry)))
+      (i32.store offset=$CSS_DEFINITION_INDEX (local.get $at) (local.get $index))
+      (local.set $at (i32.add (local.get $previousTimelines) (i32.mul (local.get $index) (global.get $CSS_PREVIOUS_TIMELINE_SIZE))))
+      (i64.store offset=$CSS_PREVIOUS_TIMELINE_HANDLE (local.get $at) (i64.load (local.get $entry)))
+      (i32.store offset=$CSS_PREVIOUS_TIMELINE_TEXT (local.get $at) (call $frameCssText (local.get $entry) (i32.const 5)))
+      (i32.store offset=$CSS_PREVIOUS_TIMELINE_TEXT_LENGTH (local.get $at) (global.get $frameCssTextLength))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $eachPrevious)))
+    (memory.copy (i32.add (local.get $desired) (i32.mul (local.get $previousCount) (global.get $CSS_DEFINITION_SIZE)))
+      (local.get $definitions) (i32.mul (local.get $definitionCount) (global.get $CSS_DEFINITION_SIZE)))
+    (local.set $index (i32.const 0))
+    (block $desiredRows (loop $eachDesired
+      (br_if $desiredRows (i32.ge_u (local.get $index) (local.get $definitionCount)))
+      (local.set $row (i32.load (i32.add (local.get $rules) (i32.shl (local.get $index) (i32.const 4)))))
+      (local.set $at (i32.add (local.get $desiredTimelines) (i32.mul (local.get $index) (global.get $CSS_DESIRED_TIMELINE_SIZE))))
+      (i32.store offset=$CSS_DESIRED_TIMELINE_TEXT (local.get $at) (i32.load offset=$ANIMATION_DEFINITION_TIMELINE (local.get $row)))
+      (i32.store offset=$CSS_DESIRED_TIMELINE_TEXT_LENGTH (local.get $at) (i32.load offset=52 (local.get $row)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $eachDesired)))
+    (drop (call $animationCssPlanOperation (local.get $desired) (local.get $previousCount)
+      (i32.add (local.get $desired) (i32.mul (local.get $previousCount) (global.get $CSS_DEFINITION_SIZE))) (local.get $definitionCount)
+      (local.get $previousTimelines) (local.get $desiredTimelines)))
+    (local.set $plan (global.get $outputPointer))
+    (local.set $cancelled (i32.add (local.get $plan) (i32.mul (local.get $definitionCount) (global.get $CSS_PLAN_SIZE))))
+    ;; The previous entries that no definition retains are cancelled.
+    (local.set $index (i32.const 0))
+    (block $cancelDone (loop $cancel
+      (br_if $cancelDone (i32.ge_u (local.get $index) (local.get $previousCount)))
+      (if (i32.load (i32.add (local.get $cancelled) (i32.shl (local.get $index) (i32.const 2))))
+        (then (call $frameCssCancel (local.get $state)
+          (i32.load (i32.add (local.get $previous) (i32.shl (local.get $index) (i32.const 2)))) (local.get $time))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $cancel)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $definitionsEach
+      (br_if $done (i32.ge_u (local.get $index) (local.get $definitionCount)))
+      (local.set $row (i32.load (i32.add (local.get $rules) (i32.shl (local.get $index) (i32.const 4)))))
+      (local.set $rule (i64.load offset=8 (i32.add (local.get $rules) (i32.shl (local.get $index) (i32.const 4)))))
+      (local.set $paused (i32.load offset=4 (i32.add (local.get $rules) (i32.shl (local.get $index) (i32.const 4)))))
+      (local.set $at (i32.add (local.get $definitions) (i32.mul (local.get $index) (global.get $CSS_DEFINITION_SIZE))))
+      (local.set $retained (i32.load offset=$CSS_PLAN_RETAINED (i32.add (local.get $plan) (i32.mul (local.get $index) (global.get $CSS_PLAN_SIZE)))))
+      (local.set $kind (i32.load offset=$CSS_PLAN_KIND (i32.add (local.get $plan) (i32.mul (local.get $index) (global.get $CSS_PLAN_SIZE)))))
+      (local.set $occurrence (i32.load offset=$CSS_PLAN_OCCURRENCE (i32.add (local.get $plan) (i32.mul (local.get $index) (global.get $CSS_PLAN_SIZE)))))
+      (local.set $signature (i32.load offset=$CSS_DEFINITION_SIGNATURE (local.get $at)))
+      (local.set $length (i32.load offset=$CSS_DEFINITION_SIGNATURE_LENGTH (local.get $at)))
+      (local.set $effect (i32.load offset=$CSS_DEFINITION_INDEX (local.get $at)))
+      (if (i32.ge_s (local.get $retained) (i32.const 0))
+        (then
+          (local.set $entry (i32.load (i32.add (local.get $previous) (i32.shl (local.get $retained) (i32.const 2)))))
+          (i32.store offset=20 (local.get $entry) (local.get $index))
+          (i32.store offset=36 (local.get $entry) (local.get $occurrence))
+          (if (i32.eq (local.get $kind) (global.get $CSS_PLAN_UPDATE))
+            (then
+              (if (i32.eqz (call $frameCssUpdate (local.get $state) (local.get $entry) (local.get $element) (local.get $row) (local.get $rule)
+                    (local.get $signature) (local.get $length) (local.get $effect) (local.get $paused) (local.get $time)))
+                (then (return (i32.const 0)))))))
+        (else
+          (local.set $entry (call $frameCssCreate (local.get $state) (local.get $element) (local.get $row) (local.get $rule)
+            (local.get $signature) (local.get $length) (local.get $effect) (local.get $paused) (local.get $index) (local.get $occurrence)
+            (local.get $time) (local.get $frame)))
+          (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))))
+      (i32.store (call $frameListAppend (local.get $list) (i32.const 4)) (local.get $entry))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $definitionsEach)))
+    (i32.const 1))
+  (data (i32.const 0x036d3f10) "paused")
+
+  ;; A new entry of definition row $row with rule $rule at list index
+  ;; $listIndex: its record (pending unless $frame), its keyframes, and its
+  ;; play state; its tracks wait for a frame. Returns it, or 0 with the
+  ;; error set.
+  (func $frameCssCreate (param $state i32) (param $element i64) (param $row i32) (param $rule i64) (param $signature i32)
+    (param $length i32) (param $effect i32) (param $paused i32) (param $listIndex i32) (param $occurrence i32) (param $time f64)
+    (param $frame i32) (result i32)
+    (local $entry i32) (local $animation i64) (local $actions i32)
+    (local.set $animation (call $animationCreateOperation (local.get $element)
+      (call $frameCssRowDuration (local.get $row)) (f64.load offset=$ANIMATION_DEFINITION_DELAY (local.get $row))
+      (f64.load offset=$ANIMATION_DEFINITION_ITERATIONS (local.get $row)) (f64.const 0) (local.get $time)
+      (call $frameCssRowScroll (local.get $row)) (i32.eqz (local.get $frame)) (local.get $time)))
+    (if (i64.eqz (local.get $animation)) (then (return (i32.const 0))))
+    (local.set $entry (call $allocate (global.get $FRAME_CSS_SIZE)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $FRAME_CSS_SIZE))
+    (i64.store (local.get $entry) (local.get $animation))
+    (i64.store offset=8 (local.get $entry) (local.get $element))
+    (i32.store offset=16 (local.get $entry) (i32.const 1))
+    (i32.store offset=20 (local.get $entry) (local.get $listIndex))
+    (i32.store offset=32 (local.get $entry) (local.get $paused))
+    (i32.store offset=36 (local.get $entry) (local.get $occurrence))
+    (i32.store offset=52 (local.get $entry) (i32.const 1))
+    (call $frameCssTexts (local.get $entry) (local.get $row))
+    (call $frameCssSignatureStore (local.get $entry) (local.get $signature) (local.get $length) (local.get $effect))
+    (if (i32.eqz (call $frameCssKeyframes (local.get $entry) (local.get $element) (local.get $rule) (local.get $time)))
+      (then (call $frameCssFree (local.get $entry)) (return (i32.const 0))))
+    (local.set $actions (call $animationStylePlayStateOperation (local.get $animation) (i32.const 0) (local.get $paused) (local.get $time)))
+    ;; The tracks are declared once the entry is in the surface's list.
+    (call $frameCssApply (local.get $state) (local.get $entry)
+      (i32.and (local.get $actions) (i32.xor (global.get $ANIMATION_ACTION_DECLARE) (i32.const -1))) (local.get $time))
+    (local.get $entry))
+
+  ;; Whether the animation-timeline of definition row $row names a scroll
+  ;; or view timeline (Scroll-driven Animations 1, 4).
+  (func $frameCssRowScroll (param $row i32) (result i32)
+    (call $animationTimelineScrollDriven (i32.load offset=$ANIMATION_DEFINITION_TIMELINE (local.get $row))
+      (i32.load offset=52 (local.get $row))))
+  ;; The iteration duration of definition row $row: a scroll-driven
+  ;; animation without a duration takes the timeline's default
+  ;; (animation_timing_defaults).
+  (func $frameCssRowDuration (param $row i32) (result f64)
+    (local $duration f64)
+    (local.set $duration (f64.load offset=$ANIMATION_DEFINITION_DURATION (local.get $row)))
+    (select (f64.const 1000) (local.get $duration)
+      (i32.and (call $frameCssRowScroll (local.get $row)) (f64.eq (local.get $duration) (f64.const 0)))))
+
+  ;; Updates $entry in place to definition row $row (CSS Animations 2, 2):
+  ;; a changed effect takes the new timing (animation_timing_set) and
+  ;; keyframes, and a live animation declares its tracks again; a changed
+  ;; animation-play-state plays or pauses it (animation_style_play_state).
+  ;; Returns 0 with the error set, else 1.
+  (func $frameCssUpdate (param $state i32) (param $entry i32) (param $element i64) (param $row i32) (param $rule i64)
+    (param $signature i32) (param $length i32) (param $effect i32) (param $paused i32) (param $time f64) (result i32)
+    (local $old i32) (local $animation i64) (local $record i32) (local $actions i32) (local $idle i32)
+    (local.set $animation (i64.load (local.get $entry)))
+    (local.set $record (call $continuationFind (local.get $animation) (i32.const 28)))
+    (local.set $old (i32.load offset=24 (local.get $entry)))
+    (if (i32.eqz (call $stringsEqual
+          (i32.add (i32.add (local.get $old) (i32.const 4)) (i32.load offset=28 (local.get $entry)))
+          (i32.sub (i32.load (local.get $old)) (i32.load offset=28 (local.get $entry)))
+          (i32.add (local.get $signature) (local.get $effect)) (i32.sub (local.get $length) (local.get $effect))))
+      (then
+        (local.set $idle (i32.or (i32.eqz (local.get $record))
+          (i32.eq (i32.load offset=120 (select (local.get $record) (local.get $entry) (local.get $record))) (global.get $ANIMATION_PLAY_STATE_IDLE))))
+        (call $frameCssTexts (local.get $entry) (local.get $row))
+        (local.set $actions (call $animationTimingSetOperation (local.get $animation)
+          (call $frameCssRowDuration (local.get $row)) (f64.load offset=$ANIMATION_DEFINITION_DELAY (local.get $row))
+          (f64.load offset=$ANIMATION_DEFINITION_ITERATIONS (local.get $row)) (f64.const 0) (call $frameCssRowScroll (local.get $row))
+          (local.get $time)))
+        (call $frameCssTracksCancel (local.get $state) (local.get $entry) (i32.const 0) (local.get $time))
+        (call $animationDependencyClear (local.get $animation) (i32.const 1))
+        (if (i32.eqz (call $frameCssKeyframes (local.get $entry) (local.get $element) (local.get $rule) (local.get $time))) (then (return (i32.const 0))))
+        (call $frameCssApply (local.get $state) (local.get $entry)
+          (i32.or (local.get $actions) (select (i32.const 0) (global.get $ANIMATION_ACTION_FRAME) (local.get $idle))) (local.get $time))
+        (if (i32.eqz (local.get $idle)) (then (i32.store offset=52 (local.get $entry) (i32.const 1))))))
+    (local.set $actions (call $animationStylePlayStateOperation (local.get $animation) (i32.load offset=32 (local.get $entry))
+      (local.get $paused) (local.get $time)))
+    (i32.store offset=32 (local.get $entry) (local.get $paused))
+    (call $frameCssSignatureStore (local.get $entry) (local.get $signature) (local.get $length) (local.get $effect))
+    (call $frameCssApply (local.get $state) (local.get $entry) (local.get $actions) (local.get $time))
+    (i32.const 1))
+
+  ;; The style change of root $root's tree since the last update: each
+  ;; candidate element's animations follow its definitions; the entries of
+  ;; the other elements are cancelled. Returns 0 with the error set, else 1.
+  (func $frameCssSync (param $state i32) (param $root i64) (param $time f64) (param $frame i32) (result i32)
+    (local $document i64) (local $candidates i32) (local $count i32) (local $index i32) (local $element i64) (local $entry i32)
+    (local $list i32) (local $at i32) (local $found i32) (local $node i32) (local $old i32) (local $oldCount i32)
+    (local.set $node (call $requireNode (local.get $root)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $document (call $nodeDocumentHandle (local.get $node) (call $nodeIndexFromPointer (local.get $node))))
+    ;; Keyframes that follow their element compute again.
+    (block $refreshed (loop $follow
+      (br_if $refreshed (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+      (if (i32.load offset=16 (local.get $entry))
+        (then (if (call $animationKeyframesFollowElementOperation (i64.load (local.get $entry))
+              (i32.ne (call $requireNode (i64.load offset=8 (local.get $entry))) (i32.const 0)))
+          (then (if (i32.eqz (call $frameCssRefresh (local.get $state) (local.get $entry) (local.get $time)))
+            (then (return (i32.const 0))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $follow)))
+    (global.set $errorKind (i32.const 0))
+    (if (call $cssTreeDeclaresKeyframesOperation (local.get $document) (local.get $root))
+      (then
+        (local.set $count (call $animationCandidatesOperation (local.get $root) (i32.const 0)))
+        (local.set $candidates (call $allocateTransient (i32.add (i32.shl (local.get $count) (i32.const 3)) (i32.const 8))))
+        (memory.copy (local.get $candidates) (global.get $selectorResultPointer) (i32.shl (local.get $count) (i32.const 3)))))
+    ;; The entries of elements that are no longer candidates.
+    (local.set $index (i32.const 0))
+    (block $swept (loop $sweep
+      (br_if $swept (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+      (if (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 1))
+        (then
+          (local.set $found (i32.const 0))
+          (local.set $at (i32.const 0))
+          (block $searched (loop $search
+            (br_if $searched (i32.ge_u (local.get $at) (local.get $count)))
+            (if (i64.eq (i64.load (i32.add (local.get $candidates) (i32.shl (local.get $at) (i32.const 3)))) (i64.load offset=8 (local.get $entry)))
+              (then (local.set $found (i32.const 1)) (br $searched)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $search)))
+          (if (i32.eqz (local.get $found)) (then (call $frameCssCancel (local.get $state) (local.get $entry) (local.get $time))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sweep)))
+    ;; The new list: each candidate's entries in its list order.
+    (local.set $list (call $allocateTransient (i32.const 12)))
+    (memory.fill (local.get $list) (i32.const 0) (i32.const 12))
+    (local.set $index (i32.const 0))
+    (block $done (loop $elements
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $element (i64.load (i32.add (local.get $candidates) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $node (call $requireNode (local.get $element)))
+      (if (local.get $node)
+        (then
+          (if (i32.eqz (call $frameCssElement (local.get $state) (local.get $element) (local.get $node) (local.get $time) (local.get $frame)
+                (local.get $list)))
+            (then
+              (if (i32.load (local.get $list)) (then (call $free (i32.load (local.get $list)))))
+              (return (i32.const 0))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $elements)))
+    ;; The entries that left and the free ones follow the animation-name
+    ;; lists' in the new list; the operation frees the ones that left.
+    (local.set $old (i32.load offset=96 (local.get $state)))
+    (local.set $oldCount (i32.load offset=100 (local.get $state)))
+    (local.set $index (i32.const 0))
+    (block $kept (loop $leaving
+      (br_if $kept (i32.ge_u (local.get $index) (local.get $oldCount)))
+      (local.set $entry (i32.load (i32.add (local.get $old) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 1))
+        (then (i32.store (call $frameListAppend (local.get $list) (i32.const 4)) (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $leaving)))
+    (if (local.get $old) (then (call $free (local.get $old))))
+    (i32.store offset=96 (local.get $state) (i32.load (local.get $list)))
+    (i32.store offset=100 (local.get $state) (i32.load offset=4 (local.get $list)))
+    (i32.store offset=104 (local.get $state) (i32.load offset=8 (local.get $list)))
+    (i32.const 1))
+
+  ;; Computes $entry's keyframes again from its element's current values;
+  ;; changed keyframes declare its tracks again. Returns 0 with the error
+  ;; set, else 1.
+  (func $frameCssRefresh (param $state i32) (param $entry i32) (param $time f64) (result i32)
+    (local $node i32) (local $text i32) (local $rule i64)
+    (local.set $node (call $requireNode (i64.load offset=8 (local.get $entry))))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 1))))
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 0)))
+    (local.set $rule (call $frameCssRule (local.get $node) (local.get $text) (global.get $frameCssTextLength)))
+    (if (i64.eqz (local.get $rule)) (then (return (i32.const 1))))
+    (if (i32.eqz (call $frameCssKeyframes (local.get $entry) (i64.load offset=8 (local.get $entry)) (local.get $rule) (local.get $time))) (then (return (i32.const 0))))
+    (i32.store offset=52 (local.get $entry) (i32.const 1))
+    (i32.const 1))
+
+  ;; The update of the CSS animations of root $root at time $time: a frame
+  ;; (FRAME_TRANSITIONS_FRAME) with publication $publication, whose rows
+  ;; are the engine's when $rowsOwned, or a read (FRAME_TRANSITIONS_READ)
+  ;; between frames, whose new animations wait pending for the next frame
+  ;; (frame_css_animations_finished starts them). The style change since
+  ;; the last update starts, updates and cancels the animations and the
+  ;; content animations of ::before and ::after
+  ;; (frame-css-content-animations.watpart); a frame declares the tracks
+  ;; that wait over its rows. A frame without a publication yet
+  ;; ($publication 0) starts its new animations, and the update with the
+  ;; frame's publication declares their tracks. Returns the count of the
+  ;; live animations, -1 with the error set, and writes the counts
+  ;; ($frameCssCountsOutput) as standard output.
+  ;; Whether a DECLARE action waits for the declaration of the update's
+  ;; frame (frame_css_animations_update of a frame).
+  (global $frameCssDeferDeclare (mut i32) (i32.const 0))
+  (func $frameCssAnimationsUpdate (export "frame_css_animations_update") (param $handle i64) (param $root i64) (param $catalog i64) (param $publication i32) (param $kind i32)
+    (param $time f64) (param $rowsOwned i32) (result i32)
+    (local $state i32) (local $result i32) (local $generation i32) (local $node i32) (local $index i32) (local $entry i32)
+    (local $published i32) (local $row i32) (local $frame i32) (local $document i64)
+    (local.set $result (i32.const -1))
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (block $failed
+      (br_if $failed (i32.eqz (local.get $state)))
+      (global.set $frameRowsOwned (local.get $rowsOwned))
+      (global.set $frameCssDeferDeclare (i32.eq (local.get $kind) (global.get $FRAME_TRANSITIONS_FRAME)))
+      (global.set $frameCssCatalog (local.get $catalog))
+      (global.set $frameCssState (local.get $state))
+      (local.set $frame (i32.eq (local.get $kind) (global.get $FRAME_TRANSITIONS_FRAME)))
+      (local.set $node (call $requireNode (local.get $root)))
+      (br_if $failed (i32.eqz (local.get $node)))
+      (local.set $document (call $nodeDocumentHandle (local.get $node) (call $nodeIndexFromPointer (local.get $node))))
+      (local.set $generation (i32.add (call $documentStyleGenerationOperation (local.get $document)) (i32.const 1)))
+      (if (i32.ne (local.get $generation) (i32.load offset=108 (local.get $state)))
+        (then
+          (i32.store offset=108 (local.get $state) (local.get $generation))
+          (br_if $failed (i32.eqz (call $frameCssSync (local.get $state) (local.get $root) (local.get $time) (local.get $frame))))
+          ;; A read between frames gives the new content animations no
+          ;; start time: the next frame starts them.
+          (br_if $failed (i32.eqz (call $frameContentSync (local.get $state) (local.get $root) (local.get $document)
+            (select (local.get $time) (f64.const nan) (local.get $frame)) (local.get $time))))))
+      (block $planned (if (local.get $frame)
+        (then
+          (br_if $planned (i32.eqz (local.get $publication)))
+          (local.set $published (call $publicationFind (local.get $publication)))
+          (if (i32.eqz (local.get $published))
+            (then (call $frameTransitionsError (i32.const 0x036d3b40) (i32.const 63)) (br $failed)))
+          (local.set $index (i32.const 0))
+          (block $declared (loop $entries
+            (br_if $declared (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+            (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+            (block $next
+              (br_if $next (i32.eqz (i32.load offset=16 (local.get $entry))))
+              (br_if $next (i32.eqz (i32.load offset=52 (local.get $entry))))
+              (local.set $row (call $framePublicationRow (local.get $published) (i64.load offset=8 (local.get $entry)) (i32.const 0)))
+              (br_if $next (i32.lt_s (local.get $row) (i32.const 0)))
+              (br_if $failed (i32.eqz (call $frameCssDeclare (local.get $state) (local.get $entry) (local.get $row) (local.get $time)
+                (local.get $rowsOwned)))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $entries))))
+        (else
+          ;; A read declares the new animations' tracks over the last
+          ;; frame's rows at once: a style read sees their effects before
+          ;; their first frame, which starts them (Web Animations 1, "The
+          ;; current time of an animation").
+          (local.set $index (i32.const 0))
+          (block $declared (loop $entries
+            (br_if $declared (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+            (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+            (if (i32.and (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 0)) (i32.ne (i32.load offset=52 (local.get $entry)) (i32.const 0)))
+              (then (br_if $failed (i32.eqz (call $frameCssDeclare (local.get $state) (local.get $entry) (i32.const -1) (local.get $time)
+                (local.get $rowsOwned))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $entries))))))
+      (local.set $result (call $frameCssLiveCount (local.get $state)))
+      (call $frameCssCountsOutput (local.get $state)))
+    (global.set $frameCssDeferDeclare (i32.const 0))
+    (global.set $frameCssState (i32.const 0))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $result))
+
+  ;; The count of the live CSS animations of state $state.
+  (func $frameCssLiveCount (param $state i32) (result i32)
+    (local $index i32) (local $count i32)
+    (block $counted (loop $count
+      (br_if $counted (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $count (i32.add (local.get $count) (i32.ne (i32.load offset=16 (call $frameCssAt (local.get $state) (local.get $index))) (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $count)))
+    (local.get $count))
+
+  ;; The frame at time $time after the tick: the animationiteration records
+  ;; of each animation whose iterations ended since the last frame (CSS
+  ;; Animations 1, 4.2). Returns the count of the animations that need a
+  ;; later frame (ANIMATION_VALUE_NEEDS_FRAME).
+  (func $frameCssAnimationsFrame (export "frame_css_animations_frame") (param $handle i64) (param $time f64) (result i32)
+    (local $state i32) (local $index i32) (local $entry i32) (local $elapsed f64) (local $count i32)
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (local.get $state)
+      (then
+        (block $done (loop $entries
+          (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+          (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+          (if (i32.load offset=16 (local.get $entry))
+            (then
+              (block $iterated (loop $iterations
+                (local.set $elapsed (call $animationIterationNextOperation (i64.load (local.get $entry)) (local.get $time)))
+                (br_if $iterated (f64.ne (local.get $elapsed) (local.get $elapsed)))
+                (call $frameNote (local.get $state) (global.get $FRAME_NOTE_ANIMATION_ITERATION) (i64.load offset=8 (local.get $entry))
+                  (i32.const 0) (i64.load (local.get $entry)) (local.get $elapsed) (i32.const 0) (i32.const 0))
+                (call $frameCssNoteName (local.get $state) (local.get $entry))
+                (br $iterations)))
+              (if (f64.ne (call $animationValueOperation (i64.load (local.get $entry)) (global.get $ANIMATION_VALUE_NEEDS_FRAME) (local.get $time))
+                    (f64.const 0))
+                (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $entries)))))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $count))
+
+  ;; Whether live $entry runs on a scroll or view timeline: its
+  ;; animation-timeline names one (Scroll-driven Animations 1, 4).
+  (func $frameCssScrollDriven (param $entry i32) (result i32)
+    (local $text i32)
+    (if (i32.eqz (i32.load offset=16 (local.get $entry))) (then (return (i32.const 0))))
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 5)))
+    (call $animationTimelineScrollDriven (local.get $text) (global.get $frameCssTextLength)))
+
+  ;; Writes the counts of state $state as standard output: u32 the live
+  ;; CSS animations that run on a scroll or view timeline, whose timelines
+  ;; the frame samples (frame_css_animations_scroll), and u32 the content
+  ;; animations (frame-css-content-animations.watpart).
+  (func $frameCssCountsOutput (param $state i32)
+    (local $index i32) (local $count i32) (local $out i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $count (i32.add (local.get $count)
+        (call $frameCssScrollDriven (call $frameCssAt (local.get $state) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.set $out (call $allocateTransient (i32.const 8)))
+    (i32.store (local.get $out) (local.get $count))
+    (i32.store offset=4 (local.get $out) (i32.load offset=116 (local.get $state)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.const 8)))
+
+  ;; The progress of $entry's scroll or view timeline in geometry snapshot
+  ;; $snapshot of root $root, between its animation-range-start and
+  ;; animation-range-end (Scroll-driven Animations 1, 3 and 4): NaN when
+  ;; the timeline has no scroller or the range is empty, and NaN with the
+  ;; error set for a value that Sandom does not support.
+  (func $frameCssScrollProgress (param $entry i32) (param $snapshot i64) (param $root i64) (result f64)
+    (local $text i32) (local $timeline i64) (local $sample i64) (local $record i32) (local $progress f64)
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 5)))
+    (local.set $timeline (call $scrollTimelineParseOperation (i64.load offset=8 (local.get $entry)) (local.get $text)
+      (global.get $frameCssTextLength) (i32.const 1)))
+    (if (i64.eqz (local.get $timeline)) (then (return (f64.const nan))))
+    (local.set $sample (call $scrollTimelineSampleOperation (local.get $timeline) (local.get $snapshot) (local.get $root)))
+    (call $scrollTimelineRelease (call $continuationFind (local.get $timeline) (i32.const 44)))
+    (if (i64.eqz (local.get $sample)) (then (return (f64.const nan))))
+    (local.set $record (call $continuationFind (local.get $sample) (i32.const 44)))
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 6)))
+    (drop (call $scrollTimelineRangeOperation (local.get $sample) (call $scrollTimelineNextOperation (local.get $sample))
+      (local.get $text) (global.get $frameCssTextLength) (i32.const 0)))
+    (if (global.get $errorKind) (then (call $scrollTimelineRelease (local.get $record)) (return (f64.const nan))))
+    (local.set $text (call $frameCssText (local.get $entry) (i32.const 7)))
+    (local.set $progress (call $scrollTimelineRangeOperation (local.get $sample) (call $scrollTimelineNextOperation (local.get $sample))
+      (local.get $text) (global.get $frameCssTextLength) (i32.const 1)))
+    (call $scrollTimelineRelease (local.get $record))
+    (local.get $progress))
+
+  ;; The frame's scroll timelines: each live CSS animation that runs on a
+  ;; scroll or view timeline takes the progress of its timeline in geometry
+  ;; snapshot $snapshot of root $root as its current time
+  ;; (ANIMATION_CONTROL_SCROLL_PROGRESS); a timeline without a scroller
+  ;; leaves the time unresolved. A changed time seeks the animation's
+  ;; tracks at time $time. Returns the count of the animations whose time
+  ;; changed and their elements as u64 standard output, or -1 with the
+  ;; error set.
+  (func $frameCssAnimationsScroll (export "frame_css_animations_scroll") (param $handle i64) (param $snapshot i64) (param $root i64) (param $time f64)
+    (param $rowsOwned i32) (result i32)
+    (local $state i32) (local $index i32) (local $entry i32) (local $record i32) (local $progress f64) (local $actions i32)
+    (local $out i32) (local $count i32) (local $result i32)
+    (local.set $result (i32.const -1))
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (block $failed
+      (br_if $failed (i32.eqz (local.get $state)))
+      (global.set $frameRowsOwned (local.get $rowsOwned))
+      (local.set $out (call $allocateTransient (i32.add (i32.shl (i32.load offset=100 (local.get $state)) (i32.const 3)) (i32.const 8))))
+      (block $done (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+        (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+        (block $next
+          (br_if $next (i32.eqz (call $frameCssScrollDriven (local.get $entry))))
+          (local.set $record (call $continuationFind (i64.load (local.get $entry)) (i32.const 28)))
+          (br_if $next (i32.eqz (local.get $record)))
+          (local.set $progress (call $frameCssScrollProgress (local.get $entry) (local.get $snapshot) (local.get $root)))
+          (br_if $failed (global.get $errorKind))
+          (local.set $actions (call $animationControlChecked (i64.load (local.get $entry)) (local.get $record)
+            (global.get $ANIMATION_CONTROL_SCROLL_PROGRESS) (local.get $progress) (local.get $time)))
+          (br_if $next (i32.eqz (local.get $actions)))
+          (call $frameCssApply (local.get $state) (local.get $entry) (local.get $actions) (local.get $time))
+          (call $frameCssCapture (local.get $state) (local.get $entry) (local.get $time) (local.get $rowsOwned))
+          (i64.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 3))) (i64.load offset=8 (local.get $entry)))
+          (local.set $count (i32.add (local.get $count) (i32.const 1))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+      (global.set $outputPointer (local.get $out))
+      (global.set $outputLength (i32.shl (local.get $count) (i32.const 3)))
+      (local.set $result (local.get $count)))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $result))
+
+  ;; The frame at time $time before its tick (Web Animations 1, 4.4.16):
+  ;; each pending CSS animation starts at this frame, the pauses that
+  ;; animation-play-state requested commit, and the finished state of each
+  ;; CSS animation follows the time; the actions go to the animations' host
+  ;; objects, whose promise reactions run before the frame renders.
+  ;; Returns 0 with the error set, else 1.
+  (func $frameCssAnimationsFinished (export "frame_css_animations_finished") (param $handle i64) (param $time f64) (param $rowsOwned i32) (result i32)
+    (local $state i32) (local $index i32) (local $entry i32) (local $record i32)
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (local.get $state)
+      (then
+        (global.set $frameRowsOwned (local.get $rowsOwned))
+        (block $done (loop $entries
+          (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+          (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+          (local.set $record (call $continuationFind (i64.load (local.get $entry)) (i32.const 28)))
+          (if (i32.and (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 0)) (i32.ne (local.get $record) (i32.const 0)))
+            (then
+              (if (f64.ne (call $animationValueOperation (i64.load (local.get $entry)) (global.get $ANIMATION_VALUE_TIMELINE_PENDING)
+                    (local.get $time)) (f64.const 0))
+                (then
+                  (call $frameCssApply (local.get $state) (local.get $entry)
+                    (call $animationControlChecked (i64.load (local.get $entry)) (local.get $record) (global.get $ANIMATION_CONTROL_RESOLVE_TIMELINE)
+                      (f64.const 0) (local.get $time)) (local.get $time))))
+              (if (i32.load offset=88 (local.get $entry))
+                (then
+                  (i32.store offset=88 (local.get $entry) (i32.const 0))
+                  (call $frameCssApply (local.get $state) (local.get $entry)
+                    (call $animationControlChecked (i64.load (local.get $entry)) (local.get $record) (global.get $ANIMATION_CONTROL_COMMIT_PAUSE)
+                      (f64.const 0) (local.get $time)) (local.get $time))))
+              (call $frameCssApply (local.get $state) (local.get $entry)
+                (call $animationUpdateFinishedOperation (i64.load (local.get $entry)) (local.get $time)) (local.get $time))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $entries)))))
+    (call $frameOperationEnd (local.get $state))
+    (i32.ne (local.get $state) (i32.const 0)))
+
+  ;; The count of the live CSS animations of elements that the last frame
+  ;; did not render, whose tracks wait for a frame and have no provisional
+  ;; tracks: a computed style read lays them out to apply their effects
+  ;; (frame_css_animations_unrendered_declare).
+  (func (export "frame_css_animations_unrendered") (param $handle i64) (result i32)
+    (local $state i32) (local $index i32) (local $entry i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $state (call $frameAnimationsRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+      (if (i32.and (i32.and (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 0)) (i32.ne (i32.load offset=52 (local.get $entry)) (i32.const 0)))
+            (i32.and (i32.eqz (i32.load offset=100 (local.get $entry)))
+              (i32.lt_s (call $frameCssRowOf (local.get $state) (i64.load offset=8 (local.get $entry))) (i32.const 0))))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $count))
+
+  ;; A synchronous layout between frames writes the rows of publication
+  ;; $publication, among them those of the elements that no frame has
+  ;; rendered. Before it samples the tracks, each live CSS animation of such
+  ;; an element declares its tracks over its row there at time $time; the
+  ;; next frame declares them again over its own rows. Returns their count
+  ;; and their rows as u32 standard output, or -1 with the error set.
+  (func (export "frame_css_animations_unrendered_declare") (param $handle i64) (param $publication i32) (param $time f64)
+    (param $rowsOwned i32) (result i32)
+    (local $state i32) (local $published i32) (local $index i32) (local $entry i32) (local $row i32) (local $rows i32)
+    (local $count i32) (local $result i32)
+    (local.set $result (i32.const -1))
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (block $failed
+      (br_if $failed (i32.eqz (local.get $state)))
+      (global.set $frameRowsOwned (local.get $rowsOwned))
+      (local.set $published (call $publicationFind (local.get $publication)))
+      (if (i32.eqz (local.get $published))
+        (then (call $frameTransitionsError (i32.const 0x036d3b40) (i32.const 63)) (br $failed)))
+      (local.set $rows (call $allocateTransient (i32.add (i32.shl (i32.load offset=100 (local.get $state)) (i32.const 2)) (i32.const 4))))
+      (block $done (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+        (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+        (block $next
+          (br_if $next (i32.eqz (i32.and (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 0))
+            (i32.ne (i32.load offset=52 (local.get $entry)) (i32.const 0)))))
+          (br_if $next (i32.ge_s (call $frameCssRowOf (local.get $state) (i64.load offset=8 (local.get $entry))) (i32.const 0)))
+          (local.set $row (call $framePublicationRow (local.get $published) (i64.load offset=8 (local.get $entry)) (i32.const 0)))
+          (br_if $next (i32.lt_s (local.get $row) (i32.const 0)))
+          (br_if $failed (i32.eqz (call $frameCssDeclare (local.get $state) (local.get $entry) (local.get $row) (local.get $time)
+            (local.get $rowsOwned))))
+          (i32.store offset=52 (local.get $entry) (i32.const 1))
+          (i32.store offset=100 (local.get $entry) (i32.const 1))
+          (i32.store (i32.add (local.get $rows) (i32.shl (local.get $count) (i32.const 2))) (local.get $row))
+          (local.set $count (i32.add (local.get $count) (i32.const 1))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+      (global.set $outputPointer (local.get $rows))
+      (global.set $outputLength (i32.shl (local.get $count) (i32.const 2)))
+      (local.set $result (local.get $count)))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $result))
+
+  ;; The live CSS animations, FRAME_CSS_ROW rows as standard output, in
+  ;; the surface's order; their count.
+  (func (export "frame_css_animations_list") (param $handle i64) (result i32)
+    (local $state i32) (local $index i32) (local $entry i32) (local $count i32) (local $out i32) (local $row i32)
+    (call $beginOperation)
+    (local.set $state (call $frameAnimationsRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.add (i32.mul (i32.load offset=100 (local.get $state)) (global.get $FRAME_CSS_ROW_SIZE)) (i32.const 8))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+      (if (i32.load offset=16 (local.get $entry))
+        (then
+          (local.set $row (i32.add (local.get $out) (i32.mul (local.get $count) (global.get $FRAME_CSS_ROW_SIZE))))
+          (i64.store (local.get $row) (i64.load (local.get $entry)))
+          (i64.store offset=8 (local.get $row) (i64.load offset=8 (local.get $entry)))
+          (i32.store offset=16 (local.get $row) (i32.load offset=20 (local.get $entry)))
+          (i32.store offset=20 (local.get $row) (i32.const 1))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.mul (local.get $count) (global.get $FRAME_CSS_ROW_SIZE)))
+    (local.get $count))
+
+  ;; The view of CSS animation $animation for its host object
+  ;; (FRAME_CSS_VIEW output): the timing and texts of its current
+  ;; definition; the entry keeps the record for the object from then on.
+  ;; 0 for an animation that left the surface's animations, whose object
+  ;; keeps the definition it had.
+  (func (export "frame_css_animation_view") (param $handle i64) (param $animation i64) (result i32)
+    (local $state i32) (local $entry i32) (local $out i32) (local $index i32) (local $text i32)
+    (call $beginOperation)
+    (local.set $state (call $frameAnimationsRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (local.set $entry (call $frameCssFind (local.get $state) (local.get $animation)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (i32.store offset=48 (local.get $entry) (i32.const 1))
+    (local.set $out (call $allocateTransient (global.get $FRAME_CSS_VIEW_SIZE)))
+    (f64.store (local.get $out) (f64.load offset=64 (local.get $entry)))
+    (f64.store offset=8 (local.get $out) (f64.load offset=72 (local.get $entry)))
+    (f64.store offset=16 (local.get $out) (f64.load offset=80 (local.get $entry)))
+    (block $done (loop $texts
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+      (local.set $text (call $frameCssText (local.get $entry) (local.get $index)))
+      (i32.store (i32.add (i32.add (local.get $out) (i32.const 24)) (i32.shl (local.get $index) (i32.const 3))) (local.get $text))
+      (i32.store offset=4 (i32.add (i32.add (local.get $out) (i32.const 24)) (i32.shl (local.get $index) (i32.const 3)))
+        (global.get $frameCssTextLength))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $texts)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $FRAME_CSS_VIEW_SIZE))
+    (i32.const 1))
+
+  ;; The keyframes of CSS animation $animation (FRAME_CSS_KEYFRAME rows as
+  ;; standard output, by keyframe, then property; a keyframe without an
+  ;; animated property has one row of property 0 and no value): their
+  ;; count.
+  (func (export "frame_css_animation_keyframes") (param $handle i64) (param $animation i64) (result i32)
+    (local $state i32) (local $entry i32) (local $out i32) (local $count i32) (local $total i32) (local $index i32)
+    (local $property i32) (local $frame i32) (local $at i32) (local $row i32) (local $keyframe i32) (local $value i32)
+    (local $bare i32)
+    (call $beginOperation)
+    (local.set $state (call $frameAnimationsRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (local.set $entry (call $frameCssRequire (local.get $state) (local.get $animation)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (block $counted (loop $each
+      (br_if $counted (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $total (i32.add (local.get $total) (i32.load offset=4 (call $frameCssProperty (local.get $entry) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.set $bare (i32.load offset=104 (local.get $entry)))
+    (if (local.get $bare) (then (local.set $total (i32.add (local.get $total) (i32.load (local.get $bare))))))
+    (local.set $out (call $allocateTransient (i32.add (i32.mul (local.get $total) (global.get $FRAME_CSS_KEYFRAME_ROW_SIZE)) (i32.const 8))))
+    ;; Keyframe indices from -1 (an implicit keyframe before the rule's) to
+    ;; the keyframe count (one after them).
+    (local.set $keyframe (i32.const -1))
+    (block $done (loop $keyframes
+      (br_if $done (i32.gt_s (local.get $keyframe) (i32.load offset=92 (local.get $entry))))
+      (local.set $index (i32.const 0))
+      (block $propertiesDone (loop $properties
+        (br_if $propertiesDone (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+        (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+        (local.set $frame (i32.const 0))
+        (block $framesDone (loop $frames
+          (br_if $framesDone (i32.ge_u (local.get $frame) (i32.load offset=4 (local.get $property))))
+          (local.set $at (i32.add (i32.load offset=8 (local.get $property)) (i32.mul (local.get $frame) (global.get $FRAME_CSS_FRAME_SIZE))))
+          (if (i32.eq (i32.load offset=20 (local.get $at)) (local.get $keyframe))
+            (then
+              (local.set $row (i32.add (local.get $out) (i32.mul (local.get $count) (global.get $FRAME_CSS_KEYFRAME_ROW_SIZE))))
+              (local.set $value (i32.load offset=16 (local.get $at)))
+              (f64.store (local.get $row) (f64.load (local.get $at)))
+              (i32.store offset=8 (local.get $row) (local.get $keyframe))
+              (i32.store offset=12 (local.get $row) (i32.load (local.get $property)))
+              (i32.store offset=16 (local.get $row) (i32.load offset=12 (local.get $at)))
+              (i32.store offset=20 (local.get $row) (i32.load offset=$ANIMATION_VALUE_TEXT_POINTER (local.get $value)))
+              (i32.store offset=24 (local.get $row) (i32.load offset=$ANIMATION_VALUE_TEXT_LENGTH (local.get $value)))
+              (i32.store offset=28 (local.get $row) (i32.add (i32.load offset=24 (local.get $at)) (i32.const 4)))
+              (i32.store offset=32 (local.get $row) (i32.load (i32.load offset=24 (local.get $at))))
+              (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+          (local.set $frame (i32.add (local.get $frame) (i32.const 1)))
+          (br $frames)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $properties)))
+      (if (local.get $bare)
+        (then
+          (local.set $index (i32.const 0))
+          (block $bareDone (loop $bareRows
+            (br_if $bareDone (i32.ge_u (local.get $index) (i32.load (local.get $bare))))
+            (local.set $at (i32.add (i32.add (local.get $bare) (i32.const 8)) (i32.mul (local.get $index) (global.get $FRAME_CSS_BARE_SIZE))))
+            (if (i32.eq (i32.load offset=8 (local.get $at)) (local.get $keyframe))
+              (then
+                (local.set $row (i32.add (local.get $out) (i32.mul (local.get $count) (global.get $FRAME_CSS_KEYFRAME_ROW_SIZE))))
+                (memory.fill (local.get $row) (i32.const 0) (global.get $FRAME_CSS_KEYFRAME_ROW_SIZE))
+                (f64.store (local.get $row) (f64.load (local.get $at)))
+                (i32.store offset=8 (local.get $row) (local.get $keyframe))
+                (i32.store offset=16 (local.get $row) (i32.load offset=12 (local.get $at)))
+                (i32.store offset=28 (local.get $row) (i32.add (i32.load offset=16 (local.get $at)) (i32.const 4)))
+                (i32.store offset=32 (local.get $row) (i32.load (i32.load offset=16 (local.get $at))))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $bareRows)))))
+      (local.set $keyframe (i32.add (local.get $keyframe) (i32.const 1)))
+      (br $keyframes)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.mul (local.get $count) (global.get $FRAME_CSS_KEYFRAME_ROW_SIZE)))
+    (local.get $count))
+
+  ;; An operation of CSS animation $animation's host object on its tracks
+  ;; (FRAME_TRACK_*): cancel with events or without, pause at $value,
+  ;; resume at $value, seek to local time $value at $sample, declare again
+  ;; at $sample. An animation that left its element's animation-name list
+  ;; and that its object plays again runs free (CSS Animations 2, 3): it
+  ;; follows the list's animations and no longer follows the list. Returns
+  ;; the count of the live CSS animations, -1 with the error set.
+  (func (export "frame_css_animation_track") (param $handle i64) (param $animation i64) (param $operation i32)
+    (param $value f64) (param $sample f64) (param $rowsOwned i32) (result i32)
+    (local $state i32) (local $entry i32) (local $result i32)
+    (local.set $result (i32.const -1))
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (local.get $state)
+      (then
+        (global.set $frameRowsOwned (local.get $rowsOwned))
+        (local.set $entry (call $frameCssRequire (local.get $state) (local.get $animation)))
+        (if (local.get $entry)
+          (then
+            (if (i32.eq (local.get $operation) (global.get $FRAME_TRACK_CANCEL))
+              (then (call $frameCssTracksCancel (local.get $state) (local.get $entry) (i32.const 1) (local.get $sample))))
+            (if (i32.eq (local.get $operation) (global.get $FRAME_TRACK_CANCEL_SILENTLY))
+              (then (call $frameCssTracksCancel (local.get $state) (local.get $entry) (i32.const 0) (local.get $sample))))
+            (if (i32.eq (local.get $operation) (global.get $FRAME_TRACK_DECLARE))
+              (then
+                (if (i32.eqz (i32.load offset=16 (local.get $entry)))
+                  (then
+                    (i32.store offset=16 (local.get $entry) (i32.const 2))
+                    (i32.store offset=20 (local.get $entry) (i32.const -1))
+                    (call $frameCssMoveLast (local.get $state) (local.get $entry))))
+                (if (i32.eqz (call $frameCssDeclare (local.get $state) (local.get $entry) (i32.const -1) (local.get $sample)
+                      (local.get $rowsOwned)))
+                  (then (local.set $entry (i32.const 0))))))
+            (if (i32.and (i32.ge_u (local.get $operation) (global.get $FRAME_TRACK_PAUSE)) (i32.le_u (local.get $operation) (global.get $FRAME_TRACK_SEEK)))
+              (then (call $frameCssTracksOperate (local.get $state) (local.get $entry) (local.get $operation) (local.get $value)
+                (local.get $sample))))
+            (if (local.get $entry)
+              (then
+                (local.set $result (call $frameCssLiveCount (local.get $state)))
+                (call $frameCssCountsOutput (local.get $state))))))))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $result))
+
+  ;; Moves $entry to the end of the surface's list: the free animations
+  ;; follow in the order they started.
+  (func $frameCssMoveLast (param $state i32) (param $entry i32)
+    (local $index i32) (local $count i32) (local $list i32)
+    (local.set $list (i32.load offset=96 (local.get $state)))
+    (local.set $count (i32.load offset=100 (local.get $state)))
+    (block $found (loop $entries
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (br_if $found (i32.eq (call $frameCssAt (local.get $state) (local.get $index)) (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.ge_u (local.get $index) (local.get $count)) (then (return)))
+    (memory.copy (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))
+      (i32.add (local.get $list) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 2)))
+      (i32.shl (i32.sub (i32.sub (local.get $count) (local.get $index)) (i32.const 1)) (i32.const 2)))
+    (i32.store (i32.add (local.get $list) (i32.shl (i32.sub (local.get $count) (i32.const 1)) (i32.const 2))) (local.get $entry)))
+
+  ;; The slots of CSS animation $animation's live tracks, u32 standard
+  ;; output; their count.
+  (func (export "frame_css_animation_slots") (param $handle i64) (param $animation i64) (result i32)
+    (local $state i32) (local $entry i32) (local $out i32) (local $index i32) (local $count i32) (local $property i32) (local $slot i32)
+    (call $beginOperation)
+    (local.set $state (call $frameAnimationsRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (local.set $entry (call $frameCssFind (local.get $state) (local.get $animation)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.add (i32.shl (i32.load offset=40 (local.get $entry)) (i32.const 2)) (i32.const 4))))
+    (block $done (loop $properties
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=40 (local.get $entry))))
+      (local.set $property (call $frameCssProperty (local.get $entry) (local.get $index)))
+      (local.set $slot (i32.load offset=12 (local.get $property)))
+      (if (i32.ge_s (local.get $slot) (i32.const 0))
+        (then (if (i64.eq (call $animationTracksIdentityOperation (i64.load offset=8 (local.get $state)) (local.get $slot))
+              (i64.load offset=16 (local.get $property)))
+          (then
+            (i32.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 2))) (local.get $slot))
+            (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $properties)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.shl (local.get $count) (i32.const 2)))
+    (local.get $count))
+
+  ;; Cancels the CSS animations of element $element (all of them for 0) at
+  ;; time $time: an element that leaves the document or the rendering has
+  ;; none (CSS Animations 1, 3). Writes the counts as
+  ;; frame_css_animations_update does.
+  (func (export "frame_css_animations_cancel_element") (param $handle i64) (param $element i64) (param $time f64)
+    (param $rowsOwned i32) (result i32)
+    (local $state i32) (local $index i32) (local $entry i32)
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (local.get $state)
+      (then
+        (global.set $frameRowsOwned (local.get $rowsOwned))
+        (block $done (loop $entries
+          (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+          (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+          (if (i32.and (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 0))
+                (i32.or (i64.eqz (local.get $element)) (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $element))))
+            (then (call $frameCssCancel (local.get $state) (local.get $entry) (local.get $time))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $entries)))
+        (call $frameContentDrop (local.get $state) (local.get $element))
+        (call $frameCssCountsOutput (local.get $state))
+        ;; The next update plans every element again.
+        (i32.store offset=108 (local.get $state) (i32.const 0))))
+    (call $frameOperationEnd (local.get $state))
+    (i32.ne (local.get $state) (i32.const 0)))
+
+  ;; Frees the CSS animation entries of state $state.
+  (func $frameCssRelease (param $state i32)
+    (local $index i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+      (call $frameCssFree (call $frameCssAt (local.get $state) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.load offset=96 (local.get $state)) (then (call $free (i32.load offset=96 (local.get $state)))))
+    (i32.store offset=96 (local.get $state) (i32.const 0))
+    (i32.store offset=100 (local.get $state) (i32.const 0))
+    (i32.store offset=104 (local.get $state) (i32.const 0))
+    (call $frameContentRelease (local.get $state)))

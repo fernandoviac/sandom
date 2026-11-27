@@ -1,6 +1,5 @@
 import { DomCore, domCoreForWrapper, sharedDomCore } from "../dom-wasm/core.js";
 import {
-  installShadowCloneBindings,
   installShadowElementBindings,
   installElementInternalsBindings,
   installSlotBindings,
@@ -10,7 +9,6 @@ import { layoutConstant } from "../wasm/layout-table.js";
 // The codes that this file passes to WAT, by the names of their WAT
 // globals.
 const SHADOW_BINDING_ATTACH = layoutConstant("SHADOW_BINDING_ATTACH");
-const SHADOW_BINDING_CLONE = layoutConstant("SHADOW_BINDING_CLONE");
 const SHADOW_BINDING_THREW = layoutConstant("SHADOW_BINDING_THREW");
 const SHADOW_MODES = new Map([["open", layoutConstant("SHADOW_MODE_OPEN")], ["closed", layoutConstant("SHADOW_MODE_CLOSED")]]);
 const SHADOW_SLOTS = new Map([["named", layoutConstant("SHADOW_SLOTS_NAMED")], ["manual", layoutConstant("SHADOW_SLOTS_MANUAL")]]);
@@ -21,8 +19,7 @@ const CALLBACK_EFFECT_RESTYLE = layoutConstant("CALLBACK_EFFECT_RESTYLE");
 const SHADOW_DECIDE_ELEMENT = layoutConstant("SHADOW_DECIDE_ELEMENT");
 const SHADOW_STAGE = Object.freeze(Object.fromEntries([
   "MODE", "HOSTS_ROOT", "HTML_NAMESPACE", "SLOT_ASSIGNMENT", "HOST_NAME", "CUSTOM_NAME", "DELEGATES_FOCUS", "CLONABLE",
-  "CREATE", "WRAP", "SURFACE", "NOTIFY", "CLONE_CHECK", "CLONE_FRAGMENT", "CLONE_DEEP", "CHILD_ITERATOR", "CHILD_STEP",
-  "CHILD_APPEND",
+  "CREATE", "WRAP", "SURFACE", "NOTIFY",
 ].map((name) => [name, layoutConstant(`SHADOW_STAGE_${name}`)])));
 
 const nativeCreateShadowRoot = DomCore.prototype.createShadowRoot;
@@ -40,10 +37,6 @@ function runShadowActions(node, kind, argument, runtime) {
   let token = 0n;
   let result;
   let created;
-  let iterator;
-  let next;
-  let child;
-  let closeOnError = false;
   try {
     while ((token = core.handle("shadow_binding_next", invocation)) !== 0n) {
       const action = core.status("shadow_binding_action", invocation, token);
@@ -109,41 +102,6 @@ function runShadowActions(node, kind, argument, runtime) {
         case SHADOW_STAGE.NOTIFY:
           node._notifyMutation("structure", undefined, null, CALLBACK_EFFECT_RESTYLE);
           break;
-        case SHADOW_STAGE.CLONE_CHECK:
-          fact = Number(Boolean(node.clonable));
-          break;
-        case SHADOW_STAGE.CLONE_FRAGMENT:
-          result = new runtime.SDDocumentFragment(node.ownerDocument);
-          break;
-        case SHADOW_STAGE.CLONE_DEEP:
-          fact = Number(Boolean(argument));
-          break;
-        case SHADOW_STAGE.CHILD_ITERATOR:
-          iterator = node.childNodes[Symbol.iterator]();
-          if (Object(iterator) !== iterator) {
-            throw new TypeError("Iterator is not an object");
-          }
-          next = iterator.next;
-          break;
-        case SHADOW_STAGE.CHILD_STEP: {
-          // IteratorStep/IteratorValue failures do not close a for-of iterator.
-          closeOnError = false;
-          const step = Reflect.apply(next, iterator, []);
-          if (Object(step) !== step) {
-            throw new TypeError("Iterator result is not an object");
-          }
-          fact = Number(Boolean(step.done));
-          if (!fact) {
-            child = step.value;
-            closeOnError = true;
-          }
-          break;
-        }
-        case SHADOW_STAGE.CHILD_APPEND:
-          // Member callee evaluation precedes the child clone call, exactly as
-          // in the source for-of body. Authored overrides are never bypassed.
-          result.appendChild(child.cloneNode(true));
-          break;
         default:
           throw new Error(`Unknown shadow language action ${action}`);
       }
@@ -153,15 +111,6 @@ function runShadowActions(node, kind, argument, runtime) {
     }
     return result;
   } catch (error) {
-    if (closeOnError) {
-      try {
-        // On abrupt completion IteratorClose preserves the original exception,
-        // including when return's getter/call or result validation would fail.
-        iterator.return?.();
-      } catch {
-        // Preserve the original abrupt completion.
-      }
-    }
     if (token !== 0n) {
       core.status("shadow_binding_ack", invocation, token, SHADOW_BINDING_THREW);
       token = 0n;
@@ -224,9 +173,4 @@ export function installShadowBindings(prototypes, runtime) {
   installShadowElementBindings(bindingRuntime, prototypes.element);
   installSlotBindings(bindingRuntime, prototypes.slot);
   installElementInternalsBindings({ ElementInternals: runtime.ElementInternals }, prototypes.htmlElement);
-  installShadowCloneBindings({
-    cloneNode(node, deep) {
-      return runShadowActions(node, SHADOW_BINDING_CLONE, deep, runtime);
-    },
-  }, prototypes.shadow);
 }

@@ -1,0 +1,372 @@
+  ;; The column combinator (||), :nth-col() and :nth-last-col() (Selectors
+  ;; 5 §9) over the columns of HTML tables. Column membership is HTML's
+  ;; "forming a table" (§4.9.12.1): the colgroup and col elements before
+  ;; the first row, header or body group represent their columns, and a
+  ;; td or th element belongs to the columns its slot and colspan cover,
+  ;; after the rowspans of the rows above it; a rowspan of 0 grows to the
+  ;; end of its row group. A table's model is formed once per operation in
+  ;; transient memory ($selectorColumnTables, cleared by
+  ;; $clearTransientState).
+  ;;
+  ;; Table record (32 bytes): 0 next record, 4 table node index, 8 column
+  ;; count (xwidth), 12 cell count, 16 cell entries, 20 column element
+  ;; count, 24 column element entries, 28 the ordinal of the cell entry
+  ;; found last, where the next search starts. An entry (12 bytes): 0 node
+  ;; index, 4 first column (0-based), 8 column count. Cells are in the
+  ;; order the algorithm places them (tfoot rows last).
+  (global $selectorColumnTables (mut i32) (i32.const 0))
+  ;; The forming state: xwidth, yheight, ycurrent, the cell entries and
+  ;; their count, and the cells whose rowspan reaches the rows below
+  ;; (16 bytes: first column, column count, first row, end row; a cell
+  ;; that grows downward ends at 0x7fffffff until its row group ends).
+  (global $selectorColumnXWidth (mut i32) (i32.const 0))
+  (global $selectorColumnYHeight (mut i32) (i32.const 0))
+  (global $selectorColumnYCurrent (mut i32) (i32.const 0))
+  (global $selectorColumnCells (mut i32) (i32.const 0))
+  (global $selectorColumnCellCount (mut i32) (i32.const 0))
+  (global $selectorColumnSpans (mut i32) (i32.const 0))
+  (global $selectorColumnSpanCount (mut i32) (i32.const 0))
+  ;; The record of the table that $selectorColumnCellEntry answered for.
+  (global $selectorColumnRecord (mut i32) (i32.const 0))
+
+  ;; Whether node $index is the HTML element named [$pointer, +$length).
+  (func $selectorColumnTagIs (param $index i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (call $detailsHtmlElementIs (local.get $node) (local.get $pointer) (local.get $length)))
+
+  (func $selectorColumnIsCell (param $index i32) (result i32)
+    (i32.or (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d8408) (i32.const 2))
+      (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d840c) (i32.const 2))))
+
+  (func $selectorColumnIsRow (param $index i32) (result i32)
+    (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d8410) (i32.const 2)))
+
+  ;; thead, tbody or tfoot.
+  (func $selectorColumnIsRowGroup (param $index i32) (result i32)
+    (i32.or (i32.or (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d841c) (i32.const 5))
+        (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d8414) (i32.const 5)))
+      (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d8424) (i32.const 5))))
+
+  (func $selectorColumnIsColgroup (param $index i32) (result i32)
+    (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d8e48) (i32.const 8)))
+
+  (func $selectorColumnIsCol (param $index i32) (result i32)
+    (call $selectorColumnTagIs (local.get $index) (i32.const 0x036d8920) (i32.const 3)))
+
+  (func $selectorColumnFirstChild (param $index i32) (result i32)
+    (i32.load offset=20 (call $scopeNode (local.get $index))))
+
+  (func $selectorColumnNextSibling (param $index i32) (result i32)
+    (i32.load offset=32 (call $scopeNode (local.get $index))))
+
+  ;; The td and th children of row $row.
+  (func $selectorColumnRowCellCount (param $row i32) (result i32)
+    (local $child i32) (local $count i32)
+    (local.set $child (call $selectorColumnFirstChild (local.get $row)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $selectorColumnIsCell (local.get $child)) (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $child (call $selectorColumnNextSibling (local.get $child)))
+      (br $children)))
+    (local.get $count))
+
+  ;; Appends an entry (node $index, columns [$x, $x + $width)) at $entries.
+  (func $selectorColumnAppend (param $entries i32) (param $count i32) (param $index i32) (param $x i32) (param $width i32)
+    (local $entry i32)
+    (local.set $entry (i32.add (local.get $entries) (i32.mul (local.get $count) (i32.const 12))))
+    (i32.store (local.get $entry) (local.get $index))
+    (i32.store offset=4 (local.get $entry) (local.get $x))
+    (i32.store offset=8 (local.get $entry) (local.get $width)))
+
+  ;; The end column of a cell from a row above that covers slot ($x,
+  ;; ycurrent), or -1 when none does. Every column before that end is
+  ;; covered too, so the search for a free slot continues there.
+  (func $selectorColumnCoveredUntil (param $x i32) (result i32)
+    (local $span i32) (local $end i32)
+    (local.set $span (global.get $selectorColumnSpans))
+    (local.set $end (i32.add (local.get $span) (i32.shl (global.get $selectorColumnSpanCount) (i32.const 4))))
+    (block $done (loop $spans
+      (br_if $done (i32.ge_u (local.get $span) (local.get $end)))
+      (if (i32.and (i32.lt_s (i32.load offset=8 (local.get $span)) (global.get $selectorColumnYCurrent))
+            (i32.and (i32.ge_s (local.get $x) (i32.load (local.get $span)))
+              (i32.lt_s (local.get $x) (i32.add (i32.load (local.get $span)) (i32.load offset=4 (local.get $span))))))
+        (then (return (i32.add (i32.load (local.get $span)) (i32.load offset=4 (local.get $span))))))
+      (local.set $span (i32.add (local.get $span) (i32.const 16)))
+      (br $spans)))
+    (i32.const -1))
+
+  ;; HTML "the algorithm for processing rows" for row $row: each td or th
+  ;; takes the first slot of the row that no cell above covers, and
+  ;; colspan (1 to 1000) columns from there; rowspan (0 to 65534, 0 growing
+  ;; to the end of the row group) keeps those slots covered in the rows
+  ;; below.
+  (func $selectorColumnProcessRow (param $row i32)
+    (local $child i32) (local $xcurrent i32) (local $covered i32) (local $node i32)
+    (local $colspan i32) (local $rowspan i32) (local $grows i32)
+    (local $span i32) (local $kept i32) (local $end i32)
+    (if (i32.eq (global.get $selectorColumnYHeight) (global.get $selectorColumnYCurrent))
+      (then (global.set $selectorColumnYHeight (i32.add (global.get $selectorColumnYHeight) (i32.const 1)))))
+    ;; Cells whose rows end above this row no longer cover a slot.
+    (local.set $span (global.get $selectorColumnSpans))
+    (local.set $kept (global.get $selectorColumnSpans))
+    (local.set $end (i32.add (local.get $span) (i32.shl (global.get $selectorColumnSpanCount) (i32.const 4))))
+    (block $pruned (loop $spans
+      (br_if $pruned (i32.ge_u (local.get $span) (local.get $end)))
+      (if (i32.gt_s (i32.load offset=12 (local.get $span)) (global.get $selectorColumnYCurrent))
+        (then
+          (memory.copy (local.get $kept) (local.get $span) (i32.const 16))
+          (local.set $kept (i32.add (local.get $kept) (i32.const 16)))))
+      (local.set $span (i32.add (local.get $span) (i32.const 16)))
+      (br $spans)))
+    (global.set $selectorColumnSpanCount
+      (i32.shr_u (i32.sub (local.get $kept) (global.get $selectorColumnSpans)) (i32.const 4)))
+    (local.set $child (call $selectorColumnFirstChild (local.get $row)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $selectorColumnIsCell (local.get $child))
+        (then
+          (block $free (loop $slots
+            (br_if $free (i32.ge_s (local.get $xcurrent) (global.get $selectorColumnXWidth)))
+            (local.set $covered (call $selectorColumnCoveredUntil (local.get $xcurrent)))
+            (br_if $free (i32.lt_s (local.get $covered) (i32.const 0)))
+            (local.set $xcurrent (local.get $covered))
+            (br $slots)))
+          (if (i32.eq (local.get $xcurrent) (global.get $selectorColumnXWidth))
+            (then (global.set $selectorColumnXWidth (i32.add (global.get $selectorColumnXWidth) (i32.const 1)))))
+          (local.set $node (call $scopeNode (local.get $child)))
+          (local.set $colspan (call $engineSpanAttribute (local.get $node) (i32.const 0x03607c40) (i32.const 7) (i32.const 1000)))
+          (local.set $rowspan (call $engineAttributeCount (local.get $node) (i32.const 0x03607c48) (i32.const 7) (i32.const 65534)))
+          (if (i32.lt_s (local.get $rowspan) (i32.const 0)) (then (local.set $rowspan (i32.const 1))))
+          (local.set $grows (i32.eqz (local.get $rowspan)))
+          (if (local.get $grows) (then (local.set $rowspan (i32.const 1))))
+          (if (i32.lt_s (global.get $selectorColumnXWidth) (i32.add (local.get $xcurrent) (local.get $colspan)))
+            (then (global.set $selectorColumnXWidth (i32.add (local.get $xcurrent) (local.get $colspan)))))
+          (if (i32.lt_s (global.get $selectorColumnYHeight) (i32.add (global.get $selectorColumnYCurrent) (local.get $rowspan)))
+            (then (global.set $selectorColumnYHeight (i32.add (global.get $selectorColumnYCurrent) (local.get $rowspan)))))
+          (call $selectorColumnAppend (global.get $selectorColumnCells) (global.get $selectorColumnCellCount)
+            (local.get $child) (local.get $xcurrent) (local.get $colspan))
+          (global.set $selectorColumnCellCount (i32.add (global.get $selectorColumnCellCount) (i32.const 1)))
+          (if (i32.or (local.get $grows) (i32.gt_s (local.get $rowspan) (i32.const 1)))
+            (then
+              (local.set $span (i32.add (global.get $selectorColumnSpans) (i32.shl (global.get $selectorColumnSpanCount) (i32.const 4))))
+              (i32.store (local.get $span) (local.get $xcurrent))
+              (i32.store offset=4 (local.get $span) (local.get $colspan))
+              (i32.store offset=8 (local.get $span) (global.get $selectorColumnYCurrent))
+              (i32.store offset=12 (local.get $span)
+                (select (i32.const 0x7fffffff) (i32.add (global.get $selectorColumnYCurrent) (local.get $rowspan)) (local.get $grows)))
+              (global.set $selectorColumnSpanCount (i32.add (global.get $selectorColumnSpanCount) (i32.const 1)))))
+          (local.set $xcurrent (i32.add (local.get $xcurrent) (local.get $colspan)))))
+      (local.set $child (call $selectorColumnNextSibling (local.get $child)))
+      (br $children)))
+    (global.set $selectorColumnYCurrent (i32.add (global.get $selectorColumnYCurrent) (i32.const 1))))
+
+  ;; HTML "the algorithm for ending a row group": the rows that rowspans
+  ;; added pass, and no cell grows further down.
+  (func $selectorColumnEndRowGroup
+    (if (i32.lt_s (global.get $selectorColumnYCurrent) (global.get $selectorColumnYHeight))
+      (then (global.set $selectorColumnYCurrent (global.get $selectorColumnYHeight))))
+    (global.set $selectorColumnSpanCount (i32.const 0)))
+
+  ;; HTML "the algorithm for processing row groups" for thead, tbody or
+  ;; tfoot $group.
+  (func $selectorColumnProcessRowGroup (param $group i32)
+    (local $child i32)
+    (local.set $child (call $selectorColumnFirstChild (local.get $group)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $selectorColumnIsRow (local.get $child)) (then (call $selectorColumnProcessRow (local.get $child))))
+      (local.set $child (call $selectorColumnNextSibling (local.get $child)))
+      (br $children)))
+    (call $selectorColumnEndRowGroup))
+
+  ;; HTML "forming a table" for table $table: its record.
+  (func $selectorColumnForm (param $table i32) (result i32)
+    (local $record i32) (local $child i32) (local $grandchild i32) (local $cells i32) (local $columns i32)
+    (local $columnEntries i32) (local $columnCount i32) (local $rows i32) (local $xstart i32) (local $hasCol i32)
+    (local $span i32)
+    ;; Sizes: every td and th of the table's rows, every colgroup and col.
+    (local.set $child (call $selectorColumnFirstChild (local.get $table)))
+    (block $counted (loop $children
+      (br_if $counted (i32.eqz (local.get $child)))
+      (if (call $selectorColumnIsRow (local.get $child))
+        (then (local.set $cells (i32.add (local.get $cells) (call $selectorColumnRowCellCount (local.get $child))))))
+      (if (call $selectorColumnIsRowGroup (local.get $child))
+        (then
+          (local.set $grandchild (call $selectorColumnFirstChild (local.get $child)))
+          (block $rowsCounted (loop $groupRows
+            (br_if $rowsCounted (i32.eqz (local.get $grandchild)))
+            (if (call $selectorColumnIsRow (local.get $grandchild))
+              (then (local.set $cells (i32.add (local.get $cells) (call $selectorColumnRowCellCount (local.get $grandchild))))))
+            (local.set $grandchild (call $selectorColumnNextSibling (local.get $grandchild)))
+            (br $groupRows)))))
+      (if (call $selectorColumnIsColgroup (local.get $child))
+        (then
+          (local.set $columns (i32.add (local.get $columns) (i32.const 1)))
+          (local.set $grandchild (call $selectorColumnFirstChild (local.get $child)))
+          (block $colsCounted (loop $cols
+            (br_if $colsCounted (i32.eqz (local.get $grandchild)))
+            (if (call $selectorColumnIsCol (local.get $grandchild)) (then (local.set $columns (i32.add (local.get $columns) (i32.const 1)))))
+            (local.set $grandchild (call $selectorColumnNextSibling (local.get $grandchild)))
+            (br $cols)))))
+      (local.set $child (call $selectorColumnNextSibling (local.get $child)))
+      (br $children)))
+    (local.set $record (call $allocateTransient (i32.const 32)))
+    (global.set $selectorColumnCells (call $allocateTransient (i32.mul (i32.add (local.get $cells) (i32.const 1)) (i32.const 12))))
+    (global.set $selectorColumnSpans (call $allocateTransient (i32.shl (i32.add (local.get $cells) (i32.const 1)) (i32.const 4))))
+    (local.set $columnEntries (call $allocateTransient (i32.mul (i32.add (local.get $columns) (i32.const 1)) (i32.const 12))))
+    (global.set $selectorColumnXWidth (i32.const 0))
+    (global.set $selectorColumnYHeight (i32.const 0))
+    (global.set $selectorColumnYCurrent (i32.const 0))
+    (global.set $selectorColumnCellCount (i32.const 0))
+    (global.set $selectorColumnSpanCount (i32.const 0))
+    ;; Column groups until the first row, header or body group; then rows
+    ;; and row groups, a tfoot waiting for the end.
+    (local.set $child (call $selectorColumnFirstChild (local.get $table)))
+    (block $formed (loop $children
+      (br_if $formed (i32.eqz (local.get $child)))
+      (if (i32.or (call $selectorColumnIsRow (local.get $child)) (call $selectorColumnIsRowGroup (local.get $child)))
+        (then (local.set $rows (i32.const 1))))
+      (if (i32.and (i32.eqz (local.get $rows)) (call $selectorColumnIsColgroup (local.get $child)))
+        (then
+          (local.set $xstart (global.get $selectorColumnXWidth))
+          (local.set $hasCol (i32.const 0))
+          (local.set $grandchild (call $selectorColumnFirstChild (local.get $child)))
+          (block $colsDone (loop $cols
+            (br_if $colsDone (i32.eqz (local.get $grandchild)))
+            (if (call $selectorColumnIsCol (local.get $grandchild))
+              (then
+                (local.set $hasCol (i32.const 1))
+                (local.set $span (call $engineSpanAttribute (call $scopeNode (local.get $grandchild)) (i32.const 0x03607c50) (i32.const 4) (i32.const 1000)))
+                (call $selectorColumnAppend (local.get $columnEntries) (local.get $columnCount)
+                  (local.get $grandchild) (global.get $selectorColumnXWidth) (local.get $span))
+                (local.set $columnCount (i32.add (local.get $columnCount) (i32.const 1)))
+                (global.set $selectorColumnXWidth (i32.add (global.get $selectorColumnXWidth) (local.get $span)))))
+            (local.set $grandchild (call $selectorColumnNextSibling (local.get $grandchild)))
+            (br $cols)))
+          (if (i32.eqz (local.get $hasCol))
+            (then
+              (global.set $selectorColumnXWidth (i32.add (global.get $selectorColumnXWidth)
+                (call $engineSpanAttribute (call $scopeNode (local.get $child)) (i32.const 0x03607c50) (i32.const 4) (i32.const 1000))))))
+          (call $selectorColumnAppend (local.get $columnEntries) (local.get $columnCount)
+            (local.get $child) (local.get $xstart) (i32.sub (global.get $selectorColumnXWidth) (local.get $xstart)))
+          (local.set $columnCount (i32.add (local.get $columnCount) (i32.const 1)))))
+      (if (call $selectorColumnIsRow (local.get $child)) (then (call $selectorColumnProcessRow (local.get $child))))
+      (if (call $selectorColumnIsRowGroup (local.get $child))
+        (then
+          (call $selectorColumnEndRowGroup)
+          (if (i32.eqz (call $selectorColumnTagIs (local.get $child) (i32.const 0x036d8424) (i32.const 5)))
+            (then (call $selectorColumnProcessRowGroup (local.get $child))))))
+      (local.set $child (call $selectorColumnNextSibling (local.get $child)))
+      (br $children)))
+    ;; End: the pending tfoot elements in tree order.
+    (local.set $child (call $selectorColumnFirstChild (local.get $table)))
+    (block $footed (loop $children
+      (br_if $footed (i32.eqz (local.get $child)))
+      (if (call $selectorColumnTagIs (local.get $child) (i32.const 0x036d8424) (i32.const 5))
+        (then (call $selectorColumnProcessRowGroup (local.get $child))))
+      (local.set $child (call $selectorColumnNextSibling (local.get $child)))
+      (br $children)))
+    (i32.store (local.get $record) (global.get $selectorColumnTables))
+    (i32.store offset=4 (local.get $record) (local.get $table))
+    (i32.store offset=8 (local.get $record) (global.get $selectorColumnXWidth))
+    (i32.store offset=12 (local.get $record) (global.get $selectorColumnCellCount))
+    (i32.store offset=16 (local.get $record) (global.get $selectorColumnCells))
+    (i32.store offset=20 (local.get $record) (local.get $columnCount))
+    (i32.store offset=24 (local.get $record) (local.get $columnEntries))
+    (i32.store offset=28 (local.get $record) (i32.const 0))
+    (global.set $selectorColumnTables (local.get $record))
+    (local.get $record))
+
+  ;; The table whose model places cell $index: the table parent of its tr,
+  ;; or of the thead, tbody or tfoot holding its tr; 0 for another element.
+  (func $selectorColumnCellTable (param $index i32) (result i32)
+    (local $parent i32)
+    (if (i32.eqz (call $selectorColumnIsCell (local.get $index))) (then (return (i32.const 0))))
+    (local.set $parent (i32.load offset=16 (call $scopeNode (local.get $index))))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $selectorColumnIsRow (local.get $parent))) (then (return (i32.const 0))))
+    (local.set $parent (i32.load offset=16 (call $scopeNode (local.get $parent))))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (call $selectorColumnIsRowGroup (local.get $parent))
+      (then (local.set $parent (i32.load offset=16 (call $scopeNode (local.get $parent))))))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (call $selectorColumnTagIs (local.get $parent) (i32.const 0x036d8400) (i32.const 5))
+      (then (return (local.get $parent))))
+    (i32.const 0))
+
+  ;; The cell entry of element $index, 0 when it is no cell of a table;
+  ;; $selectorColumnRecord holds its table's record.
+  (func $selectorColumnCellEntry (param $index i32) (result i32)
+    (local $table i32) (local $record i32) (local $count i32) (local $cells i32) (local $ordinal i32) (local $step i32)
+    (local.set $table (call $selectorColumnCellTable (local.get $index)))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0))))
+    (local.set $record (global.get $selectorColumnTables))
+    (block $found (loop $records
+      (br_if $found (i32.eqz (local.get $record)))
+      (br_if $found (i32.eq (i32.load offset=4 (local.get $record)) (local.get $table)))
+      (local.set $record (i32.load (local.get $record)))
+      (br $records)))
+    (if (i32.eqz (local.get $record)) (then (local.set $record (call $selectorColumnForm (local.get $table)))))
+    (global.set $selectorColumnRecord (local.get $record))
+    (local.set $count (i32.load offset=12 (local.get $record)))
+    (local.set $cells (i32.load offset=16 (local.get $record)))
+    ;; From the entry after the one found last: a walk in tree order finds
+    ;; each cell at the first step.
+    (local.set $ordinal (i32.load offset=28 (local.get $record)))
+    (block $missing (loop $entries
+      (br_if $missing (i32.ge_u (local.get $step) (local.get $count)))
+      (if (i32.ge_u (local.get $ordinal) (local.get $count)) (then (local.set $ordinal (i32.const 0))))
+      (if (i32.eq (i32.load (i32.add (local.get $cells) (i32.mul (local.get $ordinal) (i32.const 12)))) (local.get $index))
+        (then
+          (i32.store offset=28 (local.get $record) (i32.add (local.get $ordinal) (i32.const 1)))
+          (return (i32.add (local.get $cells) (i32.mul (local.get $ordinal) (i32.const 12))))))
+      (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
+      (local.set $step (i32.add (local.get $step) (i32.const 1)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; :nth-col(An+B) and, with $fromEnd, :nth-last-col(An+B) (Selectors 5
+  ;; §9.2, §9.3): a column of the cell has An+B-1 columns before it, or
+  ;; after it among the table's columns.
+  (func $selectorColumnNthMatches (param $index i32) (param $nth i32) (param $fromEnd i32) (result i32)
+    (local $entry i32) (local $column i32) (local $end i32) (local $total i32)
+    (local.set $entry (call $selectorColumnCellEntry (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $total (i32.load offset=8 (global.get $selectorColumnRecord)))
+    (local.set $column (i32.load offset=4 (local.get $entry)))
+    (local.set $end (i32.add (local.get $column) (i32.load offset=8 (local.get $entry))))
+    (block $done (loop $columns
+      (br_if $done (i32.ge_s (local.get $column) (local.get $end)))
+      (if (call $selectorMatchNth (local.get $nth)
+            (select (i32.sub (local.get $total) (local.get $column)) (i32.add (local.get $column) (i32.const 1)) (local.get $fromEnd)))
+        (then (return (i32.const 1))))
+      (local.set $column (i32.add (local.get $column) (i32.const 1)))
+      (br $columns)))
+    (i32.const 0))
+
+  ;; F || E (Selectors 5 §9.1): the cell $handle and the complex selector
+  ;; $left matched against each col or colgroup element of its table that
+  ;; represents one of the cell's columns. As under a descendant
+  ;; combinator, any nonzero answer, a fault (-1) included, is a match.
+  (func $selectorColumnCombinatorMatches (param $handle i64) (param $left i32) (result i32)
+    (local $entry i32) (local $record i32) (local $first i32) (local $end i32)
+    (local $column i32) (local $columnsEnd i32)
+    (local.set $entry (call $selectorColumnCellEntry (i32.wrap_i64 (local.get $handle))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $record (global.get $selectorColumnRecord))
+    (local.set $first (i32.load offset=4 (local.get $entry)))
+    (local.set $end (i32.add (local.get $first) (i32.load offset=8 (local.get $entry))))
+    (local.set $column (i32.load offset=24 (local.get $record)))
+    (local.set $columnsEnd (i32.add (local.get $column) (i32.mul (i32.load offset=20 (local.get $record)) (i32.const 12))))
+    (block $done (loop $columns
+      (br_if $done (i32.ge_u (local.get $column) (local.get $columnsEnd)))
+      (if (i32.and (i32.lt_s (i32.load offset=4 (local.get $column)) (local.get $end))
+            (i32.lt_s (local.get $first) (i32.add (i32.load offset=4 (local.get $column)) (i32.load offset=8 (local.get $column)))))
+        (then
+          (if (call $selectorMatchComplex (call $handleForIndex (i32.load (local.get $column))) (local.get $left))
+            (then (return (i32.const 1))))))
+      (local.set $column (i32.add (local.get $column) (i32.const 12)))
+      (br $columns)))
+    (i32.const 0))

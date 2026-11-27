@@ -1,0 +1,2056 @@
+  ;; Geometry v1: common retained header + refcount at40, index table at36,
+  ;; engine envelope at48 (160 bytes); records in pages (below). All
+  ;; coordinates f64 CSS px.
+  ;; Record(768): handle0,parent index8,engine index12,flags16,overflowX20/Y24,
+  ;; clip visual box28; 36 public f64 values32; border TRBL320,padding352,gutters384,
+  ;; own affine416,composed affine464,clip LTRB512,z544,clip margin552,
+  ;; writing mode560,overscroll X564/Y568,pseudo572,owner576,kind584,overflow588,
+  ;; first fragment592,fragment count596 (0, or 2 and more with a box),
+  ;; element resolution serial of the facts600 (geometry-build.watpart),
+  ;; scroll owner604 (record index + 1, 0 none), effective scroll X608/Y616,
+  ;; scroll owner row624 (box snapshot row + 1, which a successor compares)
+  ;; (scroll space, $geometryScrollShift), inline-start line overflow632,
+  ;; used margins TRBL640 and padding TRBL672 (eight f64 CSS px).
+  ;; SVG fill/stroke path index + 1 at704/708, hit flags712, top-layer rank716
+  ;; (0 for the document's own records, 2i + 1 for the ::backdrop of top
+  ;; layer entry i and 2i + 2 for the entry and its descendants;
+  ;; $geometryRanksAbove), and the six f64 source-user-space affine
+  ;; coefficients720.
+  ;; Flags: 1 box, 2 element, 4 positioned, 8 z-index, 16 content at the
+  ;; right (horizontal scroll range left of 0), 32 rtl, 64 viewport,
+  ;; 128 viewport client, 256 content at the bottom (vertical scroll range
+  ;; above 0),
+  ;; 512 visibility hidden, 1024 pointer-events none,
+  ;; 2048 skipped contents (content-visibility: hidden), 4096 a display:
+  ;; none element under which no node has a record
+  ;; (geometry-build.watpart $geometryBuildTree; $geometryAtNode),
+  ;; 16384 inert (HTML, "Inert subtrees"; no hit), 32768 the element of a
+  ;; top-layer entry (its parent is still its DOM parent, but no affine,
+  ;; offset, clip or z of its ancestors applies to it), 65536 in the
+  ;; positioned layer (positioned, or a descendant of a positioned box;
+  ;; $geometryRanksAbove). A ::backdrop record
+  ;; (kind 19 at584) is a root that takes hits for its element.
+  ;; Tail: scrollbar192 (track xywh0,clip xywh32,hasClip64), caret64
+  ;; (node0,UTF16 offset8,raw x16/top24/bottom32,record index40,baseX48/Y56), glyph80,
+  ;; fragment32 (border box xywh relative to its record's border box origin,
+  ;; untransformed; geometry-build.watpart $GEOMETRY_FRAGMENT_SIZE).
+  ;; Envelope glyph count at96, fragment count at100; geometry-selection.watpart
+  ;; owns glyph schema. $geometryWireSize is the one size function.
+  ;;
+  ;; Retained snapshot: the envelope, the record page table (one u32 page
+  ;; pointer per 64 records) at 208, then the scrollbars at
+  ;; $geometryScrollbarBase. Records live in pages of 64 (16-byte header,
+  ;; u32 reference count @0, then the records), the fragments in a
+  ;; fragment block (16-byte header, u32 reference count @0, then the
+  ;; fragments), and the carets and glyphs in a text block (16-byte header,
+  ;; u32 reference count @0; the carets, then the glyphs). A successor
+  ;; shares its predecessor's pages, fragment block and index table and
+  ;; copies a page or the fragment block on its first write to it
+  ;; ($geometryRecordWrite, $geometryFragmentsWrite); the snapshots of
+  ;; frames which only scrolled share the text block.
+  ;; Retained-only envelope words (zero on the wire, which geometry_import
+  ;; ignores): the text block @104, the text geometry store @112
+  ;; (geometry-text-store.watpart; 0 for none), the top layer revision of
+  ;; the facts @116, 8 reserved bytes, the
+  ;; fragment
+  ;; block @128, the serial of
+  ;; the box snapshot the box values were copied from @132 (0 unknown), and
+  ;; the state the element facts are current for: the change-log count
+  ;; @136, 1 @140 when stamped, the document's cascade generation @144 and
+  ;; the font table generation @148 (geometry-build.watpart
+  ;; $geometryStampFacts).
+  (func $geometryTextBlock (param $s i32) (result i32)
+    (i32.load offset=152 (local.get $s)))
+  ;; A text block with one reference for $bytes of carets and glyphs, or 0
+  ;; with the standard error.
+  (func $geometryTextBlockAllocate (param $bytes i32) (result i32)
+    (local $block i32)
+    (local.set $block (call $tryAllocate (i32.add (local.get $bytes) (i32.const 16))))
+    (if (i32.eqz (local.get $block))
+      (then (call $coreTransportAllocationError (i32.add (local.get $bytes) (i32.const 16))) (return (i32.const 0))))
+    (i32.store (local.get $block) (i32.const 1))
+    (local.get $block))
+  ;; Drops one reference to a block whose u32 reference count is at 0 (a
+  ;; text block, record page or fragment block) and frees it at none.
+  (func $geometryBlockRelease (param $block i32)
+    (if (i32.eqz (local.get $block)) (then (return)))
+    (i32.store (local.get $block) (i32.sub (i32.load (local.get $block)) (i32.const 1)))
+    (if (i32.eqz (i32.load (local.get $block))) (then (call $free (local.get $block)))))
+  ;; Frees snapshot $s: its references to its index, record pages, fragment
+  ;; block and text block, and the snapshot itself.
+  (func $geometrySnapshotFree (param $s i32)
+    (local $page i32)
+    (call $geometryIndexFree (local.get $s))
+    (block $done (loop $pages
+      (br_if $done (i32.ge_u (local.get $page) (call $geometryPageCount (i32.load offset=56 (local.get $s)))))
+      (call $geometryBlockRelease (call $geometryPage (local.get $s) (local.get $page)))
+      (local.set $page (i32.add (local.get $page) (i32.const 1)))
+      (br $pages)))
+    (call $geometryBlockRelease (i32.load offset=176 (local.get $s)))
+    (call $geometryBlockRelease (call $geometryTextBlock (local.get $s)))
+    (call $textStoreDrop (call $textStoreOfSnapshot (local.get $s)))
+    (call $continuationRelease (local.get $s)))
+
+  ;; Record pages. Page $page of $s holds records 64 x $page onwards; its
+  ;; size follows from the record count.
+  (func $geometryPageCount (param $count i32) (result i32)
+    (i32.shr_u (i32.add (local.get $count) (i32.const 63)) (i32.const 6)))
+  (func $geometryPage (param $s i32) (param $page i32) (result i32)
+    (i32.load offset=208 (i32.add (local.get $s) (i32.shl (local.get $page) (i32.const 2)))))
+  (func $geometryPageRecords (param $s i32) (param $page i32) (result i32)
+    (local $records i32)
+    (local.set $records (i32.sub (i32.load offset=56 (local.get $s)) (i32.shl (local.get $page) (i32.const 6))))
+    (select (i32.const 64) (local.get $records) (i32.gt_u (local.get $records) (i32.const 64))))
+  ;; Allocates every page of $s with one reference and unwritten records:
+  ;; 1, or 0 with the standard error (the allocated pages stay in the table
+  ;; for $geometrySnapshotFree).
+  (func $geometryPagesAllocate (param $s i32) (result i32)
+    (local $page i32) (local $bytes i32) (local $block i32)
+    (block $done (loop $pages
+      (br_if $done (i32.ge_u (local.get $page) (call $geometryPageCount (i32.load offset=56 (local.get $s)))))
+      (local.set $bytes (i32.add (i32.const 16) (i32.mul (call $geometryPageRecords (local.get $s) (local.get $page)) (i32.const 768))))
+      (local.set $block (call $tryAllocate (local.get $bytes)))
+      (if (i32.eqz (local.get $block))
+        (then (call $coreTransportAllocationError (local.get $bytes)) (return (i32.const 0))))
+      (i32.store (local.get $block) (i32.const 1))
+      (i32.store offset=208 (i32.add (local.get $s) (i32.shl (local.get $page) (i32.const 2))) (local.get $block))
+      (local.set $page (i32.add (local.get $page) (i32.const 1)))
+      (br $pages)))
+    (i32.const 1))
+  ;; $s takes a reference to each of $p's pages; both hold as many records.
+  (func $geometryPagesShare (param $s i32) (param $p i32)
+    (local $page i32) (local $block i32)
+    (block $done (loop $pages
+      (br_if $done (i32.ge_u (local.get $page) (call $geometryPageCount (i32.load offset=56 (local.get $p)))))
+      (local.set $block (call $geometryPage (local.get $p) (local.get $page)))
+      (i32.store (local.get $block) (i32.add (i32.load (local.get $block)) (i32.const 1)))
+      (i32.store offset=208 (i32.add (local.get $s) (i32.shl (local.get $page) (i32.const 2))) (local.get $block))
+      (local.set $page (i32.add (local.get $page) (i32.const 1)))
+      (br $pages)))
+    (call $geometryIndexShare (local.get $s) (local.get $p)))
+  ;; Records the successors' copies on first write; the restyle and scroll
+  ;; successors report them (geometry-build.watpart $geometryWorkOutput).
+  (global $geometryRecordsCopied (mut i32) (i32.const 0))
+  ;; Record $i of $s for writing: its page is copied first while another
+  ;; snapshot shares it.
+  (func $geometryRecordWrite (param $s i32) (param $i i32) (result i32)
+    (local $slot i32) (local $block i32) (local $copy i32) (local $records i32)
+    (local.set $slot (i32.add (i32.add (local.get $s) (i32.const 208)) (i32.shl (i32.shr_u (local.get $i) (i32.const 6)) (i32.const 2))))
+    (local.set $block (i32.load (local.get $slot)))
+    (if (i32.gt_u (i32.load (local.get $block)) (i32.const 1))
+      (then
+        (local.set $records (call $geometryPageRecords (local.get $s) (i32.shr_u (local.get $i) (i32.const 6))))
+        (local.set $copy (call $allocate (i32.add (i32.const 16) (i32.mul (local.get $records) (i32.const 768)))))
+        (memory.copy (i32.add (local.get $copy) (i32.const 16)) (i32.add (local.get $block) (i32.const 16))
+          (i32.mul (local.get $records) (i32.const 768)))
+        (i32.store (local.get $copy) (i32.const 1))
+        (i32.store (local.get $block) (i32.sub (i32.load (local.get $block)) (i32.const 1)))
+        (i32.store (local.get $slot) (local.get $copy))
+        (global.set $geometryRecordsCopied (i32.add (global.get $geometryRecordsCopied) (local.get $records)))))
+    (call $geometryRecord (local.get $s) (local.get $i)))
+  ;; The fragment block of $s for writing, copied first while shared.
+  (func $geometryFragmentsWrite (param $s i32)
+    (local $block i32) (local $copy i32) (local $bytes i32)
+    (local.set $block (i32.load offset=176 (local.get $s)))
+    (if (i32.le_u (i32.load (local.get $block)) (i32.const 1)) (then (return)))
+    (local.set $bytes (i32.mul (i32.load offset=148 (local.get $s)) (global.get $GEOMETRY_FRAGMENT_SIZE)))
+    (local.set $copy (call $allocate (i32.add (i32.const 16) (local.get $bytes))))
+    (memory.copy (i32.add (local.get $copy) (i32.const 16)) (i32.add (local.get $block) (i32.const 16)) (local.get $bytes))
+    (i32.store (local.get $copy) (i32.const 1))
+    (i32.store (local.get $block) (i32.sub (i32.load (local.get $block)) (i32.const 1)))
+    (i32.store offset=176 (local.get $s) (local.get $copy)))
+  ;; A caret's or glyph's translation on one axis ($axis 0 x, 1 y) from its
+  ;; stored pair and its record ($record, a record index of $s, or -1):
+  ;; the pair less the record's content shift ($geometryContentShift), a
+  ;; pair of zeros being +0. The host stores each text node's translation
+  ;; without any scroll; the records carry the scroll.
+  (func $geometryTextTranslation (param $s i32) (param $x f64) (param $y f64) (param $record i32) (param $axis i32) (result f64)
+    (local $r i32)
+    (if (i32.and (i32.ge_s (local.get $record) (i32.const 0)) (i32.lt_s (local.get $record) (i32.load offset=56 (local.get $s))))
+      (then
+        (local.set $r (call $geometryRecord (local.get $s) (local.get $record)))
+        (local.set $x (f64.sub (local.get $x) (call $geometryContentShift (local.get $s) (local.get $r) (i32.const 0))))
+        (local.set $y (f64.sub (local.get $y) (call $geometryContentShift (local.get $s) (local.get $r) (i32.const 1))))))
+    (if (i32.and (f64.eq (local.get $x) (f64.const 0)) (f64.eq (local.get $y) (f64.const 0)))
+      (then (return (f64.const 0))))
+    (select (local.get $y) (local.get $x) (local.get $axis)))
+  (data (i32.const 0x036e4000) "Invalid or stale geometry result")
+  (data (i32.const 0x036e4040) "Invalid geometry document generation")
+  (data (i32.const 0x036e40b0) "Invalid geometry resource revision")
+  (func $geometryError
+    (call $setError (i32.const 1) (i32.const 0x036e4000) (i32.const 32) (i32.const 0) (i32.const 0)))
+  (func $geometryRequire (param $h i64) (result i32)
+    (local $s i32) (local $doc i32)
+    (local.set $s (call $continuationRequire (local.get $h) (i32.const 12)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (local.set $doc (call $requireDocument (i64.load offset=16 (local.get $s))))
+    (if (i32.eqz (local.get $doc)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=68 (local.get $s))) (then
+      (if (i64.ne (i64.load offset=72 (local.get $s)) (i64.extend_i32_u (i32.load offset=188 (local.get $doc))))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036e4040) (i32.const 36)
+            (i32.wrap_i64 (i64.load offset=72 (local.get $s))) (i32.load offset=188 (local.get $doc)))
+          (return (i32.const 0))))
+      (if (i64.ne (i64.load offset=88 (local.get $s)) (i64.extend_i32_u (global.get $resourceRevision)))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036e40b0) (i32.const 34)
+            (i32.wrap_i64 (i64.load offset=88 (local.get $s))) (global.get $resourceRevision))
+          (return (i32.const 0))))))
+    (local.get $s))
+  (func $geometryRecord (param $s i32) (param $i i32) (result i32)
+    (i32.add (call $geometryPage (local.get $s) (i32.shr_u (local.get $i) (i32.const 6)))
+      (i32.add (i32.const 16) (i32.mul (i32.and (local.get $i) (i32.const 63)) (i32.const 768)))))
+  ;; Node -> record index. An open-addressed table (entry offset 36 of the
+  ;; continuation: capacity u32, then capacity u32 slots of record index
+  ;; + 1, then the viewport record's index + 1 or 0) keyed by the handle's
+  ;; slot index; every per-node query (hit test, scroll prediction,
+  ;; values) was a scan of all records, which made a scroll frame quadratic
+  ;; in the page's text nodes. The viewport (handle 0) takes its own word:
+  ;; scrollbars, scroll prediction and snapping ask for it on every frame.
+  ;; The table follows an 8-byte header (u32 reference count, the record
+  ;; structure) and successors share it: their records hold the same
+  ;; handles in the same order.
+  (func $geometryIndexBuild (param $s i32)
+    (local $count i32) (local $capacity i32) (local $table i32) (local $i i32) (local $handle i64) (local $slot i32)
+    (local $viewport i32) (local $block i32)
+    (local.set $count (i32.load offset=56 (local.get $s)))
+    (local.set $capacity (i32.const 16))
+    (block $sized (loop $grow
+      (br_if $sized (i32.ge_u (local.get $capacity) (i32.shl (local.get $count) (i32.const 1))))
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1))) (br $grow)))
+    (local.set $block (call $allocate (i32.add (i32.const 8) (i32.mul (i32.add (local.get $capacity) (i32.const 2)) (i32.const 4)))))
+    (memory.fill (local.get $block) (i32.const 0) (i32.add (i32.const 8) (i32.mul (i32.add (local.get $capacity) (i32.const 2)) (i32.const 4))))
+    (i32.store (local.get $block) (i32.const 1))
+    (local.set $table (i32.add (local.get $block) (i32.const 8)))
+    (i32.store (local.get $table) (local.get $capacity))
+    (local.set $viewport (i32.add (i32.add (local.get $table) (i32.const 4)) (i32.mul (local.get $capacity) (i32.const 4))))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $handle (i64.load (call $geometryRecord (local.get $s) (local.get $i))))
+      (if (i64.ne (local.get $handle) (i64.const 0)) (then
+        (local.set $slot (i32.and (i32.mul (i32.wrap_i64 (local.get $handle)) (i32.const 0x9E3779B1)) (i32.sub (local.get $capacity) (i32.const 1))))
+        (block $placed (loop $probe
+          (br_if $placed (i32.eqz (i32.load (i32.add (i32.add (local.get $table) (i32.const 4)) (i32.mul (local.get $slot) (i32.const 4))))))
+          (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (i32.sub (local.get $capacity) (i32.const 1))))
+          (br $probe)))
+        (i32.store (i32.add (i32.add (local.get $table) (i32.const 4)) (i32.mul (local.get $slot) (i32.const 4))) (i32.add (local.get $i) (i32.const 1))))
+      (else
+        (if (i32.and (i32.eqz (i32.load (local.get $viewport)))
+            (i32.ne (i32.and (i32.load offset=16 (call $geometryRecord (local.get $s) (local.get $i))) (i32.const 64)) (i32.const 0)))
+          (then (i32.store (local.get $viewport) (i32.add (local.get $i) (i32.const 1)))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $records)))
+    (i32.store offset=36 (local.get $s) (local.get $table))
+    (i32.store offset=4 (local.get $block) (call $geometryStructureBuild (local.get $s))))
+  (func $geometryIndexFree (param $s i32)
+    (local $block i32)
+    (if (i32.eqz (i32.load offset=36 (local.get $s))) (then (return)))
+    (local.set $block (i32.sub (i32.load offset=36 (local.get $s)) (i32.const 8)))
+    (i32.store (local.get $block) (i32.sub (i32.load (local.get $block)) (i32.const 1)))
+    (if (i32.eqz (i32.load (local.get $block)))
+      (then (call $free (i32.load offset=4 (local.get $block))) (call $free (local.get $block))))
+    (i32.store offset=36 (local.get $s) (i32.const 0)))
+  (func $geometryIndexShare (param $s i32) (param $p i32)
+    (local $table i32)
+    (local.set $table (i32.load offset=36 (local.get $p)))
+    (if (local.get $table)
+      (then (i32.store (i32.sub (local.get $table) (i32.const 8))
+        (i32.add (i32.load (i32.sub (local.get $table) (i32.const 8))) (i32.const 1)))))
+    (i32.store offset=36 (local.get $s) (local.get $table)))
+
+  ;; The record structure of a snapshot's records, shared with its index
+  ;; table: u32 record count @0, the root client's record @4 (-1 none, -2
+  ;; more than one), the dirty count @8 and overflow @12, then six arrays of
+  ;; one entry per record: first child, next sibling (both -1 for none, in
+  ;; index order), derivation stamp, work stack, dirty list (i32 each) and
+  ;; the offset-walk memo (five i32, $geometryDeriveAll). A successor lists
+  ;; each record whose inputs it wrote ($geometryDirtyAdd) and derives only
+  ;; those and their descendants ($geometryDeriveDirty).
+  (func $geometryStructure (param $s i32) (result i32)
+    (i32.load (i32.sub (i32.load offset=36 (local.get $s)) (i32.const 4))))
+  (func $geometryStructureArray (param $structure i32) (param $array i32) (result i32)
+    (i32.add (i32.add (local.get $structure) (i32.const 16))
+      (i32.mul (i32.mul (i32.load (local.get $structure)) (i32.const 4)) (local.get $array))))
+  (func $geometryStructureBuild (param $s i32) (result i32)
+    (local $count i32) (local $structure i32) (local $first i32) (local $next i32) (local $i i32) (local $parent i32)
+    (local $flags i32)
+    (local.set $count (i32.load offset=56 (local.get $s)))
+    (local.set $structure (call $allocate (i32.add (i32.const 16) (i32.mul (local.get $count) (i32.const 40)))))
+    (i32.store (local.get $structure) (local.get $count))
+    (i32.store offset=4 (local.get $structure) (i32.const -1))
+    (i32.store offset=8 (local.get $structure) (i32.const 0))
+    (i32.store offset=12 (local.get $structure) (i32.const 0))
+    (local.set $first (call $geometryStructureArray (local.get $structure) (i32.const 0)))
+    (local.set $next (call $geometryStructureArray (local.get $structure) (i32.const 1)))
+    (memory.fill (local.get $first) (i32.const 0xff) (i32.mul (local.get $count) (i32.const 4)))
+    (memory.fill (call $geometryStructureArray (local.get $structure) (i32.const 2)) (i32.const 0) (i32.mul (local.get $count) (i32.const 4)))
+    (local.set $i (local.get $count))
+    (block $done (loop $records
+      (br_if $done (i32.eqz (local.get $i)))
+      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+      (local.set $parent (i32.load offset=8 (call $geometryRecord (local.get $s) (local.get $i))))
+      (local.set $flags (i32.load offset=16 (call $geometryRecord (local.get $s) (local.get $i))))
+      (if (i32.eq (i32.and (local.get $flags) (i32.const 192)) (i32.const 128))
+        (then (i32.store offset=4 (local.get $structure)
+          (select (local.get $i) (i32.const -2) (i32.eq (i32.load offset=4 (local.get $structure)) (i32.const -1))))))
+      (if (i32.ge_s (local.get $parent) (i32.const 0))
+        (then
+          (i32.store (i32.add (local.get $next) (i32.shl (local.get $i) (i32.const 2)))
+            (i32.load (i32.add (local.get $first) (i32.shl (local.get $parent) (i32.const 2)))))
+          (i32.store (i32.add (local.get $first) (i32.shl (local.get $parent) (i32.const 2))) (local.get $i)))
+        (else (i32.store (i32.add (local.get $next) (i32.shl (local.get $i) (i32.const 2))) (i32.const -1))))
+      (br $records)))
+    (local.get $structure))
+  ;; Lists record $i of $s as written for $geometryDeriveDirty: with
+  ;; $alone, a write that no descendant reads (a scroller's scroll
+  ;; offsets), so that only the record itself is derived.
+  (func $geometryDirtyAdd (param $s i32) (param $i i32) (param $alone i32)
+    (local $structure i32) (local $count i32)
+    (local.set $structure (call $geometryStructure (local.get $s)))
+    (local.set $count (i32.load offset=8 (local.get $structure)))
+    (if (i32.ge_u (local.get $count) (i32.load (local.get $structure)))
+      (then (i32.store offset=12 (local.get $structure) (i32.const 1)) (return)))
+    (i32.store (i32.add (call $geometryStructureArray (local.get $structure) (i32.const 4)) (i32.shl (local.get $count) (i32.const 2)))
+      (i32.or (local.get $i) (select (i32.const 0x80000000) (i32.const 0) (local.get $alone))))
+    (i32.store offset=8 (local.get $structure) (i32.add (local.get $count) (i32.const 1))))
+  (func $geometryDirtyReset (param $s i32)
+    (i32.store offset=8 (call $geometryStructure (local.get $s)) (i32.const 0))
+    (i32.store offset=12 (call $geometryStructure (local.get $s)) (i32.const 0)))
+  ;; Records derived by the successors ($geometryDeriveDirty).
+  (global $geometryRecordsDerived (mut i32) (i32.const 0))
+  (global $geometryDerivePass (mut i32) (i32.const 0))
+  ;; Derives every listed record of $s and every descendant of one, each
+  ;; after its parent: a record's derived values follow from its own
+  ;; values, its ancestors' and the viewport's gutters (the root client's),
+  ;; so the others keep their predecessor's. A record listed alone is
+  ;; derived without its descendants, after the subtrees: its descendants
+  ;; read none of what changed. $viewportWritten: the viewport record's
+  ;; gutters may have changed, which the root client takes. Half the
+  ;; records or more listed (or an overflowed list) derive all in index
+  ;; order, as $geometryDeriveAll does.
+  (func $geometryDeriveDirty (param $s i32) (param $viewportWritten i32)
+    (local $structure i32) (local $count i32) (local $records i32) (local $first i32) (local $next i32)
+    (local $stamps i32) (local $stack i32) (local $dirty i32) (local $memo i32) (local $viewport i32)
+    (local $k i32) (local $d i32) (local $x i32) (local $top i32) (local $child i32) (local $alone i32)
+    (global.set $geometryOffsetSteps (i32.const 0))
+    (local.set $structure (call $geometryStructure (local.get $s)))
+    (local.set $records (i32.load (local.get $structure)))
+    (if (local.get $viewportWritten)
+      (then
+        (if (i32.ge_s (i32.load offset=4 (local.get $structure)) (i32.const 0))
+          (then (call $geometryDirtyAdd (local.get $s) (i32.load offset=4 (local.get $structure)) (i32.const 0))))
+        (if (i32.eq (i32.load offset=4 (local.get $structure)) (i32.const -2))
+          (then (i32.store offset=12 (local.get $structure) (i32.const 1))))))
+    (local.set $count (i32.load offset=8 (local.get $structure)))
+    (local.set $first (call $geometryStructureArray (local.get $structure) (i32.const 0)))
+    (local.set $next (call $geometryStructureArray (local.get $structure) (i32.const 1)))
+    (local.set $stamps (call $geometryStructureArray (local.get $structure) (i32.const 2)))
+    (local.set $stack (call $geometryStructureArray (local.get $structure) (i32.const 3)))
+    (local.set $dirty (call $geometryStructureArray (local.get $structure) (i32.const 4)))
+    (local.set $memo (call $geometryStructureArray (local.get $structure) (i32.const 5)))
+    (local.set $viewport (call $geometryFind (local.get $s) (i64.const 0)))
+    (local.set $viewport (if (result i32) (i32.ge_s (local.get $viewport) (i32.const 0))
+      (then (call $geometryRecord (local.get $s) (local.get $viewport))) (else (i32.const 0))))
+    (if (i32.or (i32.load offset=12 (local.get $structure)) (i32.ge_u (i32.shl (local.get $count) (i32.const 1)) (local.get $records)))
+      (then
+        (block $all (loop $every
+          (br_if $all (i32.ge_u (local.get $x) (local.get $records)))
+          (call $geometryDeriveRecord (local.get $s) (call $geometryRecordWrite (local.get $s) (local.get $x))
+            (local.get $memo) (local.get $x) (local.get $viewport))
+          (local.set $x (i32.add (local.get $x) (i32.const 1)))
+          (br $every)))
+        (global.set $geometryRecordsDerived (i32.add (global.get $geometryRecordsDerived) (local.get $records)))
+        (return)))
+    (global.set $geometryDerivePass (i32.add (global.get $geometryDerivePass) (i32.const 1)))
+    (loop $passes
+    (local.set $k (i32.const 0))
+    (block $listed (loop $list
+      (br_if $listed (i32.ge_u (local.get $k) (local.get $count)))
+      (local.set $d (i32.load (i32.add (local.get $dirty) (i32.shl (local.get $k) (i32.const 2)))))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br_if $list (i32.ne (i32.shr_u (local.get $d) (i32.const 31)) (local.get $alone)))
+      (local.set $d (i32.and (local.get $d) (i32.const 0x7fffffff)))
+      (br_if $list (i32.eq (i32.load (i32.add (local.get $stamps) (i32.shl (local.get $d) (i32.const 2)))) (global.get $geometryDerivePass)))
+      ;; The memo entries of its ancestors, the root first.
+      (local.set $top (i32.const 0))
+      (local.set $x (i32.load offset=8 (call $geometryRecord (local.get $s) (local.get $d))))
+      (block $chained (loop $chain
+        (br_if $chained (i32.lt_s (local.get $x) (i32.const 0)))
+        (i32.store (i32.add (local.get $stack) (i32.shl (local.get $top) (i32.const 2))) (local.get $x))
+        (local.set $top (i32.add (local.get $top) (i32.const 1)))
+        (local.set $x (i32.load offset=8 (call $geometryRecord (local.get $s) (local.get $x))))
+        (br $chain)))
+      (block $memoized (loop $ancestors
+        (br_if $memoized (i32.eqz (local.get $top)))
+        (local.set $top (i32.sub (local.get $top) (i32.const 1)))
+        (local.set $x (i32.load (i32.add (local.get $stack) (i32.shl (local.get $top) (i32.const 2)))))
+        (call $geometryDeriveMemo (local.get $s) (call $geometryRecord (local.get $s) (local.get $x)) (local.get $memo) (local.get $x))
+        (br $ancestors)))
+      ;; The record and its descendants, each before its children.
+      (i32.store (local.get $stack) (local.get $d))
+      (local.set $top (i32.const 1))
+      (block $subtreeDone (loop $subtree
+        (br_if $subtreeDone (i32.eqz (local.get $top)))
+        (local.set $top (i32.sub (local.get $top) (i32.const 1)))
+        (local.set $x (i32.load (i32.add (local.get $stack) (i32.shl (local.get $top) (i32.const 2)))))
+        (call $geometryDeriveRecord (local.get $s) (call $geometryRecordWrite (local.get $s) (local.get $x))
+          (local.get $memo) (local.get $x) (local.get $viewport))
+        (i32.store (i32.add (local.get $stamps) (i32.shl (local.get $x) (i32.const 2))) (global.get $geometryDerivePass))
+        (global.set $geometryRecordsDerived (i32.add (global.get $geometryRecordsDerived) (i32.const 1)))
+        (local.set $child (select (i32.const -1)
+          (i32.load (i32.add (local.get $first) (i32.shl (local.get $x) (i32.const 2))))
+          (local.get $alone)))
+        (block $childrenDone (loop $children
+          (br_if $childrenDone (i32.lt_s (local.get $child) (i32.const 0)))
+          (i32.store (i32.add (local.get $stack) (i32.shl (local.get $top) (i32.const 2))) (local.get $child))
+          (local.set $top (i32.add (local.get $top) (i32.const 1)))
+          (local.set $child (i32.load (i32.add (local.get $next) (i32.shl (local.get $child) (i32.const 2)))))
+          (br $children)))
+        (br $subtree)))
+      (br $list)))
+    (local.set $alone (i32.add (local.get $alone) (i32.const 1)))
+    (br_if $passes (i32.lt_u (local.get $alone) (i32.const 2)))))
+  ;; Derives record $r (index $index) of $s; a root client first takes the
+  ;; viewport record's gutters.
+  (func $geometryDeriveRecord (param $s i32) (param $r i32) (param $memo i32) (param $index i32) (param $viewport i32)
+    (if (i32.and (i32.ne (local.get $viewport) (i32.const 0))
+        (i32.eq (i32.and (i32.load offset=16 (local.get $r)) (i32.const 192)) (i32.const 128)))
+      (then (memory.copy (i32.add (local.get $r) (i32.const 384)) (i32.add (local.get $viewport) (i32.const 384)) (i32.const 32))))
+    (call $geometryDerive (local.get $s) (local.get $r) (local.get $memo) (local.get $index)))
+  ;; Table slots or records the last $geometryFind visited (geometry_find_steps).
+  (global $geometryFindSteps (mut i32) (i32.const 0))
+  (func $geometryFind (param $s i32) (param $node i64) (result i32)
+    (local $i i32) (local $r i32) (local $table i32) (local $capacity i32) (local $slot i32) (local $entry i32)
+    (global.set $geometryFindSteps (i32.const 0))
+    (local.set $table (i32.load offset=36 (local.get $s)))
+    (if (i32.ne (local.get $table) (i32.const 0)) (then
+      (local.set $capacity (i32.load (local.get $table)))
+      (if (i64.eqz (local.get $node)) (then
+        (global.set $geometryFindSteps (i32.const 1))
+        (return (i32.sub (i32.load (i32.add (i32.add (local.get $table) (i32.const 4)) (i32.mul (local.get $capacity) (i32.const 4)))) (i32.const 1)))))
+      (local.set $slot (i32.and (i32.mul (i32.wrap_i64 (local.get $node)) (i32.const 0x9E3779B1)) (i32.sub (local.get $capacity) (i32.const 1))))
+      (block $missing (loop $probe
+        (global.set $geometryFindSteps (i32.add (global.get $geometryFindSteps) (i32.const 1)))
+        (local.set $entry (i32.load (i32.add (i32.add (local.get $table) (i32.const 4)) (i32.mul (local.get $slot) (i32.const 4)))))
+        (br_if $missing (i32.eqz (local.get $entry)))
+        (if (i64.eq (i64.load (call $geometryRecord (local.get $s) (i32.sub (local.get $entry) (i32.const 1)))) (local.get $node))
+          (then (return (i32.sub (local.get $entry) (i32.const 1)))))
+        (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (i32.sub (local.get $capacity) (i32.const 1))))
+        (br $probe)))
+      (return (i32.const -1))))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.load offset=56 (local.get $s))))
+      (global.set $geometryFindSteps (i32.add (global.get $geometryFindSteps) (i32.const 1)))
+      (local.set $r (call $geometryRecord (local.get $s) (local.get $i)))
+      (if (i32.and (i64.eq (i64.load (local.get $r)) (local.get $node))
+        (i32.or (i64.ne (local.get $node) (i64.const 0)) (i32.ne (i32.and (i32.load offset=16 (local.get $r)) (i32.const 64)) (i32.const 0))))
+        (then (return (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (i32.const -1))
+  (func (export "geometry_find_steps") (result i32) (global.get $geometryFindSteps))
+  ;; Records the last derivation ($geometryDeriveAll, or a successor's
+  ;; $geometryDeriveDirty) gave offsets, plus the ancestors its offset walks
+  ;; visited (geometry_offset_steps).
+  (global $geometryOffsetSteps (mut i32) (i32.const 0))
+  (func (export "geometry_offset_steps") (result i32) (global.get $geometryOffsetSteps))
+  ;; The record of $node in $s, or 0 with the error set. A node under a
+  ;; display:none element (flag 4096) has no record and no box; it reads
+  ;; as the record of an element or text node without a box
+  ;; ($geometryAbsentRecord), without an error.
+  (func $geometryAtNode (param $s i32) (param $node i64) (result i32)
+    (local $i i32)
+    (local.set $i (call $geometryFind (local.get $s) (local.get $node)))
+    (if (i32.lt_s (local.get $i) (i32.const 0))
+      (then
+        (if (call $geometryUnderSkipped (local.get $s) (local.get $node))
+          (then (return (call $geometryAbsentRecord (local.get $node)))))
+        (call $geometryError) (return (i32.const 0))))
+    (call $geometryRecord (local.get $s) (local.get $i)))
+  ;; Whether live node $node, which has no record in $s, lies under the
+  ;; element of a record with flag 4096: its nearest flat-tree ancestor
+  ;; with a record is one.
+  (func $geometryUnderSkipped (param $s i32) (param $node i64) (result i32)
+    (local $index i32) (local $i i32)
+    (if (i64.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $index (call $slotLiveIndexForHandle (local.get $node)))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $i (call $geometryFind (local.get $s) (call $handleForIndex (local.get $index))))
+      (if (i32.ge_s (local.get $i) (i32.const 0))
+        (then (return (i32.ne (i32.and (i32.load offset=16 (call $geometryRecord (local.get $s) (local.get $i))) (i32.const 4096)) (i32.const 0)))))
+      (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+      (br $ancestors)))
+    (i32.const 0))
+  ;; A record for $node without a box, as geometry_build starts one
+  ;; (geometry-build.watpart $geometryBuildRecordStart): no parent record,
+  ;; no row, flag 2 for an element. One scratch record serves every read.
+  (global $geometryAbsent (mut i32) (i32.const 0))
+  (func $geometryAbsentRecord (param $node i64) (result i32)
+    (if (i32.eqz (global.get $geometryAbsent)) (then (global.set $geometryAbsent (call $allocate (i32.const 768)))))
+    (memory.fill (global.get $geometryAbsent) (i32.const 0) (i32.const 768))
+    (call $geometryBuildRecordStart (global.get $geometryAbsent)
+      (select (i32.const 2) (i32.const 0) (i32.eq (i32.load (call $slotNode (i32.wrap_i64 (local.get $node)))) (i32.const 1))))
+    (i64.store (global.get $geometryAbsent) (local.get $node))
+    (i32.store offset=8 (global.get $geometryAbsent) (i32.const -1))
+    (i32.store offset=12 (global.get $geometryAbsent) (i32.const -1))
+    (global.get $geometryAbsent))
+  ;; Whether node $node is a text field or a file input: an input that
+  ;; scrolls its line under the wheel (design/interaction.md, T8), though
+  ;; its overflow is clip and so not scrollable by the user.
+  (func $geometryUserScrollsLine (param $node i64) (result i32)
+    (local $index i32)
+    (if (i64.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $node))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $node)))
+    (if (i32.ne (i32.load (call $selectionNode (local.get $index))) (i32.const 1)) (then (return (i32.const 0))))
+    (i32.or (call $textScrollField (local.get $index)) (call $inputIsFile (local.get $index))))
+  ;; Whether record $r contains absolutely positioned boxes, so that
+  ;; offsetLeft and offsetTop of its positioned descendants measure from it
+  ;; (Chrome's LayoutObject::OffsetParent): a root, a positioned box (flag
+  ;; 4), or a box that contains fixed positioned boxes
+  ;; ($geometryContainsFixed).
+  (func $geometryOffsetContainer (param $r i32) (result i32)
+    (if (i32.lt_s (i32.load offset=8 (local.get $r)) (i32.const 0)) (then (return (i32.const 1))))
+    (if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 4)) (then (return (i32.const 1))))
+    (call $geometryContainsFixed (local.get $r)))
+  ;; Whether record $r contains fixed positioned boxes ($elementContainsFixed).
+  ;; A details element's content slot is in its user-agent shadow tree,
+  ;; which offsetParent never exposes.
+  (func $geometryContainsFixed (param $r i32) (result i32)
+    (local $handle i64) (local $node i32)
+    (if (i32.lt_s (i32.load offset=8 (local.get $r)) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $handle (i64.load (local.get $r)))
+    (local.set $node (call $inputFocusLive (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (call $detailsIsUserAgentRoot (call $slotContainingRootIndex (i32.wrap_i64 (local.get $handle))))
+      (then (return (i32.const 0))))
+    (call $elementContainsFixed (local.get $node)))
+  ;; Whether element $node is the containing block of its fixed positioned
+  ;; descendants, and so of its absolutely positioned ones: it skips its
+  ;; contents (content-visibility: hidden, whose layout containment holds
+  ;; them), it is a foreignObject (its user space transform applies to its
+  ;; content, as Chrome's LayoutSVGForeignObject contains it), or it has a
+  ;; transform function list, an individual translate,
+  ;; rotate or scale, or a filter other than none (CSS Transforms and
+  ;; Filter Effects), or a property of $propertyContainsFixed
+  ;; (property-support.watpart). Layout takes the same rule from the
+  ;; engine record (engine-record.watpart, LAYOUT_NODE_OFFSET_CONTAINS_FIXED).
+  ;; The verdict depends only on the element's record and tag, so the record
+  ;; keeps it (offset 228, plus 1; 0 until the first read).
+  (func $elementContainsFixed (param $node i32) (result i32)
+    (local $record i32) (local $verdict i32)
+    (local.set $record (call $sceneResolvedRecord (local.get $node)))
+    (if (i32.and (i32.ne (local.get $record) (i32.const 0)) (i32.ne (i32.load offset=228 (local.get $record)) (i32.const 0)))
+      (then (return (i32.sub (i32.load offset=228 (local.get $record)) (i32.const 1)))))
+    (local.set $verdict (call $elementContainsFixedScan (local.get $node)))
+    (local.set $record (call $sceneResolvedRecord (local.get $node)))
+    (if (local.get $record)
+      (then (i32.store offset=228 (local.get $record) (i32.add (local.get $verdict) (i32.const 1)))))
+    (local.get $verdict))
+  (func $elementContainsFixedScan (param $node i32) (result i32)
+    (local $store i32) (local $entry i32) (local $slot i32) (local $kind i32)
+    (if (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const 19)) (then (return (i32.const 1))))
+    (if (call $sceneContentHidden (local.get $node) (call $sceneDisplay (local.get $node))) (then (return (i32.const 1))))
+    (local.set $store (call $sceneStore (local.get $node)))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (if (call $propertyContainsFixed (local.get $store)) (then (return (i32.const 1))))
+    (if (call $transformFunctionList (local.get $store)) (then (return (i32.const 1))))
+    (if (i32.eq (call $geometryStoreValueKind (local.get $store) (i32.const 0x03602dd5) (i32.const 9)) (i32.const 16)) (then (return (i32.const 1))))
+    (local.set $kind (call $geometryStoreValueKind (local.get $store) (i32.const 0x036e1230) (i32.const 6)))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 22)) (i32.eq (local.get $kind) (i32.const 26))) (then (return (i32.const 1))))
+    (if (i32.eq (call $geometryStoreValueKind (local.get $store) (i32.const 0x036e1220) (i32.const 5)) (i32.const 21)) (then (return (i32.const 1))))
+    (if (i32.ne (call $geometryStoreValueKind (local.get $store) (i32.const 0x03607fb8) (i32.const 6)) (i32.const 4)) (then (return (i32.const 0))))
+    (local.set $slot (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (call $storeFind (local.get $store) (i32.const 0x03607fb8) (i32.const 6)))))
+    (i32.eqz (call $stringsEqual (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot)))
+      (i32.load offset=56 (local.get $slot)) (i32.const 0x03602920) (i32.const 4))))
+  ;; The value kind of scalar property $name in $store, or 0.
+  (func $geometryStoreValueKind (param $store i32) (param $name i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $storeFind (local.get $store) (local.get $name) (local.get $length)))
+    (if (i32.or (i32.eqz (local.get $entry)) (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 1))) (then (return (i32.const 0))))
+    (i32.load offset=4 (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry)))))
+  ;; The offset container of a box that is not positioned also stops at a
+  ;; td, th or table element.
+  (data (i32.const 0x036e59d0) "tdthtable")
+  (func $geometryOffsetStatic (param $r i32) (result i32)
+    (local $index i32)
+    (if (call $geometryOffsetContainer (local.get $r)) (then (return (i32.const 1))))
+    (local.set $index (i32.wrap_i64 (i64.load (local.get $r))))
+    (if (i32.eqz (call $inputFocusLive (i64.load (local.get $r)))) (then (return (i32.const 0))))
+    (i32.or (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e59d0) (i32.const 2))
+        (call $inputControlTag (local.get $index) (i32.const 0x036e59d2) (i32.const 2)))
+      (call $inputControlTag (local.get $index) (i32.const 0x036e59d4) (i32.const 5))))
+  ;; The memo field ($geometryDeriveMemo) of each offset kind: 12 for a box
+  ;; that is not positioned, 0 for a positioned box, 16 for a fixed box.
+  (data (i32.const 0x036e59da) "\0c\00\10")
+  ;; How record $r takes its offset container: 0 a box that is not
+  ;; positioned, 1 a positioned box, 2 a fixed positioned box.
+  (func $geometryOffsetKind (param $r i32) (result i32)
+    (local $node i32) (local $slot i32)
+    (if (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 4))) (then (return (i32.const 0))))
+    (local.set $node (call $inputFocusLive (i64.load (local.get $r))))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 1))))
+    (local.set $slot (call $sceneStoreScalar (call $sceneStore (local.get $node)) (i32.const 0x03606e70) (i32.const 8)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0))
+        (i32.and (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1)) (f64.eq (f64.load offset=8 (local.get $slot)) (f64.const 3))))
+      (then (return (i32.const 2))))
+    (i32.const 1))
+  ;; Whether record $r is the offset container of a descendant of $kind
+  ;; ($geometryOffsetKind). A fixed box takes only a box that contains fixed
+  ;; boxes; without one it measures from the root, and offsetParent is null.
+  (func $geometryOffsetContainerFor (param $r i32) (param $kind i32) (result i32)
+    (if (i32.eqz (local.get $kind)) (then (return (call $geometryOffsetStatic (local.get $r)))))
+    (if (i32.eq (local.get $kind) (i32.const 1)) (then (return (call $geometryOffsetContainer (local.get $r)))))
+    (i32.or (i32.lt_s (i32.load offset=8 (local.get $r)) (i32.const 0)) (call $geometryContainsFixed (local.get $r))))
+  ;; The node of $node's offset container ($geometryOffsetContainerFor, as
+  ;; $geometryDeriveMemo finds it): the nearest one from the parent up. 0
+  ;; without a record or a parent, for the viewport, and for a fixed box
+  ;; that no box contains.
+  (func $geometry_offset_parent (export "geometry_offset_parent") (param $h i64) (param $node i64) (result i64)
+    (local $s i32) (local $i i32) (local $r i32) (local $kind i32)
+    (call $beginOperation)
+    (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i64.const 0))))
+    (local.set $i (call $geometryFind (local.get $s) (local.get $node)))
+    (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (i64.const 0))))
+    (local.set $r (call $geometryRecord (local.get $s) (local.get $i)))
+    (local.set $kind (call $geometryOffsetKind (local.get $r)))
+    (local.set $i (i32.load offset=8 (local.get $r)))
+    (block $done (loop $ancestors
+      (br_if $done (i32.lt_s (local.get $i) (i32.const 0)))
+      (local.set $r (call $geometryRecord (local.get $s) (local.get $i)))
+      (if (call $geometryOffsetContainerFor (local.get $r) (local.get $kind)) (then
+        (if (i32.and (i32.eq (local.get $kind) (i32.const 2)) (i32.lt_s (i32.load offset=8 (local.get $r)) (i32.const 0)))
+          (then (return (i64.const 0))))
+        (return (i64.load (local.get $r)))))
+      (local.set $i (i32.load offset=8 (local.get $r))) (br $ancestors)))
+    (i64.const 0))
+
+  ;; Derives every record of snapshot $s in index order (a parent before its
+  ;; children). The memo holds five i32 per record for the offset walks
+  ;; ($geometryDerive): the record's offset container for its positioned
+  ;; children, its nearest ancestor-or-self whose stickyLeft and stickyTop
+  ;; is not +0 (or -1), then the offset container for its children that
+  ;; are not positioned and for its fixed children
+  ;; ($geometryOffsetContainerFor).
+  (func $geometryDeriveAll (param $s i32)
+    (local $memo i32) (local $index i32) (local $viewport i32) (local $r i32)
+    (global.set $geometryOffsetSteps (i32.const 0))
+    (local.set $memo (call $allocate (i32.mul (i32.load offset=56 (local.get $s)) (i32.const 20))))
+    ;; The root element's client box is the viewport's (flag 128 without
+    ;; 64): it takes the viewport's classic scrollbar space as its gutters.
+    (local.set $viewport (call $geometryFind (local.get $s) (i64.const 0)))
+    (if (i32.ge_s (local.get $viewport) (i32.const 0))
+      (then
+        (local.set $viewport (call $geometryRecord (local.get $s) (local.get $viewport)))
+        (block $rooted (loop $roots
+          (br_if $rooted (i32.ge_u (local.get $index) (i32.load offset=56 (local.get $s))))
+          (local.set $r (call $geometryRecord (local.get $s) (local.get $index)))
+          (if (i32.eq (i32.and (i32.load offset=16 (local.get $r)) (i32.const 192)) (i32.const 128))
+            (then (memory.copy (i32.add (local.get $r) (i32.const 384)) (i32.add (local.get $viewport) (i32.const 384)) (i32.const 32))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $roots)))
+        (local.set $index (i32.const 0))))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=56 (local.get $s))))
+      (call $geometryDerive (local.get $s) (call $geometryRecord (local.get $s) (local.get $index)) (local.get $memo) (local.get $index))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (call $free (local.get $memo)))
+
+  ;; Record $index's memo entry ($geometryDeriveAll) for one of its box
+  ;; values at $offset: the record itself when the value is not +0, else
+  ;; its parent's entry, else -1.
+  (func $geometryDeriveNonzero (param $r i32) (param $offset i32) (param $index i32) (param $parentEntry i32) (param $slot i32) (result i32)
+    (if (i64.ne (i64.load (i32.add (local.get $r) (local.get $offset))) (i64.const 0)) (then (return (local.get $index))))
+    (if (i32.eqz (local.get $parentEntry)) (then (return (i32.const -1))))
+    (i32.load (i32.add (local.get $parentEntry) (local.get $slot))))
+  ;; Writes record $index's memo entry, after its parent's: the offset
+  ;; containers for its children of each kind and its nearest
+  ;; ancestor-or-self whose stickyLeft and stickyTop is not +0. A root is
+  ;; the container of each kind; zoom does not make one (CSSOM View
+  ;; offsetParent).
+  (func $geometryDeriveMemo (param $s i32) (param $r i32) (param $memo i32) (param $index i32)
+    (local $entry i32) (local $parentEntry i32) (local $parent i32)
+    (local.set $entry (i32.add (local.get $memo) (i32.mul (local.get $index) (i32.const 20))))
+    ;; The element of a top-layer entry (flag 32768) descends from the
+    ;; viewport: it is a root of offsets, as of affines ($geometryDerive).
+    (local.set $parent (select (i32.const -1) (i32.load offset=8 (local.get $r))
+      (i32.and (i32.load offset=16 (local.get $r)) (i32.const 32768))))
+    (if (i32.lt_s (local.get $parent) (i32.const 0)) (then
+      (i32.store (local.get $entry) (local.get $index))
+      (i32.store offset=4 (local.get $entry) (call $geometryDeriveNonzero (local.get $r) (i32.const 128) (local.get $index) (i32.const 0) (i32.const 4)))
+      (i32.store offset=8 (local.get $entry) (call $geometryDeriveNonzero (local.get $r) (i32.const 136) (local.get $index) (i32.const 0) (i32.const 8)))
+      (i32.store offset=12 (local.get $entry) (local.get $index))
+      (i32.store offset=16 (local.get $entry) (local.get $index))
+      (return)))
+    (local.set $parentEntry (i32.add (local.get $memo) (i32.mul (local.get $parent) (i32.const 20))))
+    (i32.store (local.get $entry) (select (local.get $index)
+      (i32.load (local.get $parentEntry))
+      (call $geometryOffsetContainer (local.get $r))))
+    (i32.store offset=4 (local.get $entry) (call $geometryDeriveNonzero (local.get $r) (i32.const 128) (local.get $index) (local.get $parentEntry) (i32.const 4)))
+    (i32.store offset=8 (local.get $entry) (call $geometryDeriveNonzero (local.get $r) (i32.const 136) (local.get $index) (local.get $parentEntry) (i32.const 8)))
+    (i32.store offset=12 (local.get $entry) (select (local.get $index)
+      (i32.load offset=12 (local.get $parentEntry))
+      (call $geometryOffsetStatic (local.get $r))))
+    (i32.store offset=16 (local.get $entry) (select (local.get $index)
+      (i32.load offset=16 (local.get $parentEntry))
+      (call $geometryContainsFixed (local.get $r)))))
+
+  (func $geometryDerive (param $s i32) (param $r i32) (param $memo i32) (param $index i32)
+    (local $p i32) (local $i i32) (local $q i32) (local $v f64)
+    (local $overflowX i32) (local $overflowY i32) (local $overflow i32)
+    (local $entry i32) (local $parentEntry i32) (local $qIndex i32) (local $kind i32)
+    (local.set $overflow (i32.load offset=588 (local.get $r)))
+    (if (i32.lt_s (local.get $overflow) (i32.const 0)) (then (local.set $overflow (i32.const 0))))
+    (local.set $overflowX (i32.load offset=20 (local.get $r)))
+    (local.set $overflowY (i32.load offset=24 (local.get $r)))
+    (if (i32.lt_s (local.get $overflowX) (i32.const 0)) (then (local.set $overflowX (local.get $overflow))))
+    (if (i32.lt_s (local.get $overflowY) (i32.const 0)) (then (local.set $overflowY (local.get $overflow))))
+    ;; Overflow applies to boxes (CSS Overflow 3 §3): an element without
+    ;; one, such as a display: contents element, clips nothing.
+    (if (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 1)))
+      (then (local.set $overflowX (i32.const 0)) (local.set $overflowY (i32.const 0))))
+    (i32.store offset=20 (local.get $r) (if (result i32)
+      (i32.and (i32.le_u (local.get $overflowX) (i32.const 1)) (i32.gt_u (local.get $overflowY) (i32.const 1)))
+      (then (i32.sub (i32.const 3) (local.get $overflowX))) (else (local.get $overflowX))))
+    (i32.store offset=24 (local.get $r) (if (result i32)
+      (i32.and (i32.le_u (local.get $overflowY) (i32.const 1)) (i32.gt_u (local.get $overflowX) (i32.const 1)))
+      (then (i32.sub (i32.const 3) (local.get $overflowY))) (else (local.get $overflowY))))
+    (if (i32.or (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 1)))
+      (i32.or (i32.and (i32.load offset=16 (local.get $r)) (i32.const 1024))
+        (i32.and (i32.ne (i32.and (i32.load offset=16 (local.get $r)) (i32.const 512)) (i32.const 0))
+          (i32.or (i32.eqz (call $geometrySvgHitRegions (local.get $r)))
+            (i32.ne (i32.and (i32.load offset=712 (local.get $r)) (i32.const 32)) (i32.const 0)))))) (then
+      (i32.store offset=16 (local.get $r) (i32.and (i32.load offset=16 (local.get $r)) (i32.const -3)))))
+
+    ;; The element of a top-layer entry (flag 32768) composes no affine, z
+    ;; or clip of its DOM ancestors (CSS Positioned Layout 4, T9).
+    (local.set $p (i32.load offset=8 (local.get $r)))
+    (if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 32768)) (then (local.set $p (i32.const -1))))
+    (if (i32.ge_s (local.get $p) (i32.const 0)) (then (local.set $p (call $geometryRecord (local.get $s) (local.get $p)))) (else (local.set $p (i32.const 0))))
+(f64.store offset=464 (local.get $r) (if (result f64) (local.get $p) (then (f64.add (f64.mul (f64.load offset=464 (local.get $p)) (f64.load offset=416 (local.get $r))) (f64.mul (f64.load offset=480 (local.get $p)) (f64.load offset=424 (local.get $r))))) (else (f64.load offset=416 (local.get $r)))))
+(f64.store offset=472 (local.get $r) (if (result f64) (local.get $p) (then (f64.add (f64.mul (f64.load offset=472 (local.get $p)) (f64.load offset=416 (local.get $r))) (f64.mul (f64.load offset=488 (local.get $p)) (f64.load offset=424 (local.get $r))))) (else (f64.load offset=424 (local.get $r)))))
+(f64.store offset=480 (local.get $r) (if (result f64) (local.get $p) (then (f64.add (f64.mul (f64.load offset=464 (local.get $p)) (f64.load offset=432 (local.get $r))) (f64.mul (f64.load offset=480 (local.get $p)) (f64.load offset=440 (local.get $r))))) (else (f64.load offset=432 (local.get $r)))))
+(f64.store offset=488 (local.get $r) (if (result f64) (local.get $p) (then (f64.add (f64.mul (f64.load offset=472 (local.get $p)) (f64.load offset=432 (local.get $r))) (f64.mul (f64.load offset=488 (local.get $p)) (f64.load offset=440 (local.get $r))))) (else (f64.load offset=440 (local.get $r)))))
+(f64.store offset=496 (local.get $r) (if (result f64) (local.get $p) (then (f64.add (f64.add (f64.mul (f64.load offset=464 (local.get $p)) (f64.load offset=448 (local.get $r))) (f64.mul (f64.load offset=480 (local.get $p)) (f64.load offset=456 (local.get $r)))) (f64.load offset=496 (local.get $p)))) (else (f64.load offset=448 (local.get $r)))))
+(f64.store offset=504 (local.get $r) (if (result f64) (local.get $p) (then (f64.add (f64.add (f64.mul (f64.load offset=472 (local.get $p)) (f64.load offset=448 (local.get $r))) (f64.mul (f64.load offset=488 (local.get $p)) (f64.load offset=456 (local.get $r)))) (f64.load offset=504 (local.get $p)))) (else (f64.load offset=456 (local.get $r)))))
+(if (i32.ne (i32.and (i32.load offset=16 (local.get $r)) (i32.const 12)) (i32.const 12)) (then (f64.store offset=544 (local.get $r) (if (result f64) (local.get $p) (then (f64.load offset=544 (local.get $p))) (else (f64.const 0))))))
+;; A positioned box and its descendants paint in the positioned layer of
+;; their stacking context, above its in-flow boxes (CSS 2 Appendix E, step
+;; 8): flag 65536.
+(i32.store offset=16 (local.get $r) (i32.or (i32.and (i32.load offset=16 (local.get $r)) (i32.const -65537))
+  (select (i32.const 65536) (i32.const 0) (i32.or (i32.ne (i32.and (i32.load offset=16 (local.get $r)) (i32.const 4)) (i32.const 0))
+    (if (result i32) (local.get $p) (then (i32.ne (i32.and (i32.load offset=16 (local.get $p)) (i32.const 65536)) (i32.const 0))) (else (i32.const 0)))))))
+(f64.store offset=144 (local.get $r) (f64.sub (f64.sub (if (result f64) (i32.and (i32.load offset=16 (local.get $r)) (i32.const 192)) (then (f64.load offset=120 (local.get $s))) (else (f64.sub (f64.sub (f64.load offset=48 (local.get $r)) (f64.load offset=344 (local.get $r))) (f64.load offset=328 (local.get $r))))) (f64.load offset=408 (local.get $r))) (f64.load offset=392 (local.get $r))))
+(f64.store offset=152 (local.get $r) (f64.sub (f64.sub (if (result f64) (i32.and (i32.load offset=16 (local.get $r)) (i32.const 192)) (then (f64.load offset=128 (local.get $s))) (else (f64.sub (f64.sub (f64.load offset=56 (local.get $r)) (f64.load offset=320 (local.get $r))) (f64.load offset=336 (local.get $r))))) (f64.load offset=384 (local.get $r))) (f64.load offset=400 (local.get $r))))
+(f64.store offset=304 (local.get $r) (f64.add (f64.load offset=344 (local.get $r)) (f64.load offset=408 (local.get $r))))
+(f64.store offset=312 (local.get $r) (f64.add (f64.load offset=320 (local.get $r)) (f64.load offset=384 (local.get $r))))
+;; A text field and a file input scroll their line under the wheel as
+;; Chrome's do, although their overflow is clip ($geometryUserScrollsLine).
+(f64.store offset=192 (local.get $r) (f64.convert_i32_u (i32.or (i32.ge_u (i32.load offset=20 (local.get $r)) (i32.const 3))
+  (call $geometryUserScrollsLine (i64.load (local.get $r))))))
+(f64.store offset=200 (local.get $r) (f64.convert_i32_u (i32.ge_u (i32.load offset=24 (local.get $r)) (i32.const 3))))
+(f64.store offset=208 (local.get $r) (f64.convert_i32_u (i32.load offset=564 (local.get $r)) ))
+(f64.store offset=216 (local.get $r) (f64.convert_i32_u (i32.load offset=568 (local.get $r)) ))
+(f64.store offset=224 (local.get $r) (f64.convert_i32_u (i32.eqz (i32.load offset=560 (local.get $r)))))
+(f64.store offset=240 (local.get $r) (f64.convert_i32_u (i32.ne (i32.load offset=560 (local.get $r)) (i32.const 0))))
+(f64.store offset=232 (local.get $r) (if (result f64) (i32.eq (i32.load offset=560 (local.get $r)) (i32.const 1)) (then (f64.const -1)) (else (f64.const 1))))
+(f64.store offset=248 (local.get $r) (if (result f64) (i32.and (i32.load offset=16 (local.get $r)) (i32.const 32)) (then (f64.const -1)) (else (f64.const 1))))
+(local.set $v (f64.max (f64.const 0) (f64.sub (f64.load offset=112 (local.get $r)) (f64.floor (f64.add (f64.load offset=144 (local.get $r)) (f64.const 0.5))))))
+(if (i32.or (i32.eq (i32.load offset=560 (local.get $r)) (i32.const 1)) (i32.ne (i32.and (i32.load offset=16 (local.get $r)) (i32.const 16)) (i32.const 0))) (then (f64.store offset=160 (local.get $r) (f64.neg (local.get $v))) (f64.store offset=168 (local.get $r) (f64.const 0))) (else (f64.store offset=160 (local.get $r) (f64.const 0)) (f64.store offset=168 (local.get $r) (local.get $v))))
+;; A negative indent can put scrollable line content on the origin side.
+;; Move the exposed range while preserving its total size.
+(local.set $v (f64.load offset=632 (local.get $r)))
+(if (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 16)))
+  (then (local.set $v (f64.neg (local.get $v)))))
+(f64.store offset=160 (local.get $r) (f64.add (f64.load offset=160 (local.get $r)) (local.get $v)))
+(f64.store offset=168 (local.get $r) (f64.add (f64.load offset=168 (local.get $r)) (local.get $v)))
+(local.set $v (f64.max (f64.const 0) (f64.sub (f64.load offset=120 (local.get $r)) (f64.floor (f64.add (f64.load offset=152 (local.get $r)) (f64.const 0.5))))))
+(if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 256)) (then (f64.store offset=176 (local.get $r) (f64.neg (local.get $v))) (f64.store offset=184 (local.get $r) (f64.const 0))) (else (f64.store offset=176 (local.get $r) (f64.const 0)) (f64.store offset=184 (local.get $r) (local.get $v))))
+(local.set $v (f64.sub (f64.add (f64.load offset=32 (local.get $r)) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 2)) (then (f64.const 0)) (else (f64.add (f64.load offset=344 (local.get $r)) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 1)) (then (f64.load offset=376 (local.get $r))) (else (f64.const 0))))))) (f64.load offset=552 (local.get $r))))
+(if (i32.or (i32.ge_u (i32.load offset=20 (local.get $r)) (i32.const 2)) (i32.ge_u (i32.load offset=24 (local.get $r)) (i32.const 2))) (then (local.set $v (f64.max (local.get $v) (f64.add (f64.load offset=32 (local.get $r)) (f64.load offset=344 (local.get $r)))))))
+(f64.store offset=512 (local.get $r) (if (result f64) (i32.eqz (i32.load offset=20 (local.get $r))) (then (f64.const -inf)) (else (local.get $v))))
+(local.set $v (f64.sub (f64.add (f64.load offset=40 (local.get $r)) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 2)) (then (f64.const 0)) (else (f64.add (f64.load offset=320 (local.get $r)) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 1)) (then (f64.load offset=352 (local.get $r))) (else (f64.const 0))))))) (f64.load offset=552 (local.get $r))))
+(if (i32.or (i32.ge_u (i32.load offset=20 (local.get $r)) (i32.const 2)) (i32.ge_u (i32.load offset=24 (local.get $r)) (i32.const 2))) (then (local.set $v (f64.max (local.get $v) (f64.add (f64.load offset=40 (local.get $r)) (f64.load offset=320 (local.get $r)))))))
+(f64.store offset=520 (local.get $r) (if (result f64) (i32.eqz (i32.load offset=24 (local.get $r))) (then (f64.const -inf)) (else (local.get $v))))
+(local.set $v (f64.add (f64.sub (f64.add (f64.load offset=32 (local.get $r)) (f64.load offset=48 (local.get $r))) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 2)) (then (f64.const 0)) (else (f64.add (f64.load offset=328 (local.get $r)) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 1)) (then (f64.load offset=360 (local.get $r))) (else (f64.const 0))))))) (f64.load offset=552 (local.get $r))))
+(if (i32.or (i32.ge_u (i32.load offset=20 (local.get $r)) (i32.const 2)) (i32.ge_u (i32.load offset=24 (local.get $r)) (i32.const 2))) (then (local.set $v (f64.min (local.get $v) (f64.sub (f64.add (f64.load offset=32 (local.get $r)) (f64.load offset=48 (local.get $r))) (f64.load offset=328 (local.get $r)))))))
+(f64.store offset=528 (local.get $r) (if (result f64) (i32.eqz (i32.load offset=20 (local.get $r))) (then (f64.const inf)) (else (local.get $v))))
+(local.set $v (f64.add (f64.sub (f64.add (f64.load offset=40 (local.get $r)) (f64.load offset=56 (local.get $r))) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 2)) (then (f64.const 0)) (else (f64.add (f64.load offset=336 (local.get $r)) (if (result f64) (i32.eq (i32.load offset=28 (local.get $r)) (i32.const 1)) (then (f64.load offset=368 (local.get $r))) (else (f64.const 0))))))) (f64.load offset=552 (local.get $r))))
+(if (i32.or (i32.ge_u (i32.load offset=20 (local.get $r)) (i32.const 2)) (i32.ge_u (i32.load offset=24 (local.get $r)) (i32.const 2))) (then (local.set $v (f64.min (local.get $v) (f64.sub (f64.add (f64.load offset=40 (local.get $r)) (f64.load offset=56 (local.get $r))) (f64.load offset=336 (local.get $r)))))))
+(f64.store offset=536 (local.get $r) (if (result f64) (i32.eqz (i32.load offset=24 (local.get $r))) (then (f64.const inf)) (else (local.get $v))))
+(call $geometryTransformedBounds (local.get $r) (f64.load offset=32 (local.get $r)) (f64.load offset=40 (local.get $r))
+  (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r)) (i32.add (local.get $r) (i32.const 256)))
+;; Offset walks. $q is the offset container: the nearest ancestor from the
+;; parent up that contains the record's kind of box
+;; ($geometryOffsetContainerFor), else the record itself.
+;; offsetLeft is the record's x less the x of $q's padding box; both are
+;; scroll space positions ($geometryScrollShift), where no scroller has
+;; scrolled, so no scroll offset counts. It subtracts the stickyLeft of the
+;; record and each ancestor below $q (the same for top). The memo finds $q
+;; and whether any sticky term is other than +0; when none is, the walk's
+;; result is the same: subtracting +0 gives v. Adding +0 makes a -0
+;; difference +0.
+(local.set $entry (i32.add (local.get $memo) (i32.mul (local.get $index) (i32.const 20))))
+(local.set $qIndex (local.get $index))
+(if (local.get $p) (then
+  (local.set $kind (call $geometryOffsetKind (local.get $r)))
+  (local.set $parentEntry (i32.add (local.get $memo) (i32.mul (i32.load offset=8 (local.get $r)) (i32.const 20))))
+  (local.set $qIndex (i32.load (i32.add (local.get $parentEntry)
+    (i32.load8_u (i32.add (i32.const 0x036e59da) (local.get $kind))))))
+  ;; A fixed box that no box contains measures from the viewport, the
+  ;; initial containing block.
+  (if (i32.and (i32.eq (local.get $kind) (i32.const 2))
+      (i32.lt_s (i32.load offset=8 (call $geometryRecord (local.get $s) (local.get $qIndex))) (i32.const 0)))
+    (then
+      (local.set $i (call $geometryFind (local.get $s) (i64.const 0)))
+      (if (i32.ge_s (local.get $i) (i32.const 0)) (then (local.set $qIndex (local.get $i))))))))
+(call $geometryDeriveMemo (local.get $s) (local.get $r) (local.get $memo) (local.get $index))
+(call $geometryOffsetStep)
+(local.set $q (call $geometryRecord (local.get $s) (local.get $qIndex)))
+(local.set $v (f64.add (f64.sub (f64.load offset=32 (local.get $r)) (f64.add (f64.load offset=32 (local.get $q)) (f64.load offset=344 (local.get $q)))) (f64.const 0)))
+(if (i32.gt_s (i32.load offset=4 (local.get $entry)) (local.get $qIndex))
+  (then (local.set $p (local.get $r)) (block $end (loop $walk (br_if $end (i32.eq (local.get $p) (local.get $q))) (call $geometryOffsetStep) (local.set $v (f64.sub (local.get $v) (f64.load offset=128 (local.get $p)))) (br_if $end (i32.lt_s (i32.load offset=8 (local.get $p)) (i32.const 0))) (local.set $p (call $geometryRecord (local.get $s) (i32.load offset=8 (local.get $p)))) (br $walk)))))
+(f64.store offset=288 (local.get $r) (local.get $v))
+(local.set $v (f64.add (f64.sub (f64.load offset=40 (local.get $r)) (f64.add (f64.load offset=40 (local.get $q)) (f64.load offset=320 (local.get $q)))) (f64.const 0)))
+(if (i32.gt_s (i32.load offset=8 (local.get $entry)) (local.get $qIndex))
+  (then (local.set $p (local.get $r)) (block $end (loop $walk (br_if $end (i32.eq (local.get $p) (local.get $q))) (call $geometryOffsetStep) (local.set $v (f64.sub (local.get $v) (f64.load offset=136 (local.get $p)))) (br_if $end (i32.lt_s (i32.load offset=8 (local.get $p)) (i32.const 0))) (local.set $p (call $geometryRecord (local.get $s) (i32.load offset=8 (local.get $p)))) (br $walk)))))
+(f64.store offset=296 (local.get $r) (local.get $v))
+  )
+  (func $geometryOffsetStep
+    (global.set $geometryOffsetSteps (i32.add (global.get $geometryOffsetSteps) (i32.const 1))))
+
+  ;; The bounds of rectangle ($x, $y, $w, $h) in record $r's local space
+  ;; under its composed affine, stored at $out as left, top, width, height.
+  (func $geometryTransformedBounds (param $r i32) (param $x f64) (param $y f64) (param $w f64) (param $h f64) (param $out i32)
+    (local $corner i32) (local $px f64) (local $py f64) (local $tx f64) (local $ty f64)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (local.set $left (f64.const inf)) (local.set $top (f64.const inf))
+    (local.set $right (f64.const -inf)) (local.set $bottom (f64.const -inf))
+    ;; Corners (x, y), (x + w, y), (x + w, y + h), (x, y + h).
+    (block $done (loop $corners
+      (br_if $done (i32.ge_u (local.get $corner) (i32.const 4)))
+      (local.set $px (select (f64.add (local.get $x) (local.get $w)) (local.get $x)
+        (i32.or (i32.eq (local.get $corner) (i32.const 1)) (i32.eq (local.get $corner) (i32.const 2)))))
+      (local.set $py (select (f64.add (local.get $y) (local.get $h)) (local.get $y) (i32.ge_u (local.get $corner) (i32.const 2))))
+      (local.set $tx (f64.add (f64.add (f64.mul (f64.load offset=464 (local.get $r)) (local.get $px))
+        (f64.mul (f64.load offset=480 (local.get $r)) (local.get $py))) (f64.load offset=496 (local.get $r))))
+      (local.set $ty (f64.add (f64.add (f64.mul (f64.load offset=472 (local.get $r)) (local.get $px))
+        (f64.mul (f64.load offset=488 (local.get $r)) (local.get $py))) (f64.load offset=504 (local.get $r))))
+      (local.set $left (f64.min (local.get $left) (local.get $tx)))
+      (local.set $right (f64.max (local.get $right) (local.get $tx)))
+      (local.set $top (f64.min (local.get $top) (local.get $ty)))
+      (local.set $bottom (f64.max (local.get $bottom) (local.get $ty)))
+      (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+      (br $corners)))
+    (f64.store (local.get $out) (local.get $left))
+    (f64.store offset=8 (local.get $out) (local.get $top))
+    (f64.store offset=16 (local.get $out) (f64.sub (local.get $right) (local.get $left)))
+    (f64.store offset=24 (local.get $out) (f64.sub (local.get $bottom) (local.get $top))))
+
+  ;; The geometry wire form: a GEOMETRY_ENVELOPE, the GEOMETRY_RECORD
+  ;; blocks, then the GEOMETRY_SCROLLBAR, GEOMETRY_CARET, GEOMETRY_GLYPH and
+  ;; fragment blocks. Hosts write it through these names.
+  (global $GEOMETRY_WIRE_VERSION i32 (i32.const 1))
+  (global $GEOMETRY_ENVELOPE_SIZE i32 (i32.const 160))
+  (global $GEOMETRY_ENVELOPE_VERSION i32 (i32.const 0))
+  (global $GEOMETRY_ENVELOPE_RECORD_SIZE i32 (i32.const 4))
+  (global $GEOMETRY_ENVELOPE_RECORDS i32 (i32.const 8))
+  (global $GEOMETRY_ENVELOPE_SCROLLBARS i32 (i32.const 12))
+  (global $GEOMETRY_ENVELOPE_CARETS i32 (i32.const 16))
+  (global $GEOMETRY_ENVELOPE_PRESENTED i32 (i32.const 20))
+  (global $GEOMETRY_ENVELOPE_REVISIONS i32 (i32.const 24))
+  (global $GEOMETRY_ENVELOPE_VIEWPORT_WIDTH i32 (i32.const 72))
+  (global $GEOMETRY_ENVELOPE_VIEWPORT_HEIGHT i32 (i32.const 80))
+  (global $GEOMETRY_ENVELOPE_DEVICE_SCALE i32 (i32.const 88))
+  (global $GEOMETRY_ENVELOPE_GLYPHS i32 (i32.const 96))
+  (global $GEOMETRY_ENVELOPE_FRAGMENTS i32 (i32.const 100))
+  (global $GEOMETRY_RECORD_SIZE i32 (i32.const 768))
+  (global $GEOMETRY_RECORD_HANDLE i32 (i32.const 0))
+  (global $GEOMETRY_RECORD_PARENT i32 (i32.const 8))
+  (global $GEOMETRY_RECORD_ENGINE_INDEX i32 (i32.const 12))
+  (global $GEOMETRY_RECORD_FLAGS i32 (i32.const 16))
+  (global $GEOMETRY_RECORD_OVERFLOW_X i32 (i32.const 20))
+  (global $GEOMETRY_RECORD_OVERFLOW_Y i32 (i32.const 24))
+  (global $GEOMETRY_RECORD_CLIP_BOX i32 (i32.const 28))
+  (global $GEOMETRY_RECORD_BOX i32 (i32.const 32))
+  (global $GEOMETRY_RECORD_BORDER i32 (i32.const 320))
+  (global $GEOMETRY_RECORD_PADDING i32 (i32.const 352))
+  (global $GEOMETRY_RECORD_GUTTERS i32 (i32.const 384))
+  (global $GEOMETRY_RECORD_MATRIX i32 (i32.const 416))
+  (global $GEOMETRY_RECORD_COMPOSED i32 (i32.const 464))
+  (global $GEOMETRY_RECORD_CLIP i32 (i32.const 512))
+  (global $GEOMETRY_RECORD_Z_INDEX i32 (i32.const 544))
+  (global $GEOMETRY_RECORD_CLIP_MARGIN i32 (i32.const 552))
+  (global $GEOMETRY_RECORD_WRITING_MODE i32 (i32.const 560))
+  (global $GEOMETRY_RECORD_OVERSCROLL_X i32 (i32.const 564))
+  (global $GEOMETRY_RECORD_OVERSCROLL_Y i32 (i32.const 568))
+  (global $GEOMETRY_RECORD_PSEUDO i32 (i32.const 572))
+  (global $GEOMETRY_RECORD_OWNER i32 (i32.const 576))
+  (global $GEOMETRY_RECORD_KIND i32 (i32.const 584))
+  (global $GEOMETRY_RECORD_OVERFLOW i32 (i32.const 588))
+  (global $GEOMETRY_RECORD_FIRST_FRAGMENT i32 (i32.const 592))
+  (global $GEOMETRY_RECORD_FRAGMENT_COUNT i32 (i32.const 596))
+  (global $GEOMETRY_FLAG_BOX i32 (i32.const 1))
+  (global $GEOMETRY_FLAG_HITABLE i32 (i32.const 2))
+  (global $GEOMETRY_FLAG_POSITIONED i32 (i32.const 4))
+  (global $GEOMETRY_FLAG_Z_INDEX i32 (i32.const 8))
+  (global $GEOMETRY_FLAG_ROW_REVERSE i32 (i32.const 16))
+  (global $GEOMETRY_FLAG_RTL i32 (i32.const 32))
+  (global $GEOMETRY_FLAG_VIEWPORT i32 (i32.const 64))
+  (global $GEOMETRY_FLAG_VIEWPORT_CLIENT i32 (i32.const 128))
+  (global $GEOMETRY_FLAG_COLUMN_REVERSE i32 (i32.const 256))
+  (global $GEOMETRY_FLAG_HIDDEN i32 (i32.const 512))
+  (global $GEOMETRY_FLAG_NO_POINTER_EVENTS i32 (i32.const 1024))
+  (global $GEOMETRY_OVERFLOW_VISIBLE i32 (i32.const 0))
+  (global $GEOMETRY_OVERFLOW_CLIP i32 (i32.const 1))
+  (global $GEOMETRY_OVERFLOW_HIDDEN i32 (i32.const 2))
+  (global $GEOMETRY_OVERFLOW_AUTO i32 (i32.const 3))
+  (global $GEOMETRY_OVERFLOW_SCROLL i32 (i32.const 4))
+  (global $GEOMETRY_OVERSCROLL_AUTO i32 (i32.const 0))
+  (global $GEOMETRY_OVERSCROLL_CONTAIN i32 (i32.const 1))
+  (global $GEOMETRY_OVERSCROLL_NONE i32 (i32.const 2))
+  (global $GEOMETRY_CLIP_BOX_PADDING i32 (i32.const 0))
+  (global $GEOMETRY_CLIP_BOX_CONTENT i32 (i32.const 1))
+  (global $GEOMETRY_CLIP_BOX_BORDER i32 (i32.const 2))
+  (global $GEOMETRY_WRITING_HORIZONTAL_TB i32 (i32.const 0))
+  (global $GEOMETRY_WRITING_VERTICAL_RL i32 (i32.const 1))
+  (global $GEOMETRY_WRITING_VERTICAL_LR i32 (i32.const 2))
+  ;; The wire scrollbar block (scroll.watpart $scrollbarWireWrite writes it
+  ;; from a scrollbar descriptor): the track (the bar's box), the clip of
+  ;; its scroller's clipping ancestors (zeros without one), whether it has
+  ;; a clip, whether it is vertical, its scroller (0 for the viewport), the
+  ;; value, minimum, maximum, range, viewport length, scroll length and
+  ;; thickness, its side (SCROLLBAR_SIDE_*), the thumb, and the corner
+  ;; length that a resize handle holds after the track.
+  (global $GEOMETRY_SCROLLBAR_SIZE i32 (i32.const 192))
+  (global $GEOMETRY_SCROLLBAR_TRACK i32 (i32.const 0))
+  (global $GEOMETRY_SCROLLBAR_CLIP i32 (i32.const 32))
+  (global $GEOMETRY_SCROLLBAR_HAS_CLIP i32 (i32.const 64))
+  (global $GEOMETRY_SCROLLBAR_VERTICAL i32 (i32.const 68))
+  (global $GEOMETRY_SCROLLBAR_TARGET i32 (i32.const 72))
+  (global $GEOMETRY_SCROLLBAR_VALUES i32 (i32.const 80))
+  (global $GEOMETRY_SCROLLBAR_SIDE i32 (i32.const 136))
+  (global $GEOMETRY_SCROLLBAR_THUMB i32 (i32.const 144))
+  (global $GEOMETRY_SCROLLBAR_RESIZER i32 (i32.const 176))
+  (global $GEOMETRY_CARET_SIZE i32 (i32.const 64))
+  (global $GEOMETRY_CARET_HANDLE i32 (i32.const 0))
+  (global $GEOMETRY_CARET_VALUES i32 (i32.const 8))
+  (global $GEOMETRY_CARET_RECORD i32 (i32.const 40))
+  (global $GEOMETRY_CARET_TRANSLATION_X i32 (i32.const 48))
+  (global $GEOMETRY_CARET_TRANSLATION_Y i32 (i32.const 56))
+  (global $GEOMETRY_GLYPH_SIZE i32 (i32.const 80))
+  (global $GEOMETRY_GLYPH_HANDLE i32 (i32.const 0))
+  (global $GEOMETRY_GLYPH_VALUES i32 (i32.const 8))
+  (global $GEOMETRY_GLYPH_TRANSLATION_X i32 (i32.const 56))
+  (global $GEOMETRY_GLYPH_TRANSLATION_Y i32 (i32.const 64))
+  (global $GEOMETRY_GLYPH_RECORD i32 (i32.const 72))
+  (global $GEOMETRY_FRAGMENT_X i32 (i32.const 0))
+  (global $GEOMETRY_FRAGMENT_Y i32 (i32.const 8))
+  (global $GEOMETRY_FRAGMENT_WIDTH i32 (i32.const 16))
+  (global $GEOMETRY_FRAGMENT_HEIGHT i32 (i32.const 24))
+  ;; The host tail of a geometry build or successor: u32 scrollbar count,
+  ;; 12 reserved bytes, then the GEOMETRY_SCROLLBAR blocks.
+  (global $GEOMETRY_TAIL_HEADER_SIZE i32 (i32.const 16))
+  (global $GEOMETRY_TAIL_SCROLLBARS i32 (i32.const 0))
+  (func $geometryWireSize (param $ptr i32) (result i64)
+    (i64.add (i64.extend_i32_u (global.get $GEOMETRY_ENVELOPE_SIZE)) (i64.add
+      (i64.mul (i64.extend_i32_u (i32.load offset=$GEOMETRY_ENVELOPE_RECORDS (local.get $ptr)))
+        (i64.extend_i32_u (global.get $GEOMETRY_RECORD_SIZE)))
+      (i64.add (i64.mul (i64.extend_i32_u (i32.load offset=$GEOMETRY_ENVELOPE_SCROLLBARS (local.get $ptr)))
+          (i64.extend_i32_u (global.get $GEOMETRY_SCROLLBAR_SIZE)))
+        (i64.add (i64.mul (i64.extend_i32_u (i32.load offset=$GEOMETRY_ENVELOPE_CARETS (local.get $ptr)))
+            (i64.extend_i32_u (global.get $GEOMETRY_CARET_SIZE)))
+          (i64.add (i64.mul (i64.extend_i32_u (i32.load offset=$GEOMETRY_ENVELOPE_GLYPHS (local.get $ptr)))
+              (i64.extend_i32_u (global.get $GEOMETRY_GLYPH_SIZE)))
+            (i64.mul (i64.extend_i32_u (i32.load offset=$GEOMETRY_ENVELOPE_FRAGMENTS (local.get $ptr)))
+              (i64.extend_i32_u (global.get $GEOMETRY_FRAGMENT_SIZE)))))))))
+
+  (func $geometry_import (export "geometry_import") (param $owner i64) (param $ptr i32) (param $len i32) (result i64)
+    (call $beginOperation)
+    (call $geometryImportBytes (local.get $owner) (local.get $ptr) (local.get $len)))
+  ;; Validates wire bytes and creates the derived snapshot; the caller owns $ptr.
+  (func $geometryImportBytes (param $owner i64) (param $ptr i32) (param $len i32) (result i64)
+    (local $doc i32) (local $h i64) (local $s i32) (local $i i32) (local $r i32) (local $n i32) (local $size i64)
+    (local $head i32) (local $text i32) (local $block i32) (local $scrollbars i32) (local $fragments i32) (local $page i32)
+    (local.set $doc (call $requireDocument (local.get $owner)))
+    (if (i32.eqz (local.get $doc)) (then (return (i64.const 0))))
+    (if (i32.or (i32.lt_u (local.get $len) (i32.const 160)) (i32.eqz (call $validByteRange (local.get $ptr) (local.get $len))))
+      (then (call $geometryError) (return (i64.const 0))))
+    (local.set $size (call $geometryWireSize (local.get $ptr)))
+    (if (i32.or (i64.ne (local.get $size) (i64.extend_i32_u (local.get $len)))
+      (i32.or (i32.ne (i32.load (local.get $ptr)) (i32.const 1))
+      (i32.or (i32.ne (i32.load offset=4 (local.get $ptr)) (i32.const 768))
+      (i32.or (i32.gt_u (i32.load offset=20 (local.get $ptr)) (i32.const 1))
+      (i32.or (i32.eqz (f64.gt (f64.load offset=88 (local.get $ptr)) (f64.const 0)))
+        (f64.eq (f64.load offset=88 (local.get $ptr)) (f64.const inf)))))))
+      (then (call $geometryError) (return (i64.const 0))))
+    (if (i32.load offset=20 (local.get $ptr)) (then
+      (if (i64.gt_u (i64.load offset=24 (local.get $ptr)) (i64.extend_i32_u (i32.load offset=188 (local.get $doc))))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036e4040) (i32.const 36)
+            (i32.wrap_i64 (i64.load offset=24 (local.get $ptr))) (i32.load offset=188 (local.get $doc)))
+          (return (i64.const 0))))
+      (if (i64.gt_u (i64.load offset=40 (local.get $ptr)) (i64.extend_i32_u (global.get $resourceRevision)))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036e40b0) (i32.const 34)
+            (i32.wrap_i64 (i64.load offset=40 (local.get $ptr))) (global.get $resourceRevision))
+          (return (i64.const 0)))))
+    (else
+      (if (i64.ne (i64.load offset=24 (local.get $ptr)) (i64.extend_i32_u (i32.load offset=188 (local.get $doc))))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036e4040) (i32.const 36)
+            (i32.wrap_i64 (i64.load offset=24 (local.get $ptr))) (i32.load offset=188 (local.get $doc)))
+          (return (i64.const 0))))
+      (if (i64.ne (i64.load offset=40 (local.get $ptr)) (i64.extend_i32_u (global.get $resourceRevision)))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036e40b0) (i32.const 34)
+            (i32.wrap_i64 (i64.load offset=40 (local.get $ptr))) (global.get $resourceRevision))
+          (return (i64.const 0))))))
+    ;; The snapshot keeps the envelope, the record page table and the
+    ;; scrollbars; the records go to pages, the fragments to a fragment
+    ;; block and the carets and glyphs to a text block of its own.
+    (local.set $head (i32.add (i32.const 160) (i32.mul (i32.load offset=8 (local.get $ptr)) (i32.const 768))))
+    (local.set $scrollbars (i32.mul (i32.load offset=12 (local.get $ptr)) (i32.const 192)))
+    (local.set $text (i32.add (i32.mul (i32.load offset=16 (local.get $ptr)) (i32.const 64))
+      (i32.mul (i32.load offset=96 (local.get $ptr)) (i32.const 80))))
+    (local.set $fragments (i32.sub (i32.sub (i32.sub (local.get $len) (local.get $head)) (local.get $scrollbars)) (local.get $text)))
+    (local.set $h (call $continuationCreate (i32.const 12) (local.get $owner)
+      (i32.sub (i32.add (call $geometryScrollbarOffset (i32.load offset=8 (local.get $ptr))) (local.get $scrollbars)) (i32.const 40))))
+    (if (i64.eqz (local.get $h)) (then (return (i64.const 0))))
+    (local.set $s (call $continuationRequire (local.get $h) (i32.const 12)))
+    (i32.store offset=40 (local.get $s) (i32.const 1))
+    (memory.copy (i32.add (local.get $s) (i32.const 48)) (local.get $ptr) (i32.const 160))
+    (memory.fill (i32.add (local.get $s) (i32.const 152)) (i32.const 0) (i32.const 56))
+    (memory.copy (call $geometryScrollbarBase (local.get $s)) (i32.add (local.get $ptr) (local.get $head)) (local.get $scrollbars))
+    (if (i32.eqz (call $geometryPagesAllocate (local.get $s))) (then (call $geometrySnapshotFree (local.get $s)) (return (i64.const 0))))
+    (block $copied (loop $pages
+      (br_if $copied (i32.ge_u (local.get $page) (call $geometryPageCount (i32.load offset=56 (local.get $s)))))
+      (memory.copy (i32.add (call $geometryPage (local.get $s) (local.get $page)) (i32.const 16))
+        (i32.add (i32.add (local.get $ptr) (i32.const 160)) (i32.mul (i32.shl (local.get $page) (i32.const 6)) (i32.const 768)))
+        (i32.mul (call $geometryPageRecords (local.get $s) (local.get $page)) (i32.const 768)))
+      (local.set $page (i32.add (local.get $page) (i32.const 1)))
+      (br $pages)))
+    (if (local.get $fragments)
+      (then
+        (local.set $block (call $tryAllocate (i32.add (local.get $fragments) (i32.const 16))))
+        (if (i32.eqz (local.get $block))
+          (then
+            (call $coreTransportAllocationError (i32.add (local.get $fragments) (i32.const 16)))
+            (call $geometrySnapshotFree (local.get $s)) (return (i64.const 0))))
+        (i32.store (local.get $block) (i32.const 1))
+        (memory.copy (i32.add (local.get $block) (i32.const 16))
+          (i32.add (i32.add (i32.add (local.get $ptr) (local.get $head)) (local.get $scrollbars)) (local.get $text)) (local.get $fragments))
+        (i32.store offset=176 (local.get $s) (local.get $block))))
+    (local.set $block (call $geometryTextBlockAllocate (local.get $text)))
+    (i32.store offset=152 (local.get $s) (local.get $block))
+    (if (i32.eqz (local.get $block)) (then (call $geometrySnapshotFree (local.get $s)) (return (i64.const 0))))
+    (memory.copy (call $geometryCaretBase (local.get $s)) (i32.add (i32.add (local.get $ptr) (local.get $head)) (local.get $scrollbars)) (local.get $text))
+    (block $bad (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.load offset=56 (local.get $s))))
+      (local.set $r (call $geometryRecord (local.get $s) (local.get $i)))
+      (br_if $bad (i32.eqz (call $geometrySvgPayloadValid (i32.add (local.get $r) (i32.const 704)) (i32.const 255))))
+      (br_if $bad (i32.or (i32.lt_s (i32.load offset=8 (local.get $r)) (i32.const -1))
+        (i32.ge_s (i32.load offset=8 (local.get $r)) (local.get $i))))
+      (if (i64.ne (i64.load (local.get $r)) (i64.const 0)) (then
+        (local.set $n (call $requireNode (i64.load (local.get $r))))
+        (br_if $bad (i32.eqz (local.get $n)))
+        (br_if $bad (i32.ne (i32.load offset=12 (local.get $n)) (i32.wrap_i64 (local.get $owner))))))
+      (if (i64.ne (i64.load offset=576 (local.get $r)) (i64.const 0)) (then
+        (local.set $n (call $requireNode (i64.load offset=576 (local.get $r))))
+        (br_if $bad (i32.eqz (local.get $n)))
+        (br_if $bad (i32.ne (i32.load offset=12 (local.get $n)) (i32.wrap_i64 (local.get $owner))))))
+      ;; A record's fragments: none, or two and more of a record with a
+      ;; box, inside the fragment block.
+      (if (i32.load offset=596 (local.get $r)) (then
+        (br_if $bad (i32.or (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 1)))
+          (i32.or (i32.lt_u (i32.load offset=596 (local.get $r)) (i32.const 2))
+            (i32.or (i32.gt_u (i32.load offset=596 (local.get $r)) (i32.load offset=148 (local.get $s)))
+              (i32.gt_u (i32.load offset=592 (local.get $r))
+                (i32.sub (i32.load offset=148 (local.get $s)) (i32.load offset=596 (local.get $r))))))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+      ;; Scroll owners name records and end ($geometryScrollShift). A
+      ;; host's wire has none: its positions are the client ones.
+      (br_if $bad (i32.eqz (call $geometryScrollOwnersValid (local.get $s))))
+      (call $geometryDeriveAll (local.get $s))
+      (local.set $i (i32.const 0)) (local.set $r (call $geometryScrollbarBase (local.get $s)))
+      (block $scrollbarsDone (loop $scrollbars
+        (br_if $scrollbarsDone (i32.ge_u (local.get $i) (i32.load offset=60 (local.get $s))))
+        (br_if $bad (i32.gt_u (i32.load offset=68 (local.get $r)) (i32.const 1)))
+        (if (i64.ne (i64.load offset=72 (local.get $r)) (i64.const 0)) (then
+          (local.set $n (call $requireNode (i64.load offset=72 (local.get $r))))
+          (br_if $bad (i32.eqz (local.get $n)))
+          (br_if $bad (i32.ne (i32.load offset=12 (local.get $n)) (i32.wrap_i64 (local.get $owner))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (local.set $r (i32.add (local.get $r) (i32.const 192))) (br $scrollbars)))
+      (local.set $i (i32.const 0)) (local.set $r (call $geometryCaretBase (local.get $s)))
+      (block $caretsDone (loop $carets
+        (br_if $caretsDone (i32.ge_u (local.get $i) (i32.load offset=64 (local.get $s))))
+        (local.set $n (call $requireNode (i64.load (local.get $r))))
+        (br_if $bad (i32.eqz (local.get $n)))
+        (br_if $bad (i32.ne (i32.load offset=12 (local.get $n)) (i32.wrap_i64 (local.get $owner))))
+        (br_if $bad (i32.or (i32.lt_s (i32.load offset=40 (local.get $r)) (i32.const -1))
+          (i32.ge_s (i32.load offset=40 (local.get $r)) (i32.load offset=56 (local.get $s)))))
+        (if (i32.ge_s (i32.load offset=40 (local.get $r)) (i32.const 0)) (then
+          (br_if $bad (i64.ne (i64.load (call $geometryRecord (local.get $s) (i32.load offset=40 (local.get $r)))) (i64.load (local.get $r))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (local.set $r (i32.add (local.get $r) (i32.const 64))) (br $carets)))
+      (br_if $bad (i32.eqz (call $geometryGlyphsValid (local.get $owner)
+        (call $geometryGlyphBase (local.get $s)) (i32.load offset=144 (local.get $s)) (local.get $s))))
+      (call $geometryIndexBuild (local.get $s))
+      (return (local.get $h)))
+    (call $geometrySnapshotFree (local.get $s))
+    (if (i32.eqz (global.get $errorKind)) (then (call $geometryError)))
+    (i64.const 0))
+  (func $geometry_retain (export "geometry_retain") (param $h i64) (result i64)
+    (call $beginOperation) (call $geometryRetain (local.get $h)))
+  (func $geometryRetain (param $h i64) (result i64)
+    (local $s i32) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i64.const 0))))
+    (if (i32.eq (i32.load offset=40 (local.get $s)) (i32.const -1)) (then (call $geometryError) (return (i64.const 0))))
+    (i32.store offset=40 (local.get $s) (i32.add (i32.load offset=40 (local.get $s)) (i32.const 1))) (local.get $h))
+  (func $geometry_release (export "geometry_release") (param $h i64) (result i32)
+    (call $beginOperation) (call $geometryRelease (local.get $h)))
+  (func $geometryRelease (param $h i64) (result i32)
+    (local $s i32) (local.set $s (call $continuationRequire (local.get $h) (i32.const 12)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (i32.store offset=40 (local.get $s) (i32.sub (i32.load offset=40 (local.get $s)) (i32.const 1)))
+    (if (i32.eqz (i32.load offset=40 (local.get $s))) (then (call $geometrySnapshotFree (local.get $s)))) (i32.const 1))
+  (func $geometry_count (export "geometry_count") (param $h i64) (result i32)
+    (local $s i32) (call $beginOperation) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0)))) (i32.load offset=56 (local.get $s)))
+  (func (export "geometry_index") (param $h i64) (param $node i64) (result i32)
+    (call $beginOperation) (call $geometry_index (local.get $h) (local.get $node)))
+  (func $geometry_index (param $h i64) (param $node i64) (result i32)
+    (local $s i32) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const -1)))) (call $geometryFind (local.get $s) (local.get $node)))
+  (func (export "geometry_node") (param $h i64) (param $i i32) (result i64)
+    (call $beginOperation) (call $geometry_node (local.get $h) (local.get $i)))
+  (func $geometry_node (param $h i64) (param $i i32) (result i64)
+    (local $s i32) (local $node i64) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i64.const 0))))
+    (if (i32.ge_u (local.get $i) (i32.load offset=56 (local.get $s))) (then (call $geometryError) (return (i64.const 0))))
+    (local.set $node (i64.load (call $geometryRecord (local.get $s) (local.get $i))))
+    (if (i64.ne (local.get $node) (i64.const 0)) (then (if (i32.eqz (call $requireNode (local.get $node))) (then (return (i64.const 0))))))
+    (local.get $node))
+  (func (export "geometry_parent") (param $h i64) (param $node i64) (result i64)
+    (call $beginOperation) (call $geometry_parent (local.get $h) (local.get $node)))
+  (func $geometry_parent (param $h i64) (param $node i64) (result i64)
+    (local $s i32) (local $r i32) (local $i i32) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i64.const 0))))
+    (local.set $r (call $geometryAtNode (local.get $s) (local.get $node)))
+    (if (i32.eqz (local.get $r)) (then (return (i64.const 0))))
+    (local.set $i (i32.load offset=8 (local.get $r)))
+    (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (i64.const 0))))
+    (call $geometry_node (local.get $h) (local.get $i)))
+  ;; The public values that hosts read by field: field n is the f64 at
+  ;; 32 + 8n of a record. The border box is its origin (in layout space)
+  ;; and the offset size fields; the offset sizes and the offset origins
+  ;; are 30 fields apart, the client sizes and the client origins 20.
+  (global $GEOMETRY_BOX_X i32 (i32.const 0))
+  (global $GEOMETRY_BOX_Y i32 (i32.const 1))
+  (global $GEOMETRY_OFFSET_WIDTH i32 (i32.const 2))
+  (global $GEOMETRY_OFFSET_HEIGHT i32 (i32.const 3))
+  (global $GEOMETRY_SCROLL_LEFT i32 (i32.const 8))
+  (global $GEOMETRY_SCROLL_TOP i32 (i32.const 9))
+  (global $GEOMETRY_SCROLL_WIDTH i32 (i32.const 10))
+  (global $GEOMETRY_SCROLL_HEIGHT i32 (i32.const 11))
+  (global $GEOMETRY_CLIENT_WIDTH i32 (i32.const 14))
+  (global $GEOMETRY_CLIENT_HEIGHT i32 (i32.const 15))
+  (global $GEOMETRY_BOUNDS_X i32 (i32.const 28))
+  (global $GEOMETRY_BOUNDS_Y i32 (i32.const 29))
+  (global $GEOMETRY_BOUNDS_WIDTH i32 (i32.const 30))
+  (global $GEOMETRY_BOUNDS_HEIGHT i32 (i32.const 31))
+  (global $GEOMETRY_OFFSET_LEFT i32 (i32.const 32))
+  (global $GEOMETRY_OFFSET_TOP i32 (i32.const 33))
+  (global $GEOMETRY_CLIENT_LEFT i32 (i32.const 34))
+  (global $GEOMETRY_CLIENT_TOP i32 (i32.const 35))
+  (global $GEOMETRY_BORDER_RIGHT i32 (i32.const 38))
+  (global $GEOMETRY_BORDER_BOTTOM i32 (i32.const 39))
+  (global $GEOMETRY_CONTENT_X i32 (i32.const 4))
+  (global $GEOMETRY_CONTENT_Y i32 (i32.const 5))
+  (global $GEOMETRY_CONTENT_WIDTH i32 (i32.const 6))
+  (global $GEOMETRY_CONTENT_HEIGHT i32 (i32.const 7))
+  (global $GEOMETRY_STICKY_LEFT i32 (i32.const 12))
+  (global $GEOMETRY_STICKY_TOP i32 (i32.const 13))
+  (global $GEOMETRY_SCROLL_MIN_LEFT i32 (i32.const 16))
+  (global $GEOMETRY_SCROLL_MAX_LEFT i32 (i32.const 17))
+  (global $GEOMETRY_SCROLL_MIN_TOP i32 (i32.const 18))
+  (global $GEOMETRY_SCROLL_MAX_TOP i32 (i32.const 19))
+  (global $GEOMETRY_USER_SCROLL_X i32 (i32.const 20))
+  (global $GEOMETRY_USER_SCROLL_Y i32 (i32.const 21))
+  (global $GEOMETRY_OVERSCROLL_BEHAVIOR_X i32 (i32.const 22))
+  (global $GEOMETRY_OVERSCROLL_BEHAVIOR_Y i32 (i32.const 23))
+  (global $GEOMETRY_BLOCK_AXIS i32 (i32.const 24))
+  (global $GEOMETRY_BLOCK_AXIS_SIGN i32 (i32.const 25))
+  (global $GEOMETRY_INLINE_AXIS i32 (i32.const 26))
+  (global $GEOMETRY_INLINE_AXIS_SIGN i32 (i32.const 27))
+  (func (export "geometry_value") (param $h i64) (param $node i64) (param $field i32) (result f64)
+    (call $beginOperation) (call $geometry_value (local.get $h) (local.get $node) (local.get $field)))
+  (func $geometry_value (param $h i64) (param $node i64) (param $field i32) (result f64)
+    (local $s i32) (local $r i32) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (f64.const 0))))
+    (if (i32.ge_u (local.get $field) (i32.const 46)) (then (call $geometryError) (return (f64.const 0))))
+    (local.set $r (call $geometryAtNode (local.get $s) (local.get $node)))
+    (if (i32.eqz (local.get $r)) (then (return (f64.const 0))))
+    (if (i32.lt_u (local.get $field) (i32.const 38)) (then
+      (if (i32.ge_u (local.get $field) (i32.const 36)) (then
+        (return (f64.convert_i32_u (i32.load (i32.add (local.get $r)
+          (i32.add (i32.const 20) (i32.mul (i32.sub (local.get $field) (i32.const 36)) (i32.const 4)))))))))))
+    (if (i32.eq (local.get $field) (i32.const 38)) (then (return (f64.load offset=328 (local.get $r)))))
+    (if (i32.eq (local.get $field) (i32.const 39)) (then (return (f64.load offset=336 (local.get $r)))))
+    (if (i32.and (i32.ge_u (local.get $field) (i32.const 40)) (i32.lt_u (local.get $field) (i32.const 44))) (then
+      (return (f64.load (i32.add (local.get $r) (i32.add (i32.const 352) (i32.mul (i32.sub (local.get $field) (i32.const 40)) (i32.const 8))))))))
+    (if (i32.eq (local.get $field) (i32.const 44)) (then
+      (return (f64.convert_i32_u (i32.ne (i32.and (i32.load offset=16 (local.get $r)) (i32.const 4)) (i32.const 0))))))
+    (if (i32.eq (local.get $field) (i32.const 45)) (then
+      (return (f64.convert_i32_u (i32.and (i32.load offset=16 (local.get $r)) (i32.const 1))))))
+    ;; Positions are client coordinates ($geometryScrollShift): the box
+    ;; and content box origins (0, 1, 4, 5) in layout space, and the
+    ;; bounds origin (28, 29) in client space.
+    (if (i32.or (i32.or (i32.lt_u (local.get $field) (i32.const 2))
+          (i32.or (i32.eq (local.get $field) (i32.const 4)) (i32.eq (local.get $field) (i32.const 5))))
+          (i32.or (i32.eq (local.get $field) (i32.const 28)) (i32.eq (local.get $field) (i32.const 29))))
+      (then (return (f64.sub
+        (f64.load (i32.add (i32.add (local.get $r) (i32.const 32)) (i32.mul (local.get $field) (i32.const 8))))
+        (call $geometryScrollShift (local.get $s) (local.get $r) (i32.and (local.get $field) (i32.const 1))
+          (i32.ge_u (local.get $field) (i32.const 28)))))))
+    (f64.load (i32.add (i32.add (local.get $r) (i32.const 32)) (i32.mul (local.get $field) (i32.const 8)))))
+  ;; The CSSOM View value of field $field of $node, as Chrome's Element
+  ;; getters give it, in the CSS pixels of the element: a layout length
+  ;; over the element's effective zoom, truncated to a LayoutUnit (Blink's
+  ;; AdjustForAbsoluteZoom::AdjustLayoutUnit; $geometryUnzoom). clientLeft
+  ;; and clientTop (34, 35) are that length rounded; clientWidth,
+  ;; clientHeight, scrollWidth and scrollHeight (14, 15, 10, 11) are that
+  ;; size snapped to whole pixels at the client box's origin in the box
+  ;; (SnapSizeToPixel of the size at clientLeft or clientTop; measured
+  ;; with fractional box positions, Chrome does not add the box's own
+  ;; location); offsetLeft and offsetTop (32, 33) are rounded;
+  ;; offsetWidth and offsetHeight (2, 3) are snapped at offsetLeft or
+  ;; offsetTop, at a zoom other than 1 at the integer offsetLeft or
+  ;; offsetTop (measured in Chrome); scrollLeft and scrollTop (8, 9) are over the zoom. Other
+  ;; fields read as geometry_value.
+  (func $geometry_css_value (export "geometry_css_value") (param $h i64) (param $node i64) (param $field i32) (result f64)
+    (local $zoom f64) (local $snapshot i32)
+    (call $beginOperation)
+    (local.set $zoom (call $geometryNodeZoom (local.get $node)))
+    (if (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_LEFT)) (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_TOP)))
+      (then (return (f64.floor (f64.add (call $geometryUnzoom
+        (call $geometry_value (local.get $h) (local.get $node) (local.get $field)) (local.get $zoom)) (f64.const 0.5))))))
+    (if (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_LEFT)) (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_TOP)))
+      (then (return (f64.floor (f64.add (call $geometryUnzoom
+        (call $geometry_value (local.get $h) (local.get $node) (local.get $field)) (local.get $zoom)) (f64.const 0.5))))))
+    (if (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_WIDTH)) (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_HEIGHT)))
+      (then (return (call $geometrySnapSize
+        (call $geometryUnzoom (call $geometry_value (local.get $h) (local.get $node) (local.get $field)) (local.get $zoom))
+        (if (result f64) (f64.eq (local.get $zoom) (f64.const 1))
+          (then (call $geometry_value (local.get $h) (local.get $node)
+            (i32.add (local.get $field) (i32.sub (global.get $GEOMETRY_OFFSET_LEFT) (global.get $GEOMETRY_OFFSET_WIDTH)))))
+          (else (f64.floor (f64.add (call $geometryUnzoom
+            (call $geometry_value (local.get $h) (local.get $node)
+              (i32.add (local.get $field) (i32.sub (global.get $GEOMETRY_OFFSET_LEFT) (global.get $GEOMETRY_OFFSET_WIDTH)))) (local.get $zoom))
+            (f64.const 0.5)))))))))
+    (if (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_LEFT)) (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_TOP)))
+      (then
+        ;; A detached subtree has a scroll box only when its layout has an
+        ;; explicit viewport, as a standalone render surface does.
+        (if (i64.ne (local.get $node) (i64.const 0))
+          (then (if (i32.eqz (call $scopeConnected (i32.wrap_i64 (local.get $node))))
+            (then
+              (local.set $snapshot (call $geometryRequire (local.get $h)))
+              (if (i32.eqz (local.get $snapshot)) (then (return (f64.const 0))))
+              (if (i32.lt_s (call $geometryFind (local.get $snapshot) (i64.const 0)) (i32.const 0))
+                (then (return (f64.const 0))))))))
+        (return (f64.div (call $geometry_value (local.get $h) (local.get $node) (local.get $field)) (local.get $zoom)))))
+    (if (i32.eqz (i32.or (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_WIDTH)) (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_HEIGHT)))
+          (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_WIDTH)) (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_HEIGHT)))))
+      (then (return (call $geometry_value (local.get $h) (local.get $node) (local.get $field)))))
+    (call $geometrySnapSize
+      (call $geometryUnzoom (call $geometry_value (local.get $h) (local.get $node) (local.get $field)) (local.get $zoom))
+      (call $geometryUnzoom (call $geometry_value (local.get $h) (local.get $node)
+          (i32.add (global.get $GEOMETRY_CLIENT_LEFT) (i32.and (local.get $field) (i32.const 1))))
+        (local.get $zoom))))
+  ;; The effective zoom of element $node (computed.watpart offset 132), 1
+  ;; for the viewport (0) and for a node that is not an element.
+  (func $geometryNodeZoom (param $node i64) (result f64)
+    (local $element i32)
+    (if (i64.eqz (local.get $node)) (then (return (f64.const 1))))
+    (local.set $element (call $requireNode (local.get $node)))
+    (if (i32.eqz (local.get $element)) (then (return (f64.const 1))))
+    (if (i32.ne (i32.load (local.get $element)) (i32.const 1)) (then (return (f64.const 1))))
+    (if (i32.eqz (call $styleElementResolve (local.get $element))) (then (return (f64.const 1))))
+    (f64.load offset=132 (global.get $computedCurrent)))
+  ;; A layout length $value of a box at effective zoom $zoom in the CSS
+  ;; pixels of the box: over the zoom, truncated to 1/64 px.
+  (func $geometryUnzoom (param $value f64) (param $zoom f64) (result f64)
+    (if (f64.eq (local.get $zoom) (f64.const 1)) (then (return (local.get $value))))
+    (f64.div (f64.trunc (f64.mul (f64.div (local.get $value) (local.get $zoom)) (f64.const 64))) (f64.const 64)))
+  ;; Blink's SnapSizeToPixel: the rounded far edge less the rounded near edge.
+  (func $geometrySnapSize (param $size f64) (param $location f64) (result f64)
+    (f64.sub (f64.floor (f64.add (f64.add (local.get $location) (local.get $size)) (f64.const 0.5)))
+      (f64.floor (f64.add (local.get $location) (f64.const 0.5)))))
+  ;; The fragments of snapshot $s, in its fragment block.
+  (func $geometryFragmentBase (param $s i32) (result i32)
+    (i32.add (i32.load offset=176 (local.get $s)) (i32.const 16)))
+  (func $geometryFragment (param $s i32) (param $r i32) (param $index i32) (result i32)
+    (i32.add (call $geometryFragmentBase (local.get $s))
+      (i32.mul (i32.add (i32.load offset=592 (local.get $r)) (local.get $index)) (global.get $GEOMETRY_FRAGMENT_SIZE))))
+  ;; Half-open containment of local point ($x, $y) in a rectangle.
+  (func $geometryInside (param $x f64) (param $y f64) (param $left f64) (param $top f64) (param $width f64) (param $height f64) (result i32)
+    (i32.and (i32.and (f64.ge (local.get $x) (local.get $left)) (f64.lt (local.get $x) (f64.add (local.get $left) (local.get $width))))
+      (i32.and (f64.ge (local.get $y) (local.get $top)) (f64.lt (local.get $y) (f64.add (local.get $top) (local.get $height))))))
+  ;; Whether viewport point ($x, $y) is in record $r: in its overflow clip
+  ;; with $clip, else in its border box, which is each of its fragments for
+  ;; a box broken across columns or lines. The point moves into the
+  ;; record's space first ($geometryScrollShift, in client space).
+  (func $geometryPoint (param $s i32) (param $r i32) (param $x f64) (param $y f64) (param $clip i32) (result i32)
+    (local $det f64) (local $tx f64) (local $ty f64) (local $lx f64) (local $ly f64) (local $index i32) (local $f i32)
+    (local.set $x (f64.add (local.get $x) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 1))))
+    (local.set $y (f64.add (local.get $y) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 1))))
+    (local.set $det (f64.sub (f64.mul (f64.load offset=464 (local.get $r)) (f64.load offset=488 (local.get $r)))
+      (f64.mul (f64.load offset=472 (local.get $r)) (f64.load offset=480 (local.get $r)))))
+    (if (f64.eq (local.get $det) (f64.const 0)) (then (return (i32.const 0))))
+    (local.set $tx (f64.sub (local.get $x) (f64.load offset=496 (local.get $r))))
+    (local.set $ty (f64.sub (local.get $y) (f64.load offset=504 (local.get $r))))
+    (local.set $lx (f64.div (f64.sub (f64.mul (f64.load offset=488 (local.get $r)) (local.get $tx))
+      (f64.mul (f64.load offset=480 (local.get $r)) (local.get $ty))) (local.get $det)))
+    (local.set $ly (f64.div (f64.sub (f64.mul (f64.load offset=464 (local.get $r)) (local.get $ty))
+      (f64.mul (f64.load offset=472 (local.get $r)) (local.get $tx))) (local.get $det)))
+    (if (local.get $clip) (then (return
+      (i32.and (i32.and (f64.ge (local.get $lx) (f64.load offset=512 (local.get $r))) (f64.lt (local.get $lx) (f64.load offset=528 (local.get $r))))
+      (i32.and (f64.ge (local.get $ly) (f64.load offset=520 (local.get $r))) (f64.lt (local.get $ly) (f64.load offset=536 (local.get $r))))))))
+    (if (i32.eqz (i32.load offset=596 (local.get $r))) (then (return
+      (call $geometryInside (local.get $lx) (local.get $ly) (f64.load offset=32 (local.get $r)) (f64.load offset=40 (local.get $r))
+        (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r))))))
+    (block $done (loop $fragments
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=596 (local.get $r))))
+      (local.set $f (call $geometryFragment (local.get $s) (local.get $r) (local.get $index)))
+      (if (call $geometryInside (local.get $lx) (local.get $ly)
+          (f64.add (f64.load offset=32 (local.get $r)) (f64.load (local.get $f)))
+          (f64.add (f64.load offset=40 (local.get $r)) (f64.load offset=8 (local.get $f)))
+          (f64.load offset=16 (local.get $f)) (f64.load offset=24 (local.get $f)))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fragments)))
+    (i32.const 0))
+  ;; The client rectangles of $node: its border box's transformed bounds,
+  ;; or each fragment's for a box broken across columns or lines; none
+  ;; without a box. The count is the result; standard output holds count
+  ;; x 32 bytes of x, y, width, height f64.
+  (func (export "geometry_client_rects") (param $h i64) (param $node i64) (result i32)
+    (call $beginOperation) (call $geometry_client_rects (local.get $h) (local.get $node)))
+  (func $geometry_client_rects (param $h i64) (param $node i64) (result i32)
+    (local $s i32) (local $r i32) (local $count i32) (local $out i32)
+    (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (local.set $r (call $geometryAtNode (local.get $s) (local.get $node)))
+    (if (i32.eqz (local.get $r)) (then (return (i32.const 0))))
+    (local.set $count (call $geometryClientRectsWrite (local.get $s) (local.get $r) (i32.const 0)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.mul (local.get $count) (global.get $GEOMETRY_FRAGMENT_SIZE))))
+    (if (i32.eqz (local.get $out)) (then (return (i32.const 0))))
+    (drop (call $geometryClientRectsWrite (local.get $s) (local.get $r) (local.get $out)))
+    (call $setStringOutput (local.get $out) (i32.mul (local.get $count) (global.get $GEOMETRY_FRAGMENT_SIZE)))
+    (local.get $count))
+  ;; The client rectangles of record $r of $s, as geometry_client_rects
+  ;; gives them, written at $out (only counted with $out 0). The count is
+  ;; the result.
+  (func $geometryClientRectsWrite (param $s i32) (param $r i32) (param $out i32) (result i32)
+    (local $count i32) (local $index i32) (local $f i32) (local $rect i32) (local $dx f64) (local $dy f64)
+    (if (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 1))) (then (return (i32.const 0))))
+    (local.set $count (i32.load offset=596 (local.get $r)))
+    (if (i32.eqz (local.get $out))
+      (then (return (select (local.get $count) (i32.const 1) (local.get $count)))))
+    (local.set $dx (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 1)))
+    (local.set $dy (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 1)))
+    (if (i32.eqz (local.get $count))
+      (then
+        (memory.copy (local.get $out) (i32.add (local.get $r) (i32.const 256)) (global.get $GEOMETRY_FRAGMENT_SIZE))
+        (f64.store (local.get $out) (f64.sub (f64.load (local.get $out)) (local.get $dx)))
+        (f64.store offset=8 (local.get $out) (f64.sub (f64.load offset=8 (local.get $out)) (local.get $dy)))
+        (return (i32.const 1))))
+    (block $done (loop $fragments
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $f (call $geometryFragment (local.get $s) (local.get $r) (local.get $index)))
+      (local.set $rect (i32.add (local.get $out) (i32.mul (local.get $index) (global.get $GEOMETRY_FRAGMENT_SIZE))))
+      (call $geometryTransformedBounds (local.get $r)
+        (f64.add (f64.load offset=32 (local.get $r)) (f64.load (local.get $f)))
+        (f64.add (f64.load offset=40 (local.get $r)) (f64.load offset=8 (local.get $f)))
+        (f64.load offset=16 (local.get $f)) (f64.load offset=24 (local.get $f))
+        (local.get $rect))
+      (f64.store (local.get $rect) (f64.sub (f64.load (local.get $rect)) (local.get $dx)))
+      (f64.store offset=8 (local.get $rect) (f64.sub (f64.load offset=8 (local.get $rect)) (local.get $dy)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fragments)))
+    (local.get $count))
+  (func (export "geometry_hit_test") (param $h i64) (param $x f64) (param $y f64) (result i64)
+    (call $beginOperation) (call $geometry_hit_test (local.get $h) (local.get $x) (local.get $y)))
+  ;; The viewport record of $s, or 0 for a snapshot without one.
+  (func $geometryViewportRecord (param $s i32) (result i32)
+    (local $i i32)
+    (local.set $i (call $geometryFind (local.get $s) (i64.const 0)))
+    (if (result i32) (i32.lt_s (local.get $i) (i32.const 0))
+      (then (i32.const 0)) (else (call $geometryRecord (local.get $s) (local.get $i)))))
+  ;; Scroll space. A record holds its positions as if no scroller had
+  ;; scrolled: the client layout positions plus the effective scroll
+  ;; offsets (@608 x, @616 y; how far the engine moved the scroller's
+  ;; content) of each scroller whose scroll moves its box. Those are its
+  ;; scroll owner (@604: the record index of the innermost one + 1, 0 for
+  ;; none), the owner's owner, and on. The positions are its box and
+  ;; content box origins (@32, @40, @64, @72), the translation of its own
+  ;; affine, and what the derivation makes of them: its composed affine,
+  ;; transformed bounds @256, clip @512 and offsets. A scroll so writes the
+  ;; scroller's record (its scroll offsets) and no record that the scroll
+  ;; only moves ($geometrySuccessorBoxes). geometry_build writes these
+  ;; positions ($geometryBuildBox); a host's wire has no owners, so its
+  ;; positions are the client ones.
+  ;;
+  ;; A reader takes client positions from them less the record's scroll
+  ;; shift ($geometryScrollShift): in layout space (box values, clip) the
+  ;; sum of the owners' effective offsets; in client space (bounds, a
+  ;; point that the composed affine maps) the sum of each owner's offsets
+  ;; under the linear part of the owner's composed affine, the transform
+  ;; that its content's scroll moves under.
+  ;;
+  ;; The shift of record $r of $s on $axis (0 x, 1 y), in client space
+  ;; with $client. An owner chain longer than the records (a cycle, which
+  ;; geometry_import refuses) ends the sum.
+  (func $geometryScrollShift (param $s i32) (param $r i32) (param $axis i32) (param $client i32) (result f64)
+    (local $owner i32) (local $steps i32) (local $sum f64) (local $x f64) (local $y f64) (local $p i32)
+    (local.set $owner (i32.load offset=604 (local.get $r)))
+    (block $done (loop $chain
+      (br_if $done (i32.or (i32.eqz (local.get $owner)) (i32.gt_u (local.get $steps) (i32.load offset=56 (local.get $s)))))
+      (local.set $p (call $geometryRecord (local.get $s) (i32.sub (local.get $owner) (i32.const 1))))
+      (local.set $x (f64.load offset=608 (local.get $p)))
+      (local.set $y (f64.load offset=616 (local.get $p)))
+      (local.set $sum (f64.add (local.get $sum)
+        (if (result f64) (local.get $client)
+          (then (if (result f64) (local.get $axis)
+            (then (f64.add (f64.mul (f64.load offset=472 (local.get $p)) (local.get $x)) (f64.mul (f64.load offset=488 (local.get $p)) (local.get $y))))
+            (else (f64.add (f64.mul (f64.load offset=464 (local.get $p)) (local.get $x)) (f64.mul (f64.load offset=480 (local.get $p)) (local.get $y))))))
+          (else (select (local.get $y) (local.get $x) (local.get $axis))))))
+      (local.set $owner (i32.load offset=604 (local.get $p)))
+      (local.set $steps (i32.add (local.get $steps) (i32.const 1)))
+      (br $chain)))
+    (local.get $sum))
+  ;; The scroll shift of the content of record $r of $s on $axis, in
+  ;; layout space: its own effective scroll offset (a scroller's content
+  ;; moves with it) plus its scroll shift. The text of a text node, or of a
+  ;; text control, paints where its record's content does, and the paint
+  ;; adds each scroll after the transform it paints under, so a caret or
+  ;; glyph takes this shift ($geometryTextTranslation).
+  (func $geometryContentShift (param $s i32) (param $r i32) (param $axis i32) (result f64)
+    (f64.add (f64.load (i32.add (local.get $r) (select (i32.const 616) (i32.const 608) (local.get $axis))))
+      (call $geometryScrollShift (local.get $s) (local.get $r) (local.get $axis) (i32.const 0))))
+  ;; Whether the scroll owners of the records of $s end: no chain is longer
+  ;; than the records, and each owner is a record.
+  (func $geometryScrollOwnersValid (param $s i32) (result i32)
+    (local $i i32) (local $owner i32) (local $steps i32) (local $count i32)
+    (local.set $count (i32.load offset=56 (local.get $s)))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $owner (i32.load offset=604 (call $geometryRecord (local.get $s) (local.get $i))))
+      (local.set $steps (i32.const 0))
+      (block $ended (loop $chain
+        (br_if $ended (i32.eqz (local.get $owner)))
+        (if (i32.or (i32.gt_u (local.get $owner) (local.get $count)) (i32.ge_u (local.get $steps) (local.get $count)))
+          (then (return (i32.const 0))))
+        (local.set $owner (i32.load offset=604 (call $geometryRecord (local.get $s) (i32.sub (local.get $owner) (i32.const 1)))))
+        (local.set $steps (i32.add (local.get $steps) (i32.const 1)))
+        (br $chain)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $records)))
+    (i32.const 1))
+  ;; Adds (I - L) ($dx, $dy) to the translation of the affine at $m (six
+  ;; f64: a, b, c, d, e, f; L is (a c / b d)): the same map of a space
+  ;; moved by ($dx, $dy). The opposite shift moves it back.
+  (func $geometryAffineShift (param $m i32) (param $dx f64) (param $dy f64)
+    (f64.store offset=32 (local.get $m) (f64.add (f64.load offset=32 (local.get $m))
+      (f64.sub (f64.sub (local.get $dx) (f64.mul (f64.load (local.get $m)) (local.get $dx)))
+        (f64.mul (f64.load offset=16 (local.get $m)) (local.get $dy)))))
+    (f64.store offset=40 (local.get $m) (f64.add (f64.load offset=40 (local.get $m))
+      (f64.sub (f64.sub (local.get $dy) (f64.mul (f64.load offset=24 (local.get $m)) (local.get $dy)))
+        (f64.mul (f64.load offset=8 (local.get $m)) (local.get $dx))))))
+  ;; Whether record $r of $s takes viewport point ($x, $y): a hit-testable
+  ;; element (flag 2) without skipped contents (flag 2048) whose border box
+  ;; holds the point, inside the overflow clip of each ancestor.
+  ;; How the clips of record $r's ancestors apply to it: 0 every ancestor's,
+  ;; 1 for an absolute box only those of its containing block and the
+  ;; boxes above it, 2 the same for a fixed box (CSS Overflow 3: an
+  ;; overflow clip applies to the boxes it contains).
+  (func $geometryClipEscape (param $r i32) (result i32)
+    (local $node i32) (local $slot i32)
+    (if (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 4))) (then (return (i32.const 0))))
+    (local.set $node (call $inputFocusLive (i64.load (local.get $r))))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $slot (call $sceneStoreScalar (call $sceneStore (local.get $node)) (i32.const 0x03606e70) (i32.const 8)))
+    (if (i32.or (i32.eqz (local.get $slot)) (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 1)))
+      (then (return (i32.const 0))))
+    (if (f64.eq (f64.load offset=8 (local.get $slot)) (f64.const 2)) (then (return (i32.const 1))))
+    (if (f64.eq (f64.load offset=8 (local.get $slot)) (f64.const 3)) (then (return (i32.const 2))))
+    (i32.const 0))
+  (func $geometryTakesPoint (param $s i32) (param $r i32) (param $x f64) (param $y f64) (result i32)
+    (local $p i32) (local $escape i32) (local $applies i32)
+    ;; An element, or the ::backdrop box of an element in the top layer
+    ;; (kind 19), whose node is that element (D11).
+    (if (i32.eqz (i32.and (i32.load offset=16 (local.get $r)) (i32.const 2)))
+      (then (if (i32.or (i32.ne (i32.load offset=584 (local.get $r)) (i32.const 19))
+          (i32.ne (i32.and (i32.load offset=16 (local.get $r)) (i32.const 1025)) (i32.const 1)))
+        (then (return (i32.const 0))))))
+    (if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 2048)) (then (return (i32.const 0))))
+    ;; An inert node takes no hit (I1).
+    (if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 16384)) (then (return (i32.const 0))))
+    (if (i32.eqz (if (result i32) (call $geometrySvgHitRegions (local.get $r))
+      (then (call $geometrySvgTakesPoint (local.get $s) (local.get $r) (local.get $x) (local.get $y)))
+      (else (call $geometryPoint (local.get $s) (local.get $r) (local.get $x) (local.get $y) (i32.const 0)))))
+      (then (return (i32.const 0))))
+    (local.set $escape (call $geometryClipEscape (local.get $r)))
+    ;; The element of a top-layer entry (flag 32768) descends from the
+    ;; viewport: no clip of its DOM ancestors applies (T9).
+    (local.set $p (select (i32.const -1) (i32.load offset=8 (local.get $r))
+      (i32.and (i32.load offset=16 (local.get $r)) (i32.const 32768))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.lt_s (local.get $p) (i32.const 0)))
+      (local.set $p (call $geometryRecord (local.get $s) (local.get $p)))
+      ;; The ancestor clips the box when it is the box's containing block
+      ;; or above it; from the containing block on, the ancestor's own
+      ;; position decides.
+      (local.set $applies
+        (if (result i32) (i32.eqz (local.get $escape))
+          (then (i32.const 1))
+          (else (call $geometryOffsetContainerFor (local.get $p) (local.get $escape)))))
+      (if (local.get $applies)
+        (then
+          (if (i32.eqz (call $geometryPoint (local.get $s) (local.get $p) (local.get $x) (local.get $y) (i32.const 1)))
+            (then (return (i32.const 0))))
+          (local.set $escape (call $geometryClipEscape (local.get $p)))))
+      (local.set $p (select (i32.const -1) (i32.load offset=8 (local.get $p))
+        (i32.and (i32.load offset=16 (local.get $p)) (i32.const 32768))))
+      (br $ancestors)))
+    (i32.const 1))
+  ;; The node at viewport point ($x, $y): the topmost box that holds it.
+  ;; The hit test is clipped to the viewport: a point outside the viewport
+  ;; record's box hits nothing, as Blink's LayoutView::HitTest
+  ;; (core/layout/layout_view.cc) limits the hit test area to the frame.
+  ;; A point in the viewport that no box holds hits the root element, as
+  ;; Blink's PaintLayer::HitTest (core/paint/paint_layer.cc) falls back to
+  ;; the document element, so a press below a short page starts a pointer
+  ;; sequence on the root and its release has an active pointer. The root
+  ;; element is record 0 when it is the viewport client (flag 128 without
+  ;; 64) and hit-testable.
+  (func $geometry_hit_test (param $h i64) (param $x f64) (param $y f64) (result i64)
+    (local $s i32) (local $r i32) (local $i i32) (local $best i32) (local $viewport i32)
+    (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i64.const 0))))
+    (local.set $viewport (call $geometryViewportRecord (local.get $s)))
+    (if (i32.and (i32.ne (local.get $viewport) (i32.const 0))
+        (i32.eqz (call $geometryPoint (local.get $s) (local.get $viewport) (local.get $x) (local.get $y) (i32.const 0))))
+      (then (return (i64.const 0))))
+    (local.set $best (i32.const -1))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.load offset=56 (local.get $s))))
+      (local.set $r (call $geometryRecord (local.get $s) (local.get $i)))
+      (if (call $geometryTakesPoint (local.get $s) (local.get $r) (local.get $x) (local.get $y)) (then
+        (if (if (result i32) (i32.lt_s (local.get $best) (i32.const 0))
+              (then (i32.const 1))
+              (else (call $geometryRanksAbove (local.get $r) (call $geometryRecord (local.get $s) (local.get $best)))))
+          (then (local.set $best (local.get $i))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (if (i32.and (i32.lt_s (local.get $best) (i32.const 0)) (i32.ne (local.get $viewport) (i32.const 0))) (then
+      (local.set $r (call $geometryRecord (local.get $s) (i32.const 0)))
+      (if (i32.eq (i32.and (i32.load offset=16 (local.get $r)) (i32.const 2242)) (i32.const 130))
+        (then (local.set $best (i32.const 0))))))
+    (if (i32.lt_s (local.get $best) (i32.const 0)) (then (return (i64.const 0))))
+    (call $geometry_node (local.get $h) (call $geometryHitRecord (local.get $s) (local.get $best))))
+  ;; Whether record $r is at or above record $q in hit-test order: the
+  ;; higher top-layer rank (word 716: 0 for the document's own records,
+  ;; then each top-layer entry's ::backdrop and element in top layer
+  ;; order), then the higher inherited z-index, then the positioned layer
+  ;; (flag 65536) over in-flow boxes, the later record winning ties.
+  (func $geometryRanksAbove (param $r i32) (param $q i32) (result i32)
+    (local $layer i32)
+    (if (i32.ne (i32.load offset=716 (local.get $r)) (i32.load offset=716 (local.get $q)))
+      (then (return (i32.gt_u (i32.load offset=716 (local.get $r)) (i32.load offset=716 (local.get $q))))))
+    (if (f64.ne (f64.load offset=544 (local.get $r)) (f64.load offset=544 (local.get $q)))
+      (then (return (f64.gt (f64.load offset=544 (local.get $r)) (f64.load offset=544 (local.get $q))))))
+    (local.set $layer (i32.and (i32.load offset=16 (local.get $r)) (i32.const 65536)))
+    (i32.ge_u (local.get $layer) (i32.and (i32.load offset=16 (local.get $q)) (i32.const 65536))))
+  ;; The record whose node a hit on record $index of $s gives: the record
+  ;; itself; for a text field's field (::field-content), its control's,
+  ;; which owns the value's caret stops; for a ::backdrop box (kind 19)
+  ;; its originating element's.
+  (func $geometryHitRecord (param $s i32) (param $index i32) (result i32)
+    (local $r i32) (local $owner i32) (local $node i32)
+    (local.set $r (call $geometryRecord (local.get $s) (local.get $index)))
+    (local.set $node (call $slotLiveIndexForHandle (i64.load (local.get $r))))
+    (if (i32.and (i32.ne (local.get $node) (i32.const 0)) (i32.ge_s (i32.load offset=8 (local.get $r)) (i32.const 0)))
+      (then (if (call $sceneFieldHost (local.get $node))
+        (then (return (i32.load offset=8 (local.get $r)))))))
+    (if (i32.ne (i32.load offset=584 (local.get $r)) (i32.const 19)) (then (return (local.get $index))))
+    (if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 2)) (then (return (local.get $index))))
+    (local.set $owner (call $geometryFind (local.get $s) (i64.load offset=576 (local.get $r))))
+    (select (local.get $owner) (local.get $index) (i32.ge_s (local.get $owner) (i32.const 0))))
+  (func (export "geometry_hits_test") (param $h i64) (param $x f64) (param $y f64) (result i32)
+    (call $beginOperation) (call $geometry_hits_test (local.get $h) (local.get $x) (local.get $y)))
+  ;; The nodes at viewport point ($x, $y) for elementsFromPoint, topmost
+  ;; first: every record that takes the point, in the order
+  ;; $geometry_hit_test ranks them (highest inherited z-index, then the
+  ;; later record), then the root element. Blink's
+  ;; TreeScope::ElementsFromHitTestResult (core/dom/tree_scope.cc) appends
+  ;; the document element when the list does not end with it; here that is
+  ;; record 0 when it is the viewport client (flag 128 without 64). The hit
+  ;; test is clipped to the viewport as $geometry_hit_test is. The count is
+  ;; the result; standard output holds count x u64 node handles.
+  (func $geometry_hits_test (param $h i64) (param $x f64) (param $y f64) (result i32)
+    (local $s i32) (local $r i32) (local $i i32) (local $j i32) (local $count i32) (local $list i32)
+    (local $viewport i32) (local $out i32) (local $z f64)
+    (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (local.set $viewport (call $geometryViewportRecord (local.get $s)))
+    (if (i32.and (i32.ne (local.get $viewport) (i32.const 0))
+        (i32.eqz (call $geometryPoint (local.get $s) (local.get $viewport) (local.get $x) (local.get $y) (i32.const 0))))
+      (then (return (i32.const 0))))
+    ;; Record indices, one more for the root element.
+    (local.set $list (call $allocateTransient (i32.shl (i32.add (i32.load offset=56 (local.get $s)) (i32.const 1)) (i32.const 2))))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.load offset=56 (local.get $s))))
+      (local.set $r (call $geometryRecord (local.get $s) (local.get $i)))
+      (if (call $geometryTakesPoint (local.get $s) (local.get $r) (local.get $x) (local.get $y)) (then
+        ;; Before the first entry that this record ranks at or above.
+        (local.set $j (i32.const 0))
+        (block $placed (loop $place
+          (br_if $placed (i32.ge_u (local.get $j) (local.get $count)))
+          (br_if $placed (call $geometryRanksAbove (local.get $r) (call $geometryRecord (local.get $s)
+            (i32.load (i32.add (local.get $list) (i32.shl (local.get $j) (i32.const 2)))))))
+          (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $place)))
+        (memory.copy (i32.add (local.get $list) (i32.shl (i32.add (local.get $j) (i32.const 1)) (i32.const 2)))
+          (i32.add (local.get $list) (i32.shl (local.get $j) (i32.const 2)))
+          (i32.shl (i32.sub (local.get $count) (local.get $j)) (i32.const 2)))
+        (i32.store (i32.add (local.get $list) (i32.shl (local.get $j) (i32.const 2))) (local.get $i))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (if (i32.ne (local.get $viewport) (i32.const 0)) (then
+      (if (i32.eq (i32.and (i32.load offset=16 (call $geometryRecord (local.get $s) (i32.const 0))) (i32.const 192)) (i32.const 128)) (then
+        (if (if (result i32) (i32.eqz (local.get $count))
+              (then (i32.const 1))
+              (else (i32.ne (i32.load (i32.add (local.get $list) (i32.shl (i32.sub (local.get $count) (i32.const 1)) (i32.const 2)))) (i32.const 0))))
+          (then
+            (i32.store (i32.add (local.get $list) (i32.shl (local.get $count) (i32.const 2))) (i32.const 0))
+            (local.set $count (i32.add (local.get $count) (i32.const 1)))))))))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.shl (local.get $count) (i32.const 3))))
+    (local.set $i (i32.const 0))
+    (block $written (loop $write
+      (br_if $written (i32.ge_u (local.get $i) (local.get $count)))
+      (i64.store (i32.add (local.get $out) (i32.shl (local.get $i) (i32.const 3)))
+        (call $geometry_node (local.get $h) (call $geometryHitRecord (local.get $s) (i32.load (i32.add (local.get $list) (i32.shl (local.get $i) (i32.const 2)))))))
+      (if (global.get $errorKind) (then (return (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $write)))
+    (call $setStringOutput (local.get $out) (i32.shl (local.get $count) (i32.const 3)))
+    (local.get $count))
+  ;; The scrollbars of snapshot $s follow its record page table, 8-aligned.
+  (func $geometryScrollbarOffset (param $count i32) (result i32)
+    (i32.add (i32.const 208) (i32.and (i32.add (i32.shl (call $geometryPageCount (local.get $count)) (i32.const 2)) (i32.const 7)) (i32.const -8))))
+  (func $geometryScrollbarBase (param $s i32) (result i32)
+    (i32.add (local.get $s) (call $geometryScrollbarOffset (i32.load offset=56 (local.get $s)))))
+  (func $geometryCaretBase (param $s i32) (result i32)
+    (i32.add (call $geometryTextBlock (local.get $s)) (i32.const 16)))
+  (func $geometryRectPoint (param $r i32) (param $x f64) (param $y f64) (result i32)
+    (i32.and (i32.and (f64.ge (local.get $x) (f64.load (local.get $r)))
+      (f64.lt (local.get $x) (f64.add (f64.load (local.get $r)) (f64.load offset=16 (local.get $r)))))
+      (i32.and (f64.ge (local.get $y) (f64.load offset=8 (local.get $r)))
+      (f64.lt (local.get $y) (f64.add (f64.load offset=8 (local.get $r)) (f64.load offset=24 (local.get $r)))))))
+  (func (export "geometry_scrollbar_hit") (param $h i64) (param $x f64) (param $y f64) (result i32)
+    (call $beginOperation) (call $geometry_scrollbar_hit (local.get $h) (local.get $x) (local.get $y)))
+  (func $geometry_scrollbar_hit (param $h i64) (param $x f64) (param $y f64) (result i32)
+    (local $s i32) (local $r i32) (local $i i32) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const -1))))
+    (local.set $r (call $geometryScrollbarBase (local.get $s)))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.load offset=60 (local.get $s))))
+      (if (i32.and (call $geometryRectPoint (local.get $r) (local.get $x) (local.get $y))
+        (i32.or (i32.eqz (i32.load offset=64 (local.get $r)))
+        (call $geometryRectPoint (i32.add (local.get $r) (i32.const 32)) (local.get $x) (local.get $y)))) (then (return (local.get $i))))
+      (local.set $r (i32.add (local.get $r) (i32.const 192))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next))) (i32.const -1))
+
+  ;; The scrollbar under a point whose thumb holds it (a press on the thumb
+  ;; drags it), or -1: the thumb rectangle at 144 includes its top and left
+  ;; edges and excludes its bottom and right edges.
+  (func (export "geometry_scrollbar_thumb_hit") (param $h i64) (param $x f64) (param $y f64) (result i32)
+    (local $index i32) (local $r i32)
+    (call $beginOperation)
+    (local.set $index (call $geometry_scrollbar_hit (local.get $h) (local.get $x) (local.get $y)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $r (i32.add (call $geometryScrollbarBase (call $geometryRequire (local.get $h))) (i32.mul (local.get $index) (i32.const 192))))
+    (if (result i32) (i32.and
+          (i32.and (f64.ge (local.get $x) (f64.load offset=144 (local.get $r)))
+            (f64.lt (local.get $x) (f64.add (f64.load offset=144 (local.get $r)) (f64.load offset=160 (local.get $r)))))
+          (i32.and (f64.ge (local.get $y) (f64.load offset=152 (local.get $r)))
+            (f64.lt (local.get $y) (f64.add (f64.load offset=152 (local.get $r)) (f64.load offset=168 (local.get $r))))))
+      (then (local.get $index))
+      (else (i32.const -1))))
+
+  (func (export "geometry_caret") (param $h i64) (param $target i64) (param $x f64) (param $y f64) (param $mode i32) (result i32)
+    (call $beginOperation) (call $geometry_caret (local.get $h) (local.get $target) (local.get $x) (local.get $y) (local.get $mode)))
+  ;; The caret stop nearest a point: the least vertical distance to the
+  ;; stop's line box, then the least horizontal distance, and the first stop
+  ;; in wire order on a tie. Mode 0 answers from `target`'s own stops (a
+  ;; text control's value). Modes 1 and 2 answer from selectable text stops,
+  ;; inside `target` when it is nonzero, and mode 1 only from stops whose
+  ;; line box holds the point.
+  ;;
+  ;; Eligibility needs the style of every ancestor, and a pointer query
+  ;; scans every stop of the document, so it is decided only for a stop that
+  ;; would become the answer. It depends only on the stop's node and record,
+  ;; and a text node's stops are contiguous, so the last decision is kept
+  ;; for the stops after it with the same node and record.
+  (func $geometry_caret (param $h i64) (param $target i64) (param $x f64) (param $y f64) (param $mode i32) (result i32)
+    (local $s i32) (local $r i32) (local $i i32) (local $best i32)
+    (local $dx f64) (local $dy f64) (local $bx f64) (local $by f64)
+    (local $node i64) (local $record i32)
+    (local $eligible i32) (local $decidedNode i64) (local $decidedRecord i32)
+    (local $under i32) (local $underRecord i32)
+    (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const -1))))
+    (local.set $best (i32.const -1)) (local.set $bx (f64.const inf)) (local.set $by (f64.const inf))
+    (local.set $eligible (i32.const -1))
+    (local.set $underRecord (i32.const -2))
+    (local.set $r (call $geometryCaretBase (local.get $s)))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.load offset=64 (local.get $s))))
+      (block $skip
+        ;; A mode 1 query answers only from stops inside $target, so a stop
+        ;; of a record outside it is passed before its coordinates; the
+        ;; stops of one record are consecutive.
+        (if (i32.and (i32.eq (local.get $mode) (i32.const 1)) (i64.ne (local.get $target) (i64.const 0)))
+          (then
+            (if (i32.ne (i32.load offset=40 (local.get $r)) (local.get $underRecord))
+              (then
+                (local.set $underRecord (i32.load offset=40 (local.get $r)))
+                (local.set $under (call $geometryRecordInside (local.get $s) (local.get $underRecord) (local.get $target)))))
+            (br_if $skip (i32.eqz (local.get $under)))))
+        ;; Vertical distance to this stop's own line box, zero when the point
+        ;; is on it. Mode 0 scores with the true distance, so a control point
+        ;; above the first line or below the last resolves against that line
+        ;; and then by x: Chrome's clamp for a press, and for a drag carried
+        ;; past the value's ends or out of the control entirely.
+        (local.set $dy (f64.max (f64.const 0) (f64.max (f64.sub (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 2)) (local.get $y))
+          (f64.sub (local.get $y) (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 3))))))
+        (br_if $skip (i32.and (i32.eq (local.get $mode) (i32.const 1)) (f64.gt (local.get $dy) (f64.const 0))))
+        (local.set $dx (f64.abs (f64.sub (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 1)) (local.get $x))))
+        (br_if $skip (i32.eqz (i32.or (f64.lt (local.get $dy) (local.get $by))
+          (i32.and (f64.eq (local.get $dy) (local.get $by)) (f64.lt (local.get $dx) (local.get $bx))))))
+        (local.set $node (i64.load (local.get $r)))
+        (local.set $record (i32.load offset=40 (local.get $r)))
+        (if (i32.or (i32.lt_s (local.get $eligible) (i32.const 0))
+            (i32.or (i64.ne (local.get $node) (local.get $decidedNode)) (i32.ne (local.get $record) (local.get $decidedRecord)))) (then
+          (local.set $eligible (call $geometryCaretStopEligible (local.get $s) (local.get $node) (local.get $record) (local.get $target) (local.get $mode)))
+          (if (i32.lt_s (local.get $eligible) (i32.const 0)) (then (return (i32.const -1))))
+          (local.set $decidedNode (local.get $node)) (local.set $decidedRecord (local.get $record))))
+        (br_if $skip (i32.eqz (local.get $eligible)))
+        (local.set $best (local.get $i)) (local.set $bx (local.get $dx)) (local.set $by (local.get $dy)))
+      (local.set $r (i32.add (local.get $r) (i32.const 64))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (local.get $best))
+  ;; 1 when a stop of `node` at geometry record `record` can answer
+  ;; $geometry_caret, 0 when it cannot, -1 with the error set when the node
+  ;; is gone.
+  (func $geometryCaretStopEligible (param $s i32) (param $node i64) (param $record i32) (param $target i64) (param $mode i32) (result i32)
+    (local $p i32)
+    (if (local.get $mode) (then
+      (local.set $p (call $requireNode (local.get $node)))
+      (if (i32.eqz (local.get $p)) (then (return (i32.const -1))))
+      (if (i32.ne (i32.load (local.get $p)) (i32.const 3)) (then (return (i32.const 0))))
+      (if (i32.eqz (call $inputTextSelectionAllowed (local.get $node))) (then (return (i32.const 0))))))
+    (if (i64.eqz (local.get $target)) (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $mode)) (then (return (i64.eq (local.get $node) (local.get $target)))))
+    (call $geometryRecordInside (local.get $s) (local.get $record) (local.get $target)))
+  ;; Whether record $record of $s (or -1) or one of its ancestor records
+  ;; is node $target's.
+  (func $geometryRecordInside (param $s i32) (param $record i32) (param $target i64) (result i32)
+    (local $p i32)
+    (local.set $p (local.get $record))
+    (block $outside (loop $ancestors
+      (br_if $outside (i32.lt_s (local.get $p) (i32.const 0)))
+      (local.set $p (call $geometryRecord (local.get $s) (local.get $p)))
+      (if (i64.eq (i64.load (local.get $p)) (local.get $target)) (then (return (i32.const 1))))
+      (local.set $p (i32.load offset=8 (local.get $p))) (br $ancestors)))
+    (i32.const 0))
+  (func $geometryCaretAt (param $h i64) (param $i i32) (result i32)
+    (local $s i32) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $i) (i32.load offset=64 (local.get $s))) (then (call $geometryError) (return (i32.const 0))))
+    (i32.add (call $geometryCaretBase (local.get $s)) (i32.mul (local.get $i) (i32.const 64))))
+  (func (export "geometry_caret_node") (param $h i64) (param $i i32) (result i64)
+    (call $beginOperation) (call $geometry_caret_node (local.get $h) (local.get $i)))
+  (func $geometry_caret_node (param $h i64) (param $i i32) (result i64)
+    (local $r i32) (local.set $r (call $geometryCaretAt (local.get $h) (local.get $i)))
+    (if (i32.eqz (local.get $r)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $requireNode (i64.load (local.get $r)))) (then (return (i64.const 0)))) (i64.load (local.get $r)))
+  (func (export "geometry_caret_value") (param $h i64) (param $i i32) (param $field i32) (result f64)
+    (call $beginOperation) (call $geometry_caret_value (local.get $h) (local.get $i) (local.get $field)))
+  (func $geometry_caret_value (param $h i64) (param $i i32) (param $field i32) (result f64)
+    (local $r i32) (local.set $r (call $geometryCaretAt (local.get $h) (local.get $i)))
+    (if (i32.eqz (local.get $r)) (then (return (f64.const 0))))
+    (if (i32.ge_u (local.get $field) (i32.const 4)) (then (call $geometryError) (return (f64.const 0))))
+    (call $geometryCaretCoordinate (call $geometryRequire (local.get $h)) (local.get $r) (local.get $field)))
+  ;; Field 0 is the caret's UTF-16 offset; 1, 2, 3 its x, top and bottom
+  ;; with its translation and its record's scroll ($geometryTextTranslation).
+  (func $geometryCaretCoordinate (param $s i32) (param $r i32) (param $field i32) (result f64)
+    (if (i32.eqz (local.get $field)) (then (return (f64.load offset=8 (local.get $r)))))
+    (f64.add (f64.load (i32.add (i32.add (local.get $r) (i32.const 8)) (i32.mul (local.get $field) (i32.const 8))))
+      (call $geometryTextTranslation (local.get $s) (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r))
+        (i32.load offset=40 (local.get $r)) (i32.ne (local.get $field) (i32.const 1)))))
+  (func $geometry_live_begin (export "geometry_live_begin") (param $owner i64) (result i64)
+    (local $doc i32) (local $h i64) (local $r i32) (call $beginOperation)
+    (local.set $doc (call $requireDocument (local.get $owner)))
+    (if (i32.eqz (local.get $doc)) (then (return (i64.const 0))))
+    (local.set $h (call $continuationCreate (i32.const 13) (local.get $owner) (i32.const 8)))
+    (if (i64.eqz (local.get $h)) (then (return (i64.const 0))))
+    (local.set $r (call $continuationRequire (local.get $h) (i32.const 13)))
+    (i32.store offset=40 (local.get $r) (i32.load offset=188 (local.get $doc))) (local.get $h))
+  (func $geometry_live_token (export "geometry_live_token") (param $h i64) (result i64)
+    (local $r i32) (call $beginOperation) (local.set $r (call $continuationRequire (local.get $h) (i32.const 13)))
+    (if (i32.eqz (local.get $r)) (then (return (i64.const 0))))
+    (if (i32.load offset=44 (local.get $r)) (then (call $geometryError) (return (i64.const 0))))
+    (call $continuationClaim (local.get $r)))
+  (func $geometry_live_ack (export "geometry_live_ack") (param $h i64) (param $token i64) (param $snapshot i64) (result i32)
+    (local $r i32) (local $s i32) (local $doc i32) (call $beginOperation)
+    (local.set $r (call $continuationRequire (local.get $h) (i32.const 13)))
+    (if (i32.eqz (local.get $r)) (then (return (i32.const 0))))
+    (local.set $s (call $geometryRequire (local.get $snapshot)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (local.set $doc (call $requireDocument (i64.load offset=16 (local.get $r))))
+    (if (i32.eqz (local.get $doc)) (then (return (i32.const 0))))
+    (if (i32.or (i64.ne (i64.load offset=16 (local.get $r)) (i64.load offset=16 (local.get $s)))
+      (i32.or (i32.load offset=68 (local.get $s))
+      (i64.ne (i64.load offset=72 (local.get $s)) (i64.extend_i32_u (i32.load offset=188 (local.get $doc))))))
+      (then (call $geometryError) (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $r) (local.get $token))) (then (return (i32.const 0))))
+    (i32.store offset=44 (local.get $r) (i32.const 1)) (i32.const 1))
+  (func $geometry_live_abort (export "geometry_live_abort") (param $h i64) (result i32)
+    (local $r i32) (call $beginOperation) (local.set $r (call $continuationRequire (local.get $h) (i32.const 13)))
+    (if (i32.eqz (local.get $r)) (then (return (i32.const 0)))) (call $continuationRelease (local.get $r)) (i32.const 1))
+
+
+  ;; Owner decoder only: the bytes of record $i in client space, a
+  ;; transient copy valid until the next operation, without the scroll
+  ;; owner, effective scroll offsets and owner row (@604 to @627, zero as
+  ;; in a host's wire). A record whose owners scrolled ($geometryScrollShift) moves
+  ;; back: its box and content box origins and clip by the layout shift L,
+  ;; its bounds origin by the client shift C, its own affine F as the same
+  ;; map of a space moved by -L, and its composed affine M to
+  ;; M(p + L) - C.
+  (func $geometry_record_export (export "geometry_record_export") (param $h i64) (param $i i32) (result i32)
+    (local $s i32) (local $r i32) (local $out i32) (local $dx f64) (local $dy f64) (local $cx f64) (local $cy f64)
+    (call $beginOperation) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $i) (i32.load offset=56 (local.get $s))) (then (call $geometryError) (return (i32.const 0))))
+    (local.set $r (call $geometryRecord (local.get $s) (local.get $i)))
+    (local.set $dx (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 0)))
+    (local.set $dy (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 0)))
+    (local.set $cx (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 1)))
+    (local.set $cy (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 1)))
+    (local.set $out (call $allocateTransient (i32.const 768)))
+    (if (i32.eqz (local.get $out)) (then (return (i32.const 0))))
+    (memory.copy (local.get $out) (local.get $r) (i32.const 768))
+    (memory.fill (i32.add (local.get $out) (i32.const 604)) (i32.const 0) (i32.const 24))
+    (if (i32.eqz (i32.load offset=604 (local.get $r)))
+      (then (call $setStringOutput (local.get $out) (i32.const 768)) (return (i32.const 1))))
+    (f64.store offset=32 (local.get $out) (f64.sub (f64.load offset=32 (local.get $out)) (local.get $dx)))
+    (f64.store offset=40 (local.get $out) (f64.sub (f64.load offset=40 (local.get $out)) (local.get $dy)))
+    (f64.store offset=64 (local.get $out) (f64.sub (f64.load offset=64 (local.get $out)) (local.get $dx)))
+    (f64.store offset=72 (local.get $out) (f64.sub (f64.load offset=72 (local.get $out)) (local.get $dy)))
+    (f64.store offset=256 (local.get $out) (f64.sub (f64.load offset=256 (local.get $out)) (local.get $cx)))
+    (f64.store offset=264 (local.get $out) (f64.sub (f64.load offset=264 (local.get $out)) (local.get $cy)))
+    (f64.store offset=512 (local.get $out) (f64.sub (f64.load offset=512 (local.get $out)) (local.get $dx)))
+    (f64.store offset=520 (local.get $out) (f64.sub (f64.load offset=520 (local.get $out)) (local.get $dy)))
+    (f64.store offset=528 (local.get $out) (f64.sub (f64.load offset=528 (local.get $out)) (local.get $dx)))
+    (f64.store offset=536 (local.get $out) (f64.sub (f64.load offset=536 (local.get $out)) (local.get $dy)))
+    (call $geometryAffineShift (i32.add (local.get $out) (i32.const 416)) (f64.neg (local.get $dx)) (f64.neg (local.get $dy)))
+    (f64.store offset=496 (local.get $out) (f64.sub (f64.add (f64.load offset=496 (local.get $out))
+      (f64.add (f64.mul (f64.load offset=464 (local.get $out)) (local.get $dx)) (f64.mul (f64.load offset=480 (local.get $out)) (local.get $dy))))
+      (local.get $cx)))
+    (f64.store offset=504 (local.get $out) (f64.sub (f64.add (f64.load offset=504 (local.get $out))
+      (f64.add (f64.mul (f64.load offset=472 (local.get $out)) (local.get $dx)) (f64.mul (f64.load offset=488 (local.get $out)) (local.get $dy))))
+      (local.get $cy)))
+    (call $setStringOutput (local.get $out) (i32.const 768))
+    (i32.const 1))
+
+  (func $geometryRequireLive (param $h i64) (param $owner i64) (result i32)
+    (local $s i32) (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (if (i32.or (i32.load offset=68 (local.get $s)) (i64.ne (i64.load offset=16 (local.get $s)) (local.get $owner)))
+      (then (call $geometryError) (return (i32.const 0))))
+    (local.get $s))
+  (func (export "geometry_revision") (param $h i64) (param $field i32) (result i64)
+    (call $beginOperation) (call $geometry_revision (local.get $h) (local.get $field)))
+  (func $geometry_revision (param $h i64) (param $field i32) (result i64)
+    (local $s i32) (local.set $s (call $continuationRequire (local.get $h) (i32.const 12)))
+    (if (i32.eqz (local.get $s)) (then (return (i64.const 0))))
+    (if (i32.ge_u (local.get $field) (i32.const 6)) (then (call $geometryError) (return (i64.const 0))))
+    (i64.load (i32.add (local.get $s) (i32.add (i32.const 72) (i32.mul (local.get $field) (i32.const 8))))))
+
+  ;; The layout reads of an element (CSSOM View), which each host's DOM and
+  ;; the dom capability's pages read from a geometry snapshot of the
+  ;; document laid out in its viewport, presented or not: every decision of
+  ;; the read is here, and a host only supplies the snapshot.
+
+  ;; Whether element $node has a box: its rendered state has one and the
+  ;; snapshot $h has its record.
+  (func $geometryElementHasBox (param $h i64) (param $node i64) (result i32)
+    (local $s i32)
+    (if (i32.and (call $elementRenderedState (i32.wrap_i64 (local.get $node))) (global.get $RENDERED_STATE_NO_BOX))
+      (then (return (i32.const 0))))
+    (local.set $s (call $geometryRequire (local.get $h)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (i32.ge_s (call $geometryFind (local.get $s) (local.get $node)) (i32.const 0)))
+
+  ;; Named child $part (DOCUMENT_CHILD_*) of the document of node $node,
+  ;; as a slot index, or 0 for a node without a document.
+  (func $geometryDocumentPart (param $node i32) (param $part i32) (result i32)
+    (if (i32.eqz (i32.load offset=12 (local.get $node))) (then (return (i32.const 0))))
+    (call $documentChildPart (call $slotNode (i32.load offset=12 (local.get $node))) (local.get $part)))
+
+  ;; CSSOM View read $field (GEOMETRY_OFFSET_*, GEOMETRY_CLIENT_*,
+  ;; GEOMETRY_SCROLL_*) of element $node in snapshot $h, as Chrome's Element
+  ;; getters answer it. $owner is the scroll owner of the surface that
+  ;; presents the document (0 for none), whose current scroll positions
+  ;; ($scrollCurrentValue, at the $width x $height viewport) a scroll
+  ;; position read takes when they are current. The offset reads give 0
+  ;; for an element without a box, and offsetTop and offsetLeft 0 for the
+  ;; body. The element whose scroll position is the viewport's
+  ;; (scroll_element_source) reads the viewport's client size, scroll size
+  ;; (at least its client size) and scroll position; one whose scroll
+  ;; source is none reads 0 as its scroll position. The root element of a
+  ;; quirks-mode document reads its padding box as its client size. Other
+  ;; reads are geometry_css_value's.
+  (func (export "geometry_element_read") (param $h i64) (param $node i64) (param $field i32) (param $owner i64)
+    (param $width f64) (param $height f64) (result f64)
+    (local $element i32) (local $source i32) (local $target i64) (local $value f64) (local $document i32)
+    (call $beginOperation)
+    (local.set $element (call $requireNode (local.get $node)))
+    (if (i32.eqz (local.get $element)) (then (return (f64.const 0))))
+    (if (i32.or (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_WIDTH)) (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_HEIGHT)))
+          (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_LEFT)) (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_TOP))))
+      (then
+        (if (i32.eqz (call $geometryElementHasBox (local.get $h) (local.get $node))) (then (return (f64.const 0))))
+        (if (i32.and
+              (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_LEFT)) (i32.eq (local.get $field) (global.get $GEOMETRY_OFFSET_TOP)))
+              (i32.eq (i32.wrap_i64 (local.get $node)) (call $geometryDocumentPart (local.get $element) (global.get $DOCUMENT_CHILD_BODY))))
+          (then (return (f64.const 0))))
+        (return (call $geometry_css_value (local.get $h) (local.get $node) (local.get $field)))))
+    (local.set $source (call $scroll_element_source (local.get $node)))
+    (local.set $target (select (i64.const 0) (local.get $node) (i32.eq (local.get $source) (global.get $SCROLL_SOURCE_VIEWPORT))))
+    (if (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_LEFT)) (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_TOP)))
+      (then
+        (if (i32.eq (local.get $source) (global.get $SCROLL_SOURCE_NONE)) (then (return (f64.const 0))))
+        (if (i64.ne (local.get $owner) (i64.const 0))
+          (then
+            (local.set $value (call $scrollCurrentValue (local.get $owner) (local.get $target)
+              (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_TOP)) (local.get $width) (local.get $height)))
+            (if (f64.eq (local.get $value) (local.get $value)) (then (return (local.get $value))))))
+        (return (call $geometry_css_value (local.get $h) (local.get $target) (local.get $field)))))
+    (if (i32.eq (local.get $source) (global.get $SCROLL_SOURCE_VIEWPORT))
+      (then
+        (if (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_WIDTH)) (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_HEIGHT)))
+          (then (return (call $geometry_css_value (local.get $h) (i64.const 0) (local.get $field)))))
+        (if (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_WIDTH)) (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_HEIGHT)))
+          (then (return (f64.max (call $geometry_css_value (local.get $h) (i64.const 0) (local.get $field))
+            (call $geometry_css_value (local.get $h) (i64.const 0)
+              (select (global.get $GEOMETRY_CLIENT_WIDTH) (global.get $GEOMETRY_CLIENT_HEIGHT)
+                (i32.eq (local.get $field) (global.get $GEOMETRY_SCROLL_WIDTH))))))))))
+    (if (i32.and (i32.or (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_WIDTH)) (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_HEIGHT)))
+          (i32.eq (i32.wrap_i64 (local.get $node)) (call $geometryDocumentPart (local.get $element) (global.get $DOCUMENT_CHILD_ELEMENT))))
+      (then
+        (local.set $document (call $slotNode (i32.load offset=12 (local.get $element))))
+        (if (i32.eq (i32.load offset=116 (local.get $document)) (global.get $DOCUMENT_MODE_QUIRKS))
+          (then
+            ;; The padding box: the border box less clientLeft or clientTop
+            ;; and the right or bottom border.
+            (if (i32.eq (local.get $field) (global.get $GEOMETRY_CLIENT_WIDTH))
+              (then (return (f64.sub (f64.sub
+                (call $geometry_value (local.get $h) (local.get $node) (global.get $GEOMETRY_OFFSET_WIDTH))
+                (call $geometry_value (local.get $h) (local.get $node) (global.get $GEOMETRY_CLIENT_LEFT)))
+                (call $geometry_value (local.get $h) (local.get $node) (global.get $GEOMETRY_BORDER_RIGHT))))))
+            (return (f64.sub (f64.sub
+              (call $geometry_value (local.get $h) (local.get $node) (global.get $GEOMETRY_OFFSET_HEIGHT))
+              (call $geometry_value (local.get $h) (local.get $node) (global.get $GEOMETRY_CLIENT_TOP)))
+              (call $geometry_value (local.get $h) (local.get $node) (global.get $GEOMETRY_BORDER_BOTTOM))))))))
+    (call $geometry_css_value (local.get $h) (local.get $node) (local.get $field)))
+
+  ;; CSSOM View offsetParent of element $node in snapshot $h, as Chrome's
+  ;; LayoutObject::OffsetParent: 0 for the root and body elements, an
+  ;; element that is not connected or has no box, and a fixed box that no
+  ;; box contains; else its offset container (geometry_offset_parent), and
+  ;; the body when that is the root or the viewport.
+  (func (export "geometry_element_offset_parent") (param $h i64) (param $node i64) (result i64)
+    (local $element i32) (local $index i32) (local $root i32) (local $body i32) (local $container i64)
+    (local $s i32) (local $record i32)
+    (call $beginOperation)
+    (local.set $element (call $requireNode (local.get $node)))
+    (if (i32.eqz (local.get $element)) (then (return (i64.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $node)))
+    (local.set $root (call $geometryDocumentPart (local.get $element) (global.get $DOCUMENT_CHILD_ELEMENT)))
+    (local.set $body (call $geometryDocumentPart (local.get $element) (global.get $DOCUMENT_CHILD_BODY)))
+    (if (i32.or (i32.eq (local.get $index) (local.get $root)) (i32.eq (local.get $index) (local.get $body)))
+      (then (return (i64.const 0))))
+    (if (i32.eqz (call $scopeConnected (local.get $index))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $geometryElementHasBox (local.get $h) (local.get $node))) (then (return (i64.const 0))))
+    (local.set $s (call $geometryRequire (local.get $h)))
+    (local.set $record (call $geometryRecord (local.get $s) (call $geometryFind (local.get $s) (local.get $node))))
+    (if (i32.eq (call $geometryOffsetKind (local.get $record)) (i32.const 2))
+      (then
+        (local.set $container (call $geometry_offset_parent (local.get $h) (local.get $node)))
+        (if (i64.eqz (local.get $container)) (then (return (i64.const 0))))
+        (return (local.get $container))))
+    (local.set $container (call $geometry_offset_parent (local.get $h) (local.get $node)))
+    (if (i32.and (i64.ne (local.get $container) (i64.const 0))
+          (i32.ne (i32.wrap_i64 (local.get $container)) (local.get $root)))
+      (then (return (local.get $container))))
+    (if (i32.eqz (local.get $body)) (then (return (i64.const 0))))
+    (call $handleForIndex (local.get $body)))
+
+  ;; CSSOM View elementFromPoint at viewport point ($x, $y) of snapshot $h:
+  ;; the topmost element ($geometry_hit_test), retargeted to the document
+  ;; tree, or 0.
+  (func (export "geometry_element_at_point") (param $h i64) (param $x f64) (param $y f64) (result i64)
+    (local $hit i64)
+    (call $beginOperation)
+    (local.set $hit (call $geometry_hit_test (local.get $h) (local.get $x) (local.get $y)))
+    (if (i64.eqz (local.get $hit)) (then (return (i64.const 0))))
+    (call $nodeRetargetToDocument (local.get $hit)))
+
+  ;; CSSOM View elementsFromPoint at viewport point ($x, $y) of snapshot
+  ;; $h: the nodes of $geometry_hits_test, topmost first, each retargeted
+  ;; to the document tree once. The count is the result; standard output
+  ;; holds count x u64 node handles.
+  (func (export "geometry_elements_at_point") (param $h i64) (param $x f64) (param $y f64) (result i32)
+    (local $count i32) (local $base i32) (local $index i32) (local $kept i32) (local $other i32)
+    (local $node i64) (local $duplicate i32)
+    (call $beginOperation)
+    (local.set $count (call $geometry_hits_test (local.get $h) (local.get $x) (local.get $y)))
+    (local.set $base (global.get $outputPointer))
+    (block $done (loop $nodes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $node (call $nodeRetargetToDocument
+        (i64.load (i32.add (local.get $base) (i32.shl (local.get $index) (i32.const 3))))))
+      (local.set $duplicate (i32.const 0))
+      (local.set $other (i32.const 0))
+      (block $searched (loop $search
+        (br_if $searched (i32.ge_u (local.get $other) (local.get $kept)))
+        (if (i64.eq (i64.load (i32.add (local.get $base) (i32.shl (local.get $other) (i32.const 3)))) (local.get $node))
+          (then (local.set $duplicate (i32.const 1)) (br $searched)))
+        (local.set $other (i32.add (local.get $other) (i32.const 1)))
+        (br $search)))
+      (if (i32.eqz (local.get $duplicate))
+        (then
+          (i64.store (i32.add (local.get $base) (i32.shl (local.get $kept) (i32.const 3))) (local.get $node))
+          (local.set $kept (i32.add (local.get $kept) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $nodes)))
+    (global.set $outputPointer (local.get $base))
+    (global.set $outputLength (i32.shl (local.get $kept) (i32.const 3)))
+    (local.get $kept))

@@ -1,0 +1,735 @@
+  ;; The markup of the oracle page of a scene (binding: sceneHtmlPrepared in
+  ;; src/scene-renderer.js): an element per scene node, SVG nodes as SVG
+  ;; elements with presentation attributes, and SVG gradient paint as
+  ;; userSpaceOnUse gradients in the <defs> of the shape's own <svg> root.
+  ;; The binding passes the scene id, the nodes, the data URI of each image
+  ;; node and the sine and cosine of each node's linear gradient angles (the
+  ;; host's Math.sin and Math.cos). Gradient ids number in document order.
+  ;; Pieces are the scene-css.watpart table.
+
+  (global $htmlNodes (mut i32) (i32.const 0))
+  (global $htmlUris (mut i32) (i32.const 0))
+  (global $htmlTrig (mut i32) (i32.const 0))
+  (global $htmlId (mut i32) (i32.const 0))
+  (global $htmlGradientCount (mut i32) (i32.const 0))
+  ;; The <defs> text of the open SVG roots: one growable buffer, each root
+  ;; owning the bytes from its start offset.
+  (global $htmlDefs (mut i32) (i32.const 0))
+  (global $htmlDefsLength (mut i32) (i32.const 0))
+  (global $htmlDefsCapacity (mut i32) (i32.const 0))
+
+  (func $htmlNode (param $index i32) (result i32) (call $sceneElement (global.get $htmlNodes) (local.get $index)))
+  (func $htmlField (param $node i32) (param $key i32) (result i32) (call $sceneMember (local.get $node) (local.get $key)))
+  (func $htmlDisplayIs (param $node i32) (param $piece i32) (result i32)
+    (call $sceneIs (call $htmlField (local.get $node) (i32.const 368)) (local.get $piece)))
+
+  ;; "s{id}-n{index}", the class and id of node $index.
+  (func $htmlName (param $index i32)
+    (call $sceneValue (global.get $htmlId))
+    (call $scenePut (i32.const 262))
+    (call $sceneNumberText (f64.convert_i32_u (local.get $index))))
+
+  ;; `${v ?? 0}` and the number of v ?? 0.
+  (func $htmlValueOrZero (param $entry i32) (call $sceneValueOrNumber (local.get $entry) (f64.const 0)))
+  (func $htmlNumberOrZero (param $entry i32) (result f64)
+    (if (result f64) (call $sceneNullish (local.get $entry)) (then (f64.const 0)) (else (call $sceneNumber (local.get $entry)))))
+
+  ;; Text, HTML-escaped (&, < and >): a node's `text ?? ""`.
+  (func $htmlText (param $entry i32)
+    (if (call $sceneNullish (local.get $entry)) (then (return)))
+    (if (i32.eq (call $hostValueTag (local.get $entry)) (i32.const 3))
+      (then (call $textAppendEscaped (call $hostValueText (local.get $entry)) (call $hostValueTextLength (local.get $entry))))
+      (else (call $sceneValue (local.get $entry)))))
+
+  ;; An array joined by piece $separator (null and undefined as empty).
+  (func $htmlJoin (param $list i32) (param $separator i32)
+    (local $count i32) (local $index i32) (local $element i32)
+    (if (i32.ne (call $hostValueTag (local.get $list)) (i32.const 6)) (then (call $sceneValue (local.get $list)) (return)))
+    (local.set $count (call $sceneLength (local.get $list)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (local.get $index) (then (call $scenePut (local.get $separator))))
+      (local.set $element (call $sceneElement (local.get $list) (local.get $index)))
+      (if (i32.eqz (call $sceneNullish (local.get $element))) (then (call $sceneValue (local.get $element))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; Moves the text from $start to the end of the text buffer into a copy,
+  ;; truncates the buffer to $start, and returns the copy (length in
+  ;; $htmlCutLength).
+  (global $htmlCutLength (mut i32) (i32.const 0))
+  (func $htmlCut (param $start i32) (result i32)
+    (local $copy i32)
+    (global.set $htmlCutLength (i32.sub (global.get $textLength) (local.get $start)))
+    (local.set $copy (call $allocateTransient (i32.add (global.get $htmlCutLength) (i32.const 1))))
+    (memory.copy (local.get $copy) (i32.add (global.get $textBuffer) (local.get $start)) (global.get $htmlCutLength))
+    (global.set $textLength (local.get $start))
+    (local.get $copy))
+
+  ;; Appends the text from $start to the end of the text buffer to the
+  ;; <defs> buffer and truncates the text buffer to $start.
+  (func $htmlMoveToDefs (param $start i32)
+    (local $length i32) (local $grown i32)
+    (local.set $length (i32.sub (global.get $textLength) (local.get $start)))
+    (if (i32.gt_u (i32.add (global.get $htmlDefsLength) (local.get $length)) (global.get $htmlDefsCapacity))
+      (then
+        (global.set $htmlDefsCapacity (i32.shl (i32.add (i32.add (global.get $htmlDefsLength) (local.get $length)) (i32.const 256)) (i32.const 1)))
+        (local.set $grown (call $allocateTransient (global.get $htmlDefsCapacity)))
+        (memory.copy (local.get $grown) (global.get $htmlDefs) (global.get $htmlDefsLength))
+        (global.set $htmlDefs (local.get $grown))))
+    (memory.copy (i32.add (global.get $htmlDefs) (global.get $htmlDefsLength)) (i32.add (global.get $textBuffer) (local.get $start)) (local.get $length))
+    (global.set $htmlDefsLength (i32.add (global.get $htmlDefsLength) (local.get $length)))
+    (global.set $textLength (local.get $start)))
+
+  ;; parseFloat: the longest decimal prefix after leading white space, or NaN.
+  (func $htmlParseFloat (param $text i32) (param $length i32) (result f64)
+    (local $start i32) (local $end i32) (local $byte i32) (local $digits i32) (local $mark i32)
+    (block $skipped (loop $space
+      (br_if $skipped (i32.ge_u (local.get $start) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $start))))
+      (br_if $skipped (i32.eqz (i32.or (i32.eq (local.get $byte) (i32.const 0x20)) (i32.and (i32.ge_u (local.get $byte) (i32.const 9)) (i32.le_u (local.get $byte) (i32.const 13))))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $space)))
+    (local.set $end (local.get $start))
+    (if (i32.lt_u (local.get $end) (local.get $length))
+      (then
+        (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $end))))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 0x2b)) (i32.eq (local.get $byte) (i32.const 0x2d)))
+          (then (local.set $end (i32.add (local.get $end) (i32.const 1)))))))
+    (local.set $end (call $htmlDigits (local.get $text) (local.get $end) (local.get $length)))
+    (local.set $digits (i32.ne (local.get $end) (local.get $start)))
+    (if (if (result i32) (i32.lt_u (local.get $end) (local.get $length))
+          (then (i32.eq (i32.load8_u (i32.add (local.get $text) (local.get $end))) (i32.const 0x2e)))
+          (else (i32.const 0)))
+      (then
+        (local.set $mark (call $htmlDigits (local.get $text) (i32.add (local.get $end) (i32.const 1)) (local.get $length)))
+        (if (i32.or (i32.gt_u (local.get $mark) (i32.add (local.get $end) (i32.const 1))) (call $htmlHasDigit (local.get $text) (local.get $start) (local.get $end)))
+          (then (local.set $end (local.get $mark))))))
+    (if (i32.eqz (call $htmlHasDigit (local.get $text) (local.get $start) (local.get $end))) (then (return (f64.const nan))))
+    ;; An exponent counts only with digits after it.
+    (if (i32.lt_u (local.get $end) (local.get $length))
+      (then
+        (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $end))))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 0x65)) (i32.eq (local.get $byte) (i32.const 0x45)))
+          (then
+            (local.set $mark (i32.add (local.get $end) (i32.const 1)))
+            (if (i32.lt_u (local.get $mark) (local.get $length))
+              (then
+                (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $mark))))
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 0x2b)) (i32.eq (local.get $byte) (i32.const 0x2d)))
+                  (then (local.set $mark (i32.add (local.get $mark) (i32.const 1)))))))
+            (if (i32.gt_u (call $htmlDigits (local.get $text) (local.get $mark) (local.get $length)) (local.get $mark))
+              (then (local.set $end (call $htmlDigits (local.get $text) (local.get $mark) (local.get $length)))))))))
+    (call $cssParseNumber (i32.add (local.get $text) (local.get $start)) (i32.sub (local.get $end) (local.get $start))))
+  (func $htmlDigits (param $text i32) (param $at i32) (param $length i32) (result i32)
+    (local $byte i32)
+    (block $done (loop $digits
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $at))))
+      (br_if $done (i32.or (i32.lt_u (local.get $byte) (i32.const 0x30)) (i32.gt_u (local.get $byte) (i32.const 0x39))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $digits)))
+    (local.get $at))
+  (func $htmlHasDigit (param $text i32) (param $from i32) (param $to i32) (result i32)
+    (local $byte i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $from) (local.get $to)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $from))))
+      (if (i32.and (i32.ge_u (local.get $byte) (i32.const 0x30)) (i32.le_u (local.get $byte) (i32.const 0x39))) (then (return (i32.const 1))))
+      (local.set $from (i32.add (local.get $from) (i32.const 1)))
+      (br $each)))
+    (i32.const 0))
+
+  ;; A gradient center component against $basis: a number, or a percentage
+  ;; string of the basis; else an Error names it.
+  (func $htmlLengthOrPercent (param $spec i32) (param $basis f64) (result f64)
+    (local $text i32) (local $length i32)
+    (if (call $sceneIsNumber (local.get $spec)) (then (return (call $hostValueNumber (local.get $spec)))))
+    (if (i32.and (i32.ne (local.get $spec) (i32.const 0)) (i32.eq (call $hostValueTag (local.get $spec)) (i32.const 3)))
+      (then
+        (local.set $text (call $hostValueText (local.get $spec)))
+        (local.set $length (call $hostValueTextLength (local.get $spec)))
+        (if (i32.and (i32.ne (local.get $length) (i32.const 0))
+              (i32.eq (i32.load8_u (i32.add (local.get $text) (i32.sub (local.get $length) (i32.const 1)))) (i32.const 0x25)))
+          (then (return (f64.mul (f64.div (call $htmlParseFloat (local.get $text) (local.get $length)) (f64.const 100)) (local.get $basis)))))))
+    (if (i32.eqz (global.get $errorKind))
+      (then
+        (call $textBegin)
+        (call $scenePut (i32.const 341))
+        (call $sceneValue (local.get $spec))
+        (call $scenePut (i32.const 269))
+        (call $textFail (i32.const 18))))
+    (f64.const 0))
+
+  ;; The ending shape radii of a radial gradient centered at ($cx, $cy) of
+  ;; a $w x $h box ($resolveRadialGradientGeometry): an explicit size, or
+  ;; the closest-side, farthest-side, closest-corner or farthest-corner
+  ;; extent. Results in $htmlRx and $htmlRy.
+  (global $htmlRx (mut f64) (f64.const 0))
+  (global $htmlRy (mut f64) (f64.const 0))
+  (func $htmlRadialRadii (param $cx f64) (param $cy f64) (param $circle i32) (param $size i32) (param $w f64) (param $h f64)
+    (local $left f64) (local $right f64) (local $top f64) (local $bottom f64) (local $cornerL f64) (local $cornerV f64)
+    (local $closest i32) (local $r f64)
+    (if (i32.and (i32.ne (local.get $size) (i32.const 0)) (i32.eq (call $hostValueTag (local.get $size)) (i32.const 6)))
+      (then
+        (global.set $htmlRx (call $htmlNumberOrZero (call $sceneElement (local.get $size) (i32.const 0))))
+        (global.set $htmlRy
+          (if (result f64) (call $sceneNullish (call $sceneElement (local.get $size) (i32.const 1)))
+            (then (call $htmlNumberOrZero (call $sceneElement (local.get $size) (i32.const 0))))
+            (else (call $sceneNumber (call $sceneElement (local.get $size) (i32.const 1))))))
+        (return)))
+    (local.set $left (local.get $cx))
+    (local.set $right (f64.sub (local.get $w) (local.get $cx)))
+    (local.set $top (local.get $cy))
+    (local.set $bottom (f64.sub (local.get $h) (local.get $cy)))
+    (if (call $sceneIs (local.get $size) (i32.const 135))
+      (then
+        (if (local.get $circle)
+          (then
+            (local.set $r (f64.min (f64.min (local.get $left) (local.get $right)) (f64.min (local.get $top) (local.get $bottom))))
+            (global.set $htmlRx (local.get $r)) (global.set $htmlRy (local.get $r)))
+          (else
+            (global.set $htmlRx (f64.min (local.get $left) (local.get $right)))
+            (global.set $htmlRy (f64.min (local.get $top) (local.get $bottom)))))
+        (return)))
+    (if (call $sceneIsText (local.get $size) (i32.const 0x036cbb10))
+      (then
+        (if (local.get $circle)
+          (then
+            (local.set $r (f64.max (f64.max (local.get $left) (local.get $right)) (f64.max (local.get $top) (local.get $bottom))))
+            (global.set $htmlRx (local.get $r)) (global.set $htmlRy (local.get $r)))
+          (else
+            (global.set $htmlRx (f64.max (local.get $left) (local.get $right)))
+            (global.set $htmlRy (f64.max (local.get $top) (local.get $bottom)))))
+        (return)))
+    (local.set $closest (call $sceneIsText (local.get $size) (i32.const 0x036cbb20)))
+    (local.set $cornerL (select (f64.min (local.get $left) (local.get $right)) (f64.max (local.get $left) (local.get $right)) (local.get $closest)))
+    (local.set $cornerV (select (f64.min (local.get $top) (local.get $bottom)) (f64.max (local.get $top) (local.get $bottom)) (local.get $closest)))
+    (if (local.get $circle)
+      (then
+        (local.set $r (f64.sqrt (f64.add (f64.mul (local.get $cornerL) (local.get $cornerL)) (f64.mul (local.get $cornerV) (local.get $cornerV)))))
+        (global.set $htmlRx (local.get $r)) (global.set $htmlRy (local.get $r))
+        (return)))
+    (if (f64.eq (local.get $cornerL) (f64.const 0))
+      (then (global.set $htmlRx (f64.const 0)) (global.set $htmlRy (local.get $cornerV)) (return)))
+    (local.set $r (f64.div (f64.mul (local.get $cornerL) (local.get $cornerV)) (local.get $cornerL)))
+    (global.set $htmlRy (f64.sqrt (f64.add (f64.mul (local.get $cornerV) (local.get $cornerV)) (f64.mul (local.get $r) (local.get $r)))))
+    (global.set $htmlRx (f64.mul (global.get $htmlRy) (f64.div (local.get $cornerL) (local.get $cornerV)))))
+  (data (i32.const 0x036cbb10) "farthest-side\00")
+  (data (i32.const 0x036cbb20) "closest-corner\00")
+
+  ;; Whether $entry is a string equal to the NUL-terminated text at $pointer.
+  (func $sceneIsText (param $entry i32) (param $pointer i32) (result i32)
+    (local $length i32)
+    (if (i32.or (i32.eqz (local.get $entry)) (i32.ne (call $hostValueTag (local.get $entry)) (i32.const 3))) (then (return (i32.const 0))))
+    (block $ended (loop $bytes
+      (br_if $ended (i32.eqz (i32.load8_u (i32.add (local.get $pointer) (local.get $length)))))
+      (local.set $length (i32.add (local.get $length) (i32.const 1)))
+      (br $bytes)))
+    (call $stringsEqual (call $hostValueText (local.get $entry)) (call $hostValueTextLength (local.get $entry))
+      (local.get $pointer) (local.get $length)))
+
+  ;; The id prefix of SVG gradients: the scene id ("scene" when absent) with
+  ;; each UTF-16 unit outside [A-Za-z0-9_-] replaced by "-".
+  (func $htmlIdPrefix
+    (local $id i32) (local $text i32) (local $length i32) (local $offset i32) (local $byte i32)
+    (local.set $id (global.get $htmlId))
+    (if (call $sceneNullish (local.get $id)) (then (call $scenePut (i32.const 342)) (return)))
+    (if (i32.ne (call $hostValueTag (local.get $id)) (i32.const 3))
+      (then
+        ;; A non-string id prints first; its ASCII text has no units to replace
+        ;; but "." and "+" and "-" signs and exponent letters of a number.
+        (local.set $offset (global.get $textLength))
+        (call $sceneValue (local.get $id))
+        (call $htmlReplaceIdBytes (local.get $offset))
+        (return)))
+    (local.set $text (call $hostValueText (local.get $id)))
+    (local.set $length (call $hostValueTextLength (local.get $id)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $offset) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $offset))))
+      (if (i32.lt_u (local.get $byte) (i32.const 0x80))
+        (then
+          (call $textAppendByte (select (local.get $byte) (i32.const 0x2d) (call $htmlIdByte (local.get $byte))))
+          (local.set $offset (i32.add (local.get $offset) (i32.const 1))))
+        (else
+          ;; A UTF-8 sequence: two-, three- and four-byte sequences are one,
+          ;; one and two UTF-16 units.
+          (call $textAppendByte (i32.const 0x2d))
+          (if (i32.ge_u (local.get $byte) (i32.const 0xf0)) (then (call $textAppendByte (i32.const 0x2d))))
+          (local.set $offset (i32.add (local.get $offset)
+            (select (i32.const 4) (select (i32.const 3) (i32.const 2) (i32.ge_u (local.get $byte) (i32.const 0xe0))) (i32.ge_u (local.get $byte) (i32.const 0xf0)))))))
+      (br $bytes))))
+  (func $htmlIdByte (param $byte i32) (result i32)
+    (i32.or (i32.or (i32.and (i32.ge_u (local.get $byte) (i32.const 0x61)) (i32.le_u (local.get $byte) (i32.const 0x7a)))
+        (i32.and (i32.ge_u (local.get $byte) (i32.const 0x41)) (i32.le_u (local.get $byte) (i32.const 0x5a))))
+      (i32.or (i32.and (i32.ge_u (local.get $byte) (i32.const 0x30)) (i32.le_u (local.get $byte) (i32.const 0x39)))
+        (i32.or (i32.eq (local.get $byte) (i32.const 0x5f)) (i32.eq (local.get $byte) (i32.const 0x2d))))))
+  (func $htmlReplaceIdBytes (param $from i32)
+    (local $at i32)
+    (local.set $at (i32.add (global.get $textBuffer) (local.get $from)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $at) (i32.add (global.get $textBuffer) (global.get $textLength))))
+      (if (i32.eqz (call $htmlIdByte (i32.load8_u (local.get $at)))) (then (i32.store8 (local.get $at) (i32.const 0x2d))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $bytes))))
+
+  ;; Writes an SVG gradient for $gradient over the shape box ($x, $y, $w,
+  ;; $h) into the <defs> buffer of the enclosing root, then appends its id.
+  ;; $trig: the sine and cosine of a linear gradient's angle.
+  (func $htmlGradientDef (param $gradient i32) (param $x f64) (param $y f64) (param $w f64) (param $h f64) (param $sin f64) (param $cos f64)
+    (local $start i32) (local $idStart i32) (local $id i32) (local $idLength i32) (local $stops i32) (local $count i32)
+    (local $index i32) (local $stop i32) (local $color i32) (local $kind i32)
+    (local $cx f64) (local $cy f64) (local $half f64) (local $dx f64) (local $dy f64) (local $center i32)
+    ;; The id, written once and copied into the definition and the reference.
+    (local.set $idStart (global.get $textLength))
+    (call $scenePut (i32.const 326))
+    (call $htmlIdPrefix)
+    (call $scenePut (i32.const 327))
+    (call $sceneNumberText (f64.convert_i32_u (global.get $htmlGradientCount)))
+    (global.set $htmlGradientCount (i32.add (global.get $htmlGradientCount) (i32.const 1)))
+    (local.set $id (call $htmlCut (local.get $idStart)))
+    (local.set $idLength (global.get $htmlCutLength))
+    (local.set $kind (call $sceneMember (local.get $gradient) (i32.const 223)))
+    (local.set $start (global.get $textLength))
+    (if (call $sceneIs (local.get $kind) (i32.const 148))
+      (then
+        ;; css-images-3 linear gradient: 0deg up, clockwise.
+        (local.set $dx (local.get $sin))
+        (local.set $dy (f64.neg (local.get $cos)))
+        (local.set $half (f64.div (f64.add (f64.abs (f64.mul (local.get $w) (local.get $sin))) (f64.abs (f64.mul (local.get $h) (local.get $cos)))) (f64.const 2)))
+        (local.set $cx (f64.add (local.get $x) (f64.div (local.get $w) (f64.const 2))))
+        (local.set $cy (f64.add (local.get $y) (f64.div (local.get $h) (f64.const 2))))
+        (call $scenePut (i32.const 332))
+        (call $textAppend (local.get $id) (local.get $idLength))
+        (call $scenePut (i32.const 333))
+        (call $sceneNumberText (f64.sub (local.get $cx) (f64.mul (local.get $dx) (local.get $half))))
+        (call $scenePut (i32.const 305))
+        (call $sceneNumberText (f64.sub (local.get $cy) (f64.mul (local.get $dy) (local.get $half))))
+        (call $scenePut (i32.const 306))
+        (call $sceneNumberText (f64.add (local.get $cx) (f64.mul (local.get $dx) (local.get $half))))
+        (call $scenePut (i32.const 307))
+        (call $sceneNumberText (f64.add (local.get $cy) (f64.mul (local.get $dy) (local.get $half))))
+        (call $scenePut (i32.const 263))
+        (call $htmlStops (local.get $gradient))
+        (call $scenePut (i32.const 334))
+        (call $htmlMoveToDefs (local.get $start))))
+    (if (call $sceneIs (local.get $kind) (i32.const 150))
+      (then
+        ;; SVG radial gradients are circles: an elliptical ending shape is a
+        ;; vertical scale about the gradient's center.
+        (local.set $center (call $sceneMember (local.get $gradient) (i32.const 216)))
+        (local.set $cx (f64.add (local.get $x)
+          (if (result f64) (call $sceneNullish (local.get $center)) (then (f64.mul (f64.div (f64.const 50) (f64.const 100)) (local.get $w)))
+            (else (call $htmlLengthOrPercent (call $sceneElement (local.get $center) (i32.const 0)) (local.get $w))))))
+        (local.set $cy (f64.add (local.get $y)
+          (if (result f64) (call $sceneNullish (local.get $center)) (then (f64.mul (f64.div (f64.const 50) (f64.const 100)) (local.get $h)))
+            (else (call $htmlLengthOrPercent (call $sceneElement (local.get $center) (i32.const 1)) (local.get $h))))))
+        (if (global.get $errorKind) (then (return)))
+        (call $htmlRadialRadii (f64.sub (local.get $cx) (local.get $x)) (f64.sub (local.get $cy) (local.get $y))
+          (if (result i32) (call $sceneNullish (call $sceneMember (local.get $gradient) (i32.const 217)))
+            (then (i32.const 0))
+            (else (call $sceneIs (call $sceneMember (local.get $gradient) (i32.const 217)) (i32.const 151))))
+          (call $sceneMember (local.get $gradient) (i32.const 218)) (local.get $w) (local.get $h))
+        (call $scenePut (i32.const 335))
+        (call $textAppend (local.get $id) (local.get $idLength))
+        (call $scenePut (i32.const 336))
+        (call $sceneNumberText (local.get $cx))
+        (call $scenePut (i32.const 288))
+        (call $sceneNumberText (local.get $cy))
+        (call $scenePut (i32.const 289))
+        (call $sceneNumberText (global.get $htmlRx))
+        (call $scenePut (i32.const 269))
+        (if (i32.eqz (f64.lt (f64.abs (f64.sub (global.get $htmlRx) (global.get $htmlRy))) (f64.const 1e-4)))
+          (then
+            (call $scenePut (i32.const 337))
+            (call $sceneNumberText (local.get $cx)) (call $scenePut (i32.const 7)) (call $sceneNumberText (local.get $cy))
+            (call $scenePut (i32.const 338))
+            (call $sceneNumberText (f64.div (global.get $htmlRy) (global.get $htmlRx)))
+            (call $scenePut (i32.const 339))
+            (call $sceneNumberText (f64.neg (local.get $cx))) (call $scenePut (i32.const 7)) (call $sceneNumberText (f64.neg (local.get $cy)))
+            (call $scenePut (i32.const 318))))
+        (call $scenePut (i32.const 275))
+        (call $htmlStops (local.get $gradient))
+        (call $scenePut (i32.const 340))
+        (call $htmlMoveToDefs (local.get $start))))
+    (call $textAppend (local.get $id) (local.get $idLength)))
+
+  ;; A gradient's <stop> elements (a missing color is transparent black).
+  (func $htmlStops (param $gradient i32)
+    (local $stops i32) (local $count i32) (local $index i32) (local $stop i32) (local $color i32)
+    (local.set $stops (call $sceneMember (local.get $gradient) (i32.const 219)))
+    (local.set $count (call $sceneLength (local.get $stops)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $stop (call $sceneElement (local.get $stops) (local.get $index)))
+      (local.set $color (call $sceneMember (local.get $stop) (i32.const 208)))
+      (call $scenePut (i32.const 328))
+      (call $sceneNumberText (f64.mul (call $htmlNumberOrZero (call $sceneMember (local.get $stop) (i32.const 220))) (f64.const 100)))
+      (call $scenePut (i32.const 329))
+      (call $htmlChannel (local.get $color) (i32.const 192)) (call $scenePut (i32.const 105))
+      (call $htmlChannel (local.get $color) (i32.const 202)) (call $scenePut (i32.const 105))
+      (call $htmlChannel (local.get $color) (i32.const 203))
+      (call $scenePut (i32.const 330))
+      (if (call $sceneTruthy (local.get $color))
+        (then (call $sceneValue (call $sceneMember (local.get $color) (i32.const 201))))
+        (else (call $sceneNumberText (f64.const 0))))
+      (call $scenePut (i32.const 331))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+  (func $htmlChannel (param $color i32) (param $key i32)
+    (call $sceneNumberText
+      (if (result f64) (call $sceneTruthy (local.get $color))
+        (then (call $sceneRound (f64.mul (call $sceneNumber (call $sceneMember (local.get $color) (local.get $key))) (f64.const 255))))
+        (else (f64.const 0)))))
+
+  ;; The sine or cosine of node $index's fill ($which 0, 1) or stroke (2, 3)
+  ;; linear gradient angle.
+  (func $htmlTrig (param $index i32) (param $which i32) (result f64)
+    (call $sceneNumber (call $sceneElement (call $sceneElement (global.get $htmlTrig) (local.get $index)) (local.get $which))))
+
+  ;; The fill attribute of a shape: its gradient, its color, none, or no
+  ;; attribute (black) when absent.
+  (func $htmlFill (param $node i32) (param $index i32) (param $x f64) (param $y f64) (param $w f64) (param $h f64)
+    (local $gradient i32) (local $fill i32)
+    (local.set $gradient (call $htmlField (local.get $node) (i32.const 352)))
+    (if (call $sceneTruthy (local.get $gradient))
+      (then
+        (call $scenePut (i32.const 317))
+        (call $htmlGradientDef (local.get $gradient) (local.get $x) (local.get $y) (local.get $w) (local.get $h)
+          (call $htmlTrig (local.get $index) (i32.const 0)) (call $htmlTrig (local.get $index) (i32.const 1)))
+        (call $scenePut (i32.const 318))
+        (return)))
+    (local.set $fill (call $htmlField (local.get $node) (i32.const 108)))
+    (if (call $sceneUndefined (local.get $fill)) (then (return)))
+    (if (call $sceneIs (local.get $fill) (i32.const 48)) (then (call $scenePut (i32.const 319)) (return)))
+    (call $scenePut (i32.const 320))
+    (call $sceneRgba (local.get $fill))
+    (call $scenePut (i32.const 269)))
+
+  ;; The stroke attributes of a shape; $box 0 when the shape has no gradient box.
+  (func $htmlStroke (param $node i32) (param $index i32) (param $box i32) (param $x f64) (param $y f64) (param $w f64) (param $h f64)
+    (local $stroke i32) (local $value i32)
+    (local.set $stroke (call $htmlField (local.get $node) (i32.const 354)))
+    (if (i32.and (call $sceneTruthy (call $htmlField (local.get $node) (i32.const 353))) (local.get $box))
+      (then
+        (call $scenePut (i32.const 321))
+        (call $htmlGradientDef (call $htmlField (local.get $node) (i32.const 353)) (local.get $x) (local.get $y) (local.get $w) (local.get $h)
+          (call $htmlTrig (local.get $index) (i32.const 2)) (call $htmlTrig (local.get $index) (i32.const 3)))
+        (call $scenePut (i32.const 318)))
+      (else
+        (if (i32.or (call $sceneUndefined (local.get $stroke)) (call $sceneIs (local.get $stroke) (i32.const 48))) (then (return)))
+        (call $scenePut (i32.const 322))
+        (call $sceneRgba (local.get $stroke))
+        (call $scenePut (i32.const 269))))
+    (local.set $value (call $htmlField (local.get $node) (i32.const 355)))
+    (if (i32.eqz (call $sceneUndefined (local.get $value)))
+      (then (call $scenePut (i32.const 323)) (call $sceneValue (local.get $value)) (call $scenePut (i32.const 269))))
+    (local.set $value (call $htmlField (local.get $node) (i32.const 356)))
+    (if (i32.and (call $sceneTruthy (local.get $value)) (i32.ne (call $sceneLength (local.get $value)) (i32.const 0)))
+      (then (call $scenePut (i32.const 324)) (call $htmlJoin (local.get $value) (i32.const 105)) (call $scenePut (i32.const 269))))
+    (local.set $value (call $htmlField (local.get $node) (i32.const 357)))
+    (if (i32.eqz (call $sceneUndefined (local.get $value)))
+      (then (call $scenePut (i32.const 325)) (call $sceneValue (local.get $value)) (call $scenePut (i32.const 269)))))
+
+  ;; A string attribute ` name="value"` when the field is defined.
+  (func $htmlOptionalAttribute (param $node i32) (param $key i32) (param $name i32)
+    (local $value i32)
+    (local.set $value (call $htmlField (local.get $node) (local.get $key)))
+    (if (i32.eqz (call $sceneUndefined (local.get $value)))
+      (then (call $scenePut (local.get $name)) (call $sceneValue (local.get $value)) (call $scenePut (i32.const 269)))))
+
+  ;; The children of node $node rendered in order; text children of an
+  ;; inline context as <span>s when $spans.
+  (func $htmlChildren (param $node i32) (param $nested i32) (param $spans i32)
+    (local $children i32) (local $count i32) (local $index i32) (local $child i32) (local $childIndex i32)
+    (local.set $children (call $htmlField (local.get $node) (i32.const 343)))
+    (local.set $count (call $sceneLength (local.get $children)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $childIndex (i32.trunc_sat_f64_u (call $sceneNumber (call $sceneElement (local.get $children) (local.get $index)))))
+      (local.set $child (call $htmlNode (local.get $childIndex)))
+      (if (i32.and (local.get $spans) (call $htmlDisplayIs (local.get $child) (i32.const 162)))
+        (then
+          (call $scenePut (i32.const 315)) (call $htmlName (local.get $childIndex)) (call $scenePut (i32.const 263))
+          (call $htmlText (call $htmlField (local.get $child) (i32.const 162)))
+          (call $scenePut (i32.const 316)))
+        (else (call $htmlRender (local.get $childIndex) (local.get $nested))))
+      (if (global.get $errorKind) (then (return)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; The shape box of a native path: its resolved bounds, when present.
+  (global $htmlBoxX (mut f64) (f64.const 0))
+  (global $htmlBoxY (mut f64) (f64.const 0))
+  (global $htmlBoxW (mut f64) (f64.const 0))
+  (global $htmlBoxH (mut f64) (f64.const 0))
+  (func $htmlLoweredBox (param $node i32) (result i32)
+    (local $bbox i32)
+    (local.set $bbox (call $htmlField (local.get $node) (i32.const 347)))
+    (if (call $sceneUndefined (local.get $bbox)) (then (return (i32.const 0))))
+    (global.set $htmlBoxX (call $sceneNumber (call $sceneMember (local.get $bbox) (i32.const 348))))
+    (global.set $htmlBoxY (call $sceneNumber (call $sceneMember (local.get $bbox) (i32.const 349))))
+    (global.set $htmlBoxW (f64.sub (call $sceneNumber (call $sceneMember (local.get $bbox) (i32.const 350))) (global.get $htmlBoxX)))
+    (global.set $htmlBoxH (f64.sub (call $sceneNumber (call $sceneMember (local.get $bbox) (i32.const 351))) (global.get $htmlBoxY)))
+    (i32.const 1))
+
+  ;; Renders node $index; $nested is nonzero inside an <svg> root.
+  (func $htmlRender (param $index i32) (param $nested i32)
+    (local $node i32) (local $start i32) (local $kids i32) (local $kidsLength i32) (local $defsStart i32)
+    (local $defs i32) (local $defsLength i32) (local $transform i32) (local $value i32) (local $r f64) (local $rx f64) (local $ry f64)
+    (local $box i32)
+    (local.set $node (call $htmlNode (local.get $index)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 162))
+      (then
+        (call $scenePut (i32.const 261)) (call $htmlName (local.get $index)) (call $scenePut (i32.const 263))
+        (call $htmlText (call $htmlField (local.get $node) (i32.const 162)))
+        (call $scenePut (i32.const 264))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 172))
+      (then
+        (call $scenePut (i32.const 265)) (call $htmlName (local.get $index)) (call $scenePut (i32.const 266))
+        (if (call $sceneTruthy (call $htmlField (local.get $node) (i32.const 251)))
+          (then (call $sceneValue (call $sceneElement (global.get $htmlUris) (local.get $index)))))
+        (call $scenePut (i32.const 263))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 369))
+      (then
+        ;; Each SVG root owns the gradients of its descendant shapes: render
+        ;; the children, then write the root with its own <defs> before them.
+        (local.set $defsStart (global.get $htmlDefsLength))
+        (local.set $start (global.get $textLength))
+        (call $htmlChildren (local.get $node) (i32.const 1) (i32.const 0))
+        (if (global.get $errorKind) (then (return)))
+        (local.set $kids (call $htmlCut (local.get $start)))
+        (local.set $kidsLength (global.get $htmlCutLength))
+        (local.set $defsLength (i32.sub (global.get $htmlDefsLength) (local.get $defsStart)))
+        (local.set $defs (call $allocateTransient (i32.add (local.get $defsLength) (i32.const 1))))
+        (memory.copy (local.get $defs) (i32.add (global.get $htmlDefs) (local.get $defsStart)) (local.get $defsLength))
+        (global.set $htmlDefsLength (local.get $defsStart))
+        (local.set $transform (call $htmlField (local.get $node) (i32.const 346)))
+        (if (i32.and (local.get $nested) (call $sceneTruthy (local.get $transform)))
+          (then (call $scenePut (i32.const 279)) (call $htmlJoin (local.get $transform) (i32.const 7)) (call $scenePut (i32.const 280))))
+        (call $scenePut (i32.const 267))
+        (call $scenePut (i32.const 268)) (call $htmlName (local.get $index)) (call $scenePut (i32.const 269))
+        (if (local.get $nested)
+          (then
+            (call $scenePut (i32.const 270))
+            (call $htmlOptionalAttribute (local.get $node) (i32.const 259) (i32.const 271))
+            (call $htmlOptionalAttribute (local.get $node) (i32.const 366) (i32.const 272))))
+        (local.set $value (call $htmlField (local.get $node) (i32.const 344)))
+        (if (call $sceneTruthy (local.get $value))
+          (then (call $scenePut (i32.const 273)) (call $htmlJoin (local.get $value) (i32.const 7)) (call $scenePut (i32.const 269))))
+        (local.set $value (call $htmlField (local.get $node) (i32.const 345)))
+        (if (call $sceneTruthy (local.get $value))
+          (then (call $scenePut (i32.const 274)) (call $sceneValue (local.get $value)) (call $scenePut (i32.const 269))))
+        (call $scenePut (i32.const 275))
+        (if (local.get $defsLength)
+          (then (call $scenePut (i32.const 276)) (call $textAppend (local.get $defs) (local.get $defsLength)) (call $scenePut (i32.const 277))))
+        (call $textAppend (local.get $kids) (local.get $kidsLength))
+        (call $scenePut (i32.const 278))
+        (if (i32.and (local.get $nested) (call $sceneTruthy (local.get $transform))) (then (call $scenePut (i32.const 281))))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 159))
+      (then
+        (call $scenePut (i32.const 282)) (call $htmlName (local.get $index)) (call $scenePut (i32.const 269))
+        (local.set $transform (call $htmlField (local.get $node) (i32.const 346)))
+        (if (i32.eqz (call $sceneUndefined (local.get $transform)))
+          (then
+            (call $scenePut (i32.const 283))
+            (call $sceneValue (call $sceneElement (local.get $transform) (i32.const 0))) (call $scenePut (i32.const 7))
+            (call $sceneValue (call $sceneElement (local.get $transform) (i32.const 1))) (call $scenePut (i32.const 7))
+            (call $sceneValue (call $sceneElement (local.get $transform) (i32.const 2))) (call $scenePut (i32.const 7))
+            (call $sceneValue (call $sceneElement (local.get $transform) (i32.const 3))) (call $scenePut (i32.const 7))
+            (call $sceneValue (call $sceneElement (local.get $transform) (i32.const 4))) (call $scenePut (i32.const 7))
+            (call $sceneValue (call $sceneElement (local.get $transform) (i32.const 5)))
+            (call $scenePut (i32.const 284))))
+        (call $scenePut (i32.const 275))
+        (call $htmlChildren (local.get $node) (local.get $nested) (i32.const 0))
+        (call $scenePut (i32.const 281))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 153))
+      (then
+        (local.set $r (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 192))))
+        (if (i32.eqz (call $htmlLoweredBox (local.get $node)))
+          (then
+            (global.set $htmlBoxX (f64.sub (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 193))) (local.get $r)))
+            (global.set $htmlBoxY (f64.sub (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 194))) (local.get $r)))
+            (global.set $htmlBoxW (f64.mul (f64.const 2) (local.get $r)))
+            (global.set $htmlBoxH (f64.mul (f64.const 2) (local.get $r)))))
+        (call $scenePut (i32.const 285)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 286)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 287)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 193)))
+        (call $scenePut (i32.const 288)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 194)))
+        (call $scenePut (i32.const 289)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 192)))
+        (call $scenePut (i32.const 269))
+        (call $htmlShapePaint (local.get $node) (local.get $index) (i32.const 1))
+        (call $scenePut (i32.const 290))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 154))
+      (then
+        (local.set $rx (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 188))))
+        (local.set $ry (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 189))))
+        (if (i32.eqz (call $htmlLoweredBox (local.get $node)))
+          (then
+            (global.set $htmlBoxX (f64.sub (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 193))) (local.get $rx)))
+            (global.set $htmlBoxY (f64.sub (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 194))) (local.get $ry)))
+            (global.set $htmlBoxW (f64.mul (f64.const 2) (local.get $rx)))
+            (global.set $htmlBoxH (f64.mul (f64.const 2) (local.get $ry)))))
+        (call $scenePut (i32.const 291)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 286)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 287)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 193)))
+        (call $scenePut (i32.const 288)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 194)))
+        (call $scenePut (i32.const 292)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 188)))
+        (call $scenePut (i32.const 293)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 189)))
+        (call $scenePut (i32.const 269))
+        (call $htmlShapePaint (local.get $node) (local.get $index) (i32.const 1))
+        (call $scenePut (i32.const 294))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 152))
+      (then
+        (if (i32.eqz (call $htmlLoweredBox (local.get $node)))
+          (then
+            (global.set $htmlBoxX (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 360))))
+            (global.set $htmlBoxY (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 361))))
+            (global.set $htmlBoxW (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 259))))
+            (global.set $htmlBoxH (call $htmlNumberOrZero (call $htmlField (local.get $node) (i32.const 366))))))
+        (call $scenePut (i32.const 295)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 286)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 296)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 360)))
+        (call $scenePut (i32.const 297)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 361)))
+        (call $scenePut (i32.const 298)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 259)))
+        (call $scenePut (i32.const 299)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 366)))
+        (call $scenePut (i32.const 269))
+        (call $htmlOptionalAttribute (local.get $node) (i32.const 188) (i32.const 300))
+        (call $htmlOptionalAttribute (local.get $node) (i32.const 189) (i32.const 301))
+        (call $htmlShapePaint (local.get $node) (local.get $index) (i32.const 1))
+        (call $scenePut (i32.const 302))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 155))
+      (then
+        (call $scenePut (i32.const 303)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 304)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 362)))
+        (call $scenePut (i32.const 305)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 363)))
+        (call $scenePut (i32.const 306)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 364)))
+        (call $scenePut (i32.const 307)) (call $htmlValueOrZero (call $htmlField (local.get $node) (i32.const 365)))
+        (call $scenePut (i32.const 269))
+        (local.set $box (call $htmlLoweredBox (local.get $node)))
+        (call $htmlStroke (local.get $node) (local.get $index) (local.get $box)
+          (global.get $htmlBoxX) (global.get $htmlBoxY) (global.get $htmlBoxW) (global.get $htmlBoxH))
+        (call $htmlOptionalAttribute (local.get $node) (i32.const 358) (i32.const 308))
+        (call $scenePut (i32.const 309))
+        (return)))
+    (if (call $htmlDisplayIs (local.get $node) (i32.const 156))
+      (then
+        (call $scenePut (i32.const 310)) (call $htmlName (local.get $index))
+        (call $scenePut (i32.const 311))
+        (if (i32.eqz (call $sceneNullish (call $htmlField (local.get $node) (i32.const 197))))
+          (then (call $sceneValue (call $htmlField (local.get $node) (i32.const 197)))))
+        (call $scenePut (i32.const 269))
+        (if (call $sceneIs (call $htmlField (local.get $node) (i32.const 196)) (i32.const 177)) (then (call $scenePut (i32.const 312))))
+        ;; A gradient fill or stroke needs the path's resolved bounds.
+        (local.set $box (i32.or (call $sceneTruthy (call $htmlField (local.get $node) (i32.const 352)))
+          (call $sceneTruthy (call $htmlField (local.get $node) (i32.const 353)))))
+        (if (local.get $box) (then (drop (call $htmlLoweredBox (local.get $node)))))
+        (call $htmlShapePaint (local.get $node) (local.get $index) (local.get $box))
+        (call $htmlOptionalAttribute (local.get $node) (i32.const 358) (i32.const 308))
+        (call $htmlOptionalAttribute (local.get $node) (i32.const 359) (i32.const 313))
+        (call $scenePut (i32.const 314))
+        (return)))
+    ;; An inline-block and an inline box hold their text children as inline
+    ;; <span>s, as an inline context container does.
+    (if (i32.or (call $htmlDisplayIs (local.get $node) (i32.const 164)) (call $htmlDisplayIs (local.get $node) (i32.const 163)))
+      (then
+        (call $scenePut (i32.const 315)) (call $htmlName (local.get $index)) (call $scenePut (i32.const 263))
+        (call $htmlChildren (local.get $node) (local.get $nested) (i32.const 1))
+        (call $scenePut (i32.const 316))
+        (return)))
+    (call $scenePut (i32.const 261)) (call $htmlName (local.get $index)) (call $scenePut (i32.const 263))
+    (call $htmlChildren (local.get $node) (local.get $nested)
+      (call $sceneTruthy (call $htmlField (local.get $node) (i32.const 367))))
+    (call $scenePut (i32.const 264)))
+
+  ;; A shape's fill and stroke over the shape box in $htmlBox*.
+  (func $htmlShapePaint (param $node i32) (param $index i32) (param $box i32)
+    (local $x f64) (local $y f64) (local $w f64) (local $h f64)
+    (local.set $x (global.get $htmlBoxX)) (local.set $y (global.get $htmlBoxY))
+    (local.set $w (global.get $htmlBoxW)) (local.set $h (global.get $htmlBoxH))
+    (call $htmlFill (local.get $node) (local.get $index) (local.get $x) (local.get $y) (local.get $w) (local.get $h))
+    (call $htmlStroke (local.get $node) (local.get $index) (local.get $box) (local.get $x) (local.get $y) (local.get $w) (local.get $h)))
+
+  ;; The markup of a scene's oracle page (host value list: the scene id, the
+  ;; nodes, the data URIs of image nodes, the sine and cosine of each node's
+  ;; linear gradients), as standard output.
+  (func (export "scene_html") (param $values i32) (param $valuesLength i32) (result i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (call $sceneIndexFields)
+    (global.set $htmlId (call $sceneField (i32.const 0)))
+    (global.set $htmlNodes (call $sceneField (i32.const 1)))
+    (global.set $htmlUris (call $sceneField (i32.const 2)))
+    (global.set $htmlTrig (call $sceneField (i32.const 3)))
+    (global.set $htmlGradientCount (i32.const 0))
+    (global.set $htmlDefsLength (i32.const 0))
+    (global.set $htmlDefsCapacity (i32.const 1024))
+    (global.set $htmlDefs (call $allocateTransient (i32.const 1024)))
+    (call $textBegin)
+    (call $htmlRender (i32.const 0) (i32.const 0))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (call $textOutput)
+    (i32.const 1))
+
+  ;; The style sheet of a scene's oracle page (host value list: the scene
+  ;; id, then per node a list of declaration texts), as standard output:
+  ;; per node the rule ".s{id}-n{index}{...}" with the node's non-empty
+  ;; declaration texts joined by ";", the rules joined by line feeds.
+  (func (export "scene_css_rules") (param $values i32) (param $valuesLength i32) (result i32)
+    (local $nodes i32) (local $count i32) (local $index i32) (local $texts i32)
+    (local $textCount i32) (local $text i32) (local $written i32) (local $each i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (call $sceneIndexFields)
+    (global.set $htmlId (call $sceneField (i32.const 0)))
+    (local.set $nodes (call $sceneField (i32.const 1)))
+    (local.set $count (call $sceneLength (local.get $nodes)))
+    (call $textBegin)
+    (block $done (loop $rules
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (local.get $index) (then (call $textAppendByte (i32.const 0x0a))))
+      (call $textAppendByte (i32.const 0x2e))
+      (call $textAppendByte (i32.const 0x73))
+      (call $htmlName (local.get $index))
+      (call $textAppendByte (i32.const 0x7b))
+      (local.set $texts (call $sceneElement (local.get $nodes) (local.get $index)))
+      (local.set $textCount (call $sceneLength (local.get $texts)))
+      (local.set $written (i32.const 0))
+      (local.set $each (i32.const 0))
+      (block $textsDone (loop $declarations
+        (br_if $textsDone (i32.ge_u (local.get $each) (local.get $textCount)))
+        (local.set $text (call $sceneElement (local.get $texts) (local.get $each)))
+        (if (i32.eqz (i32.or (call $sceneNullish (local.get $text)) (i32.eqz (call $hostValueTextLength (local.get $text)))))
+          (then
+            (if (local.get $written) (then (call $textAppendByte (i32.const 0x3b))))
+            (call $textAppend (call $hostValueText (local.get $text)) (call $hostValueTextLength (local.get $text)))
+            (local.set $written (i32.const 1))))
+        (local.set $each (i32.add (local.get $each) (i32.const 1)))
+        (br $declarations)))
+      (call $textAppendByte (i32.const 0x7d))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rules)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (call $textOutput)
+    (i32.const 1))
+
+  ;; The node members that the oracle page's markup reads, space-separated
+  ;; (0x036b9ab0): a host passes only these members of each node to
+  ;; scene_html.
+  (data (i32.const 0x036b9ab0)
+    "display text src children viewBox preserveAspectRatio transform width height r cx cy rx ry x y x1 y1 "
+    "x2 y2 d fillRule fill stroke strokeWidth strokeDasharray strokeDashoffset strokeLinecap strokeLinejoin "
+    "svgFillGradient svgStrokeGradient resolvedPathBbox inlineCtx")
+  (global $SCENE_HTML_FIELD_NAMES_LENGTH i32 (i32.const 264))
+  (func (export "scene_html_field_names") (result i32)
+    (call $beginOperation)
+    (call $setStringOutput (i32.const 0x036b9ab0) (global.get $SCENE_HTML_FIELD_NAMES_LENGTH))
+    (i32.const 1))

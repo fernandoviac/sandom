@@ -1,0 +1,196 @@
+  ;; The Word_Break property (UAX #29) and the General_Category from the
+  ;; pinned Unicode source files core/data/unicode/17.0.0/WordBreakProperty.txt
+  ;; and core/data/unicode/17.0.0/DerivedGeneralCategory.txt. The build places
+  ;; each file in the module as a passive data segment, byte for byte
+  ;; (engine.manifest.json `unicodeData`). The first lookup of a property
+  ;; copies its file to the heap, parses each data line "XXXX[..YYYY] ;
+  ;; Value # ..." into a range, numbers the value by its place in the value
+  ;; list below (from 1; 0 for a code point the file does not list) and
+  ;; sorts the ranges by their first code point.
+  ;;
+  ;; A range table: count entries of 12 B {first code point u32, last code
+  ;; point u32, value u32}.
+  ;;
+  ;; Word_Break values: 1 CR, 2 LF, 3 Newline, 4 Extend, 5 ZWJ,
+  ;; 6 Regional_Indicator, 7 Format, 8 Katakana, 9 Hebrew_Letter,
+  ;; 10 ALetter, 11 Single_Quote, 12 Double_Quote, 13 MidNumLet,
+  ;; 14 MidLetter, 15 MidNum, 16 Numeric, 17 ExtendNumLet, 18 WSegSpace;
+  ;; 0 Other.
+  (data (i32.const 0x036e0160) "CR LF Newline Extend ZWJ Regional_Indicator Format Katakana Hebrew_Letter ALetter Single_Quote Double_Quote MidNumLet MidLetter MidNum Numeric ExtendNumLet WSegSpace")
+  ;; General_Category values: 1 Lu, 2 Ll, 3 Lt, 4 Lm, 5 Lo, 6 Mn, 7 Mc,
+  ;; 8 Me, 9 Nd, 10 Nl, 11 No, 12 Pc, 13 Pd, 14 Ps, 15 Pe, 16 Pi, 17 Pf,
+  ;; 18 Po, 19 Sm, 20 Sc, 21 Sk, 22 So, 23 Zs, 24 Zl, 25 Zp, 26 Cc, 27 Cf,
+  ;; 28 Cs, 29 Co, 30 Cn; 0 (not listed) is Cn too.
+  (data (i32.const 0x036e0220) "Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp Cc Cf Cs Co Cn")
+  (global $unicodeWordBreakRanges (mut i32) (i32.const 0))
+  (global $unicodeWordBreakRangeCount (mut i32) (i32.const 0))
+  (global $unicodeCategoryRanges (mut i32) (i32.const 0))
+  (global $unicodeCategoryRangeCount (mut i32) (i32.const 0))
+  ;; The count of the table $unicodeRangesParse made last.
+  (global $unicodeParsedRangeCount (mut i32) (i32.const 0))
+
+  ;; The place (from 1) of the name [$name, +$nameLength) in the space-
+  ;; separated list [$list, +$listLength), or 0.
+  (func $unicodeValueOfName (param $list i32) (param $listLength i32) (param $name i32) (param $nameLength i32) (result i32)
+    (local $at i32) (local $end i32) (local $word i32) (local $value i32)
+    (local.set $end (i32.add (local.get $list) (local.get $listLength)))
+    (local.set $at (local.get $list))
+    (block $done (loop $words
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $word (local.get $at))
+      (block $wordEnd (loop $bytes
+        (br_if $wordEnd (i32.ge_u (local.get $at) (local.get $end)))
+        (br_if $wordEnd (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x20)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $bytes)))
+      (local.set $value (i32.add (local.get $value) (i32.const 1)))
+      (if (i32.eq (i32.sub (local.get $at) (local.get $word)) (local.get $nameLength))
+        (then (if (call $fontBytesEqual (local.get $word) (local.get $name) (local.get $nameLength))
+          (then (return (local.get $value))))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $words)))
+    (i32.const 0))
+
+  ;; Parses the property file [$text, $end) (a heap copy) into a new sorted
+  ;; range table, the values numbered by the list [$list, +$listLength). A
+  ;; value outside the list is a defect of the pinned file.
+  (func $unicodeRangesParse (param $text i32) (param $end i32) (param $list i32) (param $listLength i32) (result i32)
+    (local $at i32) (local $capacity i32) (local $ranges i32) (local $count i32)
+    (local $first i32) (local $last i32) (local $digit i32) (local $name i32) (local $value i32)
+    (local $index i32) (local $entry i32) (local $hole i32) (local $other i32)
+    (local $key i32) (local $keyLast i32) (local $keyValue i32)
+    ;; One range per line at most.
+    (local.set $at (local.get $text))
+    (block $counted (loop $lines
+      (br_if $counted (i32.ge_u (local.get $at) (local.get $end)))
+      (if (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x0A))
+        (then (local.set $capacity (i32.add (local.get $capacity) (i32.const 1)))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $lines)))
+    (local.set $ranges (call $hb_malloc (i32.mul (i32.add (local.get $capacity) (i32.const 1)) (i32.const 12))))
+    (if (i32.eqz (local.get $ranges)) (then (unreachable)))
+    (local.set $at (local.get $text))
+    (block $parsed (loop $line
+      (br_if $parsed (i32.ge_u (local.get $at) (local.get $end)))
+      (if (i32.ge_s (call $unicodeHexDigit (i32.load8_u (local.get $at))) (i32.const 0))
+        (then
+          (local.set $first (i32.const 0))
+          (block $firstDone (loop $firstDigits
+            (local.set $digit (call $unicodeHexDigit (i32.load8_u (local.get $at))))
+            (br_if $firstDone (i32.lt_s (local.get $digit) (i32.const 0)))
+            (local.set $first (i32.or (i32.shl (local.get $first) (i32.const 4)) (local.get $digit)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $firstDigits)))
+          (local.set $last (local.get $first))
+          (if (i32.eq (i32.load16_u (local.get $at)) (i32.const 0x2E2E))
+            (then
+              (local.set $at (i32.add (local.get $at) (i32.const 2)))
+              (local.set $last (i32.const 0))
+              (block $lastDone (loop $lastDigits
+                (local.set $digit (call $unicodeHexDigit (i32.load8_u (local.get $at))))
+                (br_if $lastDone (i32.lt_s (local.get $digit) (i32.const 0)))
+                (local.set $last (i32.or (i32.shl (local.get $last) (i32.const 4)) (local.get $digit)))
+                (local.set $at (i32.add (local.get $at) (i32.const 1)))
+                (br $lastDigits)))))
+          ;; Spaces, the ";" and spaces, then the value up to a space.
+          (block $skipped (loop $skip
+            (br_if $skipped (i32.eqz (i32.or (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x20))
+              (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x3B)))))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $skip)))
+          (local.set $name (local.get $at))
+          (block $nameDone (loop $nameBytes
+            (br_if $nameDone (i32.le_u (i32.load8_u (local.get $at)) (i32.const 0x20)))
+            (br_if $nameDone (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x23)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $nameBytes)))
+          (local.set $value (call $unicodeValueOfName (local.get $list) (local.get $listLength)
+            (local.get $name) (i32.sub (local.get $at) (local.get $name))))
+          (if (i32.or (i32.eqz (local.get $value)) (i32.gt_u (local.get $first) (local.get $last)))
+            (then (unreachable)))
+          (local.set $entry (i32.add (local.get $ranges) (i32.mul (local.get $count) (i32.const 12))))
+          (i32.store (local.get $entry) (local.get $first))
+          (i32.store offset=4 (local.get $entry) (local.get $last))
+          (i32.store offset=8 (local.get $entry) (local.get $value))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      ;; The rest of the line.
+      (block $lineEnd (loop $rest
+        (br_if $lineEnd (i32.ge_u (local.get $at) (local.get $end)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br_if $lineEnd (i32.eq (i32.load8_u (i32.sub (local.get $at) (i32.const 1))) (i32.const 0x0A)))
+        (br $rest)))
+      (br $line)))
+    ;; Insertion sort by first code point: the files list the ranges by
+    ;; value.
+    (local.set $index (i32.const 1))
+    (block $sorted (loop $insert
+      (br_if $sorted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (i32.add (local.get $ranges) (i32.mul (local.get $index) (i32.const 12))))
+      (local.set $key (i32.load (local.get $entry)))
+      (local.set $keyLast (i32.load offset=4 (local.get $entry)))
+      (local.set $keyValue (i32.load offset=8 (local.get $entry)))
+      (local.set $hole (local.get $entry))
+      (block $placed (loop $shift
+        (br_if $placed (i32.eq (local.get $hole) (local.get $ranges)))
+        (local.set $other (i32.sub (local.get $hole) (i32.const 12)))
+        (br_if $placed (i32.le_u (i32.load (local.get $other)) (local.get $key)))
+        (i64.store (local.get $hole) (i64.load (local.get $other)))
+        (i32.store offset=8 (local.get $hole) (i32.load offset=8 (local.get $other)))
+        (local.set $hole (local.get $other))
+        (br $shift)))
+      (i32.store (local.get $hole) (local.get $key))
+      (i32.store offset=4 (local.get $hole) (local.get $keyLast))
+      (i32.store offset=8 (local.get $hole) (local.get $keyValue))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $insert)))
+    (global.set $unicodeParsedRangeCount (local.get $count))
+    (local.get $ranges))
+
+  ;; The value of $codePoint in the range table $ranges of $count entries,
+  ;; or 0.
+  (func $unicodeRangeValue (param $ranges i32) (param $count i32) (param $codePoint i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32) (local $entry i32)
+    (local.set $high (local.get $count))
+    (block $missing (loop $search
+      (br_if $missing (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (local.get $ranges) (i32.mul (local.get $middle) (i32.const 12))))
+      (if (i32.lt_u (local.get $codePoint) (i32.load (local.get $entry)))
+        (then (local.set $high (local.get $middle)) (br $search)))
+      (if (i32.gt_u (local.get $codePoint) (i32.load offset=4 (local.get $entry)))
+        (then (local.set $low (i32.add (local.get $middle) (i32.const 1))) (br $search)))
+      (return (i32.load offset=8 (local.get $entry)))))
+    (i32.const 0))
+
+  ;; The Word_Break value of $codePoint.
+  (func $unicodeWordBreak (param $codePoint i32) (result i32)
+    (local $text i32)
+    (if (i32.eqz (global.get $unicodeWordBreakRanges))
+      (then
+        ;; Two bytes more than the file: the range parse reads a pair.
+        (local.set $text (call $hb_malloc (i32.add (global.get $unicodeWordBreakTextLength) (i32.const 2))))
+        (if (i32.eqz (local.get $text)) (then (unreachable)))
+        (memory.init $unicodeWordBreakText (local.get $text) (i32.const 0) (global.get $unicodeWordBreakTextLength))
+        (i32.store16 (i32.add (local.get $text) (global.get $unicodeWordBreakTextLength)) (i32.const 0))
+        (global.set $unicodeWordBreakRanges (call $unicodeRangesParse (local.get $text)
+          (i32.add (local.get $text) (global.get $unicodeWordBreakTextLength)) (i32.const 0x036e0160) (i32.const 165)))
+        (global.set $unicodeWordBreakRangeCount (global.get $unicodeParsedRangeCount))
+        (call $hb_free (local.get $text))
+        (data.drop $unicodeWordBreakText)))
+    (call $unicodeRangeValue (global.get $unicodeWordBreakRanges) (global.get $unicodeWordBreakRangeCount) (local.get $codePoint)))
+
+  ;; The General_Category value of $codePoint (0 for an unlisted one, Cn).
+  (func $unicodeGeneralCategory (param $codePoint i32) (result i32)
+    (local $text i32)
+    (if (i32.eqz (global.get $unicodeCategoryRanges))
+      (then
+        (local.set $text (call $hb_malloc (i32.add (global.get $unicodeGeneralCategoryTextLength) (i32.const 2))))
+        (if (i32.eqz (local.get $text)) (then (unreachable)))
+        (memory.init $unicodeGeneralCategoryText (local.get $text) (i32.const 0) (global.get $unicodeGeneralCategoryTextLength))
+        (i32.store16 (i32.add (local.get $text) (global.get $unicodeGeneralCategoryTextLength)) (i32.const 0))
+        (global.set $unicodeCategoryRanges (call $unicodeRangesParse (local.get $text)
+          (i32.add (local.get $text) (global.get $unicodeGeneralCategoryTextLength)) (i32.const 0x036e0220) (i32.const 89)))
+        (global.set $unicodeCategoryRangeCount (global.get $unicodeParsedRangeCount))
+        (call $hb_free (local.get $text))
+        (data.drop $unicodeGeneralCategoryText)))
+    (call $unicodeRangeValue (global.get $unicodeCategoryRanges) (global.get $unicodeCategoryRangeCount) (local.get $codePoint)))

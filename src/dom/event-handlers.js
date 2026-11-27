@@ -5,6 +5,7 @@
 // element, form owner and document, when its event first fires or a script
 // reads the IDL attribute.
 import { addEventListener, removeAllEventListeners, removeEventListener, SDErrorEvent } from "./events.js";
+import { recordInstalledBinding } from "./dom-bindings.generated.js";
 import { nodeMember } from "./node-members.js";
 
 // GlobalEventHandlers, with the pointer, animation, transition and
@@ -248,7 +249,11 @@ export const DOCUMENT_EVENT_HANDLER_TYPES = Object.freeze([
   ...GLOBAL_EVENT_HANDLER_TYPES, "readystatechange", "visibilitychange",
 ]);
 
-export function installPrototypeEventHandlers(prototype, types) {
+// The event handler IDL attributes of `types` on `prototype`, recorded as
+// the binding `interfaceName` (GlobalEventHandlers, DocumentEventHandlers),
+// whose members tools/write-dom-module-interface.js gives from the same
+// lists.
+export function installPrototypeEventHandlers(prototype, types, interfaceName) {
   for (const type of types) {
     Object.defineProperty(prototype, `on${type}`, {
       configurable: true,
@@ -261,4 +266,5 @@ export function installPrototypeEventHandlers(prototype, types) {
       },
     });
   }
+  recordInstalledBinding(prototype, interfaceName);
 }

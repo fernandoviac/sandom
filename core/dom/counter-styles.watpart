@@ -1,0 +1,482 @@
+  ;; Counter styles (CSS Counter Styles 3): one record per style, the
+  ;; registry of their names, and the algorithm that generates a counter
+  ;; representation (§ 2.2). The predefined styles are the records of
+  ;; counter-styles.generated.watpart; core/tools/generate-counter-styles.js
+  ;; gives the record layout. Every offset in a record is from the record's
+  ;; start:
+  ;;   4 u8 system (1 cyclic, 2 fixed, 3 symbolic, 4 alphabetic, 5 numeric,
+  ;;     6 additive), 5 u8 algorithm (0 the system's), 6 u8 symbolic glyph,
+  ;;   8 i32 first symbol value, 12 symbol count, 16 symbol table,
+  ;;   20 range count (0 auto), 24 range table, then {offset, length} pairs:
+  ;;   28 name, 36 prefix, 44 suffix, 52 and 60 the negative sign's two
+  ;;   symbols, 72 the pad symbol (68 i32 the pad length), 80 fallback name.
+
+  ;; The predefined record named [$pointer, $pointer + $length): an exact
+  ;; match of a name, or an ASCII case-insensitive match of a name of CSS
+  ;; Counter Styles 3, which that specification lowercases on parse (§ 2.1).
+  ;; 0 when no predefined style has the name.
+  (func $counterStylePredefined (param $pointer i32) (param $length i32) (result i32)
+    (local $folded i32) (local $low i32) (local $high i32) (local $middle i32) (local $entry i32) (local $order i32)
+    (call $counterStyleEnsure)
+    (loop $passes
+      (local.set $low (i32.const 0))
+      (local.set $high (global.get $counterStyleNameCount))
+      (block $missed (loop $search
+        (br_if $missed (i32.ge_u (local.get $low) (local.get $high)))
+        (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+        (local.set $entry (i32.add (global.get $counterStyleBase) (i32.add (i32.const 4) (i32.shl (local.get $middle) (i32.const 4)))))
+        (local.set $order (call $counterStyleNameOrder (local.get $pointer) (local.get $length)
+          (i32.add (global.get $counterStyleBase) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry)) (local.get $folded)))
+        (if (i32.eqz (local.get $order))
+          (then
+            (if (i32.or (i32.eqz (local.get $folded)) (i32.and (i32.load offset=12 (local.get $entry)) (i32.const 1)))
+              (then (return (i32.add (global.get $counterStyleBase) (i32.load offset=8 (local.get $entry))))))
+            (br $missed)))
+        (if (i32.lt_s (local.get $order) (i32.const 0))
+          (then (local.set $high (local.get $middle)))
+          (else (local.set $low (i32.add (local.get $middle) (i32.const 1)))))
+        (br $search)))
+      (local.set $folded (i32.add (local.get $folded) (i32.const 1)))
+      (br_if $passes (i32.lt_u (local.get $folded) (i32.const 2))))
+    (i32.const 0))
+
+  ;; The byte order of [$pointer, +$length) against a registry name: negative,
+  ;; 0 or positive. With $folded, the bytes A-Z of the first compare as a-z.
+  (func $counterStyleNameOrder (param $pointer i32) (param $length i32) (param $name i32) (param $nameLength i32) (param $folded i32) (result i32)
+    (local $index i32) (local $byte i32) (local $other i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.or (i32.ge_u (local.get $index) (local.get $length)) (i32.ge_u (local.get $index) (local.get $nameLength))))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.and (local.get $folded) (i32.lt_u (i32.sub (local.get $byte) (i32.const 65)) (i32.const 26)))
+        (then (local.set $byte (i32.add (local.get $byte) (i32.const 32)))))
+      (local.set $other (i32.load8_u (i32.add (local.get $name) (local.get $index))))
+      (if (i32.ne (local.get $byte) (local.get $other)) (then (return (i32.sub (local.get $byte) (local.get $other)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.sub (local.get $length) (local.get $nameLength)))
+
+  ;; The counter style named [$pointer, +$length), or 0 when no style has
+  ;; the name.
+  (func $counterStyleNamed (param $pointer i32) (param $length i32) (result i32)
+    (call $counterStylePredefined (local.get $pointer) (local.get $length)))
+
+  (func $counterStyleDecimal (result i32)
+    (call $counterStyleEnsure)
+    (i32.add (global.get $counterStyleBase) (global.get $counterStyleDecimalOffset)))
+
+  ;; The style of a <counter-style-name>: a name that refers to no existing
+  ;; counter style acts as decimal (§ 5). With $counterStyleScope, the node
+  ;; index of the element that uses the name, the @counter-style rules of
+  ;; its tree scopes define names first (counter-style-rules.watpart).
+  (global $counterStyleScope (mut i32) (i32.const 0))
+  (func $counterStyleUsed (param $pointer i32) (param $length i32) (result i32)
+    (local $record i32)
+    ;; symbols() is an anonymous style (counter-style-rules.watpart).
+    (local.set $record (call $counterStyleSymbolsRecord (local.get $pointer) (local.get $length)))
+    (if (local.get $record) (then (return (local.get $record))))
+    (local.set $record
+      (if (result i32) (global.get $counterStyleScope)
+        (then (call $counterStyleResolve (global.get $counterStyleScope) (local.get $pointer) (local.get $length) (i32.const 0)))
+        (else (call $counterStyleNamed (local.get $pointer) (local.get $length)))))
+    (select (local.get $record) (call $counterStyleDecimal) (local.get $record)))
+
+  ;; The name of $record, with its length in $counterStyleTextLength.
+  (global $counterStyleTextLength (mut i32) (i32.const 0))
+  (func $counterStyleText (param $record i32) (param $field i32) (result i32)
+    (local $pair i32)
+    (local.set $pair (i32.add (local.get $record) (local.get $field)))
+    (global.set $counterStyleTextLength (i32.load offset=4 (local.get $pair)))
+    (i32.add (local.get $record) (i32.load (local.get $pair))))
+  (func $counterStyleName (param $record i32) (result i32)
+    (call $counterStyleText (local.get $record) (i32.const 28)))
+
+  ;; The engine's LIST_MARKER style of a list marker in $record: the
+  ;; geometric symbol of a predefined symbolic style (§ 6.3 lets the user
+  ;; agent draw them), else LIST_MARKER_COUNTER, a marker that paints text.
+  (func $counterStyleMarkerGlyph (param $record i32) (result i32)
+    (local $glyph i32)
+    (local.set $glyph (i32.load8_u offset=6 (local.get $record)))
+    (if (i32.eq (local.get $glyph) (i32.const 1)) (then (return (global.get $ENGINE_LIST_MARKER_DISC))))
+    (if (i32.eq (local.get $glyph) (i32.const 2)) (then (return (global.get $ENGINE_LIST_MARKER_CIRCLE))))
+    (if (i32.eq (local.get $glyph) (i32.const 3)) (then (return (global.get $ENGINE_LIST_MARKER_SQUARE))))
+    (if (i32.eq (local.get $glyph) (i32.const 4)) (then (return (global.get $ENGINE_LIST_MARKER_DISCLOSURE_CLOSED))))
+    (if (i32.eq (local.get $glyph) (i32.const 5)) (then (return (global.get $ENGINE_LIST_MARKER_DISCLOSURE_OPEN))))
+    (global.get $ENGINE_LIST_MARKER_COUNTER))
+
+  ;; The predefined symbolic counter style (<symbolic-glyph>, § 6.3) named
+  ;; [$pointer, +$length), or 0.
+  (func $counterStyleGlyphNamed (param $pointer i32) (param $length i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $counterStylePredefined (local.get $pointer) (local.get $length)))
+    (if (result i32) (local.get $record)
+      (then (select (local.get $record) (i32.const 0) (i32.load8_u offset=6 (local.get $record))))
+      (else (i32.const 0))))
+
+  ;; Whether the text of $record depends on the counter value: every style
+  ;; but a cyclic style of one symbol over its auto range.
+  (func $counterStyleNeedsValue (param $record i32) (result i32)
+    (i32.eqz (i32.and
+      (i32.and (i32.eq (i32.load8_u offset=4 (local.get $record)) (i32.const 1))
+        (i32.eq (i32.load offset=12 (local.get $record)) (i32.const 1)))
+      (i32.eqz (i32.load offset=20 (local.get $record))))))
+
+  ;; Whether $record uses a negative sign (§ 3.2): the symbolic,
+  ;; alphabetic, numeric and additive systems.
+  (func $counterStyleUsesNegative (param $record i32) (result i32)
+    (i32.ge_u (i32.load8_u offset=4 (local.get $record)) (i32.const 3)))
+
+  ;; Whether $value is in the range of $record (§ 3.5). The auto range is
+  ;; every value for cyclic, numeric and fixed, 1 and up for alphabetic and
+  ;; symbolic, 0 and up for additive.
+  (func $counterStyleInRange (param $record i32) (param $value i32) (result i32)
+    (local $count i32) (local $range i32) (local $system i32)
+    (local.set $count (i32.load offset=20 (local.get $record)))
+    (if (i32.eqz (local.get $count))
+      (then
+        (local.set $system (i32.load8_u offset=4 (local.get $record)))
+        (if (i32.or (i32.eq (local.get $system) (i32.const 3)) (i32.eq (local.get $system) (i32.const 4)))
+          (then (return (i32.ge_s (local.get $value) (i32.const 1)))))
+        (if (i32.eq (local.get $system) (i32.const 6))
+          (then (return (i32.ge_s (local.get $value) (i32.const 0)))))
+        (return (i32.const 1))))
+    (local.set $range (i32.add (local.get $record) (i32.load offset=24 (local.get $record))))
+    (block $done (loop $ranges
+      (br_if $done (i32.eqz (local.get $count)))
+      (if (i32.and (i32.ge_s (local.get $value) (i32.load (local.get $range)))
+            (i32.le_s (local.get $value) (i32.load offset=4 (local.get $range))))
+        (then (return (i32.const 1))))
+      (local.set $range (i32.add (local.get $range) (i32.const 8)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $ranges)))
+    (i32.const 0))
+
+  ;; ---- generation. A representation is generated twice: a measuring pass
+  ;; ($counterStyleMeasuring 1) counts its code points and grapheme clusters
+  ;; and decides whether the style can represent the value; then the
+  ;; emitting pass writes it through $serializeEmit.
+  (global $counterStyleMeasuring (mut i32) (i32.const 0))
+  (global $counterStyleCodePoints (mut i32) (i32.const 0))
+  (global $counterStyleClusters (mut i32) (i32.const 0))
+  (global $counterStyleClusterState (mut i32) (i32.const 0))
+  ;; The pad symbols the emitting pass prepends (§ 3.6).
+  (global $counterStylePadCount (mut i32) (i32.const 0))
+  ;; A user agent may use the fallback style for a representation longer
+  ;; than 60 code points (§ 2.2). Sandom does so, before it repeats a
+  ;; symbol more often than that.
+  (global $COUNTER_STYLE_MAXIMUM_CODE_POINTS i32 (i32.const 60))
+
+  (func $counterStyleSink (param $pointer i32) (param $length i32)
+    (local $end i32) (local $value i32) (local $break i32)
+    (if (i32.eqz (global.get $counterStyleMeasuring))
+      (then (call $serializeEmit (local.get $pointer) (local.get $length)) (return)))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $value (call $domStringRead (local.get $pointer) (local.get $end)))
+      (local.set $pointer (i32.add (local.get $pointer) (global.get $cssUnicodeWidth)))
+      (call $inputGraphemeStep (global.get $counterStyleClusterState) (local.get $value))
+      (global.set $counterStyleClusterState)
+      (local.set $break)
+      (if (i32.or (local.get $break) (i32.eqz (global.get $counterStyleCodePoints)))
+        (then (global.set $counterStyleClusters (i32.add (global.get $counterStyleClusters) (i32.const 1)))))
+      (global.set $counterStyleCodePoints (i32.add (global.get $counterStyleCodePoints) (i32.const 1)))
+      (br $scalars))))
+
+  ;; Starts a count of code points and grapheme clusters.
+  (func $counterStyleCountStart
+    (global.set $counterStyleCodePoints (i32.const 0))
+    (global.set $counterStyleClusters (i32.const 0))
+    (global.set $counterStyleClusterState (i32.const 0)))
+
+  (func $counterStyleSinkField (param $record i32) (param $field i32)
+    (call $counterStyleSink (call $counterStyleText (local.get $record) (local.get $field)) (global.get $counterStyleTextLength)))
+
+  ;; Symbol $index of $record (0-indexed), or the symbol of additive tuple
+  ;; $index.
+  (func $counterStyleSymbol (param $record i32) (param $index i32)
+    (local $entry i32)
+    (if (i32.eq (i32.load8_u offset=4 (local.get $record)) (i32.const 6))
+      (then (local.set $entry (i32.add (i32.add (local.get $record) (i32.load offset=16 (local.get $record)))
+        (i32.add (i32.mul (local.get $index) (i32.const 12)) (i32.const 4)))))
+      (else (local.set $entry (i32.add (i32.add (local.get $record) (i32.load offset=16 (local.get $record)))
+        (i32.shl (local.get $index) (i32.const 3))))))
+    (call $counterStyleSink (i32.add (local.get $record) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry))))
+
+  ;; The byte length of symbol $index, to tell an empty symbol.
+  (func $counterStyleSymbolLength (param $record i32) (param $index i32) (result i32)
+    (if (result i32) (i32.eq (i32.load8_u offset=4 (local.get $record)) (i32.const 6))
+      (then (i32.load offset=8 (i32.add (i32.add (local.get $record) (i32.load offset=16 (local.get $record)))
+        (i32.mul (local.get $index) (i32.const 12)))))
+      (else (i32.load offset=4 (i32.add (i32.add (local.get $record) (i32.load offset=16 (local.get $record)))
+        (i32.shl (local.get $index) (i32.const 3)))))))
+
+  ;; $value in base $base, its digits the symbols of $record, most
+  ;; significant first (numeric, § 3.1.5); alphabetic ($bijective) counts
+  ;; without a zero digit (§ 3.1.4).
+  (func $counterStyleDigits (param $record i32) (param $value i64) (param $base i64) (param $bijective i32)
+    (if (local.get $bijective) (then (local.set $value (i64.sub (local.get $value) (i64.const 1)))))
+    (if (i64.ge_u (local.get $value) (local.get $base))
+      (then (call $counterStyleDigits (local.get $record)
+        (i64.div_u (local.get $value) (local.get $base)) (local.get $base) (local.get $bijective))))
+    (call $counterStyleSymbol (local.get $record) (i32.wrap_i64 (i64.rem_u (local.get $value) (local.get $base)))))
+
+  ;; The initial representation of $value in the algorithm of $record (§
+  ;; 3.1); $value is the absolute value when the style uses a negative sign.
+  ;; Returns 0 when the algorithm cannot represent the value.
+  (func $counterStyleAlgorithm (param $record i32) (param $value i64) (result i32)
+    (local $system i32) (local $count i64) (local $index i64) (local $repeat i64) (local $tuple i32) (local $weight i64)
+    (local $symbols i64)
+    (if (i32.load8_u offset=5 (local.get $record))
+      (then (return (call $counterStyleComplex (local.get $record) (local.get $value)))))
+    (local.set $system (i32.load8_u offset=4 (local.get $record)))
+    (local.set $count (i64.extend_i32_u (i32.load offset=12 (local.get $record))))
+    ;; cyclic: symbol (value - 1) mod N.
+    (if (i32.eq (local.get $system) (i32.const 1))
+      (then
+        (local.set $index (i64.rem_s (i64.sub (local.get $value) (i64.const 1)) (local.get $count)))
+        (if (i64.lt_s (local.get $index) (i64.const 0)) (then (local.set $index (i64.add (local.get $index) (local.get $count)))))
+        (call $counterStyleSymbol (local.get $record) (i32.wrap_i64 (local.get $index)))
+        (return (i32.const 1))))
+    ;; fixed: the symbols from the first symbol value on, once.
+    (if (i32.eq (local.get $system) (i32.const 2))
+      (then
+        (local.set $index (i64.sub (local.get $value) (i64.extend_i32_s (i32.load offset=8 (local.get $record)))))
+        (if (i32.or (i64.lt_s (local.get $index) (i64.const 0)) (i64.ge_s (local.get $index) (local.get $count)))
+          (then (return (i32.const 0))))
+        (call $counterStyleSymbol (local.get $record) (i32.wrap_i64 (local.get $index)))
+        (return (i32.const 1))))
+    ;; symbolic: symbol (value - 1) mod N, ceil(value / N) times.
+    (if (i32.eq (local.get $system) (i32.const 3))
+      (then
+        (if (i64.lt_s (local.get $value) (i64.const 1)) (then (return (i32.const 0))))
+        (local.set $index (i64.rem_u (i64.sub (local.get $value) (i64.const 1)) (local.get $count)))
+        (if (i32.eqz (call $counterStyleSymbolLength (local.get $record) (i32.wrap_i64 (local.get $index))))
+          (then (return (i32.const 1))))
+        (local.set $repeat (i64.div_u (i64.add (local.get $value) (i64.sub (local.get $count) (i64.const 1))) (local.get $count)))
+        (if (i64.gt_u (local.get $repeat) (i64.extend_i32_u (global.get $COUNTER_STYLE_MAXIMUM_CODE_POINTS)))
+          (then (return (i32.const 0))))
+        (block $done (loop $copies
+          (br_if $done (i64.eqz (local.get $repeat)))
+          (call $counterStyleSymbol (local.get $record) (i32.wrap_i64 (local.get $index)))
+          (local.set $repeat (i64.sub (local.get $repeat) (i64.const 1)))
+          (br $copies)))
+        (return (i32.const 1))))
+    ;; alphabetic: bijective base N.
+    (if (i32.eq (local.get $system) (i32.const 4))
+      (then
+        (if (i64.lt_s (local.get $value) (i64.const 1)) (then (return (i32.const 0))))
+        (call $counterStyleDigits (local.get $record) (local.get $value) (local.get $count) (i32.const 1))
+        (return (i32.const 1))))
+    ;; numeric: base N.
+    (if (i32.eq (local.get $system) (i32.const 5))
+      (then
+        (call $counterStyleDigits (local.get $record) (local.get $value) (local.get $count) (i32.const 0))
+        (return (i32.const 1))))
+    ;; additive: the tuples in order of descending weight, each as often
+    ;; as it fits; 0 takes a tuple of weight 0.
+    (if (i64.eqz (local.get $value))
+      (then
+        (local.set $tuple (i32.add (local.get $record) (i32.load offset=16 (local.get $record))))
+        (block $none (loop $zero
+          (br_if $none (i64.eqz (local.get $count)))
+          (if (i32.eqz (i32.load (local.get $tuple)))
+            (then
+              (call $counterStyleSink (i32.add (local.get $record) (i32.load offset=4 (local.get $tuple))) (i32.load offset=8 (local.get $tuple)))
+              (return (i32.const 1))))
+          (local.set $tuple (i32.add (local.get $tuple) (i32.const 12)))
+          (local.set $count (i64.sub (local.get $count) (i64.const 1)))
+          (br $zero)))
+        (return (i32.const 0))))
+    (local.set $tuple (i32.add (local.get $record) (i32.load offset=16 (local.get $record))))
+    (block $done (loop $tuples
+      (br_if $done (i64.eqz (local.get $count)))
+      (local.set $weight (i64.extend_i32_u (i32.load (local.get $tuple))))
+      (if (i32.and (i64.ne (local.get $weight) (i64.const 0)) (i64.le_u (local.get $weight) (local.get $value)))
+        (then
+          (local.set $repeat (i64.div_u (local.get $value) (local.get $weight)))
+          (local.set $value (i64.sub (local.get $value) (i64.mul (local.get $weight) (local.get $repeat))))
+          (if (i32.load offset=8 (local.get $tuple))
+            (then
+              (local.set $symbols (i64.add (local.get $symbols) (local.get $repeat)))
+              (if (i64.gt_u (local.get $symbols) (i64.extend_i32_u (global.get $COUNTER_STYLE_MAXIMUM_CODE_POINTS)))
+                (then (return (i32.const 0))))
+              (block $placed (loop $copies
+                (br_if $placed (i64.eqz (local.get $repeat)))
+                (call $counterStyleSink (i32.add (local.get $record) (i32.load offset=4 (local.get $tuple))) (i32.load offset=8 (local.get $tuple)))
+                (local.set $repeat (i64.sub (local.get $repeat) (i64.const 1)))
+                (br $copies)))))
+          (if (i64.eqz (local.get $value)) (then (return (i32.const 1))))))
+      (local.set $tuple (i32.add (local.get $tuple) (i32.const 12)))
+      (local.set $count (i64.sub (local.get $count) (i64.const 1)))
+      (br $tuples)))
+    (i32.const 0))
+
+  ;; The value the algorithm of $record receives: the absolute value of a
+  ;; negative value when the style uses a negative sign.
+  (func $counterStyleMagnitude (param $record i32) (param $value i32) (result i64)
+    (if (result i64) (i32.and (i32.lt_s (local.get $value) (i32.const 0)) (call $counterStyleUsesNegative (local.get $record)))
+      (then (i64.sub (i64.const 0) (i64.extend_i32_s (local.get $value))))
+      (else (i64.extend_i32_s (local.get $value)))))
+
+  ;; The measuring pass of $value in $record: whether the style represents
+  ;; it in its range, within the 60 code points, and the pad count of the
+  ;; emitting pass in $counterStylePadCount.
+  (func $counterStyleRepresents (param $record i32) (param $value i32) (result i32)
+    (local $represented i32) (local $codePoints i32) (local $clusters i32) (local $difference i64)
+    (if (i32.eqz (call $counterStyleInRange (local.get $record) (local.get $value))) (then (return (i32.const 0))))
+    (global.set $counterStyleMeasuring (i32.const 1))
+    (call $counterStyleCountStart)
+    (local.set $represented (call $counterStyleAlgorithm (local.get $record) (call $counterStyleMagnitude (local.get $record) (local.get $value))))
+    (local.set $codePoints (global.get $counterStyleCodePoints))
+    (local.set $clusters (global.get $counterStyleClusters))
+    ;; pad (§ 3.6): the pad length less the grapheme clusters of the
+    ;; initial representation and, for a negative value, of the negative
+    ;; sign.
+    (local.set $difference (i64.sub (i64.extend_i32_s (i32.load offset=68 (local.get $record))) (i64.extend_i32_u (local.get $clusters))))
+    (if (i32.and (i32.lt_s (local.get $value) (i32.const 0)) (call $counterStyleUsesNegative (local.get $record)))
+      (then
+        (call $counterStyleCountStart)
+        (call $counterStyleSinkField (local.get $record) (i32.const 52))
+        (local.set $difference (i64.sub (local.get $difference) (i64.extend_i32_u (global.get $counterStyleClusters))))
+        (call $counterStyleCountStart)
+        (call $counterStyleSinkField (local.get $record) (i32.const 60))
+        (local.set $difference (i64.sub (local.get $difference) (i64.extend_i32_u (global.get $counterStyleClusters))))))
+    (global.set $counterStylePadCount (i32.const 0))
+    (if (i64.gt_s (local.get $difference) (i64.const 0))
+      (then
+        (call $counterStyleCountStart)
+        (call $counterStyleSinkField (local.get $record) (i32.const 72))
+        (if (global.get $counterStyleCodePoints)
+          (then
+            (if (i64.gt_u (i64.mul (local.get $difference) (i64.extend_i32_u (global.get $counterStyleCodePoints)))
+                  (i64.extend_i32_u (global.get $COUNTER_STYLE_MAXIMUM_CODE_POINTS)))
+              (then (local.set $represented (i32.const 0))))
+            (local.set $codePoints (i32.add (local.get $codePoints)
+              (i32.wrap_i64 (i64.mul (local.get $difference) (i64.extend_i32_u (global.get $counterStyleCodePoints))))))
+            (global.set $counterStylePadCount (i32.wrap_i64 (local.get $difference)))))))
+    (global.set $counterStyleMeasuring (i32.const 0))
+    (i32.and (local.get $represented)
+      (i32.le_u (local.get $codePoints) (global.get $COUNTER_STYLE_MAXIMUM_CODE_POINTS))))
+
+  ;; The fallback style of $record (§ 3.7); decimal for a name of no style.
+  (func $counterStyleFallback (param $record i32) (result i32)
+    (call $counterStyleUsed (call $counterStyleText (local.get $record) (i32.const 80)) (global.get $counterStyleTextLength)))
+
+  ;; Generates the counter representation of $value in $record (§ 2.2): the
+  ;; style, or its fallback styles in turn, that represents the value. A
+  ;; chain longer than the number of styles has a loop, and decimal
+  ;; represents the value.
+  (func $counterStyleEmit (param $record i32) (param $value i32)
+    (local $steps i32) (local $negative i32) (local $pad i32)
+    (block $found (loop $styles
+      (br_if $found (call $counterStyleRepresents (local.get $record) (local.get $value)))
+      (local.set $steps (i32.add (local.get $steps) (i32.const 1)))
+      (if (i32.gt_u (local.get $steps) (global.get $counterStyleNameCount))
+        (then
+          (local.set $record (call $counterStyleDecimal))
+          (drop (call $counterStyleRepresents (local.get $record) (local.get $value)))
+          (br $found)))
+      (local.set $record (call $counterStyleFallback (local.get $record)))
+      (br $styles)))
+    (local.set $negative (i32.and (i32.lt_s (local.get $value) (i32.const 0)) (call $counterStyleUsesNegative (local.get $record))))
+    (local.set $pad (global.get $counterStylePadCount))
+    (if (local.get $negative) (then (call $counterStyleSinkField (local.get $record) (i32.const 52))))
+    (block $padded (loop $pads
+      (br_if $padded (i32.eqz (local.get $pad)))
+      (call $counterStyleSinkField (local.get $record) (i32.const 72))
+      (local.set $pad (i32.sub (local.get $pad) (i32.const 1)))
+      (br $pads)))
+    (drop (call $counterStyleAlgorithm (local.get $record) (call $counterStyleMagnitude (local.get $record) (local.get $value))))
+    (if (local.get $negative) (then (call $counterStyleSinkField (local.get $record) (i32.const 60)))))
+
+  ;; The marker string of $value in $record (CSS Lists 3 § 3.1): the prefix,
+  ;; the counter representation and the suffix. The prefix and the suffix
+  ;; are those of $record also when a fallback style represents the value
+  ;; (CSS Counter Styles 3 § 2.2).
+  (func $counterStyleEmitMarker (param $record i32) (param $value i32)
+    (call $counterStyleSinkField (local.get $record) (i32.const 36))
+    (call $counterStyleEmit (local.get $record) (local.get $value))
+    (call $counterStyleSinkField (local.get $record) (i32.const 44)))
+
+  ;; The algorithms of CSS Counter Styles 3 § 7, by the algorithm byte of
+  ;; $record: 1-4 the Chinese longhand styles (informal 1 and 3), 5
+  ;; ethiopic-numeric, 6 nko-ordinal. $value is the absolute value.
+  (func $counterStyleComplex (param $record i32) (param $value i64) (result i32)
+    (local $algorithm i32)
+    (local.set $algorithm (i32.load8_u offset=5 (local.get $record)))
+    (if (i32.le_u (local.get $algorithm) (i32.const 4))
+      (then (return (call $counterStyleChinese (local.get $record) (local.get $value)
+        (i32.or (i32.eq (local.get $algorithm) (i32.const 1)) (i32.eq (local.get $algorithm) (i32.const 3)))))))
+    (if (i32.eq (local.get $algorithm) (i32.const 5))
+      (then (return (call $counterStyleEthiopic (local.get $record) (local.get $value)))))
+    ;; nko-ordinal (§ 7.3): decimal in the N'Ko digits, then U+0307 after
+    ;; a final 1 and U+0323 after any other final digit.
+    (call $counterStyleDigits (local.get $record) (local.get $value) (i64.const 10) (i32.const 0))
+    (call $counterStyleSymbol (local.get $record)
+      (select (i32.const 10) (i32.const 11) (i64.eq (i64.rem_u (local.get $value) (i64.const 10)) (i64.const 1))))
+    (i32.const 1))
+
+  ;; § 7.1.1.3: the value as a decimal number of at most four digits, each
+  ;; nonzero digit followed by its digit marker (symbols 10-12) but the
+  ;; ones; an informal style drops the tens digit of 10 to 19; trailing
+  ;; zeros drop and the other runs of zeros collapse into one zero.
+  (func $counterStyleChinese (param $record i32) (param $value i64) (param $informal i32) (result i32)
+    (local $place i32) (local $power i64) (local $digit i32) (local $started i32) (local $zero i32)
+    (if (i64.eqz (local.get $value))
+      (then (call $counterStyleSymbol (local.get $record) (i32.const 0)) (return (i32.const 1))))
+    (if (i64.gt_u (local.get $value) (i64.const 9999)) (then (return (i32.const 0))))
+    (local.set $place (i32.const 3))
+    (local.set $power (i64.const 1000))
+    (loop $places
+      (local.set $digit (i32.wrap_i64 (i64.rem_u (i64.div_u (local.get $value) (local.get $power)) (i64.const 10))))
+      (if (local.get $digit)
+        (then
+          (if (local.get $zero) (then (call $counterStyleSymbol (local.get $record) (i32.const 0))))
+          (local.set $zero (i32.const 0))
+          (if (i32.eqz (i32.and (i32.and (local.get $informal) (i32.eq (local.get $place) (i32.const 1)))
+                (i32.and (i64.ge_u (local.get $value) (i64.const 10)) (i64.le_u (local.get $value) (i64.const 19)))))
+            (then (call $counterStyleSymbol (local.get $record) (local.get $digit))))
+          (if (local.get $place)
+            (then (call $counterStyleSymbol (local.get $record) (i32.add (i32.const 9) (local.get $place)))))
+          (local.set $started (i32.const 1)))
+        (else (if (local.get $started) (then (local.set $zero (i32.const 1))))))
+      (local.set $power (i64.div_u (local.get $power) (i64.const 10)))
+      (local.set $place (i32.sub (local.get $place) (i32.const 1)))
+      (br_if $places (i32.ge_s (local.get $place) (i32.const 0))))
+    (i32.const 1))
+
+  ;; § 7.2: groups of two digits from the ones, indexed from 0; a group of
+  ;; value 0, or of value 1 that is the most significant or has an odd
+  ;; index, loses its digits; each odd group but one of value 0 takes
+  ;; U+137B (symbol 18), each even group but group 0 U+137C (symbol 19).
+  ;; Symbols 0-8 are the units 1-9, 9-17 the tens 10-90.
+  (func $counterStyleEthiopic (param $record i32) (param $value i64) (result i32)
+    (local $groups i32) (local $index i32) (local $power i64) (local $group i32)
+    (if (i64.lt_u (local.get $value) (i64.const 1)) (then (return (i32.const 0))))
+    (if (i64.eq (local.get $value) (i64.const 1))
+      (then (call $counterStyleSymbol (local.get $record) (i32.const 0)) (return (i32.const 1))))
+    (local.set $power (i64.const 1))
+    (block $counted (loop $count
+      (br_if $counted (i64.lt_u (local.get $value) (local.get $power)))
+      (local.set $groups (i32.add (local.get $groups) (i32.const 1)))
+      (local.set $power (i64.mul (local.get $power) (i64.const 100)))
+      (br $count)))
+    (local.set $index (i32.sub (local.get $groups) (i32.const 1)))
+    (loop $each
+      (local.set $power (i64.div_u (local.get $power) (i64.const 100)))
+      (local.set $group (i32.wrap_i64 (i64.rem_u (i64.div_u (local.get $value) (local.get $power)) (i64.const 100))))
+      (if (i32.eqz (i32.or (i32.eqz (local.get $group))
+            (i32.and (i32.eq (local.get $group) (i32.const 1))
+              (i32.or (i32.eq (local.get $index) (i32.sub (local.get $groups) (i32.const 1))) (i32.and (local.get $index) (i32.const 1))))))
+        (then
+          (if (i32.ge_u (local.get $group) (i32.const 10))
+            (then (call $counterStyleSymbol (local.get $record) (i32.add (i32.const 8) (i32.div_u (local.get $group) (i32.const 10))))))
+          (if (i32.rem_u (local.get $group) (i32.const 10))
+            (then (call $counterStyleSymbol (local.get $record) (i32.sub (i32.rem_u (local.get $group) (i32.const 10)) (i32.const 1)))))))
+      (if (i32.and (local.get $index) (i32.const 1))
+        (then (if (local.get $group) (then (call $counterStyleSymbol (local.get $record) (i32.const 18))))))
+      (if (i32.and (i32.eqz (i32.and (local.get $index) (i32.const 1))) (i32.ne (local.get $index) (i32.const 0)))
+        (then (call $counterStyleSymbol (local.get $record) (i32.const 19))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br_if $each (i32.ge_s (local.get $index) (i32.const 0))))
+    (i32.const 1))

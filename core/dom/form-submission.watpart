@@ -1,0 +1,592 @@
+  ;; Form submission from the entry list on (HTML §4.10.22.3, "Form
+  ;; submission algorithm", steps 6 to 26). Stage 15 of an input activation
+  ;; (input-activation.watpart) asks the host for the entry list (action
+  ;; 16): the host constructs it, which fires the formdata event
+  ;; (form_entry_list_begin), and gives its entries to
+  ;; form_submission_entries. Stage 36 ($formSubmissionNext) then checks
+  ;; again that the form can navigate, closes the form's dialog for method
+  ;; dialog ($topLayerFormDialog), and else plans to navigate: it encodes the
+  ;; entries for the action URL's scheme, the method and the enctype, makes
+  ;; the request the form's planned navigation and asks the host to queue
+  ;; its task (action 32, the token as detail). The task claims the request
+  ;; (form_navigation_claim), unless a later submission of the form
+  ;; replaced it, and navigates.
+  ;;
+  ;; Sandom documents are UTF-8, and Sandom encodes each submission in
+  ;; UTF-8: it does not read accept-charset. File bytes stay in the host: a
+  ;; multipart/form-data body names each file part by its entry index.
+  ;;
+  ;; The form's planned navigation is control record@148 of the form
+  ;; (input-controls.watpart): an owned buffer of the token (u32), the
+  ;; request's byte length (u32) and the request.
+  (global $FORM_SUBMISSION_STAGE_PLAN i32 (i32.const 36))
+  ;; A record of form_submission_entries: kind (FORM_ENTRY_STRING or
+  ;; FORM_ENTRY_FILE), the byte lengths of the name, the value and the type
+  ;; (u32 each), then their UTF-8 bytes. The value of a file is its name;
+  ;; only a file has a type.
+  (global $FORM_SUBMISSION_ENTRY_HEADER i32 (i32.const 16))
+  ;; The request of form_navigation_claim: the method@0
+  ;; (FORM_NAVIGATION_GET or FORM_NAVIGATION_POST), 1 for history handling
+  ;; replace@4, the byte lengths of the URL@8, the target@12 and the
+  ;; content type@16, the body segment count@20 (u32 each), then the URL,
+  ;; the target and the content type, then the segments. A segment is its
+  ;; kind and a word (u32 each): FORM_BODY_BYTES with its byte length and
+  ;; the bytes, or FORM_BODY_FILE with the index of the file's entry.
+  (global $FORM_NAVIGATION_METHOD i32 (i32.const 0))
+  (global $FORM_NAVIGATION_REPLACE i32 (i32.const 4))
+  (global $FORM_NAVIGATION_URL i32 (i32.const 8))
+  (global $FORM_NAVIGATION_TARGET i32 (i32.const 12))
+  (global $FORM_NAVIGATION_CONTENT_TYPE i32 (i32.const 16))
+  (global $FORM_NAVIGATION_SEGMENTS i32 (i32.const 20))
+  (global $FORM_NAVIGATION_HEADER i32 (i32.const 24))
+  (global $FORM_NAVIGATION_GET i32 (i32.const 0))
+  (global $FORM_NAVIGATION_POST i32 (i32.const 1))
+  (global $FORM_BODY_BYTES i32 (i32.const 0))
+  (global $FORM_BODY_FILE i32 (i32.const 1))
+  (global $FORM_BODY_SEGMENT_HEADER i32 (i32.const 8))
+
+  ;; The entry list that form_submission_entries gave (owned), for form
+  ;; $formSubmissionForm; $formSubmissionLoaded is 1 when the form's
+  ;; document had completely loaded.
+  (global $formSubmissionForm (mut i64) (i64.const 0))
+  (global $formSubmissionEntries (mut i32) (i32.const 0))
+  (global $formSubmissionLength (mut i32) (i32.const 0))
+  (global $formSubmissionCount (mut i32) (i32.const 0))
+  (global $formSubmissionLoaded (mut i32) (i32.const 0))
+  ;; The last planned navigation's token, and the state of the boundary
+  ;; generator (xorshift32).
+  (global $formSubmissionToken (mut i32) (i32.const 0))
+  (global $formSubmissionSeed (mut i32) (i32.const 0x2545f491))
+  ;; The open bytes segment of the request: its header's offset in the
+  ;; specified buffer, -1 for none; the segment count.
+  (global $formSubmissionSegment (mut i32) (i32.const -1))
+  (global $formSubmissionSegments (mut i32) (i32.const 0))
+
+  (data (i32.const 0x036be000) "action")
+  (data (i32.const 0x036be008) "formaction")
+  (data (i32.const 0x036be018) "enctype")
+  (data (i32.const 0x036be020) "formenctype")
+  (data (i32.const 0x036be030) "target")
+  (data (i32.const 0x036be038) "formtarget")
+  (data (i32.const 0x036be048) "_self")
+  (data (i32.const 0x036be050) "_blank")
+  (data (i32.const 0x036be058) "_parent")
+  (data (i32.const 0x036be060) "_top")
+  (data (i32.const 0x036be068) "post")
+  (data (i32.const 0x036be070) "multipart/form-data")
+  (data (i32.const 0x036be088) "text/plain")
+  (data (i32.const 0x036be098) "application/x-www-form-urlencoded")
+  (data (i32.const 0x036be0c0) "; boundary=")
+  (data (i32.const 0x036be0d0) "----SandomFormBoundary")
+  (data (i32.const 0x036be0f0) "Content-Disposition: form-data; name=\"")
+  (data (i32.const 0x036be120) "\"; filename=\"")
+  (data (i32.const 0x036be130) "Content-Type: ")
+  (data (i32.const 0x036be140) "application/octet-stream")
+  (data (i32.const 0x036be168) "ftp")
+  (data (i32.const 0x036be170) "javascript")
+  (data (i32.const 0x036be180) "data")
+  (data (i32.const 0x036be188) "mailto")
+  (data (i32.const 0x036be190) "body=")
+  (data (i32.const 0x036be1a0) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+  (data (i32.const 0x036be1e0) "0123456789ABCDEF")
+  (data (i32.const 0x036be200) "form_submission_entries: malformed entry records")
+
+  ;; Whether form $form is constructing its entry list (step 2: such a
+  ;; form does not submit).
+  (func $formSubmissionConstructing (param $form i64) (result i32)
+    (local $record i32)
+    (local.set $record (call $inputControlRecord (i32.wrap_i64 (local.get $form)) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.ne (i32.load offset=112 (local.get $record)) (i32.const 0)))
+
+  ;; Releases the form's planned navigation of control record $entry.
+  (func $formSubmissionReleaseRecord (param $entry i32)
+    (call $free (i32.load offset=148 (local.get $entry)))
+    (i32.store offset=148 (local.get $entry) (i32.const 0)))
+
+  ;; Drops the entry list that form_submission_entries gave.
+  (func $formSubmissionDiscard
+    (call $free (global.get $formSubmissionEntries))
+    (global.set $formSubmissionEntries (i32.const 0))
+    (global.set $formSubmissionLength (i32.const 0))
+    (global.set $formSubmissionCount (i32.const 0))
+    (global.set $formSubmissionForm (i64.const 0)))
+
+  ;; Whether the $count records at [$pointer, +$length) are well formed and
+  ;; end at $length.
+  (func $formSubmissionRecordsValid (param $pointer i32) (param $length i32) (param $count i32) (result i32)
+    (local $at i32) (local $index i32) (local $record i32) (local $rest i32)
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.gt_u (global.get $FORM_SUBMISSION_ENTRY_HEADER) (i32.sub (local.get $length) (local.get $at)))
+        (then (return (i32.const 0))))
+      (local.set $record (i32.add (local.get $pointer) (local.get $at)))
+      (if (i32.gt_u (i32.load (local.get $record)) (global.get $FORM_ENTRY_FILE)) (then (return (i32.const 0))))
+      (local.set $at (i32.add (local.get $at) (global.get $FORM_SUBMISSION_ENTRY_HEADER)))
+      (local.set $rest (i32.sub (local.get $length) (local.get $at)))
+      (if (i32.gt_u (i32.load offset=4 (local.get $record)) (local.get $rest)) (then (return (i32.const 0))))
+      (local.set $rest (i32.sub (local.get $rest) (i32.load offset=4 (local.get $record))))
+      (if (i32.gt_u (i32.load offset=8 (local.get $record)) (local.get $rest)) (then (return (i32.const 0))))
+      (local.set $rest (i32.sub (local.get $rest) (i32.load offset=8 (local.get $record))))
+      (if (i32.gt_u (i32.load offset=12 (local.get $record)) (local.get $rest)) (then (return (i32.const 0))))
+      (local.set $at (i32.sub (local.get $length)
+        (i32.sub (local.get $rest) (i32.load offset=12 (local.get $record)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (i32.eq (local.get $at) (local.get $length)))
+
+  ;; The host's entry list of form $handle (step 7, after the formdata
+  ;; event): $count records at [$pointer, +$length). $loaded is 1 when the
+  ;; form's document has completely loaded.
+  (func (export "form_submission_entries") (param $handle i64) (param $loaded i32)
+    (param $pointer i32) (param $length i32) (param $count i32) (result i32)
+    (local $copy i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $formSubmissionRecordsValid (local.get $pointer) (local.get $length) (local.get $count)))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x036be200) (i32.const 48) (i32.const 0) (i32.const 0))
+        (return (i32.const 0))))
+    (call $formSubmissionDiscard)
+    (local.set $copy (call $allocate (select (local.get $length) (i32.const 1) (local.get $length))))
+    (memory.copy (local.get $copy) (local.get $pointer) (local.get $length))
+    (global.set $formSubmissionEntries (local.get $copy))
+    (global.set $formSubmissionLength (local.get $length))
+    (global.set $formSubmissionCount (local.get $count))
+    (global.set $formSubmissionLoaded (i32.ne (local.get $loaded) (i32.const 0)))
+    (global.set $formSubmissionForm (local.get $handle))
+    (i32.const 1))
+
+  ;; The attribute $submitterName of submitter $submitter (0 for none),
+  ;; else the attribute $formName of form $form, or 0.
+  (func $formSubmissionAttribute (param $form i64) (param $submitter i64)
+    (param $formName i32) (param $formLength i32) (param $submitterName i32) (param $submitterLength i32) (result i32)
+    (local $attribute i32)
+    (if (i64.ne (local.get $submitter) (i64.const 0)) (then
+      (local.set $attribute (call $findAttribute (call $selectionNode (i32.wrap_i64 (local.get $submitter)))
+        (local.get $submitterName) (local.get $submitterLength)))
+      (if (local.get $attribute) (then (return (local.get $attribute))))))
+    (call $findAttribute (call $selectionNode (i32.wrap_i64 (local.get $form))) (local.get $formName) (local.get $formLength)))
+
+  ;; Whether the value of attribute $attribute is an ASCII case-insensitive
+  ;; match for the lowercase [$pointer, +$length).
+  (func $formSubmissionKeyword (param $attribute i32) (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (call $attributeNameMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+      (local.get $pointer) (local.get $length) (i32.const 1)))
+
+  ;; The submitter element's method (the method and formmethod attributes,
+  ;; both with the invalid value default GET): 0 GET, 1 POST, 2 dialog.
+  (func $formSubmissionMethod (param $form i64) (param $submitter i64) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $formSubmissionAttribute (local.get $form) (local.get $submitter)
+      (i32.const 0x036c3638) (i32.const 6) (i32.const 0x036c3640) (i32.const 10)))
+    (if (call $formSubmissionKeyword (local.get $attribute) (i32.const 0x036be068) (i32.const 4)) (then (return (i32.const 1))))
+    (if (call $formSubmissionKeyword (local.get $attribute) (i32.const 0x036c3400) (i32.const 6)) (then (return (i32.const 2))))
+    (i32.const 0))
+
+  ;; The submitter element's enctype (the enctype and formenctype
+  ;; attributes, both with the invalid value default urlencoded): 0
+  ;; application/x-www-form-urlencoded, 1 multipart/form-data, 2 text/plain.
+  (func $formSubmissionEnctype (param $form i64) (param $submitter i64) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $formSubmissionAttribute (local.get $form) (local.get $submitter)
+      (i32.const 0x036be018) (i32.const 7) (i32.const 0x036be020) (i32.const 11)))
+    (if (call $formSubmissionKeyword (local.get $attribute) (i32.const 0x036be070) (i32.const 19)) (then (return (i32.const 1))))
+    (if (call $formSubmissionKeyword (local.get $attribute) (i32.const 0x036be088) (i32.const 10)) (then (return (i32.const 2))))
+    (i32.const 0))
+
+  ;; The target attribute of the first base element of document $document
+  ;; with one, or 0.
+  (func $formSubmissionBaseTarget (param $document i32) (result i32)
+    (local $index i32) (local $attribute i32)
+    (local.set $index (call $formNext (local.get $document) (local.get $document)))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $formHtmlTag (local.get $index) (i32.const 0x036cd440) (i32.const 4)) (then
+        (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036be030) (i32.const 6)))
+        (if (local.get $attribute) (then (return (local.get $attribute))))))
+      (local.set $index (call $formNext (local.get $index) (local.get $document)))
+      (br $walk)))
+    (i32.const 0))
+
+  ;; Whether [$pointer, +$length) holds an ASCII tab or newline and a "<"
+  ;; (HTML "get an element's target", step 2).
+  (func $formSubmissionTargetUnsafe (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $byte i32) (local $newline i32) (local $less i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 9)) (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13))))
+        (then (local.set $newline (i32.const 1))))
+      (if (i32.eq (local.get $byte) (i32.const 60)) (then (local.set $less (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.and (local.get $newline) (local.get $less)))
+
+  ;; Appends byte $byte to the specified buffer as mode $mode gives it: 0
+  ;; the application/x-www-form-urlencoded percent-encode set with a space
+  ;; as "+", 1 the same with a space as "%20", 2 the default encode set of
+  ;; UTF-8 percent-encode, 3 the byte itself, 4 a multipart/form-data name
+  ;; or filename (LF as "%0A", CR as "%0D" and '"' as "%22").
+  (func $formSubmissionEmit (param $byte i32) (param $mode i32)
+    (local $escape i32)
+    (if (i32.eq (local.get $mode) (i32.const 3)) (then (call $specifiedByte (local.get $byte)) (return)))
+    (if (i32.eq (local.get $mode) (i32.const 4))
+      (then (local.set $escape (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13)))
+        (i32.eq (local.get $byte) (i32.const 34)))))
+      (else (if (i32.eq (local.get $mode) (i32.const 2))
+        (then (local.set $escape (i32.or (i32.or (i32.le_u (local.get $byte) (i32.const 32)) (i32.ge_u (local.get $byte) (i32.const 127)))
+          (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 35)))
+            (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 60)) (i32.eq (local.get $byte) (i32.const 62)))
+              (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 63)) (i32.eq (local.get $byte) (i32.const 96)))
+                (i32.or (i32.eq (local.get $byte) (i32.const 123)) (i32.eq (local.get $byte) (i32.const 125)))))))))
+        (else
+          (if (i32.and (i32.eq (local.get $byte) (i32.const 32)) (i32.eqz (local.get $mode)))
+            (then (call $specifiedByte (i32.const 43)) (return)))
+          (local.set $escape (i32.eqz (i32.or
+            (i32.or (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57)))
+              (i32.and (i32.ge_u (i32.or (local.get $byte) (i32.const 32)) (i32.const 97))
+                (i32.le_u (i32.or (local.get $byte) (i32.const 32)) (i32.const 122))))
+            (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 42)) (i32.eq (local.get $byte) (i32.const 45)))
+              (i32.or (i32.eq (local.get $byte) (i32.const 46)) (i32.eq (local.get $byte) (i32.const 95)))))))))))
+    (if (i32.eqz (local.get $escape)) (then (call $specifiedByte (local.get $byte)) (return)))
+    (call $specifiedByte (i32.const 37))
+    (call $specifiedByte (i32.load8_u (i32.add (i32.const 0x036be1e0) (i32.shr_u (local.get $byte) (i32.const 4)))))
+    (call $specifiedByte (i32.load8_u (i32.add (i32.const 0x036be1e0) (i32.and (local.get $byte) (i32.const 15))))))
+
+  ;; Appends [$pointer, +$length) in mode $mode; with $normalize, each CR
+  ;; not followed by LF and each LF not preceded by CR first becomes CR LF
+  ;; (HTML "convert to a list of name-value pairs").
+  (func $formSubmissionString (param $pointer i32) (param $length i32) (param $mode i32) (param $normalize i32)
+    (local $index i32) (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (if (i32.and (local.get $normalize) (i32.or (i32.eq (local.get $byte) (i32.const 13)) (i32.eq (local.get $byte) (i32.const 10))))
+        (then
+          (if (i32.and (i32.eq (local.get $byte) (i32.const 13)) (i32.lt_u (local.get $index) (local.get $length)))
+            (then (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 10))
+              (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))))
+          (call $formSubmissionEmit (i32.const 13) (local.get $mode))
+          (call $formSubmissionEmit (i32.const 10) (local.get $mode)))
+        (else (call $formSubmissionEmit (local.get $byte) (local.get $mode))))
+      (br $bytes))))
+
+  ;; The name, value and type of entry record $record.
+  (func $formSubmissionName (param $record i32) (result i32)
+    (i32.add (local.get $record) (global.get $FORM_SUBMISSION_ENTRY_HEADER)))
+  (func $formSubmissionValue (param $record i32) (result i32)
+    (i32.add (call $formSubmissionName (local.get $record)) (i32.load offset=4 (local.get $record))))
+  (func $formSubmissionType (param $record i32) (result i32)
+    (i32.add (call $formSubmissionValue (local.get $record)) (i32.load offset=8 (local.get $record))))
+  (func $formSubmissionNextRecord (param $record i32) (result i32)
+    (i32.add (call $formSubmissionType (local.get $record)) (i32.load offset=12 (local.get $record))))
+
+  ;; The entries as name-value pairs, through the
+  ;; application/x-www-form-urlencoded serializer (URL Standard) in mode
+  ;; $mode (0, or 1 for "Mail with headers"), or, for $plain, through the
+  ;; text/plain encoding algorithm (HTML §4.10.22.9) in mode $mode (3, or
+  ;; 2 for "Mail as body"). A file's value is its name.
+  (func $formSubmissionPairs (param $mode i32) (param $plain i32)
+    (local $record i32) (local $index i32)
+    (local.set $record (global.get $formSubmissionEntries))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $formSubmissionCount)))
+      (if (i32.and (i32.eqz (local.get $plain)) (i32.ne (local.get $index) (i32.const 0)))
+        (then (call $specifiedByte (i32.const 38))))
+      (call $formSubmissionString (call $formSubmissionName (local.get $record)) (i32.load offset=4 (local.get $record))
+        (local.get $mode) (i32.const 1))
+      (call $formSubmissionEmit (i32.const 61) (select (local.get $mode) (i32.const 3) (local.get $plain)))
+      (call $formSubmissionString (call $formSubmissionValue (local.get $record)) (i32.load offset=8 (local.get $record))
+        (local.get $mode) (i32.const 1))
+      (if (local.get $plain) (then
+        (call $formSubmissionEmit (i32.const 13) (local.get $mode))
+        (call $formSubmissionEmit (i32.const 10) (local.get $mode))))
+      (local.set $record (call $formSubmissionNextRecord (local.get $record)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries))))
+
+  ;; Opens a bytes segment of the body unless one is open.
+  (func $formSubmissionSegmentOpen
+    (if (i32.ge_s (global.get $formSubmissionSegment) (i32.const 0)) (then (return)))
+    (global.set $formSubmissionSegment (global.get $specifiedLength))
+    (global.set $formSubmissionSegments (i32.add (global.get $formSubmissionSegments) (i32.const 1)))
+    (call $formEntryWord (global.get $FORM_BODY_BYTES))
+    (call $formEntryWord (i32.const 0)))
+  ;; Closes the open bytes segment with its byte length.
+  (func $formSubmissionSegmentClose
+    (local $header i32)
+    (if (i32.lt_s (global.get $formSubmissionSegment) (i32.const 0)) (then (return)))
+    (local.set $header (i32.add (global.get $specifiedPointer) (global.get $formSubmissionSegment)))
+    (i32.store offset=4 (local.get $header)
+      (i32.sub (global.get $specifiedLength) (i32.add (global.get $formSubmissionSegment) (global.get $FORM_BODY_SEGMENT_HEADER))))
+    (global.set $formSubmissionSegment (i32.const -1)))
+
+  ;; A new multipart/form-data boundary string: "----SandomFormBoundary"
+  ;; and 16 letters and digits, at a transient address of 38 bytes.
+  (func $formSubmissionBoundary (result i32)
+    (local $boundary i32) (local $index i32) (local $seed i32)
+    (local.set $boundary (call $allocateTransient (i32.const 38)))
+    (memory.copy (local.get $boundary) (i32.const 0x036be0d0) (i32.const 22))
+    (local.set $seed (global.get $formSubmissionSeed))
+    (block $done (loop $letters
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 16)))
+      (local.set $seed (i32.xor (local.get $seed) (i32.shl (local.get $seed) (i32.const 13))))
+      (local.set $seed (i32.xor (local.get $seed) (i32.shr_u (local.get $seed) (i32.const 17))))
+      (local.set $seed (i32.xor (local.get $seed) (i32.shl (local.get $seed) (i32.const 5))))
+      (i32.store8 (i32.add (local.get $boundary) (i32.add (i32.const 22) (local.get $index)))
+        (i32.load8_u (i32.add (i32.const 0x036be1a0) (i32.rem_u (local.get $seed) (i32.const 62)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $letters)))
+    (global.set $formSubmissionSeed (local.get $seed))
+    (local.get $boundary))
+
+  ;; The multipart/form-data encoding algorithm (HTML §4.10.22.8, RFC
+  ;; 7578) with boundary $boundary, as body segments: each file part's
+  ;; content is a FORM_BODY_FILE segment.
+  (func $formSubmissionMultipart (param $boundary i32)
+    (local $record i32) (local $index i32)
+    (local.set $record (global.get $formSubmissionEntries))
+    (call $formSubmissionSegmentOpen)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $formSubmissionCount)))
+      (call $specifiedAppend (i32.const 0x036be0d0) (i32.const 2))
+      (call $specifiedAppend (local.get $boundary) (i32.const 38))
+      (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+      (call $specifiedAppend (i32.const 0x036be0f0) (i32.const 38))
+      (call $formSubmissionString (call $formSubmissionName (local.get $record)) (i32.load offset=4 (local.get $record))
+        (i32.const 4) (i32.const 1))
+      (if (i32.eq (i32.load (local.get $record)) (global.get $FORM_ENTRY_FILE))
+        (then
+          (call $specifiedAppend (i32.const 0x036be120) (i32.const 13))
+          (call $formSubmissionString (call $formSubmissionValue (local.get $record)) (i32.load offset=8 (local.get $record))
+            (i32.const 4) (i32.const 0))
+          (call $specifiedByte (i32.const 34))
+          (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+          (call $specifiedAppend (i32.const 0x036be130) (i32.const 14))
+          (if (i32.load offset=12 (local.get $record))
+            (then (call $specifiedAppend (call $formSubmissionType (local.get $record)) (i32.load offset=12 (local.get $record))))
+            (else (call $specifiedAppend (i32.const 0x036be140) (i32.const 24))))
+          (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+          (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+          (call $formSubmissionSegmentClose)
+          (global.set $formSubmissionSegments (i32.add (global.get $formSubmissionSegments) (i32.const 1)))
+          (call $formEntryWord (global.get $FORM_BODY_FILE))
+          (call $formEntryWord (local.get $index))
+          (call $formSubmissionSegmentOpen))
+        (else
+          (call $specifiedByte (i32.const 34))
+          (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+          (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+          (call $formSubmissionString (call $formSubmissionValue (local.get $record)) (i32.load offset=8 (local.get $record))
+            (i32.const 3) (i32.const 1))))
+      (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+      (local.set $record (call $formSubmissionNextRecord (local.get $record)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (call $specifiedAppend (i32.const 0x036be0d0) (i32.const 2))
+    (call $specifiedAppend (local.get $boundary) (i32.const 38))
+    (call $specifiedAppend (i32.const 0x036be0d0) (i32.const 2))
+    (call $specifiedByte (i32.const 13)) (call $specifiedByte (i32.const 10))
+    (call $formSubmissionSegmentClose))
+
+  ;; Whether the scheme [$pointer, +$length) is [$name, +$nameLength).
+  (func $formSubmissionScheme (param $pointer i32) (param $length i32) (param $name i32) (param $nameLength i32) (result i32)
+    (call $stringsEqual (local.get $pointer) (local.get $length) (local.get $name) (local.get $nameLength)))
+
+  ;; Plans the navigation of form $form, submitted from $submitter (0 when
+  ;; the form submits itself) with method $method (0 GET, 1 POST), with the
+  ;; entry list of form_submission_entries (steps 12 to 26). Returns the
+  ;; planned navigation's token, or 0 when the form does not navigate: its
+  ;; action does not parse.
+  (func $formSubmissionPlan (param $form i64) (param $submitter i64) (param $method i32) (result i32)
+    (local $document i32) (local $attribute i32) (local $action i32) (local $actionLength i32)
+    (local $href i32) (local $hrefLength i32) (local $index i32) (local $byte i32)
+    (local $colon i32) (local $query i32) (local $fragment i32)
+    (local $enctype i32) (local $target i32) (local $targetLength i32) (local $self i32)
+    (local $behavior i32) (local $boundary i32) (local $record i32) (local $planned i32) (local $token i32)
+    (local.set $document (i32.load offset=12 (call $selectionNode (i32.wrap_i64 (local.get $form)))))
+    ;; Steps 12 to 15: the action URL, parsed against the document base URL.
+    (local.set $attribute (call $formSubmissionAttribute (local.get $form) (local.get $submitter)
+      (i32.const 0x036be000) (i32.const 6) (i32.const 0x036be008) (i32.const 10)))
+    (if (local.get $attribute) (then
+      (local.set $action (i32.load offset=36 (local.get $attribute)))
+      (local.set $actionLength (i32.load offset=40 (local.get $attribute)))))
+    (if (i32.eqz (local.get $actionLength)) (then
+      (local.set $action (i32.load offset=100 (call $selectionNode (local.get $document))))
+      (local.set $actionLength (i32.load offset=104 (call $selectionNode (local.get $document))))))
+    (call $urlDocumentBase (local.get $document))
+    (if (i32.eqz (call $urlParse (local.get $action) (local.get $actionLength) (global.get $urlHref) (global.get $urlHrefLength)))
+      (then (return (i32.const 0))))
+    (local.set $href (global.get $urlHref))
+    (local.set $hrefLength (global.get $urlHrefLength))
+    ;; The scheme ends at the first ":"; the query starts at the first "?"
+    ;; before the fragment's "#".
+    (local.set $colon (i32.const -1))
+    (local.set $query (i32.const -1))
+    (local.set $fragment (local.get $hrefLength))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $hrefLength)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $href) (local.get $index))))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 58)) (i32.lt_s (local.get $colon) (i32.const 0)))
+        (then (local.set $colon (local.get $index))))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 63)) (i32.lt_s (local.get $query) (i32.const 0)))
+        (then (local.set $query (local.get $index))))
+      (if (i32.eq (local.get $byte) (i32.const 35)) (then (local.set $fragment (local.get $index)) (br $done)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    ;; Step 26's behavior by scheme and method: 0 mutate action URL, 1
+    ;; submit as entity body, 2 get action URL, 3 mail with headers, 4 mail
+    ;; as body. A scheme the table does not name behaves as http.
+    (local.set $behavior (local.get $method))
+    (if (i32.or (call $formSubmissionScheme (local.get $href) (local.get $colon) (i32.const 0x036be168) (i32.const 3))
+          (call $formSubmissionScheme (local.get $href) (local.get $colon) (i32.const 0x036be170) (i32.const 10)))
+      (then (local.set $behavior (i32.const 2))))
+    (if (i32.and (call $formSubmissionScheme (local.get $href) (local.get $colon) (i32.const 0x036be180) (i32.const 4))
+          (i32.eq (local.get $method) (i32.const 1)))
+      (then (local.set $behavior (i32.const 2))))
+    (if (call $formSubmissionScheme (local.get $href) (local.get $colon) (i32.const 0x036be188) (i32.const 6))
+      (then (local.set $behavior (i32.add (i32.const 3) (local.get $method)))))
+    (local.set $enctype (call $formSubmissionEnctype (local.get $form) (local.get $submitter)))
+    ;; Steps 18 to 23: the target (HTML "get an element's target") and the
+    ;; rules for choosing a navigable. Sandom's document is a top-level
+    ;; navigable without a parent: "", "_self", "_parent" and "_top" name
+    ;; it; "_blank" and any other name give a new navigable, whose name the
+    ;; request carries.
+    (local.set $attribute (call $formSubmissionAttribute (local.get $form) (local.get $submitter)
+      (i32.const 0x036be030) (i32.const 6) (i32.const 0x036be038) (i32.const 10)))
+    (if (i32.eqz (local.get $attribute))
+      (then (local.set $attribute (call $formSubmissionBaseTarget (local.get $document)))))
+    (if (local.get $attribute) (then
+      (local.set $target (i32.load offset=36 (local.get $attribute)))
+      (local.set $targetLength (i32.load offset=40 (local.get $attribute)))))
+    (if (call $formSubmissionTargetUnsafe (local.get $target) (local.get $targetLength)) (then
+      (local.set $target (i32.const 0x036be050))
+      (local.set $targetLength (i32.const 6))))
+    (local.set $self (i32.or (i32.eqz (local.get $targetLength))
+      (i32.or (call $attributeNameMatches (local.get $target) (local.get $targetLength) (i32.const 0x036be048) (i32.const 5) (i32.const 1))
+        (i32.or (call $attributeNameMatches (local.get $target) (local.get $targetLength) (i32.const 0x036be058) (i32.const 7) (i32.const 1))
+          (call $attributeNameMatches (local.get $target) (local.get $targetLength) (i32.const 0x036be060) (i32.const 4) (i32.const 1))))))
+    (if (local.get $self)
+      (then (local.set $target (i32.const 0x036be048)) (local.set $targetLength (i32.const 5)))
+      (else (if (call $attributeNameMatches (local.get $target) (local.get $targetLength) (i32.const 0x036be050) (i32.const 6) (i32.const 1))
+        (then (local.set $target (i32.const 0x036be050))))))
+    ;; The request: the header, then the URL.
+    (call $specifiedStart (i32.add (local.get $hrefLength) (global.get $formSubmissionLength)))
+    (local.set $index (i32.const 0))
+    (block $header (loop $words
+      (br_if $header (i32.ge_u (local.get $index) (i32.const 6)))
+      (call $formEntryWord (i32.const 0))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $words)))
+    (if (i32.or (i32.eq (local.get $behavior) (i32.const 0)) (i32.eq (local.get $behavior) (i32.const 3)))
+      (then
+        ;; Mutate action URL and mail with headers: the query is the
+        ;; serialized entries ("+" as "%20" for mail with headers).
+        (call $specifiedAppend (local.get $href) (select (local.get $query) (local.get $fragment) (i32.ge_s (local.get $query) (i32.const 0))))
+        (call $specifiedByte (i32.const 63))
+        (call $formSubmissionPairs (select (i32.const 1) (i32.const 0) (i32.eq (local.get $behavior) (i32.const 3))) (i32.const 0))
+        (call $specifiedAppend (i32.add (local.get $href) (local.get $fragment)) (i32.sub (local.get $hrefLength) (local.get $fragment))))
+      (else (if (i32.eq (local.get $behavior) (i32.const 4))
+        (then
+          ;; Mail as body: "body=" and the entries join the query.
+          (call $specifiedAppend (local.get $href) (local.get $fragment))
+          (if (i32.lt_s (local.get $query) (i32.const 0))
+            (then (call $specifiedByte (i32.const 63)))
+            (else (if (i32.lt_u (i32.add (local.get $query) (i32.const 1)) (local.get $fragment))
+              (then (call $specifiedByte (i32.const 38))))))
+          (call $specifiedAppend (i32.const 0x036be190) (i32.const 5))
+          (if (i32.eq (local.get $enctype) (i32.const 2))
+            (then (call $formSubmissionPairs (i32.const 2) (i32.const 1)))
+            (else (call $formSubmissionPairs (i32.const 0) (i32.const 0))))
+          (call $specifiedAppend (i32.add (local.get $href) (local.get $fragment)) (i32.sub (local.get $hrefLength) (local.get $fragment))))
+        (else (call $specifiedAppend (local.get $href) (local.get $hrefLength))))))
+    (i32.store offset=8 (global.get $specifiedPointer) (i32.sub (global.get $specifiedLength) (global.get $FORM_NAVIGATION_HEADER)))
+    (call $specifiedAppend (local.get $target) (local.get $targetLength))
+    (i32.store offset=12 (global.get $specifiedPointer) (local.get $targetLength))
+    (i32.store offset=4 (global.get $specifiedPointer)
+      (i32.and (local.get $self) (i32.eqz (global.get $formSubmissionLoaded))))
+    ;; Submit as entity body: the content type, then the body's segments.
+    (global.set $formSubmissionSegment (i32.const -1))
+    (global.set $formSubmissionSegments (i32.const 0))
+    (if (i32.eq (local.get $behavior) (i32.const 1)) (then
+      (i32.store (global.get $specifiedPointer) (global.get $FORM_NAVIGATION_POST))
+      (local.set $index (global.get $specifiedLength))
+      (if (i32.eq (local.get $enctype) (i32.const 1))
+        (then
+          (local.set $boundary (call $formSubmissionBoundary))
+          (call $specifiedAppend (i32.const 0x036be070) (i32.const 19))
+          (call $specifiedAppend (i32.const 0x036be0c0) (i32.const 11))
+          (call $specifiedAppend (local.get $boundary) (i32.const 38))
+          (i32.store offset=16 (global.get $specifiedPointer) (i32.sub (global.get $specifiedLength) (local.get $index)))
+          (call $formSubmissionMultipart (local.get $boundary)))
+        (else
+          (if (i32.eq (local.get $enctype) (i32.const 2))
+            (then (call $specifiedAppend (i32.const 0x036be088) (i32.const 10)))
+            (else (call $specifiedAppend (i32.const 0x036be098) (i32.const 33))))
+          (i32.store offset=16 (global.get $specifiedPointer) (i32.sub (global.get $specifiedLength) (local.get $index)))
+          (call $formSubmissionSegmentOpen)
+          (call $formSubmissionPairs (select (i32.const 3) (i32.const 0) (i32.eq (local.get $enctype) (i32.const 2)))
+            (i32.eq (local.get $enctype) (i32.const 2)))
+          (call $formSubmissionSegmentClose)))))
+    (i32.store offset=20 (global.get $specifiedPointer) (global.get $formSubmissionSegments))
+    ;; Plan to navigate: the request replaces the form's planned
+    ;; navigation.
+    (local.set $record (call $inputControlRecord (i32.wrap_i64 (local.get $form)) (i32.const 1)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (call $formSubmissionReleaseRecord (local.get $record))
+    (local.set $planned (call $allocate (i32.add (global.get $specifiedLength) (i32.const 8))))
+    (global.set $formSubmissionToken (i32.add (global.get $formSubmissionToken) (i32.const 1)))
+    (if (i32.eqz (global.get $formSubmissionToken)) (then (global.set $formSubmissionToken (i32.const 1))))
+    (local.set $token (global.get $formSubmissionToken))
+    (i32.store (local.get $planned) (local.get $token))
+    (i32.store offset=4 (local.get $planned) (global.get $specifiedLength))
+    (memory.copy (i32.add (local.get $planned) (i32.const 8)) (global.get $specifiedPointer) (global.get $specifiedLength))
+    (i32.store offset=148 (local.get $record) (local.get $planned))
+    (local.get $token))
+
+  ;; Stage 36 of activation $entry, after the host gave the entry list of
+  ;; its form: the next activation action, or -1 to advance.
+  (func $formSubmissionNext (param $entry i32) (result i32)
+    (local $form i64) (local $submitter i64) (local $method i32) (local $kind i32) (local $token i32)
+    (local.set $form (i64.load offset=152 (local.get $entry)))
+    (local.set $submitter (call $inputActivationSubmitter (local.get $entry)))
+    (i32.store offset=72 (local.get $entry) (call $inputActivationAfterSubmission (local.get $entry)))
+    ;; Without an entry list (the form was already constructing one), the
+    ;; form does not submit.
+    (if (i64.ne (global.get $formSubmissionForm) (local.get $form)) (then (return (i32.const -1))))
+    ;; Step 9: the formdata event can disconnect the form.
+    (if (i32.eqz (call $inputActivationFormConnected (local.get $form)))
+      (then (call $formSubmissionDiscard) (return (i32.const -1))))
+    (local.set $method (call $formSubmissionMethod (local.get $form) (local.get $submitter)))
+    ;; Step 11: method dialog closes the form's nearest ancestor dialog.
+    (if (i32.eq (local.get $method) (i32.const 2)) (then
+      (call $formSubmissionDiscard)
+      (local.set $kind (call $topLayerFormDialog (local.get $entry) (local.get $form) (local.get $submitter)))
+      (return (select (local.get $kind) (i32.const -1) (i32.ge_s (local.get $kind) (i32.const 0))))))
+    (local.set $token (call $formSubmissionPlan (local.get $form) (local.get $submitter) (local.get $method)))
+    (call $formSubmissionDiscard)
+    (if (i32.eqz (local.get $token)) (then (return (i32.const -1))))
+    (call $inputActivationActionDetail (local.get $entry) (i32.const 32) (local.get $form) (i64.const 0) (local.get $token)))
+
+  ;; The task of the planned navigation $token of form $handle: 1 with the
+  ;; request as output, or 0 when a later submission of the form replaced
+  ;; it.
+  (func (export "form_navigation_claim") (param $handle i64) (param $token i32) (result i32)
+    (local $record i32) (local $planned i32) (local $length i32) (local $out i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $record (call $inputControlRecord (i32.wrap_i64 (local.get $handle)) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (local.set $planned (i32.load offset=148 (local.get $record)))
+    (if (i32.eqz (local.get $planned)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $planned)) (local.get $token)) (then (return (i32.const 0))))
+    (i32.store offset=148 (local.get $record) (i32.const 0))
+    (local.set $length (i32.load offset=4 (local.get $planned)))
+    (local.set $out (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $out) (i32.add (local.get $planned) (i32.const 8)) (local.get $length))
+    (call $free (local.get $planned))
+    (call $setStringOutput (local.get $out) (local.get $length))
+    (i32.const 1))

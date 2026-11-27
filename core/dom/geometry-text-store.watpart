@@ -1,0 +1,744 @@
+  ;; The text geometry of a frame's text owners, made from a text geometry capture: one entry per owner (an
+  ;; input or textarea element, or a text node) in order of its first
+  ;; operation, with its glyphs, caret stops and captured line rectangles.
+  ;;
+  ;; Store (16 bytes, then the entries): u32 magic "TXGS", u32 entry count,
+  ;; u32 reference count (the caller's, and each geometry snapshot's that
+  ;; holds it), 4 reserved bytes. Entry (64 bytes): u64 owner handle, u32
+  ;; owner kind (1
+  ;; text control, 2 text node), u32 its data, f64 translation x and y, f64
+  ;; selection start and end (of a text control), u32 1 when the entry is
+  ;; the previous store's entry of the owner (same data, translation and
+  ;; selection), u32 the engine row of its first line + 1 (0 for a query's
+  ;; store), and f32 x and y of the sticky shift its translation holds
+  ;; ($textStoreStickyTranslate). The data holds the lines where the frame's
+  ;; bytes paint them: a sticky box's text without its sticky offset, which
+  ;; the table adds, so a scroll changes only the translation.
+  ;;
+  ;; Data (shared by the entries that hold the same values): u32 reference
+  ;; count, u32 line count, u32 glyph count, u32 caret stop count, then per
+  ;; line (one text operation: a fragment of the owner's text) f64 x, y,
+  ;; width and height of its captured rectangle and its glyph count, per
+  ;; glyph f64 source start, source end, x, width, top and bottom, per caret
+  ;; stop f64 source offset, x, top, bottom and affinity (0 downstream, 1
+  ;; upstream). Every NaN is stored as the canonical NaN, so equal values
+  ;; are equal bytes, and -0 stays apart from +0.
+  (global $TEXT_STORE_COUNT i32 (i32.const 4))
+  (global $TEXT_STORE_ENTRIES i32 (i32.const 16))
+  (global $TEXT_STORE_ENTRY_SIZE i32 (i32.const 64))
+  (global $TEXT_STORE_ENTRY_OWNER i32 (i32.const 0))
+  (global $TEXT_STORE_ENTRY_KIND i32 (i32.const 8))
+  (global $TEXT_STORE_ENTRY_DATA i32 (i32.const 12))
+  (global $TEXT_STORE_ENTRY_TRANSLATION_X i32 (i32.const 16))
+  (global $TEXT_STORE_ENTRY_TRANSLATION_Y i32 (i32.const 24))
+  (global $TEXT_STORE_ENTRY_SELECTION_START i32 (i32.const 32))
+  (global $TEXT_STORE_ENTRY_SELECTION_END i32 (i32.const 40))
+  (global $TEXT_STORE_ENTRY_SAME i32 (i32.const 48))
+  (global $TEXT_STORE_DATA_LINE_COUNT i32 (i32.const 4))
+  (global $TEXT_STORE_DATA_GLYPH_COUNT i32 (i32.const 8))
+  (global $TEXT_STORE_DATA_CARET_COUNT i32 (i32.const 12))
+  (global $TEXT_STORE_DATA_LINES i32 (i32.const 16))
+  (global $TEXT_STORE_LINE_SIZE i32 (i32.const 40))
+  (global $TEXT_STORE_GLYPH_SIZE i32 (i32.const 48))
+  (global $TEXT_STORE_GLYPH_SOURCE_START i32 (i32.const 0))
+  (global $TEXT_STORE_GLYPH_SOURCE_END i32 (i32.const 8))
+  (global $TEXT_STORE_GLYPH_X i32 (i32.const 16))
+  ;; Owner kinds.
+  (global $TEXT_STORE_KIND_CONTROL i32 (i32.const 1))
+  (global $TEXT_STORE_KIND_TEXT i32 (i32.const 2))
+  (global $TEXT_STORE_GLYPH_WIDTH i32 (i32.const 24))
+  (global $TEXT_STORE_GLYPH_TOP i32 (i32.const 32))
+  (global $TEXT_STORE_GLYPH_BOTTOM i32 (i32.const 40))
+  (global $TEXT_STORE_CARET_SIZE i32 (i32.const 40))
+  (global $TEXT_STORE_CARET_SOURCE_OFFSET i32 (i32.const 0))
+  (global $TEXT_STORE_CARET_X i32 (i32.const 8))
+  (global $TEXT_STORE_CARET_TOP i32 (i32.const 16))
+  (global $TEXT_STORE_CARET_BOTTOM i32 (i32.const 24))
+  (global $TEXT_STORE_CARET_AFFINITY i32 (i32.const 32))
+  (global $TEXT_STORE_AFFINITY_UPSTREAM i32 (i32.const 1))
+  (global $TEXT_OWNER_CONTROL i32 (i32.const 1))
+  (global $TEXT_OWNER_NODE i32 (i32.const 2))
+  (data (i32.const 0x036cd2a0) "TXGS")
+  (data (i32.const 0x036cd2b0) "text geometry: the block at \00")
+  (data (i32.const 0x036cd2d0) " is not a live text geometry capture\00")
+  (data (i32.const 0x036cd300) " is not a live text geometry store\00")
+
+  (func $textStoreFail (param $block i32) (param $message i32)
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036cd2b0))
+    (call $textAppendNumber (f64.convert_i32_u (local.get $block)))
+    (call $textAppendPiece (local.get $message))
+    (call $textFail (i32.const 18)))
+
+  (func $textStoreCanonical (param $value f64) (result f64)
+    (if (result f64) (f64.ne (local.get $value) (local.get $value))
+      (then (f64.reinterpret_i64 (i64.const 0x7ff8000000000000)))
+      (else (local.get $value))))
+
+  ;; Object.is for stored values.
+  (func $textStoreSame (param $a f64) (param $b f64) (result i32)
+    (i64.eq (i64.reinterpret_f64 (call $textStoreCanonical (local.get $a)))
+      (i64.reinterpret_f64 (call $textStoreCanonical (local.get $b)))))
+
+  ;; The slot of $key in a table of 16-byte slots (u64 key, u32 value + 1):
+  ;; its own slot, or the empty slot where it goes.
+  (func $textStoreSlot (param $table i32) (param $mask i32) (param $key i64) (result i32)
+    (local $hash i64) (local $slot i32) (local $address i32)
+    (local.set $hash (i64.mul (i64.xor (local.get $key) (i64.shr_u (local.get $key) (i64.const 33))) (i64.const 0xff51afd7ed558ccd)))
+    (local.set $hash (i64.xor (local.get $hash) (i64.shr_u (local.get $hash) (i64.const 33))))
+    (local.set $slot (i32.and (i32.wrap_i64 (local.get $hash)) (local.get $mask)))
+    (loop $probe
+      (local.set $address (i32.add (local.get $table) (i32.shl (local.get $slot) (i32.const 4))))
+      (if (i32.eqz (i32.load offset=8 (local.get $address))) (then (return (local.get $address))))
+      (if (i64.eq (i64.load (local.get $address)) (local.get $key)) (then (return (local.get $address))))
+      (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (local.get $mask)))
+      (br $probe))
+    (unreachable))
+
+  ;; A zeroed table for $count keys, with its mask; 0 when it cannot be
+  ;; allocated.
+  (func $textStoreTable (param $count i32) (result i32 i32)
+    (local $capacity i32) (local $table i32)
+    (local.set $capacity (i32.const 2))
+    (block $sized (loop $grow
+      (br_if $sized (i32.ge_u (local.get $capacity) (i32.shl (local.get $count) (i32.const 1))))
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+      (br $grow)))
+    (local.set $table (call $tryAllocate (i32.shl (local.get $capacity) (i32.const 4))))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0) (i32.const 0))))
+    (memory.fill (local.get $table) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 4)))
+    (local.get $table) (i32.sub (local.get $capacity) (i32.const 1)))
+
+  (func $textStoreDataSize (param $data i32) (result i32)
+    (i32.add (i32.const 16) (i32.shl
+      (i32.add (i32.mul (i32.load offset=4 (local.get $data)) (i32.const 5))
+        (i32.add (i32.mul (i32.load offset=8 (local.get $data)) (i32.const 6))
+          (i32.mul (i32.load offset=12 (local.get $data)) (i32.const 5))))
+      (i32.const 3))))
+
+  (func $textStoreDataRelease (param $data i32)
+    (local $count i32)
+    (local.set $count (i32.sub (i32.load (local.get $data)) (i32.const 1)))
+    (i32.store (local.get $data) (local.get $count))
+    (if (i32.eqz (local.get $count)) (then (call $free (local.get $data)))))
+
+  (func $textStoreDataEqual (param $a i32) (param $b i32) (result i32)
+    (local $size i32) (local $index i32)
+    (if (i32.or (i32.ne (i32.load offset=4 (local.get $a)) (i32.load offset=4 (local.get $b)))
+          (i32.or (i32.ne (i32.load offset=8 (local.get $a)) (i32.load offset=8 (local.get $b)))
+            (i32.ne (i32.load offset=12 (local.get $a)) (i32.load offset=12 (local.get $b)))))
+      (then (return (i32.const 0))))
+    (local.set $size (call $textStoreDataSize (local.get $a)))
+    (local.set $index (i32.const 16))
+    (block $done (loop $compare
+      (br_if $done (i32.ge_u (local.get $index) (local.get $size)))
+      (if (i64.ne (i64.load (i32.add (local.get $a) (local.get $index))) (i64.load (i32.add (local.get $b) (local.get $index))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 8)))
+      (br $compare)))
+    (i32.const 1))
+
+  (func $textStoreValid (param $store i32) (result i32)
+    (i32.and (i32.ne (local.get $store) (i32.const 0))
+      (i32.eq (i32.load (local.get $store)) (i32.load (i32.const 0x036cd2a0)))))
+
+  ;; The data of an owner whose $lineCount operations start at $first and
+  ;; continue through $next, rebuilt from the capture's glyphs, with its
+  ;; caret stops made unique (geometry_unique_carets). A glyph spans its
+  ;; line box, or with $query its text box. 0 after an error.
+  (func $textStoreBuildData (param $handle i64) (param $operations i32) (param $glyphs i32) (param $next i32)
+      (param $first i32) (param $lineCount i32) (param $query i32) (result i32)
+    (local $glyphCount i32) (local $operation i32) (local $index i32) (local $data i32) (local $temporary i32)
+    (local $anchor i32) (local $glyphOut i32) (local $caretOut i32) (local $glyph i32) (local $glyphIndex i32)
+    (local $top f64) (local $bottom f64) (local $x f64) (local $width f64) (local $start f64) (local $end f64)
+    (local $rtl i32) (local $caretCount i32) (local $used i32) (local $ordinal i32) (local $temporaryOut i32)
+    (local $glyphTop f64) (local $glyphBottom f64)
+    (local.set $operation (local.get $first))
+    (block $counted (loop $count
+      (br_if $counted (i32.lt_s (local.get $operation) (i32.const 0)))
+      (local.set $glyphCount (i32.add (local.get $glyphCount)
+        (i32.load offset=8 (i32.add (local.get $operations) (i32.mul (local.get $operation) (i32.const 80))))))
+      (local.set $operation (i32.load (i32.add (local.get $next) (i32.shl (local.get $operation) (i32.const 2)))))
+      (br $count)))
+    (local.set $caretCount (i32.shl (local.get $glyphCount) (i32.const 1)))
+    (local.set $data (call $tryAllocate (i32.add (i32.const 16) (i32.shl
+      (i32.add (i32.mul (local.get $lineCount) (i32.const 5))
+        (i32.add (i32.mul (local.get $glyphCount) (i32.const 6)) (i32.mul (local.get $caretCount) (i32.const 5))))
+      (i32.const 3)))))
+    (local.set $temporary (call $tryAllocate (select (i32.mul (local.get $caretCount) (i32.const 24)) (i32.const 24) (local.get $caretCount))))
+    (if (i32.or (i32.eqz (local.get $data)) (i32.eqz (local.get $temporary)))
+      (then
+        (if (local.get $data) (then (call $free (local.get $data))))
+        (if (local.get $temporary) (then (call $free (local.get $temporary))))
+        (call $resourceError) (return (i32.const 0))))
+    (i32.store (local.get $data) (i32.const 1))
+    (i32.store offset=4 (local.get $data) (local.get $lineCount))
+    (i32.store offset=8 (local.get $data) (local.get $glyphCount))
+    (local.set $anchor (i32.add (local.get $data) (i32.const 16)))
+    (local.set $glyphOut (i32.add (local.get $anchor) (i32.mul (local.get $lineCount) (i32.const 40))))
+    (local.set $caretOut (i32.add (local.get $glyphOut) (i32.mul (local.get $glyphCount) (i32.const 48))))
+    (local.set $temporaryOut (local.get $temporary))
+    (local.set $operation (local.get $first))
+    (block $lines (loop $line
+      (br_if $lines (i32.lt_s (local.get $operation) (i32.const 0)))
+      (local.set $index (i32.add (local.get $operations) (i32.mul (local.get $operation) (i32.const 80))))
+      (f64.store (local.get $anchor) (call $textStoreCanonical (f64.load offset=16 (local.get $index))))
+      (f64.store offset=8 (local.get $anchor) (call $textStoreCanonical (f64.load offset=24 (local.get $index))))
+      (f64.store offset=16 (local.get $anchor) (call $textStoreCanonical (f64.load offset=32 (local.get $index))))
+      (f64.store offset=24 (local.get $anchor) (call $textStoreCanonical (f64.load offset=40 (local.get $index))))
+      (f64.store offset=32 (local.get $anchor) (f64.convert_i32_u (i32.load offset=8 (local.get $index))))
+      (local.set $anchor (i32.add (local.get $anchor) (i32.const 40)))
+      (local.set $top (call $textStoreCanonical (f64.load offset=24 (local.get $index))))
+      (local.set $bottom (call $textStoreCanonical (f64.add (f64.load offset=24 (local.get $index)) (f64.load offset=40 (local.get $index)))))
+      (local.set $glyphTop (local.get $top))
+      (local.set $glyphBottom (local.get $bottom))
+      (if (local.get $query)
+        (then
+          (local.set $glyphTop (call $textStoreCanonical (f64.load offset=64 (local.get $index))))
+          (local.set $glyphBottom (call $textStoreCanonical
+            (f64.add (f64.load offset=64 (local.get $index)) (f64.load offset=72 (local.get $index)))))))
+      (local.set $rtl (i32.load offset=12 (local.get $index)))
+      (local.set $glyphIndex (i32.const 0))
+      (block $glyphsDone (loop $glyphLoop
+        (br_if $glyphsDone (i32.ge_u (local.get $glyphIndex) (i32.load offset=8 (local.get $index))))
+        (local.set $glyph (i32.add (local.get $glyphs)
+          (i32.mul (i32.add (i32.load offset=4 (local.get $index)) (local.get $glyphIndex)) (i32.const 24))))
+        (local.set $x (call $textStoreCanonical (f64.load (local.get $glyph))))
+        (local.set $width (call $textStoreCanonical (f64.load offset=8 (local.get $glyph))))
+        (local.set $start (f64.convert_i32_u (i32.load offset=16 (local.get $glyph))))
+        (local.set $end (f64.convert_i32_u (i32.load offset=20 (local.get $glyph))))
+        (f64.store (local.get $glyphOut) (local.get $start))
+        (f64.store offset=8 (local.get $glyphOut) (local.get $end))
+        (f64.store offset=16 (local.get $glyphOut) (local.get $x))
+        (f64.store offset=24 (local.get $glyphOut) (local.get $width))
+        (f64.store offset=32 (local.get $glyphOut) (local.get $glyphTop))
+        (f64.store offset=40 (local.get $glyphOut) (local.get $glyphBottom))
+        (local.set $glyphOut (i32.add (local.get $glyphOut) (i32.const 48)))
+        ;; The stop before the glyph in visual order, then after it.
+        (f64.store (local.get $caretOut) (select (local.get $end) (local.get $start) (local.get $rtl)))
+        (f64.store offset=8 (local.get $caretOut) (local.get $x))
+        (f64.store offset=16 (local.get $caretOut) (local.get $top))
+        (f64.store offset=24 (local.get $caretOut) (local.get $bottom))
+        (f64.store offset=32 (local.get $caretOut) (select (f64.const 1) (f64.const 0) (local.get $rtl)))
+        (f64.store offset=40 (local.get $caretOut) (select (local.get $start) (local.get $end) (local.get $rtl)))
+        (f64.store offset=48 (local.get $caretOut) (call $textStoreCanonical (f64.add (local.get $x) (local.get $width))))
+        (f64.store offset=56 (local.get $caretOut) (local.get $top))
+        (f64.store offset=64 (local.get $caretOut) (local.get $bottom))
+        (f64.store offset=72 (local.get $caretOut) (select (f64.const 0) (f64.const 1) (local.get $rtl)))
+        (f64.store (local.get $temporaryOut) (f64.load (local.get $caretOut)))
+        (f64.store offset=8 (local.get $temporaryOut) (f64.load offset=8 (local.get $caretOut)))
+        (f64.store offset=16 (local.get $temporaryOut) (local.get $top))
+        (f64.store offset=24 (local.get $temporaryOut) (f64.load offset=40 (local.get $caretOut)))
+        (f64.store offset=32 (local.get $temporaryOut) (f64.load offset=48 (local.get $caretOut)))
+        (f64.store offset=40 (local.get $temporaryOut) (local.get $top))
+        (local.set $caretOut (i32.add (local.get $caretOut) (i32.const 80)))
+        (local.set $temporaryOut (i32.add (local.get $temporaryOut) (i32.const 48)))
+        (local.set $glyphIndex (i32.add (local.get $glyphIndex) (i32.const 1)))
+        (br $glyphLoop)))
+      (local.set $operation (i32.load (i32.add (local.get $next) (i32.shl (local.get $operation) (i32.const 2)))))
+      (br $line)))
+    (local.set $used (call $geometry_unique_carets (local.get $handle) (local.get $temporary) (local.get $caretCount)))
+    (call $free (local.get $temporary))
+    (if (i32.eqz (local.get $used)) (then (call $free (local.get $data)) (return (i32.const 0))))
+    ;; Keep the first stop of each key, in order; an ordinal is never below
+    ;; its new place.
+    (local.set $caretOut (i32.add (local.get $data) (i32.add (i32.const 16) (i32.shl
+      (i32.add (i32.mul (local.get $lineCount) (i32.const 5)) (i32.mul (local.get $glyphCount) (i32.const 6))) (i32.const 3)))))
+    (local.set $index (i32.const 0))
+    (block $kept (loop $keep
+      (br_if $kept (i32.ge_u (local.get $index) (local.get $used)))
+      (local.set $ordinal (i32.load (i32.add (global.get $outputPointer) (i32.shl (local.get $index) (i32.const 2)))))
+      (memory.copy (i32.add (local.get $caretOut) (i32.mul (local.get $index) (i32.const 40)))
+        (i32.add (local.get $caretOut) (i32.mul (local.get $ordinal) (i32.const 40))) (i32.const 40))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $keep)))
+    (i32.store offset=12 (local.get $data) (local.get $used))
+    (local.get $data))
+
+  ;; Whether the previous entry's data still describes the owner's lines:
+  ;; every line rectangle has its captured size and the same move. Returns
+  ;; 1 with the move.
+  (func $textStoreKept (param $data i32) (param $operations i32) (param $next i32) (param $first i32) (param $lineCount i32)
+      (result i32 f64 f64)
+    (local $operation i32) (local $record i32) (local $anchor i32) (local $deltaX f64) (local $deltaY f64)
+    (if (i32.ne (i32.load offset=4 (local.get $data)) (local.get $lineCount))
+      (then (return (i32.const 0) (f64.const 0) (f64.const 0))))
+    (local.set $anchor (i32.add (local.get $data) (i32.const 16)))
+    (local.set $record (i32.add (local.get $operations) (i32.mul (local.get $first) (i32.const 80))))
+    (local.set $deltaX (f64.sub (f64.load offset=16 (local.get $record)) (f64.load (local.get $anchor))))
+    (local.set $deltaY (f64.sub (f64.load offset=24 (local.get $record)) (f64.load offset=8 (local.get $anchor))))
+    (local.set $operation (local.get $first))
+    (block $done (loop $lines
+      (br_if $done (i32.lt_s (local.get $operation) (i32.const 0)))
+      (local.set $record (i32.add (local.get $operations) (i32.mul (local.get $operation) (i32.const 80))))
+      (if (i32.or
+            (i32.or (f64.ne (f64.sub (f64.load offset=16 (local.get $record)) (f64.load (local.get $anchor))) (local.get $deltaX))
+              (f64.ne (f64.sub (f64.load offset=24 (local.get $record)) (f64.load offset=8 (local.get $anchor))) (local.get $deltaY)))
+            (i32.or (f64.ne (f64.load offset=32 (local.get $record)) (f64.load offset=16 (local.get $anchor)))
+              (i32.or (f64.ne (f64.load offset=40 (local.get $record)) (f64.load offset=24 (local.get $anchor)))
+                (f64.ne (f64.convert_i32_u (i32.load offset=8 (local.get $record))) (f64.load offset=32 (local.get $anchor))))))
+        (then (return (i32.const 0) (f64.const 0) (f64.const 0))))
+      (local.set $anchor (i32.add (local.get $anchor) (i32.const 40)))
+      (local.set $operation (i32.load (i32.add (local.get $next) (i32.shl (local.get $operation) (i32.const 2)))))
+      (br $lines)))
+    (i32.const 1) (local.get $deltaX) (local.get $deltaY))
+
+  ;; The store of capture $capture, keeping the entries of store $previous
+  ;; (0 for none) whose values hold. With $keep, a text node owner none of
+  ;; whose rows is among the $loweredCount rows at $lowered (u32) keeps its
+  ;; previous data when its lines moved together, the move becoming its
+  ;; translation. With $query (a query emit's capture) only text nodes own
+  ;; entries, and a glyph spans its text box. Each text control entry
+  ;; carries the control's selection ($textStoreSelectControls). Returns 0
+  ;; after an error.
+  (func $geometryTextStoreExport (export "geometry_text_store") (param $capture i32) (param $previous i32) (param $lowered i32) (param $loweredCount i32)
+      (param $keep i32) (result i32)
+    (local $store i32)
+    (call $beginOperation)
+    (local.set $store (call $textStoreBuild (local.get $capture) (local.get $previous) (local.get $lowered) (local.get $loweredCount)
+      (local.get $keep) (i32.const 0)))
+    (if (local.get $store) (then (call $textStoreSelectControls (local.get $store))))
+    (local.get $store))
+  (func $textStoreBuild (param $capture i32) (param $previous i32) (param $lowered i32) (param $loweredCount i32)
+      (param $keep i32) (param $query i32) (result i32)
+    (local $count i32) (local $operations i32) (local $glyphs i32) (local $next i32) (local $owners i32) (local $ownerCount i32)
+    (local $table i32) (local $mask i32) (local $previousTable i32) (local $previousMask i32) (local $bitmap i32) (local $maxRow i32)
+    (local $index i32) (local $operation i32) (local $row i32) (local $slot i32) (local $owner i32) (local $kind i32) (local $handle i64)
+    (local $store i32) (local $entry i32) (local $previousEntry i32) (local $data i32) (local $kept i32)
+    (local $deltaX f64) (local $deltaY f64) (local $previousX f64) (local $previousY f64) (local $isLowered i32) (local $failed i32)
+    (if (i32.or (i32.eqz (local.get $capture)) (i32.ne (i32.load (local.get $capture)) (i32.load (i32.const 0x036cd290))))
+      (then (call $textStoreFail (local.get $capture) (i32.const 0x036cd2d0)) (return (i32.const 0))))
+    (if (i32.and (i32.ne (local.get $previous) (i32.const 0)) (i32.eqz (call $textStoreValid (local.get $previous))))
+      (then (call $textStoreFail (local.get $previous) (i32.const 0x036cd300)) (return (i32.const 0))))
+    (local.set $count (i32.load offset=4 (local.get $capture)))
+    (local.set $operations (i32.load offset=12 (local.get $capture)))
+    (local.set $glyphs (i32.load offset=16 (local.get $capture)))
+    ;; The rows lowered anew, as a bitmap.
+    (block $maxed (loop $max
+      (br_if $maxed (i32.ge_u (local.get $index) (local.get $loweredCount)))
+      (local.set $row (i32.load (i32.add (local.get $lowered) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (i32.gt_u (local.get $row) (local.get $maxRow)) (then (local.set $maxRow (local.get $row))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $max)))
+    (local.set $bitmap (call $tryAllocate (i32.add (i32.shr_u (local.get $maxRow) (i32.const 3)) (i32.const 1))))
+    (local.set $next (call $tryAllocate (i32.add (i32.shl (local.get $count) (i32.const 2)) (i32.const 4))))
+    (local.set $owners (call $tryAllocate (i32.add (i32.mul (local.get $count) (i32.const 24)) (i32.const 24))))
+    (call $textStoreTable (local.get $count))
+    (local.set $mask) (local.set $table)
+    (if (local.get $previous)
+      (then
+        (call $textStoreTable (i32.load offset=4 (local.get $previous)))
+        (local.set $previousMask) (local.set $previousTable)))
+    (if (i32.or (i32.or (i32.eqz (local.get $bitmap)) (i32.eqz (local.get $next)))
+          (i32.or (i32.eqz (local.get $owners))
+            (i32.or (i32.eqz (local.get $table)) (i32.and (i32.ne (local.get $previous) (i32.const 0)) (i32.eqz (local.get $previousTable))))))
+      (then (local.set $failed (i32.const 1)) (call $resourceError)))
+    (block $finished
+      (br_if $finished (local.get $failed))
+      (memory.fill (local.get $bitmap) (i32.const 0) (i32.add (i32.shr_u (local.get $maxRow) (i32.const 3)) (i32.const 1)))
+      (local.set $index (i32.const 0))
+      (block $marked (loop $mark
+        (br_if $marked (i32.ge_u (local.get $index) (local.get $loweredCount)))
+        (local.set $row (i32.load (i32.add (local.get $lowered) (i32.shl (local.get $index) (i32.const 2)))))
+        (i32.store8 (i32.add (local.get $bitmap) (i32.shr_u (local.get $row) (i32.const 3)))
+          (i32.or (i32.load8_u (i32.add (local.get $bitmap) (i32.shr_u (local.get $row) (i32.const 3))))
+            (i32.shl (i32.const 1) (i32.and (local.get $row) (i32.const 7)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $mark)))
+      ;; Group the operations by owner, in paint order.
+      (local.set $index (i32.const 0))
+      (block $grouped (loop $group
+        (br_if $grouped (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $operation (i32.add (local.get $operations) (i32.mul (local.get $index) (i32.const 80))))
+        (i32.store (i32.add (local.get $next) (i32.shl (local.get $index) (i32.const 2))) (i32.const -1))
+        (local.set $kind (i32.load offset=56 (local.get $operation)))
+        (if (i32.and (i32.and (i32.ne (local.get $kind) (i32.const 0))
+              (i32.or (i32.eqz (local.get $query)) (i32.eq (local.get $kind) (global.get $TEXT_OWNER_NODE))))
+            (i32.ne (i32.load offset=8 (local.get $operation)) (i32.const 0)))
+          (then
+            (local.set $row (i32.load (local.get $operation)))
+            (local.set $isLowered (if (result i32) (i32.and (i32.le_u (local.get $row) (local.get $maxRow))
+                (i32.ne (local.get $loweredCount) (i32.const 0)))
+              (then (i32.and (i32.shr_u (i32.load8_u (i32.add (local.get $bitmap) (i32.shr_u (local.get $row) (i32.const 3))))
+                (i32.and (local.get $row) (i32.const 7))) (i32.const 1)))
+              (else (i32.const 0))))
+            (local.set $handle (i64.load offset=48 (local.get $operation)))
+            (local.set $slot (call $textStoreSlot (local.get $table) (local.get $mask) (local.get $handle)))
+            (if (i32.eqz (i32.load offset=8 (local.get $slot)))
+              (then
+                (i64.store (local.get $slot) (local.get $handle))
+                (i32.store offset=8 (local.get $slot) (i32.add (local.get $ownerCount) (i32.const 1)))
+                (local.set $owner (i32.add (local.get $owners) (i32.mul (local.get $ownerCount) (i32.const 24))))
+                (i64.store (local.get $owner) (local.get $handle))
+                (i32.store offset=8 (local.get $owner) (local.get $kind))
+                (i32.store offset=12 (local.get $owner) (local.get $index))
+                (i32.store offset=16 (local.get $owner) (local.get $index))
+                (i32.store offset=20 (local.get $owner)
+                  (i32.and (i32.and (i32.eq (local.get $kind) (global.get $TEXT_OWNER_NODE)) (i32.ne (local.get $keep) (i32.const 0)))
+                    (i32.eqz (local.get $isLowered))))
+                (local.set $ownerCount (i32.add (local.get $ownerCount) (i32.const 1))))
+              (else
+                (local.set $owner (i32.add (local.get $owners)
+                  (i32.mul (i32.sub (i32.load offset=8 (local.get $slot)) (i32.const 1)) (i32.const 24))))
+                (i32.store (i32.add (local.get $next) (i32.shl (i32.load offset=16 (local.get $owner)) (i32.const 2))) (local.get $index))
+                (i32.store offset=16 (local.get $owner) (local.get $index))
+                (if (local.get $isLowered) (then (i32.store offset=20 (local.get $owner) (i32.const 0))))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $group)))
+      ;; The previous entries by owner.
+      (if (local.get $previous)
+        (then
+          (local.set $index (i32.const 0))
+          (block $indexed (loop $indexPrevious
+            (br_if $indexed (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $previous))))
+            (local.set $entry (i32.add (local.get $previous) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+            (local.set $slot (call $textStoreSlot (local.get $previousTable) (local.get $previousMask) (i64.load (local.get $entry))))
+            (i64.store (local.get $slot) (i64.load (local.get $entry)))
+            (i32.store offset=8 (local.get $slot) (i32.add (local.get $index) (i32.const 1)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $indexPrevious)))))
+      (local.set $store (call $tryAllocate (i32.add (i32.const 16) (i32.shl (local.get $ownerCount) (i32.const 6)))))
+      (if (i32.eqz (local.get $store)) (then (local.set $failed (i32.const 1)) (call $resourceError) (br $finished)))
+      (memory.fill (local.get $store) (i32.const 0) (i32.add (i32.const 16) (i32.shl (local.get $ownerCount) (i32.const 6))))
+      (i32.store (local.get $store) (i32.load (i32.const 0x036cd2a0)))
+      (i32.store offset=8 (local.get $store) (i32.const 1))
+      (local.set $index (i32.const 0))
+      (block $built (loop $build
+        (br_if $built (i32.ge_u (local.get $index) (local.get $ownerCount)))
+        (local.set $owner (i32.add (local.get $owners) (i32.mul (local.get $index) (i32.const 24))))
+        (local.set $entry (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+        (local.set $handle (i64.load (local.get $owner)))
+        (local.set $previousEntry (i32.const 0))
+        (if (local.get $previous)
+          (then
+            (local.set $slot (call $textStoreSlot (local.get $previousTable) (local.get $previousMask) (local.get $handle)))
+            (if (i32.load offset=8 (local.get $slot))
+              (then (local.set $previousEntry (i32.add (local.get $previous)
+                (i32.add (i32.const 16) (i32.shl (i32.sub (i32.load offset=8 (local.get $slot)) (i32.const 1)) (i32.const 6)))))))))
+        ;; Count the owner's lines.
+        (local.set $row (i32.const 0))
+        (local.set $operation (i32.load offset=12 (local.get $owner)))
+        (block $counted (loop $countLines
+          (br_if $counted (i32.lt_s (local.get $operation) (i32.const 0)))
+          (local.set $row (i32.add (local.get $row) (i32.const 1)))
+          (local.set $operation (i32.load (i32.add (local.get $next) (i32.shl (local.get $operation) (i32.const 2)))))
+          (br $countLines)))
+        (i64.store (local.get $entry) (local.get $handle))
+        (i32.store offset=8 (local.get $entry) (i32.load offset=8 (local.get $owner)))
+        (f64.store offset=32 (local.get $entry) (f64.reinterpret_i64 (i64.const 0x7ff8000000000000)))
+        (f64.store offset=40 (local.get $entry) (f64.reinterpret_i64 (i64.const 0x7ff8000000000000)))
+        (local.set $kept (i32.const 0))
+        (if (local.get $previousEntry)
+          (then
+            (f64.store offset=32 (local.get $entry) (f64.load offset=32 (local.get $previousEntry)))
+            (f64.store offset=40 (local.get $entry) (f64.load offset=40 (local.get $previousEntry)))
+            ;; The translation less the sticky shift it holds.
+            (local.set $previousX (f64.sub (f64.load offset=16 (local.get $previousEntry))
+              (f64.promote_f32 (f32.load offset=56 (local.get $previousEntry)))))
+            (local.set $previousY (f64.sub (f64.load offset=24 (local.get $previousEntry))
+              (f64.promote_f32 (f32.load offset=60 (local.get $previousEntry)))))
+            (if (i32.load offset=20 (local.get $owner))
+              (then
+                (call $textStoreKept (i32.load offset=12 (local.get $previousEntry)) (local.get $operations) (local.get $next)
+                  (i32.load offset=12 (local.get $owner)) (local.get $row))
+                (local.set $deltaY) (local.set $deltaX) (local.set $kept)))))
+        (if (local.get $kept)
+          (then
+            (local.set $data (i32.load offset=12 (local.get $previousEntry)))
+            (i32.store (local.get $data) (i32.add (i32.load (local.get $data)) (i32.const 1)))
+            (i32.store offset=12 (local.get $entry) (local.get $data))
+            (if (i32.and (i32.and (f64.eq (local.get $deltaX) (f64.const 0)) (f64.eq (local.get $deltaY) (f64.const 0)))
+                  (i32.and (f64.eq (local.get $previousX) (f64.const 0)) (f64.eq (local.get $previousY) (f64.const 0))))
+              (then
+                (f64.store offset=16 (local.get $entry) (local.get $previousX))
+                (f64.store offset=24 (local.get $entry) (local.get $previousY))
+                (i32.store offset=48 (local.get $entry) (i32.const 1)))
+              (else
+                (f64.store offset=16 (local.get $entry) (call $textStoreCanonical (local.get $deltaX)))
+                (f64.store offset=24 (local.get $entry) (call $textStoreCanonical (local.get $deltaY)))
+                (i32.store offset=48 (local.get $entry)
+                  (i32.and (call $textStoreSame (local.get $deltaX) (local.get $previousX))
+                    (call $textStoreSame (local.get $deltaY) (local.get $previousY)))))))
+          (else
+            (local.set $data (call $textStoreBuildData (local.get $handle) (local.get $operations) (local.get $glyphs) (local.get $next)
+              (i32.load offset=12 (local.get $owner)) (local.get $row) (local.get $query)))
+            (if (i32.eqz (local.get $data))
+              (then
+                (i32.store offset=4 (local.get $store) (local.get $index))
+                (local.set $failed (i32.const 1)) (br $finished)))
+            (if (local.get $previousEntry)
+              (then
+                (if (i32.and
+                      (i32.and (call $textStoreSame (f64.const 0) (local.get $previousX)) (call $textStoreSame (f64.const 0) (local.get $previousY)))
+                      (call $textStoreDataEqual (local.get $data) (i32.load offset=12 (local.get $previousEntry))))
+                  (then
+                    (call $free (local.get $data))
+                    (local.set $data (i32.load offset=12 (local.get $previousEntry)))
+                    (i32.store (local.get $data) (i32.add (i32.load (local.get $data)) (i32.const 1)))
+                    (i32.store offset=48 (local.get $entry) (i32.const 1))))))
+            (i32.store offset=12 (local.get $entry) (local.get $data))))
+        ;; A frame's entry translates its owner by the sticky shift of the
+        ;; owner's first line ($textStoreStickyTranslate); it is the
+        ;; previous store's entry only with the same shift.
+        (if (i32.eqz (local.get $query))
+          (then
+            (drop (call $textStoreStickyTranslate (local.get $entry)
+              (i32.add (i32.load offset=60 (i32.add (local.get $operations)
+                (i32.mul (i32.load offset=12 (local.get $owner)) (i32.const 80)))) (i32.const 1))))
+            (if (local.get $previousEntry)
+              (then
+                (if (i32.or (f32.ne (f32.load offset=56 (local.get $entry)) (f32.load offset=56 (local.get $previousEntry)))
+                      (f32.ne (f32.load offset=60 (local.get $entry)) (f32.load offset=60 (local.get $previousEntry))))
+                  (then (i32.store offset=48 (local.get $entry) (i32.const 0))))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $build)))
+      (i32.store offset=4 (local.get $store) (local.get $ownerCount)))
+    (if (local.get $bitmap) (then (call $free (local.get $bitmap))))
+    (if (local.get $next) (then (call $free (local.get $next))))
+    (if (local.get $owners) (then (call $free (local.get $owners))))
+    (if (local.get $table) (then (call $free (local.get $table))))
+    (if (local.get $previousTable) (then (call $free (local.get $previousTable))))
+    (if (local.get $failed)
+      (then
+        (if (local.get $store) (then (call $textStoreFree (local.get $store))))
+        (return (i32.const 0))))
+    (local.get $store))
+
+  ;; A store with the entries of store $previous, each the same entry, and
+  ;; the selection of each text control entry ($textStoreSelectControls).
+  ;; Sets entry $entry's sticky shift to engine row $row's (+1; 0 none),
+  ;; adding it to the translation in place of the shift the entry held.
+  ;; Returns whether the translation changed.
+  (func $textStoreStickyTranslate (param $entry i32) (param $row i32) (result i32)
+    (local $x f64) (local $y f64) (local $oldX f64) (local $oldY f64)
+    (if (i32.eqz (local.get $row)) (then (return (i32.const 0))))
+    (local.set $x (call $renderer_engine_stickyNodeOffset (i32.sub (local.get $row) (i32.const 1)) (i32.const 0)))
+    (local.set $y (call $renderer_engine_stickyNodeOffset (i32.sub (local.get $row) (i32.const 1)) (i32.const 1)))
+    (local.set $oldX (f64.promote_f32 (f32.load offset=56 (local.get $entry))))
+    (local.set $oldY (f64.promote_f32 (f32.load offset=60 (local.get $entry))))
+    (i32.store offset=52 (local.get $entry) (local.get $row))
+    (f32.store offset=56 (local.get $entry) (f32.demote_f64 (local.get $x)))
+    (f32.store offset=60 (local.get $entry) (f32.demote_f64 (local.get $y)))
+    (if (i32.and (f64.eq (local.get $x) (local.get $oldX)) (f64.eq (local.get $y) (local.get $oldY))) (then (return (i32.const 0))))
+    (f64.store offset=16 (local.get $entry) (call $textStoreCanonical
+      (f64.add (f64.sub (f64.load offset=16 (local.get $entry)) (local.get $oldX)) (local.get $x))))
+    (f64.store offset=24 (local.get $entry) (call $textStoreCanonical
+      (f64.add (f64.sub (f64.load offset=24 (local.get $entry)) (local.get $oldY)) (local.get $y))))
+    (i32.const 1))
+
+  (func $geometryTextStoreCarry (export "geometry_text_store_carry") (param $previous i32) (result i32)
+    (local $store i32) (local $size i32) (local $index i32) (local $entry i32) (local $data i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $textStoreValid (local.get $previous)))
+      (then (call $textStoreFail (local.get $previous) (i32.const 0x036cd300)) (return (i32.const 0))))
+    (local.set $size (i32.add (i32.const 16) (i32.shl (i32.load offset=4 (local.get $previous)) (i32.const 6))))
+    (local.set $store (call $tryAllocate (local.get $size)))
+    (if (i32.eqz (local.get $store)) (then (call $resourceError) (return (i32.const 0))))
+    (memory.copy (local.get $store) (local.get $previous) (local.get $size))
+    (i32.store offset=8 (local.get $store) (i32.const 1))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $store))))
+      (local.set $entry (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+      (local.set $data (i32.load offset=12 (local.get $entry)))
+      (i32.store (local.get $data) (i32.add (i32.load (local.get $data)) (i32.const 1)))
+      ;; A scroll that moved a sticky box moves its text's translation.
+      (i32.store offset=48 (local.get $entry)
+        (i32.eqz (call $textStoreStickyTranslate (local.get $entry) (i32.load offset=52 (local.get $entry)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (call $textStoreSelectControls (local.get $store))
+    (local.get $store))
+
+  ;; Sets the selection of each text control entry of store $store from its
+  ;; control: selectionStart and selectionEnd, or the value's length for
+  ;; both when the selection APIs do not apply to the control (an email
+  ;; field). An entry stops being the previous store's entry when its
+  ;; selection differs from that entry's.
+  (func $textStoreSelectControls (param $store i32)
+    (local $index i32) (local $entry i32) (local $control i32) (local $start f64) (local $end f64)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $store))))
+      (local.set $entry (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+      (if (i32.eq (i32.load offset=$TEXT_STORE_ENTRY_KIND (local.get $entry)) (global.get $TEXT_STORE_KIND_CONTROL))
+        (then
+          (local.set $control (i32.wrap_i64 (i64.load (local.get $entry))))
+          (if (call $inputControlSelectionApplies (local.get $control))
+            (then
+              (local.set $start (call $inputControlSelectionGet (local.get $control) (global.get $SELECTION_FIELD_START)))
+              (local.set $end (call $inputControlSelectionGet (local.get $control) (global.get $SELECTION_FIELD_END))))
+            (else
+              (local.set $start (f64.convert_i32_u (call $inputControlValueLength (local.get $control))))
+              (local.set $end (local.get $start))))
+          (if (i32.or (f64.ne (local.get $start) (f64.load offset=32 (local.get $entry)))
+                (f64.ne (local.get $end) (f64.load offset=40 (local.get $entry))))
+            (then (i32.store offset=48 (local.get $entry) (i32.const 0))))
+          (f64.store offset=32 (local.get $entry) (local.get $start))
+          (f64.store offset=40 (local.get $entry) (local.get $end))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries))))
+
+  (func $textStoreFree (param $store i32)
+    (local $index i32) (local $data i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $store))))
+      (local.set $data (i32.load offset=12 (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6))))))
+      (if (local.get $data) (then (call $textStoreDataRelease (local.get $data))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (i32.store (local.get $store) (i32.const 0))
+    (call $free (local.get $store)))
+
+  ;; Takes one reference to store $store (0 for none).
+  (func $textStoreRetain (param $store i32)
+    (if (local.get $store)
+      (then (i32.store offset=8 (local.get $store) (i32.add (i32.load offset=8 (local.get $store)) (i32.const 1))))))
+
+  ;; Drops one reference to store $store (0 for none) and frees it at none.
+  (func $textStoreDrop (param $store i32)
+    (if (i32.eqz (local.get $store)) (then (return)))
+    (i32.store offset=8 (local.get $store) (i32.sub (i32.load offset=8 (local.get $store)) (i32.const 1)))
+    (if (i32.eqz (i32.load offset=8 (local.get $store))) (then (call $textStoreFree (local.get $store)))))
+
+  ;; Takes a reference to a store for the caller.
+  (func (export "geometry_text_store_retain") (param $store i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $textStoreValid (local.get $store)))
+      (then (call $textStoreFail (local.get $store) (i32.const 0x036cd300)) (return (i32.const 0))))
+    (call $textStoreRetain (local.get $store))
+    (i32.const 1))
+
+  ;; Drops the caller's reference to a store.
+  (func (export "geometry_text_store_release") (param $store i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $textStoreValid (local.get $store)))
+      (then (call $textStoreFail (local.get $store) (i32.const 0x036cd300)) (return (i32.const 0))))
+    (call $textStoreDrop (local.get $store))
+    (i32.const 1))
+
+  (func $textStoreCount (param $store i32) (result i32)
+    (if (result i32) (local.get $store) (then (i32.load offset=4 (local.get $store))) (else (i32.const 0))))
+
+  ;; How store $store holds the text of store $previous (0 for an empty
+  ;; store): 0 another owner, line set or glyph run; 1 the same owners in
+  ;; the same order over the same data, with another translation; 2 the
+  ;; same translations too, so a snapshot can keep the previous text block.
+  (func $textStoreHolds (param $previous i32) (param $store i32) (result i32)
+    (local $count i32) (local $index i32) (local $a i32) (local $b i32) (local $holds i32)
+    (local.set $count (call $textStoreCount (local.get $store)))
+    (if (i32.ne (local.get $count) (call $textStoreCount (local.get $previous))) (then (return (i32.const 0))))
+    (local.set $holds (i32.const 2))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $a (i32.add (local.get $previous) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+      (local.set $b (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+      (if (i32.or (i64.ne (i64.load (local.get $a)) (i64.load (local.get $b)))
+            (i32.ne (i32.load offset=12 (local.get $a)) (i32.load offset=12 (local.get $b))))
+        (then (return (i32.const 0))))
+      (if (i32.or (i64.ne (i64.load offset=16 (local.get $a)) (i64.load offset=16 (local.get $b)))
+            (i64.ne (i64.load offset=24 (local.get $a)) (i64.load offset=24 (local.get $b))))
+        (then (local.set $holds (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $holds))
+
+  ;; The store a geometry snapshot holds (0 for none), while it lives.
+  (func $textStoreOfSnapshot (param $s i32) (result i32)
+    (i32.load offset=160 (local.get $s)))
+
+  (func (export "geometry_text_store_holds") (param $geometry i64) (param $store i32) (result i32)
+    (local $s i32)
+    (call $beginOperation)
+    (local.set $s (call $geometryRequire (local.get $geometry)))
+    (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
+    (if (i32.and (i32.ne (local.get $store) (i32.const 0)) (i32.eqz (call $textStoreValid (local.get $store))))
+      (then (call $textStoreFail (local.get $store) (i32.const 0x036cd300)) (return (i32.const 0))))
+    (call $textStoreHolds (call $textStoreOfSnapshot (local.get $s)) (local.get $store)))
+
+  ;; The caret stop and glyph counts of store $store (0 for none).
+  (func $textStoreWireCounts (param $store i32) (result i32 i32)
+    (local $index i32) (local $data i32) (local $carets i32) (local $glyphs i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (call $textStoreCount (local.get $store))))
+      (local.set $data (i32.load offset=12 (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6))))))
+      (local.set $carets (i32.add (local.get $carets) (i32.load offset=12 (local.get $data))))
+      (local.set $glyphs (i32.add (local.get $glyphs) (i32.load offset=8 (local.get $data))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $carets) (local.get $glyphs))
+
+  ;; Writes the wire carets (64 bytes; geometry.watpart) of store $store at
+  ;; $out, owner by owner, with record index -1 and each entry's
+  ;; translation, and returns the end.
+  (func $textStoreWriteCarets (param $store i32) (param $out i32) (result i32)
+    (local $index i32) (local $entry i32) (local $data i32) (local $caret i32) (local $stop i32) (local $count i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (call $textStoreCount (local.get $store))))
+      (local.set $entry (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+      (local.set $data (i32.load offset=12 (local.get $entry)))
+      (local.set $count (i32.load offset=12 (local.get $data)))
+      (local.set $stop (i32.add (local.get $data) (i32.add (i32.const 16) (i32.shl
+        (i32.add (i32.mul (i32.load offset=4 (local.get $data)) (i32.const 5)) (i32.mul (i32.load offset=8 (local.get $data)) (i32.const 6)))
+        (i32.const 3)))))
+      (local.set $caret (i32.const 0))
+      (block $stopsDone (loop $stops
+        (br_if $stopsDone (i32.ge_u (local.get $caret) (local.get $count)))
+        (i64.store (local.get $out) (i64.load (local.get $entry)))
+        (memory.copy (i32.add (local.get $out) (i32.const 8)) (local.get $stop) (i32.const 32))
+        (i32.store offset=40 (local.get $out) (i32.const -1))
+        (i32.store offset=44 (local.get $out) (i32.const 0))
+        (i64.store offset=48 (local.get $out) (i64.load offset=16 (local.get $entry)))
+        (i64.store offset=56 (local.get $out) (i64.load offset=24 (local.get $entry)))
+        (local.set $out (i32.add (local.get $out) (i32.const 64)))
+        (local.set $stop (i32.add (local.get $stop) (i32.const 40)))
+        (local.set $caret (i32.add (local.get $caret) (i32.const 1)))
+        (br $stops)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $out))
+
+  ;; Writes the wire glyphs (80 bytes; geometry-selection.watpart) of store
+  ;; $store at $out as $textStoreWriteCarets does, and returns the end. A
+  ;; glyph's wire u32 at 76 is the ordinal, from 1, of the line (the text
+  ;; fragment) of its owner that holds it.
+  (func $textStoreWriteGlyphs (param $store i32) (param $out i32) (result i32)
+    (local $index i32) (local $entry i32) (local $data i32) (local $glyph i32) (local $source i32) (local $count i32)
+    (local $line i32) (local $left i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (call $textStoreCount (local.get $store))))
+      (local.set $entry (i32.add (local.get $store) (i32.add (i32.const 16) (i32.shl (local.get $index) (i32.const 6)))))
+      (local.set $data (i32.load offset=12 (local.get $entry)))
+      (local.set $count (i32.load offset=8 (local.get $data)))
+      (local.set $source (i32.add (local.get $data) (i32.add (i32.const 16) (i32.mul (i32.load offset=4 (local.get $data)) (i32.const 40)))))
+      (local.set $glyph (i32.const 0))
+      (local.set $line (i32.const 0))
+      (local.set $left (i32.const 0))
+      (block $glyphsDone (loop $glyphs
+        (br_if $glyphsDone (i32.ge_u (local.get $glyph) (local.get $count)))
+        (block $lineFound (loop $nextLine
+          (br_if $lineFound (i32.or (i32.ne (local.get $left) (i32.const 0))
+            (i32.ge_u (local.get $line) (i32.load offset=4 (local.get $data)))))
+          (local.set $left (i32.trunc_sat_f64_u (f64.load offset=48
+            (i32.add (local.get $data) (i32.mul (local.get $line) (i32.const 40))))))
+          (local.set $line (i32.add (local.get $line) (i32.const 1)))
+          (br $nextLine)))
+        (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+        ;; Store order: source start, source end, x, width, top, bottom;
+        ;; wire order: source start, source end, x, top, bottom, width.
+        (i64.store (local.get $out) (i64.load (local.get $entry)))
+        (i64.store offset=8 (local.get $out) (i64.load (local.get $source)))
+        (i64.store offset=16 (local.get $out) (i64.load offset=8 (local.get $source)))
+        (i64.store offset=24 (local.get $out) (i64.load offset=16 (local.get $source)))
+        (i64.store offset=32 (local.get $out) (i64.load offset=32 (local.get $source)))
+        (i64.store offset=40 (local.get $out) (i64.load offset=40 (local.get $source)))
+        (i64.store offset=48 (local.get $out) (i64.load offset=24 (local.get $source)))
+        (i64.store offset=56 (local.get $out) (i64.load offset=16 (local.get $entry)))
+        (i64.store offset=64 (local.get $out) (i64.load offset=24 (local.get $entry)))
+        (i32.store offset=72 (local.get $out) (i32.const -1))
+        (i32.store offset=76 (local.get $out) (local.get $line))
+        (local.set $out (i32.add (local.get $out) (i32.const 80)))
+        (local.set $source (i32.add (local.get $source) (i32.const 48)))
+        (local.set $glyph (i32.add (local.get $glyph) (i32.const 1)))
+        (br $glyphs)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $out))

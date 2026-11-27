@@ -1,0 +1,1147 @@
+  ;; Animation retained record, kind 28. Common header 0..39; f64 duration40,
+  ;; delay48, iterations56, start64, rate72, pause80, zero-rate88, finished96,
+  ;; timeline104, last iteration112. u32 state120, scroll124, promise128,
+  ;; track generation132, mutation generation136, reported lifecycle140,
+  ;; replace state144 (0 active, 1 removed, 2 persisted), timeline pending148;
+  ;; f64 pending since152: the timeline time at which the animation became
+  ;; pending. A pending animation holds at its current time until a frame of
+  ;; its surface resolves its start time; its start time is unresolved.
+  ;; f64 end delay160. NaN is an unresolved time. Keyframe value sampling
+  ;; stays in the engine; computed timing eases its progress through the
+  ;; engine's timing functions.
+  (data (i32.const 0x036e2040) "Cannot finish an idle animation")
+  (data (i32.const 0x036e2080) "Cannot finish an animation with an infinite end time")
+  (data (i32.const 0x036e0680) "Cannot finish an animation with a playback rate of zero")
+  (data (i32.const 0x036e2140) "Linear easing pool exhausted")
+  ;; Each validation failure of the animation core names its reason and
+  ;; the limit that the value breaks. The bindings add the subject and the
+  ;; observed value (src/dom-wasm/animation.js).
+  (data (i32.const 0x036e2000) "Animation timing needs a finite duration, delays and start time")
+  (data (i32.const 0x036e20c0) "The iteration count must be a number from 0 to infinity")
+  (data (i32.const 0x036e2160) "The animation control operation is unknown")
+  (data (i32.const 0x036e21a0) "An animation time or playback rate must be finite")
+  (data (i32.const 0x036e0500) "Cannot play a reversed animation with an infinite end time")
+  ;; Sets the error $kind with the message of $length bytes at $message.
+  (func $animationFail (param $kind i32) (param $message i32) (param $length i32)
+    (call $setError (local.get $kind) (local.get $message) (local.get $length) (i32.const 0) (i32.const 0)))
+  (func $animationFinite (param $value f64) (result i32)
+    (f64.lt (f64.abs (local.get $value)) (f64.const inf)))
+  ;; The end of the active interval: the start delay plus the active
+  ;; duration (Web Animations 1, "Calculating the active duration").
+  (func $animationActiveEnd (param $a i32) (result f64)
+    (f64.add (f64.load offset=48 (local.get $a))
+      (select (f64.const 0) (f64.mul (f64.load offset=40 (local.get $a)) (f64.load offset=56 (local.get $a)))
+        (i32.or (f64.eq (f64.load offset=40 (local.get $a)) (f64.const 0))
+          (f64.eq (f64.load offset=56 (local.get $a)) (f64.const 0))))))
+  ;; The associated effect end, the end time of the effect: max(start
+  ;; delay + active duration + end delay, 0) (Web Animations 1, "The
+  ;; active interval").
+  (func $animationEnd (param $a i32) (result f64)
+    (f64.max (f64.const 0) (f64.add (call $animationActiveEnd (local.get $a)) (f64.load offset=160 (local.get $a)))))
+  ;; The iteration count of the engine track. The after phase begins at
+  ;; max(min(active end, effect end), 0) (Web Animations 1, "Animation
+  ;; effect phases and states"), so a negative end delay ends the track's
+  ;; active interval at the effect end: the track runs the iterations that
+  ;; fit before it.
+  (func $animationTrackIterations (param $a i32) (result f64)
+    (local $end f64)
+    (local.set $end (call $animationEnd (local.get $a)))
+    (if (i32.or (f64.ge (local.get $end) (call $animationActiveEnd (local.get $a)))
+        (f64.eq (f64.load offset=40 (local.get $a)) (f64.const 0)))
+      (then (return (f64.load offset=56 (local.get $a)))))
+    (f64.max (f64.const 0) (f64.div (f64.sub (local.get $end) (f64.load offset=48 (local.get $a)))
+      (f64.load offset=40 (local.get $a)))))
+  ;; The current time of animation $a at $now. A pending animation holds
+  ;; the time it had when it became pending: its time is read at that
+  ;; moment (offset 152), whatever $now is.
+  (func $animationCurrent (param $a i32) (param $now f64) (result f64)
+    (local $v f64)
+    (if (i32.eqz (i32.load offset=120 (local.get $a))) (then (return (f64.const nan))))
+    (if (i32.load offset=148 (local.get $a)) (then (local.set $now (f64.load offset=152 (local.get $a)))))
+    (local.set $v (f64.load offset=80 (local.get $a)))
+    (if (f64.eq (local.get $v) (local.get $v)) (then (return (local.get $v))))
+    (if (i32.load offset=124 (local.get $a)) (then (return (f64.load offset=104 (local.get $a)))))
+    (local.set $v (f64.load offset=88 (local.get $a)))
+    (if (f64.eq (local.get $v) (local.get $v)) (then (return (local.get $v))))
+    (if (i32.eq (i32.load offset=120 (local.get $a)) (i32.const 3))
+      (then (return (f64.load offset=96 (local.get $a)))))
+    (f64.max (f64.const 0) (f64.mul (f64.sub (local.get $now) (f64.load offset=64 (local.get $a)))
+      (f64.load offset=72 (local.get $a)))))
+  (func $animationCreateOperation (export "animation_create") (param $owner i64) (param $duration f64)
+    (param $delay f64) (param $iterations f64) (param $endDelay f64) (param $start f64) (param $scroll i32)
+    (param $pending i32) (param $pendingSince f64) (result i64)
+    (local $h i64) (local $a i32)
+    (call $beginOperation)
+    (if (i32.eqz (i32.and (i32.and (call $animationFinite (local.get $duration)) (call $animationFinite (local.get $endDelay)))
+        (i32.and (call $animationFinite (local.get $delay)) (call $animationFinite (local.get $start)))))
+      (then (call $animationFail (i32.const 2) (i32.const 0x036e2000) (i32.const 63)) (return (i64.const 0))))
+    (if (i32.or (f64.ne (local.get $iterations) (local.get $iterations)) (f64.lt (local.get $iterations) (f64.const 0)))
+      (then (call $animationFail (i32.const 14) (i32.const 0x036e20c0) (i32.const 55)) (return (i64.const 0))))
+    ;; Offset 168: script overrode the CSS animation's play state
+    ;; (animation_script_control); offset 172: its keyframes follow the
+    ;; element (animation_keyframes_follow_element_set); offset 176: it is
+    ;; pause-pending (ANIMATION_CONTROL_COMMIT_PAUSE). The record starts
+    ;; zeroed.
+    (local.set $h (call $continuationCreate (i32.const 28) (local.get $owner) (i32.const 140)))
+    (if (i64.eqz (local.get $h)) (then (return (i64.const 0))))
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (f64.store offset=40 (local.get $a) (local.get $duration))
+    (f64.store offset=48 (local.get $a) (local.get $delay))
+    (f64.store offset=56 (local.get $a) (local.get $iterations))
+    (f64.store offset=64 (local.get $a) (local.get $start))
+    (f64.store offset=72 (local.get $a) (f64.const 1))
+    (f64.store offset=80 (local.get $a) (f64.const nan))
+    (f64.store offset=88 (local.get $a) (f64.const nan))
+    (f64.store offset=96 (local.get $a) (f64.const nan))
+    (f64.store offset=104 (local.get $a) (f64.const nan))
+    (f64.store offset=112 (local.get $a) (f64.const -1))
+    (i32.store offset=120 (local.get $a) (i32.const 1))
+    (i32.store offset=124 (local.get $a) (local.get $scroll))
+    (i32.store offset=128 (local.get $a) (i32.const 1))
+    (i32.store offset=132 (local.get $a) (i32.const 1))
+    (i32.store offset=148 (local.get $a) (i32.ne (local.get $pending) (i32.const 0)))
+    (f64.store offset=152 (local.get $a) (local.get $pendingSince))
+    (f64.store offset=160 (local.get $a) (local.get $endDelay))
+    (local.get $h))
+  ;; Updating the timing of animation $h's effect (Web Animations 1,
+  ;; "Updating the timing of an animation effect"), as a change to an
+  ;; animation-* property updates a CSS animation (CSS Animations 2 §2):
+  ;; the duration, start delay, iteration count and end delay, validated as
+  ;; animation_create validates them. The start time, hold time and play
+  ;; state stay. The finished state then updates without a seek: a running
+  ;; animation whose current time reaches the new effect end finishes and
+  ;; holds that current time, and a finished one whose hold time is now
+  ;; before its effect end runs on from its start time with a new finished
+  ;; promise. $scroll is the timeline kind (0 the document clock, nonzero a
+  ;; scroll timeline); the host changes it only on an idle animation, which
+  ;; has no times. Result: the host action mask (resolveFinished128,
+  ;; newFinishedPromise512), 0 on a validation error.
+  (func $animationTimingSetOperation (export "animation_timing_set") (param $h i64) (param $duration f64) (param $delay f64)
+    (param $iterations f64) (param $endDelay f64) (param $scroll i32) (param $now f64) (result i32)
+    (local $a i32) (local $state i32) (local $time f64) (local $end f64) (local $actions i32)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.and (call $animationFinite (local.get $duration)) (call $animationFinite (local.get $endDelay)))
+        (call $animationFinite (local.get $delay))))
+      (then (call $animationFail (i32.const 2) (i32.const 0x036e2000) (i32.const 63)) (return (i32.const 0))))
+    (if (i32.or (f64.ne (local.get $iterations) (local.get $iterations)) (f64.lt (local.get $iterations) (f64.const 0)))
+      (then (call $animationFail (i32.const 14) (i32.const 0x036e20c0) (i32.const 55)) (return (i32.const 0))))
+    (f64.store offset=40 (local.get $a) (local.get $duration))
+    (f64.store offset=48 (local.get $a) (local.get $delay))
+    (f64.store offset=56 (local.get $a) (local.get $iterations))
+    (f64.store offset=160 (local.get $a) (local.get $endDelay))
+    (i32.store offset=124 (local.get $a) (i32.ne (local.get $scroll) (i32.const 0)))
+    (local.set $state (i32.load offset=120 (local.get $a)))
+    ;; A pending, scroll-driven or paused animation, or one whose playback
+    ;; rate is not positive, keeps its finished state: the frame that
+    ;; resolves its time updates it.
+    (if (i32.and (i32.eqz (i32.or (i32.or (i32.load offset=148 (local.get $a)) (i32.load offset=124 (local.get $a)))
+          (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))))
+        (f64.gt (f64.load offset=72 (local.get $a)) (f64.const 0)))
+      (then
+        (local.set $time (call $animationCurrent (local.get $a) (local.get $now)))
+        (local.set $end (call $animationEnd (local.get $a)))
+        (if (i32.and (i32.eq (local.get $state) (i32.const 1)) (f64.ge (local.get $time) (local.get $end)))
+          (then
+            (f64.store offset=96 (local.get $a) (local.get $time))
+            (i32.store offset=120 (local.get $a) (i32.const 3))
+            (local.set $actions (i32.const 128))))
+        (if (i32.and (i32.eq (local.get $state) (i32.const 3)) (f64.lt (local.get $time) (local.get $end)))
+          (then
+            (f64.store offset=96 (local.get $a) (f64.const nan))
+            (i32.store offset=120 (local.get $a) (i32.const 1))
+            (call $animationRestartPromise (local.get $a))
+            (local.set $actions (i32.const 512))))))
+    (call $animationDependencySampleAnimation (local.get $h) (local.get $now))
+    (local.get $actions))
+  ;; Argument defaults precede timing validation. The host decodes the fill enum
+  ;; only when its authored fill member is absent; no callbacks occur here.
+  ;; Output (ANIMATION_TIMING_DEFAULTS_*): the duration (f64) and the fill.
+  (global $ANIMATION_TIMING_DEFAULTS_SIZE i32 (i32.const 16))
+  (global $ANIMATION_TIMING_DEFAULTS_DURATION i32 (i32.const 0))
+  (global $ANIMATION_TIMING_DEFAULTS_FILL i32 (i32.const 8))
+  (func (export "animation_timing_defaults") (param $duration f64) (param $scroll i32) (result i32)
+    (local $out i32)
+    (call $beginOperation)
+    (local.set $out (call $allocateTransient (global.get $ANIMATION_TIMING_DEFAULTS_SIZE)))
+    (f64.store offset=$ANIMATION_TIMING_DEFAULTS_DURATION (local.get $out) (select (f64.const 1000) (local.get $duration)
+      (i32.and (i32.ne (local.get $scroll) (i32.const 0)) (f64.eq (local.get $duration) (f64.const 0)))))
+    (i32.store offset=$ANIMATION_TIMING_DEFAULTS_FILL (local.get $out) (select (i32.const 3) (i32.const 0) (local.get $scroll)))
+    (i32.store offset=12 (local.get $out) (i32.const 0))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $ANIMATION_TIMING_DEFAULTS_SIZE))
+    (local.get $out))
+  (func $animationRestartPromise (param $a i32)
+    (i32.store offset=128 (local.get $a) (i32.add (i32.load offset=128 (local.get $a)) (i32.const 1)))
+    (i32.store offset=140 (local.get $a) (i32.const 0)))
+  ;; Host action bits: silent cancel1, declare2, pause4, resume8, restore16,
+  ;; remove32, reject64, resolve128, schedule256, reset promise512, cancel1024,
+  ;; seek2048, resolve ready4096, reset ready8192, reject ready16384.
+  ;; Commands never carry a core pointer into engine memory.
+  ;; Replaces the animation's times by current time $time and start time
+  ;; $start. Setting the current time keeps an idle or paused animation
+  ;; paused at $time; a resolved start time that script sets ($startTimeSet)
+  ;; makes the hold time unresolved, so the animation plays from $start
+  ;; (Web Animations 1, "Setting the start time of an animation", step 6).
+  (func $animationReplace (param $a i32) (param $time f64) (param $start f64) (param $startTimeSet i32) (result i32)
+    (local $state i32) (local $mask i32) (local $paused i32)
+    (local.set $state (i32.load offset=120 (local.get $a)))
+    (local.set $paused (i32.and (i32.eqz (local.get $startTimeSet)) (i32.or (i32.eqz (local.get $state))
+      (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))))))
+    (local.set $mask (i32.const 259))
+    (if (i32.or (i32.eqz (local.get $state)) (i32.eq (local.get $state) (i32.const 3)))
+      (then (call $animationRestartPromise (local.get $a)) (local.set $mask (i32.or (local.get $mask) (i32.const 512)))))
+    (if (i32.eqz (local.get $state)) (then (local.set $mask (i32.or (local.get $mask) (i32.const 16)))))
+    (f64.store offset=64 (local.get $a) (select (f64.const nan) (local.get $start) (local.get $paused)))
+    (f64.store offset=80 (local.get $a) (select (local.get $time) (f64.const nan) (local.get $paused)))
+    (f64.store offset=88 (local.get $a) (select (local.get $time) (f64.const nan)
+      (i32.and (i32.eqz (local.get $paused)) (f64.eq (f64.load offset=72 (local.get $a)) (f64.const 0)))))
+    (f64.store offset=96 (local.get $a) (f64.const nan))
+    (i32.store offset=120 (local.get $a) (select (i32.const 2) (i32.const 1) (local.get $paused)))
+    (i32.store offset=132 (local.get $a) (i32.add (i32.load offset=132 (local.get $a)) (i32.const 1)))
+    (if (i32.or (local.get $paused) (f64.eq (f64.load offset=72 (local.get $a)) (f64.const 0)))
+      (then (local.set $mask (i32.or (local.get $mask) (i32.const 4)))))
+    (local.get $mask))
+  ;; The action bits animation_control returns; the host performs them in
+  ;; this order: reset the ready promise, reset the finished promise,
+  ;; cancel the track through the engine (then CANCEL_GENERATION), cancel
+  ;; the track silently, rejoin the host's registry, declare a track,
+  ;; pause, resume, seek, leave the host's registry, reject the finished
+  ;; promise, reject the ready promise, resolve the finished promise,
+  ;; schedule a frame, resolve the ready promise.
+  (global $ANIMATION_ACTION_CANCEL_SILENTLY i32 (i32.const 1))
+  (global $ANIMATION_ACTION_DECLARE i32 (i32.const 2))
+  (global $ANIMATION_ACTION_PAUSE i32 (i32.const 4))
+  (global $ANIMATION_ACTION_RESUME i32 (i32.const 8))
+  (global $ANIMATION_ACTION_REJOIN_HOST i32 (i32.const 16))
+  (global $ANIMATION_ACTION_LEAVE_HOST i32 (i32.const 32))
+  (global $ANIMATION_ACTION_REJECT_FINISHED i32 (i32.const 64))
+  (global $ANIMATION_ACTION_RESOLVE_FINISHED i32 (i32.const 128))
+  (global $ANIMATION_ACTION_FRAME i32 (i32.const 256))
+  (global $ANIMATION_ACTION_RESET_FINISHED i32 (i32.const 512))
+  (global $ANIMATION_ACTION_CANCEL_THROUGH_ENGINE i32 (i32.const 1024))
+  (global $ANIMATION_ACTION_SEEK i32 (i32.const 2048))
+  (global $ANIMATION_ACTION_RESOLVE_READY i32 (i32.const 4096))
+  (global $ANIMATION_ACTION_RESET_READY i32 (i32.const 8192))
+  (global $ANIMATION_ACTION_REJECT_READY i32 (i32.const 16384))
+  ;; Queue the asynchronous finish notification (animation_finish_notify).
+  (global $ANIMATION_ACTION_NOTIFY_FINISHED i32 (i32.const 32768))
+  ;; The animation is pause-pending: the next frame commits the pause
+  ;; (ANIMATION_CONTROL_COMMIT_PAUSE).
+  (global $ANIMATION_ACTION_PEND_PAUSE i32 (i32.const 65536))
+  ;; The operations of animation_control.
+  (global $ANIMATION_CONTROL_CURRENT_TIME i32 (i32.const 1))
+  (global $ANIMATION_CONTROL_START_TIME i32 (i32.const 2))
+  (global $ANIMATION_CONTROL_PLAYBACK_RATE i32 (i32.const 3))
+  (global $ANIMATION_CONTROL_PAUSE i32 (i32.const 4))
+  (global $ANIMATION_CONTROL_PLAY i32 (i32.const 5))
+  (global $ANIMATION_CONTROL_CANCEL i32 (i32.const 6))
+  (global $ANIMATION_CONTROL_FINISH i32 (i32.const 7))
+  (global $ANIMATION_CONTROL_REVERSE i32 (i32.const 8))
+  (global $ANIMATION_CONTROL_SCROLL_PROGRESS i32 (i32.const 9))
+  (global $ANIMATION_CONTROL_CANCEL_GENERATION i32 (i32.const 10))
+  (global $ANIMATION_CONTROL_ITERATION_DURATION i32 (i32.const 11))
+  (global $ANIMATION_CONTROL_PERSIST i32 (i32.const 12))
+  (global $ANIMATION_CONTROL_RESOLVE_TIMELINE i32 (i32.const 13))
+  (global $ANIMATION_CONTROL_PEND_TIMELINE i32 (i32.const 14))
+  ;; Playing with the auto-rewind flag false (Web Animations 1, "Playing an
+  ;; animation"), as animation-play-state does (CSS Animations 2 §4.5): a
+  ;; paused animation resumes from its hold time even at or past its end,
+  ;; and a finished one that is not paused stays finished.
+  (global $ANIMATION_CONTROL_PLAY_WITHOUT_AUTO_REWIND i32 (i32.const 15))
+  ;; The pending pause task (Web Animations 1, "Pausing an animation"): the
+  ;; frame after pause() holds the current time at that frame's time.
+  (global $ANIMATION_CONTROL_COMMIT_PAUSE i32 (i32.const 16))
+  ;; Pauses animation $a at once at current time $time from play state
+  ;; $state: the hold time, the paused state, and an unresolved start time.
+  (func $animationPauseNow (param $a i32) (param $time f64) (param $state i32) (result i32)
+    (f64.store offset=80 (local.get $a) (local.get $time))
+    (if (i32.ne (local.get $state) (i32.const 3))
+      (then (i32.store offset=120 (local.get $a) (i32.const 2))))
+    (if (i32.eqz (i32.load offset=124 (local.get $a)))
+      (then (f64.store offset=88 (local.get $a) (f64.const nan)) (f64.store offset=64 (local.get $a) (f64.const nan))))
+    (global.get $ANIMATION_ACTION_PAUSE))
+  (func $animationControl (param $a i32) (param $op i32) (param $value f64) (param $now f64) (result i32)
+    (local $time f64) (local $rate f64) (local $state i32) (local $mask i32) (local $start f64)
+    (local $wasFinished i32) (local $generation i32) (local $feedback i32)
+    (local.set $state (i32.load offset=120 (local.get $a)))
+    (local.set $rate (f64.load offset=72 (local.get $a)))
+    ;; An operation on a pending animation at a later $now moves its
+    ;; pending moment to $now, with the start time that gives its held time
+    ;; there, so the operation's start time at $now reads back at the new
+    ;; moment. At the same moment nothing moves.
+    (local.set $time (call $animationCurrent (local.get $a) (local.get $now)))
+    (if (i32.and (i32.ne (i32.load offset=148 (local.get $a)) (i32.const 0))
+          (f64.ne (f64.load offset=152 (local.get $a)) (local.get $now)))
+      (then
+        (f64.store offset=152 (local.get $a) (local.get $now))
+        (if (i32.and (f64.eq (local.get $time) (local.get $time))
+              (i32.and (f64.eq (f64.load offset=64 (local.get $a)) (f64.load offset=64 (local.get $a)))
+                (f64.ne (local.get $rate) (f64.const 0))))
+          (then (f64.store offset=64 (local.get $a) (f64.sub (local.get $now) (f64.div (local.get $time) (local.get $rate))))))))
+    (if (f64.ne (local.get $time) (local.get $time)) (then (local.set $time (f64.const 0))))
+    ;; A pending pause meets a later operation (Web Animations 1, "Pausing
+    ;; an animation"): play() cancels the pause task and plays on, and the
+    ;; ready promise resolves unless the play gave a new one; a seek, a
+    ;; rate change and reverse() follow the pause that the task completes
+    ;; first. finish() ends the pause task itself.
+    (if (i32.load offset=176 (local.get $a))
+      (then
+        (if (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAY))
+              (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAY_WITHOUT_AUTO_REWIND)))
+          (then
+            (i32.store offset=176 (local.get $a) (i32.const 0))
+            (local.set $mask (call $animationControl (local.get $a) (local.get $op) (local.get $value) (local.get $now)))
+            (return (i32.or (local.get $mask)
+              (select (i32.const 0) (global.get $ANIMATION_ACTION_RESOLVE_READY)
+                (i32.and (local.get $mask) (global.get $ANIMATION_ACTION_RESET_READY)))))))
+        (if (i32.or
+              (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_CURRENT_TIME)) (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_START_TIME)))
+              (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAYBACK_RATE))
+                (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_REVERSE))))
+          (then
+            (local.set $mask (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_COMMIT_PAUSE) (f64.const 0) (local.get $now)))
+            (return (i32.or (local.get $mask) (call $animationControl (local.get $a) (local.get $op) (local.get $value) (local.get $now))))))))
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_CANCEL_GENERATION))
+      (then
+        (if (f64.ne (local.get $value) (f64.convert_i32_u (i32.load offset=136 (local.get $a))))
+          (then (return (i32.const 0))))
+        (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+        ;; A cancelled pending pause rejects its ready promise.
+        (if (i32.load offset=176 (local.get $a))
+          (then (i32.store offset=176 (local.get $a) (i32.const 0)) (i32.store offset=148 (local.get $a) (i32.const 1))))
+        (i32.store offset=120 (local.get $a) (i32.const 0))
+        (f64.store offset=64 (local.get $a) (f64.const nan))
+        (f64.store offset=80 (local.get $a) (f64.const nan))
+        (f64.store offset=88 (local.get $a) (f64.const nan))
+        ;; Cancelling a pending animation rejects its ready promise; an idle
+        ;; animation's ready promise is a resolved one (Web Animations 1,
+        ;; section 4.4.14).
+        (if (i32.load offset=148 (local.get $a))
+          (then (i32.store offset=148 (local.get $a) (i32.const 0)) (return (i32.const 16736))))
+        (return (i32.const 352))))
+    ;; Resolving the timeline: the surface that adopted the animation
+    ;; reached a frame. The ready promise resolves. A live animation replays
+    ;; the current time it held while pending against $now, which starts it
+    ;; at exactly that sample and declares its engine track; a finished one
+    ;; finishes again.
+    ;; A pending play that finish() completed has nothing left to resolve.
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_RESOLVE_TIMELINE))
+      (then
+        (if (i32.eqz (i32.load offset=148 (local.get $a))) (then (return (i32.const 0))))
+        (i32.store offset=148 (local.get $a) (i32.const 0))
+        (if (i32.eqz (local.get $state)) (then (return (i32.const 4096))))
+        ;; A held finished animation reports paused and does not finish again.
+        (local.set $mask (i32.and (i32.eq (local.get $state) (i32.const 3))
+          (f64.ne (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))))
+        (local.set $time (call $animationCurrent (local.get $a) (f64.load offset=152 (local.get $a))))
+        (if (f64.ne (local.get $time) (local.get $time)) (then (local.set $time (f64.const 0))))
+        (if (local.get $mask)
+          (then (return (i32.or (i32.or (i32.const 4096)
+            (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_CURRENT_TIME) (local.get $time) (local.get $now)))
+            (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_FINISH) (f64.const 0) (local.get $now))))))
+        (return (i32.or (i32.const 4096)
+          (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_CURRENT_TIME) (local.get $time) (local.get $now))))))
+    ;; Pending the timeline moves the animation to a pending timeline whose
+    ;; time is $now; $value is the time of the timeline it leaves. Its
+    ;; surface shut down, or script cleared its timeline, and Chrome keeps
+    ;; a script animation without a timeline at its current time, pending.
+    ;; A running or paused animation becomes pending with a new ready
+    ;; promise, its track held at that time; a scroll-driven animation's
+    ;; time is unresolved without its scroller.
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PEND_TIMELINE))
+      (then
+        (f64.store offset=152 (local.get $a) (local.get $now))
+        (if (i32.eqz (i32.or (i32.eq (local.get $state) (i32.const 1)) (i32.or (i32.eq (local.get $state) (i32.const 2))
+            (i32.and (i32.eq (local.get $state) (i32.const 3))
+              (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))))))
+          (then (return (i32.const 0))))
+        (local.set $time (call $animationCurrent (local.get $a) (local.get $value)))
+        (i32.store offset=148 (local.get $a) (i32.const 1))
+        (if (f64.ne (local.get $time) (local.get $time)) (then (return (i32.const 8192))))
+        (return (i32.or (i32.or (i32.const 8192) (global.get $ANIMATION_ACTION_PAUSE))
+          (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_CURRENT_TIME) (local.get $time) (local.get $now))))))
+    ;; The iteration duration: a CSS transition takes the duration that its
+    ;; track declaration gave it (a reversal shortens it). The track and the
+    ;; promises stay as they are.
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_ITERATION_DURATION))
+      (then
+        (if (i32.or (i32.eqz (call $animationFinite (local.get $value))) (f64.lt (local.get $value) (f64.const 0)))
+          (then (call $animationFail (i32.const 2) (i32.const 0x036e2000) (i32.const 63)) (return (i32.const 0))))
+        (f64.store offset=40 (local.get $a) (local.get $value))
+        (return (i32.const 0))))
+    ;; persist(): the replace state becomes persisted. A removed animation
+    ;; that is not idle declares its effect again (Web Animations 1,
+    ;; section 5.5), held when it is paused or has a zero rate.
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PERSIST))
+      (then
+        (local.set $mask (i32.and (i32.eq (i32.load offset=144 (local.get $a)) (i32.const 1)) (i32.ne (local.get $state) (i32.const 0))))
+        (i32.store offset=144 (local.get $a) (i32.const 2))
+        (if (i32.eqz (local.get $mask)) (then (return (i32.const 0))))
+        (return (select (i32.const 6) (i32.const 2)
+          (i32.or (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))
+            (f64.eq (local.get $rate) (f64.const 0)))))))
+    (i32.store offset=136 (local.get $a) (i32.add (i32.load offset=136 (local.get $a)) (i32.const 1)))
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_CANCEL))
+      (then
+        (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+        (if (i32.eq (local.get $state) (i32.const 3)) (then (call $animationRestartPromise (local.get $a)) (return (i32.const 1536))))
+        (return (i32.const 1024))))
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_SCROLL_PROGRESS))
+      (then
+        (if (i32.or (i32.eqz (local.get $state)) (i32.or
+            (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))
+            (f64.ne (local.get $value) (local.get $value)))) (then (return (i32.const 0))))
+        (local.set $time (f64.add (f64.load offset=48 (local.get $a))
+          (f64.mul (local.get $value) (f64.mul (f64.load offset=40 (local.get $a)) (f64.load offset=56 (local.get $a))))))
+        (if (f64.eq (local.get $time) (f64.load offset=104 (local.get $a))) (then (return (i32.const 0))))
+        (f64.store offset=104 (local.get $a) (local.get $time)) (return (i32.const 2048))))
+    ;; pause() of an animation that plays from a resolved start time is
+    ;; pause-pending (Web Animations 1, "Pausing an animation"): the time
+    ;; runs on, the ready promise is a new one, and the next frame's
+    ;; pending pause task holds the current time (COMMIT_PAUSE). A pending
+    ;; pause, an unresolved start time or a pending timeline pauses at once.
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PAUSE))
+      (then
+        (if (i32.or (i32.eqz (local.get $state)) (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))) (then (return (i32.const 0))))
+        (if (i32.load offset=176 (local.get $a)) (then (return (i32.const 0))))
+        (if (i32.and (i32.eqz (i32.load offset=148 (local.get $a)))
+              (f64.eq (f64.load offset=64 (local.get $a)) (f64.load offset=64 (local.get $a))))
+          (then
+            (i32.store offset=176 (local.get $a) (i32.const 1))
+            (return (i32.or (i32.or (global.get $ANIMATION_ACTION_PEND_PAUSE) (global.get $ANIMATION_ACTION_RESET_READY))
+              (global.get $ANIMATION_ACTION_FRAME)))))
+        (return (call $animationPauseNow (local.get $a) (local.get $time) (local.get $state)))))
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_COMMIT_PAUSE))
+      (then
+        (if (i32.eqz (i32.load offset=176 (local.get $a))) (then (return (i32.const 0))))
+        (i32.store offset=176 (local.get $a) (i32.const 0))
+        (return (i32.or (call $animationPauseNow (local.get $a) (local.get $time) (local.get $state))
+          (global.get $ANIMATION_ACTION_RESOLVE_READY)))))
+    (if (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAY))
+        (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAY_WITHOUT_AUTO_REWIND)))
+      (then
+        ;; Playing with auto-rewind a reversed animation of infinite
+        ;; effect end at or before 0 has no end to seek to (Web Animations
+        ;; 1, "Playing an animation", step 3): InvalidStateError.
+        (if (i32.and (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAY))
+              (i32.and (f64.lt (local.get $rate) (f64.const 0))
+                (i32.and (f64.eq (call $animationEnd (local.get $a)) (f64.const inf))
+                  (i32.or (i32.eqz (local.get $state)) (f64.le (local.get $time) (f64.const 0))))))
+          (then (call $animationFail (i32.const 9) (i32.const 0x036e0500) (i32.const 58)) (return (i32.const 0))))
+        (if (i32.and (i32.load offset=124 (local.get $a)) (local.get $state))
+          (then
+            (if (f64.ne (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))) (then (return (i32.const 0))))
+            (f64.store offset=80 (local.get $a) (f64.const nan))
+            (if (i32.ne (local.get $state) (i32.const 3)) (then (i32.store offset=120 (local.get $a) (i32.const 1))))
+            (return (i32.const 264))))
+        (if (i32.and (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAY_WITHOUT_AUTO_REWIND))
+            (i32.eq (local.get $state) (i32.const 3)))
+          (then
+            (if (f64.ne (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))) (then (return (i32.const 256))))
+            (local.set $state (i32.const 2))))
+        (local.set $mask (i32.const 256))
+        (if (i32.or (i32.eqz (local.get $state)) (i32.eq (local.get $state) (i32.const 3)))
+          (then
+            (call $animationRestartPromise (local.get $a))
+            (local.set $mask (i32.const 770))
+            (if (i32.eqz (local.get $state)) (then (local.set $mask (i32.or (local.get $mask) (i32.const 16)))))
+            (local.set $time (select (call $animationEnd (local.get $a)) (f64.const 0)
+              (i32.and (f64.lt (local.get $rate) (f64.const 0)) (call $animationFinite (call $animationEnd (local.get $a))))))
+            (i32.store offset=132 (local.get $a) (i32.add (i32.load offset=132 (local.get $a)) (i32.const 1)))
+            (f64.store offset=96 (local.get $a) (f64.const nan)))
+          (else (if (i32.ne (local.get $state) (i32.const 2)) (then (return (local.get $mask))))
+            (if (f64.ne (local.get $rate) (f64.const 0)) (then (local.set $mask (i32.or (local.get $mask) (i32.const 8)))))))
+        (f64.store offset=64 (local.get $a) (select (local.get $now) (f64.sub (local.get $now) (f64.div (local.get $time) (local.get $rate)))
+          (f64.eq (local.get $rate) (f64.const 0))))
+        (f64.store offset=88 (local.get $a) (select (local.get $time) (f64.const nan) (f64.eq (local.get $rate) (f64.const 0))))
+        (f64.store offset=80 (local.get $a) (f64.const nan)) (i32.store offset=120 (local.get $a) (i32.const 1))
+        ;; A held track is already paused. Zero-rate play only pauses a newly
+        ;; declared track; replaying pause against the held track traps.
+        (if (i32.and (f64.eq (local.get $rate) (f64.const 0)) (i32.ne (i32.and (local.get $mask) (i32.const 2)) (i32.const 0)))
+          (then (local.set $mask (i32.or (local.get $mask) (i32.const 4)))))
+        (return (local.get $mask))))
+    ;; reverse() plays the animation in the new direction (Web Animations 1,
+    ;; "Reversing an animation": it negates the playback rate, then plays
+    ;; the animation): an idle one plays first, and a paused one, which
+    ;; keeps its hold time through the rate change, plays after it.
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_REVERSE))
+      (then
+        (if (i32.eqz (local.get $state)) (then (local.set $mask (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_PLAY) (f64.const 0) (local.get $now)))))
+        (local.set $mask (i32.or (local.get $mask) (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_PLAYBACK_RATE) (f64.neg (local.get $rate)) (local.get $now))))
+        (if (i32.and (i32.ne (local.get $state) (i32.const 0)) (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))))
+          (then (local.set $mask (i32.or (local.get $mask) (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_PLAY) (f64.const 0) (local.get $now))))))
+        (return (local.get $mask))))
+    ;; finish() (Web Animations 1, "Finishing an animation"): a zero rate,
+    ;; or an infinite end to play towards, is an InvalidStateError. The
+    ;; current time moves to the end, or to 0 for a negative rate; a held
+    ;; animation plays on from there, as finished, with a start time; a
+    ;; pending play or pause ends, and the ready promise resolves.
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_FINISH))
+      (then
+        (if (i32.eqz (local.get $state))
+          (then (call $setError (i32.const 9) (i32.const 0x036e2040) (i32.const 31) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+        (if (f64.eq (local.get $rate) (f64.const 0))
+          (then (call $setError (i32.const 9) (i32.const 0x036e0680) (i32.const 55) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+        (if (i32.and (f64.gt (local.get $rate) (f64.const 0)) (f64.eq (call $animationEnd (local.get $a)) (f64.const inf)))
+          (then (call $setError (i32.const 9) (i32.const 0x036e2080) (i32.const 52) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+        (local.set $mask (i32.const 0))
+        (if (i32.or (i32.load offset=148 (local.get $a)) (i32.load offset=176 (local.get $a)))
+          (then
+            (i32.store offset=148 (local.get $a) (i32.const 0))
+            (i32.store offset=176 (local.get $a) (i32.const 0))
+            (local.set $mask (global.get $ANIMATION_ACTION_RESOLVE_READY))))
+        (local.set $time (select (f64.const 0) (call $animationEnd (local.get $a)) (f64.lt (local.get $rate) (f64.const 0))))
+        (local.set $mask (i32.or (local.get $mask)
+          (call $animationControl (local.get $a) (global.get $ANIMATION_CONTROL_CURRENT_TIME) (local.get $time) (local.get $now))))
+        (if (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))
+          (then
+            (f64.store offset=80 (local.get $a) (f64.const nan))
+            (f64.store offset=64 (local.get $a) (f64.sub (local.get $now) (f64.div (local.get $time) (local.get $rate))))
+            (local.set $mask (i32.or (local.get $mask) (global.get $ANIMATION_ACTION_RESUME)))))
+        (i32.store offset=120 (local.get $a) (i32.const 3)) (f64.store offset=96 (local.get $a) (local.get $time))
+        (return (i32.or (local.get $mask) (global.get $ANIMATION_ACTION_RESOLVE_FINISHED)))))
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAYBACK_RATE))
+      (then
+        (f64.store offset=72 (local.get $a) (local.get $value)) (local.set $rate (local.get $value))
+        (if (f64.eq (local.get $rate) (f64.const 0))
+          (then
+            (f64.store offset=88 (local.get $a) (select (f64.const nan) (local.get $time)
+              (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))))
+            (return (select (i32.const 256) (i32.const 260)
+              (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))))))))
+      (else
+        (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_CURRENT_TIME)) (then (local.set $time (local.get $value)))
+          (else
+            (if (i32.ne (local.get $op) (global.get $ANIMATION_CONTROL_START_TIME)) (then (call $animationFail (i32.const 2) (i32.const 0x036e2160) (i32.const 42)) (return (i32.const 0))))
+            ;; An unresolved start time holds the current time at once (Web
+            ;; Animations 1, "Setting the start time of an animation").
+            (if (f64.ne (local.get $value) (local.get $value))
+              (then
+                (if (i32.or (i32.eqz (local.get $state)) (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))))
+                  (then (return (i32.const 0))))
+                (return (call $animationPauseNow (local.get $a) (local.get $time) (local.get $state)))))
+            (if (f64.ne (local.get $rate) (f64.const 0))
+              (then (local.set $time (f64.max (f64.const 0) (f64.mul (f64.sub (local.get $now) (local.get $value)) (local.get $rate))))))))))
+    (local.set $start (select (f64.load offset=64 (local.get $a))
+      (f64.sub (local.get $now) (f64.div (local.get $time) (local.get $rate))) (f64.eq (local.get $rate) (f64.const 0))))
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_START_TIME)) (then (local.set $start (local.get $value))))
+    (local.set $wasFinished (i32.eq (local.get $state) (i32.const 3)))
+    (local.set $generation (i32.load offset=128 (local.get $a)))
+    (local.set $feedback (i32.load offset=140 (local.get $a)))
+    (local.set $mask (call $animationReplace (local.get $a) (local.get $time) (local.get $start)
+      (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_START_TIME))))
+    (if (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_CURRENT_TIME))
+      (then
+        (local.set $mask (i32.or (local.get $mask) (call $animationSeekFinished (local.get $a) (local.get $time))))
+        ;; A finished animation that the seek leaves finished keeps its
+        ;; finished promise, which has resolved: it gets no new one and no
+        ;; second notification.
+        (if (i32.and (local.get $wasFinished) (i32.eq (i32.load offset=120 (local.get $a)) (i32.const 3)))
+          (then
+            (i32.store offset=128 (local.get $a) (local.get $generation))
+            (i32.store offset=140 (local.get $a) (local.get $feedback))
+            (local.set $mask (i32.and (local.get $mask)
+              (i32.xor (i32.or (global.get $ANIMATION_ACTION_RESET_FINISHED) (global.get $ANIMATION_ACTION_NOTIFY_FINISHED))
+                (i32.const -1))))))))
+    (local.get $mask))
+  ;; Updating the finished state after setting the current time to $time,
+  ;; with did-seek true (Web Animations 1, "Updating the finished state"): a
+  ;; running animation on the document timeline whose time is at or past
+  ;; its effect end (at or before 0 for a negative rate) finishes and holds
+  ;; $time itself, not the end. Result: the host action mask (resolve
+  ;; finished128), or 0.
+  (func $animationSeekFinished (param $a i32) (param $time f64) (result i32)
+    (local $rate f64)
+    (if (i32.or (i32.ne (i32.load offset=120 (local.get $a)) (i32.const 1))
+        (i32.or (i32.or (i32.load offset=148 (local.get $a)) (i32.load offset=124 (local.get $a)))
+          (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))))
+      (then (return (i32.const 0))))
+    (local.set $rate (f64.load offset=72 (local.get $a)))
+    (if (i32.eqz (i32.or
+          (i32.and (f64.gt (local.get $rate) (f64.const 0)) (f64.ge (local.get $time) (call $animationEnd (local.get $a))))
+          (i32.and (f64.lt (local.get $rate) (f64.const 0)) (f64.le (local.get $time) (f64.const 0)))))
+      (then (return (i32.const 0))))
+    (f64.store offset=96 (local.get $a) (local.get $time))
+    (i32.store offset=120 (local.get $a) (i32.const 3))
+    ;; The finished promise settles in a microtask (synchronously-notify is
+    ;; false), only when the animation is still finished then
+    ;; (animation_finish_notify).
+    (global.get $ANIMATION_ACTION_NOTIFY_FINISHED))
+  ;; The microtask of the asynchronous finish notification steps (Web
+  ;; Animations 1, "Updating the finished state", step 5): 1 when animation
+  ;; $h is still finished and its finished promise is still that of
+  ;; generation $generation, so the host resolves it; else 0.
+  (func (export "animation_finish_notify") (param $h i64) (param $generation i32) (result i32)
+    (local $a i32)
+    (call $beginOperation)
+    ;; A released animation has no promise left to resolve.
+    (local.set $a (call $continuationFind (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (i32.and (i32.eq (call $animationPlayStateOf (local.get $a)) (global.get $ANIMATION_PLAY_STATE_FINISHED))
+      (i32.eq (i32.load offset=128 (local.get $a)) (local.get $generation))))
+  ;; Control operation $op on animation $a (handle $h) with $value at $now,
+  ;; after the checks of its value; the actions for the host, 0 with the
+  ;; error set when a check fails.
+  (func $animationControlChecked (param $h i64) (param $a i32) (param $op i32) (param $value f64) (param $now f64) (result i32)
+    (local $actions i32)
+    ;; The time and rate operations take a finite value; a start time may
+    ;; also be unresolved (NaN).
+    (if (i32.and (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_CURRENT_TIME))
+          (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_START_TIME))
+            (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAYBACK_RATE))))
+        (i32.eqz (i32.or (call $animationFinite (local.get $value))
+          (i32.and (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_START_TIME)) (f64.ne (local.get $value) (local.get $value))))))
+      (then (call $animationFail (i32.const 2) (i32.const 0x036e21a0) (i32.const 49)) (return (i32.const 0))))
+    (local.set $actions (call $animationControl (local.get $a) (local.get $op) (local.get $value) (local.get $now)))
+    ;; A control changes the progress of the animation's dependency effects
+    ;; at the same time.
+    (call $animationDependencySampleAnimation (local.get $h) (local.get $now))
+    (local.get $actions))
+  (func (export "animation_control") (param $h i64) (param $op i32) (param $value f64) (param $now f64) (result i32)
+    (local $a i32)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (call $animationControlChecked (local.get $h) (local.get $a) (local.get $op) (local.get $value) (local.get $now)))
+  ;; The play state of animation $a (Web Animations 1, "Play states"): the
+  ;; stored state, paused while a hold time holds a running animation.
+  (func $animationPlayStateOf (param $a i32) (result i32)
+    (select (global.get $ANIMATION_PLAY_STATE_PAUSED) (i32.load offset=120 (local.get $a))
+      (i32.and (i32.ne (i32.load offset=120 (local.get $a)) (i32.const 0))
+        (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))))))
+  ;; A control operation of script on CSS animation $h (css-animations-2
+  ;; §2): after a successful play() or pause(), and after a successful
+  ;; reverse() or start time set that changes the play state to or from
+  ;; paused, animation-play-state no longer plays or pauses the animation
+  ;; (offset 168). An operation that fails overrides nothing.
+  (func (export "animation_script_control") (param $h i64) (param $op i32) (param $value f64) (param $now f64) (result i32)
+    (local $a i32) (local $wasPaused i32) (local $actions i32)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (local.set $wasPaused (i32.eq (call $animationPlayStateOf (local.get $a)) (global.get $ANIMATION_PLAY_STATE_PAUSED)))
+    (local.set $actions (call $animationControlChecked (local.get $h) (local.get $a) (local.get $op) (local.get $value) (local.get $now)))
+    (if (global.get $errorKind) (then (return (local.get $actions))))
+    (if (i32.or (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PLAY)) (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_PAUSE)))
+          (i32.and
+            (i32.or (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_REVERSE)) (i32.eq (local.get $op) (global.get $ANIMATION_CONTROL_START_TIME)))
+            (i32.ne (local.get $wasPaused)
+              (i32.eq (call $animationPlayStateOf (local.get $a)) (global.get $ANIMATION_PLAY_STATE_PAUSED)))))
+      (then (i32.store offset=168 (local.get $a) (i32.const 1))))
+    (local.get $actions))
+  ;; animation-play-state of CSS animation $h going from $previousPaused to
+  ;; $paused (1 paused, 0 running): a newly paused one pauses the animation
+  ;; and a newly running one plays it without auto-rewind
+  ;; (css-animations-2 §4.5), unless the animation is idle (script
+  ;; cancelled it) or script overrode its play state (§2). The actions for
+  ;; the host.
+  (func $animationStylePlayStateOperation (export "animation_style_play_state") (param $h i64) (param $previousPaused i32) (param $paused i32) (param $now f64) (result i32)
+    (local $a i32)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (if (i32.or (i32.eq (local.get $previousPaused) (local.get $paused))
+          (i32.or (i32.load offset=168 (local.get $a))
+            (i32.eq (i32.load offset=120 (local.get $a)) (global.get $ANIMATION_PLAY_STATE_IDLE))))
+      (then (return (i32.const 0))))
+    (call $animationControlChecked (local.get $h) (local.get $a)
+      (select (global.get $ANIMATION_CONTROL_PAUSE) (global.get $ANIMATION_CONTROL_PLAY_WITHOUT_AUTO_REWIND) (local.get $paused))
+      (f64.const 0) (local.get $now)))
+  ;; How a change of CSS animation $h's effect from the text
+  ;; [$previous, +$previousLength) to [$next, +$nextLength) (its keyframes,
+  ;; timing and composition) updates it (css-animations-2 §2): bit 0, the
+  ;; effect changed, and bit 1, the animation is not idle, so its track is
+  ;; declared again and the next frame samples it. An idle animation, which
+  ;; script cancelled, only takes the new effect.
+  (global $ANIMATION_STYLE_EFFECT_CHANGED i32 (i32.const 1))
+  (global $ANIMATION_STYLE_EFFECT_REDECLARE i32 (i32.const 2))
+  (func (export "animation_style_effect_actions") (param $h i64)
+    (param $previous i32) (param $previousLength i32) (param $next i32) (param $nextLength i32) (result i32)
+    (local $a i32)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (if (call $stringsEqual (local.get $previous) (local.get $previousLength) (local.get $next) (local.get $nextLength))
+      (then (return (i32.const 0))))
+    (select (global.get $ANIMATION_STYLE_EFFECT_CHANGED)
+      (i32.or (global.get $ANIMATION_STYLE_EFFECT_CHANGED) (global.get $ANIMATION_STYLE_EFFECT_REDECLARE))
+      (i32.eq (i32.load offset=120 (local.get $a)) (global.get $ANIMATION_PLAY_STATE_IDLE))))
+  ;; The fields of animation_value. Any other field is the start time on
+  ;; the engine's clock, resolved for an animation without one.
+  (global $ANIMATION_VALUE_CURRENT_TIME i32 (i32.const 0))
+  (global $ANIMATION_VALUE_START_TIME i32 (i32.const 1))
+  (global $ANIMATION_VALUE_PLAYBACK_RATE i32 (i32.const 2))
+  (global $ANIMATION_VALUE_PLAY_STATE i32 (i32.const 3))
+  (global $ANIMATION_VALUE_PROMISE_GENERATION i32 (i32.const 4))
+  (global $ANIMATION_VALUE_TRACK_GENERATION i32 (i32.const 5))
+  (global $ANIMATION_VALUE_ENGINE_START_TIME i32 (i32.const 6))
+  (global $ANIMATION_VALUE_DURATION i32 (i32.const 7))
+  (global $ANIMATION_VALUE_DELAY i32 (i32.const 8))
+  (global $ANIMATION_VALUE_REVERSED i32 (i32.const 9))
+  (global $ANIMATION_VALUE_NEEDS_FRAME i32 (i32.const 10))
+  (global $ANIMATION_VALUE_SCROLL_TIME i32 (i32.const 11))
+  (global $ANIMATION_VALUE_CONTROL_GENERATION i32 (i32.const 12))
+  (global $ANIMATION_VALUE_REPLACE_STATE i32 (i32.const 13))
+  (global $ANIMATION_VALUE_TIMELINE_PENDING i32 (i32.const 14))
+  (global $ANIMATION_VALUE_PENDING i32 (i32.const 15))
+  (global $ANIMATION_VALUE_EFFECT_WITHHELD i32 (i32.const 16))
+  (global $ANIMATION_VALUE_TRACK_ITERATIONS i32 (i32.const 17))
+  ;; The play state values (ANIMATION_ENUMERATION_PLAY_STATE) and the
+  ;; replace state values (ANIMATION_ENUMERATION_REPLACE_STATE).
+  (global $ANIMATION_PLAY_STATE_IDLE i32 (i32.const 0))
+  (global $ANIMATION_PLAY_STATE_RUNNING i32 (i32.const 1))
+  (global $ANIMATION_PLAY_STATE_PAUSED i32 (i32.const 2))
+  (global $ANIMATION_PLAY_STATE_FINISHED i32 (i32.const 3))
+  (global $ANIMATION_REPLACE_STATE_REMOVED i32 (i32.const 1))
+  ;; Whether getAnimations() reports animation $h with fill keyword text
+  ;; $fill (Web Animations 1, section 5.1, relevant animations): one that is
+  ;; not idle or removed, and once finished only while its fill keeps it in
+  ;; effect, both or the fill of its playback direction.
+  (func (export "animation_reported") (param $h i64) (param $fill i32) (param $fillLength i32) (result i32)
+    (local $a i32) (local $state i32) (local $mode i32)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (local.set $state (select (global.get $ANIMATION_PLAY_STATE_PAUSED) (i32.load offset=120 (local.get $a))
+      (i32.and (i32.ne (i32.load offset=120 (local.get $a)) (i32.const 0)) (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))))))
+    (if (i32.or (i32.eqz (local.get $state)) (i32.eq (i32.load offset=144 (local.get $a)) (global.get $ANIMATION_REPLACE_STATE_REMOVED)))
+      (then (return (i32.const 0))))
+    (if (i32.ne (local.get $state) (global.get $ANIMATION_PLAY_STATE_FINISHED)) (then (return (i32.const 1))))
+    (local.set $mode (call $animationFillIndex (local.get $fill) (local.get $fillLength)))
+    (i32.or (i32.eq (local.get $mode) (i32.const 3))
+      (i32.eq (local.get $mode) (select (i32.const 2) (i32.const 1) (f64.lt (f64.load offset=72 (local.get $a)) (f64.const 0))))))
+  (func $animationValueOperation (export "animation_value") (param $h i64) (param $field i32) (param $now f64) (result f64)
+    (local $a i32) (local $rate f64) (local $time f64) (local $start f64)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (f64.const nan))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_CURRENT_TIME)) (then (return (call $animationCurrent (local.get $a) (local.get $now)))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_START_TIME))
+      (then (return (select (f64.const nan) (f64.load offset=64 (local.get $a)) (i32.load offset=148 (local.get $a))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_PLAYBACK_RATE)) (then (return (f64.load offset=72 (local.get $a)))))
+    ;; A pause-pending animation is paused and pending (Web Animations 1,
+    ;; "Play states" and "pending").
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_PLAY_STATE))
+      (then (return (f64.convert_i32_u (select (i32.const 2) (i32.load offset=120 (local.get $a))
+        (i32.and (i32.ne (i32.load offset=120 (local.get $a)) (i32.const 0))
+          (i32.or (i32.ne (i32.load offset=176 (local.get $a)) (i32.const 0))
+            (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a))))))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_PROMISE_GENERATION)) (then (return (f64.convert_i32_u (i32.load offset=128 (local.get $a))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_TRACK_GENERATION)) (then (return (f64.convert_i32_u (i32.load offset=132 (local.get $a))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_CONTROL_GENERATION)) (then (return (f64.convert_i32_u (i32.load offset=136 (local.get $a))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_REPLACE_STATE)) (then (return (f64.convert_i32_u (i32.load offset=144 (local.get $a))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_TIMELINE_PENDING)) (then (return (f64.convert_i32_u (i32.load offset=148 (local.get $a))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_PENDING))
+      (then (return (f64.convert_i32_u (i32.and
+        (i32.or (i32.ne (i32.load offset=148 (local.get $a)) (i32.const 0)) (i32.ne (i32.load offset=176 (local.get $a)) (i32.const 0)))
+        (i32.ne (i32.load offset=120 (local.get $a)) (i32.const 0)))))))
+    ;; A removed animation's effect leaves the effect stack. A pending
+    ;; animation keeps its effect: it applies the value at the current time
+    ;; that the animation holds (Web Animations 1, section 4.4.4).
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_EFFECT_WITHHELD))
+      (then (return (f64.convert_i32_u (i32.eq (i32.load offset=144 (local.get $a)) (i32.const 1))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_NEEDS_FRAME))
+      (then (return (f64.convert_i32_u (i32.and (i32.eqz (i32.load offset=124 (local.get $a)))
+        (i32.and (i32.eq (i32.load offset=120 (local.get $a)) (i32.const 1)) (f64.ne (f64.load offset=72 (local.get $a)) (f64.const 0))))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_SCROLL_TIME))
+      (then (return (f64.min (f64.load offset=104 (local.get $a)) (f64.max (f64.const 0)
+        (f64.sub (call $animationActiveEnd (local.get $a)) (f64.const 0.000001)))))))
+    (local.set $rate (f64.abs (f64.load offset=72 (local.get $a))))
+    (if (f64.eq (local.get $rate) (f64.const 0)) (then (local.set $rate (f64.const 1))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_DURATION)) (then (return (f64.div (f64.load offset=40 (local.get $a)) (local.get $rate)))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_DELAY)) (then (return (f64.div (f64.load offset=48 (local.get $a)) (local.get $rate)))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_REVERSED)) (then (return (f64.convert_i32_u (f64.lt (f64.load offset=72 (local.get $a)) (f64.const 0))))))
+    (if (i32.eq (local.get $field) (global.get $ANIMATION_VALUE_TRACK_ITERATIONS)) (then (return (call $animationTrackIterations (local.get $a)))))
+    (local.set $time (call $animationCurrent (local.get $a) (local.get $now)))
+    (if (f64.ne (local.get $time) (local.get $time)) (then (local.set $time (f64.const 0))))
+    (if (f64.lt (f64.load offset=72 (local.get $a)) (f64.const 0))
+      (then (return (f64.sub (local.get $now) (f64.div (f64.sub (f64.load offset=40 (local.get $a)) (local.get $time)) (local.get $rate))))))
+    (local.set $start (f64.load offset=64 (local.get $a)))
+    (select (local.get $start) (f64.sub (local.get $now) (f64.div (local.get $time) (local.get $rate)))
+      (f64.eq (local.get $start) (local.get $start))))
+  ;; Whether animation $a is replaceable at $now (Web Animations 1, section
+  ;; 5.5): it runs on the monotonic document timeline, its play state is
+  ;; finished, its replace state is not removed, and its effect is in
+  ;; effect. The effect's end delay and fill (0 none, 1 forwards,
+  ;; 2 backwards, 3 both) are arguments.
+  (func $animationReplaceable (param $a i32) (param $now f64) (param $endDelay f64) (param $fill i32) (result i32)
+    (local $state i32) (local $time f64) (local $rate f64) (local $duration f64) (local $delay f64)
+    (local $iterations f64) (local $active f64) (local $end f64) (local $beforeActive f64)
+    (local $activeAfter f64) (local $backwards i32)
+    (local.set $state (i32.load offset=120 (local.get $a)))
+    (if (i32.or (i32.or (i32.eqz (local.get $state)) (i32.ne (i32.load offset=148 (local.get $a)) (i32.const 0)))
+        (i32.or (i32.ne (i32.load offset=124 (local.get $a)) (i32.const 0))
+          (i32.eq (i32.load offset=144 (local.get $a)) (i32.const 1))))
+      (then (return (i32.const 0))))
+    ;; A held animation's play state is paused.
+    (if (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))
+      (then (return (i32.const 0))))
+    (local.set $time (call $animationCurrent (local.get $a) (local.get $now)))
+    (if (f64.ne (local.get $time) (local.get $time)) (then (return (i32.const 0))))
+    (local.set $rate (f64.load offset=72 (local.get $a)))
+    (local.set $duration (f64.load offset=40 (local.get $a)))
+    (local.set $delay (f64.load offset=48 (local.get $a)))
+    (local.set $iterations (f64.load offset=56 (local.get $a)))
+    (local.set $active (select (f64.const 0) (f64.mul (local.get $duration) (local.get $iterations))
+      (i32.or (f64.eq (local.get $duration) (f64.const 0)) (f64.eq (local.get $iterations) (f64.const 0)))))
+    (local.set $end (f64.max (f64.const 0)
+      (f64.add (f64.add (local.get $delay) (local.get $active)) (local.get $endDelay))))
+    ;; The core records a finish() and a reported end as finished; the time
+    ;; also finishes an animation that the frame's tick has not reached.
+    (if (i32.ne (local.get $state) (i32.const 3))
+      (then
+        (if (i32.eqz (i32.or
+              (i32.and (f64.gt (local.get $rate) (f64.const 0)) (f64.ge (local.get $time) (local.get $end)))
+              (i32.and (f64.lt (local.get $rate) (f64.const 0)) (f64.le (local.get $time) (f64.const 0)))))
+          (then (return (i32.const 0))))))
+    ;; In effect: the active phase, or the before or after phase with the
+    ;; fill of that side (the phases of animation_computed_timing).
+    (local.set $beforeActive (f64.max (f64.const 0) (f64.min (local.get $delay) (local.get $end))))
+    (local.set $activeAfter (f64.max (f64.const 0)
+      (f64.min (f64.add (local.get $delay) (local.get $active)) (local.get $end))))
+    (local.set $backwards (f64.lt (local.get $rate) (f64.const 0)))
+    (if (i32.or (f64.lt (local.get $time) (local.get $beforeActive))
+        (i32.and (local.get $backwards) (f64.eq (local.get $time) (local.get $beforeActive))))
+      (then (return (i32.ne (i32.and (local.get $fill) (i32.const 2)) (i32.const 0)))))
+    (if (i32.or (f64.gt (local.get $time) (local.get $activeAfter))
+        (i32.and (i32.eqz (local.get $backwards)) (f64.eq (local.get $time) (local.get $activeAfter))))
+      (then (return (i32.ne (i32.and (local.get $fill) (i32.const 1)) (i32.const 0)))))
+    (i32.const 1))
+  ;; Removing replaced animations (Web Animations 1, section 5.5) of one
+  ;; effect target at $now. $input lists its script animations in composite
+  ;; order, $count entries (ANIMATION_REPLACED_*): i64 handle, i64 target
+  ;; properties (bit n for animation property id n), f64 end delay, u32 fill.
+  ;; A timeline-pending animation has no time on its timeline yet: it is
+  ;; neither replaced nor replaces others. Measured in Chrome: an animation
+  ;; without target properties is removed under a later replaceable
+  ;; animation, never alone, so a target with fewer than two animations that
+  ;; are not pending removes none.
+  ;; A replaceable animation with the replace state active is removed when
+  ;; replaceable animations later in composite order have each of its
+  ;; target properties; its replace state becomes removed. Result: the
+  ;; count of removed animations; the output lists their entry indices
+  ;; (u32), latest in composite order first.
+  (global $ANIMATION_REPLACED_SIZE i32 (i32.const 32))
+  (global $ANIMATION_REPLACED_HANDLE i32 (i32.const 0))
+  (global $ANIMATION_REPLACED_PROPERTIES i32 (i32.const 8))
+  (global $ANIMATION_REPLACED_END_DELAY i32 (i32.const 16))
+  (global $ANIMATION_REPLACED_FILL i32 (i32.const 24))
+  (func (export "animation_remove_replaced") (param $input i32) (param $count i32) (param $now f64) (result i32)
+    (local $index i32) (local $entry i32) (local $a i32) (local $properties i64) (local $covered i64)
+    (local $out i32) (local $removed i32) (local $timed i32)
+    (call $beginOperation)
+    (local.set $out (call $allocateTransient (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 2))))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.const 0))
+    (block $counted (loop $entries
+      (br_if $counted (i32.eq (local.get $index) (local.get $count)))
+      (local.set $a (call $continuationRequire
+        (i64.load offset=$ANIMATION_REPLACED_HANDLE
+          (i32.add (local.get $input) (i32.mul (local.get $index) (global.get $ANIMATION_REPLACED_SIZE)))) (i32.const 28)))
+      (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+      (if (i32.eqz (i32.load offset=148 (local.get $a))) (then (local.set $timed (i32.add (local.get $timed) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.lt_u (local.get $timed) (i32.const 2)) (then (return (i32.const 0))))
+    (local.set $index (local.get $count))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $entry (i32.add (local.get $input) (i32.mul (local.get $index) (global.get $ANIMATION_REPLACED_SIZE))))
+      (local.set $a (call $continuationRequire (i64.load offset=$ANIMATION_REPLACED_HANDLE (local.get $entry)) (i32.const 28)))
+      (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+      (local.set $properties (i64.load offset=$ANIMATION_REPLACED_PROPERTIES (local.get $entry)))
+      (if (call $animationReplaceable (local.get $a) (local.get $now)
+          (f64.load offset=$ANIMATION_REPLACED_END_DELAY (local.get $entry)) (i32.load offset=$ANIMATION_REPLACED_FILL (local.get $entry)))
+        (then
+          (if (i32.and (i32.eqz (i32.load offset=144 (local.get $a)))
+                (i64.eqz (i64.and (local.get $properties) (i64.xor (local.get $covered) (i64.const -1)))))
+            (then
+              (i32.store offset=144 (local.get $a) (i32.const 1))
+              (i32.store (i32.add (local.get $out) (i32.shl (local.get $removed) (i32.const 2))) (local.get $index))
+              (local.set $removed (i32.add (local.get $removed) (i32.const 1)))))
+          (local.set $covered (i64.or (local.get $covered) (local.get $properties)))))
+      (br $entries)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.shl (local.get $removed) (i32.const 2)))
+    (local.get $removed))
+  (func $animationElapsedOperation (export "animation_elapsed") (param $h i64) (param $type i32) (param $now f64) (result f64)
+    (local $a i32) (local $time f64)
+    (call $beginOperation) (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (f64.const 0))))
+    (if (i32.eq (local.get $type) (i32.const 1)) (then (return (f64.div (f64.max (f64.const 0) (f64.neg (f64.load offset=48 (local.get $a)))) (f64.const 1000)))))
+    (if (i32.eq (local.get $type) (i32.const 2))
+      (then (return (select (f64.const 0) (f64.div (f64.mul (f64.load offset=40 (local.get $a)) (f64.load offset=56 (local.get $a))) (f64.const 1000))
+        (f64.eq (f64.load offset=56 (local.get $a)) (f64.const inf))))))
+    (local.set $time (call $animationCurrent (local.get $a) (local.get $now)))
+    (if (f64.ne (local.get $time) (local.get $time)) (then (local.set $time (f64.const 0))))
+    (f64.div (f64.max (f64.const 0) (local.get $time)) (f64.const 1000)))
+  ;; The transformed progress of $progress through the engine easing that
+  ;; animation_easing_normalize wrote at $easing. The engine evaluates it:
+  ;; cubic and steps payloads as f32 values, linear() points from a span of
+  ;; its linear easing pool that this call holds only while it evaluates.
+  (func $animationEasedProgress (param $progress f64) (param $easing i32) (result f64)
+    (local $kind i32) (local $payload i32) (local $index i32) (local $count i32) (local $first i32)
+    (local $point i32) (local $value f32)
+    (local.set $kind (i32.load (local.get $easing)))
+    (if (i32.eqz (local.get $kind)) (then (return (local.get $progress))))
+    (local.set $payload (call $allocateTransient (i32.const 16)))
+    (if (i32.lt_u (local.get $kind) (i32.const 3))
+      (then
+        (block $done (loop $values
+          (br_if $done (i32.ge_u (local.get $index) (i32.const 4)))
+          (f32.store (i32.add (local.get $payload) (i32.mul (local.get $index) (i32.const 4)))
+            (f32.demote_f64 (f64.load offset=8 (i32.add (local.get $easing) (i32.mul (local.get $index) (i32.const 8))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $values)))
+        (return (f64.promote_f32 (call $renderer_engine_animationEase
+          (f32.demote_f64 (local.get $progress)) (local.get $kind) (local.get $payload))))))
+    (local.set $count (i32.load offset=40 (local.get $easing)))
+    (local.set $first (call $renderer_engine_animationSpanReserve (i32.const 2) (local.get $count)))
+    (if (i32.lt_s (local.get $first) (i32.const 0))
+      (then
+        (call $setError (i32.const 14) (i32.const 0x036e2140) (i32.const 28) (i32.const 0) (i32.const 0))
+        (return (f64.const nan))))
+    (block $done (loop $points
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $point (i32.add (global.get $renderer_engine_LINEAR_EASING_POOL_BASE)
+        (i32.mul (i32.add (local.get $first) (local.get $index)) (global.get $renderer_engine_LINEAR_EASING_ENTRY_SIZE))))
+      (f32.store (local.get $point)
+        (f32.demote_f64 (f64.load offset=48 (i32.add (local.get $easing) (i32.mul (local.get $index) (i32.const 16))))))
+      (f32.store offset=4 (local.get $point)
+        (f32.demote_f64 (f64.load offset=56 (i32.add (local.get $easing) (i32.mul (local.get $index) (i32.const 16))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $points)))
+    (i32.store (local.get $payload) (i32.mul (local.get $first) (global.get $renderer_engine_LINEAR_EASING_ENTRY_SIZE)))
+    (i32.store offset=4 (local.get $payload) (local.get $count))
+    (local.set $value (call $renderer_engine_animationEase
+      (f32.demote_f64 (local.get $progress)) (i32.const 3) (local.get $payload)))
+    (call $renderer_engine_animationSpanRelease (i32.const 2) (local.get $first) (local.get $count))
+    (f64.promote_f32 (local.get $value)))
+  ;; Keyword lists of the animation timing members, length-prefixed in
+  ;; their index order.
+  (data (i32.const 0x036ff000) "\06normal\07reverse\09alternate\11alternate-reverse")
+  (data (i32.const 0x036ff030) "\04none\08forwards\09backwards\04both")
+  ;; The index of the UTF8 text ($p, $length) in the $count length-prefixed
+  ;; strings at $list, or -1.
+  (func $animationKeywordIndex (param $list i32) (param $count i32) (param $p i32) (param $length i32) (result i32)
+    (local $index i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $stringsEqual (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))
+            (local.get $p) (local.get $length))
+        (then (return (local.get $index))))
+      (local.set $list (i32.add (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (i32.const -1))
+  (func $animationDirectionIndex (param $p i32) (param $length i32) (result i32)
+    (call $animationKeywordIndex (i32.const 0x036ff000) (i32.const 4) (local.get $p) (local.get $length)))
+  (func $animationFillIndex (param $p i32) (param $length i32) (result i32)
+    (call $animationKeywordIndex (i32.const 0x036ff030) (i32.const 4) (local.get $p) (local.get $length)))
+  (global $COMPUTED_TIMING_SIZE i32 (i32.const 40))
+  (global $COMPUTED_TIMING_LOCAL i32 (i32.const 0))
+  (global $COMPUTED_TIMING_ACTIVE i32 (i32.const 8))
+  (global $COMPUTED_TIMING_END i32 (i32.const 16))
+  (global $COMPUTED_TIMING_ITERATION i32 (i32.const 24))
+  (global $COMPUTED_TIMING_PROGRESS i32 (i32.const 32))
+  ;; Computed timing (Web Animations 1, sections 4.6 to 4.10) at $now: local
+  ;; time@0, active duration@8, end time@16, current iteration@24 and
+  ;; transformed progress@32, with NaN for null. The effect members that the
+  ;; record does not hold are arguments: the direction and fill keyword text,
+  ;; and the easing in the animation_easing_normalize input language. An
+  ;; unknown direction or fill reads as index -1.
+  (func (export "animation_computed_timing") (param $h i64) (param $now f64)
+    (param $endDelay f64) (param $iterationStart f64)
+    (param $directionText i32) (param $directionLength i32) (param $fillText i32) (param $fillLength i32)
+    (param $easingKind i32) (param $easingPointer i32) (param $easingCount i32) (result i32)
+    (local $a i32) (local $easing i32)
+    (call $beginOperation)
+    (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (local.set $easing (call $animationEasingNormalize (local.get $easingKind) (local.get $easingPointer) (local.get $easingCount)))
+    (if (i32.eqz (local.get $easing)) (then (return (i32.const 0))))
+    (call $animationComputedTimingAt (local.get $a) (local.get $now) (local.get $endDelay) (local.get $iterationStart)
+      (call $animationDirectionIndex (local.get $directionText) (local.get $directionLength))
+      (call $animationFillIndex (local.get $fillText) (local.get $fillLength))
+      (local.get $easing)))
+  ;; The computed timing of animation record $a at $now into a transient
+  ;; COMPUTED_TIMING record, with the direction and fill indices and the
+  ;; normalized easing record $easing.
+  (func $animationComputedTimingAt (param $a i32) (param $now f64)
+    (param $endDelay f64) (param $iterationStart f64)
+    (param $direction i32) (param $fill i32) (param $easing i32) (result i32)
+    (call $animationComputedTimingOf (call $animationCurrent (local.get $a) (local.get $now))
+      (f64.load offset=40 (local.get $a)) (f64.load offset=48 (local.get $a)) (f64.load offset=56 (local.get $a))
+      (f64.lt (f64.load offset=72 (local.get $a)) (f64.const 0))
+      (local.get $endDelay) (local.get $iterationStart) (local.get $direction) (local.get $fill) (local.get $easing)))
+  ;; The computed timing of an effect at local time $local (NaN when
+  ;; unresolved) into a transient COMPUTED_TIMING record (Web Animations 1
+  ;; §4.6 to §4.10): its duration, delay, iteration count and end delay in
+  ;; milliseconds, whether its animation plays backwards ($backwards, a
+  ;; negative playback rate), its iteration start, its direction and fill
+  ;; indices and its normalized easing record $easing.
+  (func $animationComputedTimingOf (param $local f64)
+    (param $duration f64) (param $delay f64) (param $iterations f64) (param $backwards i32)
+    (param $endDelay f64) (param $iterationStart f64)
+    (param $direction i32) (param $fill i32) (param $easing i32) (result i32)
+    (local $out i32) (local $active f64) (local $end f64)
+    (local $beforeActive f64) (local $activeAfter f64) (local $phase i32)
+    (local $activeTime f64) (local $overall f64) (local $simple f64) (local $iteration f64)
+    (local $odd i32) (local $directed f64)
+    (local.set $out (call $allocateTransient (global.get $COMPUTED_TIMING_SIZE)))
+    (local.set $active (select (f64.const 0) (f64.mul (local.get $duration) (local.get $iterations))
+      (i32.or (f64.eq (local.get $duration) (f64.const 0)) (f64.eq (local.get $iterations) (f64.const 0)))))
+    (local.set $end (f64.max (f64.const 0) (f64.add (f64.add (local.get $delay) (local.get $active)) (local.get $endDelay))))
+    (f64.store offset=$COMPUTED_TIMING_LOCAL (local.get $out) (local.get $local))
+    (f64.store offset=$COMPUTED_TIMING_ACTIVE (local.get $out) (local.get $active))
+    (f64.store offset=$COMPUTED_TIMING_END (local.get $out) (local.get $end))
+    (f64.store offset=$COMPUTED_TIMING_ITERATION (local.get $out) (f64.const nan))
+    (f64.store offset=$COMPUTED_TIMING_PROGRESS (local.get $out) (f64.const nan))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $COMPUTED_TIMING_SIZE))
+    (if (f64.ne (local.get $local) (local.get $local)) (then (return (local.get $out))))
+    ;; Phase 0 before, 1 active, 2 after; a negative rate plays backwards.
+    (local.set $beforeActive (f64.max (f64.const 0) (f64.min (local.get $delay) (local.get $end))))
+    (local.set $activeAfter (f64.max (f64.const 0)
+      (f64.min (f64.add (local.get $delay) (local.get $active)) (local.get $end))))
+    (local.set $phase (i32.const 1))
+    (if (i32.or (f64.lt (local.get $local) (local.get $beforeActive))
+        (i32.and (local.get $backwards) (f64.eq (local.get $local) (local.get $beforeActive))))
+      (then (local.set $phase (i32.const 0)))
+      (else
+        (if (i32.or (f64.gt (local.get $local) (local.get $activeAfter))
+            (i32.and (i32.eqz (local.get $backwards)) (f64.eq (local.get $local) (local.get $activeAfter))))
+          (then (local.set $phase (i32.const 2))))))
+    (if (i32.eqz (local.get $phase))
+      (then
+        (if (i32.eqz (i32.and (local.get $fill) (i32.const 2))) (then (return (local.get $out))))
+        (local.set $activeTime (f64.max (f64.const 0) (f64.sub (local.get $local) (local.get $delay)))))
+      (else
+        (if (i32.eq (local.get $phase) (i32.const 1))
+          (then (local.set $activeTime (f64.sub (local.get $local) (local.get $delay))))
+          (else
+            (if (i32.eqz (i32.and (local.get $fill) (i32.const 1))) (then (return (local.get $out))))
+            (local.set $activeTime (f64.max (f64.const 0)
+              (f64.min (f64.sub (local.get $local) (local.get $delay)) (local.get $active))))))))
+    (local.set $overall
+      (if (result f64) (f64.eq (local.get $duration) (f64.const 0))
+        (then (select (local.get $iterationStart) (f64.add (local.get $iterationStart) (local.get $iterations))
+          (i32.eqz (local.get $phase))))
+        (else (f64.add (f64.div (local.get $activeTime) (local.get $duration)) (local.get $iterationStart)))))
+    (local.set $simple (select (local.get $iterationStart) (local.get $overall)
+      (f64.eq (f64.abs (local.get $overall)) (f64.const inf))))
+    (local.set $simple (f64.sub (local.get $simple) (f64.floor (local.get $simple))))
+    (if (i32.and (f64.eq (local.get $simple) (f64.const 0))
+        (i32.and (i32.ne (local.get $phase) (i32.const 0))
+          (i32.and (f64.eq (local.get $activeTime) (local.get $active)) (f64.ne (local.get $iterations) (f64.const 0)))))
+      (then (local.set $simple (f64.const 1))))
+    (local.set $iteration
+      (if (result f64) (i32.and (i32.eq (local.get $phase) (i32.const 2)) (f64.eq (local.get $iterations) (f64.const inf)))
+        (then (f64.const inf))
+        (else (f64.sub (f64.floor (local.get $overall)) (f64.convert_i32_u (f64.eq (local.get $simple) (f64.const 1)))))))
+    (local.set $odd (f64.ne (f64.floor (f64.mul (local.get $iteration) (f64.const 0.5)))
+      (f64.mul (local.get $iteration) (f64.const 0.5))))
+    (local.set $directed (local.get $simple))
+    (if (i32.or (i32.eq (local.get $direction) (i32.const 1))
+        (i32.or (i32.and (i32.eq (local.get $direction) (i32.const 2)) (local.get $odd))
+          (i32.and (i32.eq (local.get $direction) (i32.const 3)) (i32.eqz (local.get $odd)))))
+      (then (local.set $directed (f64.sub (f64.const 1) (local.get $simple)))))
+    (f64.store offset=$COMPUTED_TIMING_ITERATION (local.get $out) (local.get $iteration))
+    (f64.store offset=$COMPUTED_TIMING_PROGRESS (local.get $out) (call $animationEasedProgress (local.get $directed) (local.get $easing)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $COMPUTED_TIMING_SIZE))
+    (local.get $out))
+  (func $animationIterationNextOperation (export "animation_iteration_next") (param $h i64) (param $now f64) (result f64)
+    (local $a i32) (local $completed f64) (local $maximum f64) (local $next f64)
+    (call $beginOperation) (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (f64.const nan))))
+    (if (i32.or (i32.ne (i32.load offset=120 (local.get $a)) (i32.const 1))
+        (i32.or (f64.le (f64.load offset=72 (local.get $a)) (f64.const 0)) (f64.le (f64.load offset=40 (local.get $a)) (f64.const 0))))
+      (then (return (f64.const nan))))
+    (local.set $completed (f64.floor (f64.div (f64.sub (call $animationCurrent (local.get $a) (local.get $now)) (f64.load offset=48 (local.get $a))) (f64.load offset=40 (local.get $a)))))
+    (if (f64.ne (local.get $completed) (local.get $completed)) (then (return (f64.const nan))))
+    (local.set $maximum (f64.min (local.get $completed) (f64.max (f64.const 0) (f64.sub (f64.ceil (f64.load offset=56 (local.get $a))) (f64.const 1)))))
+    (local.set $next (f64.max (f64.const 1) (f64.add (f64.load offset=112 (local.get $a)) (f64.const 1))))
+    (if (f64.gt (local.get $next) (local.get $maximum)) (then (return (f64.const nan))))
+    (f64.store offset=112 (local.get $a) (local.get $next))
+    (f64.div (f64.mul (local.get $next) (f64.load offset=40 (local.get $a))) (f64.const 1000)))
+  ;; Updating the finished state at the frame time $now, without a seek
+  ;; (Web Animations 1, "Updating the finished state"): a running animation
+  ;; on the document timeline whose start time is resolved finishes when
+  ;; its current time reaches the effect end, or 0 for a negative rate. Its
+  ;; hold time is that end: the animation had not finished at the previous
+  ;; frame, so its previous current time is before the end. The effect end
+  ;; includes the end delay, so the animation can finish after the end of
+  ;; its track's active interval; its track then fills. Result: the host
+  ;; action mask (resolve finished128), or 0 when the animation does not
+  ;; finish.
+  (func $animationUpdateFinishedOperation (export "animation_update_finished") (param $h i64) (param $now f64) (result i32)
+    (local $a i32) (local $rate f64) (local $time f64) (local $end f64)
+    (call $beginOperation) (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (if (i32.or (i32.ne (i32.load offset=120 (local.get $a)) (i32.const 1))
+        (i32.or (i32.or (i32.load offset=148 (local.get $a)) (i32.load offset=124 (local.get $a)))
+          (f64.eq (f64.load offset=80 (local.get $a)) (f64.load offset=80 (local.get $a)))))
+      (then (return (i32.const 0))))
+    (local.set $rate (f64.load offset=72 (local.get $a)))
+    (local.set $time (call $animationCurrent (local.get $a) (local.get $now)))
+    (local.set $end (call $animationEnd (local.get $a)))
+    (if (f64.gt (local.get $rate) (f64.const 0))
+      (then
+        (if (i32.eqz (f64.ge (local.get $time) (local.get $end))) (then (return (i32.const 0))))
+        (f64.store offset=96 (local.get $a) (local.get $end)))
+      (else
+        (if (i32.eqz (i32.and (f64.lt (local.get $rate) (f64.const 0)) (f64.le (local.get $time) (f64.const 0))))
+          (then (return (i32.const 0))))
+        (f64.store offset=96 (local.get $a) (f64.const 0))))
+    (i32.store offset=120 (local.get $a) (i32.const 3))
+    (i32.const 128))
+  ;; Feedback owns only its animation handle, never the animation allocation.
+  ;; A released or mutated animation makes acknowledgement an inert settlement.
+  (func $animationFeedbackBeginOperation (export "animation_feedback_begin") (param $h i64) (param $generation i32) (param $type i32) (param $now f64) (result i64)
+    (local $a i32) (local $f i32) (local $feedback i64) (local $bit i32)
+    (call $beginOperation) (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i64.const 0))))
+    (if (i32.ne (local.get $generation) (i32.load offset=132 (local.get $a))) (then (return (i64.const 0))))
+    (local.set $bit (i32.shl (i32.const 1) (local.get $type)))
+    (if (i32.and (i32.load offset=140 (local.get $a)) (local.get $bit)) (then (return (i64.const 0))))
+    (local.set $feedback (call $continuationCreate (i32.const 29) (local.get $h) (i32.const 16)))
+    (if (i64.eqz (local.get $feedback)) (then (return (i64.const 0))))
+    (local.set $f (call $continuationRequire (local.get $feedback) (i32.const 29)))
+    (i32.store offset=40 (local.get $f) (local.get $type))
+    (i32.store offset=44 (local.get $f) (i32.load offset=136 (local.get $a)))
+    (i32.store offset=48 (local.get $f) (i32.load offset=128 (local.get $a)))
+    (i32.store offset=140 (local.get $a) (i32.or (i32.load offset=140 (local.get $a)) (local.get $bit)))
+    (local.get $feedback))
+  (func $animationFeedbackNextOperation (export "animation_feedback_next") (param $h i64) (result i64)
+    (local $f i32) (call $beginOperation) (local.set $f (call $continuationRequire (local.get $h) (i32.const 29)))
+    (if (i32.eqz (local.get $f)) (then (return (i64.const 0))))
+    (if (i32.load offset=52 (local.get $f)) (then (return (i64.const 0))))
+    (call $continuationClaim (local.get $f)))
+  (func $animationFeedbackCompleteOperation (export "animation_feedback_complete") (param $h i64) (param $token i64) (param $now f64) (result i32)
+    (local $f i32) (local $a i32) (local $type i32)
+    (call $beginOperation) (local.set $f (call $continuationRequire (local.get $h) (i32.const 29)))
+    (if (i32.eqz (local.get $f)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $f) (local.get $token))) (then (return (i32.const 0))))
+    (i32.store offset=52 (local.get $f) (i32.const 1))
+    (local.set $a (call $continuationFind (i64.load offset=16 (local.get $f)) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (if (i32.or (i32.ne (i32.load offset=136 (local.get $a)) (i32.load offset=44 (local.get $f)))
+        (i32.ne (i32.load offset=128 (local.get $a)) (i32.load offset=48 (local.get $f)))) (then (return (i32.const 0))))
+    (local.set $type (i32.load offset=40 (local.get $f)))
+    ;; The end of a track is the end of its active interval, not the
+    ;; animation's finish: animation_update_finished finishes the
+    ;; animation at its effect end.
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then (return (call $animationControl (local.get $a) (i32.const 10) (f64.convert_i32_u (i32.load offset=136 (local.get $a))) (local.get $now)))))
+    (i32.const 0))
+  (func $animationFeedbackReleaseOperation (export "animation_feedback_release") (param $h i64)
+    (local $f i32) (call $beginOperation) (local.set $f (call $continuationRequire (local.get $h) (i32.const 29)))
+    (if (local.get $f) (then (call $continuationRelease (local.get $f)))))
+  (func (export "animation_release") (param $h i64)
+    (local $a i32) (call $beginOperation) (local.set $a (call $continuationRequire (local.get $h) (i32.const 28)))
+    (call $animationDependencyClear (local.get $h) (i32.const 1))
+    (if (local.get $a) (then (call $continuationRelease (local.get $a)))))

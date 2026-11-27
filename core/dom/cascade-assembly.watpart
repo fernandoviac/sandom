@@ -1,0 +1,1464 @@
+  ;; Cascade assembly: media queries, @supports conditions, cascade layers,
+  ;; and the flattening of one stylesheet's active rules into a cascade plan.
+  ;;
+  ;; The media environment is host state set before evaluation: viewport
+  ;; size, media type (0 screen, 1 print, 2 other), color scheme (0 light, 1
+  ;; dark), reduced motion (0/1), color gamut (0 srgb, 1 p3, 2 rec2020),
+  ;; dynamic range (0 standard, 1 high), hover capability (0 none, 1 hover),
+  ;; pointer accuracy (0 none, 1 coarse, 2 fine), and the scrollbar style (0
+  ;; overlay, 1 classic; design/scrollbars.md). The scrollbar
+  ;; style is no media feature: record lowering and geometry read it, so a
+  ;; classic bar takes layout space.
+  (global $mediaViewportWidth (mut f64) (f64.const 1280))
+  (global $mediaViewportHeight (mut f64) (f64.const 720))
+  (global $mediaType (mut i32) (i32.const 0))
+  (global $mediaColorScheme (mut i32) (i32.const 0))
+  (global $mediaReducedMotion (mut i32) (i32.const 0))
+  (global $mediaColorGamut (mut i32) (i32.const 0))
+  (global $mediaDynamicRange (mut i32) (i32.const 0))
+  (global $mediaHoverCapability (mut i32) (i32.const 1))
+  (global $mediaPointerAccuracy (mut i32) (i32.const 2))
+  (global $mediaScrollbarClassic (mut i32) (i32.const 0))
+  (global $cascadeLayerEntrySize i32 (i32.const 16))
+
+  (data (i32.const 0x03605800) "screenprintdarkp3rec2020highnonecoarseclassic")
+  (func $mediaKeyword (param $pointer i32) (param $length i32) (param $word i32) (param $wordLength i32) (result i32)
+    (call $stringsEqual (local.get $pointer) (local.get $length) (local.get $word) (local.get $wordLength)))
+
+  ;; The host describes the environment in the keywords of its media
+  ;; features: media type screen or print (else other), color scheme dark
+  ;; (else light), color gamut srgb, p3 or rec2020 (else srgb), dynamic
+  ;; range high (else standard), hover none (else hover), pointer none,
+  ;; coarse or fine (else fine) and scrollbars classic (else overlay).
+  (func (export "media_environment_set")
+    (param $width f64) (param $height f64)
+    (param $type i32) (param $typeLength i32) (param $scheme i32) (param $schemeLength i32)
+    (param $reducedMotion i32) (param $gamut i32) (param $gamutLength i32)
+    (param $range i32) (param $rangeLength i32) (param $hover i32) (param $hoverLength i32)
+    (param $pointer i32) (param $pointerLength i32) (param $scrollbars i32) (param $scrollbarsLength i32)
+    (param $forced i32) (param $forcedLength i32)
+    (call $beginOperation)
+    ;; Forced colors mode (CSS Color Adjust 1 §3) with the emulation palette
+    ;; "light" or "dark" (§5.2), or "none". The palette's darkness decides
+    ;; prefers-color-scheme (§3).
+    (global.set $mediaForcedColors
+      (if (result i32) (call $mediaKeyword (local.get $forced) (local.get $forcedLength) (i32.const 0x03602343) (i32.const 5))
+        (then (i32.const 1))
+        (else (select (i32.const 2) (i32.const 0)
+          (call $mediaKeyword (local.get $forced) (local.get $forcedLength) (i32.const 0x0360580b) (i32.const 4))))))
+    (global.set $mediaViewportWidth (local.get $width))
+    (global.set $mediaViewportHeight (local.get $height))
+    (global.set $mediaType
+      (if (result i32) (call $mediaKeyword (local.get $type) (local.get $typeLength) (i32.const 0x03605800) (i32.const 6))
+        (then (i32.const 0))
+        (else (select (i32.const 1) (i32.const 2)
+          (call $mediaKeyword (local.get $type) (local.get $typeLength) (i32.const 0x03605806) (i32.const 5))))))
+    (global.set $mediaColorScheme
+      (call $mediaKeyword (local.get $scheme) (local.get $schemeLength) (i32.const 0x0360580b) (i32.const 4)))
+    (global.set $mediaReducedMotion (i32.ne (local.get $reducedMotion) (i32.const 0)))
+    (global.set $mediaColorGamut
+      (if (result i32) (call $mediaKeyword (local.get $gamut) (local.get $gamutLength) (i32.const 0x0360580f) (i32.const 2))
+        (then (i32.const 1))
+        (else (select (i32.const 2) (i32.const 0)
+          (call $mediaKeyword (local.get $gamut) (local.get $gamutLength) (i32.const 0x03605811) (i32.const 7))))))
+    (global.set $mediaDynamicRange
+      (call $mediaKeyword (local.get $range) (local.get $rangeLength) (i32.const 0x03605818) (i32.const 4)))
+    (global.set $mediaHoverCapability
+      (i32.eqz (call $mediaKeyword (local.get $hover) (local.get $hoverLength) (i32.const 0x0360581c) (i32.const 4))))
+    (global.set $mediaPointerAccuracy
+      (if (result i32) (call $mediaKeyword (local.get $pointer) (local.get $pointerLength) (i32.const 0x0360581c) (i32.const 4))
+        (then (i32.const 0))
+        (else (select (i32.const 1) (i32.const 2)
+          (call $mediaKeyword (local.get $pointer) (local.get $pointerLength) (i32.const 0x03605820) (i32.const 6))))))
+    (global.set $mediaScrollbarClassic
+      (call $mediaKeyword (local.get $scrollbars) (local.get $scrollbarsLength) (i32.const 0x03605826) (i32.const 7)))
+    (if (global.get $mediaForcedColors)
+      (then (global.set $mediaColorScheme (i32.eq (global.get $mediaForcedColors) (i32.const 2))))))
+  ;; 0 none, 1 forced colors with the light palette, 2 with the dark one.
+  (global $mediaForcedColors (mut i32) (i32.const 0))
+  (data (i32.const 0x03602330) "forced-colorsactivelight")
+
+  (func $mediaTrim (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    ;; Returns start << 0 in $mediaTrimStart and end in $mediaTrimEnd.
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+    (global.set $mediaTrimEnd (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.get $start))
+  (global $mediaTrimEnd (mut i32) (i32.const 0))
+
+  ;; Whether [start, end) is exactly the word at $wordPointer (case-insensitive).
+  (func $mediaWordIs
+    (param $pointer i32) (param $start i32) (param $end i32) (param $wordPointer i32) (param $wordLength i32) (result i32)
+    (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+      (local.get $wordPointer) (local.get $wordLength)))
+
+  ;; Resolves a media-query length in the initial length context
+  ;; ($lengthInitialContextEnter) and the document's viewport: relative
+  ;; units are based on the initial values (Media Queries 4 §1.3), not on
+  ;; the element whose style resolved last. Percentages, unitless values
+  ;; and keywords are not valid media feature values. A negative length is
+  ;; valid: width and height are false in the negative range (§2.4.3), so
+  ;; a comparison with it just evaluates, against a dimension that is not
+  ;; negative ((width > -100px) is true, (width <= -100px) false).
+  (global $mediaNumber (mut f64) (f64.const 0))
+  (func $mediaLengthValue (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $kind i32)
+    (call $lengthInitialContextEnter)
+    (global.set $lengthViewportWidth (global.get $mediaViewportWidth))
+    (global.set $lengthViewportHeight (global.get $mediaViewportHeight))
+    (local.set $kind (call $lengthResolve (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))))
+    (call $lengthInitialContextLeave)
+    (if (i32.ne (local.get $kind) (i32.const 2)) (then (return (i32.const 0))))
+    (if (global.get $lengthUnitless) (then (return (i32.const 0))))
+    (global.set $mediaNumber (global.get $lengthPixels))
+    (i32.const 1))
+
+  ;; Comparison codes: 1 <, 2 <=, 3 >, 4 >=, 5 =.
+  (global $mediaOperatorEnd (mut i32) (i32.const 0))
+  (func $mediaOperator (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $byte i32)
+    (local.set $start (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $end)))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+    (global.set $mediaOperatorEnd (i32.add (local.get $start) (i32.const 1)))
+    (if (i32.eq (local.get $byte) (i32.const 61)) (then (return (i32.const 5))))
+    (if (i32.eq (local.get $byte) (i32.const 60))
+      (then
+        (if (if (result i32) (i32.lt_u (global.get $mediaOperatorEnd) (local.get $end))
+              (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (global.get $mediaOperatorEnd))) (i32.const 61)))
+              (else (i32.const 0)))
+          (then (global.set $mediaOperatorEnd (i32.add (global.get $mediaOperatorEnd) (i32.const 1))) (return (i32.const 2))))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $byte) (i32.const 62))
+      (then
+        (if (if (result i32) (i32.lt_u (global.get $mediaOperatorEnd) (local.get $end))
+              (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (global.get $mediaOperatorEnd))) (i32.const 61)))
+              (else (i32.const 0)))
+          (then (global.set $mediaOperatorEnd (i32.add (global.get $mediaOperatorEnd) (i32.const 1))) (return (i32.const 4))))
+        (return (i32.const 3))))
+    (i32.const 0))
+
+  (func $mediaCompare (param $left f64) (param $right f64) (param $operator i32) (result i32)
+    (if (i32.eq (local.get $operator) (i32.const 1)) (then (return (f64.lt (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $operator) (i32.const 2)) (then (return (f64.le (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $operator) (i32.const 3)) (then (return (f64.gt (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $operator) (i32.const 4)) (then (return (f64.ge (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $operator) (i32.const 5)) (then (return (f64.eq (local.get $left) (local.get $right)))))
+    (i32.const 0))
+
+  ;; One parenthesized feature in colon, boolean or Media Queries 4 range
+  ;; syntax: 1 true, 0 false, -1 when the feature is unknown or not
+  ;; implemented, or its value is outside its grammar (Media Queries 4 §3.2).
+  ;; In a boolean context a feature is true unless its value is 0 or none.
+  (func $mediaFeatureMatches (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $separator i32)
+    (local $nameStart i32)
+    (local $nameEnd i32)
+    (local $valueStart i32)
+    (local $valueEnd i32)
+    (local $operator i32)
+    (local $secondOperator i32)
+    (local $dimension i32)
+    (local $firstValue f64)
+    (local $viewportValue f64)
+    (local $firstResult i32)
+    (local.set $start (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (global.get $mediaTrimEnd))
+    (local.set $separator (local.get $start))
+    (block $foundSeparator
+      (loop $scanSeparator
+        (br_if $foundSeparator (i32.ge_u (local.get $separator) (local.get $end)))
+        (br_if $foundSeparator
+          (i32.or
+            (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $separator))) (i32.const 58))
+            (i32.or
+              (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $separator))) (i32.const 60))
+              (i32.or
+                (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $separator))) (i32.const 62))
+                (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $separator))) (i32.const 61))))))
+        (local.set $separator (i32.add (local.get $separator) (i32.const 1)))
+        (br $scanSeparator)))
+    (if (i32.ge_u (local.get $separator) (local.get $end))
+      (then (return (call $mediaBooleanFeature (local.get $pointer) (local.get $start) (local.get $end)))))
+    (local.set $nameStart (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $separator)))
+    (local.set $nameEnd (global.get $mediaTrimEnd))
+
+    ;; Legacy colon syntax.
+    (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $separator))) (i32.const 58))
+      (then
+        (local.set $valueStart (call $mediaTrim (local.get $pointer) (i32.add (local.get $separator) (i32.const 1)) (local.get $end)))
+        (local.set $valueEnd (global.get $mediaTrimEnd))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605914) (i32.const 5))
+          (then
+            (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+            (return (call $conditionViewport (i32.const 1) (i32.const 1) (i32.const 5) (global.get $mediaNumber) (f64.eq (global.get $mediaViewportWidth) (global.get $mediaNumber))))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605934) (i32.const 6))
+          (then
+            (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+            (return (call $conditionViewport (i32.const 2) (i32.const 1) (i32.const 5) (global.get $mediaNumber) (f64.eq (global.get $mediaViewportHeight) (global.get $mediaNumber))))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605910) (i32.const 9))
+          (then
+            (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+            (return (call $conditionViewport (i32.const 1) (i32.const 1) (i32.const 4) (global.get $mediaNumber) (f64.ge (global.get $mediaViewportWidth) (global.get $mediaNumber))))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605920) (i32.const 9))
+          (then
+            (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+            (return (call $conditionViewport (i32.const 1) (i32.const 1) (i32.const 2) (global.get $mediaNumber) (f64.le (global.get $mediaViewportWidth) (global.get $mediaNumber))))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605930) (i32.const 10))
+          (then
+            (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+            (return (call $conditionViewport (i32.const 2) (i32.const 1) (i32.const 4) (global.get $mediaNumber) (f64.ge (global.get $mediaViewportHeight) (global.get $mediaNumber))))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605940) (i32.const 10))
+          (then
+            (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+            (return (call $conditionViewport (i32.const 2) (i32.const 1) (i32.const 2) (global.get $mediaNumber) (f64.le (global.get $mediaViewportHeight) (global.get $mediaNumber))))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605950) (i32.const 20))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605968) (i32.const 4))
+              (then (return (i32.eq (global.get $mediaColorScheme) (i32.const 1)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605970) (i32.const 5))
+              (then (return (i32.eqz (global.get $mediaColorScheme)))))
+            (return (i32.const -1))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605978) (i32.const 22))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605990) (i32.const 6))
+              (then (return (i32.ne (global.get $mediaReducedMotion) (i32.const 0)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605998) (i32.const 13))
+              (then (return (i32.eqz (global.get $mediaReducedMotion)))))
+            (return (i32.const -1))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x036059a8) (i32.const 11))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x036059b8) (i32.const 4))
+              (then (return (i32.ge_s (global.get $mediaColorGamut) (i32.const 0)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x036059c0) (i32.const 2))
+              (then (return (i32.ge_s (global.get $mediaColorGamut) (i32.const 1)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x036059c8) (i32.const 7))
+              (then (return (i32.ge_s (global.get $mediaColorGamut) (i32.const 2)))))
+            (return (i32.const -1))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x036059d0) (i32.const 13))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x036059e0) (i32.const 8))
+              (then (return (i32.const 1))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x036059e8) (i32.const 4))
+              (then (return (i32.ne (global.get $mediaDynamicRange) (i32.const 0)))))
+            (return (i32.const -1))))
+        ;; forced-colors: active | none (Media Queries 5 §12.4).
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03602330) (i32.const 13))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x0360233d) (i32.const 6))
+              (then (return (i32.ne (global.get $mediaForcedColors) (i32.const 0)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x0360581c) (i32.const 4))
+              (then (return (i32.eqz (global.get $mediaForcedColors)))))
+            (return (i32.const -1))))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x036059f0) (i32.const 11))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605a00) (i32.const 8))
+              (then (return (call $conditionViewport (i32.const 5) (i32.const 1) (i32.const 2) (f64.const 1)
+                (f64.ge (global.get $mediaViewportHeight) (global.get $mediaViewportWidth))))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605a08) (i32.const 9))
+              (then (return (call $conditionViewport (i32.const 5) (i32.const 1) (i32.const 3) (f64.const 1)
+                (f64.gt (global.get $mediaViewportWidth) (global.get $mediaViewportHeight))))))
+            (return (i32.const -1))))
+        (if (i32.or
+            (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605bcc) (i32.const 5))
+            (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605bc8) (i32.const 9)))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605bcc) (i32.const 5))
+              (then (return (i32.ne (global.get $mediaHoverCapability) (i32.const 0)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605be8) (i32.const 4))
+              (then (return (i32.eqz (global.get $mediaHoverCapability)))))
+            (return (i32.const -1))))
+        (if (i32.or
+            (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605bdc) (i32.const 7))
+            (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605bd8) (i32.const 11)))
+          (then
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605bf0) (i32.const 4))
+              (then (return (i32.eq (global.get $mediaPointerAccuracy) (i32.const 2)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605bf8) (i32.const 6))
+              (then (return (i32.eq (global.get $mediaPointerAccuracy) (i32.const 1)))))
+            (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605be8) (i32.const 4))
+              (then (return (i32.eqz (global.get $mediaPointerAccuracy)))))
+            (return (i32.const -1))))
+        (return (i32.const -1))))
+
+    ;; Range syntax. A min-/max- prefixed feature is invalid here.
+    (local.set $operator (call $mediaOperator (local.get $pointer) (local.get $separator) (local.get $end)))
+    (if (i32.eqz (local.get $operator)) (then (return (i32.const -1))))
+    (local.set $valueStart (call $mediaTrim (local.get $pointer) (global.get $mediaOperatorEnd) (local.get $end)))
+    (local.set $valueEnd (global.get $mediaTrimEnd))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605914) (i32.const 5))
+      (then
+        (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+        (return (call $conditionViewport (i32.const 1) (i32.const 1) (local.get $operator) (global.get $mediaNumber)
+          (call $mediaCompare (global.get $mediaViewportWidth) (global.get $mediaNumber) (local.get $operator))))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605934) (i32.const 6))
+      (then
+        (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+        (return (call $conditionViewport (i32.const 2) (i32.const 1) (local.get $operator) (global.get $mediaNumber)
+          (call $mediaCompare (global.get $mediaViewportHeight) (global.get $mediaNumber) (local.get $operator))))))
+
+    ;; Value-first range: value <op> width|height [<op> value].
+    (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $nameStart) (local.get $nameEnd))) (then (return (i32.const -1))))
+    (local.set $firstValue (global.get $mediaNumber))
+    (local.set $nameStart (local.get $valueStart))
+    (local.set $nameEnd (local.get $nameStart))
+    (block $foundNameEnd
+      (loop $scanNameEnd
+        (br_if $foundNameEnd (i32.ge_u (local.get $nameEnd) (local.get $end)))
+        (br_if $foundNameEnd
+          (i32.or
+            (call $selectorWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))))
+            (i32.or
+              (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 60))
+              (i32.or
+                (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 62))
+                (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 61))))))
+        (local.set $nameEnd (i32.add (local.get $nameEnd) (i32.const 1)))
+        (br $scanNameEnd)))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605914) (i32.const 5))
+      (then
+        (local.set $dimension (i32.const 1))
+        (local.set $viewportValue (global.get $mediaViewportWidth)))
+      (else
+        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605934) (i32.const 6))
+          (then
+            (local.set $dimension (i32.const 2))
+            (local.set $viewportValue (global.get $mediaViewportHeight))))))
+    (if (i32.eqz (local.get $dimension)) (then (return (i32.const -1))))
+    ;; While recording, the second comparison evaluates even when the
+    ;; first fails, so that its threshold enters the record.
+    (local.set $firstResult (call $conditionViewport (local.get $dimension) (i32.const 0) (local.get $operator) (local.get $firstValue)
+      (call $mediaCompare (local.get $firstValue) (local.get $viewportValue) (local.get $operator))))
+    (if (i32.and (i32.eqz (local.get $firstResult)) (i32.eqz (global.get $conditionMediaWalk)))
+      (then (return (i32.const 0))))
+    (local.set $secondOperator (call $mediaOperator (local.get $pointer) (local.get $nameEnd) (local.get $end)))
+    (if (i32.eqz (local.get $secondOperator))
+      (then
+        (local.set $valueStart (call $mediaTrim (local.get $pointer) (local.get $nameEnd) (local.get $end)))
+        (if (i32.eq (local.get $valueStart) (local.get $end)) (then (return (local.get $firstResult))))
+        (return (i32.const -1))))
+    (local.set $valueStart (call $mediaTrim (local.get $pointer) (global.get $mediaOperatorEnd) (local.get $end)))
+    (local.set $valueEnd (global.get $mediaTrimEnd))
+    (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+    (i32.and (local.get $firstResult)
+      (call $conditionViewport (local.get $dimension) (i32.const 1) (local.get $secondOperator) (global.get $mediaNumber)
+        (call $mediaCompare (local.get $viewportValue) (global.get $mediaNumber) (local.get $secondOperator)))))
+
+  ;; A feature in a boolean context, [$start, $end) its trimmed name: 1 or
+  ;; 0, or -1 for a feature that is unknown or not implemented.
+  (func $mediaBooleanFeature (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605914) (i32.const 5))
+      (then (return (f64.ne (global.get $mediaViewportWidth) (f64.const 0)))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605934) (i32.const 6))
+      (then (return (f64.ne (global.get $mediaViewportHeight) (f64.const 0)))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605978) (i32.const 22))
+      (then (return (i32.ne (global.get $mediaReducedMotion) (i32.const 0)))))
+    (if (i32.or
+          (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605bcc) (i32.const 5))
+          (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605bc8) (i32.const 9)))
+      (then (return (i32.ne (global.get $mediaHoverCapability) (i32.const 0)))))
+    (if (i32.or
+          (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605bdc) (i32.const 7))
+          (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605bd8) (i32.const 11)))
+      (then (return (i32.ne (global.get $mediaPointerAccuracy) (i32.const 0)))))
+    ;; prefers-color-scheme, color-gamut, dynamic-range and orientation
+    ;; have no value 0 or none.
+    (if (i32.or
+          (i32.or
+            (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605950) (i32.const 20))
+            (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x036059a8) (i32.const 11)))
+          (i32.or
+            (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x036059d0) (i32.const 13))
+            (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x036059f0) (i32.const 11))))
+      (then (return (i32.const 1))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03602330) (i32.const 13))
+      (then (return (i32.ne (global.get $mediaForcedColors) (i32.const 0)))))
+    (i32.const -1))
+
+  ;; One comma branch: [not] type? [and (feature)]*. The media type is the
+  ;; text outside parentheses with "and" words removed. A feature that is
+  ;; unknown, not implemented or given an invalid value makes the branch
+  ;; "not all" (Media Queries 4 §3.2), which "not" does not negate.
+  (func $mediaBranchMatches (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $negated i32)
+    (local $index i32)
+    (local $byte i32)
+    (local $matched i32)
+    (local $typeStart i32)
+    (local $typeEnd i32)
+    (local $wordStart i32)
+    (local $close i32)
+    (local $sawType i32)
+    (local $result i32)
+    (local.set $start (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (global.get $mediaTrimEnd))
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 3))
+          (then (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.const 3) (i32.const 0x03605900) (i32.const 3)))
+          (else (i32.const 0)))
+      (then
+        (if (if (result i32) (i32.eq (i32.add (local.get $start) (i32.const 3)) (local.get $end))
+              (then (i32.const 1))
+              (else (i32.eqz (call $selectorIdentifierByte (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 3))))))))
+          (then
+            (local.set $negated (i32.const 1))
+            (local.set $start (call $mediaTrim (local.get $pointer) (i32.add (local.get $start) (i32.const 3)) (local.get $end)))
+            (local.set $end (global.get $mediaTrimEnd))))))
+    (local.set $matched (i32.const 1))
+    ;; Media type words outside parentheses, ignoring "and".
+    (local.set $index (local.get $start))
+    (block $words
+      (loop $word
+        (br_if $words (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (i32.eq (local.get $byte) (i32.const 40))
+          (then
+            (local.set $close (call $selectorFindClose (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end) (i32.const 41)))
+            (local.set $index (i32.add (local.get $close) (i32.const 1)))
+            (br $word)))
+        (if (call $selectorWhitespace (local.get $byte))
+          (then (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $word)))
+        (local.set $wordStart (local.get $index))
+        (block $wordEnd
+          (loop $letters
+            (br_if $wordEnd (i32.ge_u (local.get $index) (local.get $end)))
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (br_if $wordEnd (i32.or (call $selectorWhitespace (local.get $byte)) (i32.eq (local.get $byte) (i32.const 40))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $letters)))
+        (if (call $mediaWordIs (local.get $pointer) (local.get $wordStart) (local.get $index) (i32.const 0x03605904) (i32.const 3))
+          (then (br $word)))
+        (if (local.get $sawType)
+          (then (local.set $matched (i32.const 0)))
+          (else
+            (local.set $sawType (i32.const 1))
+            (local.set $typeStart (local.get $wordStart))
+            (local.set $typeEnd (local.get $index))))
+        (br $word)))
+    (if (local.get $sawType)
+      (then
+        (if (call $mediaWordIs (local.get $pointer) (local.get $typeStart) (local.get $typeEnd) (i32.const 0x03605a18) (i32.const 3))
+          (then)
+          (else
+            (if (call $mediaWordIs (local.get $pointer) (local.get $typeStart) (local.get $typeEnd) (i32.const 0x03605a20) (i32.const 6))
+              (then (if (i32.ne (global.get $mediaType) (i32.const 0)) (then (local.set $matched (i32.const 0)))))
+              (else
+                (if (call $mediaWordIs (local.get $pointer) (local.get $typeStart) (local.get $typeEnd) (i32.const 0x03605a28) (i32.const 5))
+                  (then (if (i32.ne (global.get $mediaType) (i32.const 1)) (then (local.set $matched (i32.const 0)))))
+                  (else (local.set $matched (i32.const 0))))))))))
+    ;; Features.
+    (local.set $index (local.get $start))
+    (block $features
+      (loop $feature
+        (br_if $features (i32.ge_u (local.get $index) (local.get $end)))
+        (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 40))
+          (then
+            (local.set $close (call $selectorFindClose (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end) (i32.const 41)))
+            (local.set $result (call $mediaFeatureMatches (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $close)))
+            (if (i32.lt_s (local.get $result) (i32.const 0)) (then (return (i32.const 0))))
+            (if (i32.eqz (local.get $result))
+              (then (local.set $matched (i32.const 0))))
+            (local.set $index (i32.add (local.get $close) (i32.const 1)))
+            (br $feature)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $feature)))
+    (select (i32.eqz (local.get $matched)) (local.get $matched) (local.get $negated)))
+
+  (func $mediaMatches (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32)
+    (local $branchStart i32)
+    (local $matched i32)
+    (local.set $start (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (global.get $mediaTrimEnd))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 1))))
+    (local.set $index (local.get $start))
+    (local.set $branchStart (local.get $start))
+    (block $done
+      (loop $bytes
+        (if (if (result i32) (i32.ge_u (local.get $index) (local.get $end))
+              (then (i32.const 1))
+              (else (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 44))))
+          (then
+            (if (call $mediaBranchMatches (local.get $pointer) (local.get $branchStart) (local.get $index))
+              (then
+                ;; While recording, every branch evaluates.
+                (if (i32.eqz (global.get $conditionMediaWalk)) (then (return (i32.const 1))))
+                (local.set $matched (i32.const 1))))
+            (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+            (local.set $branchStart (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (local.get $matched))
+
+  (func (export "media_matches") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $length)) (return (i32.const 0))))
+    (call $mediaMatches (local.get $pointer) (i32.const 0) (local.get $length)))
+
+  ;; @supports: not <c> | <c> and <c> | <c> or <c> | (property: value) |
+  ;; selector(<list>). A declaration is supported when the property has a
+  ;; field entry (or is custom) and the value resolves without a dropped
+  ;; slot. A CSS-wide keyword (CSS Values 4 §7.3) and a value with var() or
+  ;; env() (CSS Variables 1 §3, CSS Environment Variables 1 §3) are valid for
+  ;; every supported property: their check waits for computed-value time.
+  (func $supportsDeclaration (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $colon i32)
+    (local $nameStart i32)
+    (local $nameEnd i32)
+    (local $valueStart i32)
+    (local $valueEnd i32)
+    (local.set $colon (local.get $start))
+    (block $found
+      (loop $bytes
+        (br_if $found (i32.ge_u (local.get $colon) (local.get $end)))
+        (br_if $found (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $colon))) (i32.const 58)))
+        (local.set $colon (i32.add (local.get $colon) (i32.const 1)))
+        (br $bytes)))
+    (if (i32.ge_u (local.get $colon) (local.get $end)) (then (return (i32.const 0))))
+    (local.set $nameStart (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $colon)))
+    (local.set $nameEnd (global.get $mediaTrimEnd))
+    (local.set $valueStart (call $mediaTrim (local.get $pointer) (i32.add (local.get $colon) (i32.const 1)) (local.get $end)))
+    (local.set $valueEnd (global.get $mediaTrimEnd))
+    ;; A property name is ASCII case-insensitive.
+    (call $declarationSupported
+      (call $cssPropertyNameLower (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+      (i32.sub (local.get $nameEnd) (local.get $nameStart))
+      (i32.add (local.get $pointer) (local.get $valueStart)) (i32.sub (local.get $valueEnd) (local.get $valueStart))))
+
+  ;; Whether the declaration of property [$name, +$nameLength) and value
+  ;; [$value, +$valueLength), both trimmed and without !important, is
+  ;; valid: the check of $supportsDeclaration, which a style sheet's parse
+  ;; also applies to each declaration. The check reads no element: its
+  ;; lengths resolve in the initial length context
+  ;; ($lengthInitialContextEnter), and a relative keyword (bolder) against
+  ;; the initial value, not against whatever style resolution ran last.
+  (func $declarationSupported (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32) (result i32)
+    (local $supported i32)
+    (call $lengthInitialContextEnter)
+    (local.set $supported (call $declarationSupportedWithoutElement
+      (local.get $name) (local.get $nameLength) (local.get $value) (local.get $valueLength)))
+    (call $lengthInitialContextLeave)
+    (local.get $supported))
+
+  (func $declarationSupportedWithoutElement (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32) (result i32)
+    (local $idl i32)
+    (local $count i32)
+    (local $index i32)
+    (local $slot i32)
+    (if (i32.eqz (local.get $nameLength)) (then (return (i32.const 0))))
+    ;; A custom property takes any value, the empty one too (CSS Variables
+    ;; 2 §2); another property needs a value.
+    (if (if (result i32) (i32.ge_u (local.get $nameLength) (i32.const 2))
+          (then (i32.eq (i32.load16_u (local.get $name)) (i32.const 0x2d2d)))
+          (else (i32.const 0)))
+      (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $valueLength)) (then (return (i32.const 0))))
+    (local.set $idl (call $cascadeIdlName (local.get $name) (i32.const 0) (local.get $nameLength)))
+    (if (i32.eqz (call $cascadePropertySupported (local.get $idl) (global.get $cascadeIdlLength))) (then (return (i32.const 0))))
+    (if (i32.or
+          (call $specifiedCssWideKeyword (local.get $value) (local.get $valueLength))
+          (call $htmlEqualInsensitive (local.get $value) (local.get $valueLength) (i32.const 0x036d9450) (i32.const 12)))
+      (then (return (i32.const 1))))
+    ;; An arbitrary substitution function validates when it computes; an
+    ;; interpolation function of CSS Values 5 validates here
+    ;; ($interpolationDeclarationValid).
+    (if (call $cssValueHasSubstitution (local.get $value) (i32.const 0) (local.get $valueLength))
+      (then (return (call $interpolationDeclarationValid (local.get $name) (local.get $nameLength) (local.get $value) (local.get $valueLength)))))
+    ;; Every parser below reads the keywords and function names in
+    ;; lowercase ($specifiedCanonicalCase, specified-case.watpart).
+    (local.set $value (call $specifiedCanonicalCase (local.get $idl) (global.get $cascadeIdlLength)
+      (local.get $value) (local.get $valueLength)))
+    ;; `color` is computed as element context rather than a field-table entry,
+    ;; but its feature query still has to prove that the color kernel can
+    ;; compute the value. Other color-bearing properties are checked through
+    ;; their emitted slots below.
+    (if
+      (call $stringsEqual
+        (local.get $idl) (global.get $cascadeIdlLength)
+        (i32.const 0x03606850) (i32.const 5))
+      (then (return (call $colorSupportsValue (local.get $value) (local.get $valueLength)))))
+    ;; A property without a field validates through its specified-value
+    ;; parser, as an element's style declaration does.
+    (if (i32.eqz (call $fieldFind (local.get $idl) (global.get $cascadeIdlLength)))
+      (then (return (call $specifiedValueText (local.get $idl) (global.get $cascadeIdlLength)
+        (local.get $value) (local.get $valueLength) (global.get $SPECIFIED_GRAMMAR_PROPERTY)))))
+    ;; A grid line validates through its specified-value grammar
+    ;; (layout-shorthands.watpart): its field takes any text.
+    (if (call $gridLineSpecified (local.get $idl) (global.get $cascadeIdlLength) (local.get $value) (local.get $valueLength))
+      (then (return (global.get $gridLineSpecifiedValid))))
+    ;; A position axis longhand takes no flow-relative position, which
+    ;; its field takes from the shorthands ($imageAxisFlowValue).
+    (if (call $imageAxisFlowValue (local.get $idl) (global.get $cascadeIdlLength) (local.get $value) (local.get $valueLength))
+      (then (return (i32.const 0))))
+    (local.set $count (call $fieldDeclarationParse (local.get $idl) (global.get $cascadeIdlLength)
+      (local.get $value) (local.get $valueLength)))
+    (if (i32.le_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (block $done
+      (loop $slots
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $slot
+          (i32.add (global.get $fieldSlots)
+            (i32.mul (local.get $index) (global.get $fieldSlotSize))))
+        (if (i32.eq (i32.load (local.get $slot)) (i32.const 1))
+          (then (return (i32.const 0))))
+        (if
+          (i32.or
+            (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 6))
+            (i32.or
+              (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 9))
+              (i32.or
+                (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 10))
+                (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 13)))))
+          (then
+            (if
+              (i32.eqz
+                (call $colorSupportsValue
+                  (i32.load offset=52 (local.get $slot))
+                  (i32.load offset=56 (local.get $slot))))
+              (then (return (i32.const 0))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $slots)))
+    (i32.const 1))
+
+  ;; Whether [$start, $end) holds an arbitrary substitution function
+  ;; ($cssSubstitutionAt) outside a string, ASCII case-insensitively.
+  (func $cssValueHasSubstitution (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32) (local $byte i32) (local $quote i32) (local $previous i32)
+    (local.set $index (local.get $start))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (local.get $quote)
+        (then
+          (if (i32.eq (local.get $byte) (i32.const 92)) (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+          (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+        (else
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+            (then (local.set $quote (local.get $byte)))
+            (else
+              (if (i32.and
+                    (i32.or (i32.eq (local.get $index) (local.get $start))
+                      (i32.eqz (i32.or (call $selectorIdentifierByte (local.get $previous)) (i32.eq (local.get $previous) (i32.const 45)))))
+                    (i32.ne (call $cssSubstitutionAt (i32.add (local.get $pointer) (local.get $index)) (i32.add (local.get $pointer) (local.get $end))) (i32.const 0)))
+                (then (return (i32.const 1))))))))
+      (local.set $previous (local.get $byte))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 0))
+
+  ;; The arbitrary substitution function that starts at $pointer: 1 var(),
+  ;; 2 env(), 3 if(), 4 inherit(), 5 random-item(), 6 attr() with a type,
+  ;; a unit or a fallback (CSS Values 5 §7.1; a bare attr() stays the string
+  ;; that content reads), 7 first-valid(), 8 ident() (§6.2), 9 cycle()
+  ;; (§8.4), or the interpolation functions 10 color-interpolate(), 11
+  ;; transform-mix(), 12 transform-interpolate() and 13 interpolate() (§6,
+  ;; §7; interpolation-functions.watpart): the last six are no substitution
+  ;; functions, but their values wait for computed-value time as those do,
+  ;; since ident() takes var() in its arguments, cycle() reads the inherited
+  ;; value and an interpolation progress may read the element's context;
+  ;; 14 -internal-auto-base(), the user agent's choice between a value for
+  ;; appearance: auto and one for base appearance, a substitution
+  ;; (computed.watpart $computedRendersBase); else 0.
+  ;; $cssSubstitutionNameEnd is the byte after its opening parenthesis.
+  (global $cssSubstitutionNameEnd (mut i32) (i32.const 0))
+  (data (i32.const 0x03603bc0) "\03var\03env\02if\07inherit\0brandom-item\04attr\0bfirst-valid\05ident\05cycle")
+  (data (i32.const 0x036de230) "-internal-auto-base")
+  (func $cssSubstitutionAt (param $pointer i32) (param $end i32) (result i32)
+    (local $cursor i32) (local $byte i32) (local $kind i32) (local $depth i32)
+    (local.set $cursor (local.get $pointer))
+    (block $named (loop $letters
+      (br_if $named (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $cursor)))
+      (br_if $named (i32.eqz (i32.or (call $lengthIsAlpha (i32.or (local.get $byte) (i32.const 32))) (i32.eq (local.get $byte) (i32.const 45)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $letters)))
+    (if (if (result i32) (i32.ge_u (local.get $cursor) (local.get $end))
+          (then (i32.const 1))
+          (else (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 40))))
+      (then (return (i32.const 0))))
+    (local.set $kind (i32.add (call $fieldMatchIndex (i32.const 0x03603bc0) (i32.const 9)
+      (local.get $pointer) (i32.sub (local.get $cursor) (local.get $pointer)) (i32.const 1)) (i32.const 1)))
+    (global.set $cssSubstitutionNameEnd (i32.add (local.get $cursor) (i32.const 1)))
+    (if (i32.eqz (local.get $kind))
+      (then
+        ;; -internal-auto-base() (computed.watpart $computedRendersBase).
+        (if (call $htmlEqualInsensitive (local.get $pointer) (i32.sub (local.get $cursor) (local.get $pointer)) (i32.const 0x036de230) (i32.const 19))
+          (then (return (i32.const 14))))
+        (local.set $kind (call $fieldMatchIndex (i32.const 0x036da000) (i32.const 4)
+          (local.get $pointer) (i32.sub (local.get $cursor) (local.get $pointer)) (i32.const 1)))
+        (return (select (i32.add (local.get $kind) (i32.const 10)) (i32.const 0) (i32.ge_s (local.get $kind) (i32.const 0))))))
+    (if (i32.ne (local.get $kind) (i32.const 6)) (then (return (local.get $kind))))
+    ;; attr(): a substitution when anything follows its name.
+    (local.set $cursor (call $computedTrimStart (global.get $cssSubstitutionNameEnd) (local.get $end)))
+    (block $scanned (loop $bytes
+      (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))
+      (local.set $byte (i32.load8_u (local.get $cursor)))
+      (br_if $scanned (i32.eq (local.get $byte) (i32.const 41)))
+      (if (i32.or (call $computedIsSpace (local.get $byte)) (i32.eq (local.get $byte) (i32.const 44)))
+        (then
+          (if (i32.ne (i32.load8_u (call $computedTrimStart (local.get $cursor) (local.get $end))) (i32.const 41))
+            (then (return (i32.const 6))))
+          (br $scanned)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 0))
+
+  ;; Whether the text at $index starts with whitespace, the word, whitespace.
+  (func $supportsOperatorAt
+    (param $pointer i32) (param $index i32) (param $end i32) (param $word i32) (param $wordLength i32) (result i32)
+    (local $cursor i32)
+    (if (i32.eqz (call $selectorWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))) (then (return (i32.const 0))))
+    (local.set $cursor (call $selectorTrimStart (local.get $pointer) (local.get $index) (local.get $end)))
+    (if (i32.gt_u (i32.add (local.get $cursor) (local.get $wordLength)) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $cursor)) (local.get $wordLength) (local.get $word) (local.get $wordLength)))
+      (then (return (i32.const 0))))
+    (local.set $cursor (i32.add (local.get $cursor) (local.get $wordLength)))
+    (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $selectorWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $cursor))))) (then (return (i32.const 0))))
+    (call $selectorTrimStart (local.get $pointer) (local.get $cursor) (local.get $end)))
+
+  (func $supportsCondition (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $byte i32)
+    (local $right i32)
+    (local $close i32)
+    (local.set $start (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (global.get $mediaTrimEnd))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+    ;; not <condition>
+    (if (if (result i32) (i32.gt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 4))
+          (then
+            (i32.and (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.const 3) (i32.const 0x03605900) (i32.const 3))
+              (call $selectorWhitespace (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 3)))))))
+          (else (i32.const 0)))
+      (then (return (i32.eqz (call $supportsCondition (local.get $pointer) (i32.add (local.get $start) (i32.const 3)) (local.get $end))))))
+    ;; <left> and|or <right> at depth 0
+    (local.set $index (local.get $start))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+        (if (i32.eq (local.get $byte) (i32.const 41)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+        (if (i32.eqz (local.get $depth))
+          (then
+            (local.set $right (call $supportsOperatorAt (local.get $pointer) (local.get $index) (local.get $end) (i32.const 0x03605904) (i32.const 3)))
+            (if (local.get $right)
+              (then
+                (return (i32.and
+                  (call $supportsCondition (local.get $pointer) (local.get $start) (local.get $index))
+                  (call $supportsCondition (local.get $pointer) (local.get $right) (local.get $end))))))
+            (local.set $right (call $supportsOperatorAt (local.get $pointer) (local.get $index) (local.get $end) (i32.const 0x03605a30) (i32.const 2)))
+            (if (local.get $right)
+              (then
+                (return (i32.or
+                  (call $supportsCondition (local.get $pointer) (local.get $start) (local.get $index))
+                  (call $supportsCondition (local.get $pointer) (local.get $right) (local.get $end))))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    ;; ( declaration )
+    (if (i32.and (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 40))
+        (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 1)))) (i32.const 41)))
+      (then
+        (local.set $close (call $selectorFindClose (local.get $pointer) (i32.add (local.get $start) (i32.const 1)) (local.get $end) (i32.const 41)))
+        (if (i32.ne (local.get $close) (i32.sub (local.get $end) (i32.const 1))) (then (return (i32.const 0))))
+        (return (call $supportsDeclaration (local.get $pointer) (i32.add (local.get $start) (i32.const 1)) (local.get $close)))))
+    ;; selector( list )
+    (if (if (result i32) (i32.gt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 10))
+          (then
+            (i32.and (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.const 9) (i32.const 0x03605a38) (i32.const 9))
+              (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 1)))) (i32.const 41))))
+          (else (i32.const 0)))
+      (then
+        (return (call $selectorCompileValidate (local.get $pointer) (i32.add (local.get $start) (i32.const 9)) (i32.sub (local.get $end) (i32.const 1))))))
+    (i32.const 0))
+
+  (func (export "supports_condition") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $length)) (return (i32.const 0))))
+    (call $supportsCondition (local.get $pointer) (i32.const 0) (local.get $length)))
+
+  ;; CSS property name to IDL name in a transient buffer; length in
+  ;; $cascadeIdlLength. Custom properties are copied verbatim. A -webkit-
+  ;; name takes its webkit-cased attribute (CSSOM 6.7.1): -webkit-box-orient
+  ;; is webkitBoxOrient. A legacy name alias (CSS Cascade 5, 3.2: grid-gap,
+  ;; grid-row-gap, grid-column-gap; color-adjust, which Firefox and Safari
+  ;; take for print-color-adjust) is the property it aliases.
+  (global $cascadeIdlLength (mut i32) (i32.const 0))
+  (func $cascadeIdlName (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $output i32)
+    (local $write i32)
+    (local $byte i32)
+    (local $upper i32)
+    (local.set $output (call $allocateTransient (i32.sub (local.get $end) (local.get $start))))
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 2))
+          (then
+            (i32.and (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 45))
+              (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 1)))) (i32.const 45))))
+          (else (i32.const 0)))
+      (then
+        (memory.copy (local.get $output) (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+        (global.set $cascadeIdlLength (i32.sub (local.get $end) (local.get $start)))
+        (return (local.get $output))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 45)) (i32.lt_u (local.get $start) (local.get $end)))
+          (then
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+            (if (i32.and (i32.ge_u (local.get $byte) (i32.const 97)) (i32.le_u (local.get $byte) (i32.const 122)))
+              (then
+                (local.set $byte (i32.sub (local.get $byte) (i32.const 32)))
+                (local.set $start (i32.add (local.get $start) (i32.const 1))))
+              (else (local.set $byte (i32.const 45))))))
+        (i32.store8 (i32.add (local.get $output) (local.get $write)) (local.get $byte))
+        (local.set $write (i32.add (local.get $write) (i32.const 1)))
+        (br $bytes)))
+    (global.set $cascadeIdlLength (local.get $write))
+    (if (i32.and (i32.gt_u (local.get $write) (i32.const 7))
+          (i32.eq (i32.load8_u (local.get $output)) (i32.const 87)))
+      (then
+        (if (call $stringsEqual (local.get $output) (i32.const 6) (i32.const 0x036eaacc) (i32.const 6))
+          (then (i32.store8 (local.get $output) (i32.const 119))))))
+    (local.set $output (call $cascadeLegacyAlias (local.get $output) (i32.const 0x036078f0) (i32.const 13) (i32.const 0x0360790f) (i32.const 9)))
+    (local.set $output (call $cascadeLegacyAlias (local.get $output) (i32.const 0x036078fd) (i32.const 10) (i32.const 0x03607918) (i32.const 6)))
+    (local.set $output (call $cascadeLegacyAlias (local.get $output) (i32.const 0x03607907) (i32.const 7) (i32.const 0x0360791e) (i32.const 3)))
+    (call $cascadeLegacyAlias (local.get $output) (i32.const 0x03607921) (i32.const 11) (i32.const 0x0360792c) (i32.const 16)))
+
+  ;; The IDL name at $output ($cascadeIdlLength bytes), or [$target,
+  ;; +$targetLength) in its place when it is the alias [$alias,
+  ;; +$aliasLength): in $output when the target fits the alias's bytes,
+  ;; else in a new transient buffer.
+  (func $cascadeLegacyAlias (param $output i32) (param $alias i32) (param $aliasLength i32)
+    (param $target i32) (param $targetLength i32) (result i32)
+    (if (i32.eqz (call $stringsEqual (local.get $output) (global.get $cascadeIdlLength) (local.get $alias) (local.get $aliasLength)))
+      (then (return (local.get $output))))
+    (if (i32.gt_u (local.get $targetLength) (local.get $aliasLength))
+      (then (local.set $output (call $allocateTransient (local.get $targetLength)))))
+    (memory.copy (local.get $output) (local.get $target) (local.get $targetLength))
+    (global.set $cascadeIdlLength (local.get $targetLength))
+    (local.get $output))
+  (data (i32.const 0x036078f0) "gridColumnGap" "gridRowGap" "gridGap")
+  (data (i32.const 0x0360790f) "columnGap" "rowGap" "gap" "colorAdjust" "printColorAdjust")
+
+  ;; Supported IDL property names: every field entry plus those the binding
+  ;; resolves itself (color through the color kernel, fontFamily through the
+  ;; font registry, mathDepth and mathStyle in $contextMath), overlay (which
+  ;; the computed stage derives from the top layer; top-layer.watpart) and
+  ;; custom properties.
+  (func $cascadePropertySupported (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.and (i32.ge_u (local.get $length) (i32.const 2))
+        (i32.and (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 45))
+          (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.const 1))) (i32.const 45))))
+      (then (return (i32.const 1))))
+    (if (call $fieldFind (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03605a48) (i32.const 5) (i32.const 0)) (then (return (i32.const 1))))
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03605a50) (i32.const 10) (i32.const 0)) (then (return (i32.const 1))))
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036d8150) (i32.const 9) (i32.const 0)) (then (return (i32.const 1))))
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036d8160) (i32.const 9) (i32.const 0)) (then (return (i32.const 1))))
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036c3620) (i32.const 7) (i32.const 0)) (then (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; Layer registry entries: 0 origin, 4 name offset (plan arena), 8 name
+  ;; length, 12 order. The order of a named layer is its registration index
+  ;; within the origin.
+  (func $cascadeLayerFind (param $record i32) (param $origin i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $entry i32)
+    (local $index i32)
+    (local $count i32)
+    (local.set $count (i32.load offset=40 (local.get $record)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $entry (i32.add (i32.load offset=36 (local.get $record)) (i32.mul (local.get $index) (global.get $cascadeLayerEntrySize))))
+        (if (i32.and (i32.eq (i32.load (local.get $entry)) (local.get $origin))
+            (call $selectorStringEqual
+              (i32.add (i32.load offset=12 (local.get $record)) (i32.load offset=4 (local.get $entry))) (i32.load offset=8 (local.get $entry))
+              (local.get $namePointer) (local.get $nameLength) (i32.const 0)))
+          (then (return (i32.add (i32.load offset=12 (local.get $entry)) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.const 0))
+
+  (func $cascadeLayerRegister (param $record i32) (param $origin i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $found i32)
+    (local $entry i32)
+    (local $index i32)
+    (local $order i32)
+    (local $count i32)
+    (local.set $found (call $cascadeLayerFind (local.get $record) (local.get $origin) (local.get $namePointer) (local.get $nameLength)))
+    (if (local.get $found) (then (return (i32.sub (local.get $found) (i32.const 1)))))
+    (local.set $count (i32.load offset=40 (local.get $record)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (if (i32.eq (i32.load (i32.add (i32.load offset=36 (local.get $record)) (i32.mul (local.get $index) (global.get $cascadeLayerEntrySize)))) (local.get $origin))
+          (then (local.set $order (i32.add (local.get $order) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (local.set $index (call $cascadePlanIntern (local.get $record) (local.get $namePointer) (local.get $nameLength)))
+    (call $cascadePlanGrow (local.get $record) (i32.const 36) (global.get $cascadeLayerEntrySize) (i32.add (local.get $count) (i32.const 1)))
+    (local.set $entry (i32.add (i32.load offset=36 (local.get $record)) (i32.mul (local.get $count) (global.get $cascadeLayerEntrySize))))
+    (i32.store offset=0 (local.get $entry) (local.get $origin))
+    (i32.store offset=4 (local.get $entry) (local.get $index))
+    (i32.store offset=8 (local.get $entry) (local.get $nameLength))
+    (i32.store offset=12 (local.get $entry) (local.get $order))
+    (i32.store offset=40 (local.get $record) (i32.add (local.get $count) (i32.const 1)))
+    (local.get $order))
+
+  ;; "parent.name" in a transient buffer; length in $cascadeIdlLength.
+  (func $cascadeQualifiedLayerName
+    (param $parentPointer i32) (param $parentLength i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $output i32)
+    (if (i32.eqz (local.get $parentLength))
+      (then
+        (global.set $cascadeIdlLength (local.get $nameLength))
+        (return (local.get $namePointer))))
+    (local.set $output (call $allocateTransient (i32.add (local.get $parentLength) (i32.add (local.get $nameLength) (i32.const 1)))))
+    (memory.copy (local.get $output) (local.get $parentPointer) (local.get $parentLength))
+    (i32.store8 (i32.add (local.get $output) (local.get $parentLength)) (i32.const 46))
+    (memory.copy (i32.add (local.get $output) (i32.add (local.get $parentLength) (i32.const 1))) (local.get $namePointer) (local.get $nameLength))
+    (global.set $cascadeIdlLength (i32.add (local.get $parentLength) (i32.add (local.get $nameLength) (i32.const 1))))
+    (local.get $output))
+
+  ;; Registers the @layer names of a rule list in document order. A block with
+  ;; several names, or without a name, is an anonymous layer.
+  (func $cascadeRegisterLayers
+    (param $record i32) (param $origin i32) (param $rule i32) (param $parentPointer i32) (param $parentLength i32)
+    (local $prelude i32)
+    (local $preludeLength i32)
+    (local $index i32)
+    (local $nameStart i32)
+    (local $nameEnd i32)
+    (local $names i32)
+    (local $firstStart i32)
+    (local $firstEnd i32)
+    (local $qualified i32)
+    (local $qualifiedLength i32)
+    (local $anonymous i32)
+    (block $done
+      (loop $rules
+        (br_if $done (i32.eqz (local.get $rule)))
+        (if (i32.eq (i32.load offset=4 (local.get $rule)) (i32.const 0))
+          (then
+            (if (call $htmlEqualInsensitive (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule)) (i32.const 0x03600aa8) (i32.const 5))
+              (then
+                (local.set $prelude (i32.load offset=16 (local.get $rule)))
+                (local.set $preludeLength (i32.load offset=20 (local.get $rule)))
+                (local.set $names (i32.const 0))
+                (local.set $index (i32.const 0))
+                (block $namesDone
+                  (loop $nameLoop
+                    (local.set $nameStart (local.get $index))
+                    (block $comma
+                      (loop $scan
+                        (br_if $comma (i32.ge_u (local.get $index) (local.get $preludeLength)))
+                        (br_if $comma (i32.eq (i32.load8_u (i32.add (local.get $prelude) (local.get $index))) (i32.const 44)))
+                        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                        (br $scan)))
+                    (local.set $nameEnd (local.get $index))
+                    (local.set $nameStart (call $mediaTrim (local.get $prelude) (local.get $nameStart) (local.get $nameEnd)))
+                    (local.set $nameEnd (global.get $mediaTrimEnd))
+                    (if (i32.lt_u (local.get $nameStart) (local.get $nameEnd))
+                      (then
+                        (local.set $qualified (call $cascadeQualifiedLayerName (local.get $parentPointer) (local.get $parentLength)
+                          (i32.add (local.get $prelude) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))))
+                        (drop (call $cascadeLayerRegister (local.get $record) (local.get $origin) (local.get $qualified) (global.get $cascadeIdlLength)))
+                        (if (i32.eqz (local.get $names))
+                          (then (local.set $firstStart (local.get $nameStart)) (local.set $firstEnd (local.get $nameEnd))))
+                        (local.set $names (i32.add (local.get $names) (i32.const 1)))))
+                    (br_if $namesDone (i32.ge_u (local.get $index) (local.get $preludeLength)))
+                    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                    (br $nameLoop)))
+                (if (i32.load offset=40 (local.get $rule))
+                  (then
+                    (if (i32.eq (local.get $names) (i32.const 1))
+                      (then
+                        (local.set $qualified (call $cascadeQualifiedLayerName (local.get $parentPointer) (local.get $parentLength)
+                          (i32.add (local.get $prelude) (local.get $firstStart)) (i32.sub (local.get $firstEnd) (local.get $firstStart))))
+                        (local.set $qualifiedLength (global.get $cascadeIdlLength)))
+                      (else
+                        ;; Anonymous: "\0anonymous-<n>" where n is the origin's next order.
+                        (local.set $anonymous (call $allocateTransient (i32.const 24)))
+                        (memory.copy (local.get $anonymous) (i32.const 0x03605a60) (i32.const 11))
+                        (local.set $qualifiedLength (i32.add (i32.const 11)
+                          (call $cascadeWriteDecimal (i32.add (local.get $anonymous) (i32.const 11))
+                            (call $cascadeLayerCountForOrigin (local.get $record) (local.get $origin)))))
+                        (local.set $qualified (local.get $anonymous))))
+                    (local.set $qualified (call $copyString (local.get $qualified) (local.get $qualifiedLength) (i32.const 0)))
+                    (call $cascadeBlockRecord (local.get $record) (local.get $rule)
+                      (call $cascadeLayerRegister (local.get $record) (local.get $origin) (local.get $qualified) (local.get $qualifiedLength)))
+                    (call $cascadeRegisterLayers (local.get $record) (local.get $origin) (i32.load offset=36 (local.get $rule)) (local.get $qualified) (local.get $qualifiedLength))
+                    (call $free (local.get $qualified)))))
+              (else
+                (if (i32.load offset=40 (local.get $rule))
+                  (then (call $cascadeRegisterLayers (local.get $record) (local.get $origin) (i32.load offset=36 (local.get $rule)) (local.get $parentPointer) (local.get $parentLength)))))))
+          (else
+            (if (i32.load offset=40 (local.get $rule))
+              (then (call $cascadeRegisterLayers (local.get $record) (local.get $origin) (i32.load offset=36 (local.get $rule)) (local.get $parentPointer) (local.get $parentLength))))))
+        (local.set $rule (i32.load (local.get $rule)))
+        (br $rules))))
+
+  ;; Block records pair a @layer block rule with its order for the flatten pass.
+  (func $cascadeBlockRecord (param $record i32) (param $rule i32) (param $order i32)
+    (local $count i32)
+    (local.set $count (i32.load offset=60 (local.get $record)))
+    (call $cascadePlanGrow (local.get $record) (i32.const 56) (i32.const 8) (i32.add (local.get $count) (i32.const 1)))
+    (i32.store (i32.add (i32.load offset=56 (local.get $record)) (i32.mul (local.get $count) (i32.const 8))) (local.get $rule))
+    (i32.store offset=4 (i32.add (i32.load offset=56 (local.get $record)) (i32.mul (local.get $count) (i32.const 8))) (local.get $order))
+    (i32.store offset=60 (local.get $record) (i32.add (local.get $count) (i32.const 1))))
+
+  (func $cascadeBlockOrder (param $record i32) (param $rule i32) (result i32)
+    (local $index i32)
+    (local $count i32)
+    (local.set $count (i32.load offset=60 (local.get $record)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (if (i32.eq (i32.load (i32.add (i32.load offset=56 (local.get $record)) (i32.mul (local.get $index) (i32.const 8)))) (local.get $rule))
+          (then (return (i32.load offset=4 (i32.add (i32.load offset=56 (local.get $record)) (i32.mul (local.get $index) (i32.const 8)))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.const -1))
+
+  (func $cascadeLayerCountForOrigin (param $record i32) (param $origin i32) (result i32)
+    (local $index i32)
+    (local $count i32)
+    (local $total i32)
+    (local.set $total (i32.load offset=40 (local.get $record)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (local.get $total)))
+        (if (i32.eq (i32.load (i32.add (i32.load offset=36 (local.get $record)) (i32.mul (local.get $index) (global.get $cascadeLayerEntrySize)))) (local.get $origin))
+          (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (local.get $count))
+
+  (func $cascadeWriteDecimal (param $pointer i32) (param $value i32) (result i32)
+    (local $length i32)
+    (local $digits i32)
+    (local $copy i32)
+    (local.set $copy (local.get $value))
+    (local.set $digits (i32.const 1))
+    (block $counted
+      (loop $count
+        (br_if $counted (i32.lt_u (local.get $copy) (i32.const 10)))
+        (local.set $copy (i32.div_u (local.get $copy) (i32.const 10)))
+        (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+        (br $count)))
+    (local.set $length (local.get $digits))
+    (block $written
+      (loop $write
+        (local.set $digits (i32.sub (local.get $digits) (i32.const 1)))
+        (i32.store8 (i32.add (local.get $pointer) (local.get $digits)) (i32.add (i32.const 48) (i32.rem_u (local.get $value) (i32.const 10))))
+        (local.set $value (i32.div_u (local.get $value) (i32.const 10)))
+        (br_if $written (i32.eqz (local.get $digits)))
+        (br $write)))
+    (local.get $length))
+
+  ;; A valid @property rule supplies the metadata used while custom
+  ;; properties are computed. Syntax is stored without its string quotes.
+  (func $cascadeRegisterProperty
+    (param $record i32) (param $rule i32) (param $entryIndex i32)
+    (local $declaration i32)
+    (local $namePointer i32)
+    (local $nameLength i32)
+    (local $syntaxPointer i32)
+    (local $syntaxLength i32)
+    (local $initialPointer i32)
+    (local $initialLength i32)
+    (local $inheritsFound i32)
+    (local $flags i32)
+    (local $quote i32)
+    (local.set $namePointer (i32.load offset=16 (local.get $rule)))
+    (local.set $nameLength (i32.load offset=20 (local.get $rule)))
+    (if (i32.eqz (call $computedValidName
+        (local.get $namePointer) (local.get $nameLength)))
+      (then (return)))
+    (local.set $declaration (i32.load offset=24 (local.get $rule)))
+    (block $done
+      (loop $declarations
+        (br_if $done (i32.eqz (local.get $declaration)))
+        (if
+          (call $htmlEqualInsensitive
+            (i32.load offset=4 (local.get $declaration))
+            (i32.load offset=8 (local.get $declaration))
+            (i32.const 0x03605ac8) (i32.const 6))
+          (then
+            (local.set $syntaxPointer (i32.load offset=12 (local.get $declaration)))
+            (local.set $syntaxLength (i32.load offset=16 (local.get $declaration)))))
+        (if
+          (call $htmlEqualInsensitive
+            (i32.load offset=4 (local.get $declaration))
+            (i32.load offset=8 (local.get $declaration))
+            (i32.const 0x03605ad0) (i32.const 8))
+          (then
+            (if
+              (call $htmlEqualInsensitive
+                (i32.load offset=12 (local.get $declaration))
+                (i32.load offset=16 (local.get $declaration))
+                (i32.const 0x03605ae8) (i32.const 4))
+              (then
+                (local.set $inheritsFound (i32.const 1))
+                (local.set $flags (i32.or (local.get $flags) (i32.const 1))))
+              (else
+                (if
+                  (call $htmlEqualInsensitive
+                    (i32.load offset=12 (local.get $declaration))
+                    (i32.load offset=16 (local.get $declaration))
+                    (i32.const 0x03605af0) (i32.const 5))
+                  (then
+                    (local.set $inheritsFound (i32.const 1))
+                    (local.set $flags (i32.and (local.get $flags) (i32.const -2))))
+                  (else (local.set $inheritsFound (i32.const -1))))))))
+        (if
+          (call $htmlEqualInsensitive
+            (i32.load offset=4 (local.get $declaration))
+            (i32.load offset=8 (local.get $declaration))
+            (i32.const 0x03605ad8) (i32.const 13))
+          (then
+            (local.set $initialPointer (i32.load offset=12 (local.get $declaration)))
+            (local.set $initialLength (i32.load offset=16 (local.get $declaration)))
+            (local.set $flags (i32.or (local.get $flags) (i32.const 2)))))
+        (local.set $declaration (i32.load (local.get $declaration)))
+        (br $declarations)))
+    (if (i32.ne (local.get $inheritsFound) (i32.const 1)) (then (return)))
+    (if (i32.lt_u (local.get $syntaxLength) (i32.const 2)) (then (return)))
+    (local.set $quote (i32.load8_u (local.get $syntaxPointer)))
+    (if
+      (i32.eqz
+        (i32.and
+          (i32.or
+            (i32.eq (local.get $quote) (i32.const 34))
+            (i32.eq (local.get $quote) (i32.const 39)))
+          (i32.eq
+            (i32.load8_u
+              (i32.add (local.get $syntaxPointer)
+                (i32.sub (local.get $syntaxLength) (i32.const 1))))
+            (local.get $quote))))
+      (then (return)))
+    (local.set $syntaxPointer (i32.add (local.get $syntaxPointer) (i32.const 1)))
+    (local.set $syntaxLength (i32.sub (local.get $syntaxLength) (i32.const 2)))
+    ;; Non-universal syntaxes require an initial value. A universal
+    ;; registration without one is still meaningful because inherits:false
+    ;; prevents a parent's custom value from leaking into the child.
+    (if
+      (i32.and
+        (i32.eqz (i32.and (local.get $flags) (i32.const 2)))
+        (i32.eqz
+          (i32.and
+            (i32.eq (local.get $syntaxLength) (i32.const 1))
+            (i32.eq (i32.load8_u (local.get $syntaxPointer)) (i32.const 42)))))
+      (then (return)))
+    (if
+      (i32.and
+        (i32.and (local.get $flags) (i32.const 2))
+        (i32.eqz
+          (call $computedSyntaxValid
+            (local.get $syntaxPointer) (local.get $syntaxLength)
+            (local.get $initialPointer) (local.get $initialLength))))
+      (then (return)))
+    (call $cascadePlanAppendRegistration
+      (local.get $record)
+      (local.get $namePointer) (local.get $nameLength)
+      (local.get $syntaxPointer) (local.get $syntaxLength)
+      (local.get $initialPointer) (local.get $initialLength)
+      (local.get $flags) (local.get $entryIndex)))
+
+  ;; Collect registrations through the same active conditional groups used
+  ;; for style rules. @layer does not alter registration precedence. The
+  ;; @font-feature-values rules register here too (font-features.watpart).
+  (func $cascadeRegisterProperties
+    (param $record i32) (param $rule i32) (param $entryIndex i32)
+    (local $kind i32)
+    (block $done
+      (loop $rules
+        (br_if $done (i32.eqz (local.get $rule)))
+        (local.set $kind (i32.load offset=4 (local.get $rule)))
+        (if
+          (i32.and
+            (i32.eqz (local.get $kind))
+            (call $htmlEqualInsensitive
+              (i32.load offset=8 (local.get $rule))
+              (i32.load offset=12 (local.get $rule))
+              (i32.const 0x03605ac0) (i32.const 8)))
+          (then
+            (call $cascadeRegisterProperty
+              (local.get $record) (local.get $rule) (local.get $entryIndex))))
+        (if (i32.eq (local.get $kind) (i32.const 14))
+          (then
+            (call $fontFeatureValuesRegister
+              (local.get $record) (local.get $rule) (local.get $entryIndex))))
+        (if
+          (if (result i32) (i32.eq (local.get $kind) (i32.const 4))
+            (then (call $mediaMatches
+              (i32.load offset=16 (local.get $rule)) (i32.const 0)
+              (i32.load offset=20 (local.get $rule))))
+            (else (i32.const 0)))
+          (then
+            (call $cascadeRegisterProperties
+              (local.get $record) (i32.load offset=36 (local.get $rule))
+              (local.get $entryIndex))))
+        (if
+          (if (result i32) (i32.eq (local.get $kind) (i32.const 12))
+            (then (call $supportsCondition
+              (i32.load offset=16 (local.get $rule)) (i32.const 0)
+              (i32.load offset=20 (local.get $rule))))
+            (else (i32.const 0)))
+          (then
+            (call $cascadeRegisterProperties
+              (local.get $record) (i32.load offset=36 (local.get $rule))
+              (local.get $entryIndex))))
+        (if
+          (i32.and
+            (i32.eqz (local.get $kind))
+            (i32.and
+              (call $htmlEqualInsensitive
+                (i32.load offset=8 (local.get $rule))
+                (i32.load offset=12 (local.get $rule))
+                (i32.const 0x03600aa8) (i32.const 5))
+              (i32.ne (i32.load offset=40 (local.get $rule)) (i32.const 0))))
+          (then
+            (call $cascadeRegisterProperties
+              (local.get $record) (i32.load offset=36 (local.get $rule))
+              (local.get $entryIndex))))
+        (local.set $rule (i32.load (local.get $rule)))
+        (br $rules))))
+
+  ;; Flattens active rules: style rules become plan items (one per compiled
+  ;; selector); @media and @supports gate their children; @layer blocks set
+  ;; the layer order; other at-rules are skipped. Anonymous layer blocks are
+  ;; matched to the registry by replaying the same counting as registration:
+  ;; $anonymousSeen counts anonymous blocks per origin in document order.
+  (func $cascadeFlattenRules
+    (param $record i32) (param $rule i32) (param $origin i32) (param $entryIndex i32) (param $forPart i32)
+    (param $layerOrder f64) (result i32)
+    (local $kind i32)
+    (local $childOrder i32)
+    (local $chain i32)
+    (block $done
+      (loop $rules
+        (br_if $done (i32.eqz (local.get $rule)))
+        (local.set $kind (i32.load offset=4 (local.get $rule)))
+        ;; A style rule, then its nested rules in source order (CSS
+        ;; Nesting 1 §3); a nested declarations rule (kind 23) is a style
+        ;; rule of its parent's selector list.
+        (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 23)))
+          (then
+            (if (i32.eqz (call $cascadeAppendRule (local.get $record) (local.get $rule) (local.get $origin) (local.get $entryIndex) (local.get $forPart) (local.get $layerOrder)))
+              (then (return (i32.const 0))))
+            (if (i32.and (i32.eq (local.get $kind) (i32.const 1)) (i32.ne (i32.load offset=36 (local.get $rule)) (i32.const 0)))
+              (then
+                (if (i32.eqz (call $cascadeFlattenRules (local.get $record) (i32.load offset=36 (local.get $rule)) (local.get $origin) (local.get $entryIndex) (local.get $forPart)
+                    (local.get $layerOrder)))
+                  (then (return (i32.const 0))))))))
+        (if (i32.eq (local.get $kind) (i32.const 4))
+          (then
+            (if (call $mediaMatches (i32.load offset=16 (local.get $rule)) (i32.const 0) (i32.load offset=20 (local.get $rule)))
+              (then
+                (if (i32.eqz (call $cascadeFlattenRules (local.get $record) (i32.load offset=36 (local.get $rule)) (local.get $origin) (local.get $entryIndex) (local.get $forPart)
+                    (local.get $layerOrder)))
+                  (then (return (i32.const 0))))))))
+        (if (i32.eq (local.get $kind) (i32.const 12))
+          (then
+            (if (call $supportsCondition (i32.load offset=16 (local.get $rule)) (i32.const 0) (i32.load offset=20 (local.get $rule)))
+              (then
+                (if (i32.eqz (call $cascadeFlattenRules (local.get $record) (i32.load offset=36 (local.get $rule)) (local.get $origin) (local.get $entryIndex) (local.get $forPart)
+                    (local.get $layerOrder)))
+                  (then (return (i32.const 0))))))))
+        (if (i32.and (i32.eqz (local.get $kind))
+            (i32.and (call $htmlEqualInsensitive (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule)) (i32.const 0x03600aa8) (i32.const 5))
+              (i32.ne (i32.load offset=40 (local.get $rule)) (i32.const 0))))
+          (then
+            (local.set $childOrder (call $cascadeBlockOrder (local.get $record) (local.get $rule)))
+            (if (i32.lt_s (local.get $childOrder) (i32.const 0))
+              (then
+                (call $setError (i32.const 9) (i32.const 0x03605a70) (i32.const 30) (local.get $origin) (i32.const 0))
+                (return (i32.const 0))))
+            (if (i32.eqz (call $cascadeFlattenRules (local.get $record) (i32.load offset=36 (local.get $rule)) (local.get $origin) (local.get $entryIndex) (local.get $forPart)
+                (f64.convert_i32_u (local.get $childOrder))))
+              (then (return (i32.const 0))))))
+        ;; @container: its children carry its condition, evaluated for
+        ;; each element when the cascade matches them
+        ;; (container-queries.watpart $containerChainMatches).
+        (if (i32.and (i32.eqz (local.get $kind))
+            (call $htmlEqualInsensitive (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule)) (i32.const 0x03600ab0) (i32.const 9)))
+          (then
+            (local.set $chain (call $containerChainPush (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule))))
+            (if (i32.eqz (call $cascadeFlattenRules (local.get $record) (i32.load offset=36 (local.get $rule)) (local.get $origin) (local.get $entryIndex) (local.get $forPart)
+                (local.get $layerOrder)))
+              (then (global.set $containerChainLength (local.get $chain)) (return (i32.const 0))))
+            (global.set $containerChainLength (local.get $chain))))
+        (local.set $rule (i32.load (local.get $rule)))
+        (br $rules)))
+    (i32.const 1))
+
+  ;; One style rule: compile its selector list, append an item per selector,
+  ;; then the rule's supported declarations. A malformed selector list drops
+  ;; the rule, matching a browser's handling.
+  (func $cascadeAppendRule
+    (param $record i32) (param $rule i32) (param $origin i32) (param $entryIndex i32) (param $forPart i32) (param $layerOrder f64) (result i32)
+    (local $prelude i32)
+    (local $preludeLength i32)
+    (local $count i32)
+    (local $index i32)
+    (local $compiled i32)
+    (local $selector i32)
+    (local $sequence f64)
+    (local $declaration i32)
+    (local $declarationIndex i32)
+    (local $idl i32)
+    (local $item i32)
+    ;; A nested rule matches by its resolved selector list (@100).
+    (local.set $prelude (select (i32.load offset=100 (local.get $rule)) (i32.load offset=16 (local.get $rule))
+      (i32.ne (i32.load offset=100 (local.get $rule)) (i32.const 0))))
+    (local.set $preludeLength (select (i32.load offset=104 (local.get $rule)) (i32.load offset=20 (local.get $rule))
+      (i32.ne (i32.load offset=100 (local.get $rule)) (i32.const 0))))
+    (local.set $count (call $selectorCompileList (local.get $prelude) (local.get $preludeLength)))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 1))))
+    (local.set $compiled (global.get $outputPointer))
+    (local.set $sequence (f64.load offset=48 (local.get $record)))
+    (block $done
+      (loop $selectors
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $selector (i32.add (local.get $compiled) (i32.mul (local.get $index) (global.get $SELECTOR_RECORD_SIZE))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        ;; A selector with an unsupported pseudo-element never matches.
+        (br_if $selectors (i32.eq (i32.load offset=$SELECTOR_RECORD_PSEUDO_ELEMENT (local.get $selector)) (i32.const 3)))
+        (local.set $item (call $cascadePlanAppendItem (local.get $record)
+          (i32.load offset=$SELECTOR_RECORD_KEY_KIND (local.get $selector))
+          (i32.load offset=$SELECTOR_RECORD_KEY_POINTER (local.get $selector))
+          (i32.load offset=$SELECTOR_RECORD_KEY_LENGTH (local.get $selector))
+          (i32.add (local.get $prelude) (i32.load offset=$SELECTOR_RECORD_START (local.get $selector)))
+          (i32.sub (i32.load offset=$SELECTOR_RECORD_MATCH_END (local.get $selector)) (i32.load offset=$SELECTOR_RECORD_START (local.get $selector)))
+          (i32.load offset=$SELECTOR_RECORD_PSEUDO_ELEMENT (local.get $selector)) (local.get $entryIndex) (local.get $origin)
+          (i32.load offset=$SELECTOR_RECORD_SPECIFICITY_A (local.get $selector))
+          (i32.load offset=$SELECTOR_RECORD_SPECIFICITY_B (local.get $selector))
+          (i32.load offset=$SELECTOR_RECORD_SPECIFICITY_C (local.get $selector))
+          (local.get $layerOrder)
+          (i32.or (i32.load offset=$SELECTOR_RECORD_SHAPE (local.get $selector)) (i32.shl (local.get $forPart) (i32.const 3)))
+          (i32.load offset=$SELECTOR_RECORD_FLAGS (local.get $selector))
+          (i32.add (local.get $prelude) (i32.load offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $selector)))
+          (select (i32.const 0)
+            (i32.sub (i32.load offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $selector)) (i32.load offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $selector)))
+            (i32.eqz (i32.load offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $selector))))
+          (i32.add (local.get $prelude) (i32.load offset=$SELECTOR_RECORD_REST_START (local.get $selector)))
+          (select (i32.const 0)
+            (i32.sub (i32.load offset=$SELECTOR_RECORD_REST_END (local.get $selector)) (i32.load offset=$SELECTOR_RECORD_REST_START (local.get $selector)))
+            (i32.le_u (i32.load offset=$SELECTOR_RECORD_REST_END (local.get $selector)) (i32.load offset=$SELECTOR_RECORD_REST_START (local.get $selector))))))
+        (if (i32.eqz (local.get $item)) (then (return (i32.const 0))))
+        (local.set $declaration (i32.load offset=24 (local.get $rule)))
+        (local.set $declarationIndex (i32.const 0))
+        (block $declared
+          (loop $declarations
+            (br_if $declared (i32.eqz (local.get $declaration)))
+            (local.set $idl (call $cascadeIdlName (i32.load offset=4 (local.get $declaration)) (i32.const 0) (i32.load offset=8 (local.get $declaration))))
+            (if (call $cascadePropertySupported (local.get $idl) (global.get $cascadeIdlLength))
+              (then
+                ;; A url() computes to its absolute URL against the
+                ;; document base of the sheet's document.
+                (if (global.get $cascadeSheetDocument)
+                  (then (call $urlAbsoluteValue (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration))
+                    (global.get $cascadeSheetDocument)))
+                  (else
+                    (global.set $urlValueText (i32.load offset=12 (local.get $declaration)))
+                    (global.set $urlValueLength (i32.load offset=16 (local.get $declaration)))))
+                (call $cascadePlanAppendDeclaration (local.get $record)
+                  (local.get $idl) (global.get $cascadeIdlLength)
+                  (global.get $urlValueText) (global.get $urlValueLength)
+                  (i32.load offset=24 (local.get $declaration))
+                  (f64.add (local.get $sequence) (f64.convert_i32_u (local.get $declarationIndex))))))
+            (local.set $declarationIndex (i32.add (local.get $declarationIndex) (i32.const 1)))
+            (local.set $declaration (i32.load (local.get $declaration)))
+            (br $declarations)))
+        (local.set $sequence (f64.add (local.get $sequence) (f64.convert_i32_u (local.get $declarationIndex))))
+        (br $selectors)))
+    (f64.store offset=48 (local.get $record) (local.get $sequence))
+    (i32.const 1))
+
+  ;; Adds one stylesheet's active rules to a plan. Layer names register first
+  ;; so a later @layer statement cannot reorder an earlier block.
+  (func (export "cascade_plan_add_sheet")
+    (param $plan i32) (param $sheet i32) (param $origin i32) (param $entryIndex i32) (param $forPart i32) (result i32)
+    (local $record i32)
+    (call $beginOperation)
+    (local.set $record (call $cascadePlanRequire (local.get $plan)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (call $cascadePlanAddSheet (local.get $record) (local.get $sheet) (local.get $origin) (local.get $entryIndex) (local.get $forPart)))
+
+  (global $cascadeSheetDocument (mut i32) (i32.const 0))
+  (func $cascadePlanAddSheet
+    (param $record i32) (param $sheet i32) (param $origin i32) (param $entryIndex i32) (param $forPart i32) (result i32)
+    (local $savedNamespaces i32) (local $result i32) (local $savedDocument i32)
+    (local.set $savedNamespaces (global.get $selectorNamespaceBindings))
+    (global.set $selectorNamespaceBindings (call $cssSheetNamespaceBindings (local.get $sheet)))
+    ;; The document whose base URL the sheet's url()s resolve against: its
+    ;; owner's document, else the document that constructed it.
+    (local.set $savedDocument (global.get $cascadeSheetDocument))
+    (global.set $cascadeSheetDocument (i32.wrap_i64 (select (i64.load offset=32 (local.get $sheet)) (i64.load offset=72 (local.get $sheet))
+      (i32.load offset=40 (local.get $sheet)))))
+    (call $cascadeRegisterProperties
+      (local.get $record) (i32.load offset=8 (local.get $sheet))
+      (local.get $entryIndex))
+    (call $cascadeRegisterLayers (local.get $record) (local.get $origin) (i32.load offset=8 (local.get $sheet)) (i32.const 0) (i32.const 0))
+    (local.set $result (call $cascadeFlattenRules (local.get $record) (i32.load offset=8 (local.get $sheet)) (local.get $origin) (local.get $entryIndex) (local.get $forPart)
+      (f64.const inf)))
+    (global.set $selectorNamespaceBindings (local.get $savedNamespaces))
+    (global.set $cascadeSheetDocument (local.get $savedDocument))
+    (local.get $result))
+
+  (func (export "cascade_plan_sequence") (param $plan i32) (result f64)
+    (local $record i32)
+    (call $beginOperation)
+    (local.set $record (call $cascadePlanRequire (local.get $plan)))
+    (if (i32.eqz (local.get $record)) (then (return (f64.const 0))))
+    (f64.load offset=48 (local.get $record)))
+
+  (data (i32.const 0x03605900) "not")
+  (data (i32.const 0x03605904) "and")
+  (data (i32.const 0x03605908) "px")
+  (data (i32.const 0x03605910) "min-width")
+  (data (i32.const 0x03605920) "max-width")
+  (data (i32.const 0x03605930) "min-height")
+  (data (i32.const 0x03605940) "max-height")
+  (data (i32.const 0x03605950) "prefers-color-scheme")
+  (data (i32.const 0x03605968) "dark")
+  (data (i32.const 0x03605970) "light")
+  (data (i32.const 0x03605978) "prefers-reduced-motion")
+  (data (i32.const 0x03605990) "reduce")
+  (data (i32.const 0x03605998) "no-preference")
+  (data (i32.const 0x036059a8) "color-gamut")
+  (data (i32.const 0x036059b8) "srgb")
+  (data (i32.const 0x036059c0) "p3")
+  (data (i32.const 0x036059c8) "rec2020")
+  (data (i32.const 0x036059d0) "dynamic-range")
+  (data (i32.const 0x036059e0) "standard")
+  (data (i32.const 0x036059e8) "high")
+  (data (i32.const 0x036059f0) "orientation")
+  (data (i32.const 0x03605a00) "portrait")
+  (data (i32.const 0x03605a08) "landscape")
+  (data (i32.const 0x03605bc8) "any-hover")
+  (data (i32.const 0x03605bd8) "any-pointer")
+  (data (i32.const 0x03605be8) "none")
+  (data (i32.const 0x03605bf0) "fine")
+  (data (i32.const 0x03605bf8) "coarse")
+  (data (i32.const 0x03605a18) "all")
+  (data (i32.const 0x03605a20) "screen")
+  (data (i32.const 0x03605a28) "print")
+  (data (i32.const 0x03605a30) "or")
+  (data (i32.const 0x03605a38) "selector(")
+  (data (i32.const 0x03605a48) "color")
+  (data (i32.const 0x03605a50) "fontFamily")
+  (data (i32.const 0x03605a60) "\00anonymous-")
+  (data (i32.const 0x03605a70) "Cascade layer order is missing")
+  (data (i32.const 0x03605ac0) "property")
+  (data (i32.const 0x03605ac8) "syntax")
+  (data (i32.const 0x03605ad0) "inherits")
+  (data (i32.const 0x03605ad8) "initial-value")
+  (data (i32.const 0x03605ae8) "true")
+  (data (i32.const 0x03605af0) "false")

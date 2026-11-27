@@ -1,0 +1,1956 @@
+  ;; Unicode Bidirectional Algorithm (UAX #9) for inline formatting contexts
+  ;; (design/inline-layout.md#bidirectional-text).
+  ;;
+  ;; $buildInlineItems calls $bidiPrepareInlineContent before it walks an
+  ;; IFC. That pass collects the IFC's content in tree order: one position
+  ;; per UTF-8 byte of each text node, one per atomic inline (U+FFFC, class
+  ;; ON), and the explicit formatting characters Blink's InlineItemsBuilder
+  ;; inserts for unicode-bidi. An inline box with embed opens with LRE or RLE
+  ;; by its direction, bidi-override with LRO or RLO, isolate with LRI or
+  ;; RLI, plaintext with FSI, and isolate-override with FSI and then LRO or
+  ;; RLO; it closes with PDF, PDI, or PDF and then PDI. An IFC root with
+  ;; bidi-override or isolate-override wraps its content in LRO or RLO and
+  ;; PDF. A root with plaintext takes each paragraph's level from its first
+  ;; strong character (P2, P3); every other root takes its direction
+  ;; (NODE_INLINE_DIRECTION_RTL). A forced break (class B) ends a paragraph:
+  ;; the open contexts close before it and open again after it (X8). When
+  ;; any position can resolve to an odd level, the pass resolves a level per
+  ;; position (X1-X10, W1-W7, N0-N2, I1-I2).
+  ;;
+  ;; $shapeTextRun shapes each run of one level of a text node in that
+  ;; level's direction, so HarfBuzz mirrors characters at odd levels (L4).
+  ;; It stores glyphs in logical order, each with the level byte of its
+  ;; cluster's first byte (the embedding level in bits 0-6, the paragraph
+  ;; direction in bit 7) in bits 8-15 of its flags; an atomic inline item
+  ;; keeps its level byte in INLINE_ITEM_OFFSET_BIDI_LEVEL. $layoutInlineItems
+  ;; lays out each line whose levels are not all zero, and every line of an
+  ;; IFC that holds a right-to-left inline box, in visual order:
+  ;; $bidiReorderLine applies L1 and L2 and $bidiLayoutLine writes the
+  ;; fragments.
+  ;;
+  ;; Content scratch for n positions ($bidiContent, $bidiContentLength):
+  ;;   0    u32 per position: its source byte address, 0 for an atomic
+  ;;        inline or an inserted formatting character
+  ;;   4n   u32 working sequence: one isolating run sequence's positions
+  ;;   8n   u32 per position: 1 + the position of the matching PDI of an
+  ;;        isolate initiator, or of the initiator of a matched PDI (BD9)
+  ;;   12n  u32 per sequence index: 1 + the sequence index of the closing
+  ;;        bracket paired with the opening bracket there (BD16), else 0
+  ;;   16n  u8 per position: original Bidi_Class
+  ;;   17n  u8 per position: working type
+  ;;   18n  u8 per position: embedding level, then the level byte
+  ;;   20n  the BD16 stack: 63 entries of {paired bracket, sequence index}
+  ;;   +504 the directional status stack (X1-X8): 128 entries of {level,
+  ;;        override class or 0xFF, isolate status}
+  ;;   +512 the open contexts while collecting: one u32 per context, its
+  ;;        opening characters in bits 0-15 and closing ones in bits 16-31
+  (global $BIDI_CLASS_L i32 (i32.const 0))
+  (global $BIDI_CLASS_R i32 (i32.const 1))
+  (global $BIDI_CLASS_AL i32 (i32.const 2))
+  (global $BIDI_CLASS_EN i32 (i32.const 3))
+  (global $BIDI_CLASS_ES i32 (i32.const 4))
+  (global $BIDI_CLASS_ET i32 (i32.const 5))
+  (global $BIDI_CLASS_AN i32 (i32.const 6))
+  (global $BIDI_CLASS_CS i32 (i32.const 7))
+  (global $BIDI_CLASS_NSM i32 (i32.const 8))
+  (global $BIDI_CLASS_BN i32 (i32.const 9))
+  (global $BIDI_CLASS_B i32 (i32.const 10))
+  (global $BIDI_CLASS_S i32 (i32.const 11))
+  (global $BIDI_CLASS_WS i32 (i32.const 12))
+  (global $BIDI_CLASS_ON i32 (i32.const 13))
+  (global $BIDI_CLASS_LRE i32 (i32.const 14))
+  (global $BIDI_CLASS_LRO i32 (i32.const 15))
+  (global $BIDI_CLASS_RLE i32 (i32.const 16))
+  (global $BIDI_CLASS_RLO i32 (i32.const 17))
+  (global $BIDI_CLASS_PDF i32 (i32.const 18))
+  (global $BIDI_CLASS_LRI i32 (i32.const 19))
+  (global $BIDI_CLASS_RLI i32 (i32.const 20))
+  (global $BIDI_CLASS_FSI i32 (i32.const 21))
+  (global $BIDI_CLASS_PDI i32 (i32.const 22))
+  ;; A UTF-8 continuation byte's position: X9 removes it with BN.
+  (global $BIDI_CLASS_CONTINUATION i32 (i32.const 23))
+
+  (global $BIDI_BRACKET_STACK_DEPTH i32 (i32.const 63))
+  ;; max_depth (BD2).
+  (global $BIDI_MAX_DEPTH i32 (i32.const 125))
+  ;; The level byte: the embedding level and the paragraph direction.
+  (global $BIDI_LEVEL_MASK i32 (i32.const 0x7F))
+  (global $BIDI_LEVEL_PARAGRAPH_RTL i32 (i32.const 0x80))
+  ;; The level bytes $shapeTextRun gives a text node's glyphs: outside an
+  ;; IFC build the node's own first strong direction, whole; in an IFC
+  ;; without odd levels 0; else the resolved content.
+  (global $BIDI_SHAPE_STANDALONE i32 (i32.const 0))
+  (global $BIDI_SHAPE_LEFT_TO_RIGHT i32 (i32.const 1))
+  (global $BIDI_SHAPE_RESOLVED i32 (i32.const 2))
+  (global $bidiShapeMode (mut i32) (i32.const 0))
+  ;; In $BIDI_SHAPE_RESOLVED, the level bytes of the node being shaped.
+  (global $bidiShapeLevels (mut i32) (i32.const 0))
+  (global $bidiContent (mut i32) (i32.const 0))
+  (global $bidiContentLength (mut i32) (i32.const 0))
+  ;; The next position to write while collecting, then the next one
+  ;; $walkInlineSubtree takes.
+  (global $bidiContentCursor (mut i32) (i32.const 0))
+  (global $bidiContentWrite (mut i32) (i32.const 0))
+  (global $bidiContentNeeded (mut i32) (i32.const 0))
+  (global $bidiContextDepth (mut i32) (i32.const 0))
+  (global $bidiContextMaxDepth (mut i32) (i32.const 0))
+  ;; The opening characters of the open contexts.
+  (global $bidiContextControlCount (mut i32) (i32.const 0))
+
+  ;; The Bidi_Class of a code point: the last class run starting at or
+  ;; before it (run 0 starts at U+0000).
+  (func $bidiClass (param $codePoint i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32)
+    (call $bidiDataEnsure)
+    (local.set $high (global.get $BIDI_CLASS_RUN_COUNT))
+    (block $found (loop $search
+      (br_if $found (i32.le_u (i32.sub (local.get $high) (local.get $low)) (i32.const 1)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (if (i32.le_u
+            (i32.shr_u
+              (i32.load (i32.add (global.get $bidiDataBase) (i32.shl (local.get $middle) (i32.const 2))))
+              (i32.const 5))
+            (local.get $codePoint))
+        (then (local.set $low (local.get $middle)))
+        (else (local.set $high (local.get $middle))))
+      (br $search)))
+    (i32.and
+      (i32.load (i32.add (global.get $bidiDataBase) (i32.shl (local.get $low) (i32.const 2))))
+      (i32.const 31)))
+
+  ;; BD16 matches canonically equivalent brackets: U+2329 and U+232A stand
+  ;; for U+3008 and U+3009.
+  (func $bidiCanonicalBracket (param $codePoint i32) (result i32)
+    (if (i32.eq (local.get $codePoint) (i32.const 0x2329)) (then (return (i32.const 0x3008))))
+    (if (i32.eq (local.get $codePoint) (i32.const 0x232A)) (then (return (i32.const 0x3009))))
+    (local.get $codePoint))
+
+  ;; A canonical bracket's Bidi_Paired_Bracket entry: the paired bracket
+  ;; shifted left by one with bit 0 set for an opening bracket, or 0 for none.
+  (func $bidiPairedBracket (param $codePoint i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32) (local $entry i32) (local $candidate i32)
+    (call $bidiDataEnsure)
+    (local.set $high (global.get $BIDI_BRACKET_COUNT))
+    (block $done (loop $search
+      (br_if $done (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (i32.add (global.get $bidiDataBase) (global.get $BIDI_BRACKET_OFFSET))
+        (i32.shl (local.get $middle) (i32.const 3))))
+      (local.set $candidate (i32.load (local.get $entry)))
+      (if (i32.eq (local.get $candidate) (local.get $codePoint))
+        (then (return (i32.load offset=4 (local.get $entry)))))
+      (if (i32.lt_u (local.get $candidate) (local.get $codePoint))
+        (then (local.set $low (i32.add (local.get $middle) (i32.const 1))))
+        (else (local.set $high (local.get $middle))))
+      (br $search)))
+    (i32.const 0))
+
+  ;; The code point whose UTF-8 encoding starts at $pointer.
+  (func $bidiUtf8CodePoint (param $pointer i32) (result i32)
+    (local $lead i32)
+    (local.set $lead (i32.load8_u (local.get $pointer)))
+    (if (i32.lt_u (local.get $lead) (i32.const 0x80)) (then (return (local.get $lead))))
+    (if (i32.lt_u (local.get $lead) (i32.const 0xE0))
+      (then (return (i32.or
+        (i32.shl (i32.and (local.get $lead) (i32.const 0x1F)) (i32.const 6))
+        (i32.and (i32.load8_u offset=1 (local.get $pointer)) (i32.const 0x3F))))))
+    (if (i32.lt_u (local.get $lead) (i32.const 0xF0))
+      (then (return (i32.or
+        (i32.or
+          (i32.shl (i32.and (local.get $lead) (i32.const 0x0F)) (i32.const 12))
+          (i32.shl (i32.and (i32.load8_u offset=1 (local.get $pointer)) (i32.const 0x3F)) (i32.const 6)))
+        (i32.and (i32.load8_u offset=2 (local.get $pointer)) (i32.const 0x3F))))))
+    (i32.or
+      (i32.or
+        (i32.shl (i32.and (local.get $lead) (i32.const 0x07)) (i32.const 18))
+        (i32.shl (i32.and (i32.load8_u offset=1 (local.get $pointer)) (i32.const 0x3F)) (i32.const 12)))
+      (i32.or
+        (i32.shl (i32.and (i32.load8_u offset=2 (local.get $pointer)) (i32.const 0x3F)) (i32.const 6))
+        (i32.and (i32.load8_u offset=3 (local.get $pointer)) (i32.const 0x3F)))))
+
+  ;; An explicit embedding, override or pop character, BN, or a UTF-8
+  ;; continuation byte: removed by X9.
+  (func $bidiRemovedByX9 (param $class i32) (result i32)
+    (i32.or
+      (i32.or (i32.eq (local.get $class) (global.get $BIDI_CLASS_BN))
+        (i32.eq (local.get $class) (global.get $BIDI_CLASS_CONTINUATION)))
+      (i32.and (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_LRE))
+        (i32.le_u (local.get $class) (global.get $BIDI_CLASS_PDF)))))
+
+  (func $bidiIsolateInitiator (param $class i32) (result i32)
+    (i32.and (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_LRI))
+      (i32.le_u (local.get $class) (global.get $BIDI_CLASS_FSI))))
+
+  ;; A neutral or isolate formatting type (NI in UAX #9).
+  (func $bidiNeutral (param $type i32) (result i32)
+    (i32.or
+      (i32.and (i32.ge_u (local.get $type) (global.get $BIDI_CLASS_B))
+        (i32.le_u (local.get $type) (global.get $BIDI_CLASS_ON)))
+      (i32.and (i32.ge_u (local.get $type) (global.get $BIDI_CLASS_LRI))
+        (i32.le_u (local.get $type) (global.get $BIDI_CLASS_PDI)))))
+
+  ;; The direction a resolved type gives adjacent neutrals (N1): numbers
+  ;; count as R.
+  (func $bidiNeutralContext (param $type i32) (result i32)
+    (select (global.get $BIDI_CLASS_L) (global.get $BIDI_CLASS_R)
+      (i32.eq (local.get $type) (global.get $BIDI_CLASS_L))))
+
+  ;; The strong direction of a resolved type for N0: L for L, R for R and
+  ;; numbers, 2 for any other type.
+  (func $bidiBracketContext (param $type i32) (result i32)
+    (if (i32.eq (local.get $type) (global.get $BIDI_CLASS_L)) (then (return (global.get $BIDI_CLASS_L))))
+    (if (i32.or (i32.eq (local.get $type) (global.get $BIDI_CLASS_R))
+          (i32.or (i32.eq (local.get $type) (global.get $BIDI_CLASS_EN))
+            (i32.eq (local.get $type) (global.get $BIDI_CLASS_AN))))
+      (then (return (global.get $BIDI_CLASS_R))))
+    (i32.const 2))
+
+  ;; The direction of a level: L for even, R for odd.
+  (func $bidiLevelDirection (param $level i32) (result i32)
+    (select (global.get $BIDI_CLASS_R) (global.get $BIDI_CLASS_L) (i32.and (local.get $level) (i32.const 1))))
+
+  ;; --- Content scratch regions ---
+  (func $bidiSequence (result i32)
+    (i32.add (global.get $bidiContent) (i32.shl (global.get $bidiContentLength) (i32.const 2))))
+  (func $bidiMatches (result i32)
+    (i32.add (global.get $bidiContent) (i32.shl (global.get $bidiContentLength) (i32.const 3))))
+  (func $bidiPartners (result i32)
+    (i32.add (global.get $bidiContent) (i32.mul (global.get $bidiContentLength) (i32.const 12))))
+  (func $bidiClasses (result i32)
+    (i32.add (global.get $bidiContent) (i32.shl (global.get $bidiContentLength) (i32.const 4))))
+  (func $bidiTypes (result i32)
+    (i32.add (global.get $bidiContent) (i32.mul (global.get $bidiContentLength) (i32.const 17))))
+  (func $bidiLevels (result i32)
+    (i32.add (global.get $bidiContent) (i32.mul (global.get $bidiContentLength) (i32.const 18))))
+  (func $bidiBracketStack (result i32)
+    (i32.add (global.get $bidiContent) (i32.mul (global.get $bidiContentLength) (i32.const 20))))
+  (func $bidiStatusStack (result i32)
+    (i32.add (call $bidiBracketStack) (i32.shl (global.get $BIDI_BRACKET_STACK_DEPTH) (i32.const 3))))
+  (func $bidiContextStack (result i32)
+    (i32.add (call $bidiStatusStack) (i32.const 512)))
+
+  ;; --- Collection ---
+
+  ;; Whether $walkInlineSubtree places a node as one atomic inline item:
+  ;; an atomic inline-level box, or a block-level box in inline content.
+  (func $inlineAtomicNode (param $nodePtr i32) (result i32)
+    (local $display i32)
+    (local.set $display (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    (i32.or
+      (i32.or
+        (call $isAtomicInlineContainerDisplay (local.get $display))
+        (call $inlineBlockLevelNode (local.get $nodePtr)))
+      (i32.or
+        (i32.eq (local.get $display) (global.get $DISPLAY_IMAGE))
+        ;; An svg root is a replaced element: inline-level by default
+        ;; (Chrome UA), participating in the line as an ATOMIC.
+        (i32.eq (local.get $display) (global.get $DISPLAY_SVG_ROOT)))))
+
+  ;; Whether a node is an in-flow block-level box in inline content: a
+  ;; block, flex, grid or table box inside an inline box (CSS 2.1
+  ;; §9.2.1.1), or a block-level outer svg root
+  ;; (FLOW_ORIGIN_SVG_BLOCK_LEVEL). It is one atomic item that takes a line
+  ;; of its own: the lines break before and after it
+  ;; ($inlineBlockLevelItem), it lays out at the full width of the
+  ;; containing block, and its line is as tall as its margin box (Blink's
+  ;; block-in-inline).
+  (func $inlineBlockLevelNode (param $nodePtr i32) (result i32)
+    (local $display i32)
+    (if (call $inlineOutOfLineNode (local.get $nodePtr)) (then (return (i32.const 0))))
+    (local.set $display (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    (if (i32.eq (local.get $display) (global.get $DISPLAY_SVG_ROOT))
+      (then (return (i32.ne
+        (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FLOW_ORIGIN)))
+          (global.get $FLOW_ORIGIN_SVG_BLOCK_LEVEL))
+        (i32.const 0)))))
+    (i32.or
+      (i32.or
+        (i32.eq (local.get $display) (global.get $DISPLAY_BLOCK))
+        (i32.eq (local.get $display) (global.get $DISPLAY_FLEX)))
+      (i32.or
+        (i32.eq (local.get $display) (global.get $DISPLAY_GRID))
+        (i32.eq (local.get $display) (global.get $DISPLAY_TABLE)))))
+
+  ;; Whether $walkInlineSubtree places a node as one out-of-flow item: an
+  ;; absolute or fixed box, which takes no place in the line, so every
+  ;; collection walk passes over it and its subtree.
+  (func $inlineOutOfFlowNode (param $nodePtr i32) (result i32)
+    (i32.ge_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_POSITION)))
+      (global.get $POS_ABSOLUTE)))
+
+  ;; Whether $walkInlineSubtree places a node as one FLOAT item: a box with
+  ;; a float other than none that is not absolutely or fixed positioned
+  ;; (positioning wins, CSS 2.1 9.7). Line layout places it beside the
+  ;; lines ($layoutInlineItems).
+  (func $inlineFloatNode (param $nodePtr i32) (result i32)
+    (i32.and
+      (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FLOAT))) (i32.const 0))
+      (i32.eqz (call $inlineOutOfFlowNode (local.get $nodePtr)))))
+
+  ;; Whether a node takes no place in the line, so every collection walk
+  ;; passes over it and its subtree: an out-of-flow box or a float (both
+  ;; Blink's opaque items).
+  (func $inlineOutOfLineNode (param $nodePtr i32) (result i32)
+    (i32.or (call $inlineOutOfFlowNode (local.get $nodePtr)) (call $inlineFloatNode (local.get $nodePtr))))
+
+  ;; The number of a text run's source bytes that its content positions
+  ;; cover: an appended text-overflow marker (TEXT_RUN_OFFSET_MARKER_BYTES)
+  ;; is outside them.
+  (func $bidiTextLength (param $runPtr i32) (result i32)
+    (i32.sub
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_LENGTH)))
+      (i32.load8_u (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_MARKER_BYTES)))))
+
+  ;; The explicit formatting characters of an inline box's unicode-bidi:
+  ;; the opening characters in bits 0-15 and the closing ones in bits 16-31,
+  ;; one class per byte in emission order; 0 for unicode-bidi: normal.
+  (func $bidiBoxControls (param $keyword i32) (param $rightToLeft i32) (result i32)
+    (if (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_NORMAL)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_EMBED))
+      (then (return (i32.or
+        (select (global.get $BIDI_CLASS_RLE) (global.get $BIDI_CLASS_LRE) (local.get $rightToLeft))
+        (i32.shl (global.get $BIDI_CLASS_PDF) (i32.const 16))))))
+    (if (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_BIDI_OVERRIDE))
+      (then (return (i32.or
+        (select (global.get $BIDI_CLASS_RLO) (global.get $BIDI_CLASS_LRO) (local.get $rightToLeft))
+        (i32.shl (global.get $BIDI_CLASS_PDF) (i32.const 16))))))
+    (if (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_ISOLATE))
+      (then (return (i32.or
+        (select (global.get $BIDI_CLASS_RLI) (global.get $BIDI_CLASS_LRI) (local.get $rightToLeft))
+        (i32.shl (global.get $BIDI_CLASS_PDI) (i32.const 16))))))
+    (if (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_PLAINTEXT))
+      (then (return (i32.or (global.get $BIDI_CLASS_FSI)
+        (i32.shl (global.get $BIDI_CLASS_PDI) (i32.const 16))))))
+    (if (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_ISOLATE_OVERRIDE))
+      (then (return (i32.or
+        (i32.or (global.get $BIDI_CLASS_FSI)
+          (i32.shl (select (global.get $BIDI_CLASS_RLO) (global.get $BIDI_CLASS_LRO) (local.get $rightToLeft))
+            (i32.const 8)))
+        (i32.shl
+          (i32.or (global.get $BIDI_CLASS_PDF) (i32.shl (global.get $BIDI_CLASS_PDI) (i32.const 8)))
+          (i32.const 16))))))
+    ;; The record writer stores only the keywords above.
+    (unreachable))
+
+  ;; The number of characters in one half of a context's controls.
+  (func $bidiControlCount (param $controls i32) (result i32)
+    (i32.add
+      (i32.ne (i32.and (local.get $controls) (i32.const 0xFF)) (i32.const 0))
+      (i32.ne (i32.and (local.get $controls) (i32.const 0xFF00)) (i32.const 0))))
+
+  (func $bidiEmit (param $class i32) (param $pointer i32)
+    (if (global.get $bidiContentWrite)
+      (then
+        (i32.store
+          (i32.add (global.get $bidiContent) (i32.shl (global.get $bidiContentCursor) (i32.const 2)))
+          (local.get $pointer))
+        (i32.store8 (i32.add (call $bidiClasses) (global.get $bidiContentCursor)) (local.get $class))))
+    (global.set $bidiContentCursor (i32.add (global.get $bidiContentCursor) (i32.const 1))))
+
+  ;; Emits one half of a context's controls, low byte first.
+  (func $bidiEmitControls (param $controls i32)
+    (block $done (loop $next
+      (br_if $done (i32.eqz (local.get $controls)))
+      (call $bidiEmit (i32.and (local.get $controls) (i32.const 0xFF)) (i32.const 0))
+      (local.set $controls (i32.shr_u (local.get $controls) (i32.const 8)))
+      (br $next))))
+
+  (func $bidiOpenContext (param $controls i32)
+    (local $opening i32)
+    (local.set $opening (i32.and (local.get $controls) (i32.const 0xFFFF)))
+    ;; RLE, RLO and RLI can raise content to an odd level.
+    (if (i32.or
+          (i32.or
+            (i32.eq (i32.and (local.get $opening) (i32.const 0xFF)) (global.get $BIDI_CLASS_RLE))
+            (i32.eq (i32.and (local.get $opening) (i32.const 0xFF)) (global.get $BIDI_CLASS_RLI)))
+          (i32.or
+            (i32.eq (i32.and (local.get $opening) (i32.const 0xFF)) (global.get $BIDI_CLASS_RLO))
+            (i32.eq (i32.shr_u (local.get $opening) (i32.const 8)) (global.get $BIDI_CLASS_RLO))))
+      (then (global.set $bidiContentNeeded (i32.const 1))))
+    (if (global.get $bidiContentWrite)
+      (then (i32.store
+        (i32.add (call $bidiContextStack) (i32.shl (global.get $bidiContextDepth) (i32.const 2)))
+        (local.get $controls))))
+    (global.set $bidiContextDepth (i32.add (global.get $bidiContextDepth) (i32.const 1)))
+    (if (i32.gt_u (global.get $bidiContextDepth) (global.get $bidiContextMaxDepth))
+      (then (global.set $bidiContextMaxDepth (global.get $bidiContextDepth))))
+    (global.set $bidiContextControlCount
+      (i32.add (global.get $bidiContextControlCount) (call $bidiControlCount (local.get $opening))))
+    (call $bidiEmitControls (local.get $opening)))
+
+  (func $bidiCloseContext (param $controls i32)
+    (call $bidiEmitControls (i32.shr_u (local.get $controls) (i32.const 16)))
+    (global.set $bidiContextDepth (i32.sub (global.get $bidiContextDepth) (i32.const 1)))
+    (global.set $bidiContextControlCount
+      (i32.sub (global.get $bidiContextControlCount)
+        (call $bidiControlCount (i32.and (local.get $controls) (i32.const 0xFFFF))))))
+
+  ;; A paragraph separator at $pointer: the open contexts close before it
+  ;; and open again after it, innermost first and outermost first.
+  (func $bidiEmitParagraphSeparator (param $pointer i32)
+    (local $index i32) (local $stack i32)
+    (if (i32.eqz (global.get $bidiContentWrite))
+      (then
+        (global.set $bidiContentCursor (i32.add (global.get $bidiContentCursor)
+          (i32.add (i32.const 1) (i32.shl (global.get $bidiContextControlCount) (i32.const 1)))))
+        (return)))
+    (local.set $stack (call $bidiContextStack))
+    (local.set $index (global.get $bidiContextDepth))
+    (block $closed (loop $close
+      (br_if $closed (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (call $bidiEmitControls (i32.shr_u
+        (i32.load (i32.add (local.get $stack) (i32.shl (local.get $index) (i32.const 2))))
+        (i32.const 16)))
+      (br $close)))
+    (call $bidiEmit (global.get $BIDI_CLASS_B) (local.get $pointer))
+    (block $opened (loop $open
+      (br_if $opened (i32.ge_u (local.get $index) (global.get $bidiContextDepth)))
+      (call $bidiEmitControls (i32.and
+        (i32.load (i32.add (local.get $stack) (i32.shl (local.get $index) (i32.const 2))))
+        (i32.const 0xFFFF)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $open))))
+
+  ;; One position per source byte. The counting pass classifies ASCII
+  ;; bytes only as far as B; R, AL, AN and the explicit formatting
+  ;; characters are all outside ASCII.
+  (func $bidiCollectText (param $nodeIndex i32)
+    (local $runPtr i32) (local $source i32) (local $end i32) (local $lead i32) (local $class i32)
+    (local.set $runPtr (call $textRunPtrOf (local.get $nodeIndex)))
+    (local.set $source (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (local.set $end (i32.add (local.get $source) (call $bidiTextLength (local.get $runPtr))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $source) (local.get $end)))
+      (local.set $lead (i32.load8_u (local.get $source)))
+      (if (i32.eq (i32.and (local.get $lead) (i32.const 0xC0)) (i32.const 0x80))
+        (then (local.set $class (global.get $BIDI_CLASS_CONTINUATION)))
+        (else
+          (if (i32.or (global.get $bidiContentWrite) (i32.ge_u (local.get $lead) (i32.const 0x80)))
+            (then (local.set $class (call $bidiClass (call $bidiUtf8CodePoint (local.get $source)))))
+            (else
+              (local.set $class (global.get $BIDI_CLASS_L))
+              (if (i32.or
+                    (i32.or (i32.eq (local.get $lead) (i32.const 0x0A)) (i32.eq (local.get $lead) (i32.const 0x0D)))
+                    (i32.and (i32.ge_u (local.get $lead) (i32.const 0x1C)) (i32.le_u (local.get $lead) (i32.const 0x1E))))
+                (then (local.set $class (global.get $BIDI_CLASS_B))))))))
+      (if (i32.or
+            (i32.or
+              (i32.eq (local.get $class) (global.get $BIDI_CLASS_R))
+              (i32.eq (local.get $class) (global.get $BIDI_CLASS_AL)))
+            (i32.or
+              (i32.eq (local.get $class) (global.get $BIDI_CLASS_AN))
+              (i32.and (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_LRE))
+                (i32.le_u (local.get $class) (global.get $BIDI_CLASS_PDI)))))
+        (then (global.set $bidiContentNeeded (i32.const 1))))
+      (if (i32.eq (local.get $class) (global.get $BIDI_CLASS_B))
+        (then (call $bidiEmitParagraphSeparator (local.get $source)))
+        (else (call $bidiEmit (local.get $class) (local.get $source))))
+      (local.set $source (i32.add (local.get $source) (i32.const 1)))
+      (br $bytes))))
+
+  ;; Collects a node the way $walkInlineSubtree places it: a text or an
+  ;; inline box as the walk reads it ($inlineWalkNode).
+  (func $bidiCollectNode (param $nodeIndex i32)
+    (local $nodePtr i32) (local $controls i32) (local $walkPtr i32)
+    (local $childCount i32) (local $firstChild i32) (local $childIndex i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (call $inlineOutOfLineNode (local.get $nodePtr)) (then (return)))
+    (if (call $inlineAtomicNode (local.get $nodePtr))
+      (then
+        (call $bidiEmit (global.get $BIDI_CLASS_ON) (i32.const 0))
+        (return)))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+      (then
+        (call $bidiCollectText (call $inlineWalkNode (local.get $nodeIndex)))
+        (return)))
+    (local.set $walkPtr (call $nodePtrOf (call $inlineWalkNode (local.get $nodeIndex))))
+    (local.set $controls (call $bidiBoxControls
+      (i32.and (i32.load8_u (i32.add (local.get $walkPtr) (global.get $NODE_UNICODE_BIDI)))
+        (global.get $UNICODE_BIDI_KEYWORD_MASK))
+      (i32.load8_u (i32.add (local.get $walkPtr) (global.get $NODE_INLINE_DIRECTION_RTL)))))
+    (if (local.get $controls) (then (call $bidiOpenContext (local.get $controls))))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (local.get $childCount)
+      (then
+        (local.set $firstChild (call $nodeFirstChildIdx (local.get $nodePtr)))
+        (block $done (loop $children
+          (br_if $done (i32.ge_u (local.get $childIndex) (local.get $childCount)))
+          (call $bidiCollectNode (i32.add (local.get $firstChild) (local.get $childIndex)))
+          (local.set $childIndex (i32.add (local.get $childIndex) (i32.const 1)))
+          (br $children)))))
+    (if (local.get $controls) (then (call $bidiCloseContext (local.get $controls)))))
+
+  ;; Collects and resolves an IFC's content before $buildInlineItems walks
+  ;; it, and selects the shaping mode for its text nodes.
+  (func $bidiPrepareInlineContent (param $rootIndex i32)
+    (local $rootPtr i32) (local $keyword i32) (local $rightToLeft i32) (local $rootControls i32)
+    (local $childCount i32) (local $firstChild i32) (local $childIndex i32) (local $pass i32)
+    (local.set $rootPtr (call $nodePtrOf (local.get $rootIndex)))
+    (local.set $keyword (i32.and (i32.load8_u (i32.add (local.get $rootPtr) (global.get $NODE_UNICODE_BIDI)))
+      (global.get $UNICODE_BIDI_KEYWORD_MASK)))
+    (local.set $rightToLeft (i32.load8_u (i32.add (local.get $rootPtr) (global.get $NODE_INLINE_DIRECTION_RTL))))
+    ;; Blink's EnterBlock: only an override on the root adds characters.
+    (if (i32.or (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_BIDI_OVERRIDE))
+          (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_ISOLATE_OVERRIDE)))
+      (then (local.set $rootControls (i32.or
+        (select (global.get $BIDI_CLASS_RLO) (global.get $BIDI_CLASS_LRO) (local.get $rightToLeft))
+        (i32.shl (global.get $BIDI_CLASS_PDF) (i32.const 16))))))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $rootPtr) (global.get $NODE_CHILD_COUNT))))
+    (if (local.get $childCount)
+      (then (local.set $firstChild (call $nodeFirstChildIdx (local.get $rootPtr)))))
+    (global.set $bidiContentNeeded (local.get $rightToLeft))
+    (global.set $bidiContentWrite (i32.const 0))
+    (global.set $bidiContextMaxDepth (i32.const 0))
+    ;; Pass 0 counts the positions and the deepest nesting of contexts;
+    ;; pass 1 writes them.
+    (loop $passes
+      (global.set $bidiContentCursor (i32.const 0))
+      (global.set $bidiContextDepth (i32.const 0))
+      (global.set $bidiContextControlCount (i32.const 0))
+      (if (local.get $rootControls) (then (call $bidiOpenContext (local.get $rootControls))))
+      (local.set $childIndex (i32.const 0))
+      (block $done (loop $children
+        (br_if $done (i32.ge_u (local.get $childIndex) (local.get $childCount)))
+        (call $bidiCollectNode (i32.add (local.get $firstChild) (local.get $childIndex)))
+        (local.set $childIndex (i32.add (local.get $childIndex) (i32.const 1)))
+        (br $children)))
+      (if (local.get $rootControls) (then (call $bidiCloseContext (local.get $rootControls))))
+      (if (i32.eqz (local.get $pass))
+        (then
+          (if (i32.or (i32.eqz (global.get $bidiContentNeeded)) (i32.eqz (global.get $bidiContentCursor)))
+            (then
+              (global.set $bidiShapeMode (global.get $BIDI_SHAPE_LEFT_TO_RIGHT))
+              (return)))
+          (global.set $bidiContentLength (global.get $bidiContentCursor))
+          (global.set $bidiContent (call $hb_malloc (i32.add
+            (i32.add (i32.mul (global.get $bidiContentLength) (i32.const 20)) (i32.const 1016))
+            (i32.shl (global.get $bidiContextMaxDepth) (i32.const 2)))))
+          ;; The allocator reports exhaustion with a null pointer.
+          (if (i32.eqz (global.get $bidiContent)) (then (unreachable)))
+          (global.set $bidiContentWrite (i32.const 1))
+          (local.set $pass (i32.const 1))
+          (br $passes))))
+    ;; Both passes walk the same tree.
+    (if (i32.ne (global.get $bidiContentCursor) (global.get $bidiContentLength)) (then (unreachable)))
+    (global.set $bidiContentWrite (i32.const 0))
+    (call $bidiResolveContent
+      (i32.eq (local.get $keyword) (global.get $UNICODE_BIDI_PLAINTEXT))
+      (local.get $rightToLeft))
+    (global.set $bidiContentCursor (i32.const 0))
+    (global.set $bidiShapeMode (global.get $BIDI_SHAPE_RESOLVED)))
+
+  ;; Whether position $position is a formatting character the collection
+  ;; inserted (no source byte, not an atomic inline).
+  (func $bidiInsertedControl (param $position i32) (result i32)
+    (i32.and
+      (i32.eqz (i32.load (i32.add (global.get $bidiContent) (i32.shl (local.get $position) (i32.const 2)))))
+      (i32.ne (i32.load8_u (i32.add (call $bidiClasses) (local.get $position))) (global.get $BIDI_CLASS_ON))))
+
+  ;; Moves the cursor past inserted formatting characters.
+  (func $bidiSkipInsertedControls
+    (block $done (loop $skip
+      (br_if $done (i32.ge_u (global.get $bidiContentCursor) (global.get $bidiContentLength)))
+      (br_if $done (i32.eqz (call $bidiInsertedControl (global.get $bidiContentCursor))))
+      (global.set $bidiContentCursor (i32.add (global.get $bidiContentCursor) (i32.const 1)))
+      (br $skip))))
+
+  ;; The level byte of the atomic inline $walkInlineSubtree places next.
+  (func $bidiTakeAtomicLevel (result i32)
+    (local $position i32)
+    (if (i32.ne (global.get $bidiShapeMode) (global.get $BIDI_SHAPE_RESOLVED)) (then (return (i32.const 0))))
+    (call $bidiSkipInsertedControls)
+    (local.set $position (global.get $bidiContentCursor))
+    ;; The walk meets the atomic inline the collection placed here.
+    (if (if (result i32) (i32.ge_u (local.get $position) (global.get $bidiContentLength))
+          (then (i32.const 1))
+          (else
+            (i32.or
+              (i32.load (i32.add (global.get $bidiContent) (i32.shl (local.get $position) (i32.const 2))))
+              (i32.ne (i32.load8_u (i32.add (call $bidiClasses) (local.get $position))) (global.get $BIDI_CLASS_ON)))))
+      (then (unreachable)))
+    (global.set $bidiContentCursor (i32.add (local.get $position) (i32.const 1)))
+    (i32.load8_u (i32.add (call $bidiLevels) (local.get $position))))
+
+  ;; Empty boxes sit beside the next text boundary, or the preceding one
+  ;; at the end. They do not insert a neutral character into bidi text.
+  (func $bidiEmptyBoxLevel (param $fallback i32) (result i32)
+    (local $position i32)
+    (if (i32.ne (global.get $bidiShapeMode) (global.get $BIDI_SHAPE_RESOLVED))
+      (then (return (local.get $fallback))))
+    (local.set $position (global.get $bidiContentCursor))
+    (block $end (loop $forward
+      (br_if $end (i32.ge_u (local.get $position) (global.get $bidiContentLength)))
+      (if (i32.eqz (call $bidiInsertedControl (local.get $position)))
+        (then (return (i32.load8_u (i32.add (call $bidiLevels) (local.get $position))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $forward)))
+    (local.set $position (global.get $bidiContentCursor))
+    (block $start (loop $backward
+      (br_if $start (i32.eqz (local.get $position)))
+      (local.set $position (i32.sub (local.get $position) (i32.const 1)))
+      (if (i32.eqz (call $bidiInsertedControl (local.get $position)))
+        (then (return (i32.load8_u (i32.add (call $bidiLevels) (local.get $position))))))
+      (br $backward)))
+    (local.get $fallback))
+
+  ;; Points $bidiShapeLevels at the level bytes of the text node
+  ;; $walkInlineSubtree shapes next.
+  (func $bidiTakeTextLevels (param $runPtr i32)
+    (local $length i32) (local $position i32)
+    (if (i32.ne (global.get $bidiShapeMode) (global.get $BIDI_SHAPE_RESOLVED)) (then (return)))
+    (local.set $length (call $bidiTextLength (local.get $runPtr)))
+    (if (i32.eqz (local.get $length)) (then (return)))
+    (call $bidiSkipInsertedControls)
+    (local.set $position (global.get $bidiContentCursor))
+    ;; The walk meets the text node the collection placed here.
+    (if (if (result i32)
+          (i32.gt_u (i32.add (local.get $position) (local.get $length)) (global.get $bidiContentLength))
+          (then (i32.const 1))
+          (else
+            (i32.ne
+              (i32.load (i32.add (global.get $bidiContent) (i32.shl (local.get $position) (i32.const 2))))
+              (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))))
+      (then (unreachable)))
+    (global.set $bidiShapeLevels (i32.add (call $bidiLevels) (local.get $position)))
+    (global.set $bidiContentCursor (i32.add (local.get $position) (local.get $length))))
+
+  ;; Releases the content scratch after $buildInlineItems' walk, which took
+  ;; every position but the trailing inserted characters.
+  (func $bidiFinishInlineContent
+    (if (i32.eq (global.get $bidiShapeMode) (global.get $BIDI_SHAPE_RESOLVED))
+      (then
+        (call $bidiSkipInsertedControls)
+        (if (i32.ne (global.get $bidiContentCursor) (global.get $bidiContentLength)) (then (unreachable)))
+        (call $hb_free (global.get $bidiContent))))
+    (global.set $bidiContent (i32.const 0))
+    (global.set $bidiContentLength (i32.const 0))
+    (global.set $bidiShapeLevels (i32.const 0))
+    (global.set $bidiShapeMode (global.get $BIDI_SHAPE_STANDALONE)))
+
+  ;; Shapes the text leaf $nodeIndex, which lays out outside any IFC. An
+  ;; outside list marker of an rtl list item takes the item's direction as
+  ;; its paragraph level, as Chrome's marker line does: its text resolves as
+  ;; one paragraph (so "1. " shows as " .1") and $emitTextLine reorders its
+  ;; lines by L2. Any other leaf keeps the level of its own first strong
+  ;; character ($bidiStandaloneLevel).
+  (func $bidiShapeTextLeaf (param $nodeIndex i32)
+    (local $nodePtr i32) (local $runPtr i32) (local $length i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (i32.eqz (i32.and (call $isOutsideListMarker (local.get $nodePtr))
+          (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL))) (i32.const 0))))
+      (then (call $shapeTextRun (local.get $nodeIndex)) (return)))
+    (local.set $runPtr (call $textRunPtrOf (local.get $nodeIndex)))
+    (local.set $length (call $bidiTextLength (local.get $runPtr)))
+    (if (i32.eqz (local.get $length)) (then (call $shapeTextRun (local.get $nodeIndex)) (return)))
+    (global.set $bidiContentLength (local.get $length))
+    (global.set $bidiContextMaxDepth (i32.const 0))
+    (global.set $bidiContent (call $hb_malloc (i32.add (i32.mul (local.get $length) (i32.const 20)) (i32.const 1016))))
+    ;; The allocator reports exhaustion with a null pointer.
+    (if (i32.eqz (global.get $bidiContent)) (then (unreachable)))
+    (global.set $bidiContentCursor (i32.const 0))
+    (global.set $bidiContextDepth (i32.const 0))
+    (global.set $bidiContextControlCount (i32.const 0))
+    (global.set $bidiContentWrite (i32.const 1))
+    (call $bidiCollectText (local.get $nodeIndex))
+    (global.set $bidiContentWrite (i32.const 0))
+    (if (i32.ne (global.get $bidiContentCursor) (local.get $length)) (then (unreachable)))
+    (call $bidiResolveContent (i32.const 0) (i32.const 1))
+    (global.set $bidiContentCursor (i32.const 0))
+    (global.set $bidiShapeMode (global.get $BIDI_SHAPE_RESOLVED))
+    (call $bidiTakeTextLevels (local.get $runPtr))
+    (call $shapeTextRun (local.get $nodeIndex))
+    (call $bidiFinishInlineContent))
+
+  ;; --- Resolution ---
+
+  (func $bidiResolveContent (param $plaintext i32) (param $rootRightToLeft i32)
+    (local $classes i32) (local $start i32) (local $end i32) (local $paragraphLevel i32)
+    (local.set $classes (call $bidiClasses))
+    (block $done (loop $paragraphs
+      (br_if $done (i32.ge_u (local.get $start) (global.get $bidiContentLength)))
+      ;; A paragraph ends after its separator or at the content's end.
+      (local.set $end (local.get $start))
+      (block $found (loop $scan
+        (br_if $found (i32.ge_u (local.get $end) (global.get $bidiContentLength)))
+        (local.set $end (i32.add (local.get $end) (i32.const 1)))
+        (br_if $found (i32.eq (i32.load8_u (i32.add (local.get $classes) (i32.sub (local.get $end) (i32.const 1))))
+          (global.get $BIDI_CLASS_B)))
+        (br $scan)))
+      (call $bidiMatchIsolates (local.get $start) (local.get $end))
+      ;; P2, P3: a paragraph with no strong character is left to right.
+      (local.set $paragraphLevel (local.get $rootRightToLeft))
+      (if (local.get $plaintext)
+        (then (local.set $paragraphLevel (i32.eq
+          (call $bidiFirstStrong (local.get $start) (local.get $end))
+          (global.get $BIDI_CLASS_R)))))
+      (call $bidiExplicitLevels (local.get $start) (local.get $end) (local.get $paragraphLevel))
+      (call $bidiResolveRunSequences (local.get $start) (local.get $end) (local.get $paragraphLevel))
+      (call $bidiImplicitLevels (local.get $start) (local.get $end) (local.get $paragraphLevel))
+      (local.set $start (local.get $end))
+      (br $paragraphs))))
+
+  ;; BD9 over [$start, $end): pairs each isolate initiator with its
+  ;; matching PDI. The working sequence holds the open initiators.
+  (func $bidiMatchIsolates (param $start i32) (param $end i32)
+    (local $classes i32) (local $matches i32) (local $stack i32) (local $depth i32)
+    (local $position i32) (local $class i32) (local $opener i32)
+    (local.set $classes (call $bidiClasses))
+    (local.set $matches (call $bidiMatches))
+    (local.set $stack (call $bidiSequence))
+    (memory.fill (i32.add (local.get $matches) (i32.shl (local.get $start) (i32.const 2))) (i32.const 0)
+      (i32.shl (i32.sub (local.get $end) (local.get $start)) (i32.const 2)))
+    (local.set $position (local.get $start))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $position) (local.get $end)))
+      (local.set $class (i32.load8_u (i32.add (local.get $classes) (local.get $position))))
+      (if (call $bidiIsolateInitiator (local.get $class))
+        (then
+          (i32.store (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2))) (local.get $position))
+          (local.set $depth (i32.add (local.get $depth) (i32.const 1))))
+        (else
+          (if (i32.and (i32.eq (local.get $class) (global.get $BIDI_CLASS_PDI)) (i32.ne (local.get $depth) (i32.const 0)))
+            (then
+              (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+              (local.set $opener (i32.load (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2)))))
+              (i32.store (i32.add (local.get $matches) (i32.shl (local.get $opener) (i32.const 2)))
+                (i32.add (local.get $position) (i32.const 1)))
+              (i32.store (i32.add (local.get $matches) (i32.shl (local.get $position) (i32.const 2)))
+                (i32.add (local.get $opener) (i32.const 1)))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $positions))))
+
+  ;; P2 over [$start, $end): the direction (L or R) of the first strong
+  ;; character outside isolates, or 2 when there is none.
+  (func $bidiFirstStrong (param $start i32) (param $end i32) (result i32)
+    (local $classes i32) (local $matches i32) (local $class i32) (local $match i32)
+    (local.set $classes (call $bidiClasses))
+    (local.set $matches (call $bidiMatches))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (local.set $class (i32.load8_u (i32.add (local.get $classes) (local.get $start))))
+      (if (i32.eq (local.get $class) (global.get $BIDI_CLASS_L)) (then (return (global.get $BIDI_CLASS_L))))
+      (if (i32.or (i32.eq (local.get $class) (global.get $BIDI_CLASS_R)) (i32.eq (local.get $class) (global.get $BIDI_CLASS_AL)))
+        (then (return (global.get $BIDI_CLASS_R))))
+      (if (call $bidiIsolateInitiator (local.get $class))
+        (then
+          (local.set $match (i32.load (i32.add (local.get $matches) (i32.shl (local.get $start) (i32.const 2)))))
+          ;; Without a matching PDI the isolate runs to the paragraph's end.
+          (br_if $done (i32.eqz (local.get $match)))
+          (local.set $start (i32.sub (local.get $match) (i32.const 1)))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $positions)))
+    (i32.const 2))
+
+  ;; X1-X8 over one paragraph: explicit levels and overridden types.
+  (func $bidiExplicitLevels (param $start i32) (param $end i32) (param $paragraphLevel i32)
+    (local $classes i32) (local $types i32) (local $levels i32) (local $matches i32) (local $stack i32)
+    (local $depth i32) (local $overflowIsolates i32) (local $overflowEmbeddings i32) (local $validIsolates i32)
+    (local $position i32) (local $class i32) (local $top i32) (local $level i32) (local $override i32)
+    (local $rightToLeft i32) (local $newLevel i32) (local $isolateEnd i32)
+    (local.set $classes (call $bidiClasses))
+    (local.set $types (call $bidiTypes))
+    (local.set $levels (call $bidiLevels))
+    (local.set $matches (call $bidiMatches))
+    (local.set $stack (call $bidiStatusStack))
+    ;; X1: the paragraph level, no override, not an isolate.
+    (i32.store8 (local.get $stack) (local.get $paragraphLevel))
+    (i32.store8 offset=1 (local.get $stack) (i32.const 0xFF))
+    (i32.store8 offset=2 (local.get $stack) (i32.const 0))
+    (local.set $depth (i32.const 1))
+    (local.set $position (local.get $start))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $position) (local.get $end)))
+      (local.set $class (i32.load8_u (i32.add (local.get $classes) (local.get $position))))
+      (i32.store8 (i32.add (local.get $types) (local.get $position)) (local.get $class))
+      (local.set $top (i32.add (local.get $stack) (i32.shl (i32.sub (local.get $depth) (i32.const 1)) (i32.const 2))))
+      (local.set $level (i32.load8_u (local.get $top)))
+      (local.set $override (i32.load8_u offset=1 (local.get $top)))
+      (i32.store8 (i32.add (local.get $levels) (local.get $position)) (local.get $level))
+      (block $classified
+        ;; X2-X5: RLE, LRE, RLO and LRO.
+        (if (i32.and (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_LRE))
+              (i32.le_u (local.get $class) (global.get $BIDI_CLASS_RLO)))
+          (then
+            (local.set $rightToLeft (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_RLE)))
+            (local.set $newLevel (select
+              (i32.or (i32.add (local.get $level) (i32.const 1)) (i32.const 1))
+              (i32.and (i32.add (local.get $level) (i32.const 2)) (i32.const -2))
+              (local.get $rightToLeft)))
+            (if (i32.and (i32.le_u (local.get $newLevel) (global.get $BIDI_MAX_DEPTH))
+                  (i32.eqz (i32.or (local.get $overflowIsolates) (local.get $overflowEmbeddings))))
+              (then
+                (local.set $top (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2))))
+                (i32.store8 (local.get $top) (local.get $newLevel))
+                (i32.store8 offset=1 (local.get $top)
+                  (if (result i32) (i32.eq (local.get $class) (global.get $BIDI_CLASS_RLO))
+                    (then (global.get $BIDI_CLASS_R))
+                    (else (select (global.get $BIDI_CLASS_L) (i32.const 0xFF)
+                      (i32.eq (local.get $class) (global.get $BIDI_CLASS_LRO))))))
+                (i32.store8 offset=2 (local.get $top) (i32.const 0))
+                (local.set $depth (i32.add (local.get $depth) (i32.const 1))))
+              (else
+                (if (i32.eqz (local.get $overflowIsolates))
+                  (then (local.set $overflowEmbeddings (i32.add (local.get $overflowEmbeddings) (i32.const 1)))))))
+            (br $classified)))
+        ;; X5a-X5c: RLI, LRI and FSI take the level outside them.
+        (if (call $bidiIsolateInitiator (local.get $class))
+          (then
+            (if (i32.ne (local.get $override) (i32.const 0xFF))
+              (then (i32.store8 (i32.add (local.get $types) (local.get $position)) (local.get $override))))
+            (local.set $rightToLeft (i32.eq (local.get $class) (global.get $BIDI_CLASS_RLI)))
+            (if (i32.eq (local.get $class) (global.get $BIDI_CLASS_FSI))
+              (then
+                (local.set $isolateEnd (i32.load (i32.add (local.get $matches) (i32.shl (local.get $position) (i32.const 2)))))
+                (local.set $isolateEnd (select (i32.sub (local.get $isolateEnd) (i32.const 1)) (local.get $end)
+                  (local.get $isolateEnd)))
+                (local.set $rightToLeft (i32.eq
+                  (call $bidiFirstStrong (i32.add (local.get $position) (i32.const 1)) (local.get $isolateEnd))
+                  (global.get $BIDI_CLASS_R)))))
+            (local.set $newLevel (select
+              (i32.or (i32.add (local.get $level) (i32.const 1)) (i32.const 1))
+              (i32.and (i32.add (local.get $level) (i32.const 2)) (i32.const -2))
+              (local.get $rightToLeft)))
+            (if (i32.and (i32.le_u (local.get $newLevel) (global.get $BIDI_MAX_DEPTH))
+                  (i32.eqz (i32.or (local.get $overflowIsolates) (local.get $overflowEmbeddings))))
+              (then
+                (local.set $validIsolates (i32.add (local.get $validIsolates) (i32.const 1)))
+                (local.set $top (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2))))
+                (i32.store8 (local.get $top) (local.get $newLevel))
+                (i32.store8 offset=1 (local.get $top) (i32.const 0xFF))
+                (i32.store8 offset=2 (local.get $top) (i32.const 1))
+                (local.set $depth (i32.add (local.get $depth) (i32.const 1))))
+              (else (local.set $overflowIsolates (i32.add (local.get $overflowIsolates) (i32.const 1)))))
+            (br $classified)))
+        ;; X6a: PDI closes the innermost valid isolate and takes the level
+        ;; outside it.
+        (if (i32.eq (local.get $class) (global.get $BIDI_CLASS_PDI))
+          (then
+            (if (local.get $overflowIsolates)
+              (then (local.set $overflowIsolates (i32.sub (local.get $overflowIsolates) (i32.const 1))))
+              (else
+                (if (local.get $validIsolates)
+                  (then
+                    (local.set $overflowEmbeddings (i32.const 0))
+                    (block $isolateFound (loop $pop
+                      (br_if $isolateFound (i32.load8_u offset=2
+                        (i32.add (local.get $stack) (i32.shl (i32.sub (local.get $depth) (i32.const 1)) (i32.const 2)))))
+                      (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+                      (br $pop)))
+                    (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+                    (local.set $validIsolates (i32.sub (local.get $validIsolates) (i32.const 1)))))))
+            (local.set $top (i32.add (local.get $stack) (i32.shl (i32.sub (local.get $depth) (i32.const 1)) (i32.const 2))))
+            (i32.store8 (i32.add (local.get $levels) (local.get $position)) (i32.load8_u (local.get $top)))
+            (local.set $override (i32.load8_u offset=1 (local.get $top)))
+            (if (i32.ne (local.get $override) (i32.const 0xFF))
+              (then (i32.store8 (i32.add (local.get $types) (local.get $position)) (local.get $override))))
+            (br $classified)))
+        ;; X7: PDF closes the innermost embedding or override.
+        (if (i32.eq (local.get $class) (global.get $BIDI_CLASS_PDF))
+          (then
+            (if (i32.eqz (local.get $overflowIsolates))
+              (then
+                (if (local.get $overflowEmbeddings)
+                  (then (local.set $overflowEmbeddings (i32.sub (local.get $overflowEmbeddings) (i32.const 1))))
+                  (else
+                    (if (i32.and (i32.eqz (i32.load8_u offset=2 (local.get $top)))
+                          (i32.ge_u (local.get $depth) (i32.const 2)))
+                      (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))))))
+            (br $classified)))
+        ;; X8: a paragraph separator takes the paragraph level.
+        (if (i32.eq (local.get $class) (global.get $BIDI_CLASS_B))
+          (then
+            (i32.store8 (i32.add (local.get $levels) (local.get $position)) (local.get $paragraphLevel))
+            (br $classified)))
+        (br_if $classified (call $bidiRemovedByX9 (local.get $class)))
+        ;; X6: every other character takes the current override.
+        (if (i32.ne (local.get $override) (i32.const 0xFF))
+          (then (i32.store8 (i32.add (local.get $types) (local.get $position)) (local.get $override)))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $positions))))
+
+  ;; The embedding level of the nearest position before $position (or, with
+  ;; $step 1, after it) in [$start, $end) that X9 keeps, or $default.
+  (func $bidiAdjacentLevel (param $position i32) (param $step i32) (param $start i32) (param $end i32) (param $default i32) (result i32)
+    (local $classes i32) (local $levels i32)
+    (local.set $classes (call $bidiClasses))
+    (local.set $levels (call $bidiLevels))
+    (block $done (loop $scan
+      (if (i32.eq (local.get $step) (i32.const 1))
+        (then
+          (local.set $position (i32.add (local.get $position) (i32.const 1)))
+          (br_if $done (i32.ge_u (local.get $position) (local.get $end))))
+        (else
+          (br_if $done (i32.le_u (local.get $position) (local.get $start)))
+          (local.set $position (i32.sub (local.get $position) (i32.const 1)))))
+      (if (i32.eqz (call $bidiRemovedByX9 (i32.load8_u (i32.add (local.get $classes) (local.get $position)))))
+        (then (return (i32.load8_u (i32.add (local.get $levels) (local.get $position))))))
+      (br $scan)))
+    (local.get $default))
+
+  ;; X10: builds each isolating run sequence of one paragraph from its level
+  ;; runs (BD13) and resolves its weak and neutral types.
+  (func $bidiResolveRunSequences (param $start i32) (param $end i32) (param $paragraphLevel i32)
+    (local $classes i32) (local $levels i32) (local $matches i32) (local $sequence i32)
+    (local $position i32) (local $previousLevel i32) (local $level i32) (local $class i32)
+    (local $length i32) (local $runPosition i32) (local $scan i32) (local $last i32)
+    (local $before i32) (local $after i32)
+    (local.set $classes (call $bidiClasses))
+    (local.set $levels (call $bidiLevels))
+    (local.set $matches (call $bidiMatches))
+    (local.set $sequence (call $bidiSequence))
+    (local.set $previousLevel (i32.const -1))
+    (local.set $position (local.get $start))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $position) (local.get $end)))
+      (local.set $class (i32.load8_u (i32.add (local.get $classes) (local.get $position))))
+      (if (i32.eqz (call $bidiRemovedByX9 (local.get $class)))
+        (then
+          (local.set $level (i32.load8_u (i32.add (local.get $levels) (local.get $position))))
+          ;; A level run starts here. One that starts with a matched PDI
+          ;; continues the sequence of its initiator.
+          (if (i32.and (i32.ne (local.get $level) (local.get $previousLevel))
+                (i32.eqz (i32.and (i32.eq (local.get $class) (global.get $BIDI_CLASS_PDI))
+                  (i32.ne (i32.load (i32.add (local.get $matches) (i32.shl (local.get $position) (i32.const 2)))) (i32.const 0)))))
+            (then
+              (local.set $length (i32.const 0))
+              (local.set $runPosition (local.get $position))
+              (loop $runs
+                (local.set $scan (local.get $runPosition))
+                (local.set $last (local.get $runPosition))
+                (block $membersDone (loop $members
+                  (br_if $membersDone (i32.ge_u (local.get $scan) (local.get $end)))
+                  (if (i32.eqz (call $bidiRemovedByX9 (i32.load8_u (i32.add (local.get $classes) (local.get $scan)))))
+                    (then
+                      (br_if $membersDone (i32.ne (i32.load8_u (i32.add (local.get $levels) (local.get $scan))) (local.get $level)))
+                      (i32.store (i32.add (local.get $sequence) (i32.shl (local.get $length) (i32.const 2))) (local.get $scan))
+                      (local.set $length (i32.add (local.get $length) (i32.const 1)))
+                      (local.set $last (local.get $scan))))
+                  (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+                  (br $members)))
+                ;; A run that ends with an isolate initiator continues with
+                ;; the run of its matching PDI.
+                (if (i32.and (call $bidiIsolateInitiator (i32.load8_u (i32.add (local.get $classes) (local.get $last))))
+                      (i32.ne (i32.load (i32.add (local.get $matches) (i32.shl (local.get $last) (i32.const 2)))) (i32.const 0)))
+                  (then
+                    (local.set $runPosition (i32.sub
+                      (i32.load (i32.add (local.get $matches) (i32.shl (local.get $last) (i32.const 2))))
+                      (i32.const 1)))
+                    (br $runs))))
+              ;; sos and eos: the higher of the sequence's level and the
+              ;; level beside it, or the paragraph level; after an
+              ;; unmatched isolate initiator, the paragraph level.
+              (local.set $before (call $bidiAdjacentLevel
+                (i32.load (local.get $sequence)) (i32.const 0) (local.get $start) (local.get $end) (local.get $paragraphLevel)))
+              (local.set $last (i32.load (i32.add (local.get $sequence)
+                (i32.shl (i32.sub (local.get $length) (i32.const 1)) (i32.const 2)))))
+              (local.set $after (local.get $paragraphLevel))
+              (if (i32.eqz (call $bidiIsolateInitiator (i32.load8_u (i32.add (local.get $classes) (local.get $last)))))
+                (then (local.set $after (call $bidiAdjacentLevel
+                  (local.get $last) (i32.const 1) (local.get $start) (local.get $end) (local.get $paragraphLevel)))))
+              (call $bidiResolveSequence (local.get $length)
+                (call $bidiLevelDirection (select (local.get $before) (local.get $level)
+                  (i32.gt_u (local.get $before) (local.get $level))))
+                (call $bidiLevelDirection (select (local.get $after) (local.get $level)
+                  (i32.gt_u (local.get $after) (local.get $level))))
+                (local.get $level))))
+          (local.set $previousLevel (local.get $level))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $positions))))
+
+  ;; I1, I2 over one paragraph, then the level bytes: a position X9
+  ;; removed takes the level before it (the paragraph level at the start).
+  (func $bidiImplicitLevels (param $start i32) (param $end i32) (param $paragraphLevel i32)
+    (local $classes i32) (local $types i32) (local $levels i32)
+    (local $previousLevel i32) (local $level i32) (local $type i32)
+    (local.set $classes (call $bidiClasses))
+    (local.set $types (call $bidiTypes))
+    (local.set $levels (call $bidiLevels))
+    (local.set $previousLevel (local.get $paragraphLevel))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (if (call $bidiRemovedByX9 (i32.load8_u (i32.add (local.get $classes) (local.get $start))))
+        (then (local.set $level (local.get $previousLevel)))
+        (else
+          (local.set $level (i32.load8_u (i32.add (local.get $levels) (local.get $start))))
+          (local.set $type (i32.load8_u (i32.add (local.get $types) (local.get $start))))
+          (if (i32.and (local.get $level) (i32.const 1))
+            (then
+              (if (i32.or (i32.eq (local.get $type) (global.get $BIDI_CLASS_L))
+                    (i32.or (i32.eq (local.get $type) (global.get $BIDI_CLASS_EN))
+                      (i32.eq (local.get $type) (global.get $BIDI_CLASS_AN))))
+                (then (local.set $level (i32.add (local.get $level) (i32.const 1))))))
+            (else
+              (if (i32.eq (local.get $type) (global.get $BIDI_CLASS_R))
+                (then (local.set $level (i32.add (local.get $level) (i32.const 1)))))
+              (if (i32.or (i32.eq (local.get $type) (global.get $BIDI_CLASS_EN))
+                    (i32.eq (local.get $type) (global.get $BIDI_CLASS_AN)))
+                (then (local.set $level (i32.add (local.get $level) (i32.const 2)))))))
+          (local.set $previousLevel (local.get $level))))
+      (i32.store8 (i32.add (local.get $levels) (local.get $start))
+        (i32.or (local.get $level) (i32.shl (local.get $paragraphLevel) (i32.const 7))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $positions))))
+
+  ;; Sets the type at sequence index $index and at the nonspacing marks W1
+  ;; gave the bracket's ON after it.
+  (func $bidiSetBracketType (param $length i32) (param $index i32) (param $type i32)
+    (local $sequence i32) (local $classes i32) (local $types i32)
+    (local.set $sequence (call $bidiSequence))
+    (local.set $classes (call $bidiClasses))
+    (local.set $types (call $bidiTypes))
+    (loop $marks
+      (i32.store8
+        (i32.add (local.get $types) (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+        (local.get $type))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $marks (if (result i32) (i32.lt_u (local.get $index) (local.get $length))
+        (then
+          (i32.eq
+            (i32.load8_u (i32.add (local.get $classes)
+              (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2))))))
+            (global.get $BIDI_CLASS_NSM)))
+        (else (i32.const 0))))))
+
+  ;; BD16 and N0 over one isolating run sequence of $length entries: pairs
+  ;; the brackets whose type is ON, then gives each pair, in order of its
+  ;; opening bracket, the embedding direction when its content holds that
+  ;; direction, else the opposite direction when its content holds that one
+  ;; and so does the strong context before it (sos included), else the
+  ;; embedding direction; a pair with no strong content keeps its type.
+  (func $bidiResolveBracketPairs (param $length i32) (param $embedding i32) (param $sos i32)
+    (local $pointers i32) (local $sequence i32) (local $types i32) (local $partners i32) (local $stack i32)
+    (local $depth i32) (local $index i32) (local $search i32) (local $position i32) (local $pointer i32)
+    (local $codePoint i32) (local $entry i32) (local $closing i32) (local $direction i32) (local $opposite i32)
+    (local $embeddingFound i32) (local $oppositeFound i32) (local $context i32)
+    (local.set $pointers (global.get $bidiContent))
+    (local.set $sequence (call $bidiSequence))
+    (local.set $types (call $bidiTypes))
+    (local.set $partners (call $bidiPartners))
+    (local.set $stack (call $bidiBracketStack))
+    (local.set $opposite (i32.xor (local.get $embedding) (i32.const 1)))
+    (memory.fill (local.get $partners) (i32.const 0) (i32.shl (local.get $length) (i32.const 2)))
+    (block $pairingDone (loop $pairing
+      (br_if $pairingDone (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $position (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $pointer (i32.load (i32.add (local.get $pointers) (i32.shl (local.get $position) (i32.const 2)))))
+      (if (i32.and
+            (i32.eq (i32.load8_u (i32.add (local.get $types) (local.get $position))) (global.get $BIDI_CLASS_ON))
+            (i32.ne (local.get $pointer) (i32.const 0)))
+        (then
+          (local.set $codePoint (call $bidiCanonicalBracket (call $bidiUtf8CodePoint (local.get $pointer))))
+          (local.set $entry (call $bidiPairedBracket (local.get $codePoint)))
+          (if (i32.and (local.get $entry) (i32.const 1))
+            (then
+              ;; An opening bracket with no room on the stack ends BD16 for
+              ;; the rest of the sequence.
+              (br_if $pairingDone (i32.eq (local.get $depth) (global.get $BIDI_BRACKET_STACK_DEPTH)))
+              (i32.store (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 3)))
+                (i32.shr_u (local.get $entry) (i32.const 1)))
+              (i32.store offset=4 (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 3)))
+                (local.get $index))
+              (local.set $depth (i32.add (local.get $depth) (i32.const 1))))
+            (else
+              (if (local.get $entry)
+                (then
+                  ;; A closing bracket pairs with the nearest open bracket
+                  ;; it closes; that entry and every one above it pop.
+                  (local.set $search (local.get $depth))
+                  (block $matched (loop $unwind
+                    (br_if $matched (i32.eqz (local.get $search)))
+                    (local.set $search (i32.sub (local.get $search) (i32.const 1)))
+                    (if (i32.eq (i32.load (i32.add (local.get $stack) (i32.shl (local.get $search) (i32.const 3))))
+                          (local.get $codePoint))
+                      (then
+                        (i32.store
+                          (i32.add (local.get $partners) (i32.shl
+                            (i32.load offset=4 (i32.add (local.get $stack) (i32.shl (local.get $search) (i32.const 3))))
+                            (i32.const 2)))
+                          (i32.add (local.get $index) (i32.const 1)))
+                        (local.set $depth (local.get $search))
+                        (br $matched)))
+                    (br $unwind)))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $pairing)))
+    (local.set $index (i32.const 0))
+    (block $pairsDone (loop $pairs
+      (br_if $pairsDone (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $closing (i32.load (i32.add (local.get $partners) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (local.get $closing)
+        (then
+          (local.set $closing (i32.sub (local.get $closing) (i32.const 1)))
+          (local.set $embeddingFound (i32.const 0))
+          (local.set $oppositeFound (i32.const 0))
+          (local.set $search (i32.add (local.get $index) (i32.const 1)))
+          (block $contentDone (loop $content
+            (br_if $contentDone (i32.ge_u (local.get $search) (local.get $closing)))
+            (local.set $direction (call $bidiBracketContext (i32.load8_u (i32.add (local.get $types)
+              (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $search) (i32.const 2))))))))
+            (if (i32.eq (local.get $direction) (local.get $embedding))
+              (then (local.set $embeddingFound (i32.const 1)) (br $contentDone)))
+            (if (i32.eq (local.get $direction) (local.get $opposite))
+              (then (local.set $oppositeFound (i32.const 1))))
+            (local.set $search (i32.add (local.get $search) (i32.const 1)))
+            (br $content)))
+          (if (local.get $embeddingFound)
+            (then
+              (call $bidiSetBracketType (local.get $length) (local.get $index) (local.get $embedding))
+              (call $bidiSetBracketType (local.get $length) (local.get $closing) (local.get $embedding)))
+            (else
+              (if (local.get $oppositeFound)
+                (then
+                  (local.set $context (local.get $sos))
+                  (local.set $search (local.get $index))
+                  (block $contextDone (loop $before
+                    (br_if $contextDone (i32.eqz (local.get $search)))
+                    (local.set $search (i32.sub (local.get $search) (i32.const 1)))
+                    (local.set $direction (call $bidiBracketContext (i32.load8_u (i32.add (local.get $types)
+                      (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $search) (i32.const 2))))))))
+                    (if (i32.ne (local.get $direction) (i32.const 2))
+                      (then (local.set $context (local.get $direction)) (br $contextDone)))
+                    (br $before)))
+                  (local.set $context (select (local.get $opposite) (local.get $embedding)
+                    (i32.eq (local.get $context) (local.get $opposite))))
+                  (call $bidiSetBracketType (local.get $length) (local.get $index) (local.get $context))
+                  (call $bidiSetBracketType (local.get $length) (local.get $closing) (local.get $context))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $pairs))))
+
+  ;; W1-W7 and N0-N2 over the isolating run sequence in the working
+  ;; sequence: $length positions at embedding level $level, with start and
+  ;; end types $sos and $eos (L or R).
+  (func $bidiResolveSequence (param $length i32) (param $sos i32) (param $eos i32) (param $level i32)
+    (local $sequence i32) (local $types i32) (local $embedding i32)
+    (local $index i32) (local $position i32) (local $type i32) (local $previous i32) (local $next i32)
+    (local $strong i32) (local $runEnd i32) (local $leading i32) (local $trailing i32)
+    (local.set $sequence (call $bidiSequence))
+    (local.set $types (call $bidiTypes))
+    (local.set $embedding (call $bidiLevelDirection (local.get $level)))
+    ;; W1: a nonspacing mark takes the type of the previous character (sos
+    ;; at the start); after an isolate initiator or PDI it is ON.
+    (local.set $previous (local.get $sos))
+    (block $w1Done (loop $w1
+      (br_if $w1Done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $position (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $type (i32.load8_u (i32.add (local.get $types) (local.get $position))))
+      (if (i32.eq (local.get $type) (global.get $BIDI_CLASS_NSM))
+        (then
+          (local.set $type (select (global.get $BIDI_CLASS_ON) (local.get $previous)
+            (i32.ge_u (local.get $previous) (global.get $BIDI_CLASS_LRI))))
+          (i32.store8 (i32.add (local.get $types) (local.get $position)) (local.get $type))))
+      (local.set $previous (local.get $type))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $w1)))
+    ;; W2: EN after AL (as the last strong type) is AN. W3: AL is R.
+    (local.set $strong (local.get $sos))
+    (local.set $index (i32.const 0))
+    (block $w2Done (loop $w2
+      (br_if $w2Done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $position (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $type (i32.load8_u (i32.add (local.get $types) (local.get $position))))
+      (if (i32.le_u (local.get $type) (global.get $BIDI_CLASS_AL))
+        (then (local.set $strong (local.get $type))))
+      (if (i32.and (i32.eq (local.get $type) (global.get $BIDI_CLASS_EN))
+            (i32.eq (local.get $strong) (global.get $BIDI_CLASS_AL)))
+        (then (i32.store8 (i32.add (local.get $types) (local.get $position)) (global.get $BIDI_CLASS_AN))))
+      (if (i32.eq (local.get $type) (global.get $BIDI_CLASS_AL))
+        (then (i32.store8 (i32.add (local.get $types) (local.get $position)) (global.get $BIDI_CLASS_R))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $w2)))
+    ;; W4: one ES between two EN is EN; one CS between two numbers of the
+    ;; same type takes that type.
+    (local.set $index (i32.const 1))
+    (block $w4Done (loop $w4
+      (br_if $w4Done (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $length)))
+      (local.set $position (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $type (i32.load8_u (i32.add (local.get $types) (local.get $position))))
+      (local.set $previous (i32.load8_u (i32.add (local.get $types)
+        (i32.load (i32.add (local.get $sequence) (i32.shl (i32.sub (local.get $index) (i32.const 1)) (i32.const 2)))))))
+      (local.set $next (i32.load8_u (i32.add (local.get $types)
+        (i32.load (i32.add (local.get $sequence) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 2)))))))
+      (if (i32.and
+            (i32.eq (local.get $previous) (local.get $next))
+            (i32.or
+              (i32.and (i32.eq (local.get $type) (global.get $BIDI_CLASS_ES))
+                (i32.eq (local.get $previous) (global.get $BIDI_CLASS_EN)))
+              (i32.and (i32.eq (local.get $type) (global.get $BIDI_CLASS_CS))
+                (i32.or (i32.eq (local.get $previous) (global.get $BIDI_CLASS_EN))
+                  (i32.eq (local.get $previous) (global.get $BIDI_CLASS_AN))))))
+        (then (i32.store8 (i32.add (local.get $types) (local.get $position)) (local.get $previous))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $w4)))
+    ;; W5: a run of ET next to EN is EN.
+    (local.set $index (i32.const 0))
+    (block $w5Done (loop $w5
+      (br_if $w5Done (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.eq
+            (i32.load8_u (i32.add (local.get $types)
+              (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2))))))
+            (global.get $BIDI_CLASS_ET))
+        (then
+          (local.set $runEnd (local.get $index))
+          (block $etDone (loop $et
+            (br_if $etDone (i32.ge_u (local.get $runEnd) (local.get $length)))
+            (br_if $etDone (i32.ne
+              (i32.load8_u (i32.add (local.get $types)
+                (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $runEnd) (i32.const 2))))))
+              (global.get $BIDI_CLASS_ET)))
+            (local.set $runEnd (i32.add (local.get $runEnd) (i32.const 1)))
+            (br $et)))
+          (if (i32.or
+                (if (result i32) (i32.gt_u (local.get $index) (i32.const 0))
+                  (then
+                    (i32.eq
+                      (i32.load8_u (i32.add (local.get $types)
+                        (i32.load (i32.add (local.get $sequence) (i32.shl (i32.sub (local.get $index) (i32.const 1)) (i32.const 2))))))
+                      (global.get $BIDI_CLASS_EN)))
+                  (else (i32.const 0)))
+                (if (result i32) (i32.lt_u (local.get $runEnd) (local.get $length))
+                  (then
+                    (i32.eq
+                      (i32.load8_u (i32.add (local.get $types)
+                        (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $runEnd) (i32.const 2))))))
+                      (global.get $BIDI_CLASS_EN)))
+                  (else (i32.const 0))))
+            (then
+              (block $fillDone (loop $fill
+                (br_if $fillDone (i32.ge_u (local.get $index) (local.get $runEnd)))
+                (i32.store8 (i32.add (local.get $types)
+                  (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+                  (global.get $BIDI_CLASS_EN))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br $fill)))))
+          (local.set $index (local.get $runEnd)))
+        (else (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+      (br $w5)))
+    ;; W6: remaining separators and terminators are ON. W7: EN after L (as
+    ;; the last strong type, sos included) is L.
+    (local.set $strong (local.get $sos))
+    (local.set $index (i32.const 0))
+    (block $w7Done (loop $w7
+      (br_if $w7Done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $position (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $type (i32.load8_u (i32.add (local.get $types) (local.get $position))))
+      (if (i32.or (i32.or (i32.eq (local.get $type) (global.get $BIDI_CLASS_ES))
+            (i32.eq (local.get $type) (global.get $BIDI_CLASS_ET)))
+            (i32.eq (local.get $type) (global.get $BIDI_CLASS_CS)))
+        (then (local.set $type (global.get $BIDI_CLASS_ON))))
+      (if (i32.le_u (local.get $type) (global.get $BIDI_CLASS_R))
+        (then (local.set $strong (local.get $type))))
+      (if (i32.and (i32.eq (local.get $type) (global.get $BIDI_CLASS_EN))
+            (i32.eq (local.get $strong) (global.get $BIDI_CLASS_L)))
+        (then (local.set $type (global.get $BIDI_CLASS_L))))
+      (i32.store8 (i32.add (local.get $types) (local.get $position)) (local.get $type))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $w7)))
+    ;; N0: bracket pairs.
+    (call $bidiResolveBracketPairs (local.get $length) (local.get $embedding) (local.get $sos))
+    ;; N1: a run of neutrals between two strong directions that agree takes
+    ;; that direction (sos and eos at the ends). N2: any other neutral takes
+    ;; the embedding direction.
+    (local.set $index (i32.const 0))
+    (block $nDone (loop $n
+      (br_if $nDone (i32.ge_u (local.get $index) (local.get $length)))
+      (if (call $bidiNeutral (i32.load8_u (i32.add (local.get $types)
+            (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))))
+        (then
+          (local.set $runEnd (local.get $index))
+          (block $neutralDone (loop $neutral
+            (br_if $neutralDone (i32.ge_u (local.get $runEnd) (local.get $length)))
+            (br_if $neutralDone (i32.eqz (call $bidiNeutral (i32.load8_u (i32.add (local.get $types)
+              (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $runEnd) (i32.const 2)))))))))
+            (local.set $runEnd (i32.add (local.get $runEnd) (i32.const 1)))
+            (br $neutral)))
+          (local.set $leading (local.get $sos))
+          (if (i32.gt_u (local.get $index) (i32.const 0))
+            (then (local.set $leading (call $bidiNeutralContext (i32.load8_u (i32.add (local.get $types)
+              (i32.load (i32.add (local.get $sequence) (i32.shl (i32.sub (local.get $index) (i32.const 1)) (i32.const 2))))))))))
+          (local.set $trailing (local.get $eos))
+          (if (i32.lt_u (local.get $runEnd) (local.get $length))
+            (then (local.set $trailing (call $bidiNeutralContext (i32.load8_u (i32.add (local.get $types)
+              (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $runEnd) (i32.const 2))))))))))
+          (local.set $type (select (local.get $leading) (local.get $embedding)
+            (i32.eq (local.get $leading) (local.get $trailing))))
+          (block $setDone (loop $set
+            (br_if $setDone (i32.ge_u (local.get $index) (local.get $runEnd)))
+            (i32.store8 (i32.add (local.get $types)
+              (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+              (local.get $type))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $set))))
+        (else (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+      (br $n))))
+
+  ;; --- Shaping ---
+
+  ;; The level byte $shapeTextRun gives a text node shaped outside an IFC
+  ;; build: 1 with the paragraph direction bit when its first strong
+  ;; character is right to left (P2), else 0.
+  (func $bidiStandaloneLevel (param $source i32) (param $length i32) (result i32)
+    (local $end i32) (local $class i32)
+    (local.set $end (i32.add (local.get $source) (local.get $length)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $source) (local.get $end)))
+      (if (i32.ne (i32.and (i32.load8_u (local.get $source)) (i32.const 0xC0)) (i32.const 0x80))
+        (then
+          (local.set $class (call $bidiClass (call $bidiUtf8CodePoint (local.get $source))))
+          (if (i32.eq (local.get $class) (global.get $BIDI_CLASS_L)) (then (return (i32.const 0))))
+          (if (i32.or (i32.eq (local.get $class) (global.get $BIDI_CLASS_R)) (i32.eq (local.get $class) (global.get $BIDI_CLASS_AL)))
+            (then (return (i32.or (i32.const 1) (global.get $BIDI_LEVEL_PARAGRAPH_RTL)))))))
+      (local.set $source (i32.add (local.get $source) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 0))
+
+  ;; The level byte the current shaping mode asks for at source byte
+  ;; $offset of the text node $walkInlineSubtree shapes, below the node's
+  ;; $bidiTextLength.
+  (func $bidiShapeLevelAt (param $offset i32) (result i32)
+    (if (result i32) (i32.eq (global.get $bidiShapeMode) (global.get $BIDI_SHAPE_RESOLVED))
+      (then (i32.load8_u (i32.add (global.get $bidiShapeLevels) (local.get $offset))))
+      (else (i32.const 0))))
+
+  ;; Whether a text node's shaped glyphs carry the level bytes the current
+  ;; shaping mode asks for: each glyph the level byte of every byte of its
+  ;; cluster. A glyph span shaped outside an IFC build serves any other
+  ;; caller outside one.
+  (func $bidiShapeMatches (param $glyphOffset i32) (param $glyphCount i32) (param $textLength i32) (param $levelLength i32) (result i32)
+    (local $index i32) (local $glyph i32) (local $stored i32) (local $cluster i32) (local $next i32)
+    (if (i32.eq (global.get $bidiShapeMode) (global.get $BIDI_SHAPE_STANDALONE)) (then (return (i32.const 1))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $glyphCount)))
+      (local.set $glyph (i32.add (local.get $glyphOffset) (i32.mul (local.get $index) (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
+      (local.set $stored (i32.shr_u (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+        (global.get $SHAPED_GLYPH_LEVEL_SHIFT)))
+      (local.set $cluster (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))
+      (local.set $next (local.get $textLength))
+      (if (i32.lt_u (i32.add (local.get $index) (i32.const 1)) (local.get $glyphCount))
+        (then (local.set $next (i32.load (i32.add
+          (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE))
+          (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))))
+      (if (i32.lt_u (local.get $cluster) (local.get $levelLength))
+        (then
+          (if (i32.ne (call $bidiShapeLevelAt (local.get $cluster)) (local.get $stored)) (then (return (i32.const 0))))
+          (local.set $cluster (i32.add (local.get $cluster) (i32.const 1)))
+          (block $clusterDone (loop $bytes
+            (br_if $clusterDone (i32.ge_u (local.get $cluster) (local.get $next)))
+            (br_if $clusterDone (i32.ge_u (local.get $cluster) (local.get $levelLength)))
+            (if (i32.ne (call $bidiShapeLevelAt (local.get $cluster)) (local.get $stored)) (then (return (i32.const 0))))
+            (local.set $cluster (i32.add (local.get $cluster) (i32.const 1)))
+            (br $bytes)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (i32.const 1))
+
+  ;; --- Lines ---
+
+  (func $bidiItemPtr (param $mapBase i32) (param $virtualIndex i32) (result i32)
+    (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+      (i32.mul (call $vGlyphItemIndex (local.get $mapBase) (local.get $virtualIndex))
+        (global.get $INLINE_ITEM_ENTRY_SIZE))))
+
+  ;; The level byte of a virtual glyph.
+  (func $bidiGlyphLevelByte (param $mapBase i32) (param $virtualIndex i32) (result i32)
+    (local $itemPtr i32)
+    (local.set $itemPtr (call $bidiItemPtr (local.get $mapBase) (local.get $virtualIndex)))
+    (if (result i32)
+      (i32.ne (i32.load8_u (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_KIND)))
+        (global.get $INLINE_ITEM_KIND_TEXT))
+      (then (i32.load8_u (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_BIDI_LEVEL))))
+      (else (i32.shr_u
+        (i32.load16_u (i32.add (call $vGlyphPtr (local.get $mapBase) (local.get $virtualIndex))
+          (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+        (global.get $SHAPED_GLYPH_LEVEL_SHIFT)))))
+
+  (func $bidiGlyphLevel (param $mapBase i32) (param $virtualIndex i32) (result i32)
+    (i32.and (call $bidiGlyphLevelByte (local.get $mapBase) (local.get $virtualIndex))
+      (global.get $BIDI_LEVEL_MASK)))
+
+  ;; Whether any of an IFC's glyphs has a level byte other than 0.
+  (func $bidiContentHasLevels (param $mapBase i32) (param $glyphCount i32) (result i32)
+    (local $index i32)
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $glyphCount)))
+      (if (call $bidiGlyphLevelByte (local.get $mapBase) (local.get $index)) (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (i32.const 0))
+
+  ;; Whether the line of virtual glyphs [$lineStart, $lineEnd) runs right
+  ;; to left: for a unicode-bidi: plaintext root, the direction of its
+  ;; paragraph (bit 7 of its first glyph's level byte); else the root's.
+  (func $bidiLineRightToLeft (param $rootNodePtr i32) (param $mapBase i32) (param $lineStart i32) (param $lineEnd i32) (result i32)
+    (if (i32.and
+          (i32.eq
+            (i32.and (i32.load8_u (i32.add (local.get $rootNodePtr) (global.get $NODE_UNICODE_BIDI)))
+              (global.get $UNICODE_BIDI_KEYWORD_MASK))
+            (global.get $UNICODE_BIDI_PLAINTEXT))
+          (i32.lt_u (local.get $lineStart) (local.get $lineEnd)))
+      (then (return (i32.shr_u (call $bidiGlyphLevelByte (local.get $mapBase) (local.get $lineStart)) (i32.const 7)))))
+    (i32.load8_u (i32.add (local.get $rootNodePtr) (global.get $NODE_INLINE_DIRECTION_RTL))))
+
+  ;; The X offset of a line of $width within $available by the root's
+  ;; text-align, or by its text-align-last for a $last line
+  ;; ($inlineLineLast) when that is not auto. A unicode-bidi: plaintext
+  ;; root mirrors a side that came from start, end or justify on a line
+  ;; whose direction differs from its own. A line wider than $available
+  ;; aligns to its start edge. A justified line is as wide as $available
+  ;; ($layoutInlineItems), so it takes no offset.
+  (func $inlineLineAlignmentOffset (param $rootNodePtr i32) (param $rightToLeft i32) (param $last i32) (param $width f32) (param $available f32) (result f32)
+    (local $textAlign i32) (local $unicodeBidi i32) (local $logical i32) (local $justification i32)
+    (local.set $textAlign (i32.load8_u (i32.add (local.get $rootNodePtr) (global.get $NODE_TEXT_ALIGN))))
+    (local.set $unicodeBidi (i32.load8_u (i32.add (local.get $rootNodePtr) (global.get $NODE_UNICODE_BIDI))))
+    (local.set $logical (i32.ne (i32.and (local.get $unicodeBidi) (global.get $UNICODE_BIDI_TEXT_ALIGN_LOGICAL)) (i32.const 0)))
+    (local.set $justification (i32.load8_u (i32.add (local.get $rootNodePtr) (global.get $NODE_TEXT_JUSTIFICATION))))
+    (if (i32.and (local.get $last) (i32.ne (i32.and (local.get $justification) (global.get $TEXT_ALIGN_LAST_SET)) (i32.const 0)))
+      (then
+        (local.set $textAlign (i32.and (local.get $justification) (global.get $TEXT_ALIGN_LAST_SIDE_MASK)))
+        (local.set $logical (i32.ne (i32.and (local.get $justification) (global.get $TEXT_ALIGN_LAST_LOGICAL)) (i32.const 0)))))
+    (if (i32.and
+          (i32.and (local.get $logical)
+            (i32.eq (i32.and (local.get $unicodeBidi) (global.get $UNICODE_BIDI_KEYWORD_MASK)) (global.get $UNICODE_BIDI_PLAINTEXT)))
+          (i32.ne (local.get $rightToLeft)
+            (i32.load8_u (i32.add (local.get $rootNodePtr) (global.get $NODE_INLINE_DIRECTION_RTL)))))
+      (then
+        (if (i32.eq (local.get $textAlign) (global.get $TEXT_ALIGN_LEFT))
+          (then (local.set $textAlign (global.get $TEXT_ALIGN_RIGHT)))
+          (else
+            (if (i32.eq (local.get $textAlign) (global.get $TEXT_ALIGN_RIGHT))
+              (then (local.set $textAlign (global.get $TEXT_ALIGN_LEFT))))))))
+    (if (f32.gt (local.get $width) (local.get $available))
+      (then (return (select (f32.sub (local.get $available) (local.get $width)) (f32.const 0) (local.get $rightToLeft)))))
+    (if (i32.eq (local.get $textAlign) (global.get $TEXT_ALIGN_CENTER))
+      (then (return (call $centerOffsetPx (f32.sub (local.get $available) (local.get $width))))))
+    (if (i32.eq (local.get $textAlign) (global.get $TEXT_ALIGN_RIGHT))
+      (then (return (f32.sub (local.get $available) (local.get $width)))))
+    (f32.const 0))
+
+  ;; The UTF-8 source of a text glyph's cluster.
+  (func $bidiGlyphSourcePointer (param $mapBase i32) (param $virtualIndex i32) (result i32)
+    (i32.add
+      (i32.load (i32.add
+        (call $textRunPtrOf (i32.load (i32.add
+          (call $bidiItemPtr (local.get $mapBase) (local.get $virtualIndex))
+          (global.get $INLINE_ITEM_OFFSET_NODE_INDEX))))
+        (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET)))
+      (i32.load (i32.add
+        (call $vGlyphPtr (local.get $mapBase) (local.get $virtualIndex))
+        (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START)))))
+
+  ;; A glyph's Bidi_Class for L1: the class of its cluster's first code
+  ;; point; an atomic inline is ON and a forced break B.
+  (func $bidiGlyphClass (param $mapBase i32) (param $virtualIndex i32) (result i32)
+    (if (i32.ne (call $vGlyphItemKind (local.get $mapBase) (local.get $virtualIndex))
+          (global.get $INLINE_ITEM_KIND_TEXT))
+      (then (return (global.get $BIDI_CLASS_ON))))
+    (if (i32.and
+          (i32.load16_u (i32.add (call $vGlyphPtr (local.get $mapBase) (local.get $virtualIndex))
+            (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+          (global.get $SHAPED_GLYPH_FLAG_FORCED_BREAK))
+      (then (return (global.get $BIDI_CLASS_B))))
+    (call $bidiClass (call $bidiUtf8CodePoint
+      (call $bidiGlyphSourcePointer (local.get $mapBase) (local.get $virtualIndex)))))
+
+  ;; Whitespace for L1: WS, isolate formatting characters, and the
+  ;; characters X9 removed.
+  (func $bidiLineWhitespace (param $class i32) (result i32)
+    (i32.or (i32.eq (local.get $class) (global.get $BIDI_CLASS_WS))
+      (i32.or (call $bidiRemovedByX9 (local.get $class))
+        (i32.and (i32.ge_u (local.get $class) (global.get $BIDI_CLASS_LRI))
+          (i32.le_u (local.get $class) (global.get $BIDI_CLASS_PDI))))))
+
+  ;; The line scratch for an IFC of $glyphCount glyphs: a u32 sequence and
+  ;; a u8 line level per glyph.
+  (func $bidiLineScratchBytes (param $glyphCount i32) (result i32)
+    (i32.mul (local.get $glyphCount) (i32.const 5)))
+
+  ;; L1 and L2 for one line: writes the line's virtual glyphs
+  ;; [$lineStart, $lineEnd) into the line scratch in visual order, left to
+  ;; right, with their line levels. Glyphs from $trailingStart on hang
+  ;; (collapsible trailing spaces). $paragraphLevel is the line's paragraph
+  ;; level. Returns 0 when every line level is 0: the line keeps logical
+  ;; order.
+  (func $bidiReorderLine
+    (param $mapBase i32) (param $glyphCount i32) (param $lineStart i32) (param $lineEnd i32)
+    (param $trailingStart i32) (param $paragraphLevel i32) (param $scratch i32) (result i32)
+    (local $sequence i32) (local $lineLevels i32)
+    (local $length i32) (local $index i32) (local $back i32) (local $class i32) (local $level i32)
+    (local $highest i32) (local $lowestOdd i32) (local $runEnd i32) (local $left i32) (local $right i32)
+    (local $swap i32)
+    (local.set $sequence (local.get $scratch))
+    (local.set $lineLevels (i32.add (local.get $scratch) (i32.shl (local.get $glyphCount) (i32.const 2))))
+    (local.set $length (i32.sub (local.get $lineEnd) (local.get $lineStart)))
+    (block $copyDone (loop $copy
+      (br_if $copyDone (i32.ge_u (local.get $index) (local.get $length)))
+      (i32.store (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))
+        (i32.add (local.get $lineStart) (local.get $index)))
+      (i32.store8 (i32.add (local.get $lineLevels) (local.get $index))
+        (call $bidiGlyphLevel (local.get $mapBase) (i32.add (local.get $lineStart) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $copy)))
+    ;; L1: segment and paragraph separators, the whitespace before them,
+    ;; and the line's trailing whitespace (hanging spaces included) take the
+    ;; paragraph level.
+    (local.set $index (local.get $length))
+    (block $trailingDone (loop $trailing
+      (br_if $trailingDone (i32.eqz (local.get $index)))
+      (local.set $back (i32.add (local.get $lineStart) (i32.sub (local.get $index) (i32.const 1))))
+      (br_if $trailingDone (i32.eqz
+        (if (result i32) (i32.ge_u (local.get $back) (local.get $trailingStart))
+          (then (i32.const 1))
+          (else (call $bidiLineWhitespace (call $bidiGlyphClass (local.get $mapBase) (local.get $back)))))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (i32.store8 (i32.add (local.get $lineLevels) (local.get $index)) (local.get $paragraphLevel))
+      (br $trailing)))
+    (local.set $index (i32.const 0))
+    (block $separatorsDone (loop $separators
+      (br_if $separatorsDone (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $class (call $bidiGlyphClass (local.get $mapBase) (i32.add (local.get $lineStart) (local.get $index))))
+      (if (i32.or (i32.eq (local.get $class) (global.get $BIDI_CLASS_S)) (i32.eq (local.get $class) (global.get $BIDI_CLASS_B)))
+        (then
+          (i32.store8 (i32.add (local.get $lineLevels) (local.get $index)) (local.get $paragraphLevel))
+          (local.set $back (local.get $index))
+          (block $whitespaceDone (loop $whitespace
+            (br_if $whitespaceDone (i32.eqz (local.get $back)))
+            (br_if $whitespaceDone (i32.eqz (call $bidiLineWhitespace
+              (call $bidiGlyphClass (local.get $mapBase)
+                (i32.add (local.get $lineStart) (i32.sub (local.get $back) (i32.const 1)))))))
+            (local.set $back (i32.sub (local.get $back) (i32.const 1)))
+            (i32.store8 (i32.add (local.get $lineLevels) (local.get $back)) (local.get $paragraphLevel))
+            (br $whitespace)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $separators)))
+    ;; The lowest odd level is the line's lowest level rounded up to odd.
+    (local.set $lowestOdd (i32.const 255))
+    (local.set $index (i32.const 0))
+    (block $rangeDone (loop $range
+      (br_if $rangeDone (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $level (i32.load8_u (i32.add (local.get $lineLevels) (local.get $index))))
+      (if (i32.gt_u (local.get $level) (local.get $highest)) (then (local.set $highest (local.get $level))))
+      (if (i32.lt_u (local.get $level) (local.get $lowestOdd)) (then (local.set $lowestOdd (local.get $level))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $range)))
+    (if (i32.eqz (local.get $highest)) (then (return (i32.const 0))))
+    (local.set $lowestOdd (i32.or (local.get $lowestOdd) (i32.const 1)))
+    ;; L2: from the highest level down to the lowest odd level, reverse
+    ;; every run at that level or higher.
+    (local.set $level (local.get $highest))
+    (block $levelsDone (loop $levelLoop
+      (br_if $levelsDone (i32.lt_u (local.get $level) (local.get $lowestOdd)))
+      (local.set $index (i32.const 0))
+      (block $runsDone (loop $runs
+        (br_if $runsDone (i32.ge_u (local.get $index) (local.get $length)))
+        (if (i32.ge_u (i32.load8_u (i32.add (local.get $lineLevels) (local.get $index))) (local.get $level))
+          (then
+            (local.set $runEnd (local.get $index))
+            (block $runDone (loop $run
+              (br_if $runDone (i32.ge_u (local.get $runEnd) (local.get $length)))
+              (br_if $runDone (i32.lt_u (i32.load8_u (i32.add (local.get $lineLevels) (local.get $runEnd))) (local.get $level)))
+              (local.set $runEnd (i32.add (local.get $runEnd) (i32.const 1)))
+              (br $run)))
+            (local.set $left (local.get $index))
+            (local.set $right (i32.sub (local.get $runEnd) (i32.const 1)))
+            (block $reverseDone (loop $reverse
+              (br_if $reverseDone (i32.ge_s (local.get $left) (local.get $right)))
+              (local.set $swap (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $left) (i32.const 2)))))
+              (i32.store (i32.add (local.get $sequence) (i32.shl (local.get $left) (i32.const 2)))
+                (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $right) (i32.const 2)))))
+              (i32.store (i32.add (local.get $sequence) (i32.shl (local.get $right) (i32.const 2))) (local.get $swap))
+              (local.set $swap (i32.load8_u (i32.add (local.get $lineLevels) (local.get $left))))
+              (i32.store8 (i32.add (local.get $lineLevels) (local.get $left))
+                (i32.load8_u (i32.add (local.get $lineLevels) (local.get $right))))
+              (i32.store8 (i32.add (local.get $lineLevels) (local.get $right)) (local.get $swap))
+              (local.set $left (i32.add (local.get $left) (i32.const 1)))
+              (local.set $right (i32.sub (local.get $right) (i32.const 1)))
+              (br $reverse)))
+            (local.set $index (local.get $runEnd)))
+          (else (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+        (br $runs)))
+      (local.set $level (i32.sub (local.get $level) (i32.const 1)))
+      (br $levelLoop)))
+    (i32.const 1))
+
+  ;; The inline box edges on one side of an OPEN item's node: margin,
+  ;; border and padding, summed as $walkInlineSubtree sums them.
+  (func $bidiBoxLeftEdges (param $nodePtr i32) (result f32)
+    (f32.add
+      (f32.add
+        (call $edgeUsed (local.get $nodePtr) (global.get $NODE_MARGIN_LEFT) (global.get $inlineEdgeBasis))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT))))
+      (call $usedPadding (local.get $nodePtr) (global.get $NODE_PAD_LEFT) (global.get $inlineEdgeBasis))))
+  (func $bidiBoxRightEdges (param $nodePtr i32) (result f32)
+    (f32.add
+      (f32.add
+        (call $usedPadding (local.get $nodePtr) (global.get $NODE_PAD_RIGHT) (global.get $inlineEdgeBasis))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT))))
+      (call $edgeUsed (local.get $nodePtr) (global.get $NODE_MARGIN_RIGHT) (global.get $inlineEdgeBasis))))
+
+  ;; A visual-order fragment at an odd level shows its glyphs
+  ;; [GLYPH_START, GLYPH_START + GLYPH_COUNT) in descending order, left to
+  ;; right; any other fragment in ascending order.
+  (func $bidiFragmentDescending (param $fragment i32) (result i32)
+    (i32.and (i32.load8_u (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_BIDI_LEVEL)))
+      (i32.const 1)))
+
+  ;; The virtual glyph at a fragment's left end, and at its right end.
+  (func $bidiFragmentLeftGlyph (param $fragment i32) (result i32)
+    (i32.add
+      (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START)))
+      (select
+        (i32.sub (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))) (i32.const 1))
+        (i32.const 0)
+        (call $bidiFragmentDescending (local.get $fragment)))))
+  (func $bidiFragmentRightGlyph (param $fragment i32) (result i32)
+    (i32.add
+      (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START)))
+      (select
+        (i32.const 0)
+        (i32.sub (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))) (i32.const 1))
+        (call $bidiFragmentDescending (local.get $fragment)))))
+
+  ;; The virtual glyph $visualIndex glyphs from a fragment's left end.
+  (func $bidiFragmentGlyphAt (param $fragment i32) (param $visualIndex i32) (result i32)
+    (if (result i32) (call $bidiFragmentDescending (local.get $fragment))
+      (then (i32.sub
+        (i32.add
+          (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START)))
+          (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))))
+        (i32.add (local.get $visualIndex) (i32.const 1))))
+      (else (i32.add
+        (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START)))
+        (local.get $visualIndex)))))
+
+  ;; The first and last fragments, in visual order, among $fragmentCount
+  ;; fragments at $fragmentBase that hold virtual glyphs of
+  ;; [$glyphStart, $glyphEnd), hanging fragments aside; 0 and 0 when none does.
+  (func $bidiBoxFragmentExtent
+    (param $fragmentBase i32) (param $fragmentCount i32) (param $glyphStart i32) (param $glyphEnd i32)
+    (result i32 i32)
+    (local $index i32) (local $fragment i32) (local $start i32) (local $first i32) (local $last i32)
+    (block $done (loop $fragments
+      (br_if $done (i32.ge_u (local.get $index) (local.get $fragmentCount)))
+      (local.set $fragment (i32.add (local.get $fragmentBase)
+        (i32.mul (local.get $index) (global.get $LINE_FRAGMENT_ENTRY_SIZE))))
+      (local.set $start (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START))))
+      (if (i32.and
+            (i32.and (i32.lt_u (local.get $start) (local.get $glyphEnd))
+              (call $bidiFragmentPlaced (local.get $fragment)))
+            (i32.gt_u
+              (i32.add (local.get $start)
+                (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))))
+              (local.get $glyphStart)))
+        (then
+          (if (i32.eqz (local.get $first)) (then (local.set $first (local.get $fragment))))
+          (local.set $last (local.get $fragment))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fragments)))
+    (local.get $first) (local.get $last))
+
+  ;; Whether a fragment places an inline box: every fragment but one of
+  ;; hanging glyphs on a visual-order line.
+  (func $bidiFragmentPlaced (param $fragment i32) (result i32)
+    (i32.ne (i32.load8_u (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_VISUAL_ORDER)))
+      (global.get $LINE_FRAGMENT_VISUAL_ORDER_HANGING)))
+
+  ;; Whether an inline box shows its left (or right) edges on the line of
+  ;; virtual glyphs [$lineStart, $lineEnd): the start side shows on the line
+  ;; holding the box's first glyph and the end side on the line holding its
+  ;; last. The start side is the left for ltr and the right for rtl.
+  (func $bidiBoxShowsSide
+    (param $nodePtr i32) (param $glyphStart i32) (param $glyphEnd i32)
+    (param $lineStart i32) (param $lineEnd i32) (param $right i32) (result i32)
+    (if (result i32)
+      (i32.xor (local.get $right)
+        (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL))))
+      (then (i32.le_u (local.get $glyphEnd) (local.get $lineEnd)))
+      (else (i32.ge_u (local.get $glyphStart) (local.get $lineStart)))))
+
+  ;; A line's virtual glyph range [start, end) from its fragments, and
+  ;; whether $bidiLayoutLine laid it out in visual order.
+  (func $bidiLineGlyphRange (param $fragmentBase i32) (param $fragmentCount i32) (result i32 i32 i32)
+    (local $index i32) (local $fragment i32) (local $start i32) (local $end i32) (local $visualOrder i32)
+    (local $fragmentStart i32)
+    (local.set $start (i32.const -1))
+    (block $done (loop $fragments
+      (br_if $done (i32.ge_u (local.get $index) (local.get $fragmentCount)))
+      (local.set $fragment (i32.add (local.get $fragmentBase)
+        (i32.mul (local.get $index) (global.get $LINE_FRAGMENT_ENTRY_SIZE))))
+      (local.set $fragmentStart (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START))))
+      (if (i32.lt_u (local.get $fragmentStart) (local.get $start)) (then (local.set $start (local.get $fragmentStart))))
+      (local.set $fragmentStart (i32.add (local.get $fragmentStart)
+        (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT)))))
+      (if (i32.gt_u (local.get $fragmentStart) (local.get $end)) (then (local.set $end (local.get $fragmentStart))))
+      (local.set $visualOrder (i32.or (local.get $visualOrder)
+        (i32.load8_u (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_VISUAL_ORDER)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fragments)))
+    (local.get $start) (local.get $end) (local.get $visualOrder))
+
+  ;; Whether any inline box among an IFC's items has direction rtl. Such a
+  ;; box puts its start edges on its right side, which only the visual-order
+  ;; layout places, so every line of that IFC takes it.
+  (func $bidiHasRightToLeftBox (param $itemOffset i32) (param $itemCount i32) (result i32)
+    (local $index i32) (local $itemPtr i32)
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $index) (local.get $itemCount)))
+      (local.set $itemPtr (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul (i32.add (local.get $itemOffset) (local.get $index)) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+      (if (i32.and
+            (i32.eq (i32.load8_u (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_KIND)))
+              (global.get $INLINE_ITEM_KIND_OPEN))
+            (i32.load8_u (i32.add
+              (call $nodePtrOf (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX))))
+              (global.get $NODE_INLINE_DIRECTION_RTL))))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $items)))
+    (i32.const 0))
+
+  ;; On a visual-order line, the X (relative to the line) of an empty inline
+  ;; box at the logical boundary before virtual glyph $glyph, and the
+  ;; fragment holding the glyph that places it; 0 for that fragment when
+  ;; neither $glyph nor the glyph before it is on the line. The box sits on
+  ;; the logical-start side of $glyph (its left at an even level, its right
+  ;; at an odd one), or on the logical-end side of the glyph before it.
+  (func $bidiEmptyBoxPosition
+    (param $mapBase i32) (param $fragmentBase i32) (param $fragmentCount i32) (param $glyph i32)
+    (result f32 i32)
+    (local $pass i32) (local $target i32) (local $index i32) (local $fragment i32) (local $start i32)
+    (local $end i32) (local $cursor i32) (local $x f32) (local $odd i32)
+    (block $done (loop $passes
+      (br_if $done (i32.ge_u (local.get $pass) (i32.const 2)))
+      (local.set $target (i32.sub (local.get $glyph) (local.get $pass)))
+      (local.set $index (i32.const 0))
+      (block $fragmentsDone (loop $fragments
+        (br_if $fragmentsDone (i32.ge_u (local.get $index) (local.get $fragmentCount)))
+        (local.set $fragment (i32.add (local.get $fragmentBase)
+          (i32.mul (local.get $index) (global.get $LINE_FRAGMENT_ENTRY_SIZE))))
+        (local.set $start (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START))))
+        (local.set $end (i32.add (local.get $start)
+          (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT)))))
+        (if (i32.and (i32.le_u (local.get $start) (local.get $target))
+              (i32.lt_u (local.get $target) (local.get $end)))
+          (then
+            (local.set $odd (call $bidiFragmentDescending (local.get $fragment)))
+            ;; The glyphs left of $target: before it in an ascending
+            ;; fragment, after it in a descending one.
+            (local.set $x (f32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_X))))
+            (local.set $cursor (select (i32.add (local.get $target) (i32.const 1)) (local.get $start) (local.get $odd)))
+            (if (i32.eqz (local.get $odd)) (then (local.set $end (local.get $target))))
+            (block $advanceDone (loop $advance
+              (br_if $advanceDone (i32.ge_u (local.get $cursor) (local.get $end)))
+              (local.set $x (f32.add (local.get $x) (call $vGlyphAdvancePx (local.get $mapBase) (local.get $cursor))))
+              (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+              (br $advance)))
+            ;; The right side: the logical start of an odd-level glyph, or
+            ;; the logical end of an even-level one.
+            (if (i32.xor (local.get $odd) (local.get $pass))
+              (then (local.set $x (f32.add (local.get $x) (call $vGlyphAdvancePx (local.get $mapBase) (local.get $target))))))
+            (return (local.get $x) (local.get $fragment))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $fragments)))
+      (br_if $done (i32.eqz (local.get $glyph)))
+      (local.set $pass (i32.add (local.get $pass) (i32.const 1)))
+      (br $passes)))
+    (f32.const 0) (i32.const 0))
+
+  ;; On a visual-order line, the edges of the ancestors of OPEN item $itemIndex
+  ;; that sit outside its own: the left edges of ancestors whose leftmost
+  ;; fragment is $leftFragment and the right edges of ancestors whose
+  ;; rightmost fragment is $rightFragment, where they show on the line.
+  ;; $bidiLayoutLine placed exactly those on the same glyphs.
+  (func $bidiAncestorEdges
+    (param $itemIndex i32) (param $fragmentBase i32) (param $fragmentCount i32) (param $mapIndexBase i32)
+    (param $lineStart i32) (param $lineEnd i32) (param $leftFragment i32) (param $rightFragment i32)
+    (result f32 f32)
+    (local $ancestor i32) (local $itemPtr i32) (local $nodePtr i32) (local $boxStart i32) (local $boxEnd i32)
+    (local $first i32) (local $last i32) (local $leading f32) (local $trailing f32)
+    (local.set $ancestor (i32.load (i32.add
+      (i32.add (global.get $INLINE_ITEM_POOL_BASE) (i32.mul (local.get $itemIndex) (global.get $INLINE_ITEM_ENTRY_SIZE)))
+      (global.get $INLINE_ITEM_OFFSET_PARENT_INDEX))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eq (local.get $ancestor) (global.get $INLINE_ITEM_ROOT)))
+      (local.set $itemPtr (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul (local.get $ancestor) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+      (local.set $nodePtr (call $nodePtrOf
+        (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+      (local.set $boxStart (i32.sub
+        (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_GLYPH_OFFSET)))
+        (local.get $mapIndexBase)))
+      (local.set $boxEnd (i32.add (local.get $boxStart)
+        (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_GLYPH_COUNT)))))
+      (call $bidiBoxFragmentExtent (local.get $fragmentBase) (local.get $fragmentCount)
+        (local.get $boxStart) (local.get $boxEnd))
+      (local.set $last) (local.set $first)
+      (if (i32.and (i32.eq (local.get $first) (local.get $leftFragment))
+            (call $bidiBoxShowsSide (local.get $nodePtr) (local.get $boxStart) (local.get $boxEnd)
+              (local.get $lineStart) (local.get $lineEnd) (i32.const 0)))
+        (then (local.set $leading (f32.add (local.get $leading) (call $bidiBoxLeftEdges (local.get $nodePtr))))))
+      (if (i32.and (i32.eq (local.get $last) (local.get $rightFragment))
+            (call $bidiBoxShowsSide (local.get $nodePtr) (local.get $boxStart) (local.get $boxEnd)
+              (local.get $lineStart) (local.get $lineEnd) (i32.const 1)))
+        (then (local.set $trailing (f32.add (local.get $trailing) (call $bidiBoxRightEdges (local.get $nodePtr))))))
+      (local.set $ancestor (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_PARENT_INDEX))))
+      (br $ancestors)))
+    (local.get $leading) (local.get $trailing))
+
+  ;; Writes one visual-order line's fragments after $bidiReorderLine: one per
+  ;; run of visually adjacent glyphs of one item at one level whose virtual
+  ;; indices ascend left to right (at an even level) or descend (at an odd
+  ;; level), with hanging glyphs (from $trailingStart on) in fragments of
+  ;; their own. Rewrites the line's inline edge map entries by physical
+  ;; side: each inline box's left edges before its leftmost glyph and its
+  ;; right edges after its rightmost glyph, on the lines that show them.
+  ;; Each text fragment's width is its advances, hanging glyphs excluded,
+  ;; snapped up to a LayoutUnit. Returns the fragment count and the line
+  ;; width.
+  (func $bidiLayoutLine
+    (param $mapBase i32) (param $glyphCount i32) (param $lineStart i32) (param $lineEnd i32)
+    (param $trailingStart i32) (param $scratch i32)
+    (param $itemOffset i32) (param $itemCount i32) (param $mapIndexBase i32)
+    (result i32 f32)
+    (local $sequence i32) (local $lineLevels i32) (local $length i32) (local $index i32)
+    (local $virtualIndex i32) (local $previous i32) (local $level i32) (local $item i32)
+    (local $fragmentBase i32) (local $fragment i32) (local $fragmentCount i32)
+    (local $itemPtr i32) (local $nodePtr i32) (local $boxStart i32) (local $boxEnd i32)
+    (local $first i32) (local $last i32) (local $edgePtr i32) (local $glyphIndex i32) (local $glyphEnd i32)
+    (local $width f32) (local $textWidth f32) (local $lineWidth f32) (local $fragmentOrder i32)
+    (local $adjacent i32)
+    (local.set $sequence (local.get $scratch))
+    (local.set $lineLevels (i32.add (local.get $scratch) (i32.shl (local.get $glyphCount) (i32.const 2))))
+    (local.set $length (i32.sub (local.get $lineEnd) (local.get $lineStart)))
+    (local.set $fragmentBase (global.get $lineFragmentCursor))
+    (local.set $previous (i32.const -1))
+    (block $fragmentsDone (loop $fragments
+      (br_if $fragmentsDone (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $virtualIndex (i32.load (i32.add (local.get $sequence) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $level (i32.load8_u (i32.add (local.get $lineLevels) (local.get $index))))
+      (local.set $item (call $vGlyphItemIndex (local.get $mapBase) (local.get $virtualIndex)))
+      ;; A fragment is either wholly hanging glyphs or holds none.
+      (local.set $fragmentOrder (select (global.get $LINE_FRAGMENT_VISUAL_ORDER_HANGING) (i32.const 1)
+        (i32.ge_u (local.get $virtualIndex) (local.get $trailingStart))))
+      (local.set $adjacent (select
+        (i32.eq (i32.add (local.get $virtualIndex) (i32.const 1)) (local.get $previous))
+        (i32.eq (local.get $virtualIndex) (i32.add (local.get $previous) (i32.const 1)))
+        (i32.and (local.get $level) (i32.const 1))))
+      (if (i32.and
+            (i32.and (i32.ne (local.get $fragmentCount) (i32.const 0)) (local.get $adjacent))
+            (i32.and
+              (i32.and
+                (i32.eq (local.get $item)
+                  (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_ITEM_INDEX))))
+                (i32.eq (local.get $fragmentOrder)
+                  (i32.load8_u (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_VISUAL_ORDER)))))
+              (i32.eq (local.get $level)
+                (i32.load8_u (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_BIDI_LEVEL))))))
+        (then
+          (i32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))
+            (i32.add (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT)))
+              (i32.const 1)))
+          ;; A descending fragment starts at its lowest virtual index.
+          (if (i32.and (local.get $level) (i32.const 1))
+            (then (i32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START))
+              (local.get $virtualIndex)))))
+        (else
+          (local.set $fragment (global.get $lineFragmentCursor))
+          ;; D1: loud pool-exhaustion guard (pre-write).
+          (if (i32.gt_u (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_ENTRY_SIZE))
+                (i32.add (global.get $LINE_FRAGMENT_POOL_BASE) (global.get $LINE_FRAGMENT_POOL_SIZE)))
+            (then (unreachable)))
+          (i32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_ITEM_INDEX)) (local.get $item))
+          (i32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT)) (i32.const 1))
+          (i32.store8 (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_BIDI_LEVEL)) (local.get $level))
+          (i32.store8 (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_VISUAL_ORDER)) (local.get $fragmentOrder))
+          (i32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START)) (local.get $virtualIndex))
+          (f32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_X)) (f32.const 0))
+          (f32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_WIDTH)) (f32.const 0))
+          (f32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_BLOCK_OFFSET)) (f32.const 0))
+          (global.set $lineFragmentCursor (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_ENTRY_SIZE)))
+          (local.set $fragmentCount (i32.add (local.get $fragmentCount) (i32.const 1)))))
+      (local.set $previous (local.get $virtualIndex))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fragments)))
+    ;; Edges by physical side.
+    (local.set $index (local.get $lineStart))
+    (block $clearDone (loop $clear
+      (br_if $clearDone (i32.ge_u (local.get $index) (local.get $lineEnd)))
+      (local.set $edgePtr (call $vGlyphEdgePtr (local.get $mapBase) (local.get $index)))
+      (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE)) (f32.const 0))
+      (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_AFTER)) (f32.const 0))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $clear)))
+    (local.set $index (i32.const 0))
+    (block $boxesDone (loop $boxes
+      (br_if $boxesDone (i32.ge_u (local.get $index) (local.get $itemCount)))
+      (local.set $itemPtr (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul (i32.add (local.get $itemOffset) (local.get $index)) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_KIND)))
+            (global.get $INLINE_ITEM_KIND_OPEN))
+        (then
+          (local.set $boxStart (i32.sub
+            (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_GLYPH_OFFSET)))
+            (local.get $mapIndexBase)))
+          (local.set $boxEnd (i32.add (local.get $boxStart)
+            (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_GLYPH_COUNT)))))
+          (call $bidiBoxFragmentExtent (local.get $fragmentBase) (local.get $fragmentCount)
+            (local.get $boxStart) (local.get $boxEnd))
+          (local.set $last) (local.set $first)
+          (if (local.get $first)
+            (then
+              (local.set $nodePtr (call $nodePtrOf
+                (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+              (if (call $bidiBoxShowsSide (local.get $nodePtr) (local.get $boxStart) (local.get $boxEnd)
+                    (local.get $lineStart) (local.get $lineEnd) (i32.const 0))
+                (then
+                  (local.set $edgePtr (call $vGlyphEdgePtr (local.get $mapBase)
+                    (call $bidiFragmentLeftGlyph (local.get $first))))
+                  (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE))
+                    (f32.add
+                      (f32.load (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE)))
+                      (call $bidiBoxLeftEdges (local.get $nodePtr))))))
+              (if (call $bidiBoxShowsSide (local.get $nodePtr) (local.get $boxStart) (local.get $boxEnd)
+                    (local.get $lineStart) (local.get $lineEnd) (i32.const 1))
+                (then
+                  (local.set $edgePtr (call $vGlyphEdgePtr (local.get $mapBase)
+                    (call $bidiFragmentRightGlyph (local.get $last))))
+                  (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_AFTER))
+                    (f32.add
+                      (f32.load (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_AFTER)))
+                      (call $bidiBoxRightEdges (local.get $nodePtr))))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $boxes)))
+    ;; Widths.
+    (local.set $index (i32.const 0))
+    (block $widthsDone (loop $widths
+      (br_if $widthsDone (i32.ge_u (local.get $index) (local.get $fragmentCount)))
+      (local.set $fragment (i32.add (local.get $fragmentBase)
+        (i32.mul (local.get $index) (global.get $LINE_FRAGMENT_ENTRY_SIZE))))
+      (local.set $glyphIndex (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START))))
+      (local.set $glyphEnd (i32.add (local.get $glyphIndex)
+        (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT)))))
+      (local.set $width (f32.const 0))
+      (local.set $textWidth (f32.const 0))
+      (block $glyphsDone (loop $glyphs
+        (br_if $glyphsDone (i32.ge_u (local.get $glyphIndex) (local.get $glyphEnd)))
+        ;; Hanging glyphs (collapsible trailing spaces) take no width: they
+        ;; neither align the line nor extend an inline box.
+        (if (i32.lt_u (local.get $glyphIndex) (local.get $trailingStart))
+          (then
+            (local.set $width (f32.add (local.get $width)
+              (call $vGlyphAdvancePx (local.get $mapBase) (local.get $glyphIndex))))
+            (if (i32.eq (call $vGlyphItemKind (local.get $mapBase) (local.get $glyphIndex)) (global.get $INLINE_ITEM_KIND_TEXT))
+              (then (local.set $textWidth (f32.add (local.get $textWidth)
+                (call $vGlyphTextAdvancePx (local.get $mapBase) (local.get $glyphIndex))))))))
+        (local.set $glyphIndex (i32.add (local.get $glyphIndex) (i32.const 1)))
+        (br $glyphs)))
+      ;; One ShapeResult's snapped width per text fragment, never negative.
+      (local.set $width (f32.add (local.get $width)
+        (f32.sub
+          (f32.div
+            (f32.ceil (f32.mul (f32.max (local.get $textWidth) (f32.const 0)) (f32.convert_i32_s (global.get $LAYOUT_UNIT))))
+            (f32.convert_i32_s (global.get $LAYOUT_UNIT)))
+          (local.get $textWidth))))
+      (f32.store (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_WIDTH)) (local.get $width))
+      (local.set $lineWidth (f32.add (local.get $lineWidth) (local.get $width)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $widths)))
+    (local.get $fragmentCount) (local.get $lineWidth))

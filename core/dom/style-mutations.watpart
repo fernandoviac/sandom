@@ -1,0 +1,333 @@
+  ;; Kind 11 retains an inline mutation across synchronous host font discovery.
+  ;; Header 40 bytes; payload: element@40, catalog@48, source@56/60,
+  ;; declarations@64, cursor@68, IDL name@72/76, canonical value@80/84,
+  ;; family list@88, family cursor@92, mode@96, state@100, result@104,
+  ;; owned single name@120, catalog ptr@124 (108-119 unused).
+  ;; Modes: 0 IDL, 1 setProperty, 2 cssText, 3 attribute replay.
+  ;; State: 0 prepare, 1 family discovery, 2 complete.
+  (func $styleMutationClearCurrent (param $op i32)
+    (local $family i32) (local $next i32)
+    (call $free (i32.load offset=72 (local.get $op)))
+    (call $free (i32.load offset=80 (local.get $op)))
+    (i32.store offset=72 (local.get $op) (i32.const 0))
+    (i32.store offset=80 (local.get $op) (i32.const 0))
+    (local.set $family (i32.load offset=88 (local.get $op)))
+    (block $done (loop $families
+      (br_if $done (i32.eqz (local.get $family)))
+      (local.set $next (i32.load (local.get $family)))
+      (call $free (i32.load offset=4 (local.get $family)))
+      (call $free (local.get $family))
+      (local.set $family (local.get $next)) (br $families)))
+    (i32.store offset=88 (local.get $op) (i32.const 0))
+    (i32.store offset=92 (local.get $op) (i32.const 0)))
+
+  (func $styleMutationAdvance (param $op i32)
+    (i32.store offset=68 (local.get $op) (i32.load (i32.load offset=68 (local.get $op))))
+    (call $styleMutationClearCurrent (local.get $op))
+    (i32.store offset=100 (local.get $op) (i32.const 0)))
+
+  ;; A rejected value leaves the block unchanged and raises no exception
+  ;; (CSSOM, setProperty: "If component value list is null, then
+  ;; return"); style.diagnostics records it. A parsed block (modes 2 and
+  ;; 3) goes on with its next declaration; a setter (modes 0 and 1)
+  ;; completes without a change.
+  (func $styleMutationReject (param $op i32) (param $message i32) (param $length i32)
+    (local $node i32) (local $declaration i32)
+    (local.set $node (call $requireStyleElement (i64.load offset=40 (local.get $op))))
+    (if (i32.eqz (local.get $node)) (then (return)))
+    (local.set $declaration (i32.load offset=68 (local.get $op)))
+    ;; A setter keeps one diagnostic for each property: the last rejected
+    ;; value.
+    (if (i32.lt_u (i32.load offset=96 (local.get $op)) (i32.const 2))
+      (then (call $styleDiagnosticsForget (local.get $node)
+        (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration)))))
+    (call $styleDiagnostic (local.get $node) (i32.const 1)
+      (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))
+      (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)))
+    (if (call $cascadePropertySupported (i32.load offset=72 (local.get $op)) (i32.load offset=76 (local.get $op)))
+      (then (call $styleDiagnosticFailure (local.get $node) (local.get $message) (local.get $length))))
+    (if (i32.ge_u (i32.load offset=96 (local.get $op)) (i32.const 2))
+      (then (call $styleMutationAdvance (local.get $op)))
+      (else
+        (call $styleMutationClearCurrent (local.get $op))
+        (i32.store offset=100 (local.get $op) (i32.const 2)))))
+
+  ;; The results of an inline mutation (style_mutation_result): 0 no
+  ;; change, a declaration set, a declaration removed, or an empty value
+  ;; that removed nothing.
+  (global $STYLE_RESULT_CHANGED i32 (i32.const 1))
+  (global $STYLE_RESULT_REMOVED i32 (i32.const 2))
+  (global $STYLE_RESULT_NOTHING_REMOVED i32 (i32.const 3))
+  (func $styleMutationCommit (param $op i32) (param $node i32)
+    (local $declaration i32) (local $removed i32)
+    (local.set $declaration (i32.load offset=68 (local.get $op)))
+    (if (i32.and
+        (i32.lt_u (i32.load offset=96 (local.get $op)) (i32.const 2))
+        (i32.and (i32.eqz (i32.load offset=16 (local.get $declaration)))
+          (i32.eqz (call $specifiedCustom (i32.load offset=72 (local.get $op)) (i32.load offset=76 (local.get $op))))))
+      (then
+        (local.set $removed (call $styleDeclare (i64.load offset=40 (local.get $op)) (local.get $node)
+          (i32.load offset=72 (local.get $op)) (i32.load offset=76 (local.get $op))
+          (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 0)))
+        (i32.store offset=104 (local.get $op)
+          (select (global.get $STYLE_RESULT_REMOVED) (global.get $STYLE_RESULT_NOTHING_REMOVED) (local.get $removed))))
+      (else
+        ;; A parsed block (cssText and the style attribute, modes 2 and 3)
+        ;; puts the last declaration of a property after the others.
+        (if (call $styleDeclare (i64.load offset=40 (local.get $op)) (local.get $node)
+          (i32.load offset=72 (local.get $op)) (i32.load offset=76 (local.get $op))
+          (i32.load offset=80 (local.get $op)) (i32.load offset=84 (local.get $op))
+          (i32.load offset=24 (local.get $declaration)) (i32.const 0)
+          (i32.ge_u (i32.load offset=96 (local.get $op)) (i32.const 2)))
+          (then (i32.store offset=104 (local.get $op) (global.get $STYLE_RESULT_CHANGED))))))
+    (call $styleMutationAdvance (local.get $op)))
+
+  ;; Begins the inline mutation of style_set, style_replace,
+  ;; SET_STYLE_PROPERTY and SET_STYLE_TEXT; the caller starts the record
+  ;; batch. $styleMutationStep drives it.
+  (func $styleMutationCreate
+    (param $element i64) (param $name i32) (param $nameLength i32)
+    (param $value i32) (param $valueLength i32) (param $priority i32) (param $priorityLength i32)
+    (param $mode i32) (param $catalog i64) (result i64)
+    (local $node i32) (local $handle i64) (local $op i32) (local $declaration i32)
+    (local $catalogPointer i32)
+    (local.set $node (call $requireStyleElement (local.get $element)))
+    ;; The value before: the declaration a property mode sets, else the
+    ;; inline text (document-log.watpart).
+    (if (call $logWantsBefore)
+      (then (if (call $logNodeRecord (local.get $element))
+        (then
+          (if (local.get $nameLength)
+            (then (call $logBeforeOutput (call $specifiedInlineRead (call $logNodeRecord (local.get $element))
+              (call $cascadeIdlName (local.get $name) (i32.const 0) (local.get $nameLength)) (global.get $cascadeIdlLength))))
+            (else (call $logBeforeAttribute (local.get $element) (i32.const 0) (i32.const 0) (i32.const 0x03607730) (i32.const 5) (i32.const 0))))))))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (if (i32.or (i32.eqz (call $validByteRange (local.get $name) (local.get $nameLength)))
+        (i32.or (i32.eqz (call $validByteRange (local.get $value) (local.get $valueLength)))
+          (i32.eqz (call $validByteRange (local.get $priority) (local.get $priorityLength)))))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $valueLength) (i32.const 0))
+        (return (i64.const 0))))
+    (local.set $catalogPointer (call $fontRequireCatalog (local.get $catalog)))
+    (if (i32.eqz (local.get $catalogPointer)) (then (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (i32.const 11) (call $handleForIndex (i32.load offset=12 (local.get $node))) (i32.const 88)))
+    (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
+    (local.set $op (call $continuationRequire (local.get $handle) (i32.const 11)))
+    (i32.store offset=8 (local.get $catalogPointer) (i32.add (i32.load offset=8 (local.get $catalogPointer)) (i32.const 1)))
+    (i32.store offset=124 (local.get $op) (local.get $catalogPointer))
+    (i64.store offset=40 (local.get $op) (local.get $element))
+    (i64.store offset=48 (local.get $op) (local.get $catalog))
+    (i32.store offset=96 (local.get $op) (local.get $mode))
+    (i32.store offset=56 (local.get $op) (call $copyString (local.get $value) (local.get $valueLength) (i32.const 0)))
+    (i32.store offset=60 (local.get $op) (local.get $valueLength))
+    (if (i32.ge_u (local.get $mode) (i32.const 2))
+      (then
+        (global.set $cssInvalidDeclarationCount (i32.const 0))
+        (call $cssParseDeclarations (i32.load offset=56 (local.get $op)) (i32.const 0) (local.get $valueLength))
+        (drop) (local.set $declaration)
+        (i32.store offset=64 (local.get $op) (local.get $declaration))
+        (i32.store offset=68 (local.get $op) (local.get $declaration))
+        ;; A property name is ASCII case-insensitive (CSSOM §6.7.1): each
+        ;; name of the op's own copy of the text goes to lowercase.
+        (block $named (loop $names
+          (br_if $named (i32.eqz (local.get $declaration)))
+          (memory.copy (i32.load offset=4 (local.get $declaration))
+            (call $cssPropertyNameLower (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration)))
+            (i32.load offset=8 (local.get $declaration)))
+          (local.set $declaration (i32.load (local.get $declaration)))
+          (br $names)))
+        (call $styleDiagnosticsClear (local.get $node))
+        (block $cleared (loop $existing
+          (local.set $declaration (i32.load offset=120 (local.get $node)))
+          (br_if $cleared (i32.eqz (local.get $declaration)))
+          (drop (call $removeStyleInternal (local.get $element) (local.get $node) (local.get $declaration)))
+          (br $existing)))
+        (if (global.get $cssInvalidDeclarationCount)
+          (then (call $styleDiagnostic (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))
+        (i32.store offset=104 (local.get $op) (global.get $STYLE_RESULT_CHANGED)))
+      (else
+        ;; A length, not a bit pattern: an even-length priority string
+        ;; ("fast", say) passed this validity check unexamined.
+        (if (i32.and (i32.ne (local.get $priorityLength) (i32.const 0))
+            (i32.eqz (call $htmlEqualInsensitive (local.get $priority) (local.get $priorityLength) (i32.const 0x03600a61) (i32.const 9))))
+          (then (i32.store offset=100 (local.get $op) (i32.const 2)) (return (local.get $handle))))
+        ;; One name for every route: a CSS name (font-family) and its IDL
+        ;; name (fontFamily) both become the IDL name before the support
+        ;; check, so the declaration and its family discovery key on it.
+        (local.set $name (call $cascadeIdlName (local.get $name) (i32.const 0) (local.get $nameLength)))
+        (local.set $nameLength (global.get $cascadeIdlLength))
+        (if (i32.and (local.get $mode) (i32.eqz (call $cascadePropertySupported (local.get $name) (local.get $nameLength))))
+          (then (i32.store offset=100 (local.get $op) (i32.const 2)) (return (local.get $handle))))
+        (local.set $declaration (call $cssAllocateDeclaration))
+        (i32.store offset=120 (local.get $op) (call $copyString (local.get $name) (local.get $nameLength) (i32.const 0)))
+        (i32.store offset=4 (local.get $declaration) (i32.load offset=120 (local.get $op)))
+        (i32.store offset=8 (local.get $declaration) (local.get $nameLength))
+        (i32.store offset=12 (local.get $declaration) (i32.load offset=56 (local.get $op)))
+        (i32.store offset=16 (local.get $declaration) (local.get $valueLength))
+        (i32.store offset=24 (local.get $declaration) (i32.ne (local.get $priorityLength) (i32.const 0)))
+        (i32.store offset=64 (local.get $op) (local.get $declaration))
+        (i32.store offset=68 (local.get $op) (local.get $declaration))))
+    (local.get $handle))
+
+  ;; The changes of a style mutation belong to the operation that
+  ;; style_set or style_replace logged (document-log.watpart).
+  (func (export "style_mutation_next") (param $handle i64) (result i32)
+    (local $result i32)
+    (call $beginOperation)
+    (call $logSuppressEnter)
+    (local.set $result (call $styleMutationStep (local.get $handle)))
+    (call $logSuppressLeave)
+    (local.get $result))
+
+  ;; One step of style_mutation_next and of a batch style operation:
+  ;; 0 completed, 1 a retained family request, -1 a fault.
+  (func $styleMutationStep (param $handle i64) (result i32)
+    (local $op i32) (local $node i32) (local $declaration i32) (local $name i32) (local $nameLength i32)
+    (local $message i32) (local $messageLength i32)
+    (local.set $op (call $continuationRequire (local.get $handle) (i32.const 11)))
+    (if (i32.eqz (local.get $op)) (then (return (i32.const -1))))
+    (local.set $node (call $requireStyleElement (i64.load offset=40 (local.get $op))))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const -1))))
+    ;; The declarations parse in the element's document's mode.
+    (global.set $cssQuirks (call $cssNodeQuirks (local.get $node)))
+    (loop $declarations
+      (if (i32.eq (i32.load offset=100 (local.get $op)) (i32.const 2)) (then (return (i32.const 0))))
+      (if (i64.ne (i64.load offset=24 (local.get $op)) (i64.const 0))
+        (then (call $continuationError) (return (i32.const -1))))
+      (local.set $declaration (i32.load offset=68 (local.get $op)))
+      (if (i32.eqz (local.get $declaration))
+        (then
+          (if (i32.and (i32.ne (i32.load offset=96 (local.get $op)) (i32.const 3))
+              (i32.or (i32.eq (i32.load offset=104 (local.get $op)) (global.get $STYLE_RESULT_CHANGED))
+                (i32.eq (i32.load offset=104 (local.get $op)) (global.get $STYLE_RESULT_REMOVED))))
+            (then (call $styleSyncAttribute (i64.load offset=40 (local.get $op)) (local.get $node))))
+          (i32.store offset=100 (local.get $op) (i32.const 2)) (return (i32.const 0))))
+      (if (i32.eqz (i32.load offset=100 (local.get $op)))
+        (then
+          (local.set $name (call $cascadeIdlName (i32.load offset=4 (local.get $declaration)) (i32.const 0) (i32.load offset=8 (local.get $declaration))))
+          (local.set $nameLength (global.get $cascadeIdlLength))
+          (i32.store offset=72 (local.get $op) (call $copyString (local.get $name) (local.get $nameLength) (i32.const 0)))
+          (i32.store offset=76 (local.get $op) (local.get $nameLength))
+          (if (i32.and (i32.lt_u (i32.load offset=96 (local.get $op)) (i32.const 2))
+              (i32.and (i32.eqz (i32.load offset=16 (local.get $declaration))) (i32.eqz (call $specifiedCustom (local.get $name) (local.get $nameLength)))))
+            (then (call $styleMutationCommit (local.get $op) (local.get $node)) (br $declarations)))
+          (if (i32.eqz (call $specifiedValue (local.get $name) (local.get $nameLength)
+              (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)) (i32.const 2)))
+            (then
+              ;; The message of the value's own grammar error, else the
+              ;; generic one.
+              (if (global.get $errorKind)
+                (then (local.set $message (global.get $errorPointer)) (local.set $messageLength (global.get $errorLength)))
+                (else
+                  (call $specifiedError (local.get $name) (local.get $nameLength) (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration))
+                    (i32.eqz (call $cascadePropertySupported (local.get $name) (local.get $nameLength))))
+                  (local.set $message (global.get $outputPointer)) (local.set $messageLength (global.get $outputLength))))
+              (global.set $errorKind (i32.const 0))
+              (call $styleMutationReject (local.get $op) (local.get $message) (local.get $messageLength))
+              (br $declarations)))
+          (i32.store offset=80 (local.get $op) (call $copyString (global.get $specifiedPointer) (global.get $specifiedLength) (i32.const 0)))
+          (i32.store offset=84 (local.get $op) (global.get $specifiedLength))
+          (global.set $specifiedFamilyHead (i32.const 0)) (global.set $specifiedFamilyTail (i32.const 0))
+          (call $specifiedFamilyCollect (i32.load offset=72 (local.get $op)) (i32.load offset=76 (local.get $op))
+            (i32.load offset=80 (local.get $op)) (i32.load offset=84 (local.get $op)))
+          (i32.store offset=88 (local.get $op) (global.get $specifiedFamilyHead))
+          (global.set $specifiedFamilyHead (i32.const 0)) (global.set $specifiedFamilyTail (i32.const 0))
+          (i32.store offset=92 (local.get $op) (i32.load offset=88 (local.get $op)))
+          (i32.store offset=100 (local.get $op) (i32.const 1))))
+      (if (i32.load offset=92 (local.get $op))
+        (then (drop (call $continuationClaim (local.get $op))) (return (i32.const 1))))
+      (call $styleMutationCommit (local.get $op) (local.get $node)) (br $declarations))
+    (i32.const 0))
+
+  (func (export "style_mutation_family") (param $handle i64) (result i32)
+    (local $op i32) (local $family i32)
+    (call $beginOperation)
+    (local.set $op (call $continuationRequire (local.get $handle) (i32.const 11)))
+    (if (i32.eqz (local.get $op)) (then (return (i32.const 0))))
+    (if (i64.eqz (i64.load offset=24 (local.get $op))) (then (call $continuationError) (return (i32.const 0))))
+    (local.set $family (i32.load offset=92 (local.get $op)))
+    (if (i32.eqz (local.get $family)) (then (call $continuationError) (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=4 (local.get $family)) (i32.load offset=8 (local.get $family))) (i32.const 1))
+
+  (func (export "style_mutation_token") (param $handle i64) (result i64)
+    (local $op i32)
+    (call $beginOperation)
+    (local.set $op (call $continuationRequire (local.get $handle) (i32.const 11)))
+    (if (i32.eqz (local.get $op)) (then (return (i64.const 0))))
+    (if (i64.eqz (i64.load offset=24 (local.get $op))) (then (call $continuationError) (return (i64.const 0))))
+    (i64.load offset=24 (local.get $op)))
+
+  ;; The outcome of a family discovery that the host reports to
+  ;; style_mutation_resume.
+  (global $STYLE_FAMILY_AVAILABLE i32 (i32.const 0))
+  (global $STYLE_FAMILY_REJECTED i32 (i32.const 1))
+  (global $STYLE_FAMILY_FAULT i32 (i32.const 2))
+  ;; The result of style_mutation_resume: the mutation goes on, or it is
+  ;; complete and the host throws the discovery's failure again.
+  (global $STYLE_MUTATION_CONTINUE i32 (i32.const 1))
+  (global $STYLE_MUTATION_RETHROW i32 (i32.const 2))
+
+  ;; A fault ends the mutation. A rejected family rejects the value; a
+  ;; parsed block (modes 2 and 3) records the message and goes on, and a
+  ;; setter (modes 0 and 1) completes and throws the failure.
+  (func (export "style_mutation_resume") (param $handle i64) (param $token i64)
+    (param $outcome i32) (param $message i32) (param $messageLength i32) (result i32)
+    (local $result i32)
+    (call $beginOperation)
+    (call $logSuppressEnter)
+    (local.set $result (call $styleMutationResumeSteps (local.get $handle) (local.get $token)
+      (local.get $outcome) (local.get $message) (local.get $messageLength)))
+    (call $logSuppressLeave)
+    (local.get $result))
+  (func $styleMutationResumeSteps (param $handle i64) (param $token i64)
+    (param $outcome i32) (param $message i32) (param $messageLength i32) (result i32)
+    (local $op i32) (local $parsed i32)
+    (local.set $op (call $continuationRequire (local.get $handle) (i32.const 11)))
+    (if (i32.eqz (local.get $op)) (then (return (i32.const 0))))
+    (if (i32.or (i32.gt_u (local.get $outcome) (global.get $STYLE_FAMILY_FAULT))
+        (i32.eqz (call $validByteRange (local.get $message) (local.get $messageLength))))
+      (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $op) (local.get $token))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireStyleElement (i64.load offset=40 (local.get $op)))) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $outcome) (global.get $STYLE_FAMILY_FAULT))
+      (then (i32.store offset=100 (local.get $op) (i32.const 2)) (return (global.get $STYLE_MUTATION_RETHROW))))
+    (if (i32.eq (local.get $outcome) (global.get $STYLE_FAMILY_AVAILABLE))
+      (then
+        (i32.store offset=92 (local.get $op) (i32.load (i32.load offset=92 (local.get $op))))
+        (return (global.get $STYLE_MUTATION_CONTINUE))))
+    (local.set $parsed (i32.ge_u (i32.load offset=96 (local.get $op)) (i32.const 2)))
+    (call $styleMutationReject (local.get $op) (local.get $message)
+      (select (local.get $messageLength) (i32.const 0) (local.get $parsed)))
+    (select (global.get $STYLE_MUTATION_CONTINUE) (global.get $STYLE_MUTATION_RETHROW) (local.get $parsed)))
+
+  (func (export "style_mutation_result") (param $handle i64) (result i32)
+    (local $op i32)
+    (call $beginOperation)
+    (local.set $op (call $continuationRequire (local.get $handle) (i32.const 11)))
+    (if (i32.eqz (local.get $op)) (then (return (i32.const 0))))
+    (i32.load offset=104 (local.get $op)))
+
+  (func (export "style_mutation_dispose") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (call $styleMutationRelease (local.get $handle)))
+
+  ;; Frees an inline mutation (style_mutation_dispose and batch style
+  ;; operations).
+  (func $styleMutationRelease (param $handle i64) (result i32)
+    (local $op i32) (local $declaration i32) (local $next i32) (local $value i32) (local $source i32) (local $length i32)
+    (local.set $op (call $continuationRequire (local.get $handle) (i32.const 11)))
+    (if (i32.eqz (local.get $op)) (then (return (i32.const 0))))
+    (call $styleMutationClearCurrent (local.get $op))
+    (local.set $source (i32.load offset=56 (local.get $op))) (local.set $length (i32.load offset=60 (local.get $op)))
+    (local.set $declaration (i32.load offset=64 (local.get $op)))
+    (block $done (loop $declarations
+      (br_if $done (i32.eqz (local.get $declaration)))
+      (local.set $next (i32.load (local.get $declaration)))
+      (local.set $value (i32.load offset=12 (local.get $declaration)))
+      (if (i32.and (local.get $value) (i32.or (i32.lt_u (local.get $value) (local.get $source)) (i32.ge_u (local.get $value) (i32.add (local.get $source) (local.get $length)))))
+        (then (call $free (local.get $value))))
+      (call $free (local.get $declaration)) (local.set $declaration (local.get $next)) (br $declarations)))
+    (call $free (local.get $source))
+    (call $free (i32.load offset=120 (local.get $op)))
+    (call $fontCatalogRelease (i32.load offset=124 (local.get $op)))
+    (call $continuationRelease (local.get $op)) (i32.const 1))

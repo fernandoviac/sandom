@@ -1,0 +1,1763 @@
+  ;; ==========================================================================
+  ;; The color input's picker (design/interaction.md, "Colour input"; the
+  ;; operator chose candidate C of examples/color-picker-review):
+  ;; a popup under the colour well that the user agent draws in the page, as
+  ;; the suggestion popup is (datalist-popup.watpart). Its element is a
+  ;; div[role=dialog] in the well's user-agent root, in the top layer while
+  ;; it shows; the core keeps the picker's state and builds its parts.
+  ;;
+  ;; The parts: an OKLCH plane of lightness upward and chroma to the right,
+  ;; to 0.4, at the picker's hue, with a thumb at the picked colour; over
+  ;; it, a shade on the colours outside the input's colour space, and with
+  ;; colorspace=display-p3 a line at the edge of sRGB; a hue strip; with
+  ;; the alpha attribute, an alpha strip over a checkerboard; the colour
+  ;; before and after the edit, and the smallest gamut that holds the
+  ;; picked colour; the value as text.
+  ;;
+  ;; The picker keeps the picked colour (OKLCH lightness, chroma, hue and
+  ;; alpha) apart from the value: the value is the picked colour brought
+  ;; into the input's colour space by reducing its chroma at its lightness
+  ;; and hue (CSS Color 4 §13.2), so a thumb in the shade stays where the
+  ;; user put it, and a hue that passes through a narrow gamut keeps the
+  ;; chroma the user picked. A value that changes from outside the picker
+  ;; becomes the picked colour.
+  ;;
+  ;; A click on an enabled well (its activation behavior, HTML
+  ;; §4.10.5.1.14) opens the picker, or closes the open one; Escape and a
+  ;; press outside the picker and the well close it. A press on the plane
+  ;; or a strip, and a drag from it, pick under the pointer; with the
+  ;; picker open, the arrow keys move the plane's thumb (ArrowLeft and
+  ;; ArrowRight chroma by 0.004, ArrowUp and ArrowDown lightness by 0.01,
+  ;; ten times with Shift). Each change of the value fires input.
+  ;; ==========================================================================
+
+  (data (i32.const 0x036f9820) "dialog")
+  (data (i32.const 0x036f9828) "picker")
+  (data (i32.const 0x036f9830) "plane")
+  (data (i32.const 0x036f9838) "thumb")
+  (data (i32.const 0x036f9840) "strip hue")
+  (data (i32.const 0x036f9850) "strip alpha")
+  (data (i32.const 0x036f9860) "preview")
+  (data (i32.const 0x036f9868) "before")
+  (data (i32.const 0x036f9870) "after")
+  (data (i32.const 0x036f9878) "modes")
+  (data (i32.const 0x036f9880) "value")
+  (data (i32.const 0x036f9888) "Colour picker")
+  (data (i32.const 0x036f9898) "sRGB")
+  (data (i32.const 0x036f98a0) "P3")
+  (data (i32.const 0x036f98a4) "2020")
+  (data (i32.const 0x036f98a8) "SDR")
+  (data (i32.const 0x036f98ac) "HDR")
+  (data (i32.const 0x036f98b0) "mode")
+  (data (i32.const 0x036f98b8) "mode range")
+  (data (i32.const 0x036f98c3) "false")
+  (data (i32.const 0x036f98c8) "left: ")
+  (data (i32.const 0x036f98d0) "px; top: ")
+  (data (i32.const 0x036f98e0) "px; ")
+  (data (i32.const 0x036f98e8) "; visibility: hidden")
+  (data (i32.const 0x036f9968) "%; top: ")
+  (data (i32.const 0x036f9970) "%")
+  (data (i32.const 0x036f9990) " ")
+  (data (i32.const 0x036f9998) ")")
+  (data (i32.const 0x036f99a0) "p")
+  (data (i32.const 0x036f99d0) " / ")
+  (data (i32.const 0x036f9a18) "; background: ")
+  (data (i32.const 0x036f9a28) "--b: ")
+  (data (i32.const 0x036f9a30) "--o: ")
+  (data (i32.const 0x036f9b38) "suggestions")
+  (data (i32.const 0x036f9b48) "swatch")
+  (data (i32.const 0x036f9b70) "input")
+  (data (i32.const 0x036f9b78) "aria-invalid")
+  (data (i32.const 0x036f9b88) "Colour value")
+  (data (i32.const 0x036f9c58) "background-image: -sandom-oklch-plane(")
+  (data (i32.const 0x036f9c80) " )")
+
+  ;; The plane's chroma at the right edge.
+  (global $COLOR_PICKER_PLANE_CHROMA f64 (f64.const 0.4))
+  ;; The OKLab lightness of white at the HDR peak, 1000/203 of SDR white:
+  ;; the top of the plane with HDR.
+  (global $COLOR_PICKER_HDR_LIGHTNESS f64 (f64.const 1.701510580563294))
+
+  ;; The open picker's field (a handle, or 0), its popup once shown, and
+  ;; whether it is measured (visibility hidden) or shown at its place.
+  (global $colorPickerField (mut i64) (i64.const 0))
+  (global $colorPickerShown (mut i64) (i64.const 0))
+  (global $colorPickerMeasuring (mut i32) (i32.const 0))
+  ;; The value when the picker opened (the "before" colour), a copy.
+  (global $colorPickerInitial (mut i32) (i32.const 0))
+  (global $colorPickerInitialLength (mut i32) (i32.const 0))
+  ;; The picked colour: OKLCH lightness, chroma and hue, and alpha. A grey
+  ;; read from the value keeps the hue the picker had.
+  (global $colorPickerLightness (mut f64) (f64.const 0))
+  (global $colorPickerChroma (mut f64) (f64.const 0))
+  (global $colorPickerHue (mut f64) (f64.const 250))
+  (global $colorPickerAlpha (mut f64) (f64.const 1))
+  ;; The hash of the value the picked colour stands for; another value
+  ;; comes from outside the picker and is read.
+  (global $colorPickerValueHash (mut i32) (i32.const 0))
+  ;; The parts (handles) and what they show: the hue of the rows and the
+  ;; gamut edges (NaN before the first), the gamut note (-1 before the
+  ;; first), the hash of the value text, and whether the parts have an
+  ;; alpha strip and the Display P3 line.
+  (global $colorPickerPlane (mut i64) (i64.const 0))
+  (global $colorPickerPlaneThumb (mut i64) (i64.const 0))
+  (global $colorPickerHueStrip (mut i64) (i64.const 0))
+  (global $colorPickerHueThumb (mut i64) (i64.const 0))
+  (global $colorPickerAlphaStrip (mut i64) (i64.const 0))
+  (global $colorPickerAlphaThumb (mut i64) (i64.const 0))
+  ;; The space and range choices: five handles (i64) in a static block,
+  ;; sRGB, Display P3, Rec. 2020, SDR, HDR.
+  (global $colorPickerModeParts i32 (i32.const 0x036f9c00))
+  (global $colorPickerValueText (mut i64) (i64.const 0))
+  (global $colorPickerBefore (mut i64) (i64.const 0))
+  (global $colorPickerAfter (mut i64) (i64.const 0))
+  (global $colorPickerShownHue (mut f64) (f64.const nan))
+  (global $colorPickerShownValue (mut i32) (i32.const 0))
+  (global $colorPickerBuiltMode (mut i32) (i32.const -1))
+  ;; The part a drag picks on: 0 none, 1 the plane, 2 the hue strip, 3 the
+  ;; alpha strip.
+  (global $colorPickerDragPart (mut i32) (i32.const 0))
+  ;; The placement in the coordinates of the initial containing block, and
+  ;; the signature of the style the popup holds, so an unchanged frame
+  ;; records no mutation.
+  (global $colorPickerLeft (mut f64) (f64.const 0))
+  (global $colorPickerTop (mut f64) (f64.const 0))
+  (global $colorPickerStyleSignature (mut i32) (i32.const 0))
+
+  ;; Whether element $index is a color input whose picker is open (:open).
+  (func $colorPickerOpenFor (param $index i32) (result i32)
+    (i64.eq (global.get $colorPickerField) (call $handleForIndex (local.get $index))))
+
+  ;; The activation behavior of color input $handle: an enabled well opens
+  ;; its picker. Returns 1 when it acted. An open picker stays open; the
+  ;; press or key that would close it closes it first ($colorPickerPress,
+  ;; $colorPickerKey), where its change event can fire.
+  (func $colorPickerActivate (param $handle i64) (result i32)
+    (local $index i32) (local $length i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    ;; A click on the well's part activates the well; a click in the
+    ;; picker is the picker's.
+    (if (i32.eqz (call $inputIsColor (local.get $index)))
+      (then
+        (if (call $colorPickerContains (local.get $handle)) (then (return (i32.const 0))))
+        (local.set $index (call $colorPickerHostOf (local.get $index)))
+        (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+        (local.set $handle (call $handleForIndex (local.get $index)))))
+    (if (call $inputControlDisabled (local.get $index)) (then (return (i32.const 0))))
+    ;; The click of the press that closed this well's picker.
+    (if (i64.eq (global.get $colorPickerClosedWell) (local.get $handle))
+      (then (global.set $colorPickerClosedWell (i64.const 0)) (return (i32.const 1))))
+    (if (i64.eq (global.get $colorPickerField) (local.get $handle)) (then (return (i32.const 1))))
+    ;; A host that draws colour pickers draws this one (date-picker.watpart
+    ;; $hostPickerRequest).
+    (if (call $hostPickerRequest (local.get $index)) (then (return (i32.const 1))))
+    (call $colorPickerClose)
+    (drop (call $inputControlApiValue (local.get $index)))
+    (local.set $length (global.get $outputLength))
+    (if (global.get $colorPickerInitial) (then (call $free (global.get $colorPickerInitial))))
+    (global.set $colorPickerInitial (call $allocate (i32.add (local.get $length) (i32.const 1))))
+    (memory.copy (global.get $colorPickerInitial) (global.get $outputPointer) (local.get $length))
+    (global.set $colorPickerInitialLength (local.get $length))
+    (global.set $colorPickerField (local.get $handle))
+    (global.set $colorPickerMeasuring (i32.const 1))
+    (global.set $colorPickerValueHash (i32.const 0))
+    (drop (call $elementStateInvalidate (local.get $handle) (i32.const 0)))
+    (i32.const 1))
+
+  ;; The well whose picker a press closed: the click of that press does
+  ;; not open it again ($colorPickerActivate).
+  (global $colorPickerClosedWell (mut i64) (i64.const 0))
+
+  ;; Closes the open picker.
+  (func $colorPickerClose
+    (local $field i64)
+    (local.set $field (global.get $colorPickerField))
+    (if (i64.eqz (local.get $field)) (then (return)))
+    (global.set $colorPickerField (i64.const 0))
+    (global.set $colorPickerDragPart (i32.const 0))
+    (global.set $colorPickerSampling (i32.const 0))
+    (if (call $datalistLive (local.get $field))
+      (then (drop (call $elementStateInvalidate (local.get $field) (i32.const 0))))))
+  ;; The colour picker state of document index $documentIndex ends
+  ;; (popups_release_document): the picker of one of its colour wells
+  ;; closes, and a picker of it that shows leaves the top layer with
+  ;; $hide, or is forgotten without it (a disposed document).
+  (func $colorPickerReleaseDocument (param $documentIndex i32) (param $hide i32)
+    (if (call $popupHostDisposed (global.get $colorPickerField) (local.get $documentIndex))
+      (then (call $colorPickerClose)))
+    (if (call $popupHostDisposed (global.get $colorPickerShown) (local.get $documentIndex))
+      (then
+        (if (local.get $hide) (then (call $colorPickerHide (global.get $colorPickerShown))))
+        (global.set $colorPickerShown (i64.const 0)))))
+
+  ;; Closes the open picker as the user does, in batch $batch: change fires
+  ;; at the well when its value differs from the value at the opening, and
+  ;; focus in the picker goes back to the well.
+  (func $colorPickerCloseBy (param $batch i32)
+    (local $field i64)
+    (local.set $field (global.get $colorPickerField))
+    (if (i64.eqz (local.get $field)) (then (return)))
+    (if (call $datalistLive (local.get $field))
+      (then
+        (drop (call $inputControlApiValue (i32.wrap_i64 (local.get $field))))
+        (if (i32.eqz (call $stringsEqual (global.get $outputPointer) (global.get $outputLength)
+              (global.get $colorPickerInitial) (global.get $colorPickerInitialLength)))
+          (then (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (local.get $field))))
+        (if (call $colorPickerContains (call $inputFocusGet (call $inputActivationDocument (i32.wrap_i64 (local.get $field))) (i32.const 1)))
+          (then (call $inputQueueCall (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (local.get $field))))))
+    (call $colorPickerClose)
+    (call $datalistNotify (local.get $batch) (local.get $field)))
+
+  ;; Whether $target is $ancestor or inside it.
+  (func $colorPickerWithin (param $target i64) (param $ancestor i64) (result i32)
+    (local $index i32)
+    (if (i64.eqz (local.get $ancestor)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (i32.eq (local.get $index) (i32.wrap_i64 (local.get $ancestor))) (then (return (i32.const 1))))
+      (local.set $index (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br $up)))
+    (i32.const 0))
+
+  ;; Whether $target is the open picker or inside it.
+  (func $colorPickerContains (param $target i64) (result i32)
+    (call $colorPickerWithin (local.get $target) (global.get $colorPickerShown)))
+
+  ;; A press at $target, at ($x, $y), in batch $batch: a press in the
+  ;; picker is the picker's, and the page sees it at the picker only
+  ;; (returns 1): on the plane or a strip it picks there and starts a
+  ;; drag, on the field it starts an edit, on a suggestion it takes it. A
+  ;; press on the well or outside the picker closes it; on the well the
+  ;; press's click leaves it closed.
+  (func $colorPickerPress (param $batch i32) (param $target i64) (param $x f64) (param $y f64) (result i32)
+    (local $host i32) (local $swatch i32) (local $mode i32)
+    (global.set $colorPickerClosedWell (i64.const 0))
+    ;; A cancelled eyedropper's press ends no sequence; the next press ends it.
+    (call $colorPickerPressEnd)
+    (if (i64.eqz (global.get $colorPickerField)) (then (return (i32.const 0))))
+    ;; Sampling, a press outside the picker takes the colour the page shows
+    ;; there, the loupe's centre pixel when the loupe stands at the press,
+    ;; else the host reads it (effect 9). The page sees no event of the
+    ;; press.
+    (if (i32.and (i32.eq (global.get $colorPickerSampling) (i32.const 1))
+          (i32.eqz (call $colorPickerContains (local.get $target))))
+      (then
+        (global.set $colorPickerSampling (i32.const 2))
+        (if (i32.and (global.get $colorPickerLoupeReady)
+              (i32.and (f64.eq (local.get $x) (global.get $colorPickerLoupeX)) (f64.eq (local.get $y) (global.get $colorPickerLoupeY))))
+          (then (call $colorPickerLoupeTake (local.get $batch)))
+          (else (call $colorPickerEyedropper (local.get $batch) (global.get $COLOR_PICKER_EYEDROPPER_PAGE) (local.get $x) (local.get $y))))
+        (call $datalistNotify (local.get $batch) (global.get $colorPickerField))
+        (return (i32.const 1))))
+    (if (call $colorPickerContains (local.get $target))
+      (then
+        (global.set $colorPickerDragPart (i32.const 0))
+        (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerPlane))
+          (then (global.set $colorPickerDragPart (i32.const 1))))
+        (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerHueStrip))
+          (then (global.set $colorPickerDragPart (i32.const 2))))
+        (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerAlphaStrip))
+          (then (global.set $colorPickerDragPart (i32.const 3))))
+        (if (global.get $colorPickerDragPart)
+          (then (call $colorPickerDragTo (local.get $batch) (local.get $x) (local.get $y))))
+        ;; The text field takes the press as a text field does: focus and
+        ;; the caret.
+        (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerValueText))
+          (then (return (i32.const 0))))
+        (local.set $mode (call $colorPickerModeOf (local.get $target)))
+        (if (local.get $mode)
+          (then
+            (call $colorWellPick (i32.wrap_i64 (global.get $colorPickerField)) (local.get $mode))
+            (call $colorPickerCommit (local.get $batch))))
+        ;; A representation that holds the colour writes the value its way.
+        (local.set $mode (call $colorPickerFormatOf (local.get $target)))
+        (if (i32.and (i32.ne (local.get $mode) (i32.const 0)) (call $colorPickerFormatHolds (local.get $mode) (call $colorPickerMode)))
+          (then
+            (call $colorWellRepresent (i32.wrap_i64 (global.get $colorPickerField)) (local.get $mode))
+            (call $colorPickerCommit (local.get $batch))))
+        ;; The eyedroppers: the page one starts or stops sampling; the
+        ;; screen one asks the host.
+        (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerPagePart))
+          (then
+            (global.set $colorPickerSampling (i32.eqz (global.get $colorPickerSampling)))
+            (global.set $colorPickerLoupeReady (i32.const 0))
+            (if (global.get $colorPickerSampling)
+              (then (call $colorPickerEyedropper (local.get $batch) (global.get $COLOR_PICKER_EYEDROPPER_CAPTURE) (f64.const 0) (f64.const 0))))))
+        (local.set $mode (call $colorPickerGroupOf (local.get $target)))
+        (if (i32.ge_s (local.get $mode) (i32.const 0)) (then (global.set $colorPickerGroup (local.get $mode))))
+        (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerScreenPart))
+          (then (call $colorPickerEyedropper (local.get $batch) (global.get $COLOR_PICKER_EYEDROPPER_SCREEN) (f64.const 0) (f64.const 0))))
+        ;; A tab shows its parts; a named colour is taken.
+        (local.set $mode (call $colorPickerTabOf (local.get $target)))
+        (if (i32.ge_s (local.get $mode) (i32.const 0)) (then (global.set $colorPickerTab (local.get $mode))))
+        (local.set $mode (call $colorPickerNameOf (local.get $target)))
+        (if (local.get $mode)
+          (then
+            (if (call $colorPickerParse (i32.add (local.get $mode) (i32.const 1)) (i32.load8_u (local.get $mode)))
+              (then (call $colorPickerCommit (local.get $batch))))))
+        (local.set $swatch (call $colorPickerSwatchOf (local.get $target)))
+        (if (local.get $swatch)
+          (then
+            (drop (call $inputControlValue (local.get $swatch)))
+            (if (call $colorPickerParse (global.get $outputPointer) (global.get $outputLength))
+              (then (call $colorPickerCommit (local.get $batch))))))
+        (call $datalistNotify (local.get $batch) (global.get $colorPickerField))
+        (return (i32.const 1))))
+    (if (i32.eqz (i64.eq (local.get $target) (global.get $colorPickerField)))
+      (then
+        (local.set $host (call $colorPickerHostOf (i32.wrap_i64 (local.get $target))))
+        (if (i32.or (i32.eqz (local.get $host))
+              (i64.ne (call $handleForIndex (local.get $host)) (global.get $colorPickerField)))
+          (then
+            (call $colorPickerCloseBy (local.get $batch))
+            (return (i32.const 0))))))
+    (global.set $colorPickerClosedWell (global.get $colorPickerField))
+    (call $colorPickerCloseBy (local.get $batch))
+    (i32.const 0))
+
+  ;; Whether pointer event $event at $target is the picker's: the page sees
+  ;; no event at the picker, which is not part of the page, nor any event
+  ;; of an eyedropper's press.
+  (func $colorPickerPointerEvent (param $event i32) (param $target i64) (result i32)
+    (i32.or (call $colorPickerContains (local.get $target)) (i32.ne (global.get $colorPickerSampling) (i32.const 0))))
+
+  ;; Whether the pointer's press is an eyedropper's, which clicks nothing.
+  (func $colorPickerSamplingPress (result i32)
+    (i32.eq (global.get $colorPickerSampling) (i32.const 2)))
+
+  ;; The pointer's press sequence ended: an eyedropper's press is over.
+  (func $colorPickerPressEnd
+    (if (i32.eq (global.get $colorPickerSampling) (i32.const 2)) (then (global.set $colorPickerSampling (i32.const 0)))))
+
+  ;; A move of the pointer to ($x, $y) during a drag picks there. Returns 1
+  ;; during a drag.
+  (func $colorPickerMove (param $batch i32) (param $x f64) (param $y f64) (result i32)
+    (if (i32.eqz (global.get $colorPickerDragPart)) (then (return (i32.const 0))))
+    (call $colorPickerDragTo (local.get $batch) (local.get $x) (local.get $y))
+    (i32.const 1))
+
+  ;; A pointer went up or was cancelled: the drag ends.
+  (func $colorPickerRelease
+    (global.set $colorPickerDragPart (i32.const 0)))
+
+  ;; The eyedropper. Sampling (0 off, 1 waiting for a press on the page, 2
+  ;; that press until its sequence ends), the host's screen eyedropper
+  ;; (color_picker_screen_eyedropper_set) and the parts.
+  (global $colorPickerSampling (mut i32) (i32.const 0))
+  (global $colorPickerScreenEyedropper (mut i32) (i32.const 0))
+  (global $colorPickerPagePart (mut i64) (i64.const 0))
+  (global $colorPickerScreenPart (mut i64) (i64.const 0))
+  ;; Effect 9's requests (input-run.watpart): a page colour at a point, the
+  ;; screen eyedropper, the loupe's pixels around a point, and a capture of
+  ;; the page for the loupe.
+  (global $COLOR_PICKER_EYEDROPPER_PAGE i32 (i32.const 1))
+  (global $COLOR_PICKER_EYEDROPPER_SCREEN i32 (i32.const 2))
+  (global $COLOR_PICKER_EYEDROPPER_LOUPE i32 (i32.const 3))
+  (global $COLOR_PICKER_EYEDROPPER_CAPTURE i32 (i32.const 4))
+  (data (i32.const 0x036f9f50) "Press the page to take its colour.")
+  (data (i32.const 0x036f9f78) "none")
+  (data (i32.const 0x036f9f7c) "b")
+  (data (i32.const 0x036f9f7d) "i")
+  (data (i32.const 0x036f9f80) "loupe")
+  (data (i32.const 0x036f9f88) "tool page")
+  (data (i32.const 0x036f9f94) "tool screen")
+  (data (i32.const 0x036f9fb8) "Pick from page")
+  (data (i32.const 0x036f9fc8) "Pick from screen")
+  (data (i32.const 0x036f9fdc) "--c:color(")
+  (data (i32.const 0x036f9fe8) " / ")
+  (data (i32.const 0x036f9fec) "px;top:")
+  (data (i32.const 0x036f9ff4) "left:")
+
+  ;; The loupe: a circle of LOUPE_SIDE x LOUPE_SIDE cells, a device pixel
+  ;; of the page each, around the pointer, and a mark on the centre cell.
+  ;; The host gives the pixels of each place (color_picker_loupe_set); the
+  ;; centre one, at ($colorPickerLoupeX, $colorPickerLoupeY), is what a
+  ;; press there takes. The cell handles (i64) are a block the first build
+  ;; allocates.
+  (global $COLOR_PICKER_LOUPE_SIDE i32 (i32.const 11))
+  (global $COLOR_PICKER_LOUPE_RADIUS f64 (f64.const 66))
+  (global $colorPickerLoupe (mut i64) (i64.const 0))
+  (global $colorPickerLoupeCells (mut i32) (i32.const 0))
+  (global $colorPickerLoupeShown (mut i32) (i32.const 0))
+  (global $colorPickerLoupeReady (mut i32) (i32.const 0))
+  (global $colorPickerLoupeX (mut f64) (f64.const nan))
+  (global $colorPickerLoupeY (mut f64) (f64.const nan))
+  (global $colorPickerLoupeHdr (mut i32) (i32.const 0))
+  (global $colorPickerLoupeRed (mut f64) (f64.const 0))
+  (global $colorPickerLoupeGreen (mut f64) (f64.const 0))
+  (global $colorPickerLoupeBlue (mut f64) (f64.const 0))
+  (global $colorPickerLoupeAlpha (mut f64) (f64.const 1))
+
+  ;; The host gives a screen eyedropper ($enabled 1) or none; a picker
+  ;; built after offers it.
+  (func (export "color_picker_screen_eyedropper_set") (param $enabled i32)
+    (global.set $colorPickerScreenEyedropper (i32.ne (local.get $enabled) (i32.const 0))))
+
+  ;; Whether the page eyedropper waits for a press; the host keeps its
+  ;; capture of the page only while it does.
+  (func (export "color_picker_sampling") (result i32)
+    (i32.eq (global.get $colorPickerSampling) (i32.const 1)))
+
+  ;; Asks the host for eyedropper request $kind ($COLOR_PICKER_EYEDROPPER_*)
+  ;; at ($x, $y) in the viewport, for the open picker's text field.
+  (func $colorPickerEyedropper (param $batch i32) (param $kind i32) (param $x f64) (param $y f64)
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_EYEDROPPER) (i32.const 0) (i32.const 0) (local.get $kind)
+      (global.get $colorPickerField) (global.get $colorPickerValueText) (local.get $x) (local.get $y) (f64.const 0) (f64.const 0))
+    (call $datalistNotify (local.get $batch) (global.get $colorPickerField)))
+
+  ;; A move of the pointer to ($x, $y) over $target in batch $batch. While
+  ;; the page eyedropper waits, the loupe follows it over the page and
+  ;; hides over the picker.
+  (func $colorPickerHover (param $batch i32) (param $target i64) (param $x f64) (param $y f64)
+    (if (i32.ne (global.get $colorPickerSampling) (i32.const 1)) (then (return)))
+    (global.set $colorPickerLoupeReady (i32.const 0))
+    (if (call $colorPickerContains (local.get $target))
+      (then
+        (global.set $colorPickerLoupeShown (i32.const 0))
+        (call $colorPickerHidden (global.get $colorPickerLoupe) (i32.const 1))
+        (return)))
+    (global.set $colorPickerLoupeX (local.get $x))
+    (global.set $colorPickerLoupeY (local.get $y))
+    (call $colorPickerEyedropper (local.get $batch) (global.get $COLOR_PICKER_EYEDROPPER_LOUPE) (local.get $x) (local.get $y)))
+
+  ;; Appends the colour of pixel ($red, $green, $blue, $alpha), in sRGB or
+  ;; ($hdr) linear Rec. 2100, as CSS text after "color(".
+  (func $colorPickerAppendPixel (param $red f64) (param $green f64) (param $blue f64) (param $alpha f64) (param $hdr i32)
+    (if (local.get $hdr)
+      (then (call $specifiedAppend (i32.const 0x03605df0) (i32.const 14)))
+      (else (call $specifiedAppend (i32.const 0x036f97de) (i32.const 4))))
+    (call $specifiedByte (i32.const 32)) (call $specifiedNumber (local.get $red))
+    (call $specifiedByte (i32.const 32)) (call $specifiedNumber (local.get $green))
+    (call $specifiedByte (i32.const 32)) (call $specifiedNumber (local.get $blue))
+    (if (f64.lt (local.get $alpha) (f64.const 1))
+      (then
+        (call $specifiedAppend (i32.const 0x036f9fe8) (i32.const 3))
+        (call $specifiedNumber (local.get $alpha))))
+    (call $specifiedByte (i32.const 41)))
+
+  ;; The host's pixels of the loupe at ($x, $y): LOUPE_SIDE rows of
+  ;; LOUPE_SIDE pixels, four f32 each (unpremultiplied red, green, blue,
+  ;; alpha), from $pointer, in sRGB or ($hdr) linear Rec. 2100. Pixels of
+  ;; a place the pointer has left are dropped.
+  (func (export "color_picker_loupe_set") (param $pointer i32) (param $hdr i32) (param $x f64) (param $y f64)
+    (local $index i32) (local $count i32) (local $pixel i32)
+    (call $beginOperation)
+    (if (i32.or (i32.ne (global.get $colorPickerSampling) (i32.const 1)) (i64.eqz (global.get $colorPickerLoupe))) (then (return)))
+    (if (i32.or (f64.ne (local.get $x) (global.get $colorPickerLoupeX)) (f64.ne (local.get $y) (global.get $colorPickerLoupeY)))
+      (then (return)))
+    (local.set $count (i32.mul (global.get $COLOR_PICKER_LOUPE_SIDE) (global.get $COLOR_PICKER_LOUPE_SIDE)))
+    (block $done (loop $cells
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $pixel (i32.add (local.get $pointer) (i32.shl (local.get $index) (i32.const 4))))
+      (call $specifiedStart (i32.const 64))
+      (call $specifiedAppend (i32.const 0x036f9fdc) (i32.const 10))
+      (call $colorPickerAppendPixel
+        (f64.promote_f32 (f32.load (local.get $pixel))) (f64.promote_f32 (f32.load offset=4 (local.get $pixel)))
+        (f64.promote_f32 (f32.load offset=8 (local.get $pixel))) (f64.promote_f32 (f32.load offset=12 (local.get $pixel)))
+        (local.get $hdr))
+      (call $colorPickerSetAttribute (i64.load (i32.add (global.get $colorPickerLoupeCells) (i32.shl (local.get $index) (i32.const 3))))
+        (i32.const 0x036ffc32) (i32.const 5))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $cells)))
+    (local.set $pixel (i32.add (local.get $pointer) (i32.shl (i32.shr_u (local.get $count) (i32.const 1)) (i32.const 4))))
+    (global.set $colorPickerLoupeRed (f64.promote_f32 (f32.load (local.get $pixel))))
+    (global.set $colorPickerLoupeGreen (f64.promote_f32 (f32.load offset=4 (local.get $pixel))))
+    (global.set $colorPickerLoupeBlue (f64.promote_f32 (f32.load offset=8 (local.get $pixel))))
+    (global.set $colorPickerLoupeAlpha (f64.promote_f32 (f32.load offset=12 (local.get $pixel))))
+    (global.set $colorPickerLoupeHdr (local.get $hdr))
+    (global.set $colorPickerLoupeReady (i32.const 1))
+    (global.set $colorPickerLoupeShown (i32.const 1))
+    (call $specifiedStart (i32.const 48))
+    (call $specifiedAppend (i32.const 0x036f9ff4) (i32.const 5))
+    (call $specifiedNumber (f64.sub (local.get $x) (global.get $COLOR_PICKER_LOUPE_RADIUS)))
+    (call $specifiedAppend (i32.const 0x036f9fec) (i32.const 7))
+    (call $specifiedNumber (f64.sub (local.get $y) (global.get $COLOR_PICKER_LOUPE_RADIUS)))
+    (call $specifiedAppend (i32.const 0x036fff11) (i32.const 2))
+    (call $colorPickerSetAttribute (global.get $colorPickerLoupe) (i32.const 0x036ffc32) (i32.const 5))
+    (call $colorPickerHidden (global.get $colorPickerLoupe) (i32.const 0)))
+
+  ;; Takes the loupe's centre pixel as a colour entered in the text field.
+  (func $colorPickerLoupeTake (param $batch i32)
+    (local $text i32) (local $length i32)
+    (call $specifiedStart (i32.const 64))
+    (call $specifiedAppend (i32.const 0x036f97d8) (i32.const 6))
+    (call $colorPickerAppendPixel (global.get $colorPickerLoupeRed) (global.get $colorPickerLoupeGreen)
+      (global.get $colorPickerLoupeBlue) (global.get $colorPickerLoupeAlpha) (global.get $colorPickerLoupeHdr))
+    (local.set $length (global.get $specifiedLength))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $specifiedPointer) (local.get $length))
+    (if (call $colorPickerParse (local.get $text) (local.get $length))
+      (then (call $colorPickerCommit (local.get $batch)))))
+
+  ;; Whether the cursor over $target is the page eyedropper's: none, as the
+  ;; loupe stands in its place. Writes the cursor to standard output.
+  (func $colorPickerSamplingCursor (param $target i64) (result i32)
+    (if (i32.ne (global.get $colorPickerSampling) (i32.const 1)) (then (return (i32.const 0))))
+    (if (call $colorPickerContains (local.get $target)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.const 0x036f9f78) (i32.const 4))
+    (i32.const 1))
+
+  ;; An eyedropper button: a span with an icon (a b the style masks), named
+  ;; [$label, +$length), of class [$class, +$classLength).
+  (func $colorPickerButtonPart (param $document i64) (param $parent i64) (param $class i32) (param $classLength i32)
+    (param $label i32) (param $length i32) (result i64)
+    (local $part i64)
+    (local.set $part (call $colorPickerPart (local.get $document) (local.get $parent) (i32.const 0x036ffc04) (i32.const 4)
+      (local.get $class) (local.get $classLength)))
+    (if (i64.eqz (local.get $part)) (then (return (i64.const 0))))
+    (call $datalistSetAttribute (local.get $part) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036e5510) (i32.const 6))
+    (call $datalistSetAttribute (local.get $part) (i32.const 0x036ffc45) (i32.const 10) (local.get $label) (local.get $length))
+    (drop (call $datalistAppendElement (local.get $document) (local.get $part) (i32.const 0x036f9f7c) (i32.const 1)))
+    (local.get $part))
+
+  ;; Builds the loupe in $popup: its cells and the centre's mark.
+  (func $colorPickerLoupeBuild (param $document i64) (param $popup i64)
+    (local $index i32) (local $count i32)
+    (global.set $colorPickerLoupeShown (i32.const 0))
+    (global.set $colorPickerLoupeReady (i32.const 0))
+    (global.set $colorPickerLoupe (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036f9f80) (i32.const 5)))
+    (if (i64.eqz (global.get $colorPickerLoupe)) (then (return)))
+    (call $colorPickerHidden (global.get $colorPickerLoupe) (i32.const 1))
+    (local.set $count (i32.mul (global.get $COLOR_PICKER_LOUPE_SIDE) (global.get $COLOR_PICKER_LOUPE_SIDE)))
+    (if (i32.eqz (global.get $colorPickerLoupeCells))
+      (then (global.set $colorPickerLoupeCells (call $allocate (i32.shl (local.get $count) (i32.const 3))))))
+    (block $done (loop $cells
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (i64.store (i32.add (global.get $colorPickerLoupeCells) (i32.shl (local.get $index) (i32.const 3)))
+        (call $datalistAppendElement (local.get $document) (global.get $colorPickerLoupe) (i32.const 0x036f9f7c) (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $cells)))
+    (drop (call $datalistAppendElement (local.get $document) (global.get $colorPickerLoupe) (i32.const 0x036f9f7d) (i32.const 1))))
+
+  ;; Presses the page eyedropper while it samples; the loupe shows only
+  ;; then, over the page.
+  (func $colorPickerEyedropperShow
+    (call $specifiedStart (i32.const 8))
+    (if (i32.eq (global.get $colorPickerSampling) (i32.const 1))
+      (then (call $specifiedAppend (i32.const 0x036ffc2d) (i32.const 4)))
+      (else (call $specifiedAppend (i32.const 0x036f98c3) (i32.const 5))))
+    (call $colorPickerSetAttribute (global.get $colorPickerPagePart) (i32.const 0x036ffc55) (i32.const 12))
+    (if (i32.ne (global.get $colorPickerSampling) (i32.const 1)) (then (global.set $colorPickerLoupeShown (i32.const 0))))
+    (call $colorPickerHidden (global.get $colorPickerLoupe) (i32.eqz (global.get $colorPickerLoupeShown))))
+
+  ;; The representation groups, as tabs over the representation choices:
+  ;; Web (hex, rgb(), hsl(), hwb()), Perceptual (oklch(), lab(), lch()) and
+  ;; Spaces (color() of the mode's space and of the fixed spaces). The
+  ;; shown group (-1 until the picker shows one), which turns to the chosen
+  ;; representation's when that changes, the chosen representation it
+  ;; last saw, and the tabs.
+  (global $colorPickerGroup (mut i32) (i32.const -1))
+  (global $colorPickerGroupChosen (mut i32) (i32.const 0))
+  (global $colorPickerGroupWeb (mut i64) (i64.const 0))
+  (global $colorPickerGroupPerceptual (mut i64) (i64.const 0))
+  (global $colorPickerGroupSpaces (mut i64) (i64.const 0))
+  (data (i32.const 0x036f9fa0) "Web")
+  (data (i32.const 0x036f9fa4) "Perceptual")
+  (data (i32.const 0x036f9fb0) "Spaces")
+
+  ;; The group of representation $format: 0 Web, 1 Perceptual, 2 Spaces.
+  (func $colorPickerFormatGroup (param $format i32) (result i32)
+    (if (i32.or (i32.or (i32.eq (local.get $format) (global.get $COLOR_WELL_FORMAT_HEX)) (i32.eq (local.get $format) (global.get $COLOR_WELL_FORMAT_RGB)))
+          (i32.or (i32.eq (local.get $format) (global.get $COLOR_WELL_FORMAT_HSL)) (i32.eq (local.get $format) (global.get $COLOR_WELL_FORMAT_HWB))))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.eq (local.get $format) (global.get $COLOR_WELL_FORMAT_OKLCH))
+          (i32.or (i32.eq (local.get $format) (global.get $COLOR_WELL_FORMAT_LAB)) (i32.eq (local.get $format) (global.get $COLOR_WELL_FORMAT_LCH))))
+      (then (return (i32.const 1))))
+    (i32.const 2))
+
+  ;; The group tab that $target is, or -1.
+  (func $colorPickerGroupOf (param $target i64) (result i32)
+    (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerGroupWeb)) (then (return (i32.const 0))))
+    (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerGroupPerceptual)) (then (return (i32.const 1))))
+    (if (call $colorPickerWithin (local.get $target) (global.get $colorPickerGroupSpaces)) (then (return (i32.const 2))))
+    (i32.const -1))
+
+  ;; Selects group tab $part when it is group $group.
+  (func $colorPickerGroupSelect (param $part i64) (param $group i32)
+    (call $specifiedStart (i32.const 8))
+    (if (i32.eq (global.get $colorPickerGroup) (local.get $group))
+      (then (call $specifiedAppend (i32.const 0x036ffc2d) (i32.const 4)))
+      (else (call $specifiedAppend (i32.const 0x036f98c3) (i32.const 5))))
+    (call $colorPickerSetAttribute (local.get $part) (i32.const 0x036ffc1f) (i32.const 13)))
+
+  ;; A group tab in $parent, labelled [$label, +$length).
+  (func $colorPickerGroupPart (param $document i64) (param $parent i64) (param $label i32) (param $length i32) (result i64)
+    (local $part i64)
+    (local.set $part (call $colorPickerPart (local.get $document) (local.get $parent) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036e4850) (i32.const 3)))
+    (if (i64.eqz (local.get $part)) (then (return (i64.const 0))))
+    (call $datalistSetAttribute (local.get $part) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036e4850) (i32.const 3))
+    (call $datalistAppendText (local.get $document) (local.get $part) (local.get $label) (local.get $length))
+    (local.get $part))
+
+  ;; The fraction of part $part's box that ($x, $y) stands at across
+  ;; ($vertical 0) or down (1), outside [0, 1] past the box, in the
+  ;; presented frame geometry of batch $batch. NaN without the part's
+  ;; geometry.
+  (func $colorPickerFraction (param $batch i32) (param $part i64) (param $x f64) (param $y f64) (param $vertical i32) (result f64)
+    (local $snapshot i64) (local $start f64) (local $size f64)
+    (local.set $snapshot (i64.load offset=48 (local.get $batch)))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $part)) (i32.const 0)) (then (return (f64.const nan))))
+    (local.set $start (call $geometry_value (local.get $snapshot) (local.get $part)
+      (select (global.get $GEOMETRY_BOUNDS_Y) (global.get $GEOMETRY_BOUNDS_X) (local.get $vertical))))
+    (local.set $size (call $geometry_value (local.get $snapshot) (local.get $part)
+      (select (global.get $GEOMETRY_BOUNDS_HEIGHT) (global.get $GEOMETRY_BOUNDS_WIDTH) (local.get $vertical))))
+    (if (f64.le (local.get $size) (f64.const 0)) (then (return (f64.const nan))))
+    (f64.div (f64.sub (select (local.get $y) (local.get $x) (local.get $vertical)) (local.get $start)) (local.get $size)))
+
+  (func $colorPickerUnit (param $value f64) (result f64)
+    (f64.min (f64.const 1) (f64.max (f64.const 0) (local.get $value))))
+
+  ;; The mode of the open picker's well (input-color.watpart): its space
+  ;; and range.
+  (func $colorPickerMode (result i32)
+    (call $colorWellMode (i32.wrap_i64 (global.get $colorPickerField))))
+
+  ;; The top of the plane's lightness in mode $mode: SDR white, or with HDR
+  ;; the OKLab lightness of the HDR peak's white.
+  (func $colorPickerLightnessMax (param $mode i32) (result f64)
+    (select (global.get $COLOR_PICKER_HDR_LIGHTNESS) (f64.const 1)
+      (i32.ne (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR)) (i32.const 0))))
+
+  ;; Picks under ($x, $y) on the dragged part. On the plane a point outside
+  ;; the gamut of the well's mode picks the gamut's edge on the line from
+  ;; the middle of the plane's left edge (mid-lightness grey) to the
+  ;; pointer, so a corner of the gamut holds the thumb while the pointer
+  ;; moves past it.
+  (func $colorPickerDragTo (param $batch i32) (param $x f64) (param $y f64)
+    (local $across f64) (local $down f64) (local $mode i32) (local $top f64)
+    (local $low f64) (local $high f64) (local $middle f64) (local $step i32)
+    (local.set $mode (call $colorPickerMode))
+    (if (i32.eq (global.get $colorPickerDragPart) (i32.const 1))
+      (then
+        (local.set $across (call $colorPickerFraction (local.get $batch) (global.get $colorPickerPlane) (local.get $x) (local.get $y) (i32.const 0)))
+        (local.set $down (call $colorPickerFraction (local.get $batch) (global.get $colorPickerPlane) (local.get $x) (local.get $y) (i32.const 1)))
+        (if (i32.or (f64.ne (local.get $across) (local.get $across)) (f64.ne (local.get $down) (local.get $down))) (then (return)))
+        (local.set $top (call $colorPickerLightnessMax (local.get $mode)))
+        (if (i32.eqz (call $colorPickerFits (f64.mul (f64.sub (f64.const 1) (local.get $down)) (local.get $top))
+              (f64.mul (local.get $across) (global.get $COLOR_PICKER_PLANE_CHROMA)) (global.get $colorPickerHue) (local.get $mode)))
+          (then
+            ;; The farthest fraction along the line that fits.
+            (local.set $high (f64.const 1))
+            (block $done (loop $halves
+              (br_if $done (i32.ge_u (local.get $step) (i32.const 16)))
+              (local.set $middle (f64.mul (f64.add (local.get $low) (local.get $high)) (f64.const 0.5)))
+              (if (call $colorPickerFits
+                    (f64.mul (f64.sub (f64.const 0.5) (f64.mul (local.get $middle) (f64.sub (local.get $down) (f64.const 0.5)))) (local.get $top))
+                    (f64.mul (f64.mul (local.get $middle) (local.get $across)) (global.get $COLOR_PICKER_PLANE_CHROMA))
+                    (global.get $colorPickerHue) (local.get $mode))
+                (then (local.set $low (local.get $middle)))
+                (else (local.set $high (local.get $middle))))
+              (local.set $step (i32.add (local.get $step) (i32.const 1)))
+              (br $halves)))
+            (local.set $across (f64.mul (local.get $low) (local.get $across)))
+            (local.set $down (f64.add (f64.const 0.5) (f64.mul (local.get $low) (f64.sub (local.get $down) (f64.const 0.5)))))))
+        (global.set $colorPickerLightness (f64.mul (f64.sub (f64.const 1) (call $colorPickerUnit (local.get $down))) (local.get $top)))
+        (global.set $colorPickerChroma (f64.mul (call $colorPickerUnit (local.get $across)) (global.get $COLOR_PICKER_PLANE_CHROMA)))))
+    (if (i32.eq (global.get $colorPickerDragPart) (i32.const 2))
+      (then
+        (local.set $across (call $colorPickerUnit (call $colorPickerFraction (local.get $batch) (global.get $colorPickerHueStrip) (local.get $x) (local.get $y) (i32.const 0))))
+        (if (f64.ne (local.get $across) (local.get $across)) (then (return)))
+        (global.set $colorPickerHue (f64.mul (local.get $across) (f64.const 360)))))
+    (if (i32.eq (global.get $colorPickerDragPart) (i32.const 3))
+      (then
+        (local.set $across (call $colorPickerUnit (call $colorPickerFraction (local.get $batch) (global.get $colorPickerAlphaStrip) (local.get $x) (local.get $y) (i32.const 0))))
+        (if (f64.ne (local.get $across) (local.get $across)) (then (return)))
+        (global.set $colorPickerAlpha (local.get $across))))
+    (if (global.get $colorPickerDragPart) (then (call $colorPickerCommit (local.get $batch)))))
+
+  ;; The color input whose user-agent root holds node $index, or 0.
+  (func $colorPickerHostOf (param $index i32) (result i32)
+    (local $parent i32) (local $host i32)
+    (block $done (loop $up
+      (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (i32.eq (i32.load (call $slotNode (local.get $parent))) (i32.const 11))
+        (then
+          (local.set $host (i32.load offset=40 (call $slotNode (local.get $parent))))
+          (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+          (if (i32.and (call $inputIsColor (local.get $host)) (i32.eq (call $inputUserAgentRoot (local.get $host)) (local.get $parent)))
+            (then (return (local.get $host))))
+          (return (i32.const 0))))
+      (local.set $index (local.get $parent))
+      (br $up)))
+    (i32.const 0))
+
+  ;; Key $key with modifier $flags at $target in batch $batch, with a
+  ;; picker open. In the picker's text field Enter applies the text and
+  ;; Escape closes the picker; other keys edit the text. At the well
+  ;; Escape, Enter and Space close the picker, and the arrows move the
+  ;; plane's thumb. Returns 1 when it acted.
+  (func $colorPickerKey (param $batch i32) (param $index i32) (param $target i64) (param $key i32) (param $flags i32) (result i32)
+    (local $step f64)
+    (if (i64.eqz (global.get $colorPickerField)) (then (return (i32.const 0))))
+    ;; Escape stops sampling first.
+    (if (i32.and (i32.eq (global.get $colorPickerSampling) (i32.const 1)) (i32.eq (local.get $key) (i32.const 14)))
+      (then
+        (global.set $colorPickerSampling (i32.const 0))
+        (call $datalistNotify (local.get $batch) (global.get $colorPickerField))
+        (return (i32.const 1))))
+    (if (i64.eq (local.get $target) (global.get $colorPickerValueText))
+      (then
+        (if (i32.eq (local.get $key) (i32.const 11))
+          (then
+            (call $colorPickerFieldApply (local.get $batch))
+            (call $datalistNotify (local.get $batch) (global.get $colorPickerField))
+            (return (i32.const 1))))
+        (if (i32.eq (local.get $key) (i32.const 14))
+          (then (call $colorPickerCloseBy (local.get $batch)) (return (i32.const 1))))
+        (return (i32.const 0))))
+    (if (i64.ne (global.get $colorPickerField) (local.get $target)) (then (return (i32.const 0))))
+    (if (i32.or (i32.eq (local.get $key) (i32.const 14)) (i32.or (i32.eq (local.get $key) (i32.const 11)) (i32.eq (local.get $key) (i32.const 9))))
+      (then
+        (call $colorPickerCloseBy (local.get $batch))
+        (return (i32.const 1))))
+    (if (i32.or (i32.lt_u (local.get $key) (i32.const 1)) (i32.gt_u (local.get $key) (i32.const 4))) (then (return (i32.const 0))))
+    (if (i32.and (local.get $flags) (i32.const 28)) (then (return (i32.const 0))))
+    (local.set $step (select (f64.const 10) (f64.const 1) (i32.ne (i32.and (local.get $flags) (global.get $INPUT_FLAG_SHIFT)) (i32.const 0))))
+    (if (i32.le_u (local.get $key) (i32.const 2))
+      (then
+        (global.set $colorPickerChroma (f64.max (f64.const 0)
+          (f64.add (call $colorPickerMappedChroma)
+            (f64.mul (f64.mul (local.get $step) (f64.const 0.004)) (select (f64.const 1) (f64.const -1) (i32.eq (local.get $key) (i32.const 2))))))))
+      (else
+        (global.set $colorPickerLightness (f64.min (call $colorPickerLightnessMax (call $colorPickerMode)) (f64.max (f64.const 0)
+          (f64.add (global.get $colorPickerLightness)
+            (f64.mul (f64.mul (local.get $step) (f64.const 0.01)) (select (f64.const 1) (f64.const -1) (i32.eq (local.get $key) (i32.const 3))))))))))
+    ;; The thumb stops at the gamut.
+    (global.set $colorPickerChroma (call $colorPickerMappedChroma))
+    (call $colorPickerCommit (local.get $batch))
+    (call $datalistNotify (local.get $batch) (local.get $target))
+    (i32.const 1))
+
+  ;; Text input with input type $code and the text [$text, +$length) at
+  ;; the well $target in batch $batch, with its picker open: an insertion
+  ;; moves focus to the picker's text field and replaces its text, as
+  ;; typing into a field with its text selected does. Returns 1 when it
+  ;; acted.
+  (func $colorPickerEdit (param $batch i32) (param $target i64) (param $code i32) (param $text i32) (param $length i32) (result i32)
+    (if (i64.ne (global.get $colorPickerField) (local.get $target)) (then (return (i32.const 0))))
+    (if (i64.eqz (global.get $colorPickerValueText)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or (i32.eq (local.get $code) (i32.const 4)) (i32.or (i32.eq (local.get $code) (i32.const 6)) (i32.eq (local.get $code) (i32.const 7)))))
+      (then (return (i32.const 1))))
+    (drop (call $inputControlSetValue (i32.wrap_i64 (global.get $colorPickerValueText)) (local.get $text) (local.get $length)))
+    (call $inputQueueCall (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (global.get $colorPickerValueText))
+    (call $datalistNotify (local.get $batch) (local.get $target))
+    (i32.const 1))
+
+  ;; Applies the text of the picker's text field: a CSS colour becomes the
+  ;; picked colour and the value (input fires when it changes); other text
+  ;; marks the field invalid (aria-invalid).
+  (func $colorPickerFieldApply (param $batch i32)
+    (local $field i32) (local $text i32) (local $length i32)
+    (local.set $field (i32.wrap_i64 (global.get $colorPickerValueText)))
+    (drop (call $inputControlValue (local.get $field)))
+    (local.set $length (global.get $outputLength))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $outputPointer) (local.get $length))
+    (if (i32.eqz (call $colorPickerParse (local.get $text) (local.get $length)))
+      (then
+        (call $datalistSetAttribute (global.get $colorPickerValueText) (i32.const 0x036f9b78) (i32.const 12) (i32.const 0x036ffc2d) (i32.const 4))
+        (return)))
+    (drop (call $removeElementAttribute (global.get $colorPickerValueText) (i32.const 0x036f9b78) (i32.const 12)))
+    (call $colorPickerCommit (local.get $batch))
+    ;; The field shows the value the colour took.
+    (drop (call $inputControlApiValue (i32.wrap_i64 (global.get $colorPickerField))))
+    (local.set $length (global.get $outputLength))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $outputPointer) (local.get $length))
+    (global.set $colorPickerShownValue (call $datalistHash (i32.const -2128831035) (local.get $text) (local.get $length)))
+    (drop (call $inputControlSetValue (local.get $field) (local.get $text) (local.get $length))))
+
+  ;; Appends the choice in slot $slot (0 to 4 of $colorPickerModeParts)
+  ;; with label $label/$length to $parent; $classLength 10 starts the range
+  ;; group.
+  (func $colorPickerModePart (param $document i64) (param $parent i64) (param $slot i32) (param $label i32) (param $length i32) (param $classLength i32)
+    (local $part i64)
+    (local.set $part (call $colorPickerPart (local.get $document) (local.get $parent) (i32.const 0x036ffc04) (i32.const 4)
+      (select (i32.const 0x036f98b8) (i32.const 0x036f98b0) (i32.eq (local.get $classLength) (i32.const 10))) (local.get $classLength)))
+    (i64.store (i32.add (global.get $colorPickerModeParts) (i32.shl (local.get $slot) (i32.const 3))) (local.get $part))
+    (if (i64.ne (local.get $part) (i64.const 0))
+      (then (call $datalistSetAttribute (local.get $part) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036e5510) (i32.const 6))))
+    (if (i64.ne (local.get $part) (i64.const 0))
+      (then (call $datalistAppendText (local.get $document) (local.get $part) (local.get $label) (local.get $length)))))
+
+  ;; Presses the choices of mode $mode: its space and its range.
+  (func $colorPickerModesShow (param $mode i32)
+    (local $slot i32) (local $pressed i32)
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $slot) (i32.const 5)))
+      (local.set $pressed (if (result i32) (i32.lt_u (local.get $slot) (i32.const 3))
+        (then (i32.eq (i32.add (local.get $slot) (i32.const 1)) (i32.and (local.get $mode) (i32.const 3))))
+        (else (i32.eq (i32.eq (local.get $slot) (i32.const 4)) (i32.ne (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR)) (i32.const 0))))))
+      (call $specifiedStart (i32.const 8))
+      (if (local.get $pressed)
+        (then (call $specifiedAppend (i32.const 0x036ffc2d) (i32.const 4)))
+        (else (call $specifiedAppend (i32.const 0x036f98c3) (i32.const 5))))
+      (call $colorPickerSetAttribute (i64.load (i32.add (global.get $colorPickerModeParts) (i32.shl (local.get $slot) (i32.const 3))))
+        (i32.const 0x036ffc55) (i32.const 12))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $slots))))
+
+  ;; The mode that choice $target picks for the well, or 0 when $target is
+  ;; no choice: a space keeps the range, a range keeps the space.
+  (func $colorPickerModeOf (param $target i64) (result i32)
+    (local $slot i32) (local $mode i32)
+    (local.set $mode (call $colorPickerMode))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $slot) (i32.const 5)))
+      (if (call $colorPickerWithin (local.get $target)
+            (i64.load (i32.add (global.get $colorPickerModeParts) (i32.shl (local.get $slot) (i32.const 3)))))
+        (then
+          (if (i32.lt_u (local.get $slot) (i32.const 3))
+            (then (return (i32.or (i32.add (local.get $slot) (i32.const 1)) (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR))))))
+          (return (i32.or (i32.and (local.get $mode) (i32.const 3))
+            (select (global.get $COLOR_WELL_MODE_HDR) (i32.const 0) (i32.eq (local.get $slot) (i32.const 4)))))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $slots)))
+    (i32.const 0))
+
+  ;; The representation choices: eleven handles (i64) in a static block,
+  ;; Hex, RGB, color(), OKLCH, HSL, HWB, Lab, LCH, A98, ProPhoto, XYZ, the
+  ;; representations 1 to 11 (input-color.watpart, $COLOR_WELL_FORMAT_*).
+  (global $colorPickerFormatParts i32 (i32.const 0x036f9e80))
+  (global $COLOR_PICKER_FORMATS i32 (i32.const 11))
+  (data (i32.const 0x036f9cc0) "Hex")
+  (data (i32.const 0x036f9cc4) "RGB")
+  (data (i32.const 0x036f9cc8) "color()")
+  (data (i32.const 0x036f9cd0) "OKLCH")
+  (data (i32.const 0x036f9e50) "HSL")
+  (data (i32.const 0x036f9e54) "HWB")
+  (data (i32.const 0x036f9e58) "Lab")
+  (data (i32.const 0x036f9e5c) "LCH")
+  (data (i32.const 0x036f9ee0) "A98")
+  (data (i32.const 0x036f9ee4) "ProPhoto")
+  (data (i32.const 0x036f9eec) "XYZ")
+  (func $colorPickerFormatPart (param $document i64) (param $parent i64) (param $slot i32) (param $label i32) (param $length i32)
+    (local $part i64)
+    (local.set $part (call $colorPickerPart (local.get $document) (local.get $parent) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036f98b0) (i32.const 4)))
+    (i64.store (i32.add (global.get $colorPickerFormatParts) (i32.shl (local.get $slot) (i32.const 3))) (local.get $part))
+    (if (i64.eqz (local.get $part)) (then (return)))
+    (call $datalistSetAttribute (local.get $part) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036e5510) (i32.const 6))
+    (call $datalistAppendText (local.get $document) (local.get $part) (local.get $label) (local.get $length)))
+
+  ;; Whether representation $format holds the picked colour in mode $mode:
+  ;; hex, rgb(), hsl() and hwb() an sRGB SDR colour, oklch(), lab() and
+  ;; lch() an SDR mode.
+  (func $colorPickerFormatHolds (param $format i32) (param $mode i32) (result i32)
+    (if (call $colorWellFormatSrgb (local.get $format))
+      (then (return (call $colorPickerFits (f64.min (global.get $colorPickerLightness) (call $colorPickerLightnessMax (local.get $mode)))
+        (call $colorPickerMappedChroma) (global.get $colorPickerHue) (global.get $COLOR_WELL_MODE_SRGB)))))
+    (if (i32.ge_s (call $colorWellFormatSpace (local.get $format)) (i32.const 0))
+      (then (return (i32.eqz (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR))))))
+    (i32.const 1))
+
+  ;; Presses the representation field $index writes the picked colour in,
+  ;; and disables those that do not hold it.
+  (func $colorPickerFormatsShow (param $index i32)
+    (local $slot i32) (local $format i32) (local $mode i32) (local $chosen i32) (local $part i64)
+    (local.set $mode (call $colorWellMode (local.get $index)))
+    (local.set $chosen (call $colorWellRepresentation (local.get $index)))
+    ;; The standard's serialization: hex for sRGB SDR without alpha, else
+    ;; color().
+    (if (i32.eqz (local.get $chosen))
+      (then (local.set $chosen (select (global.get $COLOR_WELL_FORMAT_HEX) (global.get $COLOR_WELL_FORMAT_COLOR)
+        (i32.and (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_SRGB))
+          (f64.ge (global.get $colorPickerAlpha) (f64.const 1)))))))
+    (if (i32.eqz (call $colorPickerFormatHolds (local.get $chosen) (local.get $mode)))
+      (then (local.set $chosen (global.get $COLOR_WELL_FORMAT_COLOR))))
+    (if (i32.or (i32.lt_s (global.get $colorPickerGroup) (i32.const 0))
+          (i32.ne (local.get $chosen) (global.get $colorPickerGroupChosen)))
+      (then (global.set $colorPickerGroup (call $colorPickerFormatGroup (local.get $chosen)))))
+    (global.set $colorPickerGroupChosen (local.get $chosen))
+    (call $colorPickerGroupSelect (global.get $colorPickerGroupWeb) (i32.const 0))
+    (call $colorPickerGroupSelect (global.get $colorPickerGroupPerceptual) (i32.const 1))
+    (call $colorPickerGroupSelect (global.get $colorPickerGroupSpaces) (i32.const 2))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $slot) (global.get $COLOR_PICKER_FORMATS)))
+      (local.set $format (i32.add (local.get $slot) (i32.const 1)))
+      (local.set $part (i64.load (i32.add (global.get $colorPickerFormatParts) (i32.shl (local.get $slot) (i32.const 3)))))
+      (call $specifiedStart (i32.const 8))
+      (if (i32.eq (local.get $format) (local.get $chosen))
+        (then (call $specifiedAppend (i32.const 0x036ffc2d) (i32.const 4)))
+        (else (call $specifiedAppend (i32.const 0x036f98c3) (i32.const 5))))
+      (call $colorPickerSetAttribute (local.get $part) (i32.const 0x036ffc55) (i32.const 12))
+      (call $specifiedStart (i32.const 8))
+      (if (call $colorPickerFormatHolds (local.get $format) (local.get $mode))
+        (then (call $specifiedAppend (i32.const 0x036f98c3) (i32.const 5)))
+        (else (call $specifiedAppend (i32.const 0x036ffc2d) (i32.const 4))))
+      (call $colorPickerSetAttribute (local.get $part) (i32.const 0x036e47d0) (i32.const 13))
+      (call $colorPickerHidden (local.get $part)
+        (i32.ne (call $colorPickerFormatGroup (local.get $format)) (global.get $colorPickerGroup)))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $slots))))
+
+  ;; The representation that choice $target picks, or 0 when $target is no
+  ;; representation choice.
+  (func $colorPickerFormatOf (param $target i64) (result i32)
+    (local $slot i32)
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $slot) (global.get $COLOR_PICKER_FORMATS)))
+      (if (call $colorPickerWithin (local.get $target)
+            (i64.load (i32.add (global.get $colorPickerFormatParts) (i32.shl (local.get $slot) (i32.const 3)))))
+        (then (return (i32.add (local.get $slot) (i32.const 1)))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $slots)))
+    (i32.const 0))
+
+  ;; The status line: the smallest space and range that hold the picked
+  ;; colour, and whether the display shows it as it is or clamps it. The
+  ;; display is the document's color-gamut and dynamic-range media
+  ;; features ($mediaColorGamut 0 sRGB, 1 P3, 2 Rec. 2020;
+  ;; $mediaDynamicRange 1 high), which the host sets from what it
+  ;; presents.
+  (global $colorPickerStatus (mut i64) (i64.const 0))
+  (global $colorPickerStatusHash (mut i32) (i32.const 0))
+  (data (i32.const 0x036f9cd8) "status")
+  (data (i32.const 0x036f9ce0) "Display P3")
+  (data (i32.const 0x036f9cf0) "Rec. 2020")
+  (data (i32.const 0x036f9d00) " SDR")
+  (data (i32.const 0x036f9d08) " HDR")
+  (data (i32.const 0x036f9d10) ". Shown as it is.")
+  (data (i32.const 0x036f9d28) ". Shown clamped to ")
+  (data (i32.const 0x036f9d48) "In ")
+  (data (i32.const 0x036f9d4c) ".")
+
+  ;; The smallest mode whose gamut holds the picked colour: a space in SDR,
+  ;; else in HDR, else the well's mode.
+  (func $colorPickerColourMode (result i32)
+    (local $mode i32) (local $lightness f64) (local $chroma f64) (local $candidate i32)
+    (local.set $mode (call $colorPickerMode))
+    (local.set $lightness (f64.min (global.get $colorPickerLightness) (call $colorPickerLightnessMax (local.get $mode))))
+    (local.set $chroma (call $colorPickerMappedChroma))
+    (local.set $candidate (i32.const 1))
+    (block $done (loop $candidates
+      (br_if $done (i32.gt_u (local.get $candidate) (i32.const 7)))
+      (if (i32.and (local.get $candidate) (i32.const 3))
+        (then
+          (if (call $colorPickerFits (local.get $lightness) (local.get $chroma) (global.get $colorPickerHue) (local.get $candidate))
+            (then (return (local.get $candidate))))))
+      ;; 1, 2, 3, then 5, 6, 7.
+      (local.set $candidate (i32.add (local.get $candidate)
+        (select (i32.const 2) (i32.const 1) (i32.eq (local.get $candidate) (i32.const 3)))))
+      (br $candidates)))
+    (local.get $mode))
+
+  ;; Appends the name of mode $mode: its space and range.
+  (func $colorPickerAppendModeName (param $mode i32)
+    (if (i32.eq (i32.and (local.get $mode) (i32.const 3)) (global.get $COLOR_WELL_MODE_SRGB)) (then (call $specifiedAppend (i32.const 0x036f9898) (i32.const 4))))
+    (if (i32.eq (i32.and (local.get $mode) (i32.const 3)) (global.get $COLOR_WELL_MODE_DISPLAY_P3)) (then (call $specifiedAppend (i32.const 0x036f9ce0) (i32.const 10))))
+    (if (i32.eq (i32.and (local.get $mode) (i32.const 3)) (global.get $COLOR_WELL_MODE_REC2020)) (then (call $specifiedAppend (i32.const 0x036f9cf0) (i32.const 9))))
+    (call $specifiedAppend (select (i32.const 0x036f9d08) (i32.const 0x036f9d00)
+      (i32.ne (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR)) (i32.const 0))) (i32.const 4)))
+
+  ;; Writes the status line of the open picker when it changes. A value
+  ;; outside the gamut of the well's mode (one typed, pasted or set by
+  ;; script; the picker's own picks stay inside) keeps its channels, and
+  ;; the line says the picker shows it clamped to the edge.
+  (data (i32.const 0x036f9f00) "Outside ")
+  (data (i32.const 0x036f9f10) ". Shown clamped to its edge.")
+  (func $colorPickerStatusShow (param $document i64)
+    (local $colour i32) (local $display i32) (local $shownSpace i32) (local $hash i32) (local $text i32) (local $length i32)
+    (local $mode i32) (local $outside i32)
+    (if (i64.eqz (global.get $colorPickerStatus)) (then (return)))
+    (local.set $mode (call $colorPickerMode))
+    (local.set $colour (call $colorPickerColourMode))
+    (local.set $display (i32.or (i32.add (global.get $mediaColorGamut) (i32.const 1))
+      (select (global.get $COLOR_WELL_MODE_HDR) (i32.const 0) (global.get $mediaDynamicRange))))
+    (local.set $outside (call $colorPickerValueOutside (local.get $mode)))
+    (call $specifiedStart (i32.const 96))
+    (if (local.get $outside)
+      (then
+        (call $specifiedAppend (i32.const 0x036f9f00) (i32.const 8))
+        (call $colorPickerAppendModeName (local.get $mode))
+        (call $specifiedAppend (i32.const 0x036f9f10) (i32.const 28)))
+      (else
+    (call $specifiedAppend (i32.const 0x036f9d48) (i32.const 3))
+    (call $colorPickerAppendModeName (local.get $colour))
+    (if (i32.and
+          (i32.le_u (i32.and (local.get $colour) (i32.const 3)) (i32.and (local.get $display) (i32.const 3)))
+          (i32.le_u (i32.and (local.get $colour) (global.get $COLOR_WELL_MODE_HDR)) (i32.and (local.get $display) (global.get $COLOR_WELL_MODE_HDR))))
+      (then (call $specifiedAppend (i32.const 0x036f9d10) (i32.const 17)))
+      (else
+        (call $specifiedAppend (i32.const 0x036f9d28) (i32.const 19))
+        (local.set $shownSpace (select (i32.and (local.get $colour) (i32.const 3)) (i32.and (local.get $display) (i32.const 3))
+          (i32.lt_u (i32.and (local.get $colour) (i32.const 3)) (i32.and (local.get $display) (i32.const 3)))))
+        (call $colorPickerAppendModeName (i32.or (local.get $shownSpace)
+          (i32.and (i32.and (local.get $colour) (local.get $display)) (global.get $COLOR_WELL_MODE_HDR))))
+        (call $specifiedAppend (i32.const 0x036f9d4c) (i32.const 1))))))
+    ;; Sampling, the line says what a press does.
+    (if (i32.eq (global.get $colorPickerSampling) (i32.const 1))
+      (then
+        (call $specifiedStart (i32.const 40))
+        (call $specifiedAppend (i32.const 0x036f9f50) (i32.const 34))))
+    (local.set $hash (call $datalistHash (i32.const -2128831035) (global.get $specifiedPointer) (global.get $specifiedLength)))
+    (if (i32.eq (local.get $hash) (global.get $colorPickerStatusHash)) (then (return)))
+    (global.set $colorPickerStatusHash (local.get $hash))
+    (local.set $length (global.get $specifiedLength))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $specifiedPointer) (local.get $length))
+    (call $datalistClear (global.get $colorPickerStatus))
+    (call $datalistAppendText (local.get $document) (global.get $colorPickerStatus) (local.get $text) (local.get $length)))
+
+  ;; The tabs: Picker (0) shows the plane and the strips; Names (1) shows
+  ;; the CSS named colours (the table of colors.watpart, $colorNamedTable)
+  ;; as a list of swatches, which a press takes. The other parts stay.
+  (global $colorPickerTab (mut i32) (i32.const 0))
+  (global $colorPickerTabParts i32 (i32.const 0x036f9da0))
+  (global $colorPickerNames (mut i64) (i64.const 0))
+  (global $colorPickerNamesFilled (mut i32) (i32.const 0))
+  (data (i32.const 0x036f9d50) "tablist")
+  (data (i32.const 0x036f9d58) "Picker")
+  (data (i32.const 0x036f9d60) "Names")
+  (data (i32.const 0x036f9d68) "tabs")
+  (data (i32.const 0x036f9d70) "names")
+  (data (i32.const 0x036f9d78) "Colour names")
+
+  (func $colorPickerTabPart (param $document i64) (param $parent i64) (param $slot i32) (param $label i32) (param $length i32)
+    (local $part i64)
+    (local.set $part (call $colorPickerPart (local.get $document) (local.get $parent) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036e4850) (i32.const 3)))
+    (i64.store (i32.add (global.get $colorPickerTabParts) (i32.shl (local.get $slot) (i32.const 3))) (local.get $part))
+    (if (i64.eqz (local.get $part)) (then (return)))
+    (call $datalistSetAttribute (local.get $part) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036e4850) (i32.const 3))
+    (call $datalistAppendText (local.get $document) (local.get $part) (local.get $label) (local.get $length)))
+
+  ;; The tab that $target is, or -1.
+  (func $colorPickerTabOf (param $target i64) (result i32)
+    (if (call $colorPickerWithin (local.get $target) (i64.load (global.get $colorPickerTabParts))) (then (return (i32.const 0))))
+    (if (call $colorPickerWithin (local.get $target) (i64.load offset=8 (global.get $colorPickerTabParts))) (then (return (i32.const 1))))
+    (i32.const -1))
+
+  ;; Sets attribute hidden on $element when $hidden, else removes it.
+  (func $colorPickerHidden (param $element i64) (param $hidden i32)
+    (if (i64.eqz (local.get $element)) (then (return)))
+    (if (local.get $hidden)
+      (then
+        (call $specifiedStart (i32.const 1))
+        (call $colorPickerSetAttribute (local.get $element) (i32.const 0x036ffc38) (i32.const 6)))
+      (else (drop (call $removeElementAttribute (local.get $element) (i32.const 0x036ffc38) (i32.const 6))))))
+
+  ;; Shows the parts of tab $colorPickerTab: the tabs' selection, the plane
+  ;; and the strips or the names, which fill at their first showing.
+  (func $colorPickerTabShow (param $document i64)
+    (local $names i32)
+    (local.set $names (i32.eq (global.get $colorPickerTab) (i32.const 1)))
+    (call $specifiedStart (i32.const 8))
+    (if (local.get $names)
+      (then (call $specifiedAppend (i32.const 0x036f98c3) (i32.const 5)))
+      (else (call $specifiedAppend (i32.const 0x036ffc2d) (i32.const 4))))
+    (call $colorPickerSetAttribute (i64.load (global.get $colorPickerTabParts)) (i32.const 0x036ffc1f) (i32.const 13))
+    (call $specifiedStart (i32.const 8))
+    (if (local.get $names)
+      (then (call $specifiedAppend (i32.const 0x036ffc2d) (i32.const 4)))
+      (else (call $specifiedAppend (i32.const 0x036f98c3) (i32.const 5))))
+    (call $colorPickerSetAttribute (i64.load offset=8 (global.get $colorPickerTabParts)) (i32.const 0x036ffc1f) (i32.const 13))
+    (call $colorPickerHidden (global.get $colorPickerPlane) (local.get $names))
+    (call $colorPickerHidden (global.get $colorPickerHueStrip) (local.get $names))
+    (call $colorPickerHidden (global.get $colorPickerAlphaStrip) (local.get $names))
+    (call $colorPickerHidden (global.get $colorPickerNames) (i32.eqz (local.get $names)))
+    (if (i32.and (local.get $names) (i32.eqz (global.get $colorPickerNamesFilled)))
+      (then
+        (global.set $colorPickerNamesFilled (i32.const 1))
+        (call $colorPickerNamesFill (local.get $document)))))
+
+  ;; Appends a row for each named colour to the names list: a swatch of
+  ;; the colour and its name in a span.
+  (func $colorPickerNamesFill (param $document i64)
+    (local $cursor i32) (local $length i32) (local $row i64) (local $swatch i64) (local $name i64)
+    (local.set $cursor (global.get $colorNamedTable))
+    (block $done (loop $names
+      (local.set $length (i32.load8_u (local.get $cursor)))
+      (br_if $done (i32.eqz (local.get $length)))
+      (local.set $row (call $datalistAppendElement (local.get $document) (global.get $colorPickerNames) (i32.const 0x036f99a0) (i32.const 1)))
+      (br_if $done (i64.eqz (local.get $row)))
+      (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036ffc18) (i32.const 6))
+      (local.set $swatch (call $datalistAppendElement (local.get $document) (local.get $row) (i32.const 0x036ffc09) (i32.const 1)))
+      (if (i64.ne (local.get $swatch) (i64.const 0))
+        (then (call $colorPickerSetVariable (local.get $swatch) (i32.const 0x036f9814) (i32.const 5)
+          (i32.add (local.get $cursor) (i32.const 1)) (local.get $length))))
+      (local.set $name (call $datalistAppendElement (local.get $document) (local.get $row) (i32.const 0x036ffc04) (i32.const 4)))
+      (call $datalistAppendText (local.get $document) (local.get $name) (i32.add (local.get $cursor) (i32.const 1)) (local.get $length))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (local.get $length) (i32.const 4))))
+      (br $names))))
+
+  ;; The table entry of the names row that holds $target, or 0.
+  (func $colorPickerNameOf (param $target i64) (result i32)
+    (local $row i32) (local $index i32) (local $child i32) (local $cursor i32)
+    (if (i32.eqz (call $colorPickerWithin (local.get $target) (global.get $colorPickerNames))) (then (return (i32.const 0))))
+    (if (i64.eq (local.get $target) (global.get $colorPickerNames)) (then (return (i32.const 0))))
+    ;; The row: the ancestor of $target whose parent is the list.
+    (local.set $row (i32.wrap_i64 (local.get $target)))
+    (block $found (loop $up
+      (br_if $found (i32.eq (i32.load offset=16 (call $slotNode (local.get $row))) (i32.wrap_i64 (global.get $colorPickerNames))))
+      (local.set $row (i32.load offset=16 (call $slotNode (local.get $row))))
+      (br $up)))
+    (local.set $child (i32.load offset=20 (call $slotNode (i32.wrap_i64 (global.get $colorPickerNames)))))
+    (block $counted (loop $siblings
+      (br_if $counted (i32.or (i32.eqz (local.get $child)) (i32.eq (local.get $child) (local.get $row))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $siblings)))
+    (local.set $cursor (global.get $colorNamedTable))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (i32.load8_u (local.get $cursor))))
+      (if (i32.eqz (local.get $index)) (then (return (local.get $cursor))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.load8_u (local.get $cursor)) (i32.const 4))))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; The option of the suggestion swatch that holds $target, or 0.
+  (func $colorPickerSwatchOf (param $target i64) (result i32)
+    (local $i i32)
+    (block $done (loop $swatches
+      (br_if $done (i32.ge_u (local.get $i) (global.get $colorPickerSwatchCount)))
+      (if (call $colorPickerWithin (local.get $target)
+            (i64.load (i32.add (global.get $colorPickerSwatches) (i32.shl (local.get $i) (i32.const 4)))))
+        (then (return (i32.load offset=8 (i32.add (global.get $colorPickerSwatches) (i32.shl (local.get $i) (i32.const 4)))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $swatches)))
+    (i32.const 0))
+
+  ;; The suggestion swatches the parts hold: for each, its element handle
+  ;; (offset 0) and its option's index (8), 16 bytes, allocated.
+  (global $colorPickerSwatches (mut i32) (i32.const 0))
+  (global $colorPickerSwatchCount (mut i32) (i32.const 0))
+
+  ;; The picker element of field $index, created in its user-agent root
+  ;; when the root has none. 0 with the error.
+  (func $colorPickerPopupOf (param $index i32) (result i64)
+    (local $rootIndex i32) (local $child i32) (local $popup i64)
+    (call $inputAttachUserAgentRoot (local.get $index))
+    (local.set $rootIndex (call $inputUserAgentRoot (local.get $index)))
+    (if (i32.eqz (local.get $rootIndex)) (then (return (i64.const 0))))
+    (local.set $child (call $userAgentRootChildWithRole (local.get $rootIndex) (i32.const 0x036f9820) (i32.const 6)))
+    (if (local.get $child) (then (return (call $handleForIndex (local.get $child)))))
+    (local.set $popup (call $datalistAppendElement (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $index))))
+      (call $handleForIndex (local.get $rootIndex)) (i32.const 0x036ffc00) (i32.const 3)))
+    (if (i64.eqz (local.get $popup)) (then (return (i64.const 0))))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036f9820) (i32.const 6))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc62) (i32.const 5) (i32.const 0x036f9828) (i32.const 6))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc45) (i32.const 10) (i32.const 0x036f9888) (i32.const 13))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc38) (i32.const 6) (i32.const 0) (i32.const 0))
+    (local.get $popup))
+
+  ;; Parses CSS colour [$pointer, +$length) into the picked colour: its
+  ;; OKLCH lightness, chroma (to the plane's) and hue (a grey keeps the
+  ;; hue), and alpha. Returns 0, the picked colour unchanged, for text
+  ;; that is no colour or is currentcolor, which has no element to take its
+  ;; colour from.
+  (func $colorPickerParse (param $pointer i32) (param $length i32) (result i32)
+    (local $prepared i32) (local $status i32) (local $savedScheme i32) (local $converted i32)
+    (call $colorEnsureInit)
+    (local.set $status (i32.const 2))
+    (local.set $prepared (call $colorPrepare (local.get $pointer) (local.get $length)))
+    (local.set $savedScheme (global.get $colorSchemeDark))
+    (global.set $colorSchemeDark (i32.const 0))
+    (if (i32.ge_s (local.get $prepared) (i32.const 0))
+      (then (local.set $status (call $colorParseValue (local.get $prepared)))))
+    (global.set $colorSchemeDark (local.get $savedScheme))
+    (if (local.get $status) (then (return (i32.const 0))))
+    (local.set $converted (call $allocateTransient (global.get $COLOR_MIX_OPERAND_SIZE)))
+    (if (i32.eqz (call $color_mix_convert (call $colorOperand) (global.get $COLOR_MIX_SPACE_OKLCH) (local.get $converted)))
+      (then (return (i32.const 0))))
+    (global.set $colorPickerLightness (f64.min (global.get $COLOR_PICKER_HDR_LIGHTNESS) (f64.max (f64.const 0) (f64.load (local.get $converted)))))
+    (global.set $colorPickerChroma (f64.min (global.get $COLOR_PICKER_PLANE_CHROMA) (f64.max (f64.const 0) (f64.load offset=8 (local.get $converted)))))
+    (if (f64.ge (global.get $colorPickerChroma) (f64.const 0.0001))
+      (then (global.set $colorPickerHue (f64.load offset=16 (local.get $converted)))))
+    (global.set $colorPickerAlpha (f64.load (i32.add (local.get $converted) (global.get $COLOR_MIX_OPERAND_ALPHA))))
+    (i32.const 1))
+
+  ;; Reads the value of field $index as the picked colour; a value that
+  ;; does not parse is opaque black, as the sanitization gives.
+  (func $colorPickerRead (param $index i32)
+    (drop (call $inputControlApiValue (local.get $index)))
+    (if (call $colorPickerParse (global.get $outputPointer) (global.get $outputLength)) (then (return)))
+    (global.set $colorPickerLightness (f64.const 0))
+    (global.set $colorPickerChroma (f64.const 0))
+    (global.set $colorPickerAlpha (f64.const 1)))
+
+  ;; OKLCH colour ($lightness, $chroma, $hue) converted to the space of
+  ;; mode $mode (input-color.watpart $colorWellConvert), as a transient
+  ;; operand, or 0 with the error.
+  (func $colorPickerConvert (param $lightness f64) (param $chroma f64) (param $hue f64) (param $mode i32) (result i32)
+    (local $operand i32)
+    (local.set $operand (call $allocateTransient (global.get $COLOR_MIX_OPERAND_SIZE)))
+    (f64.store (local.get $operand) (local.get $lightness))
+    (f64.store offset=8 (local.get $operand) (local.get $chroma))
+    (f64.store offset=16 (local.get $operand) (local.get $hue))
+    (f64.store (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_ALPHA)) (f64.const 1))
+    (i32.store (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_MISSING)) (i32.const 0))
+    (i32.store (i32.add (local.get $operand) (global.get $COLOR_MIX_OPERAND_SPACE)) (global.get $COLOR_MIX_SPACE_OKLCH))
+    (call $colorWellConvert (local.get $operand) (local.get $mode)))
+
+  ;; The largest channel the space of mode $mode holds: 1, or the HDR peak.
+  (func $colorPickerChannelMax (param $mode i32) (result f64)
+    (select (global.get $COLOR_WELL_HDR_PEAK) (f64.const 1)
+      (i32.ne (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR)) (i32.const 0))))
+
+  ;; Whether OKLCH colour ($lightness, $chroma, $hue) lies in the gamut of
+  ;; mode $mode, with a tolerance for rounding.
+  (func $colorPickerFits (param $lightness f64) (param $chroma f64) (param $hue f64) (param $mode i32) (result i32)
+    (local $converted i32) (local $component i32) (local $value f64) (local $top f64)
+    (local.set $converted (call $colorPickerConvert (local.get $lightness) (local.get $chroma) (local.get $hue) (local.get $mode)))
+    (if (i32.eqz (local.get $converted)) (then (return (i32.const 0))))
+    (local.set $top (f64.add (call $colorPickerChannelMax (local.get $mode)) (f64.const 0.00001)))
+    (block $done (loop $components
+      (br_if $done (i32.ge_u (local.get $component) (i32.const 3)))
+      (local.set $value (f64.load (i32.add (local.get $converted) (i32.shl (local.get $component) (i32.const 3)))))
+      (if (i32.or (f64.lt (local.get $value) (f64.const -0.00001)) (f64.gt (local.get $value) (local.get $top)))
+        (then (return (i32.const 0))))
+      (local.set $component (i32.add (local.get $component) (i32.const 1)))
+      (br $components)))
+    (i32.const 1))
+
+  ;; The largest chroma, to the plane's, at which OKLCH lightness
+  ;; $lightness and hue $hue lie in the gamut of mode $mode; none at black
+  ;; and at the top of the range.
+  (func $colorPickerMaximumChroma (param $lightness f64) (param $hue f64) (param $mode i32) (result f64)
+    (local $low f64) (local $high f64) (local $middle f64) (local $step i32)
+    (if (i32.or (f64.le (local.get $lightness) (f64.const 0))
+          (f64.ge (local.get $lightness) (call $colorPickerLightnessMax (local.get $mode))))
+      (then (return (f64.const 0))))
+    (local.set $high (global.get $COLOR_PICKER_PLANE_CHROMA))
+    (if (call $colorPickerFits (local.get $lightness) (local.get $high) (local.get $hue) (local.get $mode))
+      (then (return (local.get $high))))
+    (block $done (loop $halves
+      (br_if $done (i32.ge_u (local.get $step) (i32.const 16)))
+      (local.set $middle (f64.mul (f64.add (local.get $low) (local.get $high)) (f64.const 0.5)))
+      (if (call $colorPickerFits (local.get $lightness) (local.get $middle) (local.get $hue) (local.get $mode))
+        (then (local.set $low (local.get $middle)))
+        (else (local.set $high (local.get $middle))))
+      (local.set $step (i32.add (local.get $step) (i32.const 1)))
+      (br $halves)))
+    (local.get $low))
+
+  ;; The picked chroma held to the gamut of the well's mode at the picked
+  ;; lightness (to the mode's range) and hue.
+  (func $colorPickerMappedChroma (result f64)
+    (local $mode i32) (local $lightness f64)
+    (local.set $mode (call $colorPickerMode))
+    (local.set $lightness (f64.min (global.get $colorPickerLightness) (call $colorPickerLightnessMax (local.get $mode))))
+    (if (call $colorPickerFits (local.get $lightness) (global.get $colorPickerChroma) (global.get $colorPickerHue) (local.get $mode))
+      (then (return (global.get $colorPickerChroma))))
+    (f64.min (global.get $colorPickerChroma)
+      (call $colorPickerMaximumChroma (local.get $lightness) (global.get $colorPickerHue) (local.get $mode))))
+
+  ;; Appends number $value to the specified buffer.
+  (func $colorPickerNumber (param $value f64)
+    (call $specifiedAppend (call $cssNumberText (f64.add (local.get $value) (f64.const 0))) (global.get $cssNumberTextLength)))
+
+  ;; Appends the picked colour, held to the gamut of $mode, in the syntax
+  ;; of the mode's space without its closing parenthesis: color(<space>
+  ;; and its three channels, clamped against rounding. Returns 0 when the
+  ;; colour does not convert.
+  (func $colorPickerAppendColour (param $mode i32) (result i32)
+    (local $converted i32) (local $component i32) (local $top f64)
+    (local.set $converted (call $colorPickerConvert
+      (f64.min (global.get $colorPickerLightness) (call $colorPickerLightnessMax (local.get $mode)))
+      (call $colorPickerMappedChroma) (global.get $colorPickerHue) (local.get $mode)))
+    (if (i32.eqz (local.get $converted)) (then (return (i32.const 0))))
+    (local.set $top (call $colorPickerChannelMax (local.get $mode)))
+    (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_SRGB)) (then (call $specifiedAppend (i32.const 0x036f97d8) (i32.const 11))))
+    (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_DISPLAY_P3)) (then (call $specifiedAppend (i32.const 0x036f97e8) (i32.const 17))))
+    (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_REC2020)) (then (call $specifiedAppend (i32.const 0x036f9ba0) (i32.const 14))))
+    (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_SRGB) (global.get $COLOR_WELL_MODE_HDR)))
+      (then (call $specifiedAppend (i32.const 0x036f9bb0) (i32.const 18))))
+    (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_DISPLAY_P3) (global.get $COLOR_WELL_MODE_HDR)))
+      (then (call $specifiedAppend (i32.const 0x036f9bc8) (i32.const 24))))
+    (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_REC2020) (global.get $COLOR_WELL_MODE_HDR)))
+      (then (call $specifiedAppend (i32.const 0x036f9be0) (i32.const 21))))
+    (block $done (loop $components
+      (br_if $done (i32.ge_u (local.get $component) (i32.const 3)))
+      (if (local.get $component) (then (call $specifiedAppend (i32.const 0x036f9990) (i32.const 1))))
+      (call $colorWellNumber (f64.min (local.get $top) (f64.max (f64.const 0)
+        (f64.load (i32.add (local.get $converted) (i32.shl (local.get $component) (i32.const 3)))))))
+      (local.set $component (i32.add (local.get $component) (i32.const 1)))
+      (br $components)))
+    (i32.const 1))
+
+  ;; Sets field $index to the picked colour, held to the gamut of its mode,
+  ;; as the user does: a change of the value is a value edit that fires
+  ;; input in batch $batch.
+  (func $colorPickerCommit (param $batch i32)
+    (local $index i32) (local $text i32) (local $length i32)
+    (if (i64.eqz (global.get $colorPickerField)) (then (return)))
+    (if (i32.eqz (call $datalistLive (global.get $colorPickerField))) (then (return)))
+    (local.set $index (i32.wrap_i64 (global.get $colorPickerField)))
+    ;; The value in the syntax of the mode's space, which the sanitization
+    ;; keeps (input-color.watpart).
+    (call $specifiedStart (i32.const 64))
+    (if (i32.eqz (call $colorPickerAppendColour (call $colorPickerMode))) (then (return)))
+    (if (f64.lt (global.get $colorPickerAlpha) (f64.const 1))
+      (then
+        (call $specifiedAppend (i32.const 0x036f99d0) (i32.const 3))
+        (call $colorPickerNumber (call $numberRound (global.get $colorPickerAlpha) (i32.const 4)))))
+    (call $specifiedAppend (i32.const 0x036f9998) (i32.const 1))
+    (local.set $length (global.get $specifiedLength))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $specifiedPointer) (local.get $length))
+    (call $colorWellSanitize (local.get $index) (local.get $text) (local.get $length))
+    (local.set $length (global.get $outputLength))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $outputPointer) (local.get $length))
+    (global.set $colorPickerValueHash (call $datalistHash (i32.const -2128831035) (local.get $text) (local.get $length)))
+    (drop (call $inputControlApiValue (local.get $index)))
+    (if (call $stringsEqual (local.get $text) (local.get $length) (global.get $outputPointer) (global.get $outputLength))
+      (then (return)))
+    (drop (call $inputControlValueSetSteps (local.get $index) (local.get $text) (local.get $length)))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_VALUE_EDITED) (i32.const 0) (i32.const 0) (i32.const 0)
+      (global.get $colorPickerField) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (global.get $colorPickerField)))
+
+  ;; Sets attribute style of $element to the specified buffer, unless it
+  ;; holds it.
+  (func $colorPickerSetStyle (param $element i64)
+    (call $colorPickerSetAttribute (local.get $element) (i32.const 0x036ffc32) (i32.const 5)))
+
+  ;; Sets attribute $name/$length of $element to the specified buffer,
+  ;; unless it holds it.
+  (func $colorPickerSetAttribute (param $element i64) (param $name i32) (param $length i32)
+    (local $attribute i32)
+    (if (i64.eqz (local.get $element)) (then (return)))
+    (local.set $attribute (call $findAttribute (call $slotNode (i32.wrap_i64 (local.get $element))) (local.get $name) (local.get $length)))
+    (if (local.get $attribute)
+      (then
+        (if (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+              (global.get $specifiedPointer) (global.get $specifiedLength))
+          (then (return)))))
+    (call $datalistSetAttribute (local.get $element) (local.get $name) (local.get $length)
+      (global.get $specifiedPointer) (global.get $specifiedLength)))
+
+  ;; Places thumb $thumb at ($x, $y) percent of its part, or at $x percent
+  ;; across the middle of a strip when $y is NaN, and paints it the colour
+  ;; [$colour, +$length).
+  (func $colorPickerPlaceThumb (param $thumb i64) (param $x f64) (param $y f64) (param $colour i32) (param $length i32)
+    (call $specifiedStart (i32.const 96))
+    (call $specifiedAppend (i32.const 0x036f98c8) (i32.const 6))
+    (call $colorPickerNumber (call $numberRound (local.get $x) (i32.const 3)))
+    (if (f64.eq (local.get $y) (local.get $y))
+      (then
+        (call $specifiedAppend (i32.const 0x036f9968) (i32.const 8))
+        (call $colorPickerNumber (call $numberRound (local.get $y) (i32.const 3)))))
+    (call $specifiedAppend (i32.const 0x036f9970) (i32.const 1))
+    (call $specifiedAppend (i32.const 0x036f9a18) (i32.const 14))
+    (call $specifiedAppend (local.get $colour) (local.get $length))
+    (call $colorPickerSetStyle (local.get $thumb)))
+
+  ;; Sets the style of $element to custom property $name/$nameLength
+  ;; holding [$value, +$length).
+  (func $colorPickerSetVariable (param $element i64) (param $name i32) (param $nameLength i32) (param $value i32) (param $length i32)
+    (if (i64.eqz (local.get $element)) (then (return)))
+    (call $specifiedStart (i32.add (local.get $length) (i32.const 8)))
+    (call $specifiedAppend (local.get $name) (local.get $nameLength))
+    (call $specifiedAppend (local.get $value) (local.get $length))
+    (call $colorPickerSetStyle (local.get $element)))
+
+  ;; Appends element $name/$length of class $class/$classLength to
+  ;; $parent; returns it.
+  (func $colorPickerPart (param $document i64) (param $parent i64) (param $name i32) (param $length i32)
+    (param $class i32) (param $classLength i32) (result i64)
+    (local $element i64)
+    (local.set $element (call $datalistAppendElement (local.get $document) (local.get $parent) (local.get $name) (local.get $length)))
+    (if (i64.ne (local.get $element) (i64.const 0))
+      (then (call $datalistSetAttribute (local.get $element) (i32.const 0x036ffc62) (i32.const 5) (local.get $class) (local.get $classLength))))
+    (local.get $element))
+
+  ;; Builds the parts of picker $popup for field $index; the update fills
+  ;; them.
+  (func $colorPickerBuild (param $popup i64) (param $index i32)
+    (local $document i64) (local $preview i64) (local $i i32)
+    (local.set $document (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $index)))))
+    (call $datalistClear (local.get $popup))
+    (global.set $colorPickerShownHue (f64.const nan))
+    (global.set $colorPickerShownValue (i32.const 0))
+    (global.set $colorPickerBuiltMode (call $colorWellMode (local.get $index)))
+    ;; The tabs.
+    (global.set $colorPickerTab (i32.const 0))
+    (global.set $colorPickerNamesFilled (i32.const 0))
+    (local.set $preview (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9d68) (i32.const 4)))
+    (if (i64.ne (local.get $preview) (i64.const 0))
+      (then (call $datalistSetAttribute (local.get $preview) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036f9d50) (i32.const 7))))
+    (call $colorPickerTabPart (local.get $document) (local.get $preview) (i32.const 0) (i32.const 0x036f9d58) (i32.const 6))
+    (call $colorPickerTabPart (local.get $document) (local.get $preview) (i32.const 1) (i32.const 0x036f9d60) (i32.const 5))
+    ;; The plane ($colorPickerPlanePaint paints it) and its thumb.
+    (global.set $colorPickerPlane (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9830) (i32.const 5)))
+    (if (i64.eqz (global.get $colorPickerPlane)) (then (return)))
+    (global.set $colorPickerPlaneThumb (call $colorPickerPart (local.get $document) (global.get $colorPickerPlane) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036f9838) (i32.const 5)))
+    ;; The strips.
+    (global.set $colorPickerHueStrip (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9840) (i32.const 9)))
+    (global.set $colorPickerHueThumb (call $colorPickerPart (local.get $document) (global.get $colorPickerHueStrip) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036f9838) (i32.const 5)))
+    ;; The alpha strip: Sandom offers alpha with or without the alpha
+    ;; attribute.
+    (global.set $colorPickerAlphaStrip (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9850) (i32.const 11)))
+    (global.set $colorPickerAlphaThumb (call $colorPickerPart (local.get $document) (global.get $colorPickerAlphaStrip) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036f9838) (i32.const 5)))
+    ;; The names list, which the Names tab shows.
+    (global.set $colorPickerNames (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036ffc00) (i32.const 3)
+      (i32.const 0x036f9d70) (i32.const 5)))
+    (if (i64.ne (global.get $colorPickerNames) (i64.const 0))
+      (then
+        (call $datalistSetAttribute (global.get $colorPickerNames) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036ffc10) (i32.const 7))
+        (call $datalistSetAttribute (global.get $colorPickerNames) (i32.const 0x036ffc45) (i32.const 10) (i32.const 0x036f9d78) (i32.const 12))))
+    ;; The colour before and after the edit.
+    (local.set $preview (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9860) (i32.const 7)))
+    (global.set $colorPickerBefore (call $colorPickerPart (local.get $document) (local.get $preview) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036f9868) (i32.const 6)))
+    (global.set $colorPickerAfter (call $colorPickerPart (local.get $document) (local.get $preview) (i32.const 0x036ffc04) (i32.const 4)
+      (i32.const 0x036f9870) (i32.const 5)))
+    ;; The eyedroppers beside it: the page always, the screen when the
+    ;; host gives one.
+    (global.set $colorPickerSampling (i32.const 0))
+    (global.set $colorPickerPagePart (call $colorPickerButtonPart (local.get $document) (local.get $preview)
+      (i32.const 0x036f9f88) (i32.const 9) (i32.const 0x036f9fb8) (i32.const 14)))
+    (global.set $colorPickerScreenPart (i64.const 0))
+    (if (global.get $colorPickerScreenEyedropper)
+      (then (global.set $colorPickerScreenPart (call $colorPickerButtonPart (local.get $document) (local.get $preview)
+        (i32.const 0x036f9f94) (i32.const 11) (i32.const 0x036f9fc8) (i32.const 16)))))
+    ;; The space and range choices.
+    (local.set $preview (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9878) (i32.const 5)))
+    (call $colorPickerModePart (local.get $document) (local.get $preview) (i32.const 0) (i32.const 0x036f9898) (i32.const 4) (i32.const 4))
+    (call $colorPickerModePart (local.get $document) (local.get $preview) (i32.const 1) (i32.const 0x036f98a0) (i32.const 2) (i32.const 4))
+    (call $colorPickerModePart (local.get $document) (local.get $preview) (i32.const 2) (i32.const 0x036f98a4) (i32.const 4) (i32.const 4))
+    (call $colorPickerModePart (local.get $document) (local.get $preview) (i32.const 3) (i32.const 0x036f98a8) (i32.const 3) (i32.const 10))
+    (call $colorPickerModePart (local.get $document) (local.get $preview) (i32.const 4) (i32.const 0x036f98ac) (i32.const 3) (i32.const 4))
+    ;; The representation groups and their choices.
+    (global.set $colorPickerGroup (i32.const -1))
+    (local.set $preview (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9d68) (i32.const 4)))
+    (if (i64.ne (local.get $preview) (i64.const 0))
+      (then (call $datalistSetAttribute (local.get $preview) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036f9d50) (i32.const 7))))
+    (global.set $colorPickerGroupWeb (call $colorPickerGroupPart (local.get $document) (local.get $preview) (i32.const 0x036f9fa0) (i32.const 3)))
+    (global.set $colorPickerGroupPerceptual (call $colorPickerGroupPart (local.get $document) (local.get $preview) (i32.const 0x036f9fa4) (i32.const 10)))
+    (global.set $colorPickerGroupSpaces (call $colorPickerGroupPart (local.get $document) (local.get $preview) (i32.const 0x036f9fb0) (i32.const 6)))
+    (local.set $preview (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9878) (i32.const 5)))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 0) (i32.const 0x036f9cc0) (i32.const 3))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 1) (i32.const 0x036f9cc4) (i32.const 3))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 2) (i32.const 0x036f9cc8) (i32.const 7))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 3) (i32.const 0x036f9cd0) (i32.const 5))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 4) (i32.const 0x036f9e50) (i32.const 3))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 5) (i32.const 0x036f9e54) (i32.const 3))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 6) (i32.const 0x036f9e58) (i32.const 3))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 7) (i32.const 0x036f9e5c) (i32.const 3))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 8) (i32.const 0x036f9ee0) (i32.const 3))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 9) (i32.const 0x036f9ee4) (i32.const 8))
+    (call $colorPickerFormatPart (local.get $document) (local.get $preview) (i32.const 10) (i32.const 0x036f9eec) (i32.const 3))
+    ;; The loupe of the page eyedropper.
+    (call $colorPickerLoupeBuild (local.get $document) (local.get $popup))
+    ;; The status line, which $colorPickerStatusShow writes.
+    (global.set $colorPickerStatusHash (i32.const 0))
+    (global.set $colorPickerStatus (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+      (i32.const 0x036f9cd8) (i32.const 6)))
+    ;; The value as text: a text field.
+    (global.set $colorPickerValueText (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f9b70) (i32.const 5)
+      (i32.const 0x036f9880) (i32.const 5)))
+    (if (i64.ne (global.get $colorPickerValueText) (i64.const 0))
+      (then (call $datalistSetAttribute (global.get $colorPickerValueText) (i32.const 0x036ffc45) (i32.const 10) (i32.const 0x036f9b88) (i32.const 12))))
+    (call $colorPickerBuildSuggestions (local.get $document) (local.get $popup) (local.get $index)))
+
+  ;; Appends the suggestions of field $index to $popup: a swatch for each
+  ;; option of its list whose value is a colour, in tree order.
+  (func $colorPickerBuildSuggestions (param $document i64) (param $popup i64) (param $index i32)
+    (local $count i32) (local $i i32) (local $option i32) (local $value i32) (local $length i32)
+    (local $part i64) (local $swatch i64) (local $kept i32)
+    (call $free (global.get $colorPickerSwatches))
+    (global.set $colorPickerSwatches (i32.const 0))
+    (global.set $colorPickerSwatchCount (i32.const 0))
+    (local.set $count (call $datalistCollect (local.get $index) (i32.const 0) (i32.const 0)))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (global.set $colorPickerSwatches (call $allocate (i32.shl (local.get $count) (i32.const 4))))
+    (block $done (loop $options
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $option (i32.load (i32.add (global.get $datalistRows) (i32.shl (local.get $i) (i32.const 2)))))
+      (local.set $value (call $datalistValue (local.get $option)))
+      (local.set $length (global.get $datalistCopyLength))
+      (if (call $colorPickerIsColour (local.get $value) (local.get $length))
+        (then
+          (if (i64.eqz (local.get $part))
+            (then (local.set $part (call $colorPickerPart (local.get $document) (local.get $popup) (i32.const 0x036f99a0) (i32.const 1)
+              (i32.const 0x036f9b38) (i32.const 11)))))
+          (local.set $swatch (call $colorPickerPart (local.get $document) (local.get $part) (i32.const 0x036ffc04) (i32.const 4)
+            (i32.const 0x036f9b48) (i32.const 6)))
+          (call $datalistSetAttribute (local.get $swatch) (i32.const 0x036ffc45) (i32.const 10) (local.get $value) (local.get $length))
+          (call $colorPickerSetVariable (local.get $swatch) (i32.const 0x036f9814) (i32.const 5) (local.get $value) (local.get $length))
+          (i64.store (i32.add (global.get $colorPickerSwatches) (i32.shl (local.get $kept) (i32.const 4))) (local.get $swatch))
+          (i32.store offset=8 (i32.add (global.get $colorPickerSwatches) (i32.shl (local.get $kept) (i32.const 4))) (local.get $option))
+          (local.set $kept (i32.add (local.get $kept) (i32.const 1)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $options)))
+    (global.set $colorPickerSwatchCount (local.get $kept)))
+
+  ;; Whether the value of the open picker's well lies outside the gamut of
+  ;; mode $mode; the picked colour stays as it was.
+  (func $colorPickerValueOutside (param $mode i32) (result i32)
+    (local $lightness f64) (local $chroma f64) (local $hue f64) (local $alpha f64) (local $outside i32)
+    (local.set $lightness (global.get $colorPickerLightness))
+    (local.set $chroma (global.get $colorPickerChroma))
+    (local.set $hue (global.get $colorPickerHue))
+    (local.set $alpha (global.get $colorPickerAlpha))
+    (drop (call $inputControlApiValue (i32.wrap_i64 (global.get $colorPickerField))))
+    (if (call $colorPickerParse (global.get $outputPointer) (global.get $outputLength))
+      (then (local.set $outside (i32.eqz (call $colorPickerFits (global.get $colorPickerLightness)
+        (global.get $colorPickerChroma) (global.get $colorPickerHue) (local.get $mode))))))
+    (global.set $colorPickerLightness (local.get $lightness))
+    (global.set $colorPickerChroma (local.get $chroma))
+    (global.set $colorPickerHue (local.get $hue))
+    (global.set $colorPickerAlpha (local.get $alpha))
+    (local.get $outside))
+
+  ;; Whether [$pointer, +$length) is a CSS colour other than currentcolor;
+  ;; the picked colour stays as it was.
+  (func $colorPickerIsColour (param $pointer i32) (param $length i32) (result i32)
+    (local $lightness f64) (local $chroma f64) (local $hue f64) (local $alpha f64) (local $valid i32)
+    (local.set $lightness (global.get $colorPickerLightness))
+    (local.set $chroma (global.get $colorPickerChroma))
+    (local.set $hue (global.get $colorPickerHue))
+    (local.set $alpha (global.get $colorPickerAlpha))
+    (local.set $valid (call $colorPickerParse (local.get $pointer) (local.get $length)))
+    (global.set $colorPickerLightness (local.get $lightness))
+    (global.set $colorPickerChroma (local.get $chroma))
+    (global.set $colorPickerHue (local.get $hue))
+    (global.set $colorPickerAlpha (local.get $alpha))
+    (local.get $valid))
+
+  ;; The accessibility action set-value on color input $index ($target):
+  ;; the CSS colour [$pointer, +$length) becomes its value as the user
+  ;; sets it, sanitized to the well's space, with input and change when
+  ;; the value changes. 0 when the text is no CSS colour.
+  (func $colorWellUserSet (param $batch i32) (param $index i32) (param $target i64) (param $pointer i32) (param $length i32) (result i32)
+    (local $text i32) (local $textLength i32)
+    (if (i32.eqz (call $colorPickerIsColour (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (call $colorWellSanitize (local.get $index) (local.get $pointer) (local.get $length))
+    (local.set $textLength (global.get $outputLength))
+    (local.set $text (call $allocateTransient (local.get $textLength)))
+    (memory.copy (local.get $text) (global.get $outputPointer) (local.get $textLength))
+    (drop (call $inputControlApiValue (local.get $index)))
+    (if (call $stringsEqual (local.get $text) (local.get $textLength) (global.get $outputPointer) (global.get $outputLength))
+      (then (return (i32.const 1))))
+    (drop (call $inputControlValueSetSteps (local.get $index) (local.get $text) (local.get $textLength)))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_VALUE_EDITED) (i32.const 0) (i32.const 0) (i32.const 0)
+      (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (local.get $target))
+    (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (local.get $target))
+    (i32.const 1))
+
+  ;; Paints the plane for field $index at the picker's hue: the shader's
+  ;; OKLCH plane ($fieldResolveOklchPlane) of the field's space and range,
+  ;; chroma 0 to $COLOR_PICKER_PLANE_CHROMA.
+  (func $colorPickerPlanePaint (param $index i32)
+    (call $specifiedStart (i32.const 96))
+    (call $specifiedAppend (i32.const 0x036f9c58) (i32.const 38))
+    (call $colorPickerNumber (call $numberRound (global.get $colorPickerHue) (i32.const 3)))
+    (call $specifiedAppend (i32.const 0x036f9c80) (i32.const 1))
+    (call $colorPickerNumber (f64.convert_i32_u (call $colorWellMode (local.get $index))))
+    (call $specifiedAppend (i32.const 0x036f9c80) (i32.const 1))
+    (call $colorPickerNumber (global.get $COLOR_PICKER_PLANE_CHROMA))
+    (call $specifiedAppend (i32.const 0x036f9c81) (i32.const 1))
+    (call $colorPickerSetStyle (global.get $colorPickerPlane)))
+
+  ;; Fills the parts from the picked colour and the value of field $index.
+  (func $colorPickerUpdate (param $index i32)
+    (local $document i64) (local $hash i32) (local $opaque i32) (local $opaqueLength i32)
+    (local $text i32) (local $length i32)
+    (local.set $document (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $index)))))
+    ;; The plane follows the hue.
+    (if (f64.ne (global.get $colorPickerHue) (global.get $colorPickerShownHue))
+      (then
+        (global.set $colorPickerShownHue (global.get $colorPickerHue))
+        (call $colorPickerPlanePaint (local.get $index))))
+    ;; The value's colour opaque, in the space and range of the field's
+    ;; mode as the plane draws it, paints the thumbs and the alpha strip.
+    (call $specifiedStart (i32.const 64))
+    (drop (call $colorPickerAppendColour (call $colorWellMode (local.get $index))))
+    (call $specifiedAppend (i32.const 0x036f9998) (i32.const 1))
+    (local.set $opaqueLength (global.get $specifiedLength))
+    (local.set $opaque (call $allocateTransient (local.get $opaqueLength)))
+    (memory.copy (local.get $opaque) (global.get $specifiedPointer) (local.get $opaqueLength))
+    (call $colorPickerPlaceThumb (global.get $colorPickerPlaneThumb)
+      (f64.mul (f64.div (call $colorPickerMappedChroma) (global.get $COLOR_PICKER_PLANE_CHROMA)) (f64.const 100))
+      (f64.mul (f64.sub (f64.const 1) (f64.div (global.get $colorPickerLightness)
+        (call $colorPickerLightnessMax (call $colorWellMode (local.get $index))))) (f64.const 100))
+      (local.get $opaque) (local.get $opaqueLength))
+    (call $colorPickerPlaceThumb (global.get $colorPickerHueThumb)
+      (f64.div (f64.mul (global.get $colorPickerHue) (f64.const 100)) (f64.const 360)) (f64.const nan)
+      (local.get $opaque) (local.get $opaqueLength))
+    (if (i64.ne (global.get $colorPickerAlphaThumb) (i64.const 0))
+      (then
+        (call $colorPickerSetVariable (global.get $colorPickerAlphaStrip) (i32.const 0x036f9a30) (i32.const 5)
+          (local.get $opaque) (local.get $opaqueLength))
+        (call $colorPickerPlaceThumb (global.get $colorPickerAlphaThumb)
+          (f64.mul (global.get $colorPickerAlpha) (f64.const 100)) (f64.const nan)
+          (local.get $opaque) (local.get $opaqueLength))))
+    ;; The colour before the edit and the value.
+    (call $colorPickerSetVariable (global.get $colorPickerBefore) (i32.const 0x036f9a28) (i32.const 5)
+      (global.get $colorPickerInitial) (global.get $colorPickerInitialLength))
+    (drop (call $inputControlApiValue (local.get $index)))
+    (call $colorPickerSetVariable (global.get $colorPickerAfter) (i32.const 0x036f9814) (i32.const 5)
+      (global.get $outputPointer) (global.get $outputLength))
+    ;; The choice of the well's space and range is pressed.
+    (call $colorPickerModesShow (call $colorWellMode (local.get $index)))
+    (call $colorPickerEyedropperShow)
+    ;; The representation of the value, and the status line.
+    (call $colorPickerFormatsShow (local.get $index))
+    (call $colorPickerStatusShow (local.get $document))
+    (call $colorPickerTabShow (local.get $document))
+    ;; The text field shows the value while the user does not edit it: a
+    ;; new value replaces its text unless it has focus.
+    (drop (call $inputControlApiValue (local.get $index)))
+    (local.set $hash (call $datalistHash (i32.const -2128831035) (global.get $outputPointer) (global.get $outputLength)))
+    (if (i32.and (i32.ne (local.get $hash) (global.get $colorPickerShownValue))
+          (i64.ne (call $inputFocusGet (call $inputActivationDocument (local.get $index)) (i32.const 1)) (global.get $colorPickerValueText)))
+      (then
+        (global.set $colorPickerShownValue (local.get $hash))
+        (local.set $length (global.get $outputLength))
+        (local.set $text (call $allocateTransient (local.get $length)))
+        (memory.copy (local.get $text) (global.get $outputPointer) (local.get $length))
+        (drop (call $removeElementAttribute (global.get $colorPickerValueText) (i32.const 0x036f9b78) (i32.const 12)))
+        (drop (call $inputControlSetValue (i32.wrap_i64 (global.get $colorPickerValueText)) (local.get $text) (local.get $length))))))
+
+  ;; The style of the open popup: its place, and visibility hidden while
+  ;; it is measured. Set only when it changes.
+  (func $colorPickerStyle (param $popup i64)
+    (local $signature i32)
+    (call $specifiedStart (i32.const 64))
+    (call $specifiedAppend (i32.const 0x036f98c8) (i32.const 6))
+    (call $colorPickerNumber (global.get $colorPickerLeft))
+    (call $specifiedAppend (i32.const 0x036f98d0) (i32.const 9))
+    (call $colorPickerNumber (global.get $colorPickerTop))
+    (call $specifiedAppend (i32.const 0x036f98e0) (i32.const 2))
+    (if (global.get $colorPickerMeasuring) (then (call $specifiedAppend (i32.const 0x036f98e8) (i32.const 20))))
+    (local.set $signature (call $datalistHash (i32.const -2128831035) (global.get $specifiedPointer) (global.get $specifiedLength)))
+    (if (i32.eq (local.get $signature) (global.get $colorPickerStyleSignature)) (then (return)))
+    (global.set $colorPickerStyleSignature (local.get $signature))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc32) (i32.const 5)
+      (global.get $specifiedPointer) (global.get $specifiedLength)))
+
+  ;; Takes picker $popup out of the top layer and hides it.
+  (func $colorPickerHide (param $popup i64)
+    (local $record i32)
+    (if (i32.eqz (call $datalistLive (local.get $popup))) (then (return)))
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $popup))) (i32.const 0)))
+    (if (local.get $record) (then (call $topLayerRemoveNow (local.get $record) (local.get $popup))))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc38) (i32.const 6) (i32.const 0) (i32.const 0))
+    (call $datalistClear (local.get $popup))
+    (global.set $colorPickerBuiltMode (i32.const -1))
+    (global.set $colorPickerStyleSignature (i32.const 0)))
+
+  ;; Applies the picker state to the document of $root at the start of a
+  ;; frame: an open picker holds its parts, carries its placement and is
+  ;; in the top layer; a closed one is hidden. Returns 1 when the tree
+  ;; changed.
+  (func $colorPickerPrepare (param $root i64) (result i32)
+    (local $field i64) (local $index i32) (local $popup i64) (local $hash i32) (local $changed i32) (local $record i32)
+    (local.set $field (global.get $colorPickerField))
+    ;; A field that left its document, stopped being a color input or was
+    ;; disabled closes its picker.
+    (if (i64.ne (local.get $field) (i64.const 0))
+      (then
+        (if (if (result i32) (call $datalistLive (local.get $field))
+              (then (i32.or (i32.eqz (call $inputIsColor (i32.wrap_i64 (local.get $field))))
+                (call $inputControlDisabled (i32.wrap_i64 (local.get $field)))))
+              (else (i32.const 1)))
+          (then (call $colorPickerClose) (local.set $field (i64.const 0))))))
+    (if (i64.ne (local.get $field) (i64.const 0))
+      (then
+        (if (i64.ne (call $inputActivationDocument (i32.wrap_i64 (local.get $field)))
+              (call $inputActivationDocument (i32.wrap_i64 (local.get $root))))
+          (then (return (i32.const 0))))))
+    (if (i64.ne (global.get $colorPickerShown) (i64.const 0))
+      (then
+        (local.set $popup (i64.const 0))
+        (if (i64.ne (local.get $field) (i64.const 0))
+          (then (local.set $popup (call $colorPickerPopupOf (i32.wrap_i64 (local.get $field))))))
+        (if (i64.ne (global.get $colorPickerShown) (local.get $popup))
+          (then
+            (call $colorPickerHide (global.get $colorPickerShown))
+            (global.set $colorPickerShown (i64.const 0))
+            (local.set $changed (i32.const 1))))))
+    (if (i64.eqz (local.get $field)) (then (return (local.get $changed))))
+    (local.set $index (i32.wrap_i64 (local.get $field)))
+    (local.set $popup (call $colorPickerPopupOf (local.get $index)))
+    (if (i64.eqz (local.get $popup)) (then (return (i32.const 0))))
+    ;; A value from outside the picker becomes the picked colour.
+    (drop (call $inputControlApiValue (local.get $index)))
+    (local.set $hash (call $datalistHash (i32.const -2128831035) (global.get $outputPointer) (global.get $outputLength)))
+    (if (i32.ne (local.get $hash) (global.get $colorPickerValueHash))
+      (then
+        (call $colorPickerRead (local.get $index))
+        (global.set $colorPickerValueHash (local.get $hash))))
+    (if (i64.eqz (global.get $colorPickerShown))
+      (then
+        (call $colorPickerBuild (local.get $popup) (local.get $index))
+        (local.set $changed (i32.const 1))))
+    ;; Another space or range redraws the plane.
+    (if (i32.ne (call $colorWellMode (local.get $index)) (global.get $colorPickerBuiltMode))
+      (then
+        (global.set $colorPickerBuiltMode (call $colorWellMode (local.get $index)))
+        (global.set $colorPickerShownHue (f64.const nan))))
+    (call $colorPickerUpdate (local.get $index))
+    (call $colorPickerStyle (local.get $popup))
+    (if (i64.eqz (global.get $colorPickerShown))
+      (then
+        (drop (call $removeElementAttribute (local.get $popup) (i32.const 0x036ffc38) (i32.const 6)))
+        (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 1)))
+        (call $topLayerAdd (local.get $record) (local.get $popup))
+        (global.set $colorPickerShown (local.get $popup))
+        (local.set $changed (i32.const 1))))
+    (local.get $changed))
+
+  ;; Places the open picker over presented frame geometry $snapshot: under
+  ;; its well with a 4px gap, or over it when it does not fit under it and
+  ;; there is more room there, its left edge at the well's. A picker that
+  ;; fits on neither side moves up into the viewport over the well, as a
+  ;; browser's picker window stays on the screen. A measured picker shows.
+  ;; Returns 1 when the placement changed.
+  (func $colorPickerPlace (param $snapshot i64) (result i32)
+    (local $field i64) (local $popup i64) (local $x f64) (local $y f64) (local $height f64)
+    (local $popupWidth f64) (local $popupHeight f64) (local $viewportWidth f64) (local $viewportHeight f64)
+    (local $scrollLeft f64) (local $scrollTop f64) (local $left f64) (local $top f64) (local $changed i32)
+    (local.set $field (global.get $colorPickerField))
+    (local.set $popup (global.get $colorPickerShown))
+    (if (i32.or (i64.eqz (local.get $field)) (i64.eqz (local.get $popup))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $field))) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $field)) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $popup)) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $x (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_X)))
+    (local.set $y (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_Y)))
+    (local.set $height (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_HEIGHT)))
+    (local.set $popupWidth (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_OFFSET_WIDTH)))
+    (local.set $popupHeight (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_OFFSET_HEIGHT)))
+    (local.set $viewportWidth (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_CLIENT_WIDTH)))
+    (local.set $viewportHeight (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_CLIENT_HEIGHT)))
+    (local.set $scrollLeft (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_LEFT)))
+    (local.set $scrollTop (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_TOP)))
+    (local.set $left (f64.max (f64.const 0) (f64.min (local.get $x) (f64.sub (local.get $viewportWidth) (local.get $popupWidth)))))
+    (local.set $top (f64.add (f64.add (local.get $y) (local.get $height)) (f64.const 4)))
+    (if (i32.and (f64.gt (f64.add (local.get $top) (local.get $popupHeight)) (local.get $viewportHeight))
+          (f64.gt (f64.sub (local.get $y) (f64.const 4)) (f64.sub (local.get $viewportHeight) (local.get $top))))
+      (then (local.set $top (f64.sub (f64.sub (local.get $y) (f64.const 4)) (local.get $popupHeight)))))
+    (local.set $top (f64.max (f64.const 0) (f64.min (local.get $top) (f64.sub (local.get $viewportHeight) (local.get $popupHeight)))))
+    (local.set $left (f64.add (local.get $left) (local.get $scrollLeft)))
+    (local.set $top (f64.add (local.get $top) (local.get $scrollTop)))
+    (local.set $changed (i32.or (f64.ne (local.get $left) (global.get $colorPickerLeft)) (f64.ne (local.get $top) (global.get $colorPickerTop))))
+    (global.set $colorPickerLeft (local.get $left))
+    (global.set $colorPickerTop (local.get $top))
+    (if (i32.and (global.get $colorPickerMeasuring) (i32.eqz (local.get $changed)))
+      (then
+        (global.set $colorPickerMeasuring (i32.const 0))
+        (local.set $changed (i32.const 1))))
+    (local.get $changed))

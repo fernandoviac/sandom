@@ -1,0 +1,2742 @@
+  ;; Selector compilation for the cascade: per complex selector, its text
+  ;; range, specificity, generated pseudo-element, subject key, and shadow
+  ;; scope shape. Selector programs (below) are the form the matcher walks.
+  ;; State probes answer whether an element's hover or active state can
+  ;; change a selector's match.
+  ;;
+  ;; Compiled record (SELECTOR_RECORD_SIZE bytes): start and end, match end
+  ;; (before a trailing ::before/::after), pseudo-element (0 none, 1 before,
+  ;; 2 after, 3 other), specificity, key kind (0 universal, 1 id, 2 class, 3
+  ;; tag), key pointer and length (decoded, transient), shape (0 ordinary, 1
+  ;; :host, 2 :host-context(), 3 ::slotted(), 4 ::part()), argument start and
+  ;; end, rest start and end, flags (1 uses :hover, 2 uses :active). Ranges
+  ;; are offsets into the input.
+  (global $SELECTOR_RECORD_SIZE i32 (i32.const 64))
+  (global $SELECTOR_RECORD_START i32 (i32.const 0))
+  (global $SELECTOR_RECORD_END i32 (i32.const 4))
+  (global $SELECTOR_RECORD_MATCH_END i32 (i32.const 8))
+  (global $SELECTOR_RECORD_PSEUDO_ELEMENT i32 (i32.const 12))
+  (global $SELECTOR_RECORD_SPECIFICITY_A i32 (i32.const 16))
+  (global $SELECTOR_RECORD_SPECIFICITY_B i32 (i32.const 20))
+  (global $SELECTOR_RECORD_SPECIFICITY_C i32 (i32.const 24))
+  (global $SELECTOR_RECORD_KEY_KIND i32 (i32.const 28))
+  (global $SELECTOR_RECORD_KEY_POINTER i32 (i32.const 32))
+  (global $SELECTOR_RECORD_KEY_LENGTH i32 (i32.const 36))
+  (global $SELECTOR_RECORD_SHAPE i32 (i32.const 40))
+  (global $SELECTOR_RECORD_ARGUMENT_START i32 (i32.const 44))
+  (global $SELECTOR_RECORD_ARGUMENT_END i32 (i32.const 48))
+  (global $SELECTOR_RECORD_REST_START i32 (i32.const 52))
+  (global $SELECTOR_RECORD_REST_END i32 (i32.const 56))
+  (global $SELECTOR_RECORD_FLAGS i32 (i32.const 60))
+  ;; The shadow shapes of SELECTOR_RECORD_SHAPE: none, :host(argument)?,
+  ;; :host-context(argument), ::slotted(argument) and ::part(argument).
+  (global $SELECTOR_SHAPE_NONE i32 (i32.const 0))
+  (global $SELECTOR_SHAPE_HOST i32 (i32.const 1))
+  (global $SELECTOR_SHAPE_HOST_CONTEXT i32 (i32.const 2))
+  (global $SELECTOR_SHAPE_SLOTTED i32 (i32.const 3))
+  (global $SELECTOR_SHAPE_PART i32 (i32.const 4))
+  (global $selectorProbeState (mut i32) (i32.const 0))
+  (global $selectorProbeSeen (mut i32) (i32.const 0))
+  (global $selectorSpecA (mut i32) (i32.const 0))
+  (global $selectorSpecB (mut i32) (i32.const 0))
+  (global $selectorSpecC (mut i32) (i32.const 0))
+  (global $selectorNamespaceUri (mut i32) (i32.const 0))
+  ;; -1 means any namespace; 0 is the null namespace.
+  (global $selectorNamespaceUriLength (mut i32) (i32.const -1))
+  (global $selectorImplicitNamespace (mut i32) (i32.const 1))
+
+  (func $selectorNamespacePrefix
+    (param $pointer i32) (param $start i32) (param $end i32)
+    (param $useDefault i32) (result i32)
+    (local $index i32) (local $nameEnd i32) (local $name i32)
+    (local $nameLength i32) (local $binding i32) (local $explicit i32)
+    (local $byte i32)
+    (global.set $selectorNamespaceUri (i32.const 0))
+    (global.set $selectorNamespaceUriLength (select (i32.const -1) (i32.const 0) (local.get $useDefault)))
+    (local.set $index (local.get $start))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (local.get $start))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+    (if (i32.eq (local.get $byte) (i32.const 124))
+      (then
+        (global.set $selectorNamespaceUriLength (i32.const 0))
+        (local.set $index (i32.add (local.get $start) (i32.const 1)))))
+    (if (i32.and (i32.eq (local.get $byte) (i32.const 42))
+          (if (result i32) (i32.lt_u (i32.add (local.get $start) (i32.const 1)) (local.get $end))
+            (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 1)))) (i32.const 124)))
+            (else (i32.const 0))))
+      (then
+        (global.set $selectorNamespaceUriLength (i32.const -1))
+        (local.set $index (i32.add (local.get $start) (i32.const 2)))))
+    (if (i32.eq (local.get $index) (local.get $start))
+      (then
+        (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $start) (local.get $end)))
+        (if (i32.and (i32.gt_u (local.get $nameEnd) (local.get $start))
+              (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+                (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 124)))
+                (else (i32.const 0))))
+          (then
+            ;; |= belongs to an attribute operator, not a namespace prefix.
+            (if (if (result i32) (i32.lt_u (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $end))
+                  (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 1)))) (i32.const 61)))
+                  (else (i32.const 0)))
+              (then (return (local.get $start))))
+            (local.set $explicit (i32.const 1))
+            (local.set $index (i32.add (local.get $nameEnd) (i32.const 1)))
+            (local.set $name (call $selectorDecode (local.get $pointer) (local.get $start) (local.get $nameEnd)))
+            (local.set $nameLength (global.get $selectorDecodedLength))))
+        (if (i32.or (local.get $explicit) (local.get $useDefault))
+          (then
+            (local.set $binding (global.get $selectorNamespaceBindings))
+            (block $found (loop $bindings
+              (br_if $found (i32.eqz (local.get $binding)))
+              (if (call $selectorStringEqual (local.get $name) (local.get $nameLength)
+                    (i32.load offset=4 (local.get $binding)) (i32.load offset=8 (local.get $binding)) (i32.const 0))
+                (then
+                  (global.set $selectorNamespaceUri (i32.load offset=12 (local.get $binding)))
+                  (global.set $selectorNamespaceUriLength (i32.load offset=16 (local.get $binding)))
+                  (br $found)))
+              (local.set $binding (i32.load (local.get $binding)))
+              (br $bindings)))
+            (if (i32.and (local.get $explicit) (i32.eqz (local.get $binding)))
+              (then (return (i32.const -1))))))))
+    (if (i32.ne (local.get $index) (local.get $start))
+      (then
+        (if (i32.ge_u (local.get $index) (local.get $end)) (then (return (i32.const -1))))
+        (if (i32.eqz (i32.or
+              (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 42))
+              (i32.gt_u (call $selectorIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)) (local.get $index))))
+          (then (return (i32.const -1))))))
+    (local.get $index))
+
+  (func $selectorCompileNamespace
+    (local $part i32)
+    (if (i32.lt_s (global.get $selectorNamespaceUriLength) (i32.const 0)) (then (return)))
+    (local.set $part (call $selectorProgramReserve (i32.add (i32.const 12) (global.get $selectorNamespaceUriLength))))
+    (call $selectorProgramStore (local.get $part) (i32.const 9))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 4))
+      (i32.add (i32.const 12) (global.get $selectorNamespaceUriLength)))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 8)) (global.get $selectorNamespaceUriLength))
+    (memory.copy (i32.add (global.get $selectorProgramBuffer) (i32.add (local.get $part) (i32.const 12)))
+      (global.get $selectorNamespaceUri) (global.get $selectorNamespaceUriLength)))
+
+
+  ;; Pseudo-class and pseudo-element name tables: length-prefixed names, zero
+  ;; terminated. Supported names match in the core; known names parse but never
+  ;; match. A vendor-prefixed name (-x-name) is treated as known.
+  (func $selectorNameInTable
+    (param $table i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $entryLength i32)
+    (block $done
+      (loop $entries
+        (local.set $entryLength (i32.load8_u (local.get $table)))
+        (br_if $done (i32.eqz (local.get $entryLength)))
+        (if (call $htmlEqualInsensitive (i32.add (local.get $table) (i32.const 1)) (local.get $entryLength)
+            (local.get $pointer) (local.get $length))
+          (then (return (i32.const 1))))
+        (local.set $table (i32.add (local.get $table) (i32.add (local.get $entryLength) (i32.const 1))))
+        (br $entries)))
+    (i32.const 0))
+
+  ;; The first pseudo-class or pseudo-element name that a compile rejected:
+  ;; its text, its $selectorPseudoClassKnown or $selectorPseudoElementKnown
+  ;; code (0 unknown, 2 known but not implemented), and whether it is a
+  ;; pseudo-element. A length of 0 records none.
+  (global $selectorRejectedPointer (mut i32) (i32.const 0))
+  (global $selectorRejectedLength (mut i32) (i32.const 0))
+  (global $selectorRejectedCode (mut i32) (i32.const 0))
+  (global $selectorRejectedElement (mut i32) (i32.const 0))
+
+  ;; Whether a pseudo name of code $code compiles: only an implemented one
+  ;; does. Records the first rejected name.
+  (func $selectorCompileNameAccepted (param $code i32) (param $pointer i32) (param $length i32) (param $element i32) (result i32)
+    (if (i32.eq (local.get $code) (i32.const 1)) (then (return (i32.const 1))))
+    (if (i32.eqz (global.get $selectorRejectedLength))
+      (then
+        (global.set $selectorRejectedPointer (local.get $pointer))
+        (global.set $selectorRejectedLength (local.get $length))
+        (global.set $selectorRejectedCode (local.get $code))
+        (global.set $selectorRejectedElement (local.get $element))))
+    (i32.const 0))
+
+  ;; 1 implemented, 2 known but not implemented, 0 unknown.
+  (func $selectorPseudoClassKnown (param $pointer i32) (param $length i32) (result i32)
+    (if (call $selectorNameInTable (i32.const 0x03605400) (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))
+    ;; :link, :any-link, :heading, :scope and :visited are answered
+    ;; ($selectorPseudoClassCode 20 to 23), and :lang(), :nth-col() and
+    ;; :nth-last-col() ($selectorFunctionalCode 12 to 14), though their
+    ;; names are in no table here.
+    (if (i32.ge_u (call $selectorPseudoClassCode (local.get $pointer) (local.get $length)) (i32.const 20)) (then (return (i32.const 1))))
+    (if (i32.ge_u (call $selectorFunctionalCode (local.get $pointer) (local.get $length)) (i32.const 12)) (then (return (i32.const 1))))
+    (if (call $selectorNameInTable (i32.const 0x03605520) (local.get $pointer) (local.get $length)) (then (return (i32.const 2))))
+    (i32.const 0))
+
+  (func $selectorPseudoElementKnown (param $pointer i32) (param $length i32) (result i32)
+    (if (call $selectorNameInTable (i32.const 0x036056b0) (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))
+    ;; ::marker (CSS Pseudo 4 §3.1) cascades as pseudo-element kind 7.
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03602800) (i32.const 6)) (then (return (i32.const 1))))
+    ;; ::first-letter and ::first-line (CSS Pseudo 4 §2) cascade as
+    ;; pseudo-element kinds 8 and 9.
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605369) (i32.const 12)) (then (return (i32.const 1))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360535e) (i32.const 10)) (then (return (i32.const 1))))
+    ;; ::details-content (CSS Pseudo 4 §11.1) matches the content slot of a
+    ;; details element ($selectorCompileShape).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036056fb) (i32.const 15)) (then (return (i32.const 1))))
+    ;; ::selection, ::target-text, ::search-text, ::spelling-error,
+    ;; ::grammar-error and ::highlight(), the highlight pseudo-elements that
+    ;; the overlay painting resolves ($selectorGeneratedPseudoKind 4, 10 to
+    ;; 13 and 64 and above).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605340) (i32.const 9)) (then (return (i32.const 1))))
+    (if (call $selectorHighlightKind (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605746) (i32.const 9)) (then (return (i32.const 1))))
+    ;; ::file-selector-button (CSS Pseudo 4 §5.1) selects the button of a
+    ;; file input ($selectorGeneratedPseudoKind 16, input-file.watpart).
+    ;; The name is in the known table at 0x036056e1.
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360570b) (i32.const 20)) (then (return (i32.const 1))))
+    ;; The parts of CSS Forms 1 (§5): ::checkmark, ::picker-icon, the
+    ;; slider, step and field parts, ::clear-icon, ::color-swatch and
+    ;; ::reveal-icon, and ::picker() (whose argument
+    ;; $selectorFormPartShape checks). They match no box yet
+    ;; ($selectorGeneratedPseudoKind 3).
+    (if (call $selectorNameInTable (i32.const 0x036de100) (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036eabe8) (i32.const 6)) (then (return (i32.const 1))))
+    (if (call $selectorNameInTable (i32.const 0x036056e1) (local.get $pointer) (local.get $length)) (then (return (i32.const 2))))
+    (i32.const 0))
+  (data (i32.const 0x036de100)
+    "\09checkmark\0bpicker-icon\0cslider-track\0bslider-fill\0cslider-thumb\0cstep-control\07step-up\09step-down"
+    "\0ffield-component\0dfield-content\0ffield-separator\0aclear-icon\0ccolor-swatch\0breveal-icon\00")
+
+  ;; Whether the pseudo-element named [$nameStart, $nameEnd) has the shape
+  ;; CSS Forms 1 gives it, the text after its name running to $end:
+  ;; ::picker() takes one <form-control-identifier>, select (§5.1), and
+  ;; the other form parts take no argument. Every other name passes.
+  (func $selectorFormPartShape (param $pointer i32) (param $nameStart i32) (param $nameEnd i32) (param $end i32) (result i32)
+    (local $functional i32) (local $close i32) (local $argumentStart i32) (local $argumentEnd i32)
+    (local.set $functional
+      (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+        (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40)))
+        (else (i32.const 0))))
+    (if (call $selectorNameInTable (i32.const 0x036de100) (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+      (then (return (i32.eqz (local.get $functional)))))
+    (if (i32.eqz (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))
+          (i32.const 0x036eabe8) (i32.const 6)))
+      (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $functional)) (then (return (i32.const 0))))
+    (local.set $close (call $selectorFindClose (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $end) (i32.const 41)))
+    (if (i32.eq (local.get $close) (local.get $end)) (then (return (i32.const 0))))
+    (local.set $argumentStart (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $close)))
+    (local.set $argumentEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $argumentStart) (local.get $close)))
+    (if (i32.ne (call $selectorTrimStart (local.get $pointer) (local.get $argumentEnd) (local.get $close)) (local.get $close)) (then (return (i32.const 0))))
+    (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $argumentStart)) (i32.sub (local.get $argumentEnd) (local.get $argumentStart))
+      (i32.const 0x036e4420) (i32.const 6)))
+
+  ;; Case-insensitive search for ":name" inside a range.
+  (func $selectorContainsPseudo
+    (param $pointer i32) (param $start i32) (param $end i32)
+    (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $after i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.gt_u (i32.add (local.get $start) (i32.add (local.get $nameLength) (i32.const 1))) (local.get $end)))
+        (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 58))
+          (then
+            (if (call $htmlEqualInsensitive
+                (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 1))) (local.get $nameLength)
+                (local.get $namePointer) (local.get $nameLength))
+              (then
+                (local.set $after (i32.add (local.get $start) (i32.add (local.get $nameLength) (i32.const 1))))
+                (if (if (result i32) (i32.ge_u (local.get $after) (local.get $end))
+                      (then (i32.const 1))
+                      (else (i32.eqz (call $selectorIdentifierByte (i32.load8_u (i32.add (local.get $pointer) (local.get $after)))))))
+                  (then (return (i32.const 1))))))))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (br $bytes)))
+    (i32.const 0))
+
+  ;; Whether [$start, $end) ends with "::search-text" and the $length bytes
+  ;; at $suffix, ASCII case-insensitively.
+  (data (i32.const 0x03603450) "::search-text")
+  (data (i32.const 0x03603468) ":current")
+  (data (i32.const 0x03603470) ":not(:current)")
+  (func $selectorSearchTextSuffix (param $pointer i32) (param $start i32) (param $end i32) (param $length i32) (param $suffix i32) (result i32)
+    (if (i32.lt_u (i32.sub (local.get $end) (local.get $start)) (i32.add (local.get $length) (i32.const 13))) (then (return (i32.const 0))))
+    (i32.and
+      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (i32.sub (local.get $end) (local.get $length))) (local.get $length)
+        (local.get $suffix) (local.get $length))
+      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (i32.sub (i32.sub (local.get $end) (local.get $length)) (i32.const 13)))
+        (i32.const 13) (i32.const 0x03603450) (i32.const 13))))
+
+  ;; The length of the ":current" or ":not(:current)" that follows the
+  ;; pseudo-element name [$nameStart, $nameEnd) when the name is
+  ;; search-text, else 0.
+  (func $selectorSearchTextState (param $pointer i32) (param $nameStart i32) (param $nameEnd i32) (param $end i32) (result i32)
+    (if (i32.eqz (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))
+          (i32.const 0x03603452) (i32.const 11)))
+      (then (return (i32.const 0))))
+    (if (i32.ge_u (i32.sub (local.get $end) (local.get $nameEnd)) (i32.const 14))
+      (then
+        (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameEnd)) (i32.const 14) (i32.const 0x03603470) (i32.const 14))
+          (then (return (i32.const 14))))))
+    (if (i32.ge_u (i32.sub (local.get $end) (local.get $nameEnd)) (i32.const 8))
+      (then
+        (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameEnd)) (i32.const 8) (i32.const 0x03603468) (i32.const 8))
+          (then
+            ;; ":current" alone, not the start of a longer name or of the
+            ;; functional :current().
+            (if (i32.or (i32.eq (i32.add (local.get $nameEnd) (i32.const 8)) (local.get $end))
+                  (i32.eqz (i32.or
+                    (call $selectorIdentifierByte (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 8)))))
+                    (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 8)))) (i32.const 40)))))
+              (then (return (i32.const 8))))))))
+    (i32.const 0))
+
+  ;; The offset where a trailing generated pseudo-element begins, or $end.
+  ;; ::highlight(name), the one functional pseudo-element that cascades,
+  ;; ends at its closing parenthesis.
+  (func $selectorGeneratedPseudoStart
+    (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32)
+    (local $nameStart i32)
+    (local.set $index (local.get $end))
+    ;; ::search-text:current and ::search-text:not(:current) end at their
+    ;; pseudo-class.
+    (if (call $selectorSearchTextSuffix (local.get $pointer) (local.get $start) (local.get $end) (i32.const 8) (i32.const 0x03603468))
+      (then (return (i32.sub (local.get $end) (i32.const 21)))))
+    (if (call $selectorSearchTextSuffix (local.get $pointer) (local.get $start) (local.get $end) (i32.const 14) (i32.const 0x03603470))
+      (then (return (i32.sub (local.get $end) (i32.const 27)))))
+    (if (i32.gt_u (local.get $end) (local.get $start))
+      (then
+        (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 1)))) (i32.const 41))
+          (then
+            (local.set $index (i32.sub (local.get $end) (i32.const 1)))
+            (block $opened (loop $argument
+              (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+              (if (i32.le_u (local.get $index) (local.get $start)) (then (return (local.get $end))))
+              (br_if $opened (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 40)))
+              (br_if $argument (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 41)))
+              (return (local.get $end))))))))
+    (block $done
+      (loop $back
+        (br_if $done (i32.le_u (local.get $index) (local.get $start)))
+        (br_if $done (i32.eqz (call $selectorIdentifierByte
+          (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)))))))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (br $back)))
+    (local.set $nameStart (local.get $index))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 1)))) (i32.const 41))
+      (then
+        (if (i32.eqz (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart)) (i32.const 9)
+              (i32.const 0x03605746) (i32.const 9)))
+          (then (return (local.get $end))))
+        (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $nameStart) (i32.const 9)))) (i32.const 40))
+          (then (return (local.get $end))))))
+    (if (i32.lt_u (i32.sub (local.get $nameStart) (local.get $start)) (i32.const 2)) (then (return (local.get $end))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $nameStart) (i32.const 1)))) (i32.const 58))
+      (then (return (local.get $end))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $nameStart) (i32.const 2)))) (i32.const 58))
+      (then (return (local.get $end))))
+    (i32.sub (local.get $nameStart) (i32.const 2)))
+
+  ;; The pseudo-element kind of a highlight pseudo-element name (the text
+  ;; after "::"): 4 ::selection, 10 ::target-text, 11 ::search-text,
+  ;; 12 ::spelling-error, 13 ::grammar-error, 14 ::search-text:current,
+  ;; 15 ::search-text:not(:current), 64 + the name's identifier for
+  ;; ::highlight(name) ($highlightNameIdentifier); 0 otherwise.
+  (data (i32.const 0x036032e0) "search-text")
+  (func $selectorHighlightKind (param $pointer i32) (param $length i32) (result i32)
+    (local $name i32) (local $nameEnd i32)
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605340) (i32.const 9)) (then (return (i32.const 4))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360577c) (i32.const 11)) (then (return (i32.const 10))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036032e0) (i32.const 11)) (then (return (i32.const 11))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360576d) (i32.const 14)) (then (return (i32.const 12))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605738) (i32.const 13)) (then (return (i32.const 13))))
+    (if (i32.gt_u (local.get $length) (i32.const 11))
+      (then
+        (if (call $htmlEqualInsensitive (local.get $pointer) (i32.const 11) (i32.const 0x036032e0) (i32.const 11))
+          (then
+            (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (i32.const 11)) (i32.sub (local.get $length) (i32.const 11))
+                  (i32.const 0x03603468) (i32.const 8))
+              (then (return (i32.const 14))))
+            (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (i32.const 11)) (i32.sub (local.get $length) (i32.const 11))
+                  (i32.const 0x03603470) (i32.const 14))
+              (then (return (i32.const 15))))))))
+    ;; highlight( <custom-ident> )
+    (if (i32.lt_u (local.get $length) (i32.const 12)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $htmlEqualInsensitive (local.get $pointer) (i32.const 9) (i32.const 0x03605746) (i32.const 9))) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u offset=9 (local.get $pointer)) (i32.const 40)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $length) (i32.const 1)))) (i32.const 41)) (then (return (i32.const 0))))
+    (local.set $name (i32.add (local.get $pointer) (i32.const 10)))
+    (local.set $nameEnd (i32.add (local.get $pointer) (i32.sub (local.get $length) (i32.const 1))))
+    (block $trimmed (loop $leading
+      (br_if $trimmed (i32.ge_u (local.get $name) (local.get $nameEnd)))
+      (br_if $trimmed (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $name)))))
+      (local.set $name (i32.add (local.get $name) (i32.const 1))) (br $leading)))
+    (block $trimmedEnd (loop $trailing
+      (br_if $trimmedEnd (i32.ge_u (local.get $name) (local.get $nameEnd)))
+      (br_if $trimmedEnd (i32.eqz (call $htmlWhitespace (i32.load8_u (i32.sub (local.get $nameEnd) (i32.const 1))))))
+      (local.set $nameEnd (i32.sub (local.get $nameEnd) (i32.const 1))) (br $trailing)))
+    (if (i32.eqz (call $highlightNameValid (local.get $name) (i32.sub (local.get $nameEnd) (local.get $name)))) (then (return (i32.const 0))))
+    (i32.add (i32.const 64) (call $highlightNameIdentifier (local.get $name) (i32.sub (local.get $nameEnd) (local.get $name)))))
+
+  ;; 1 ::before, 2 ::after, 4 ::selection (a highlight pseudo-element the
+  ;; host resolves for painting), 5 ::placeholder (the placeholder text of a
+  ;; text control, scene box kind 8), 6 ::backdrop, 7 ::marker (a list
+  ;; item's marker), 8 ::first-letter, 9 ::first-line, 10 to 15 and 64
+  ;; and above the other highlight pseudo-elements, 16
+  ;; ::file-selector-button (a file input's button, scene box kind 30), 3
+  ;; every other pseudo-element (never matches).
+  (func $selectorGeneratedPseudoKind
+    (param $pointer i32) (param $nameStart i32) (param $end i32) (result i32)
+    (local $highlight i32) (local $name i32) (local $nameLength i32)
+    (local.set $highlight (call $selectorHighlightKind (i32.add (local.get $pointer) (local.get $nameStart))
+      (i32.sub (local.get $end) (local.get $nameStart))))
+    (if (local.get $highlight) (then (return (local.get $highlight))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x03605300) (i32.const 6))
+      (then (return (i32.const 1))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x03605308) (i32.const 5))
+      (then (return (i32.const 2))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x03605340) (i32.const 9))
+      (then (return (i32.const 4))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x03607630) (i32.const 11))
+      (then (return (i32.const 5))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x036c35c0) (i32.const 8))
+      (then (return (i32.const 6))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x03602800) (i32.const 6))
+      (then (return (i32.const 7))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x03605369) (i32.const 12))
+      (then (return (i32.const 8))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x0360535e) (i32.const 10))
+      (then (return (i32.const 9))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x0360570b) (i32.const 20))
+      (then (return (i32.const 16))))
+    ;; ::details-content selects an element, the details content slot, as
+    ;; a part of its host does ($selectorCompileShape): no pseudo-element.
+    ;; So do ::picker-icon, ::checkmark and the slider and step parts as
+    ;; written so (cascade-scope.watpart $userAgentPartName).
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+        (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x036056fb) (i32.const 15))
+      (then (return (i32.const 0))))
+    (if (i32.or (call $stringsEqual (i32.add (local.get $pointer) (local.get $nameStart))
+          (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x036de252) (i32.const 11))
+        (call $stringsEqual (i32.add (local.get $pointer) (local.get $nameStart))
+          (i32.sub (local.get $end) (local.get $nameStart)) (i32.const 0x036de262) (i32.const 9)))
+      (then (return (i32.const 0))))
+    (local.set $name (i32.const 0x036dfe00))
+    (block $parts (loop $names
+      (local.set $nameLength (i32.load8_u (local.get $name)))
+      (br_if $parts (i32.eqz (local.get $nameLength)))
+      (if (call $stringsEqual (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $end) (local.get $nameStart))
+            (i32.add (local.get $name) (i32.const 3)) (i32.sub (local.get $nameLength) (i32.const 2)))
+        (then (return (i32.const 0))))
+      (local.set $name (i32.add (local.get $name) (i32.add (local.get $nameLength) (i32.const 1))))
+      (br $names)))
+    (i32.const 3))
+  (data (i32.const 0x03602800) "marker")
+
+  ;; Pseudo-element sequencing (Selectors 4 §3.6). After a pseudo-element
+  ;; a compound takes no type, universal, id, class or attribute selector,
+  ;; and no compound follows it: none of the implemented pseudo-elements
+  ;; has internal structure (§3.6.5). Only the pseudo-elements and
+  ;; pseudo-classes that $selectorPseudoElementMayFollow and
+  ;; $selectorPseudoClassMayFollow allow may follow it. The logical
+  ;; combination pseudo-classes pass that restriction to their arguments
+  ;; (§3.6.3, §4), and no pseudo-element is valid inside :is(), :where(),
+  ;; :not() (§4.2 to §4.4) or :has() (§4.5).
+  ;;
+  ;; $selectorPseudoRestriction: the class ($selectorPseudoElementClass)
+  ;; of the pseudo-element that the argument being compiled follows, 0
+  ;; none. $selectorInLogical: an argument of a logical combination
+  ;; pseudo-class or :has() is being compiled. $selectorCompoundPseudo:
+  ;; the compound compiled last holds a pseudo-element.
+  ;; $selectorProgramLeft: the selector program compound being compiled
+  ;; has a combinator after it.
+  (global $selectorPseudoRestriction (mut i32) (i32.const 0))
+  (global $selectorInLogical (mut i32) (i32.const 0))
+  (global $selectorCompoundPseudo (mut i32) (i32.const 0))
+  (global $selectorProgramLeft (mut i32) (i32.const 0))
+
+  ;; The sequencing class of a pseudo-element by its name [$pointer,
+  ;; +$length) (the identifier, without "::" or an argument): 1 ::before
+  ;; and ::after, 2 ::marker, 3 ::placeholder and ::file-selector-button
+  ;; (the tree-abiding pseudo-elements, CSS Pseudo 4 §4; WPT
+  ;; css-pseudo/parsing/tree-abiding-pseudo-elements.html) and the form
+  ;; parts of CSS Forms 1 (§5, the table at 0x036de100), 4 ::part() and
+  ;; ::details-content (element-backed, CSS Pseudo 4 §5), 5 ::slotted()
+  ;; (CSS Shadow 1 §3.2.4), 7 ::picker() (element-backed, CSS Forms 1
+  ;; §5.1, and allowed after ::slotted() as in WPT
+  ;; css-forms/parsing/picker-select-pseudo-element.html),
+  ;; 6 every other one: the highlight pseudo-elements, ::first-line,
+  ;; ::first-letter and ::backdrop.
+  (func $selectorPseudoElementClass (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.or (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605300) (i32.const 6))
+          (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605308) (i32.const 5)))
+      (then (return (i32.const 1))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03602800) (i32.const 6)) (then (return (i32.const 2))))
+    (if (i32.or (i32.or (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03607630) (i32.const 11))
+          (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360570b) (i32.const 20)))
+          (call $selectorNameInTable (i32.const 0x036de100) (local.get $pointer) (local.get $length)))
+      (then (return (i32.const 3))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036eabe8) (i32.const 6)) (then (return (i32.const 7))))
+    (if (i32.or (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605312) (i32.const 4))
+          (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036056fb) (i32.const 15)))
+      (then (return (i32.const 4))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360531a) (i32.const 7)) (then (return (i32.const 5))))
+    (i32.const 6))
+
+  ;; Whether a pseudo-element of class $next may follow, in one compound,
+  ;; a pseudo-element of class $previous (0 none before it): anything
+  ;; after an element-backed pseudo-element (CSS Pseudo 4 §5) but
+  ;; ::slotted() after ::picker() (WPT
+  ;; css-forms/parsing/picker-select-pseudo-element.html), ::marker after
+  ;; ::before or ::after (CSS Pseudo 4 §4.2), a tree-abiding
+  ;; pseudo-element or ::picker() after ::slotted() (CSS Shadow 1
+  ;; §3.2.4); no other pair (CSS Pseudo 4 §1: pseudo-elements chain only
+  ;; where allowed).
+  (func $selectorPseudoElementMayFollow (param $previous i32) (param $next i32) (result i32)
+    (if (i32.eqz (local.get $previous)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $previous) (i32.const 4)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $previous) (i32.const 7)) (then (return (i32.ne (local.get $next) (i32.const 5)))))
+    (if (i32.eq (local.get $previous) (i32.const 1)) (then (return (i32.eq (local.get $next) (i32.const 2)))))
+    (if (i32.eq (local.get $previous) (i32.const 5))
+      (then (return (i32.or (i32.eq (local.get $next) (i32.const 7))
+        (i32.and (i32.ge_u (local.get $next) (i32.const 1)) (i32.le_u (local.get $next) (i32.const 3)))))))
+    (i32.const 0))
+
+  ;; Whether the pseudo-class named [$pointer, +$length), functional when
+  ;; $functional, may follow a pseudo-element of class $mode (0 none):
+  ;; every pseudo-class after an element-backed pseudo-element (CSS
+  ;; Pseudo 4 §5); the logical combination pseudo-classes after any
+  ;; (Selectors 4 §3.6.3); the user action pseudo-classes (§9) after a
+  ;; tree-abiding one. Selectors 4 marks user action pseudo-classes after
+  ;; other pseudo-elements at risk, and the highlight pseudo-elements
+  ;; combine with no pseudo-class but the :current of ::search-text (CSS
+  ;; Pseudo 4 §3.1, read with the pseudo-element), so none follows the
+  ;; others.
+  (func $selectorPseudoClassMayFollow (param $mode i32) (param $pointer i32) (param $length i32) (param $functional i32) (result i32)
+    (local $code i32)
+    ;; The element state pseudo-classes (codes 31 to 38) have no functional
+    ;; form: :has-slotted() is a future CSS Shadow extension.
+    (if (i32.and (local.get $functional) (i32.ge_u (call $selectorPseudoClassCode (local.get $pointer) (local.get $length)) (i32.const 31)))
+      (then (return (i32.const 0))))
+    ;; :nth-col() and :nth-last-col() have only a functional form
+    ;; (Selectors 5 §9.2, §9.3).
+    (if (i32.and (i32.eqz (local.get $functional)) (i32.ge_u (call $selectorFunctionalCode (local.get $pointer) (local.get $length)) (i32.const 13)))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (local.get $mode)) (i32.or (i32.eq (local.get $mode) (i32.const 4)) (i32.eq (local.get $mode) (i32.const 7)))) (then (return (i32.const 1))))
+    (if (local.get $functional)
+      (then
+        (local.set $code (call $selectorFunctionalCode (local.get $pointer) (local.get $length)))
+        (return (i32.and (i32.ge_u (local.get $code) (i32.const 3)) (i32.le_u (local.get $code) (i32.const 5))))))
+    (if (i32.gt_u (local.get $mode) (i32.const 3)) (then (return (i32.const 0))))
+    ;; :hover, :active, :focus, :focus-visible and :focus-within.
+    (local.set $code (call $selectorPseudoClassCode (local.get $pointer) (local.get $length)))
+    (i32.or (i32.or (i32.eq (local.get $code) (i32.const 10)) (i32.eq (local.get $code) (i32.const 11)))
+      (i32.and (i32.ge_u (local.get $code) (i32.const 15)) (i32.le_u (local.get $code) (i32.const 17)))))
+
+  ;; Scans one compound for specificity and, when $keyRecord is set, its
+  ;; subject key. Returns -1 on malformed input, or on a pseudo-element
+  ;; sequence that Selectors 4 §3.6 rejects; $selectorCompoundPseudo
+  ;; tells whether the compound holds a pseudo-element.
+  (func $selectorCompileCompound
+    (param $pointer i32) (param $start i32) (param $end i32) (param $keyRecord i32) (result i32)
+    (local $index i32)
+    (local $byte i32)
+    (local $tokenEnd i32)
+    (local $close i32)
+    (local $nameStart i32)
+    (local $nameEnd i32)
+    (local $saveA i32)
+    (local $saveB i32)
+    (local $saveC i32)
+    (local $maxA i32)
+    (local $maxB i32)
+    (local $maxC i32)
+    (local $keyKind i32)
+    (local $keyStart i32)
+    (local $keyEnd i32)
+    (local $decoded i32)
+    ;; The class of the last pseudo-element ($selectorPseudoElementClass),
+    ;; or the restriction an enclosing argument passes; 0 none.
+    (local $mode i32)
+    (local $pseudo i32)
+    (local $savedRestriction i32)
+    (local $savedInLogical i32)
+    (local $class i32)
+    (local $listResult i32)
+    (local.set $mode (global.get $selectorPseudoRestriction))
+    (local.set $index (call $selectorNamespacePrefix (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.and (i32.ne (local.get $index) (local.get $start)) (i32.ne (local.get $mode) (i32.const 0)))
+      (then (return (i32.const -1))))
+    (local.set $keyKind (i32.const 0))
+    (block $done
+      (loop $parts
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        ;; After a pseudo-element only pseudo-elements and pseudo-classes.
+        (if (i32.and (i32.ne (local.get $mode) (i32.const 0))
+              (i32.ne (local.get $byte) (i32.const 58)))
+          (then (return (i32.const -1))))
+        (if (i32.eq (local.get $byte) (i32.const 42))
+          (then (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $parts)))
+        (if (i32.eq (local.get $byte) (i32.const 35))
+          (then
+            (local.set $tokenEnd (call $selectorIdentifierEnd (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+            (if (i32.eq (local.get $tokenEnd) (i32.add (local.get $index) (i32.const 1))) (then (return (i32.const -1))))
+            (global.set $selectorSpecA (i32.add (global.get $selectorSpecA) (i32.const 1)))
+            (if (i32.ne (local.get $keyKind) (i32.const 1))
+              (then
+                (local.set $keyKind (i32.const 1))
+                (local.set $keyStart (i32.add (local.get $index) (i32.const 1)))
+                (local.set $keyEnd (local.get $tokenEnd))))
+            (local.set $index (local.get $tokenEnd))
+            (br $parts)))
+        (if (i32.eq (local.get $byte) (i32.const 46))
+          (then
+            (local.set $tokenEnd (call $selectorIdentifierEnd (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+            (if (i32.eq (local.get $tokenEnd) (i32.add (local.get $index) (i32.const 1))) (then (return (i32.const -1))))
+            (global.set $selectorSpecB (i32.add (global.get $selectorSpecB) (i32.const 1)))
+            (if (i32.or (i32.eqz (local.get $keyKind)) (i32.ge_u (local.get $keyKind) (i32.const 3)))
+              (then
+                (local.set $keyKind (i32.const 2))
+                (local.set $keyStart (i32.add (local.get $index) (i32.const 1)))
+                (local.set $keyEnd (local.get $tokenEnd))))
+            (local.set $index (local.get $tokenEnd))
+            (br $parts)))
+        (if (i32.eq (local.get $byte) (i32.const 91))
+          (then
+            (local.set $close (call $selectorFindClose (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end) (i32.const 93)))
+            (if (i32.eq (local.get $close) (local.get $end)) (then (return (i32.const -1))))
+            (local.set $nameStart (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $close)))
+            (local.set $nameEnd (call $selectorNamespacePrefix (local.get $pointer) (local.get $nameStart) (local.get $close) (i32.const 0)))
+            (if (i32.lt_s (local.get $nameEnd) (i32.const 0))
+              (then (return (i32.const -1))))
+            ;; A compound without an id, class or type keys on the name of
+            ;; its first attribute without a namespace (kind 4), so that an
+            ;; element walks the rules of the attributes it has.
+            (if (i32.and (i32.eqz (local.get $keyKind)) (i32.eq (local.get $nameEnd) (local.get $nameStart)))
+              (then
+                (local.set $tokenEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $nameStart) (local.get $close)))
+                (if (i32.gt_u (local.get $tokenEnd) (local.get $nameStart))
+                  (then
+                    (local.set $keyKind (i32.const 4))
+                    (local.set $keyStart (local.get $nameStart))
+                    (local.set $keyEnd (local.get $tokenEnd))))))
+            (global.set $selectorSpecB (i32.add (global.get $selectorSpecB) (i32.const 1)))
+            (local.set $index (i32.add (local.get $close) (i32.const 1)))
+            (br $parts)))
+        (if (i32.eq (local.get $byte) (i32.const 58))
+          (then
+            (local.set $nameStart (i32.add (local.get $index) (i32.const 1)))
+            (if (if (result i32) (i32.lt_u (local.get $nameStart) (local.get $end))
+                  (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameStart))) (i32.const 58)))
+                  (else (i32.const 0)))
+              (then
+                ;; Pseudo-element: type-level specificity; a functional one carries its argument.
+                (local.set $nameStart (i32.add (local.get $nameStart) (i32.const 1)))
+                (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $nameStart) (local.get $end)))
+                (if (i32.eq (local.get $nameEnd) (local.get $nameStart)) (then (return (i32.const -1))))
+                (if (i32.eqz (call $selectorCompileNameAccepted
+                    (call $selectorPseudoElementKnown (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+                    (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 1)))
+                  (then (return (i32.const -1))))
+                (if (i32.eqz (call $selectorFormPartShape (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (local.get $end)))
+                  (then (return (i32.const -1))))
+                (local.set $class (call $selectorPseudoElementClass
+                  (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))))
+                (if (i32.or (global.get $selectorInLogical)
+                      (i32.eqz (call $selectorPseudoElementMayFollow (local.get $mode) (local.get $class))))
+                  (then (return (i32.const -1))))
+                (local.set $mode (local.get $class))
+                (local.set $pseudo (i32.const 1))
+                (global.set $selectorSpecC (i32.add (global.get $selectorSpecC) (i32.const 1)))
+                (if (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+                      (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40)))
+                      (else (i32.const 0)))
+                  (then
+                    (local.set $close (call $selectorFindClose (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $end) (i32.const 41)))
+                    (if (i32.eq (local.get $close) (local.get $end)) (then (return (i32.const -1))))
+                    (local.set $index (i32.add (local.get $close) (i32.const 1))))
+                  (else
+                    ;; ::search-text:current and ::search-text:not(:current).
+                    (local.set $close (call $selectorSearchTextState (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (local.get $end)))
+                    (if (local.get $close) (then (global.set $selectorSpecB (i32.add (global.get $selectorSpecB) (i32.const 1)))))
+                    (local.set $index (i32.add (local.get $nameEnd) (local.get $close)))))
+                (br $parts)))
+            (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $nameStart) (local.get $end)))
+            (if (i32.eq (local.get $nameEnd) (local.get $nameStart)) (then (return (i32.const -1))))
+            (if (i32.eqz (call $selectorCompileNameAccepted
+                (call $selectorPseudoClassKnown (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+                (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0)))
+              (then (return (i32.const -1))))
+            (if (i32.eqz (call $selectorPseudoClassMayFollow (local.get $mode)
+                  (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))
+                  (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+                    (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40)))
+                    (else (i32.const 0)))))
+              (then (return (i32.const -1))))
+            (if (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+                  (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40)))
+                  (else (i32.const 0)))
+              (then
+                (local.set $close (call $selectorFindClose (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $end) (i32.const 41)))
+                (if (i32.eq (local.get $close) (local.get $end)) (then (return (i32.const -1))))
+                (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                    (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x03600998) (i32.const 5))
+                  (then (local.set $index (i32.add (local.get $close) (i32.const 1))) (br $parts)))
+                (if (i32.eqz (call $selectorFunctionalArgumentValid (local.get $pointer)
+                      (call $selectorFunctionalCode (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+                      (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $close)))
+                  (then (return (i32.const -1))))
+                (if (i32.or
+                    (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                      (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x03600990) (i32.const 2))
+                    (i32.or
+                      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x036009a0) (i32.const 3))
+                      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x036009a8) (i32.const 3))))
+                  (then
+                    ;; Maximum specificity of the inner list. :is() and
+                    ;; :not() pass the restriction of their position to
+                    ;; their argument; :has() does not.
+                    (local.set $saveA (global.get $selectorSpecA))
+                    (local.set $saveB (global.get $selectorSpecB))
+                    (local.set $saveC (global.get $selectorSpecC))
+                    (local.set $savedRestriction (global.get $selectorPseudoRestriction))
+                    (local.set $savedInLogical (global.get $selectorInLogical))
+                    (global.set $selectorPseudoRestriction
+                      (select (i32.const 0) (local.get $mode)
+                        (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                          (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x036009a8) (i32.const 3))))
+                    (global.set $selectorInLogical (i32.const 1))
+                    (local.set $listResult (call $selectorCompileListMaximum (local.get $pointer)
+                      (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $close)
+                      (i32.eq (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 2))))
+                    (global.set $selectorPseudoRestriction (local.get $savedRestriction))
+                    (global.set $selectorInLogical (local.get $savedInLogical))
+                    (if (i32.lt_s (local.get $listResult) (i32.const 0))
+                      (then (return (i32.const -1))))
+                    (local.set $maxA (global.get $selectorSpecA))
+                    (local.set $maxB (global.get $selectorSpecB))
+                    (local.set $maxC (global.get $selectorSpecC))
+                    (global.set $selectorSpecA (i32.add (local.get $saveA) (local.get $maxA)))
+                    (global.set $selectorSpecB (i32.add (local.get $saveB) (local.get $maxB)))
+                    (global.set $selectorSpecC (i32.add (local.get $saveC) (local.get $maxC))))
+                  (else
+                    (global.set $selectorSpecB (i32.add (global.get $selectorSpecB) (i32.const 1)))))
+                (local.set $index (i32.add (local.get $close) (i32.const 1))))
+              (else
+                (global.set $selectorSpecB (i32.add (global.get $selectorSpecB) (i32.const 1)))
+                (local.set $index (local.get $nameEnd))))
+            (br $parts)))
+        (local.set $tokenEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)))
+        (if (i32.eq (local.get $tokenEnd) (local.get $index)) (then (return (i32.const -1))))
+        (global.set $selectorSpecC (i32.add (global.get $selectorSpecC) (i32.const 1)))
+        (if (i32.or (i32.eqz (local.get $keyKind)) (i32.eq (local.get $keyKind) (i32.const 4)))
+          (then
+            (local.set $keyKind (i32.const 3))
+            (local.set $keyStart (local.get $index))
+            (local.set $keyEnd (local.get $tokenEnd))))
+        (local.set $index (local.get $tokenEnd))
+        (br $parts)))
+    (global.set $selectorCompoundPseudo (local.get $pseudo))
+    (if (local.get $keyRecord)
+      (then
+        (i32.store offset=$SELECTOR_RECORD_KEY_KIND (local.get $keyRecord) (local.get $keyKind))
+        (if (local.get $keyKind)
+          (then
+            (local.set $decoded (call $selectorDecode (local.get $pointer) (local.get $keyStart) (local.get $keyEnd)))
+            (i32.store offset=$SELECTOR_RECORD_KEY_POINTER (local.get $keyRecord) (local.get $decoded))
+            (i32.store offset=$SELECTOR_RECORD_KEY_LENGTH (local.get $keyRecord) (global.get $selectorDecodedLength))))))
+    (i32.const 1))
+
+  ;; Whether the two bytes at $index of [$pointer, $pointer + $end) are the
+  ;; column combinator "||" (CSS Syntax 3 tokenizes them as one
+  ;; <column-token>, so "ns||E" is never a namespace prefix).
+  (func $selectorColumnCombinatorAt (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (if (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $end)) (then (return (i32.const 0))))
+    (i32.and (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 124))
+      (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1)))) (i32.const 124))))
+
+  ;; Splits a complex selector into compounds at top-level combinators
+  ;; (whitespace, >, +, ~ and ||) and calls $selectorCompileCompound for
+  ;; each; the last compound provides the subject key. Returns -1 on
+  ;; malformed input.
+  (func $selectorCompileComplex
+    (param $pointer i32) (param $start i32) (param $end i32) (param $record i32) (result i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local $compoundStart i32)
+    (local $compoundEnd i32)
+    (local $combinators i32)
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $end)))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const -1))))
+    (local.set $index (local.get $start))
+    (local.set $compoundStart (local.get $start))
+    (block $done
+      (loop $bytes
+        (if (i32.ge_u (local.get $index) (local.get $end))
+          (then
+            (if (local.get $depth) (then (return (i32.const -1))))
+            (return (call $selectorCompileCompound (local.get $pointer) (local.get $compoundStart) (local.get $end) (local.get $record)))))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (local.get $quote)
+          (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+          (else
+            (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte)))
+              (else
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+                  (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 41)) (i32.eq (local.get $byte) (i32.const 93)))
+                  (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+                (if (i32.and (i32.eqz (local.get $depth))
+                    (i32.or (i32.or (call $selectorWhitespace (local.get $byte))
+                        (call $selectorColumnCombinatorAt (local.get $pointer) (local.get $index) (local.get $end)))
+                      (i32.or (i32.eq (local.get $byte) (i32.const 62))
+                        (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 126))))))
+                  (then
+                    ;; No combinator in an argument that follows a
+                    ;; pseudo-element, and none after a pseudo-element.
+                    (if (global.get $selectorPseudoRestriction) (then (return (i32.const -1))))
+                    (local.set $compoundEnd (local.get $index))
+                    (if (i32.gt_u (local.get $compoundEnd) (local.get $compoundStart))
+                      (then
+                        (if (i32.lt_s (call $selectorCompileCompound (local.get $pointer) (local.get $compoundStart) (local.get $compoundEnd) (i32.const 0)) (i32.const 0))
+                          (then (return (i32.const -1))))
+                        (if (global.get $selectorCompoundPseudo) (then (return (i32.const -1))))))
+                    ;; Skip the combinator and surrounding whitespace. One
+                    ;; combinator separates two compounds (Selectors 4 §16):
+                    ;; a second one, or no compound after it, is malformed.
+                    (local.set $combinators (i32.const 0))
+                    (block $skipped
+                      (loop $skip
+                        (br_if $skipped (i32.ge_u (local.get $index) (local.get $end)))
+                        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+                        (if (call $selectorColumnCombinatorAt (local.get $pointer) (local.get $index) (local.get $end))
+                          (then
+                            (local.set $combinators (i32.add (local.get $combinators) (i32.const 1)))
+                            (local.set $index (i32.add (local.get $index) (i32.const 2)))
+                            (br $skip)))
+                        (br_if $skipped (i32.eqz (i32.or (call $selectorWhitespace (local.get $byte))
+                          (i32.or (i32.eq (local.get $byte) (i32.const 62))
+                            (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 126)))))))
+                        (if (i32.eqz (call $selectorWhitespace (local.get $byte)))
+                          (then (local.set $combinators (i32.add (local.get $combinators) (i32.const 1)))))
+                        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                        (br $skip)))
+                    (if (i32.or (i32.gt_u (local.get $combinators) (i32.const 1)) (i32.ge_u (local.get $index) (local.get $end)))
+                      (then (return (i32.const -1))))
+                    (local.set $compoundStart (local.get $index))
+                    (br $bytes)))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (i32.const 1))
+
+  ;; Leaves the maximum specificity among the list's selectors in the
+  ;; specificity globals.
+  (func $selectorCompileListMaximum
+    (param $pointer i32) (param $start i32) (param $end i32) (param $forgiving i32) (result i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local $branchStart i32)
+    (local $maxA i32)
+    (local $maxB i32)
+    (local $maxC i32)
+    (local $branchEnd i32)
+    (local.set $index (local.get $start))
+    (local.set $branchStart (local.get $start))
+    (block $done
+      (loop $bytes
+        (local.set $branchEnd (i32.const -1))
+        (if (i32.ge_u (local.get $index) (local.get $end))
+          (then (local.set $branchEnd (local.get $end)))
+          (else
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (if (local.get $quote)
+              (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+              (else
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+                  (then (local.set $quote (local.get $byte)))
+                  (else
+                    (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+                      (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+                    (if (i32.or (i32.eq (local.get $byte) (i32.const 41)) (i32.eq (local.get $byte) (i32.const 93)))
+                      (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+                    (if (i32.and (i32.eqz (local.get $depth)) (i32.eq (local.get $byte) (i32.const 44)))
+                      (then (local.set $branchEnd (local.get $index))))))))))
+        (if (i32.ge_s (local.get $branchEnd) (i32.const 0))
+          (then
+            (global.set $selectorSpecA (i32.const 0))
+            (global.set $selectorSpecB (i32.const 0))
+            (global.set $selectorSpecC (i32.const 0))
+            (if (i32.lt_s (call $selectorCompileComplex (local.get $pointer) (local.get $branchStart) (local.get $branchEnd) (i32.const 0)) (i32.const 0))
+              (then
+                (if (i32.eqz (local.get $forgiving)) (then (return (i32.const -1))))
+                (global.set $selectorSpecA (i32.const 0))
+                (global.set $selectorSpecB (i32.const 0))
+                (global.set $selectorSpecC (i32.const 0))))
+            (if (call $selectorSpecificityGreater (global.get $selectorSpecA) (global.get $selectorSpecB) (global.get $selectorSpecC)
+                (local.get $maxA) (local.get $maxB) (local.get $maxC))
+              (then
+                (local.set $maxA (global.get $selectorSpecA))
+                (local.set $maxB (global.get $selectorSpecB))
+                (local.set $maxC (global.get $selectorSpecC))))
+            (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+            (local.set $branchStart (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (global.set $selectorSpecA (local.get $maxA))
+    (global.set $selectorSpecB (local.get $maxB))
+    (global.set $selectorSpecC (local.get $maxC))
+    (i32.const 1))
+
+  (func $selectorSpecificityGreater
+    (param $a i32) (param $b i32) (param $c i32) (param $x i32) (param $y i32) (param $z i32) (result i32)
+    (if (i32.ne (local.get $a) (local.get $x)) (then (return (i32.gt_u (local.get $a) (local.get $x)))))
+    (if (i32.ne (local.get $b) (local.get $y)) (then (return (i32.gt_u (local.get $b) (local.get $y)))))
+    (i32.gt_u (local.get $c) (local.get $z)))
+
+  (data (i32.const 0x03602788) "::details-content")
+  ;; A part shape whose name is the last $length bytes of [$start, $end):
+  ;; the rest before it, which a combinator ends or the plan completes with
+  ;; the implied * (cascade-plan.watpart).
+  (func $selectorCompilePartAtEnd (param $record i32) (param $start i32) (param $end i32) (param $length i32)
+    (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_PART))
+    (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (i32.sub (local.get $end) (local.get $length)))
+    (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (local.get $end))
+    (i32.store offset=$SELECTOR_RECORD_REST_START (local.get $record) (local.get $start))
+    (i32.store offset=$SELECTOR_RECORD_REST_END (local.get $record) (i32.sub (local.get $end) (local.get $length))))
+  (data (i32.const 0x036de1f6) "::picker(select)")
+  ;; Shape classification of one trimmed complex selector.
+  (func $selectorCompileShape
+    (param $pointer i32) (param $start i32) (param $end i32) (param $record i32)
+    (local $index i32)
+    (local $close i32)
+    (local $argumentStart i32)
+    (local $restStart i32)
+    (local $nameStart i32)
+    (local $name i32)
+    (local $nameLength i32)
+    ;; rest::details-content at the end: the details element's content
+    ;; slot, which carries the part name details-content
+    ;; (cascade-scope.watpart $scopeEntriesForElement).
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 17))
+          (then (call $htmlEqualInsensitive (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 17))) (i32.const 17)
+            (i32.const 0x03602788) (i32.const 17)))
+          (else (i32.const 0)))
+      (then
+        (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_PART))
+        (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (i32.sub (local.get $end) (i32.const 15)))
+        (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (local.get $end))
+        (i32.store offset=$SELECTOR_RECORD_REST_START (local.get $record) (local.get $start))
+        ;; The rest keeps a combinator before the pseudo-element; the plan
+        ;; completes it with the implied * (cascade-plan.watpart).
+        (i32.store offset=$SELECTOR_RECORD_REST_END (local.get $record) (i32.sub (local.get $end) (i32.const 17)))
+        (return)))
+    ;; rest::picker(select) at the end, as written so: the select popover,
+    ;; which carries the part name picker(select) (cascade-scope.watpart
+    ;; $scopeEntriesForElement). The name is the selector's own text, so
+    ;; another spelling, such as ::picker( SELECT ), parses and matches
+    ;; nothing.
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 16))
+          (then (call $stringsEqual (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 16))) (i32.const 16)
+            (i32.const 0x036de1f6) (i32.const 16)))
+          (else (i32.const 0)))
+      (then
+        (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_PART))
+        (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (i32.sub (local.get $end) (i32.const 14)))
+        (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (local.get $end))
+        (i32.store offset=$SELECTOR_RECORD_REST_START (local.get $record) (local.get $start))
+        (i32.store offset=$SELECTOR_RECORD_REST_END (local.get $record) (i32.sub (local.get $end) (i32.const 16)))
+        (return)))
+    ;; rest::picker-icon, rest::checkmark and the slider and step parts
+    ;; at the end: elements of user-agent roots that carry those part names
+    ;; (cascade-scope.watpart $userAgentPartName), selector text ::part()
+    ;; cannot spell.
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 13))
+          (then (call $stringsEqual (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 13))) (i32.const 13)
+            (i32.const 0x036de250) (i32.const 13)))
+          (else (i32.const 0)))
+      (then
+        (call $selectorCompilePartAtEnd (local.get $record) (local.get $start) (local.get $end) (i32.const 13))
+        (return)))
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 11))
+          (then (call $stringsEqual (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 11))) (i32.const 11)
+            (i32.const 0x036de260) (i32.const 11)))
+          (else (i32.const 0)))
+      (then
+        (call $selectorCompilePartAtEnd (local.get $record) (local.get $start) (local.get $end) (i32.const 11))
+        (return)))
+    (local.set $name (i32.const 0x036dfe00))
+    (block $parts (loop $names
+      (local.set $nameLength (i32.load8_u (local.get $name)))
+      (br_if $parts (i32.eqz (local.get $nameLength)))
+      (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (local.get $nameLength))
+            (then (call $stringsEqual (i32.add (local.get $pointer) (i32.sub (local.get $end) (local.get $nameLength))) (local.get $nameLength)
+              (i32.add (local.get $name) (i32.const 1)) (local.get $nameLength)))
+            (else (i32.const 0)))
+        (then
+          (call $selectorCompilePartAtEnd (local.get $record) (local.get $start) (local.get $end) (local.get $nameLength))
+          (return)))
+      (local.set $name (i32.add (local.get $name) (i32.add (local.get $nameLength) (i32.const 1))))
+      (br $names)))
+    ;; ::part(name) at the end.
+    (if (if (result i32) (i32.gt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 8))
+          (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 1)))) (i32.const 41)))
+          (else (i32.const 0)))
+      (then
+        (local.set $index (call $selectorLastFunctionStart (local.get $pointer) (local.get $start) (local.get $end)))
+        (if (i32.ge_s (local.get $index) (i32.const 0))
+          (then
+            (local.set $nameStart (local.get $index))
+            (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart)) (i32.const 7) (i32.const 0x03605310) (i32.const 7))
+              (then
+                (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_PART))
+                (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (i32.add (local.get $nameStart) (i32.const 7)))
+                (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (i32.sub (local.get $end) (i32.const 1)))
+                (i32.store offset=$SELECTOR_RECORD_REST_START (local.get $record) (local.get $start))
+                (i32.store offset=$SELECTOR_RECORD_REST_END (local.get $record) (local.get $nameStart))
+                (return)))
+            (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart)) (i32.const 10) (i32.const 0x03605318) (i32.const 10))
+              (then
+                (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_SLOTTED))
+                (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (i32.add (local.get $nameStart) (i32.const 10)))
+                (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (i32.sub (local.get $end) (i32.const 1)))
+                (i32.store offset=$SELECTOR_RECORD_REST_START (local.get $record) (local.get $start))
+                (i32.store offset=$SELECTOR_RECORD_REST_END (local.get $record) (local.get $nameStart))
+                (return)))))))
+    ;; :host-context(context) rest / :host(argument)? rest
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 14))
+          (then (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.const 14) (i32.const 0x03605328) (i32.const 14)))
+          (else (i32.const 0)))
+      (then
+        (local.set $argumentStart (i32.add (local.get $start) (i32.const 14)))
+        (local.set $close (call $selectorFindClose (local.get $pointer) (local.get $argumentStart) (local.get $end) (i32.const 41)))
+        (if (i32.lt_u (local.get $close) (local.get $end))
+          (then
+            (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_HOST_CONTEXT))
+            (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (local.get $argumentStart))
+            (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (local.get $close))
+            (local.set $restStart (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $close) (i32.const 1)) (local.get $end)))
+            (i32.store offset=$SELECTOR_RECORD_REST_START (local.get $record) (local.get $restStart))
+            (i32.store offset=$SELECTOR_RECORD_REST_END (local.get $record) (local.get $end))
+            (return)))))
+    (if (if (result i32) (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 5))
+          (then (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.const 5) (i32.const 0x03605338) (i32.const 5)))
+          (else (i32.const 0)))
+      (then
+        (local.set $index (i32.add (local.get $start) (i32.const 5)))
+        (if (if (result i32) (i32.lt_u (local.get $index) (local.get $end))
+              (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 40)))
+              (else (i32.const 0)))
+          (then
+            (local.set $argumentStart (i32.add (local.get $index) (i32.const 1)))
+            (local.set $close (call $selectorFindClose (local.get $pointer) (local.get $argumentStart) (local.get $end) (i32.const 41)))
+            (if (i32.ge_u (local.get $close) (local.get $end)) (then (return)))
+            (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_HOST))
+            (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (local.get $argumentStart))
+            (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (local.get $close))
+            (local.set $index (i32.add (local.get $close) (i32.const 1))))
+          (else
+            (if (if (result i32) (i32.lt_u (local.get $index) (local.get $end))
+                  (then (i32.eqz (call $selectorWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))))
+                  (else (i32.const 0)))
+              (then (return)))
+            (i32.store offset=$SELECTOR_RECORD_SHAPE (local.get $record) (global.get $SELECTOR_SHAPE_HOST))
+            (i32.store offset=$SELECTOR_RECORD_ARGUMENT_START (local.get $record) (i32.const 0))
+            (i32.store offset=$SELECTOR_RECORD_ARGUMENT_END (local.get $record) (i32.const 0))))
+        (local.set $restStart (call $selectorTrimStart (local.get $pointer) (local.get $index) (local.get $end)))
+        (i32.store offset=$SELECTOR_RECORD_REST_START (local.get $record) (local.get $restStart))
+        (i32.store offset=$SELECTOR_RECORD_REST_END (local.get $record) (local.get $end))
+        (return))))
+
+  ;; Start of the last top-level "::name(" whose ")" closes the selector, or -1.
+  (func $selectorLastFunctionStart
+    (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local.set $index (i32.sub (local.get $end) (i32.const 1)))
+    (local.set $depth (i32.const 1))
+    (block $done
+      (loop $back
+        (br_if $done (i32.le_u (local.get $index) (local.get $start)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (local.get $quote)
+          (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+          (else
+            (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte)))
+              (else
+                (if (i32.eq (local.get $byte) (i32.const 41)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+                (if (i32.eq (local.get $byte) (i32.const 40))
+                  (then
+                    (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+                    (if (i32.eqz (local.get $depth))
+                      (then
+                        ;; Walk back over the identifier and the "::".
+                        (block $named
+                          (loop $letters
+                            (br_if $named (i32.le_u (local.get $index) (local.get $start)))
+                            (br_if $named (i32.eqz (call $selectorIdentifierByte
+                              (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)))))))
+                            (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+                            (br $letters)))
+                        (if (i32.lt_u (i32.sub (local.get $index) (local.get $start)) (i32.const 2)) (then (return (i32.const -1))))
+                        (if (i32.and
+                            (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)))) (i32.const 58))
+                            (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 2)))) (i32.const 58)))
+                          (then (return (i32.sub (local.get $index) (i32.const 2)))))
+                        (return (i32.const -1))))))))))
+        (br $back)))
+    (i32.const -1))
+
+  (func (export "selector_compile")
+    (param $pointer i32) (param $length i32) (result i32)
+    (local $count i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $length)) (return (i32.const 0))))
+    (global.set $selectorRejectedLength (i32.const 0))
+    (local.set $count (call $selectorCompileList (local.get $pointer) (local.get $length)))
+    (if (i32.lt_s (local.get $count) (i32.const 0))
+      (then
+        (call $selectorInvalidError (local.get $pointer) (local.get $length))
+        (return (i32.const 0))))
+    (local.get $count))
+
+  ;; Validation only: 1 when every selector of [start, end) compiles. A
+  ;; legacy pseudo-element with one colon reads as its two-colon form.
+  (func $selectorCompileValidate (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $canonical i32)
+    (global.set $selectorRejectedLength (i32.const 0))
+    (local.set $canonical (call $selectorLegacyPseudoCanonical (i32.add (local.get $pointer) (local.get $start))
+      (i32.sub (local.get $end) (local.get $start)) (i32.const 0)))
+    (i32.ge_s (call $selectorCompileList (local.get $canonical) (global.get $selectorCanonicalLength)) (i32.const 0)))
+
+  ;; The SyntaxError of an invalid selector [$pointer, +$length): it names
+  ;; the first pseudo-class or pseudo-element that the compile rejected and
+  ;; says whether it is unknown or not implemented.
+  (func $selectorInvalidError (param $pointer i32) (param $length i32)
+    (local $start i32) (local $end i32)
+    (local.set $start (call $allocateTransient (i32.add (i32.add (local.get $length) (global.get $selectorRejectedLength)) (i32.const 96))))
+    (local.set $end (call $abiAppend (local.get $start) (i32.const 0x03602100) (i32.const 18)))
+    (local.set $end (call $abiAppend (local.get $end) (local.get $pointer) (local.get $length)))
+    (if (global.get $selectorRejectedLength)
+      (then
+        (local.set $end (if (result i32) (global.get $selectorRejectedElement)
+          (then (call $abiAppend (local.get $end) (i32.const 0x03602140) (i32.const 25)))
+          (else (call $abiAppend (local.get $end) (i32.const 0x03602120) (i32.const 22)))))
+        (local.set $end (call $abiAppend (local.get $end) (global.get $selectorRejectedPointer) (global.get $selectorRejectedLength)))
+        (local.set $end (if (result i32) (i32.eq (global.get $selectorRejectedCode) (i32.const 2))
+          (then (call $abiAppend (local.get $end) (i32.const 0x03602160) (i32.const 20)))
+          (else (call $abiAppend (local.get $end) (i32.const 0x03602180) (i32.const 12))))))
+      (else (local.set $end (call $abiAppend (local.get $end) (i32.const 0x03602190) (i32.const 1)))))
+    (call $setErrorRaw (global.get $ERROR_KIND_SYNTAX) (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+
+  (data (i32.const 0x03602100) "Invalid selector \22")
+  (data (i32.const 0x03602120) "\22: the pseudo-class \22:")
+  (data (i32.const 0x03602140) "\22: the pseudo-element \22::")
+  (data (i32.const 0x03602160) "\22 is not implemented")
+  (data (i32.const 0x03602180) "\22 is unknown")
+  (data (i32.const 0x03602190) "\22")
+
+  ;; Compiles a list into transient records at the output pointer; returns the
+  ;; count, or -1 when a selector is malformed.
+  (func $selectorCompileList
+    (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local $branchStart i32)
+    (local $branchEnd i32)
+    (local $count i32)
+    (local $capacity i32)
+    (local $output i32)
+    (local $record i32)
+    (local $start i32)
+    (local $end i32)
+    (local $pseudoStart i32)
+    (local $grown i32)
+    (local.set $capacity (i32.const 4))
+    (local.set $output (call $allocateTransient (i32.mul (local.get $capacity) (global.get $SELECTOR_RECORD_SIZE))))
+    (local.set $branchStart (i32.const 0))
+    (block $done
+      (loop $bytes
+        (local.set $branchEnd (i32.const -1))
+        (if (i32.ge_u (local.get $index) (local.get $length))
+          (then (local.set $branchEnd (local.get $length)))
+          (else
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (if (local.get $quote)
+              (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+              (else
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+                  (then (local.set $quote (local.get $byte)))
+                  (else
+                    (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+                      (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+                    (if (i32.or (i32.eq (local.get $byte) (i32.const 41)) (i32.eq (local.get $byte) (i32.const 93)))
+                      (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+                    (if (i32.and (i32.eqz (local.get $depth)) (i32.eq (local.get $byte) (i32.const 44)))
+                      (then (local.set $branchEnd (local.get $index))))))))))
+        (if (i32.ge_s (local.get $branchEnd) (i32.const 0))
+          (then
+            (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $branchStart) (local.get $branchEnd)))
+            (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $branchEnd)))
+            (if (i32.or (i32.ge_u (local.get $start) (local.get $end)) (i32.ne (local.get $depth) (i32.const 0)))
+              (then (return (i32.const -1))))
+            (if (i32.ge_u (local.get $count) (local.get $capacity))
+              (then
+                (local.set $grown (call $allocateTransient (i32.mul (i32.mul (local.get $capacity) (i32.const 2)) (global.get $SELECTOR_RECORD_SIZE))))
+                (memory.copy (local.get $grown) (local.get $output) (i32.mul (local.get $count) (global.get $SELECTOR_RECORD_SIZE)))
+                (local.set $output (local.get $grown))
+                (local.set $capacity (i32.mul (local.get $capacity) (i32.const 2)))))
+            (local.set $record (i32.add (local.get $output) (i32.mul (local.get $count) (global.get $SELECTOR_RECORD_SIZE))))
+            (memory.fill (local.get $record) (i32.const 0) (global.get $SELECTOR_RECORD_SIZE))
+            (i32.store offset=$SELECTOR_RECORD_START (local.get $record) (local.get $start))
+            (i32.store offset=$SELECTOR_RECORD_END (local.get $record) (local.get $end))
+            (local.set $pseudoStart (call $selectorGeneratedPseudoStart (local.get $pointer) (local.get $start) (local.get $end)))
+            (i32.store offset=$SELECTOR_RECORD_MATCH_END (local.get $record) (local.get $pseudoStart))
+            (if (i32.lt_u (local.get $pseudoStart) (local.get $end))
+              (then
+                (i32.store offset=$SELECTOR_RECORD_PSEUDO_ELEMENT (local.get $record)
+                  (call $selectorGeneratedPseudoKind (local.get $pointer) (i32.add (local.get $pseudoStart) (i32.const 2)) (local.get $end)))
+                (if (i32.eq (i32.load offset=$SELECTOR_RECORD_PSEUDO_ELEMENT (local.get $record)) (i32.const 3))
+                  (then
+                    ;; Not a generated pseudo-element; match the whole text.
+                    (i32.store offset=$SELECTOR_RECORD_MATCH_END (local.get $record) (local.get $end))))))
+            (global.set $selectorSpecA (i32.const 0))
+            (global.set $selectorSpecB (i32.const 0))
+            (global.set $selectorSpecC (i32.const 0))
+            (if (i32.lt_s (call $selectorCompileComplex (local.get $pointer) (local.get $start) (local.get $end) (local.get $record)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (i32.store offset=$SELECTOR_RECORD_SPECIFICITY_A (local.get $record) (global.get $selectorSpecA))
+            (i32.store offset=$SELECTOR_RECORD_SPECIFICITY_B (local.get $record) (global.get $selectorSpecB))
+            (i32.store offset=$SELECTOR_RECORD_SPECIFICITY_C (local.get $record) (global.get $selectorSpecC))
+            (call $selectorCompileShape (local.get $pointer) (local.get $start) (local.get $end) (local.get $record))
+            (i32.store offset=$SELECTOR_RECORD_FLAGS (local.get $record)
+              (i32.or
+                (call $selectorContainsPseudo (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03600980) (i32.const 5))
+                (i32.shl (call $selectorContainsPseudo (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03600988) (i32.const 6)) (i32.const 1))))
+            (local.set $count (i32.add (local.get $count) (i32.const 1)))
+            (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+            (local.set $branchStart (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (global.set $outputPointer (local.get $output))
+    (global.set $outputLength (i32.mul (local.get $count) (global.get $SELECTOR_RECORD_SIZE)))
+    (local.get $count))
+
+  (func (export "selector_compile_record_size") (result i32)
+    (global.get $SELECTOR_RECORD_SIZE))
+
+  ;; Whether toggling the element's state (2 hover, 4 active) can change any
+  ;; compound's match in the selector list: some compound that names the
+  ;; state matches the element with the state treated as set.
+  (func (export "selector_state_probe")
+    (param $handle i64) (param $pointer i32) (param $length i32) (param $state i32) (result i32)
+    (local $node i32)
+    (local $programLength i32)
+    (local $probe i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $length)) (return (i32.const 0))))
+    (local.set $programLength (call $selectorCompileProbe (local.get $pointer) (local.get $length)))
+    (local.set $probe (call $allocateTransient (local.get $programLength)))
+    (memory.copy (local.get $probe) (global.get $selectorProgramBuffer) (local.get $programLength))
+    (call $selectorProgramProbe (local.get $handle) (local.get $probe) (local.get $state) (local.get $pointer) (local.get $length)))
+
+  ;; Selector programs: a selector list compiled once into the form the
+  ;; matcher walks (selectors.watpart), so matching never reads selector
+  ;; text. A program is a run of 32-bit words; a reference to a child node
+  ;; or a string is a byte offset from the node that holds it, so a program
+  ;; can be copied anywhere (a cascade plan arena, a transient block).
+  ;; Compilation keeps every answer of the text grammar the matcher reads,
+  ;; including where a malformed part fails: a part that cannot be read
+  ;; compiles to a fault that answers -1 when matching reaches it.
+  ;;
+  ;; Program: 0 kind (0 empty selector, 1 list), 4 ancestor key count (at
+  ;; most 4), 8 the ancestor keys ($selectorCompileProgramAncestorKeys),
+  ;; 24 list.
+  ;; List: 0 branch count, 4 per branch the offset of its complex selector.
+  ;; Complex: 0 kind (0 fault, 1 one compound, else the combinator byte
+  ;; before the last compound: 32 descendant, 62 child, 43 next sibling,
+  ;; 126 subsequent sibling), 4 offset of the last compound, 8 offset of
+  ;; the complex selector left of the combinator.
+  ;; Compound: 0 byte size (header included), 4 simple selectors in order.
+  ;; Simple selector: 0 kind, 4 byte size, then by kind:
+  ;;   1 fault (answers -1), 2 never (answers 0);
+  ;;   3 id, 4 class, 5 type: 8 unescaped name (string);
+  ;;   6 attribute: 8 form (0 presence; 2 comparison), 12 operator byte, 16
+  ;;     case-insensitive value, 20 name has an ASCII capital (the lookup
+  ;;     then applies the element's HTML-name lowercasing), 24 offset of
+  ;;     the value string, 28 unescaped name (string);
+  ;;   7 pseudo-class: 8 code ($selectorPseudoClassCode);
+  ;;   8 functional pseudo-class: 8 code ($selectorFunctionalCode), 12
+  ;;     state probe flags (1 the argument names :hover, 2 :active; 0 for
+  ;;     :has()), then from 16 the argument: an unescaped string (:state(),
+  ;;     :dir(), :heading()); a list (:is(), :where(), :not()); the relation (0
+  ;;     descendant, else the leading combinator byte) and from 20 a list
+  ;;     (:has()); 16 coefficient, 20 offset, 24 form (0 An+B, 1 odd, 2
+  ;;     even) (:nth-child(), :nth-last-child(), :nth-of-type(),
+  ;;     :nth-last-of-type()).
+  ;; String: 0 byte length, 4 bytes, padded to a word.
+  ;; Probe: 0 entry count, then per entry 0 state flags (1 names :hover, 2
+  ;; :active), 4 offset of its compound; the next entry follows the
+  ;; compound.
+  (global $selectorProgramBuffer (mut i32) (i32.const 0))
+  (global $selectorProgramCapacity (mut i32) (i32.const 0))
+  (global $selectorProgramLength (mut i32) (i32.const 0))
+  ;; Set by $selectorListBranchEnd at the end of the text: a bracket or
+  ;; parenthesis stayed open.
+  (global $selectorScanUnbalanced (mut i32) (i32.const 0))
+
+  ;; Appends $bytes zeroed bytes to the program being compiled and returns
+  ;; their offset. The buffer is reused by every compilation and moves when
+  ;; it grows, so compilation holds offsets, never addresses.
+  (func $selectorProgramReserve (param $bytes i32) (result i32)
+    (local $offset i32)
+    (local $needed i32)
+    (local $capacity i32)
+    (local $grown i32)
+    (local.set $offset (global.get $selectorProgramLength))
+    (local.set $needed (i32.add (local.get $offset) (local.get $bytes)))
+    (if (i32.gt_u (local.get $needed) (global.get $selectorProgramCapacity))
+      (then
+        (local.set $capacity
+          (select (i32.const 256) (i32.shl (global.get $selectorProgramCapacity) (i32.const 1))
+            (i32.eqz (global.get $selectorProgramCapacity))))
+        (block $enough
+          (loop $double
+            (br_if $enough (i32.ge_u (local.get $capacity) (local.get $needed)))
+            (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+            (br $double)))
+        (local.set $grown (call $allocate (local.get $capacity)))
+        (memory.copy (local.get $grown) (global.get $selectorProgramBuffer) (local.get $offset))
+        (call $free (global.get $selectorProgramBuffer))
+        (global.set $selectorProgramBuffer (local.get $grown))
+        (global.set $selectorProgramCapacity (local.get $capacity))))
+    (memory.fill (i32.add (global.get $selectorProgramBuffer) (local.get $offset)) (i32.const 0) (local.get $bytes))
+    (global.set $selectorProgramLength (local.get $needed))
+    (local.get $offset))
+
+  (func $selectorProgramStore (param $offset i32) (param $value i32)
+    (i32.store (i32.add (global.get $selectorProgramBuffer) (local.get $offset)) (local.get $value)))
+
+  ;; Appends the text [$start, $end) as a string with backslash escapes
+  ;; removed (a backslash keeps the byte after it); returns its offset.
+  (func $selectorProgramString (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $string i32)
+    (local $output i32)
+    (local $length i32)
+    (local $byte i32)
+    (local.set $string (call $selectorProgramReserve
+      (i32.add (i32.const 4) (i32.and (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 3)) (i32.const -4)))))
+    (local.set $output (i32.add (global.get $selectorProgramBuffer) (i32.add (local.get $string) (i32.const 4))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 92)) (i32.lt_u (local.get $start) (local.get $end)))
+          (then
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+            (local.set $start (i32.add (local.get $start) (i32.const 1)))))
+        (i32.store8 (i32.add (local.get $output) (local.get $length)) (local.get $byte))
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))
+        (br $bytes)))
+    (call $selectorProgramStore (local.get $string) (local.get $length))
+    ;; Removing escapes only shortens the text: return the unused words.
+    (global.set $selectorProgramLength
+      (i32.add (local.get $string)
+        (i32.add (i32.const 4) (i32.and (i32.add (local.get $length) (i32.const 3)) (i32.const -4)))))
+    (local.get $string))
+
+  ;; A simple selector whose answer is fixed: 1 fault (-1), 2 never (0).
+  (func $selectorCompileProgramVerdict (param $kind i32)
+    (local $part i32)
+    (local.set $part (call $selectorProgramReserve (i32.const 8)))
+    (call $selectorProgramStore (local.get $part) (local.get $kind))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 4)) (i32.const 8)))
+
+  ;; An id (3), class (4) or type (5) selector with its unescaped name.
+  (func $selectorCompileProgramNamed (param $kind i32) (param $pointer i32) (param $start i32) (param $end i32)
+    (local $part i32)
+    (local.set $part (call $selectorProgramReserve (i32.const 8)))
+    (drop (call $selectorProgramString (local.get $pointer) (local.get $start) (local.get $end)))
+    (call $selectorProgramStore (local.get $part) (local.get $kind))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 4))
+      (i32.sub (global.get $selectorProgramLength) (local.get $part))))
+
+  ;; Simple pseudo-classes the matcher answers, by code; 0 for every other
+  ;; name (it never matches).
+  (func $selectorPseudoClassCode (param $pointer i32) (param $length i32) (result i32)
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009d0) (i32.const 7)) (then (return (i32.const 1))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600910) (i32.const 4)) (then (return (i32.const 2))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600918) (i32.const 5)) (then (return (i32.const 3))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600920) (i32.const 11)) (then (return (i32.const 4))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600930) (i32.const 10)) (then (return (i32.const 5))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600940) (i32.const 10)) (then (return (i32.const 6))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600950) (i32.const 13)) (then (return (i32.const 7))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600960) (i32.const 12)) (then (return (i32.const 8))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600970) (i32.const 12)) (then (return (i32.const 9))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600980) (i32.const 5)) (then (return (i32.const 10))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600988) (i32.const 6)) (then (return (i32.const 11))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009e0) (i32.const 7)) (then (return (i32.const 12))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605bc0) (i32.const 8)) (then (return (i32.const 13))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009e8) (i32.const 7)) (then (return (i32.const 14))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009f0) (i32.const 5)) (then (return (i32.const 15))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600a50) (i32.const 13)) (then (return (i32.const 16))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600a40) (i32.const 12)) (then (return (i32.const 17))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036c3434) (i32.const 5)) (then (return (i32.const 18))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036c36c0) (i32.const 12)) (then (return (i32.const 19))))
+    ;; Media and time states (selector-states.watpart).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605610) (i32.const 7)) (then (return (i32.const 39))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055e4) (i32.const 6)) (then (return (i32.const 40))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605642) (i32.const 7)) (then (return (i32.const 41))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605539) (i32.const 9)) (then (return (i32.const 42))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360564a) (i32.const 7)) (then (return (i32.const 43))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055a9) (i32.const 5)) (then (return (i32.const 44))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360568d) (i32.const 13)) (then (return (i32.const 45))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605543) (i32.const 7)) (then (return (i32.const 46))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055df) (i32.const 4)) (then (return (i32.const 47))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605564) (i32.const 6)) (then (return (i32.const 48))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605559) (i32.const 10)) (then (return (i32.const 49))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055eb) (i32.const 18)) (then (return (i32.const 50))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036037d7) (i32.const 15)) (then (return (i32.const 51))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036037e7) (i32.const 15)) (then (return (i32.const 52))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036039c0) (i32.const 9)) (then (return (i32.const 53))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036039ca) (i32.const 10)) (then (return (i32.const 54))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036039d5) (i32.const 13)) (then (return (i32.const 55))))
+    ;; :link and :any-link (names in the known table at 0x03605520). A
+    ;; document keeps no history, so every link is unvisited: :visited
+    ;; never matches (Selectors 4 §8.2 permits treating all links alike).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605599) (i32.const 4)) (then (return (i32.const 20))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605521) (i32.const 8)) (then (return (i32.const 20))))
+    ;; :heading (HTML, "Pseudo-classes"; the name is the start of
+    ;; "headingoffset" in selectors.watpart).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036d8970) (i32.const 7)) (then (return (i32.const 21))))
+    ;; :scope (Selectors 4 §10.2) and :visited, which matches no element: a
+    ;; document keeps no history (names in the table at 0x03605520).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360563c) (i32.const 5)) (then (return (i32.const 22))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605685) (i32.const 7)) (then (return (i32.const 23))))
+    ;; The form control state pseudo-classes of HTML §4.16.3 and Selectors 4
+    ;; (names in the table at 0x03605520).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055fe) (i32.const 17)) (then (return (i32.const 24))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605618) (i32.const 9)) (then (return (i32.const 25))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605622) (i32.const 10)) (then (return (i32.const 26))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360562d) (i32.const 8)) (then (return (i32.const 27))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055c9) (i32.const 8)) (then (return (i32.const 28))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360554b) (i32.const 7)) (then (return (i32.const 29))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605533) (i32.const 5)) (then (return (i32.const 30))))
+    ;; Element states (selector-states.watpart).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605574) (i32.const 13)) (then (return (i32.const 31))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055c4) (i32.const 4)) (then (return (i32.const 32))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036037a0) (i32.const 9)) (then (return (i32.const 33))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360559e) (i32.const 10)) (then (return (i32.const 34))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036037aa) (i32.const 11)) (then (return (i32.const 35))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360552a) (i32.const 8)) (then (return (i32.const 36))))
+    ;; :-webkit-autofill, the legacy alias of :autofill (HTML §4.16.3; the
+    ;; name is in autofill.watpart).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036bdc70) (i32.const 16)) (then (return (i32.const 36))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605652) (i32.const 6)) (then (return (i32.const 37))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605659) (i32.const 13)) (then (return (i32.const 38))))
+    ;; The validity pseudo-classes (constraint-validation.watpart; names
+    ;; in the table at 0x03605520).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360567f) (i32.const 5)) (then (return (i32.const 56))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605582) (i32.const 7)) (then (return (i32.const 57))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605674) (i32.const 10)) (then (return (i32.const 58))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605667) (i32.const 12)) (then (return (i32.const 59))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360556b) (i32.const 8)) (then (return (i32.const 60))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055d2) (i32.const 12)) (then (return (i32.const 61))))
+    (i32.const 0))
+
+  ;; Functional pseudo-classes the matcher answers, by code; 0 for every
+  ;; other name (it matches only under a state probe).
+  (func $selectorFunctionalCode (param $pointer i32) (param $length i32) (result i32)
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009d8) (i32.const 5)) (then (return (i32.const 1))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036e7700) (i32.const 3)) (then (return (i32.const 2))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600990) (i32.const 2)) (then (return (i32.const 3))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03600998) (i32.const 5)) (then (return (i32.const 4))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009a0) (i32.const 3)) (then (return (i32.const 5))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009a8) (i32.const 3)) (then (return (i32.const 6))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036009b0) (i32.const 9)) (then (return (i32.const 7))))
+    ;; nth-last-child, nth-of-type, nth-last-of-type (names in the strict
+    ;; pseudo-class table at 0x03605400).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605460) (i32.const 14)) (then (return (i32.const 8))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360546f) (i32.const 11)) (then (return (i32.const 9))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360547b) (i32.const 16)) (then (return (i32.const 10))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036d8970) (i32.const 7)) (then (return (i32.const 11))))
+    ;; :lang() (the name is in the table at 0x03605520).
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360558a) (i32.const 4)) (then (return (i32.const 12))))
+    ;; :nth-col() and :nth-last-col() (Selectors 5 §9; names in the table
+    ;; at 0x03605520), answered by selector-columns.watpart.
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055af) (i32.const 7)) (then (return (i32.const 13))))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036055b7) (i32.const 12)) (then (return (i32.const 14))))
+    (i32.const 0))
+
+  ;; Whether the argument [$pointer + $start, $pointer + $end) suits the
+  ;; functional pseudo-class of code $code ($selectorFunctionalCode):
+  ;; :state() and :dir() take an identifier, the :nth-*() forms an An+B
+  ;; (Selectors 4 §14), which :nth-child() and :nth-last-child() may follow
+  ;; with "of" and a selector list (compiled with the selector),
+  ;; :nth-col() and :nth-last-col() an An+B alone, :heading() a list of
+  ;; integers. Other codes check their arguments as they compile.
+  (data (i32.const 0x036eabe8) "picker")
+  (data (i32.const 0x036eabe0) "of")
+  (func $selectorFunctionalArgumentValid (param $pointer i32) (param $code i32) (param $start i32) (param $end i32) (result i32)
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $end)))
+    (if (i32.or (i32.eq (local.get $code) (i32.const 1)) (i32.eq (local.get $code) (i32.const 2)))
+      (then (return (i32.and (i32.lt_u (local.get $start) (local.get $end))
+        (i32.eq (call $selectorIdentifierEnd (local.get $pointer) (local.get $start) (local.get $end)) (local.get $end))))))
+    (if (i32.or (i32.and (i32.ge_u (local.get $code) (i32.const 7)) (i32.le_u (local.get $code) (i32.const 10)))
+          (i32.or (i32.eq (local.get $code) (i32.const 13)) (i32.eq (local.get $code) (i32.const 14))))
+      (then
+        (local.set $start (call $selectorAnBEnd (local.get $pointer) (local.get $start) (local.get $end)))
+        (if (i32.lt_s (local.get $start) (i32.const 0)) (then (return (i32.const 0))))
+        (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+        (if (i32.eq (local.get $start) (local.get $end)) (then (return (i32.const 1))))
+        (return (i32.and (i32.le_u (local.get $code) (i32.const 8))
+          (if (result i32) (i32.lt_u (i32.add (local.get $start) (i32.const 3)) (local.get $end))
+            (then
+              (i32.and (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.const 2) (i32.const 0x036eabe0) (i32.const 2))
+                (call $htmlWhitespace (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 2)))))))
+            (else (i32.const 0)))))))
+    (if (i32.eq (local.get $code) (i32.const 11))
+      (then (return (call $selectorIntegerList (local.get $pointer) (local.get $start) (local.get $end)))))
+    (if (i32.eq (local.get $code) (i32.const 12))
+      (then (return (call $selectorLangArgumentValid (local.get $pointer) (local.get $start) (local.get $end)))))
+    (i32.const 1))
+
+  ;; The argument of :lang(): a comma-separated list of identifiers and
+  ;; strings, at least one (Selectors 4 §7.2).
+  (func $selectorLangArgumentValid (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $byte i32) (local $close i32)
+    (loop $items
+      (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+      (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+        (then
+          (local.set $close (i32.add (local.get $start) (i32.const 1)))
+          (block $closed (loop $string
+            (if (i32.ge_u (local.get $close) (local.get $end)) (then (return (i32.const 0))))
+            (br_if $closed (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $close))) (local.get $byte)))
+            (local.set $close (i32.add (local.get $close) (i32.const 1)))
+            (br $string)))
+          (local.set $start (i32.add (local.get $close) (i32.const 1))))
+        (else
+          (local.set $close (call $selectorIdentifierEnd (local.get $pointer) (local.get $start) (local.get $end)))
+          (if (i32.eq (local.get $close) (local.get $start)) (then (return (i32.const 0))))
+          (local.set $start (local.get $close))))
+      (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+      (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 1))))
+      (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 44)) (then (return (i32.const 0))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $items))
+    (unreachable))
+
+  ;; The offset after an An+B value (CSS Syntax 3 §6) at $start, or -1:
+  ;; odd, even, an integer, or [+|-]?[digits]n with an optional [+|-]
+  ;; digits offset, white space allowed around the offset's sign only.
+  (func $selectorAnBEnd (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32) (local $byte i32) (local $digitsStart i32)
+    (local.set $index (local.get $start))
+    (if (i32.eq (call $selectorIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)) (i32.add (local.get $index) (i32.const 3)))
+      (then (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $index)) (i32.const 3) (i32.const 0x03600900) (i32.const 3))
+        (then (return (i32.add (local.get $index) (i32.const 3)))))))
+    (if (i32.eq (call $selectorIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)) (i32.add (local.get $index) (i32.const 4)))
+      (then (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $index)) (i32.const 4) (i32.const 0x03600908) (i32.const 4))
+        (then (return (i32.add (local.get $index) (i32.const 4)))))))
+    (if (i32.ge_u (local.get $index) (local.get $end)) (then (return (i32.const -1))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+    (if (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+      (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+    (local.set $digitsStart (local.get $index))
+    (drop (call $selectorProgramDigits (local.get $pointer) (local.get $index) (local.get $end)))
+    (local.set $index (global.get $selectorProgramDigitsEnd))
+    (if (if (result i32) (i32.lt_u (local.get $index) (local.get $end))
+          (then (i32.ne (call $htmlLowerByte (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))) (i32.const 110)))
+          (else (i32.const 1)))
+      (then (return (select (local.get $index) (i32.const -1) (i32.gt_u (local.get $index) (local.get $digitsStart))))))
+    ;; An n: an optional offset follows.
+    (local.set $index (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+    (if (i32.ge_u (local.get $index) (local.get $end)) (then (return (local.get $index))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+    (if (i32.eqz (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45))))
+      (then (return (local.get $index))))
+    (local.set $index (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+    (local.set $digitsStart (local.get $index))
+    (drop (call $selectorProgramDigits (local.get $pointer) (local.get $index) (local.get $end)))
+    (select (global.get $selectorProgramDigitsEnd) (i32.const -1)
+      (i32.gt_u (global.get $selectorProgramDigitsEnd) (local.get $digitsStart))))
+
+  ;; Whether [$pointer + $start, $pointer + $end) is a comma-separated list
+  ;; of one or more CSS integers (an optional sign and digits), with white
+  ;; space around each.
+  (func $selectorIntegerList (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32) (local $byte i32) (local $digits i32) (local $state i32)
+    ;; $state: 0 before an item, 1 after its sign, 2 in its digits, 3 after
+    ;; it (white space).
+    (local.set $index (local.get $start))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (call $htmlWhitespace (local.get $byte))
+        (then
+          (if (i32.eq (local.get $state) (i32.const 1)) (then (return (i32.const 0))))
+          (if (i32.eq (local.get $state) (i32.const 2)) (then (local.set $state (i32.const 3)))))
+        (else
+          (if (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57)))
+            (then
+              (if (i32.eq (local.get $state) (i32.const 3)) (then (return (i32.const 0))))
+              (local.set $state (i32.const 2)))
+            (else
+              (if (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+                (then
+                  (if (local.get $state) (then (return (i32.const 0))))
+                  (local.set $state (i32.const 1)))
+                (else
+                  (if (i32.and (i32.eq (local.get $byte) (i32.const 44)) (i32.ge_u (local.get $state) (i32.const 2)))
+                    (then (local.set $state (i32.const 0)))
+                    (else (return (i32.const 0))))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.ge_u (local.get $state) (i32.const 2)))
+
+  ;; The first top-level comma of [$index, $end) (outside quotes, brackets
+  ;; and parentheses), or $end. Blocks nest as in $selectorFindClose: a
+  ;; closer ends only the innermost open block, and a closer with no open
+  ;; block is an ordinary byte.
+  (func $selectorListBranchEnd (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local $stack i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (local.get $quote)
+          (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+          (else
+            (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte)))
+              (else
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+                  (then
+                    (if (i32.eqz (local.get $stack))
+                      (then (local.set $stack (call $allocateTransient (i32.sub (local.get $end) (local.get $index))))))
+                    (i32.store8 (i32.add (local.get $stack) (local.get $depth))
+                      (select (i32.const 41) (i32.const 93) (i32.eq (local.get $byte) (i32.const 40))))
+                    (local.set $depth (i32.add (local.get $depth) (i32.const 1))))
+                  (else
+                    (if (if (result i32) (local.get $depth)
+                          (then (i32.eq (local.get $byte)
+                            (i32.load8_u (i32.add (local.get $stack) (i32.sub (local.get $depth) (i32.const 1))))))
+                          (else (i32.const 0)))
+                      (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))))
+                (if (i32.and (i32.eqz (local.get $depth)) (i32.eq (local.get $byte) (i32.const 44)))
+                  (then (return (local.get $index))))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (global.set $selectorScanUnbalanced (i32.ne (local.get $depth) (i32.const 0)))
+    (local.get $end))
+
+  ;; Compiles the selector list [$pointer, $pointer + $length) into the
+  ;; program buffer and returns the program's byte length.
+  (func $selectorCompileProgram (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32)
+    (local $end i32)
+    (global.set $selectorProgramLength (i32.const 0))
+    (drop (call $selectorProgramReserve (i32.const 24)))
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (i32.const 0) (local.get $length)))
+    (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $length)))
+    (if (i32.lt_u (local.get $start) (local.get $end))
+      (then
+        (call $selectorProgramStore (i32.const 0) (i32.const 1))
+        (call $selectorCompileProgramAncestorKeys
+          (call $selectorCompileProgramList (local.get $pointer) (local.get $start) (local.get $end)))))
+    (global.get $selectorProgramLength))
+
+  ;; Ancestor keys of a program with one complex selector: the ids, classes
+  ;; and type names ($selectorFeatureBit) of the compounds left of a
+  ;; descendant or child combinator, nearest compound first, at most four.
+  ;; Each such compound must match an element ancestor of the subject, so
+  ;; a key absent from every ancestor rules the match out
+  ;; ($selectorProgramAncestorsPossible). A faulting selector gets no keys:
+  ;; it answers -1 for every element and sets the error.
+  (func $selectorCompileProgramAncestorKeys (param $list i32)
+    (local $base i32)
+    (local $complex i32)
+    (local $node i32)
+    (local $left i32)
+    (local $compound i32)
+    (local $part i32)
+    (local $end i32)
+    (local $kind i32)
+    (local $count i32)
+    ;; Nothing is reserved below, so addresses into the buffer hold.
+    (local.set $base (global.get $selectorProgramBuffer))
+    (if (i32.ne (i32.load (i32.add (local.get $base) (local.get $list))) (i32.const 1)) (then (return)))
+    (local.set $complex (i32.add (i32.add (local.get $base) (local.get $list))
+      (i32.load offset=4 (i32.add (local.get $base) (local.get $list)))))
+    (local.set $node (local.get $complex))
+    (block $faultFree
+      (loop $chain
+        (if (i32.eqz (i32.load (local.get $node))) (then (return)))
+        (local.set $compound (i32.add (local.get $node) (i32.load offset=4 (local.get $node))))
+        (local.set $part (i32.add (local.get $compound) (i32.const 4)))
+        (local.set $end (i32.add (local.get $compound) (i32.load (local.get $compound))))
+        (block $partsDone
+          (loop $parts
+            (br_if $partsDone (i32.ge_u (local.get $part) (local.get $end)))
+            (local.set $kind (i32.load (local.get $part)))
+            (if (i32.eq (local.get $kind) (i32.const 1))
+              (then (return)))
+            (local.set $part (i32.add (local.get $part) (i32.load offset=4 (local.get $part))))
+            (br $parts)))
+        (br_if $faultFree (i32.eq (i32.load (local.get $node)) (i32.const 1)))
+        (local.set $node (i32.add (local.get $node) (i32.load offset=8 (local.get $node))))
+        (br $chain)))
+    (local.set $node (local.get $complex))
+    (block $keysDone
+      (loop $chain
+        (br_if $keysDone (i32.eq (i32.load (local.get $node)) (i32.const 1)))
+        (local.set $left (i32.add (local.get $node) (i32.load offset=8 (local.get $node))))
+        (if (i32.or (i32.eq (i32.load (local.get $node)) (i32.const 32)) (i32.eq (i32.load (local.get $node)) (i32.const 62)))
+          (then
+            (local.set $compound (i32.add (local.get $left) (i32.load offset=4 (local.get $left))))
+            (local.set $part (i32.add (local.get $compound) (i32.const 4)))
+            (local.set $end (i32.add (local.get $compound) (i32.load (local.get $compound))))
+            (block $partsDone
+              (loop $parts
+                (br_if $partsDone (i32.ge_u (local.get $part) (local.get $end)))
+                (br_if $keysDone (i32.ge_u (local.get $count) (i32.const 4)))
+                (local.set $kind (i32.load (local.get $part)))
+                (if (i32.and (i32.ge_u (local.get $kind) (i32.const 3)) (i32.le_u (local.get $kind) (i32.const 5)))
+                  (then
+                    (i32.store (i32.add (local.get $base) (i32.add (i32.const 8) (i32.shl (local.get $count) (i32.const 2))))
+                      (call $selectorFeatureBit
+                        (select (i32.const 35) (select (i32.const 46) (i32.const 116) (i32.eq (local.get $kind) (i32.const 4)))
+                          (i32.eq (local.get $kind) (i32.const 3)))
+                        (i32.add (local.get $part) (i32.const 12)) (i32.load offset=8 (local.get $part))
+                        (i32.eq (local.get $kind) (i32.const 5))))
+                    (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+                (local.set $part (i32.add (local.get $part) (i32.load offset=4 (local.get $part))))
+                (br $parts)))))
+        (local.set $node (local.get $left))
+        (br $chain)))
+    (i32.store offset=4 (local.get $base) (local.get $count)))
+
+  ;; Compiles into a transient block and returns its address. The text is
+  ;; first closed at its end ($selectorCloseAtEnd). A selector list with an
+  ;; invalid branch is invalid (Selectors 4 §4.1): the result is 0 with the
+  ;; SyntaxError of $selectorInvalidError.
+  (func $selectorCompileTransient (param $pointer i32) (param $length i32) (result i32)
+    (local $programLength i32)
+    (local $program i32)
+    (local $closed i32)
+    (global.set $selectorRejectedLength (i32.const 0))
+    (local.set $closed (call $selectorLegacyPseudoCanonical (local.get $pointer) (local.get $length) (i32.const 0)))
+    (local.set $closed (call $selectorCloseAtEnd (local.get $closed) (global.get $selectorCanonicalLength)))
+    (local.set $programLength (call $selectorCompileProgram (local.get $closed) (global.get $selectorClosedLength)))
+    (if (i32.and (i32.load (global.get $selectorProgramBuffer))
+          (call $selectorProgramListFiltered (i32.const 24) (i32.const 0)))
+      (then
+        (call $selectorInvalidError (local.get $pointer) (local.get $length))
+        (return (i32.const 0))))
+    (local.set $program (call $allocateTransient (local.get $programLength)))
+    (memory.copy (local.get $program) (global.get $selectorProgramBuffer) (local.get $programLength))
+    (local.get $program))
+
+  ;; The selector text closed at its end, as CSS Syntax 3 tokenizes the end
+  ;; of input: an open string ends (a backslash right before the end does
+  ;; nothing), then each open bracket and parenthesis closes, innermost
+  ;; first. Returns the text's address, a transient copy when it needed
+  ;; closing, with its length in $selectorClosedLength.
+  (global $selectorClosedLength (mut i32) (i32.const 0))
+  (func $selectorCloseAtEnd (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $byte i32) (local $quote i32) (local $depth i32) (local $stack i32)
+    (local $text i32) (local $textLength i32)
+    (global.set $selectorClosedLength (local.get $length))
+    (local.set $stack (call $allocateTransient (i32.add (local.get $length) (i32.const 1))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.eq (local.get $byte) (i32.const 92))
+        (then (local.set $index (i32.add (local.get $index) (i32.const 2))) (br $bytes)))
+      (if (local.get $quote)
+        (then
+          (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+        (else
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+            (then (local.set $quote (local.get $byte))))
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 91)) (i32.eq (local.get $byte) (i32.const 40)))
+            (then
+              (i32.store8 (i32.add (local.get $stack) (local.get $depth)) (select (i32.const 93) (i32.const 41) (i32.eq (local.get $byte) (i32.const 91))))
+              (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+          (if (if (result i32) (i32.ne (local.get $depth) (i32.const 0))
+                (then (i32.eq (local.get $byte) (i32.load8_u (i32.add (local.get $stack) (i32.sub (local.get $depth) (i32.const 1))))))
+                (else (i32.const 0)))
+            (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (if (i32.and (i32.eqz (local.get $quote)) (i32.eqz (local.get $depth))) (then (return (local.get $pointer))))
+    (local.set $text (call $allocateTransient (i32.add (i32.add (local.get $length) (local.get $depth)) (i32.const 1))))
+    (memory.copy (local.get $text) (local.get $pointer) (local.get $length))
+    (local.set $textLength (local.get $length))
+    (if (local.get $quote)
+      (then
+        ;; A backslash that the end of input follows inside a string.
+        (if (i32.gt_u (local.get $index) (local.get $length))
+          (then (local.set $textLength (i32.sub (local.get $textLength) (i32.const 1)))))
+        (i32.store8 (i32.add (local.get $text) (local.get $textLength)) (local.get $quote))
+        (local.set $textLength (i32.add (local.get $textLength) (i32.const 1)))))
+    (block $closed (loop $closers
+      (br_if $closed (i32.eqz (local.get $depth)))
+      (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+      (i32.store8 (i32.add (local.get $text) (local.get $textLength)) (i32.load8_u (i32.add (local.get $stack) (local.get $depth))))
+      (local.set $textLength (i32.add (local.get $textLength) (i32.const 1)))
+      (br $closers)))
+    (global.set $selectorClosedLength (local.get $textLength))
+    (local.get $text))
+
+  ;; List: the branches of [$start, $end) split at top-level commas, each a
+  ;; complex selector. When a bracket or parenthesis stays open, the last
+  ;; branch is a fault: the list answers -1 once the earlier branches fail.
+  (func $selectorCompileProgramList (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $count i32)
+    (local $index i32)
+    (local $branchEnd i32)
+    (local $list i32)
+    (local $branch i32)
+    (local $complex i32)
+    (local.set $index (local.get $start))
+    (block $counted
+      (loop $branches
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (local.set $branchEnd (call $selectorListBranchEnd (local.get $pointer) (local.get $index) (local.get $end)))
+        (br_if $counted (i32.ge_u (local.get $branchEnd) (local.get $end)))
+        (local.set $index (i32.add (local.get $branchEnd) (i32.const 1)))
+        (br $branches)))
+    (local.set $list (call $selectorProgramReserve (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 2))))
+    (call $selectorProgramStore (local.get $list) (local.get $count))
+    (local.set $index (local.get $start))
+    (block $compiled
+      (loop $branches
+        (local.set $branchEnd (call $selectorListBranchEnd (local.get $pointer) (local.get $index) (local.get $end)))
+        (if (i32.and (i32.ge_u (local.get $branchEnd) (local.get $end)) (global.get $selectorScanUnbalanced))
+          (then (local.set $complex (call $selectorProgramReserve (i32.const 12))))
+          (else (local.set $complex (call $selectorCompileProgramComplex (local.get $pointer) (local.get $index) (local.get $branchEnd)))))
+        (call $selectorProgramStore
+          (i32.add (local.get $list) (i32.shl (i32.add (local.get $branch) (i32.const 1)) (i32.const 2)))
+          (i32.sub (local.get $complex) (local.get $list)))
+        (local.set $branch (i32.add (local.get $branch) (i32.const 1)))
+        (br_if $compiled (i32.ge_u (local.get $branchEnd) (local.get $end)))
+        (local.set $index (i32.add (local.get $branchEnd) (i32.const 1)))
+        (br $branches)))
+    (local.get $list))
+
+  ;; Complex selector: the last compound of [$start, $end) and, before a
+  ;; combinator, the complex selector left of it. The combinator is the
+  ;; last top-level >, +, ~, || (stored as 124) or whitespace run;
+  ;; whitespace around >, +, ~ or || belongs to that combinator. An empty
+  ;; selector is a fault.
+  (func $selectorCompileProgramComplex (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $complex i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local $compoundStart i32)
+    (local $leftEnd i32)
+    (local $combinator i32)
+    (local $savedImplicitNamespace i32)
+    (local $savedLeft i32)
+    (local $pseudo i32)
+    (local.set $complex (call $selectorProgramReserve (i32.const 12)))
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $end)))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (local.get $complex))))
+    (local.set $compoundStart (local.get $start))
+    (local.set $index (local.get $end))
+    (block $boundaryFound
+      (loop $backward
+        (br_if $boundaryFound (i32.le_u (local.get $index) (local.get $start)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (local.get $quote)
+          (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+          (else
+            (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte)))
+              (else
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 41)) (i32.eq (local.get $byte) (i32.const 93)))
+                  (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+                  (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+                (if (i32.eqz (local.get $depth))
+                  (then
+                    (if (if (result i32) (i32.gt_u (local.get $index) (local.get $start))
+                          (then (call $selectorColumnCombinatorAt (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)) (local.get $end)))
+                          (else (i32.const 0)))
+                      (then
+                        (local.set $combinator (i32.const 124))
+                        (local.set $leftEnd (i32.sub (local.get $index) (i32.const 1)))
+                        (local.set $compoundStart (call $selectorTrimStart (local.get $pointer)
+                          (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+                        (br $boundaryFound)))
+                    (if (i32.or (i32.eq (local.get $byte) (i32.const 62))
+                        (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 126))))
+                      (then
+                        (local.set $combinator (local.get $byte))
+                        (local.set $leftEnd (local.get $index))
+                        (local.set $compoundStart (call $selectorTrimStart (local.get $pointer)
+                          (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+                        (br $boundaryFound)))
+                    (if (call $selectorWhitespace (local.get $byte))
+                      (then
+                        (local.set $compoundStart (call $selectorTrimStart (local.get $pointer)
+                          (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+                        (block $spacesDone
+                          (loop $spaces
+                            (br_if $spacesDone (i32.le_u (local.get $index) (local.get $start)))
+                            (br_if $spacesDone
+                              (i32.eqz (call $selectorWhitespace
+                                (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)))))))
+                            (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+                            (br $spaces)))
+                        (local.set $combinator (i32.const 32))
+                        (local.set $leftEnd (local.get $index))
+                        (if (i32.gt_u (local.get $index) (local.get $start))
+                          (then
+                            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)))))
+                            (if (i32.or (i32.eq (local.get $byte) (i32.const 62))
+                                (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 126))))
+                              (then
+                                (local.set $combinator (local.get $byte))
+                                (local.set $leftEnd (i32.sub (local.get $index) (i32.const 1)))))))
+                        (if (if (result i32) (i32.ge_u (local.get $index) (i32.add (local.get $start) (i32.const 2)))
+                              (then (call $selectorColumnCombinatorAt (local.get $pointer) (i32.sub (local.get $index) (i32.const 2)) (local.get $end)))
+                              (else (i32.const 0)))
+                          (then
+                            (local.set $combinator (i32.const 124))
+                            (local.set $leftEnd (i32.sub (local.get $index) (i32.const 2)))))
+                        (br $boundaryFound)))))))))
+        (br $backward)))
+    (call $selectorProgramStore (local.get $complex)
+      (select (local.get $combinator) (i32.const 1) (local.get $combinator)))
+    (call $selectorProgramStore (i32.add (local.get $complex) (i32.const 4))
+      (i32.sub (call $selectorCompileProgramCompound (local.get $pointer) (local.get $compoundStart) (local.get $end))
+        (local.get $complex)))
+    (local.set $pseudo (global.get $selectorCompoundPseudo))
+    (if (local.get $combinator)
+      (then
+        (local.set $savedImplicitNamespace (global.get $selectorImplicitNamespace))
+        (local.set $savedLeft (global.get $selectorProgramLeft))
+        (global.set $selectorImplicitNamespace (i32.const 1))
+        (global.set $selectorProgramLeft (i32.const 1))
+        (call $selectorProgramStore (i32.add (local.get $complex) (i32.const 8))
+          (i32.sub (call $selectorCompileProgramComplex (local.get $pointer) (local.get $start) (local.get $leftEnd))
+            (local.get $complex)))
+        (global.set $selectorImplicitNamespace (local.get $savedImplicitNamespace))
+        (global.set $selectorProgramLeft (local.get $savedLeft))))
+    ;; A fault part anywhere makes the whole selector invalid, as in a
+    ;; browser: no combinator may read its -1 as a match. A combinator
+    ;; with no compound after it (Selectors 4 §16: a combinator separates
+    ;; two compounds), a pseudo-element before a combinator, and a
+    ;; combinator in an argument that follows a pseudo-element (§3.6) are
+    ;; faults too.
+    (if (i32.or (i32.or (call $selectorProgramComplexFaults (local.get $complex))
+            (i32.and (i32.ne (local.get $combinator) (i32.const 0)) (i32.ge_u (local.get $compoundStart) (local.get $end))))
+          (i32.or (i32.and (local.get $pseudo) (global.get $selectorProgramLeft))
+            (i32.and (i32.ne (local.get $combinator) (i32.const 0)) (i32.ne (global.get $selectorPseudoRestriction) (i32.const 0)))))
+      (then (call $selectorProgramStore (local.get $complex) (i32.const 0))))
+    (local.get $complex))
+
+  ;; 1 when the complex selector at $complex is a fault or holds a fault
+  ;; part in its last compound or in the complex selector left of it.
+  (func $selectorProgramComplexFaults (param $complex i32) (result i32)
+    (local $base i32)
+    (local $node i32)
+    (local $compound i32)
+    (local $part i32)
+    (local $end i32)
+    (local.set $base (global.get $selectorProgramBuffer))
+    (local.set $node (i32.add (local.get $base) (local.get $complex)))
+    (if (i32.eqz (i32.load (local.get $node))) (then (return (i32.const 1))))
+    (local.set $compound (i32.add (local.get $node) (i32.load offset=4 (local.get $node))))
+    (local.set $part (i32.add (local.get $compound) (i32.const 4)))
+    (local.set $end (i32.add (local.get $compound) (i32.load (local.get $compound))))
+    (block $partsDone
+      (loop $parts
+        (br_if $partsDone (i32.ge_u (local.get $part) (local.get $end)))
+        (if (i32.eq (i32.load (local.get $part)) (i32.const 1)) (then (return (i32.const 1))))
+        (local.set $part (i32.add (local.get $part) (i32.load offset=4 (local.get $part))))
+        (br $parts)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (i32.eqz (i32.load (i32.add (local.get $node) (i32.load offset=8 (local.get $node))))))
+
+  ;; Whether [$start, $end) is not an identifier by its start: empty, a
+  ;; digit first, or a hyphen alone or before a digit.
+  (func $selectorIdentifierStartBad (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $byte i32)
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 1))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+    (if (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57))) (then (return (i32.const 1))))
+    (if (i32.ne (local.get $byte) (i32.const 45)) (then (return (i32.const 0))))
+    (if (i32.ge_u (i32.add (local.get $start) (i32.const 1)) (local.get $end)) (then (return (i32.const 1))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 1)))))
+    (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57))))
+
+  ;; Compound: its simple selectors in text order. Reading stops at a part
+  ;; whose answer ends the match (a fault, a pseudo-element, an unknown
+  ;; pseudo-class): no later part is reached. A pseudo-element sequence
+  ;; that Selectors 4 §3.6 rejects is a fault; $selectorCompoundPseudo
+  ;; tells whether the compound holds a pseudo-element.
+  (func $selectorCompileProgramCompound (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $compound i32)
+    (local $part i32)
+    (local $index i32)
+    (local $byte i32)
+    (local $tokenEnd i32)
+    (local $close i32)
+    (local $nameStart i32)
+    (local $nameEnd i32)
+    (local $code i32)
+    ;; The class of the last pseudo-element ($selectorPseudoElementClass),
+    ;; or the restriction an enclosing argument passes; 0 none.
+    (local $mode i32)
+    (local $pseudo i32)
+    (local $class i32)
+    (local.set $mode (global.get $selectorPseudoRestriction))
+    (local.set $compound (call $selectorProgramReserve (i32.const 4)))
+    (local.set $index (call $selectorNamespacePrefix (local.get $pointer) (local.get $start) (local.get $end) (i32.const 1)))
+    (if (i32.lt_s (local.get $index) (i32.const 0))
+      (then
+        (call $selectorCompileProgramVerdict (i32.const 1))
+        (call $selectorProgramStore (local.get $compound) (i32.sub (global.get $selectorProgramLength) (local.get $compound)))
+        (return (local.get $compound))))
+    ;; :is/:where/:not omit the implicit default namespace only for their
+    ;; subject. An explicit type or universal selector still uses it.
+    (if (i32.or (global.get $selectorImplicitNamespace)
+          (i32.or (i32.ne (local.get $index) (local.get $start))
+            (if (result i32) (i32.lt_u (local.get $start) (local.get $end))
+              (then (i32.or
+                (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 42))
+                (i32.gt_u (call $selectorIdentifierEnd (local.get $pointer) (local.get $start) (local.get $end)) (local.get $start))))
+              (else (i32.const 0)))))
+      (then (call $selectorCompileNamespace)))
+    (block $done
+      (if (i32.and (i32.ne (local.get $index) (local.get $start)) (i32.ne (local.get $mode) (i32.const 0)))
+        (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+      (loop $parts
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        ;; After a pseudo-element only pseudo-elements and pseudo-classes.
+        (if (i32.and (i32.ne (local.get $mode) (i32.const 0)) (i32.ne (local.get $byte) (i32.const 58)))
+          (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+        (if (i32.eq (local.get $byte) (i32.const 42))
+          (then (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $parts)))
+        ;; The nesting selector outside a style rule stands for :scope
+        ;; (CSS Nesting 1, 2.1), which never matches here.
+        (if (i32.eq (local.get $byte) (i32.const 38))
+          (then (call $selectorCompileProgramVerdict (i32.const 2)) (br $done)))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 35)) (i32.eq (local.get $byte) (i32.const 46)))
+          (then
+            (local.set $tokenEnd (call $selectorIdentifierEnd (local.get $pointer)
+              (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+            ;; A class or an id is an identifier (CSS Syntax 3, 4.3.9): empty,
+            ;; led by a digit, or a hyphen alone or before a digit, the
+            ;; selector is malformed.
+            (if (call $selectorIdentifierStartBad (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $tokenEnd))
+              (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+            (call $selectorCompileProgramNamed
+              (select (i32.const 3) (i32.const 4) (i32.eq (local.get $byte) (i32.const 35)))
+              (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $tokenEnd))
+            (local.set $index (local.get $tokenEnd))
+            (br $parts)))
+        (if (i32.eq (local.get $byte) (i32.const 91))
+          (then
+            (local.set $close (call $selectorFindClose (local.get $pointer)
+              (i32.add (local.get $index) (i32.const 1)) (local.get $end) (i32.const 93)))
+            (if (i32.eq (local.get $close) (local.get $end))
+              (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+            (call $selectorCompileProgramAttribute (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $close))
+            (local.set $index (i32.add (local.get $close) (i32.const 1)))
+            (br $parts)))
+        (if (i32.eq (local.get $byte) (i32.const 58))
+          (then
+            ;; A pseudo-element inside a compound never matches; one that is
+            ;; unknown or not implemented makes the selector invalid. The
+            ;; parts after an implemented one are still read, so that an
+            ;; invalid one after it is found.
+            (if (if (result i32) (i32.lt_u (i32.add (local.get $index) (i32.const 1)) (local.get $end))
+                  (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1)))) (i32.const 58)))
+                  (else (i32.const 0)))
+              (then
+                (local.set $nameStart (i32.add (local.get $index) (i32.const 2)))
+                (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $nameStart) (local.get $end)))
+                (if (i32.eqz (call $selectorCompileNameAccepted
+                      (call $selectorPseudoElementKnown (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+                      (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 1)))
+                  (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+                (if (i32.eqz (call $selectorFormPartShape (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (local.get $end)))
+                  (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+                (local.set $class (call $selectorPseudoElementClass
+                  (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))))
+                (if (i32.or (global.get $selectorInLogical)
+                      (i32.eqz (call $selectorPseudoElementMayFollow (local.get $mode) (local.get $class))))
+                  (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+                (local.set $mode (local.get $class))
+                (local.set $pseudo (i32.const 1))
+                (call $selectorCompileProgramVerdict (i32.const 2))
+                (local.set $index (i32.add (local.get $nameEnd)
+                  (call $selectorSearchTextState (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (local.get $end))))
+                (if (if (result i32) (i32.lt_u (local.get $index) (local.get $end))
+                      (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 40)))
+                      (else (i32.const 0)))
+                  (then
+                    (local.set $close (call $selectorFindClose (local.get $pointer)
+                      (i32.add (local.get $index) (i32.const 1)) (local.get $end) (i32.const 41)))
+                    (if (i32.eq (local.get $close) (local.get $end))
+                      (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+                    (local.set $index (i32.add (local.get $close) (i32.const 1)))))
+                (br $parts)))
+            (local.set $nameStart (i32.add (local.get $index) (i32.const 1)))
+            (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $nameStart) (local.get $end)))
+            (if (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+                  (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40)))
+                  (else (i32.const 0)))
+              (then
+                (local.set $close (call $selectorFindClose (local.get $pointer)
+                  (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $end) (i32.const 41)))
+                (if (i32.eq (local.get $close) (local.get $end))
+                  (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+                (local.set $part (global.get $selectorProgramLength))
+                (call $selectorCompileProgramFunctional (local.get $pointer) (local.get $nameStart) (local.get $nameEnd)
+                  (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $close) (local.get $mode))
+                (if (i32.eqz (call $selectorPseudoClassMayFollow (local.get $mode)
+                      (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 1)))
+                  (then (call $selectorProgramStore (local.get $part) (i32.const 1))))
+                (local.set $index (i32.add (local.get $close) (i32.const 1)))
+                (br $parts)))
+            (local.set $code (call $selectorPseudoClassCode (i32.add (local.get $pointer) (local.get $nameStart))
+              (i32.sub (local.get $nameEnd) (local.get $nameStart))))
+            ;; An unknown or unimplemented pseudo-class makes the selector
+            ;; invalid; an implemented one that a query cannot answer
+            ;; (:host) matches nothing.
+            (if (i32.eqz (local.get $code))
+              (then
+                (call $selectorCompileProgramVerdict
+                  (select (i32.const 2) (i32.const 1)
+                    (i32.and
+                      (call $selectorCompileNameAccepted
+                        (call $selectorPseudoClassKnown (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+                        (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0))
+                      (call $selectorPseudoClassMayFollow (local.get $mode)
+                        (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0)))))
+                (br $done)))
+            (if (i32.eqz (call $selectorPseudoClassMayFollow (local.get $mode)
+                  (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0)))
+              (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+            (local.set $part (call $selectorProgramReserve (i32.const 12)))
+            (call $selectorProgramStore (local.get $part) (i32.const 7))
+            (call $selectorProgramStore (i32.add (local.get $part) (i32.const 4)) (i32.const 12))
+            (call $selectorProgramStore (i32.add (local.get $part) (i32.const 8)) (local.get $code))
+            (local.set $index (local.get $nameEnd))
+            (br $parts)))
+        ;; A type selector; any other byte is malformed.
+        (local.set $tokenEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)))
+        (if (i32.eq (local.get $tokenEnd) (local.get $index))
+          (then (call $selectorCompileProgramVerdict (i32.const 1)) (br $done)))
+        (call $selectorCompileProgramNamed (i32.const 5) (local.get $pointer) (local.get $index) (local.get $tokenEnd))
+        (local.set $index (local.get $tokenEnd))
+        (br $parts)))
+    (global.set $selectorCompoundPseudo (local.get $pseudo))
+    (call $selectorProgramStore (local.get $compound)
+      (i32.sub (global.get $selectorProgramLength) (local.get $compound)))
+    (local.get $compound))
+
+  ;; Attribute selector from the text between its brackets:
+  ;; name [op value [i]], op one of = ~= |= ^= $= *=. A missing or
+  ;; digit-led name, an unknown operator, a missing value, and any trailing
+  ;; text other than the i flag are faults, as in Chrome.
+  (func $selectorCompileProgramAttribute (param $pointer i32) (param $start i32) (param $end i32)
+    (local $part i32)
+    (local $index i32)
+    (local $byte i32)
+    (local $nameEnd i32)
+    (local $operator i32)
+    (local $quote i32)
+    (local $valueStart i32)
+    (local $valueEnd i32)
+    (local $insensitive i32)
+    (local $flag i32)
+    (local $malformed i32)
+    (local $namespaceUri i32) (local $namespaceLength i32) (local $namespaceRecord i32)
+    (local.set $index (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+    (if (i32.ge_u (local.get $index) (local.get $end))
+      (then (call $selectorCompileProgramVerdict (i32.const 1)) (return)))
+    (local.set $index (call $selectorNamespacePrefix (local.get $pointer) (local.get $index) (local.get $end) (i32.const 0)))
+    (if (i32.lt_s (local.get $index) (i32.const 0))
+      (then (call $selectorCompileProgramVerdict (i32.const 1)) (return)))
+    (local.set $namespaceUri (global.get $selectorNamespaceUri))
+    (local.set $namespaceLength (global.get $selectorNamespaceUriLength))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+    (if (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57)))
+      (then (call $selectorCompileProgramVerdict (i32.const 1)) (return)))
+    (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)))
+    (if (i32.eq (local.get $nameEnd) (local.get $index))
+      (then (call $selectorCompileProgramVerdict (i32.const 1)) (return)))
+    ;; Header +20 is the URI record offset: 0 for null, -1 for any namespace.
+    (local.set $part (call $selectorProgramReserve (i32.const 28)))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 20))
+      (select (i32.const -1) (i32.const 0) (i32.lt_s (local.get $namespaceLength) (i32.const 0))))
+    (call $selectorProgramStore (local.get $part) (i32.const 6))
+    (drop (call $selectorProgramString (local.get $pointer) (local.get $index) (local.get $nameEnd)))
+    (block $formed
+      (local.set $index (call $selectorTrimStart (local.get $pointer) (local.get $nameEnd) (local.get $end)))
+      ;; [name]: presence (form 0).
+      (br_if $formed (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $operator (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (if (i32.ne (local.get $operator) (i32.const 61))
+        (then
+          ;; ~ | ^ $ * followed by =.
+          (if (i32.eqz (i32.or (i32.or (i32.eq (local.get $operator) (i32.const 126)) (i32.eq (local.get $operator) (i32.const 124)))
+                (i32.or (i32.or (i32.eq (local.get $operator) (i32.const 94)) (i32.eq (local.get $operator) (i32.const 36)))
+                  (i32.eq (local.get $operator) (i32.const 42)))))
+            (then (local.set $malformed (i32.const 1)) (br $formed)))
+          (if (if (result i32) (i32.ge_u (local.get $index) (local.get $end))
+                (then (i32.const 1))
+                (else (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 61))))
+            (then (local.set $malformed (i32.const 1)) (br $formed)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+      (local.set $index (call $selectorTrimStart (local.get $pointer) (local.get $index) (local.get $end)))
+      (if (i32.ge_u (local.get $index) (local.get $end))
+        (then (local.set $malformed (i32.const 1)) (br $formed)))
+      (local.set $quote (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.or (i32.eq (local.get $quote) (i32.const 34)) (i32.eq (local.get $quote) (i32.const 39)))
+        (then
+          (local.set $valueStart (i32.add (local.get $index) (i32.const 1)))
+          (local.set $valueEnd (local.get $valueStart))
+          (block $quotedDone
+            (loop $quoted
+              (br_if $quotedDone (i32.ge_u (local.get $valueEnd) (local.get $end)))
+              (br_if $quotedDone
+                (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $valueEnd))) (local.get $quote)))
+              (local.set $valueEnd (i32.add (local.get $valueEnd) (i32.const 1)))
+              (br $quoted)))
+          ;; A string the selector's end closes is still a value (CSS
+          ;; Syntax: end of input inside a string ends the string).
+          (local.set $index
+            (select (i32.add (local.get $valueEnd) (i32.const 1)) (local.get $valueEnd)
+              (i32.lt_u (local.get $valueEnd) (local.get $end)))))
+        (else
+          (local.set $valueStart (local.get $index))
+          (local.set $valueEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)))
+          (if (i32.eq (local.get $valueEnd) (local.get $valueStart))
+            (then (local.set $malformed (i32.const 1)) (br $formed)))
+          (local.set $index (local.get $valueEnd))))
+      (local.set $index (call $selectorTrimStart (local.get $pointer) (local.get $index) (local.get $end)))
+      ;; One optional i or s flag, then nothing (Selectors 4 §6.3).
+      (if (i32.lt_u (local.get $index) (local.get $end))
+        (then
+          (local.set $flag (call $htmlLowerByte (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+          (if (i32.and (i32.ne (local.get $flag) (i32.const 105)) (i32.ne (local.get $flag) (i32.const 115)))
+            (then (local.set $malformed (i32.const 1)) (br $formed)))
+          (if (i32.lt_u (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end)) (local.get $end))
+            (then (local.set $malformed (i32.const 1)) (br $formed)))))
+      ;; 1 for i, 2 for s, 0 for neither ($selectorAttributeValueMatches).
+      (local.set $insensitive (select (i32.const 1)
+        (select (i32.const 2) (i32.const 0) (i32.eq (local.get $flag) (i32.const 115)))
+        (i32.eq (local.get $flag) (i32.const 105))))
+      (call $selectorProgramStore (i32.add (local.get $part) (i32.const 24))
+        (i32.sub (call $selectorProgramString (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))
+          (local.get $part)))
+      (call $selectorProgramStore (i32.add (local.get $part) (i32.const 8)) (i32.const 2))
+      (call $selectorProgramStore (i32.add (local.get $part) (i32.const 12)) (local.get $operator))
+      (call $selectorProgramStore (i32.add (local.get $part) (i32.const 16)) (local.get $insensitive)))
+    (if (i32.gt_s (local.get $namespaceLength) (i32.const 0))
+      (then
+        (local.set $namespaceRecord (call $selectorProgramReserve (i32.add (i32.const 4) (local.get $namespaceLength))))
+        (call $selectorProgramStore (i32.add (local.get $part) (i32.const 20)) (i32.sub (local.get $namespaceRecord) (local.get $part)))
+        (call $selectorProgramStore (local.get $namespaceRecord) (local.get $namespaceLength))
+        (memory.copy (i32.add (global.get $selectorProgramBuffer) (i32.add (local.get $namespaceRecord) (i32.const 4)))
+          (local.get $namespaceUri) (local.get $namespaceLength))))
+    ;; A malformed selector keeps its reserved bytes as one fault part.
+    (if (local.get $malformed) (then (call $selectorProgramStore (local.get $part) (i32.const 1))))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 4))
+      (i32.sub (global.get $selectorProgramLength) (local.get $part))))
+
+  ;; The branches of a compiled list that fault. A forgiving list keeps the
+  ;; others and returns 0; a strict list returns 1 when one faults.
+  (func $selectorProgramListFiltered (param $list i32) (param $forgiving i32) (result i32)
+    (local $base i32) (local $count i32) (local $index i32) (local $kept i32) (local $offset i32)
+    (local.set $base (i32.add (global.get $selectorProgramBuffer) (local.get $list)))
+    (local.set $count (i32.load (local.get $base)))
+    (block $done (loop $branches
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $offset (i32.load (i32.add (local.get $base) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 2)))))
+      (if (call $selectorProgramComplexFaults (i32.add (local.get $list) (local.get $offset)))
+        (then (if (i32.eqz (local.get $forgiving)) (then (return (i32.const 1)))))
+        (else
+          (i32.store (i32.add (local.get $base) (i32.shl (i32.add (local.get $kept) (i32.const 1)) (i32.const 2))) (local.get $offset))
+          (local.set $kept (i32.add (local.get $kept) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $branches)))
+    (i32.store (local.get $base) (local.get $kept))
+    (i32.const 0))
+
+  ;; Functional pseudo-class name(argument); the argument is trimmed. $mode
+  ;; is the class of the pseudo-element it follows in its compound
+  ;; ($selectorPseudoElementClass), 0 none: :is(), :where() and :not() pass
+  ;; that restriction to their argument (Selectors 4 §3.6.3).
+  (func $selectorCompileProgramFunctional
+    (param $pointer i32) (param $nameStart i32) (param $nameEnd i32)
+    (param $argumentStart i32) (param $argumentEnd i32) (param $mode i32)
+    (local $part i32)
+    (local $code i32)
+    (local $relation i32)
+    (local $list i32)
+    (local $savedImplicitNamespace i32)
+    (local $savedRestriction i32)
+    (local $savedInLogical i32)
+    (local $savedLeft i32)
+    (local.set $savedRestriction (global.get $selectorPseudoRestriction))
+    (local.set $savedInLogical (global.get $selectorInLogical))
+    (local.set $savedLeft (global.get $selectorProgramLeft))
+    (local.set $argumentStart (call $selectorTrimStart (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))
+    (local.set $argumentEnd (call $selectorTrimEnd (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))
+    (local.set $code (call $selectorFunctionalCode (i32.add (local.get $pointer) (local.get $nameStart))
+      (i32.sub (local.get $nameEnd) (local.get $nameStart))))
+    (local.set $part (call $selectorProgramReserve (i32.const 16)))
+    (call $selectorProgramStore (local.get $part) (i32.const 8))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 8)) (local.get $code))
+    ;; An unknown or unimplemented functional pseudo-class makes the
+    ;; selector invalid; an implemented one that a query cannot answer
+    ;; (:host()) matches nothing.
+    (if (i32.eqz (local.get $code))
+      (then
+        (if (i32.eqz (call $selectorCompileNameAccepted
+              (call $selectorPseudoClassKnown (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+              (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0)))
+          (then (call $selectorProgramStore (local.get $part) (i32.const 1))))))
+    (if (i32.ne (local.get $code) (i32.const 6))
+      (then
+        (call $selectorProgramStore (i32.add (local.get $part) (i32.const 12))
+          (i32.or
+            (call $selectorContainsPseudo (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)
+              (i32.const 0x03600980) (i32.const 5))
+            (i32.shl
+              (call $selectorContainsPseudo (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)
+                (i32.const 0x03600988) (i32.const 6))
+              (i32.const 1))))))
+    (if (i32.or (i32.or (i32.eq (local.get $code) (i32.const 1)) (i32.eq (local.get $code) (i32.const 2)))
+          (i32.or (i32.eq (local.get $code) (i32.const 11)) (i32.eq (local.get $code) (i32.const 12))))
+      (then (drop (call $selectorProgramString (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))))
+    ;; :heading() takes a comma-separated list of integers; any other
+    ;; argument faults the selector.
+    (if (i32.and (i32.eq (local.get $code) (i32.const 11))
+          (i32.eqz (call $selectorIntegerList (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd))))
+      (then (call $selectorProgramStore (local.get $part) (i32.const 1))))
+    ;; :is() and :where() take a forgiving list (Selectors 4, 4.1): a branch
+    ;; that does not parse drops out, and an empty list matches nothing.
+    ;; :not() takes a strict list: a branch that does not parse faults the
+    ;; selector. A pseudo-element in the argument does not parse (§4.2 to
+    ;; §4.4).
+    (if (i32.and (i32.ge_u (local.get $code) (i32.const 3)) (i32.le_u (local.get $code) (i32.const 5)))
+      (then
+        (local.set $savedImplicitNamespace (global.get $selectorImplicitNamespace))
+        (global.set $selectorImplicitNamespace (i32.const 0))
+        (global.set $selectorPseudoRestriction (local.get $mode))
+        (global.set $selectorInLogical (i32.const 1))
+        (global.set $selectorProgramLeft (i32.const 0))
+        (local.set $relation (call $selectorCompileProgramList (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))
+        (global.set $selectorImplicitNamespace (local.get $savedImplicitNamespace))
+        (global.set $selectorPseudoRestriction (local.get $savedRestriction))
+        (global.set $selectorInLogical (local.get $savedInLogical))
+        (global.set $selectorProgramLeft (local.get $savedLeft))
+        (if (call $selectorProgramListFiltered (local.get $relation) (i32.ne (local.get $code) (i32.const 5)))
+          (then (call $selectorProgramStore (local.get $part) (i32.const 1))))))
+    (if (i32.eq (local.get $code) (i32.const 6))
+      (then
+        ;; A leading >, + or ~ relates the argument to children or later
+        ;; siblings; otherwise to descendants.
+        (if (i32.lt_u (local.get $argumentStart) (local.get $argumentEnd))
+          (then
+            (local.set $relation (i32.load8_u (i32.add (local.get $pointer) (local.get $argumentStart))))
+            (if (i32.or (i32.eq (local.get $relation) (i32.const 62))
+                (i32.or (i32.eq (local.get $relation) (i32.const 43)) (i32.eq (local.get $relation) (i32.const 126))))
+              (then
+                (local.set $argumentStart (call $selectorTrimStart (local.get $pointer)
+                  (i32.add (local.get $argumentStart) (i32.const 1)) (local.get $argumentEnd))))
+              (else (local.set $relation (i32.const 0))))))
+        (call $selectorProgramStore (call $selectorProgramReserve (i32.const 4)) (local.get $relation))
+        ;; :has() takes a strict list, and no pseudo-element is valid in
+        ;; it (§4.5).
+        (global.set $selectorPseudoRestriction (i32.const 0))
+        (global.set $selectorInLogical (i32.const 1))
+        (global.set $selectorProgramLeft (i32.const 0))
+        (local.set $list (call $selectorCompileProgramList (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))
+        (global.set $selectorPseudoRestriction (local.get $savedRestriction))
+        (global.set $selectorInLogical (local.get $savedInLogical))
+        (global.set $selectorProgramLeft (local.get $savedLeft))
+        (if (call $selectorProgramListFiltered (local.get $list) (i32.const 0))
+          (then (call $selectorProgramStore (local.get $part) (i32.const 1))))))
+    (if (i32.and (i32.ge_u (local.get $code) (i32.const 7)) (i32.le_u (local.get $code) (i32.const 10)))
+      (then
+        ;; :nth-child(An+B of S) and :nth-last-child(An+B of S) (Selectors
+        ;; 4 §14.3): the An+B part, then a strict list without
+        ;; pseudo-elements after the nth argument at part + 16, whose
+        ;; offset 12 says that one follows.
+        (local.set $relation (call $selectorAnBEnd (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))
+        (call $selectorCompileProgramNth (local.get $pointer) (local.get $argumentStart)
+          (if (result i32) (i32.ge_s (local.get $relation) (i32.const 0))
+            (then (call $selectorTrimEnd (local.get $pointer) (local.get $argumentStart) (local.get $relation)))
+            (else (local.get $argumentEnd))))
+        (if (i32.and (i32.le_u (local.get $code) (i32.const 8)) (i32.ge_s (local.get $relation) (i32.const 0)))
+          (then
+            (local.set $relation (call $selectorTrimStart (local.get $pointer) (local.get $relation) (local.get $argumentEnd)))
+            (if (if (result i32) (i32.lt_u (i32.add (local.get $relation) (i32.const 2)) (local.get $argumentEnd))
+                  (then (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $relation)) (i32.const 2) (i32.const 0x036eabe0) (i32.const 2)))
+                  (else (i32.const 0)))
+              (then
+                (call $selectorProgramStore (i32.add (local.get $part) (i32.const 28)) (i32.const 1))
+                (global.set $selectorPseudoRestriction (i32.const 0))
+                (global.set $selectorInLogical (i32.const 1))
+                (global.set $selectorProgramLeft (i32.const 0))
+                (local.set $list (call $selectorCompileProgramList (local.get $pointer)
+                  (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $relation) (i32.const 2)) (local.get $argumentEnd))
+                  (local.get $argumentEnd)))
+                (global.set $selectorPseudoRestriction (local.get $savedRestriction))
+                (global.set $selectorInLogical (local.get $savedInLogical))
+                (global.set $selectorProgramLeft (local.get $savedLeft))
+                (if (call $selectorProgramListFiltered (local.get $list) (i32.const 0))
+                  (then (call $selectorProgramStore (local.get $part) (i32.const 1))))))))))
+    ;; :nth-col() and :nth-last-col() take an An+B alone; any other
+    ;; argument faults the selector.
+    (if (i32.or (i32.eq (local.get $code) (i32.const 13)) (i32.eq (local.get $code) (i32.const 14)))
+      (then
+        (call $selectorCompileProgramNth (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd))
+        (if (i32.eqz (call $selectorFunctionalArgumentValid (local.get $pointer) (local.get $code)
+              (local.get $argumentStart) (local.get $argumentEnd)))
+          (then (call $selectorProgramStore (local.get $part) (i32.const 1))))))
+    (call $selectorProgramStore (i32.add (local.get $part) (i32.const 4))
+      (i32.sub (global.get $selectorProgramLength) (local.get $part))))
+
+  ;; An+B argument: 0 coefficient, 4 offset, 8 form (0 An+B, 1 odd, 2
+  ;; even), 12 1 when an "of S" list follows the 16 bytes. A position
+  ;; matches An+B when it equals B for A = 0, else when (position - B) / A
+  ;; is a whole number at least 0. Without a digit before n, A is the
+  ;; sign's one ("-n+3" matches positions 1 to 3, "+n+2" from 2 on).
+  (func $selectorCompileProgramNth (param $pointer i32) (param $start i32) (param $end i32)
+    (local $nth i32)
+    (local $index i32)
+    (local $sign i32)
+    (local $number i32)
+    (local $coefficient i32)
+    (local $byte i32)
+    (local $digitsStart i32)
+    (local.set $nth (call $selectorProgramReserve (i32.const 16)))
+    (call $selectorProgramStore (i32.add (local.get $nth) (i32.const 12)) (i32.const 0))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+        (i32.const 0x03600900) (i32.const 3))
+      (then (call $selectorProgramStore (i32.add (local.get $nth) (i32.const 8)) (i32.const 1)) (return)))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+        (i32.const 0x03600908) (i32.const 4))
+      (then (call $selectorProgramStore (i32.add (local.get $nth) (i32.const 8)) (i32.const 2)) (return)))
+    (local.set $index (local.get $start))
+    (local.set $sign (i32.const 1))
+    (if (i32.lt_u (local.get $index) (local.get $end))
+      (then
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (i32.eq (local.get $byte) (i32.const 45))
+          (then
+            (local.set $sign (i32.const -1))
+            (local.set $index (i32.add (local.get $index) (i32.const 1))))
+          (else
+            (if (i32.eq (local.get $byte) (i32.const 43))
+              (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))))))
+    (local.set $digitsStart (local.get $index))
+    (local.set $number (call $selectorProgramDigits (local.get $pointer) (local.get $index) (local.get $end)))
+    (local.set $index (global.get $selectorProgramDigitsEnd))
+    (if (if (result i32) (i32.lt_u (local.get $index) (local.get $end))
+          (then (i32.eq (call $htmlLowerByte (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))) (i32.const 110)))
+          (else (i32.const 0)))
+      (then
+        (local.set $coefficient
+          (i32.mul (local.get $sign)
+            (select (i32.const 1) (local.get $number) (i32.eq (local.get $index) (local.get $digitsStart)))))
+        (local.set $index (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+        (local.set $sign (i32.const 1))
+        (if (i32.lt_u (local.get $index) (local.get $end))
+          (then
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (if (i32.eq (local.get $byte) (i32.const 45))
+              (then
+                (local.set $sign (i32.const -1))
+                (local.set $index (i32.add (local.get $index) (i32.const 1))))
+              (else
+                (if (i32.eq (local.get $byte) (i32.const 43))
+                  (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))))))
+        (local.set $number (call $selectorProgramDigits (local.get $pointer) (local.get $index) (local.get $end)))))
+    (call $selectorProgramStore (local.get $nth) (local.get $coefficient))
+    (call $selectorProgramStore (i32.add (local.get $nth) (i32.const 4)) (i32.mul (local.get $sign) (local.get $number))))
+
+  ;; The decimal value of the digits starting at $index (wrapping like i32
+  ;; arithmetic); $selectorProgramDigitsEnd is the offset after them.
+  (global $selectorProgramDigitsEnd (mut i32) (i32.const 0))
+  (func $selectorProgramDigits (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $number i32)
+    (local $byte i32)
+    (block $done
+      (loop $digits
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (br_if $done (i32.or (i32.lt_u (local.get $byte) (i32.const 48)) (i32.gt_u (local.get $byte) (i32.const 57))))
+        (local.set $number (i32.add (i32.mul (local.get $number) (i32.const 10)) (i32.sub (local.get $byte) (i32.const 48))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $digits)))
+    (global.set $selectorProgramDigitsEnd (local.get $index))
+    (local.get $number))
+
+  ;; Compiles the state probe of a selector list into the program buffer
+  ;; and returns its byte length: the compounds between top-level commas and
+  ;; combinators that name :hover or :active, each without a trailing
+  ;; pseudo-element, and the same compounds of every :has() argument they
+  ;; hold. A :has() argument reads another element's state, so that element
+  ;; is the one a probe must find.
+  (func $selectorCompileProbe (param $pointer i32) (param $length i32) (result i32)
+    (global.set $selectorProgramLength (i32.const 0))
+    (drop (call $selectorProgramReserve (i32.const 4)))
+    (call $selectorProgramStore (i32.const 0)
+      (call $selectorCompileProbeRange (local.get $pointer) (i32.const 0) (local.get $length)))
+    (global.get $selectorProgramLength))
+
+  ;; Appends the probe entries of [$start, $end) and returns their count.
+  (func $selectorCompileProbeRange (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local $compoundStart i32)
+    (local $compoundEnd i32)
+    (local $flags i32)
+    (local $entry i32)
+    (local $count i32)
+    (local $scan i32)
+    (local $close i32)
+    (local.set $index (local.get $start))
+    (local.set $compoundStart (local.get $start))
+    (block $done
+      (loop $bytes
+        (local.set $compoundEnd (i32.const -1))
+        (if (i32.ge_u (local.get $index) (local.get $end))
+          (then (local.set $compoundEnd (local.get $end)))
+          (else
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (if (local.get $quote)
+              (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+              (else
+                (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+                  (then (local.set $quote (local.get $byte)))
+                  (else
+                    (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+                      (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+                    (if (i32.or (i32.eq (local.get $byte) (i32.const 41)) (i32.eq (local.get $byte) (i32.const 93)))
+                      (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+                    (if (i32.and (i32.eqz (local.get $depth))
+                        (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 44))
+                            (call $selectorColumnCombinatorAt (local.get $pointer) (local.get $index) (local.get $end)))
+                          (i32.or (call $selectorWhitespace (local.get $byte))
+                            (i32.or (i32.eq (local.get $byte) (i32.const 62))
+                              (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 126)))))))
+                      (then
+                        (local.set $compoundEnd (local.get $index))
+                        ;; The next compound starts after both bytes of ||.
+                        (if (call $selectorColumnCombinatorAt (local.get $pointer) (local.get $index) (local.get $end))
+                          (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))))))))))
+        (if (i32.ge_s (local.get $compoundEnd) (i32.const 0))
+          (then
+            (if (i32.gt_u (local.get $compoundEnd) (local.get $compoundStart))
+              (then
+                (local.set $flags
+                  (i32.or
+                    (call $selectorContainsPseudo (local.get $pointer) (local.get $compoundStart) (local.get $compoundEnd)
+                      (i32.const 0x03600980) (i32.const 5))
+                    (i32.shl
+                      (call $selectorContainsPseudo (local.get $pointer) (local.get $compoundStart) (local.get $compoundEnd)
+                        (i32.const 0x03600988) (i32.const 6))
+                      (i32.const 1))))
+                (if (local.get $flags)
+                  (then
+                    (local.set $entry (call $selectorProgramReserve (i32.const 8)))
+                    (call $selectorProgramStore (local.get $entry) (local.get $flags))
+                    (call $selectorProgramStore (i32.add (local.get $entry) (i32.const 4))
+                      (i32.sub
+                        (call $selectorCompileProgramCompound (local.get $pointer) (local.get $compoundStart)
+                          (call $selectorGeneratedPseudoStart (local.get $pointer) (local.get $compoundStart) (local.get $compoundEnd)))
+                        (local.get $entry)))
+                    (local.set $count (i32.add (local.get $count) (i32.const 1)))
+                    ;; Each ":has(" of the compound: its argument's entries.
+                    (local.set $scan (local.get $compoundStart))
+                    (block $hasDone
+                      (loop $has
+                        (br_if $hasDone (i32.gt_u (i32.add (local.get $scan) (i32.const 5)) (local.get $compoundEnd)))
+                        (if (i32.and
+                              (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $scan))) (i32.const 58))
+                              (i32.and
+                                (call $htmlEqualInsensitive (i32.add (local.get $pointer) (i32.add (local.get $scan) (i32.const 1))) (i32.const 3)
+                                  (i32.const 0x036009a8) (i32.const 3))
+                                (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $scan) (i32.const 4)))) (i32.const 40))))
+                          (then
+                            (local.set $close (call $selectorFindClose (local.get $pointer)
+                              (i32.add (local.get $scan) (i32.const 5)) (local.get $compoundEnd) (i32.const 41)))
+                            (local.set $count (i32.add (local.get $count)
+                              (call $selectorCompileProbeRange (local.get $pointer)
+                                (i32.add (local.get $scan) (i32.const 5)) (local.get $close))))
+                            (local.set $scan (local.get $close))))
+                        (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+                        (br $has)))))))
+            (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+            (local.set $compoundStart (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (local.get $count))
+
+  ;; Whether byte $index of [$pointer, $pointer + $length) starts a legacy
+  ;; pseudo-element with one colon (Selectors 4 §15): ":before", ":after",
+  ;; ":first-line" or ":first-letter", in any case, with no colon before it
+  ;; and no identifier byte after the name.
+  (func $selectorLegacyPseudoAt (param $pointer i32) (param $index i32) (param $length i32) (result i32)
+    (local $nameStart i32) (local $nameEnd i32)
+    (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 58))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.gt_u (local.get $index) (i32.const 0))
+          (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)))) (i32.const 58)))
+      (then (return (i32.const 0))))
+    (local.set $nameStart (i32.add (local.get $index) (i32.const 1)))
+    (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $nameStart) (local.get $length)))
+    (if (i32.eq (local.get $nameEnd) (local.get $nameStart)) (then (return (i32.const 0))))
+    (call $selectorNameInTable (i32.const 0x03605350)
+      (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))))
+
+  ;; CSSOM selector text: legacy pseudo-elements have two colons; selector
+  ;; list commas have one following space. Strings and attribute brackets
+  ;; retain their tokens. With $owned the caller frees the result; otherwise
+  ;; unchanged text is borrowed and changed text is transient.
+  ;; $selectorCanonicalLength holds its byte length.
+  (global $selectorCanonicalLength (mut i32) (i32.const 0))
+  (func $selectorLegacyPseudoCanonical (param $pointer i32) (param $length i32) (param $owned i32) (result i32)
+    (local $index i32) (local $byte i32) (local $quote i32) (local $bracket i32) (local $count i32)
+    (local $copy i32) (local $cursor i32)
+    (global.set $selectorCanonicalLength (local.get $length))
+    (block $counted (loop $scan
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.eq (local.get $byte) (i32.const 92))
+        (then (local.set $index (i32.add (local.get $index) (i32.const 2))) (br $scan)))
+      (if (local.get $quote)
+        (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+        (else
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+            (then (local.set $quote (local.get $byte))))
+          (if (i32.eq (local.get $byte) (i32.const 91)) (then (local.set $bracket (i32.const 1))))
+          (if (i32.eq (local.get $byte) (i32.const 93)) (then (local.set $bracket (i32.const 0))))
+          (if (i32.and (i32.eqz (local.get $bracket)) (i32.eq (local.get $byte) (i32.const 44)))
+            (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+          (if (i32.and (i32.eqz (local.get $bracket))
+                (call $selectorLegacyPseudoAt (local.get $pointer) (local.get $index) (local.get $length)))
+            (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (if (i32.eqz (local.get $count))
+      (then (return (if (result i32) (local.get $owned)
+        (then (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+        (else (local.get $pointer))))))
+    (global.set $selectorCanonicalLength (i32.add (local.get $length) (local.get $count)))
+    (local.set $copy (if (result i32) (local.get $owned)
+      (then (call $allocate (global.get $selectorCanonicalLength)))
+      (else (call $allocateTransient (global.get $selectorCanonicalLength)))))
+    (local.set $index (i32.const 0)) (local.set $quote (i32.const 0)) (local.set $bracket (i32.const 0))
+    (block $copied (loop $write
+      (br_if $copied (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 92))
+            (i32.lt_u (i32.add (local.get $index) (i32.const 1)) (local.get $length)))
+        (then
+          (i32.store8 (i32.add (local.get $copy) (local.get $cursor)) (local.get $byte))
+          (i32.store8 (i32.add (local.get $copy) (i32.add (local.get $cursor) (i32.const 1)))
+            (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1)))))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 2)))
+          (local.set $index (i32.add (local.get $index) (i32.const 2)))
+          (br $write)))
+      (if (local.get $quote)
+        (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+        (else
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+            (then (local.set $quote (local.get $byte))))
+          (if (i32.eq (local.get $byte) (i32.const 91)) (then (local.set $bracket (i32.const 1))))
+          (if (i32.eq (local.get $byte) (i32.const 93)) (then (local.set $bracket (i32.const 0))))
+          (if (i32.and (i32.eqz (local.get $bracket))
+                (call $selectorLegacyPseudoAt (local.get $pointer) (local.get $index) (local.get $length)))
+            (then
+              (i32.store8 (i32.add (local.get $copy) (local.get $cursor)) (i32.const 58))
+              (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))))
+      (if (i32.and (i32.and (i32.eqz (local.get $quote)) (i32.eqz (local.get $bracket)))
+            (i32.eq (local.get $byte) (i32.const 44)))
+        (then
+          (local.set $cursor (call $selectorTrimEnd (local.get $copy) (i32.const 0) (local.get $cursor)))
+          (i32.store8 (i32.add (local.get $copy) (local.get $cursor)) (i32.const 44))
+          (i32.store8 (i32.add (local.get $copy) (i32.add (local.get $cursor) (i32.const 1))) (i32.const 32))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 2)))
+          (local.set $index (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $length)))
+          (br $write)))
+      (i32.store8 (i32.add (local.get $copy) (local.get $cursor)) (local.get $byte))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $write)))
+    (global.set $selectorCanonicalLength (local.get $cursor))
+    (local.get $copy))
+
+  (data (i32.const 0x03605300) "before")
+  (data (i32.const 0x03605308) "after")
+  (data (i32.const 0x03605310) "::part(")
+  (data (i32.const 0x03605318) "::slotted(")
+  (data (i32.const 0x03605328) ":host-context(")
+  (data (i32.const 0x03605338) ":host")
+  (data (i32.const 0x03605340) "selection")
+  ;; Selectors 4 §15 ("Legacy pseudo-elements"): with one colon these four
+  ;; names are the pseudo-elements of their two-colon forms.
+  (data (i32.const 0x03605350) "\06before\05after\0afirst-line\0cfirst-letter\00")
+  (data (i32.const 0x03605400) "\04root\05empty\0bfirst-child\0alast-child\0aonly-child\0dfirst-of-type\0clast-of-type\0conly-of-type\09nth-child\0enth-last-child\0bnth-of-type\10nth-last-of-type\05focus\0dfocus-visible\05hover\06active\07checked\08disabled\07enabled\0cfocus-within\02is\05where\03not\03has\07defined\05state\04host\0chost-context\03dir\05modal\0cpopover-open\00")
+  (data (i32.const 0x03605520) "\08any-link\08autofill\05blank\09buffering\07current\07default\05first\0afullscreen\06future\08in-range\0dindeterminate\07invalid\04lang\04last\04left\04link\0alocal-link\05muted\07nth-col\0cnth-last-col\04open\08optional\0cout-of-range\04past\06paused\12picture-in-picture\11placeholder-shown\07playing\09read-only\0aread-write\08required\05right\05scope\07seeking\07stalled\06target\0dtarget-within\0cuser-invalid\0auser-valid\05valid\07visited\0dvolume-locked\00")
+  (data (i32.const 0x036056b0) "\06before\05after\07slotted\04part\0bplaceholder\08backdrop\00")
+  (data (i32.const 0x036056e1) "\09checkmark\03cue\0acue-region\0fdetails-content\14file-selector-button\0cfirst-letter\0afirst-line\0dgrammar-error\09highlight\06marker\0bpicker-icon\09selection\0espelling-error\0btarget-text\0fview-transition\15view-transition-group\1aview-transition-image-pair\13view-transition-new\13view-transition-old\00")

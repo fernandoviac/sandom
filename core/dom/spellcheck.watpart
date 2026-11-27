@@ -1,0 +1,341 @@
+  ;; Spelling marks in text fields (design/interaction.md, "Spelling
+  ;; marks"). The host checks the spelling; the core decides what to check,
+  ;; keeps the answers and draws them.
+  ;;
+  ;; A document checks spelling once its host gives it a spellchecker
+  ;; (spellcheck_host_set). Each frame's selection preparation looks at the
+  ;; value row of every rendered text field ($spellcheckRowSpans). A field
+  ;; that a check applies to ($spellcheckApplies) and whose value or language
+  ;; differs from what the host last received gets a new revision and a
+  ;; queued request; its old marks go. The host takes the requests after the
+  ;; frame (spellcheck_requests_take) and answers each with
+  ;; spellcheck_reply. An answer for an older revision changes nothing.
+  ;;
+  ;; A word that the user types gets no mark until the caret leaves it, as in
+  ;; Chrome: a request that an edit of the focused field causes keeps the
+  ;; caret offset (the edit caret), and a range that holds both the edit
+  ;; caret and the caret draws nothing. Once the caret is outside the range
+  ;; that holds the edit caret, the edit caret goes.
+  ;;
+  ;; A field entry (SPELL_ENTRY_SIZE bytes): the field's handle (i64) at 0,
+  ;; the revision at 8, the value the host received (an owned UTF-8 copy) at
+  ;; 12 and its length at 16, the error ranges (u32 UTF-16 start and end
+  ;; pairs, owned) at 20 and their count at 24, the edit caret (UTF-16, -1
+  ;; for none) at 28, 1 at 32 while a request is queued, and the language
+  ;; the host received (an owned copy) at 36 and its length at 40.
+  (global $SPELL_ENTRY_SIZE i32 (i32.const 44))
+  (global $spellEntries (mut i32) (i32.const 0))
+  (global $spellEntryCount (mut i32) (i32.const 0))
+  (global $spellEntryCapacity (mut i32) (i32.const 0))
+  ;; The handles of the documents whose host checks spelling.
+  (global $spellDocuments (mut i32) (i32.const 0))
+  (global $spellDocumentCount (mut i32) (i32.const 0))
+  (global $spellDocumentCapacity (mut i32) (i32.const 0))
+  ;; A request row (SPELL_REQUEST_SIZE bytes): the field's handle (i64) at
+  ;; 0, the revision at 8, the value (UTF-8) at 12 and its length at 16,
+  ;; the language at 20 and its length at 24. The bytes are the entry's
+  ;; copies, borrowed until the next operation.
+  (global $SPELL_REQUEST_SIZE i32 (i32.const 32))
+  (data (i32.const 0x036f9200) "spellcheck\00true\00false\00")
+
+  ;; Whether the host of document $document checks spelling.
+  (func $spellcheckHosted (param $document i64) (result i32)
+    (local $index i32)
+    (block $done (loop $documents
+      (br_if $done (i32.ge_u (local.get $index) (global.get $spellDocumentCount)))
+      (if (i64.eq (i64.load (i32.add (global.get $spellDocuments) (i32.shl (local.get $index) (i32.const 3)))) (local.get $document))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $documents)))
+    (i32.const 0))
+
+  ;; The spellcheck state of element $index (HTML "spellcheck"): the
+  ;; nearest spellcheck attribute that is true, empty or false decides;
+  ;; without one an editable field is checked, as in Chrome.
+  (func $spellcheckState (param $index i32) (result i32)
+    (local $attribute i32)
+    (block $done (loop $elements
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $attribute (call $findAttributeLowercase (call $selectionNode (local.get $index)) (i32.const 0x036f9200) (i32.const 10)))
+      (if (local.get $attribute)
+        (then
+          (if (i32.eqz (i32.load offset=40 (local.get $attribute))) (then (return (i32.const 1))))
+          (if (call $htmlEqualInsensitive (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+                (i32.const 0x036f920b) (i32.const 4))
+            (then (return (i32.const 1))))
+          (if (call $htmlEqualInsensitive (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+                (i32.const 0x036f9210) (i32.const 5))
+            (then (return (i32.const 0))))))
+      (local.set $index (call $lookupParentElement (local.get $index)))
+      (br $elements)))
+    (i32.const 1))
+
+  ;; Whether the host checks the spelling of text field $index: a textarea,
+  ;; or a text or search field, that the user can edit, with spellcheck on,
+  ;; in a document whose host checks spelling. Email, URL, telephone and
+  ;; password fields hold no words, as in Chrome.
+  (func $spellcheckApplies (param $index i32) (result i32)
+    (local $type i32)
+    (local.set $type (select (i32.const 0) (call $inputControlType (local.get $index)) (call $inputIsNumber (local.get $index))))
+    (if (i32.eqz (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+          (i32.or (i32.eq (local.get $type) (i32.const 1)) (i32.eq (local.get $type) (i32.const 2)))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputEditable (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $spellcheckHosted (call $inputActivationDocument (local.get $index)))) (then (return (i32.const 0))))
+    (call $spellcheckState (local.get $index)))
+
+  ;; The entry of field $handle, or 0.
+  (func $spellcheckEntry (param $handle i64) (result i32)
+    (local $index i32) (local $entry i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $spellEntryCount)))
+      (local.set $entry (i32.add (global.get $spellEntries) (i32.mul (local.get $index) (global.get $SPELL_ENTRY_SIZE))))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $handle)) (then (return (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; A new entry for field $handle, with revision 0 and no value.
+  (func $spellcheckEntryAdd (param $handle i64) (result i32)
+    (local $grown i32) (local $entry i32)
+    (if (i32.eq (global.get $spellEntryCount) (global.get $spellEntryCapacity))
+      (then
+        (global.set $spellEntryCapacity (select (i32.const 8) (i32.shl (global.get $spellEntryCapacity) (i32.const 1))
+          (i32.eqz (global.get $spellEntryCapacity))))
+        (local.set $grown (call $allocate (i32.mul (global.get $spellEntryCapacity) (global.get $SPELL_ENTRY_SIZE))))
+        (memory.copy (local.get $grown) (global.get $spellEntries) (i32.mul (global.get $spellEntryCount) (global.get $SPELL_ENTRY_SIZE)))
+        (call $free (global.get $spellEntries))
+        (global.set $spellEntries (local.get $grown))))
+    (local.set $entry (i32.add (global.get $spellEntries) (i32.mul (global.get $spellEntryCount) (global.get $SPELL_ENTRY_SIZE))))
+    (global.set $spellEntryCount (i32.add (global.get $spellEntryCount) (i32.const 1)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $SPELL_ENTRY_SIZE))
+    (i64.store (local.get $entry) (local.get $handle))
+    (i32.store offset=28 (local.get $entry) (i32.const -1))
+    (local.get $entry))
+
+  ;; Whether field $handle has a spelling error range that holds UTF-16
+  ;; offset $offset (its start to its end, both included); the range goes
+  ;; to $spellcheckFoundStart and $spellcheckFoundEnd (field-menu.watpart).
+  (global $spellcheckFoundStart (mut i32) (i32.const -1))
+  (global $spellcheckFoundEnd (mut i32) (i32.const -1))
+  (func $spellcheckErrorAt (param $handle i64) (param $offset i32) (result i32)
+    (local $entry i32) (local $position i32) (local $range i32)
+    (if (i32.lt_s (local.get $offset) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $entry (call $spellcheckEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (block $done (loop $ranges
+      (br_if $done (i32.ge_u (local.get $position) (i32.load offset=24 (local.get $entry))))
+      (local.set $range (i32.add (i32.load offset=20 (local.get $entry)) (i32.shl (local.get $position) (i32.const 3))))
+      (if (i32.and (i32.ge_u (local.get $offset) (i32.load (local.get $range))) (i32.le_u (local.get $offset) (i32.load offset=4 (local.get $range))))
+        (then
+          (global.set $spellcheckFoundStart (i32.load (local.get $range)))
+          (global.set $spellcheckFoundEnd (i32.load offset=4 (local.get $range)))
+          (return (i32.const 1))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $ranges)))
+    (i32.const 0))
+
+  ;; Removes entry $entry and frees what it owns.
+  (func $spellcheckEntryRemove (param $entry i32)
+    (local $last i32)
+    (call $free (i32.load offset=12 (local.get $entry)))
+    (call $free (i32.load offset=20 (local.get $entry)))
+    (call $free (i32.load offset=36 (local.get $entry)))
+    (global.set $spellEntryCount (i32.sub (global.get $spellEntryCount) (i32.const 1)))
+    (local.set $last (i32.add (global.get $spellEntries) (i32.mul (global.get $spellEntryCount) (global.get $SPELL_ENTRY_SIZE))))
+    (if (i32.ne (local.get $entry) (local.get $last))
+      (then (memory.copy (local.get $entry) (local.get $last) (global.get $SPELL_ENTRY_SIZE)))))
+
+  ;; Drops the marks of entry $entry.
+  (func $spellcheckEntryClear (param $entry i32)
+    (call $free (i32.load offset=20 (local.get $entry)))
+    (i32.store offset=20 (local.get $entry) (i32.const 0))
+    (i32.store offset=24 (local.get $entry) (i32.const 0)))
+
+  ;; Replaces the owned copy at offset $offset of entry $entry (its length
+  ;; at $offset + 4) with [$pointer, $pointer + $length).
+  (func $spellcheckEntryCopy (param $entry i32) (param $offset i32) (param $pointer i32) (param $length i32)
+    (local $field i32)
+    (local.set $field (i32.add (local.get $entry) (local.get $offset)))
+    (call $free (i32.load (local.get $field)))
+    (i32.store (local.get $field) (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+    (i32.store offset=4 (local.get $field) (local.get $length)))
+
+  ;; The UTF-16 length of the UTF-8 bytes [$pointer, $pointer + $length).
+  (func $spellcheckUtf16Length (param $pointer i32) (param $length i32) (result i32)
+    (local $end i32) (local $byte i32) (local $count i32)
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $pointer)))
+      (if (i32.ne (i32.and (local.get $byte) (i32.const 0xc0)) (i32.const 0x80))
+        (then (local.set $count (i32.add (local.get $count) (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 0xf0)))))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $bytes)))
+    (local.get $count))
+
+  ;; The spelling marks of text field row $index (the value box of field
+  ;; $handle, element $element) in this frame, under its selection. A field
+  ;; that a check applies to and whose value or language changed queues a
+  ;; request first. $focused is 1 for the focused field, whose caret is at
+  ;; UTF-16 offset $caret (-1 while it has a selection).
+  (func $spellcheckRowSpans (param $index i32) (param $handle i64) (param $element i32) (param $focused i32) (param $caret i32)
+    (local $entry i32) (local $value i32) (local $valueLength i32) (local $language i32) (local $languageLength i32)
+    (local $position i32) (local $range i32) (local $start i32) (local $end i32) (local $editCaret i32)
+    (local $style i32) (local $flags i32) (local $span i32)
+    (local.set $entry (call $spellcheckEntry (local.get $handle)))
+    (if (i32.eqz (call $spellcheckApplies (local.get $element)))
+      (then
+        (if (local.get $entry) (then (call $spellcheckEntryRemove (local.get $entry))))
+        (return)))
+    (drop (call $inputControlValue (local.get $element)))
+    (local.set $value (global.get $outputPointer))
+    (local.set $valueLength (global.get $outputLength))
+    (call $contentLanguageTag (call $selectionNode (local.get $element)))
+    (local.set $languageLength) (local.set $language)
+    (if (i32.eqz (local.get $entry)) (then (local.set $entry (call $spellcheckEntryAdd (local.get $handle)))))
+    (if (i32.eqz (i32.and
+          (call $stringsEqual (local.get $value) (local.get $valueLength) (i32.load offset=12 (local.get $entry)) (i32.load offset=16 (local.get $entry)))
+          (i32.and (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 0))
+            (call $stringsEqual (local.get $language) (local.get $languageLength) (i32.load offset=36 (local.get $entry)) (i32.load offset=40 (local.get $entry))))))
+      (then
+        ;; The value changed: a new revision for the host, and no marks
+        ;; until its answer. An edit of the focused field keeps its caret.
+        (call $spellcheckEntryCopy (local.get $entry) (i32.const 36) (local.get $language) (local.get $languageLength))
+        (call $spellcheckEntryCopy (local.get $entry) (i32.const 12) (local.get $value) (local.get $valueLength))
+        (i32.store offset=8 (local.get $entry) (i32.add (i32.load offset=8 (local.get $entry)) (i32.const 1)))
+        (i32.store offset=32 (local.get $entry) (i32.const 1))
+        (i32.store offset=28 (local.get $entry) (select (local.get $caret) (i32.const -1) (local.get $focused)))
+        (call $spellcheckEntryClear (local.get $entry))
+        (return)))
+    (if (i32.eqz (i32.load offset=24 (local.get $entry))) (then (return)))
+    (local.set $editCaret (select (i32.load offset=28 (local.get $entry)) (i32.const -1) (local.get $focused)))
+    (local.set $style (call $highlightStyle (local.get $element) (i32.const 12)))
+    (if (global.get $errorKind) (then (return)))
+    (local.set $flags (i32.load offset=4 (local.get $style)))
+    (if (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 6)))
+          (i32.eqz (i32.or (i32.load offset=40 (local.get $style)) (i32.load offset=72 (local.get $style)))))
+      (then (return)))
+    (block $done (loop $ranges
+      (br_if $done (i32.ge_u (local.get $position) (i32.load offset=24 (local.get $entry))))
+      (local.set $range (i32.add (i32.load offset=20 (local.get $entry)) (i32.shl (local.get $position) (i32.const 3))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (local.set $start (i32.load (local.get $range)))
+      (local.set $end (i32.load offset=4 (local.get $range)))
+      (if (i32.and (i32.ge_s (local.get $editCaret) (local.get $start)) (i32.le_s (local.get $editCaret) (local.get $end)))
+        (then
+          ;; The word being typed: no mark while the caret stays in it.
+          (br_if $ranges (i32.and (i32.ge_s (local.get $caret) (local.get $start)) (i32.le_s (local.get $caret) (local.get $end))))
+          (i32.store offset=28 (local.get $entry) (i32.const -1))))
+      (local.set $span (call $renderer_engine_selectionSpanAppend (local.get $index) (local.get $start) (local.get $end) (local.get $flags)))
+      (memory.copy (i32.add (local.get $span) (i32.const 16)) (i32.add (local.get $style) (i32.const 8)) (i32.const 32))
+      (call $highlightSpanDecorate (local.get $span) (local.get $style))
+      (br $ranges))))
+
+  ;; Starts (enabled 1) or stops (0) the spelling checks of document
+  ;; $document: its host has a spellchecker, or none. Either way the
+  ;; document's fields forget what the host received, so the next frame
+  ;; asks again or draws no marks.
+  (func (export "spellcheck_host_set") (param $document i64) (param $enabled i32) (result i32)
+    (local $index i32) (local $grown i32) (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $document))) (then (return (i32.const 0))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $spellEntryCount)))
+      (local.set $entry (i32.add (global.get $spellEntries) (i32.mul (local.get $index) (global.get $SPELL_ENTRY_SIZE))))
+      ;; A dead field's slot holds the free list, so only a live one is
+      ;; walked to its document (i32.or would evaluate both).
+      (if (if (result i32) (call $datalistLive (i64.load (local.get $entry)))
+            (then (i64.eq (call $inputActivationDocument (i32.wrap_i64 (i64.load (local.get $entry)))) (local.get $document)))
+            (else (i32.const 1)))
+        (then (call $spellcheckEntryRemove (local.get $entry)) (br $entries)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.set $index (i32.const 0))
+    (block $found (loop $documents
+      (br_if $found (i32.ge_u (local.get $index) (global.get $spellDocumentCount)))
+      (if (i64.eq (i64.load (i32.add (global.get $spellDocuments) (i32.shl (local.get $index) (i32.const 3)))) (local.get $document))
+        (then
+          (if (i32.eqz (local.get $enabled))
+            (then
+              (global.set $spellDocumentCount (i32.sub (global.get $spellDocumentCount) (i32.const 1)))
+              (i64.store (i32.add (global.get $spellDocuments) (i32.shl (local.get $index) (i32.const 3)))
+                (i64.load (i32.add (global.get $spellDocuments) (i32.shl (global.get $spellDocumentCount) (i32.const 3)))))))
+          (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $documents)))
+    (if (i32.eqz (local.get $enabled)) (then (return (i32.const 1))))
+    (if (i32.eq (global.get $spellDocumentCount) (global.get $spellDocumentCapacity))
+      (then
+        (global.set $spellDocumentCapacity (select (i32.const 4) (i32.shl (global.get $spellDocumentCapacity) (i32.const 1))
+          (i32.eqz (global.get $spellDocumentCapacity))))
+        (local.set $grown (call $allocate (i32.shl (global.get $spellDocumentCapacity) (i32.const 3))))
+        (memory.copy (local.get $grown) (global.get $spellDocuments) (i32.shl (global.get $spellDocumentCount) (i32.const 3)))
+        (call $free (global.get $spellDocuments))
+        (global.set $spellDocuments (local.get $grown))))
+    (i64.store (i32.add (global.get $spellDocuments) (i32.shl (global.get $spellDocumentCount) (i32.const 3))) (local.get $document))
+    (global.set $spellDocumentCount (i32.add (global.get $spellDocumentCount) (i32.const 1)))
+    (i32.const 1))
+
+  ;; The queued requests of the fields of document $document, as
+  ;; SPELL_REQUEST_SIZE rows in standard output; returns their count. The
+  ;; requests leave the queue. An entry of a removed field goes.
+  (func (export "spellcheck_requests_take") (param $document i64) (result i32)
+    (local $index i32) (local $entry i32) (local $count i32) (local $out i32) (local $row i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $document))) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.mul (i32.add (global.get $spellEntryCount) (i32.const 1)) (global.get $SPELL_REQUEST_SIZE))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $spellEntryCount)))
+      (local.set $entry (i32.add (global.get $spellEntries) (i32.mul (local.get $index) (global.get $SPELL_ENTRY_SIZE))))
+      (if (i32.eqz (call $datalistLive (i64.load (local.get $entry))))
+        (then (call $spellcheckEntryRemove (local.get $entry)) (br $entries)))
+      (if (i32.and (i32.ne (i32.load offset=32 (local.get $entry)) (i32.const 0))
+            (i64.eq (call $inputActivationDocument (i32.wrap_i64 (i64.load (local.get $entry)))) (local.get $document)))
+        (then
+          (local.set $row (i32.add (local.get $out) (i32.mul (local.get $count) (global.get $SPELL_REQUEST_SIZE))))
+          (i64.store (local.get $row) (i64.load (local.get $entry)))
+          (i32.store offset=8 (local.get $row) (i32.load offset=8 (local.get $entry)))
+          (i64.store offset=12 (local.get $row) (i64.load offset=12 (local.get $entry)))
+          (i64.store offset=20 (local.get $row) (i64.load offset=36 (local.get $entry)))
+          (i32.store offset=32 (local.get $entry) (i32.const 0))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.mul (local.get $count) (global.get $SPELL_REQUEST_SIZE)))
+    (local.get $count))
+
+  ;; The host's answer for revision $revision of field $handle: $count
+  ;; error ranges at $ranges, u32 UTF-16 start and end pairs in increasing
+  ;; order that do not overlap, each inside the value the host received.
+  ;; Returns 1 when the field takes them, 0 for an answer to an older
+  ;; revision or a field that no longer asks, and -1 - n when range n is out
+  ;; of order or outside the value, which changes nothing.
+  (func (export "spellcheck_reply") (param $handle i64) (param $revision i32) (param $ranges i32) (param $count i32) (result i32)
+    (local $entry i32) (local $index i32) (local $range i32) (local $limit i32) (local $previous i32) (local $copy i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $ranges) (i32.shl (local.get $count) (i32.const 3))))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $entry (call $spellcheckEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (local.get $revision)) (then (return (i32.const 0))))
+    (local.set $limit (call $spellcheckUtf16Length (i32.load offset=12 (local.get $entry)) (i32.load offset=16 (local.get $entry))))
+    (block $checked (loop $check
+      (br_if $checked (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $range (i32.add (local.get $ranges) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.or (i32.or (i32.lt_u (i32.load (local.get $range)) (local.get $previous))
+            (i32.ge_u (i32.load (local.get $range)) (i32.load offset=4 (local.get $range))))
+            (i32.gt_u (i32.load offset=4 (local.get $range)) (local.get $limit)))
+        (then (return (i32.sub (i32.const -1) (local.get $index)))))
+      (local.set $previous (i32.load offset=4 (local.get $range)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $check)))
+    (call $spellcheckEntryClear (local.get $entry))
+    (if (local.get $count)
+      (then
+        (local.set $copy (call $allocate (i32.shl (local.get $count) (i32.const 3))))
+        (memory.copy (local.get $copy) (local.get $ranges) (i32.shl (local.get $count) (i32.const 3)))
+        (i32.store offset=20 (local.get $entry) (local.get $copy))
+        (i32.store offset=24 (local.get $entry) (local.get $count))))
+    (i32.const 1))

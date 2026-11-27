@@ -1,0 +1,968 @@
+  ;; ================================================================ dashes
+  ;;
+  ;; A port of Skia's dashing as Chrome applies it before it draws a dashed
+  ;; stroke (Graphite's Device::drawGeometryWithPathEffect, SkDashImpl):
+  ;; SkDashPath::InternalFilter walks each contour with SkContourMeasure and
+  ;; cuts every dash out of the contour's own curves (getSegment), so a
+  ;; dashed curve is a run of curves, stroked as curves. The arithmetic is
+  ;; Skia's: single precision, the contour's length from its subdivided
+  ;; chords, the dash walk in double precision.
+  ;;
+  ;; DASH_SOURCE holds the path to dash in the stroke's local space, as a
+  ;; verb stream of 4-byte cells: the verb (i32), then its values (f32) in
+  ;; the order of path slots. The dashes go to path slot 2, in the same
+  ;; space. MEASURE_SEGMENTS holds the segments of the measured contour
+  ;; (16 bytes: distance f32, point index i32, type i32 (0 line, 1 quad,
+  ;; 2 cubic, 3 conic), t value i32 of 0 to 2^30 - 1); MEASURE_POINTS its
+  ;; points (x, y f32; a conic's weight is a point (w, 0) before its two
+  ;; points).
+
+  (global $MEASURE_SEGMENTS i32 (i32.const 0x1BE0))
+  (global $MEASURE_POINTS i32 (i32.const 0x1BF0))
+  (global $DASH_SOURCE i32 (i32.const 0x1C40))
+  (global $MAX_T_VALUE i32 (i32.const 0x3FFFFFFF))
+  (global $DASH_SLOT i32 (i32.const 2))
+
+  ;; The contour in measurement.
+  (global $measureTolerance (mut f32) (f32.const 0.5))
+  (global $measureDistance (mut f32) (f32.const 0))
+  (global $measureLength (mut f32) (f32.const 0))
+  (global $measureClosed (mut i32) (i32.const 0))
+  (global $measureCursor (mut i32) (i32.const 0))
+  (global $measureFailed (mut i32) (i32.const 0))
+  ;; The conic of compute_conic_segs.
+  (global $kx0 (mut f32) (f32.const 0)) (global $ky0 (mut f32) (f32.const 0))
+  (global $kx1 (mut f32) (f32.const 0)) (global $ky1 (mut f32) (f32.const 0))
+  (global $kx2 (mut f32) (f32.const 0)) (global $ky2 (mut f32) (f32.const 0))
+  (global $kw (mut f32) (f32.const 1))
+  ;; Results of the evaluation and chopping helpers.
+  (global $evX (mut f32) (f32.const 0)) (global $evY (mut f32) (f32.const 0))
+  (global $c1x (mut f32) (f32.const 0)) (global $c1y (mut f32) (f32.const 0))
+  (global $c2x (mut f32) (f32.const 0)) (global $c2y (mut f32) (f32.const 0))
+  (global $c3x (mut f32) (f32.const 0)) (global $c3y (mut f32) (f32.const 0))
+  (global $c4x (mut f32) (f32.const 0)) (global $c4y (mut f32) (f32.const 0))
+  (global $c5x (mut f32) (f32.const 0)) (global $c5y (mut f32) (f32.const 0))
+  (global $cw0 (mut f32) (f32.const 1)) (global $cw1 (mut f32) (f32.const 1))
+  ;; distanceToSegment: the segment's address and t.
+  (global $segmentAt (mut i32) (i32.const 0))
+  (global $segmentT (mut f32) (f32.const 0))
+  ;; The dash pattern (SkDashPath::CalcDashParameters).
+  (global $intervalLength (mut f32) (f32.const 0))
+  (global $initialDashLength (mut f32) (f32.const 0))
+  (global $initialDashIndex (mut i32) (i32.const 0))
+  ;; SpecialLineRec.
+  (global $lineX (mut f32) (f32.const 0)) (global $lineY (mut f32) (f32.const 0))
+  (global $lineTangentX (mut f32) (f32.const 0)) (global $lineTangentY (mut f32) (f32.const 0))
+  (global $lineNormalX (mut f32) (f32.const 0)) (global $lineNormalY (mut f32) (f32.const 0))
+  (global $lineLength (mut f32) (f32.const 0))
+
+  (func $dashValue (param $index i32) (result f64)
+    (f64.load offset=920 (i32.add (global.get $CURRENT) (i32.shl (local.get $index) (i32.const 3)))))
+
+  (func $interval (param $index i32) (result f32)
+    (f32.demote_f64 (call $dashValue (local.get $index))))
+
+  ;; SkScalarInterp, skvx's interp and unchecked_mix: a + (b - a) * t.
+  (func $lerp (param $a f32) (param $b f32) (param $t f32) (result f32)
+    (f32.add (local.get $a) (f32.mul (f32.sub (local.get $b) (local.get $a)) (local.get $t))))
+
+  ;; SkPoint::Length.
+  (func $pointLength (param $dx f32) (param $dy f32) (result f32)
+    (local $square f32)
+    (local.set $square (f32.add (f32.mul (local.get $dx) (local.get $dx)) (f32.mul (local.get $dy) (local.get $dy))))
+    (if (result f32) (f32.eq (f32.sub (local.get $square) (local.get $square)) (f32.const 0))
+      (then (f32.sqrt (local.get $square)))
+      (else (f32.demote_f64 (f64.sqrt (f64.add
+        (f64.mul (f64.promote_f32 (local.get $dx)) (f64.promote_f32 (local.get $dx)))
+        (f64.mul (f64.promote_f32 (local.get $dy)) (f64.promote_f32 (local.get $dy)))))))))
+
+  ;; fmodf of a value of zero or more by a positive modulus, exact.
+  (func $fmodf (param $x f32) (param $y f32) (result f32)
+    (local $r f64) (local $a f64) (local $b f64)
+    (local.set $a (f64.promote_f32 (local.get $x)))
+    (local.set $b (f64.promote_f32 (local.get $y)))
+    (local.set $r (f64.sub (local.get $a) (f64.mul (f64.trunc (f64.div (local.get $a) (local.get $b))) (local.get $b))))
+    (if (f64.lt (local.get $r) (f64.const 0)) (then (local.set $r (f64.add (local.get $r) (local.get $b)))))
+    (if (f64.ge (local.get $r) (local.get $b)) (then (local.set $r (f64.sub (local.get $r) (local.get $b)))))
+    (f32.demote_f64 (local.get $r)))
+
+  (func $finitef (param $x f32) (result i32)
+    (f32.eq (f32.sub (local.get $x) (local.get $x)) (f32.const 0)))
+
+  ;; tValue2Scalar.
+  (func $tScalar (param $t i32) (result f32)
+    (f32.mul (f32.convert_i32_s (local.get $t)) (f32.const 0x1p-30)))
+
+  ;; --------------------------------------------------------- the source
+
+  (func $sourceAppend (param $verb i32) (result i32)
+    (local $pointer i32)
+    (local.set $pointer (call $reserve (global.get $DASH_SOURCE) (i32.const 4)
+      (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const 0))))
+    (i32.store (local.get $pointer) (local.get $verb))
+    (i32.add (local.get $pointer) (i32.const 4)))
+
+  ;; DASH_SOURCE from path $slot, its points mapped by the target transform
+  ;; and rounded to single precision, as SkPath holds them. Returns 1 or -1.
+  (func $dashSourceFromSlot (param $slot i32) (result i32)
+    (local $index i32) (local $count i32) (local $verb i32) (local $at i32) (local $values i32) (local $pointer i32)
+    (local $k i32) (local $x f64) (local $y f64)
+    (call $arraySetCount (global.get $DASH_SOURCE) (i32.const 0))
+    (local.set $count (call $pathCount (local.get $slot)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $at (i32.add (i32.load (call $pathHeader (local.get $slot))) (i32.shl (local.get $index) (i32.const 3))))
+      (local.set $verb (i32.trunc_f64_u (f64.load (local.get $at))))
+      (local.set $values (call $verbValues (local.get $verb)))
+      (local.set $pointer (call $sourceAppend (local.get $verb)))
+      (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+      (local.set $k (i32.const 0))
+      (block $points (loop $point
+        (br_if $points (i32.ge_u (i32.add (local.get $k) (i32.const 1)) (local.get $values)))
+        (local.set $x (f64.load (i32.add (local.get $at) (i32.shl (i32.add (local.get $k) (i32.const 1)) (i32.const 3)))))
+        (local.set $y (f64.load (i32.add (local.get $at) (i32.shl (i32.add (local.get $k) (i32.const 2)) (i32.const 3)))))
+        (f32.store (i32.add (local.get $pointer) (i32.shl (local.get $k) (i32.const 2)))
+          (call $localX (local.get $x) (local.get $y)))
+        (f32.store offset=4 (i32.add (local.get $pointer) (i32.shl (local.get $k) (i32.const 2)))
+          (call $localY (local.get $x) (local.get $y)))
+        (local.set $k (i32.add (local.get $k) (i32.const 2)))
+        (br $point)))
+      (if (i32.eq (local.get $verb) (i32.const 3))
+        (then (f32.store offset=16 (local.get $pointer) (f32.demote_f64 (f64.load offset=40 (local.get $at))))))
+      (local.set $index (i32.add (local.get $index) (i32.add (local.get $values) (i32.const 1))))
+      (br $each)))
+    (i32.const 1))
+
+  ;; DASH_SOURCE as the rectangle that strokeRect strokes: SkCanvas sorts
+  ;; it, and Graphite's Shape::asPath gives SkPath::Rect (clockwise from the
+  ;; top left, closed). Returns 1 or -1.
+  (func $dashSourceRect (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (local $left f32) (local $top f32) (local $right f32) (local $bottom f32) (local $pointer i32)
+    (local.set $left (f32.demote_f64 (local.get $x)))
+    (local.set $top (f32.demote_f64 (local.get $y)))
+    (local.set $right (f32.add (local.get $left) (f32.demote_f64 (local.get $width))))
+    (local.set $bottom (f32.add (local.get $top) (f32.demote_f64 (local.get $height))))
+    (if (f32.lt (local.get $right) (local.get $left))
+      (then (local.set $x (f64.promote_f32 (local.get $left))) (local.set $left (local.get $right))
+        (local.set $right (f32.demote_f64 (local.get $x)))))
+    (if (f32.lt (local.get $bottom) (local.get $top))
+      (then (local.set $y (f64.promote_f32 (local.get $top))) (local.set $top (local.get $bottom))
+        (local.set $bottom (f32.demote_f64 (local.get $y)))))
+    (call $arraySetCount (global.get $DASH_SOURCE) (i32.const 0))
+    (local.set $pointer (call $sourceAppend (i32.const 0)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f32.store offset=0 (local.get $pointer) (local.get $left)) (f32.store offset=4 (local.get $pointer) (local.get $top))
+    (local.set $pointer (call $sourceAppend (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f32.store offset=0 (local.get $pointer) (local.get $right)) (f32.store offset=4 (local.get $pointer) (local.get $top))
+    (local.set $pointer (call $sourceAppend (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f32.store offset=0 (local.get $pointer) (local.get $right)) (f32.store offset=4 (local.get $pointer) (local.get $bottom))
+    (local.set $pointer (call $sourceAppend (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (return (i32.const -1))))
+    (f32.store offset=0 (local.get $pointer) (local.get $left)) (f32.store offset=4 (local.get $pointer) (local.get $bottom))
+    (if (i32.eqz (call $sourceAppend (i32.const 5))) (then (return (i32.const -1))))
+    (i32.const 1))
+
+  ;; ------------------------------------------------- SkContourMeasure
+
+  (func $measurePoint (param $x f32) (param $y f32)
+    (local $pointer i32)
+    (local.set $pointer (call $reserve (global.get $MEASURE_POINTS) (i32.const 8) (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (global.set $measureFailed (i32.const 1)) (return)))
+    (f32.store offset=0 (local.get $pointer) (local.get $x))
+    (f32.store offset=4 (local.get $pointer) (local.get $y)))
+
+  (func $pointX (param $index i32) (result f32)
+    (f32.load (i32.add (call $arrayBase (global.get $MEASURE_POINTS)) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $pointY (param $index i32) (result f32)
+    (f32.load offset=4 (i32.add (call $arrayBase (global.get $MEASURE_POINTS)) (i32.shl (local.get $index) (i32.const 3)))))
+
+  ;; Adds $length to the contour's distance and, when the distance grows,
+  ;; appends a segment. Returns whether it grew.
+  (func $measureSegment (param $length f32) (param $index i32) (param $type i32) (param $t i32) (result i32)
+    (local $previous f32) (local $pointer i32)
+    (local.set $previous (global.get $measureDistance))
+    (global.set $measureDistance (f32.add (global.get $measureDistance) (local.get $length)))
+    (if (i32.eqz (f32.gt (global.get $measureDistance) (local.get $previous))) (then (return (i32.const 0))))
+    (local.set $pointer (call $reserve (global.get $MEASURE_SEGMENTS) (i32.const 16) (i32.const 1)))
+    (if (i32.eqz (local.get $pointer)) (then (global.set $measureFailed (i32.const 1)) (return (i32.const 0))))
+    (f32.store offset=0 (local.get $pointer) (global.get $measureDistance))
+    (i32.store offset=4 (local.get $pointer) (local.get $index))
+    (i32.store offset=8 (local.get $pointer) (local.get $type))
+    (i32.store offset=12 (local.get $pointer) (local.get $t))
+    (i32.const 1))
+
+  ;; tspan_big_enough.
+  (func $bigEnough (param $mint i32) (param $maxt i32) (result i32)
+    (i32.ne (i32.shr_s (i32.sub (local.get $maxt) (local.get $mint)) (i32.const 10)) (i32.const 0)))
+
+  (func $measureQuad (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $mint i32) (param $maxt i32) (param $index i32) (param $depth i32)
+    (local $dx f32) (local $dy f32) (local $half i32)
+    (local $ax f32) (local $ay f32) (local $bx f32) (local $by f32) (local $mx f32) (local $my f32)
+    (if (i32.and (i32.lt_s (local.get $depth) (i32.const 8)) (call $bigEnough (local.get $mint) (local.get $maxt)))
+      (then
+        ;; quad_too_curvy
+        (local.set $dx (f32.sub (f32.div (local.get $x1) (f32.const 2))
+          (f32.div (f32.div (f32.add (local.get $x0) (local.get $x2)) (f32.const 2)) (f32.const 2))))
+        (local.set $dy (f32.sub (f32.div (local.get $y1) (f32.const 2))
+          (f32.div (f32.div (f32.add (local.get $y0) (local.get $y2)) (f32.const 2)) (f32.const 2))))
+        (if (f32.gt (f32.max (f32.abs (local.get $dx)) (f32.abs (local.get $dy))) (global.get $measureTolerance))
+          (then
+            (local.set $half (i32.shr_s (i32.add (local.get $mint) (local.get $maxt)) (i32.const 1)))
+            (local.set $ax (call $lerp (local.get $x0) (local.get $x1) (f32.const 0.5)))
+            (local.set $ay (call $lerp (local.get $y0) (local.get $y1) (f32.const 0.5)))
+            (local.set $bx (call $lerp (local.get $x1) (local.get $x2) (f32.const 0.5)))
+            (local.set $by (call $lerp (local.get $y1) (local.get $y2) (f32.const 0.5)))
+            (local.set $mx (call $lerp (local.get $ax) (local.get $bx) (f32.const 0.5)))
+            (local.set $my (call $lerp (local.get $ay) (local.get $by) (f32.const 0.5)))
+            (call $measureQuad (local.get $x0) (local.get $y0) (local.get $ax) (local.get $ay) (local.get $mx) (local.get $my)
+              (local.get $mint) (local.get $half) (local.get $index) (i32.add (local.get $depth) (i32.const 1)))
+            (call $measureQuad (local.get $mx) (local.get $my) (local.get $bx) (local.get $by) (local.get $x2) (local.get $y2)
+              (local.get $half) (local.get $maxt) (local.get $index) (i32.add (local.get $depth) (i32.const 1)))
+            (return)))))
+    (drop (call $measureSegment (call $pointLength (f32.sub (local.get $x0) (local.get $x2)) (f32.sub (local.get $y0) (local.get $y2)))
+      (local.get $index) (i32.const 1) (local.get $maxt))))
+
+  ;; cheap_dist_exceeds_limit
+  (func $cheapExceeds (param $px f32) (param $py f32) (param $x f32) (param $y f32) (result i32)
+    (f32.gt (f32.max (f32.abs (f32.sub (local.get $x) (local.get $px))) (f32.abs (f32.sub (local.get $y) (local.get $py))))
+      (global.get $measureTolerance)))
+
+  (func $measureCubic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32) (param $mint i32) (param $maxt i32) (param $index i32) (param $depth i32)
+    (local $half i32)
+    (local $abx f32) (local $aby f32) (local $bcx f32) (local $bcy f32) (local $cdx f32) (local $cdy f32)
+    (local $abcx f32) (local $abcy f32) (local $bcdx f32) (local $bcdy f32) (local $mx f32) (local $my f32)
+    (if (i32.and (i32.lt_s (local.get $depth) (i32.const 8)) (call $bigEnough (local.get $mint) (local.get $maxt)))
+      (then
+        ;; cubic_too_curvy
+        (if (i32.or
+              (call $cheapExceeds (local.get $x1) (local.get $y1)
+                (call $lerp (local.get $x0) (local.get $x3) (f32.const 0.33333334))
+                (call $lerp (local.get $y0) (local.get $y3) (f32.const 0.33333334)))
+              (call $cheapExceeds (local.get $x2) (local.get $y2)
+                (call $lerp (local.get $x0) (local.get $x3) (f32.const 0.6666667))
+                (call $lerp (local.get $y0) (local.get $y3) (f32.const 0.6666667))))
+          (then
+            (local.set $half (i32.shr_s (i32.add (local.get $mint) (local.get $maxt)) (i32.const 1)))
+            (local.set $abx (call $lerp (local.get $x0) (local.get $x1) (f32.const 0.5)))
+            (local.set $aby (call $lerp (local.get $y0) (local.get $y1) (f32.const 0.5)))
+            (local.set $bcx (call $lerp (local.get $x1) (local.get $x2) (f32.const 0.5)))
+            (local.set $bcy (call $lerp (local.get $y1) (local.get $y2) (f32.const 0.5)))
+            (local.set $cdx (call $lerp (local.get $x2) (local.get $x3) (f32.const 0.5)))
+            (local.set $cdy (call $lerp (local.get $y2) (local.get $y3) (f32.const 0.5)))
+            (local.set $abcx (call $lerp (local.get $abx) (local.get $bcx) (f32.const 0.5)))
+            (local.set $abcy (call $lerp (local.get $aby) (local.get $bcy) (f32.const 0.5)))
+            (local.set $bcdx (call $lerp (local.get $bcx) (local.get $cdx) (f32.const 0.5)))
+            (local.set $bcdy (call $lerp (local.get $bcy) (local.get $cdy) (f32.const 0.5)))
+            (local.set $mx (call $lerp (local.get $abcx) (local.get $bcdx) (f32.const 0.5)))
+            (local.set $my (call $lerp (local.get $abcy) (local.get $bcdy) (f32.const 0.5)))
+            (call $measureCubic (local.get $x0) (local.get $y0) (local.get $abx) (local.get $aby)
+              (local.get $abcx) (local.get $abcy) (local.get $mx) (local.get $my)
+              (local.get $mint) (local.get $half) (local.get $index) (i32.add (local.get $depth) (i32.const 1)))
+            (call $measureCubic (local.get $mx) (local.get $my) (local.get $bcdx) (local.get $bcdy)
+              (local.get $cdx) (local.get $cdy) (local.get $x3) (local.get $y3)
+              (local.get $half) (local.get $maxt) (local.get $index) (i32.add (local.get $depth) (i32.const 1)))
+            (return)))))
+    (drop (call $measureSegment (call $pointLength (f32.sub (local.get $x0) (local.get $x3)) (f32.sub (local.get $y0) (local.get $y3)))
+      (local.get $index) (i32.const 2) (local.get $maxt))))
+
+  ;; SkConic::evalAt of the conic ($x0, $y0), ($x1, $y1), ($x2, $y2), $w:
+  ;; the point in $evX, $evY (SkConicCoeff).
+  (func $conicEval (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $w f32) (param $t f32)
+    (local $denominator f32) (local $b f32)
+    (local.set $b (f32.mul (f32.sub (local.get $w) (f32.const 1)) (f32.const 2)))
+    (local.set $denominator (f32.add (f32.mul (f32.add (f32.mul (f32.sub (f32.const 0) (local.get $b)) (local.get $t)) (local.get $b))
+      (local.get $t)) (f32.const 1)))
+    (global.set $evX (f32.div (call $quadCoefficients (local.get $x0) (local.get $x1) (local.get $x2) (local.get $w) (local.get $t))
+      (local.get $denominator)))
+    (global.set $evY (f32.div (call $quadCoefficients (local.get $y0) (local.get $y1) (local.get $y2) (local.get $w) (local.get $t))
+      (local.get $denominator))))
+
+  ;; One coordinate of SkConicCoeff's numerator at $t: A = p2 - 2 p1 w + p0,
+  ;; B = 2 (p1 w - p0), C = p0; (A t + B) t + C.
+  (func $quadCoefficients (param $p0 f32) (param $p1 f32) (param $p2 f32) (param $w f32) (param $t f32) (result f32)
+    (local $p1w f32)
+    (local.set $p1w (f32.mul (local.get $p1) (local.get $w)))
+    (f32.add
+      (f32.mul
+        (f32.add
+          (f32.mul (f32.add (f32.sub (local.get $p2) (f32.add (local.get $p1w) (local.get $p1w))) (local.get $p0)) (local.get $t))
+          (f32.add (f32.sub (local.get $p1w) (local.get $p0)) (f32.sub (local.get $p1w) (local.get $p0))))
+        (local.get $t))
+      (local.get $p0)))
+
+  ;; compute_conic_segs over the conic $kx0 to $kw.
+  (func $measureConic (param $mint i32) (param $minX f32) (param $minY f32) (param $maxt i32) (param $maxX f32) (param $maxY f32)
+    (param $index i32) (param $depth i32)
+    (local $half i32) (local $hx f32) (local $hy f32)
+    (local.set $half (i32.shr_s (i32.add (local.get $mint) (local.get $maxt)) (i32.const 1)))
+    (call $conicEval (global.get $kx0) (global.get $ky0) (global.get $kx1) (global.get $ky1) (global.get $kx2) (global.get $ky2)
+      (global.get $kw) (call $tScalar (local.get $half)))
+    (local.set $hx (global.get $evX))
+    (local.set $hy (global.get $evY))
+    (if (i32.eqz (i32.and (call $finitef (local.get $hx)) (call $finitef (local.get $hy)))) (then (return)))
+    (if (i32.and (i32.and (i32.lt_s (local.get $depth) (i32.const 8)) (call $bigEnough (local.get $mint) (local.get $maxt)))
+          ;; conic_too_curvy
+          (f32.gt (f32.max
+              (f32.abs (f32.sub (local.get $hx) (f32.mul (f32.add (local.get $minX) (local.get $maxX)) (f32.const 0.5))))
+              (f32.abs (f32.sub (local.get $hy) (f32.mul (f32.add (local.get $minY) (local.get $maxY)) (f32.const 0.5)))))
+            (global.get $measureTolerance)))
+      (then
+        (call $measureConic (local.get $mint) (local.get $minX) (local.get $minY) (local.get $half) (local.get $hx) (local.get $hy)
+          (local.get $index) (i32.add (local.get $depth) (i32.const 1)))
+        (call $measureConic (local.get $half) (local.get $hx) (local.get $hy) (local.get $maxt) (local.get $maxX) (local.get $maxY)
+          (local.get $index) (i32.add (local.get $depth) (i32.const 1)))
+        (return)))
+    (drop (call $measureSegment (call $pointLength (f32.sub (local.get $minX) (local.get $maxX)) (f32.sub (local.get $minY) (local.get $maxY)))
+      (local.get $index) (i32.const 3) (local.get $maxt))))
+
+  ;; SkContourMeasureIter::Impl::buildSegments over DASH_SOURCE from
+  ;; $measureCursor. Returns 1 when a contour with length was measured.
+  (func $buildSegments (result i32)
+    (local $index i32) (local $seenClose i32) (local $seenMove i32) (local $at i32) (local $end i32) (local $verb i32)
+    (local $previous f32) (local $cx f32) (local $cy f32)
+    (local $x1 f32) (local $y1 f32) (local $x2 f32) (local $y2 f32) (local $x3 f32) (local $y3 f32) (local $w f32)
+    (local.set $index (i32.const -1))
+    (global.set $measureDistance (f32.const 0))
+    (call $arraySetCount (global.get $MEASURE_SEGMENTS) (i32.const 0))
+    (call $arraySetCount (global.get $MEASURE_POINTS) (i32.const 0))
+    (local.set $end (i32.shl (call $arrayCount (global.get $DASH_SOURCE)) (i32.const 2)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (global.get $measureCursor) (local.get $end)))
+      (local.set $at (i32.add (call $arrayBase (global.get $DASH_SOURCE)) (global.get $measureCursor)))
+      (local.set $verb (i32.load (local.get $at)))
+      (br_if $done (i32.and (local.get $seenMove) (i32.eqz (local.get $verb))))
+      (if (i32.lt_u (local.get $verb) (i32.const 5))
+        (then (local.set $x1 (f32.load offset=4 (local.get $at))) (local.set $y1 (f32.load offset=8 (local.get $at)))))
+      (if (i32.and (i32.ge_u (local.get $verb) (i32.const 2)) (i32.le_u (local.get $verb) (i32.const 4)))
+        (then (local.set $x2 (f32.load offset=12 (local.get $at))) (local.set $y2 (f32.load offset=16 (local.get $at)))))
+      (local.set $previous (global.get $measureDistance))
+      (block $verbDone
+        (if (i32.eqz (local.get $verb))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (call $measurePoint (local.get $x1) (local.get $y1))
+            (local.set $seenMove (i32.const 1))
+            (local.set $cx (local.get $x1)) (local.set $cy (local.get $y1))
+            (br $verbDone)))
+        (if (i32.eq (local.get $verb) (i32.const 1))
+          (then
+            (drop (call $measureSegment
+              (call $pointLength (f32.sub (local.get $cx) (local.get $x1)) (f32.sub (local.get $cy) (local.get $y1)))
+              (local.get $index) (i32.const 0) (global.get $MAX_T_VALUE)))
+            (if (f32.gt (global.get $measureDistance) (local.get $previous))
+              (then
+                (call $measurePoint (local.get $x1) (local.get $y1))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+            (local.set $cx (local.get $x1)) (local.set $cy (local.get $y1))
+            (br $verbDone)))
+        (if (i32.eq (local.get $verb) (i32.const 2))
+          (then
+            (call $measureQuad (local.get $cx) (local.get $cy) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (i32.const 0) (global.get $MAX_T_VALUE) (local.get $index) (i32.const 0))
+            (if (f32.gt (global.get $measureDistance) (local.get $previous))
+              (then
+                (call $measurePoint (local.get $x1) (local.get $y1))
+                (call $measurePoint (local.get $x2) (local.get $y2))
+                (local.set $index (i32.add (local.get $index) (i32.const 2)))))
+            (local.set $cx (local.get $x2)) (local.set $cy (local.get $y2))
+            (br $verbDone)))
+        (if (i32.eq (local.get $verb) (i32.const 3))
+          (then
+            (local.set $w (f32.load offset=20 (local.get $at)))
+            (global.set $kx0 (local.get $cx)) (global.set $ky0 (local.get $cy))
+            (global.set $kx1 (local.get $x1)) (global.set $ky1 (local.get $y1))
+            (global.set $kx2 (local.get $x2)) (global.set $ky2 (local.get $y2))
+            (global.set $kw (local.get $w))
+            (call $measureConic (i32.const 0) (local.get $cx) (local.get $cy) (global.get $MAX_T_VALUE) (local.get $x2) (local.get $y2)
+              (local.get $index) (i32.const 0))
+            (if (f32.gt (global.get $measureDistance) (local.get $previous))
+              (then
+                (call $measurePoint (local.get $w) (f32.const 0))
+                (call $measurePoint (local.get $x1) (local.get $y1))
+                (call $measurePoint (local.get $x2) (local.get $y2))
+                (local.set $index (i32.add (local.get $index) (i32.const 3)))))
+            (local.set $cx (local.get $x2)) (local.set $cy (local.get $y2))
+            (br $verbDone)))
+        (if (i32.eq (local.get $verb) (i32.const 4))
+          (then
+            (local.set $x3 (f32.load offset=20 (local.get $at))) (local.set $y3 (f32.load offset=24 (local.get $at)))
+            (call $measureCubic (local.get $cx) (local.get $cy) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (local.get $x3) (local.get $y3) (i32.const 0) (global.get $MAX_T_VALUE) (local.get $index) (i32.const 0))
+            (if (f32.gt (global.get $measureDistance) (local.get $previous))
+              (then
+                (call $measurePoint (local.get $x1) (local.get $y1))
+                (call $measurePoint (local.get $x2) (local.get $y2))
+                (call $measurePoint (local.get $x3) (local.get $y3))
+                (local.set $index (i32.add (local.get $index) (i32.const 3)))))
+            (local.set $cx (local.get $x3)) (local.set $cy (local.get $y3))
+            (br $verbDone)))
+        (local.set $seenClose (i32.const 1)))
+      (global.set $measureCursor (i32.add (global.get $measureCursor)
+        (i32.shl (i32.add (call $verbValues (local.get $verb)) (i32.const 1)) (i32.const 2))))
+      (br $each)))
+    (if (i32.eqz (call $finitef (global.get $measureDistance))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $arrayCount (global.get $MEASURE_SEGMENTS))) (then (return (i32.const 0))))
+    (if (local.get $seenClose)
+      (then
+        (local.set $previous (global.get $measureDistance))
+        (drop (call $measureSegment
+          (call $pointLength (f32.sub (call $pointX (local.get $index)) (call $pointX (i32.const 0)))
+            (f32.sub (call $pointY (local.get $index)) (call $pointY (i32.const 0))))
+          (local.get $index) (i32.const 0) (global.get $MAX_T_VALUE)))
+        (if (f32.gt (global.get $measureDistance) (local.get $previous))
+          (then (call $measurePoint (call $pointX (i32.const 0)) (call $pointY (i32.const 0)))))))
+    (global.set $measureLength (global.get $measureDistance))
+    (global.set $measureClosed (local.get $seenClose))
+    (i32.const 1))
+
+  ;; SkContourMeasureIter::next: the next contour with length. Returns 1,
+  ;; or 0 when none is left.
+  (func $measureNext (result i32)
+    (local $end i32)
+    (local.set $end (i32.shl (call $arrayCount (global.get $DASH_SOURCE)) (i32.const 2)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (global.get $measureCursor) (local.get $end)))
+      (if (call $buildSegments) (then (return (i32.const 1))))
+      (br $each)))
+    (i32.const 0))
+
+  (func $segmentDistance (param $segment i32) (result f32) (f32.load (local.get $segment)))
+  (func $segmentIndex (param $segment i32) (result i32) (i32.load offset=4 (local.get $segment)))
+
+  ;; distanceToSegment: $segmentAt and $segmentT of distance $distance.
+  (func $distanceToSegment (param $distance f32)
+    (local $base i32) (local $count i32) (local $lo i32) (local $hi i32) (local $mid i32) (local $segment i32)
+    (local $startT f32) (local $startD f32) (local $previous i32)
+    (local.set $base (call $arrayBase (global.get $MEASURE_SEGMENTS)))
+    (local.set $count (call $arrayCount (global.get $MEASURE_SEGMENTS)))
+    (local.set $hi (i32.sub (local.get $count) (i32.const 1)))
+    (block $found (loop $search
+      (br_if $found (i32.ge_u (local.get $lo) (local.get $hi)))
+      (local.set $mid (i32.shr_u (i32.add (local.get $hi) (local.get $lo)) (i32.const 1)))
+      (if (f32.lt (call $segmentDistance (i32.add (local.get $base) (i32.shl (local.get $mid) (i32.const 4)))) (local.get $distance))
+        (then (local.set $lo (i32.add (local.get $mid) (i32.const 1))))
+        (else (local.set $hi (local.get $mid))))
+      (br $search)))
+    (if (f32.lt (call $segmentDistance (i32.add (local.get $base) (i32.shl (local.get $hi) (i32.const 4)))) (local.get $distance))
+      (then (local.set $hi (i32.add (local.get $hi) (i32.const 1)))))
+    (local.set $segment (i32.add (local.get $base) (i32.shl (local.get $hi) (i32.const 4))))
+    (if (i32.gt_s (local.get $hi) (i32.const 0))
+      (then
+        (local.set $previous (i32.sub (local.get $segment) (i32.const 16)))
+        (local.set $startD (call $segmentDistance (local.get $previous)))
+        (if (i32.eq (call $segmentIndex (local.get $previous)) (call $segmentIndex (local.get $segment)))
+          (then (local.set $startT (call $tScalar (i32.load offset=12 (local.get $previous))))))))
+    (global.set $segmentAt (local.get $segment))
+    (global.set $segmentT (f32.add (local.get $startT)
+      (f32.div
+        (f32.mul (f32.sub (call $tScalar (i32.load offset=12 (local.get $segment))) (local.get $startT))
+          (f32.sub (local.get $distance) (local.get $startD)))
+        (f32.sub (call $segmentDistance (local.get $segment)) (local.get $startD))))))
+
+  ;; compute_pos_tan's position: $evX, $evY of the segment of $type whose
+  ;; points start at MEASURE_POINTS[$index], at $t.
+  (func $segmentPoint (param $index i32) (param $type i32) (param $t f32)
+    (local $x0 f32) (local $y0 f32) (local $x1 f32) (local $y1 f32) (local $x2 f32) (local $y2 f32) (local $x3 f32) (local $y3 f32)
+    (local.set $x0 (call $pointX (local.get $index))) (local.set $y0 (call $pointY (local.get $index)))
+    (local.set $x1 (call $pointX (i32.add (local.get $index) (i32.const 1))))
+    (local.set $y1 (call $pointY (i32.add (local.get $index) (i32.const 1))))
+    (if (i32.eqz (local.get $type))
+      (then
+        (global.set $evX (call $lerp (local.get $x0) (local.get $x1) (local.get $t)))
+        (global.set $evY (call $lerp (local.get $y0) (local.get $y1) (local.get $t)))
+        (return)))
+    (local.set $x2 (call $pointX (i32.add (local.get $index) (i32.const 2))))
+    (local.set $y2 (call $pointY (i32.add (local.get $index) (i32.const 2))))
+    (if (i32.eq (local.get $type) (i32.const 1))
+      (then
+        (global.set $evX (call $quadEval (local.get $x0) (local.get $x1) (local.get $x2) (local.get $t)))
+        (global.set $evY (call $quadEval (local.get $y0) (local.get $y1) (local.get $y2) (local.get $t)))
+        (return)))
+    (local.set $x3 (call $pointX (i32.add (local.get $index) (i32.const 3))))
+    (local.set $y3 (call $pointY (i32.add (local.get $index) (i32.const 3))))
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then
+        (call $conicEval (local.get $x0) (local.get $y0) (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)
+          (local.get $x1) (local.get $t))
+        (return)))
+    (global.set $evX (call $cubicEval (local.get $x0) (local.get $x1) (local.get $x2) (local.get $x3) (local.get $t)))
+    (global.set $evY (call $cubicEval (local.get $y0) (local.get $y1) (local.get $y2) (local.get $y3) (local.get $t))))
+
+  ;; SkQuadCoeff: C = p0, B = 2 (p1 - p0), A = p2 - 2 p1 + p0;
+  ;; (A t + B) t + C.
+  (func $quadEval (param $p0 f32) (param $p1 f32) (param $p2 f32) (param $t f32) (result f32)
+    (local $b f32)
+    (local.set $b (f32.sub (local.get $p1) (local.get $p0)))
+    (f32.add
+      (f32.mul
+        (f32.add
+          (f32.mul (f32.add (f32.sub (local.get $p2) (f32.add (local.get $p1) (local.get $p1))) (local.get $p0)) (local.get $t))
+          (f32.add (local.get $b) (local.get $b)))
+        (local.get $t))
+      (local.get $p0)))
+
+  ;; SkCubicCoeff: A = p3 + 3 (p1 - p2) - p0, B = 3 (p2 - 2 p1 + p0),
+  ;; C = 3 (p1 - p0), D = p0; ((A t + B) t + C) t + D.
+  (func $cubicEval (param $p0 f32) (param $p1 f32) (param $p2 f32) (param $p3 f32) (param $t f32) (result f32)
+    (local $a f32) (local $b f32) (local $c f32)
+    (local.set $a (f32.sub (f32.add (local.get $p3) (f32.mul (f32.const 3) (f32.sub (local.get $p1) (local.get $p2)))) (local.get $p0)))
+    (local.set $b (f32.mul (f32.const 3) (f32.add (f32.sub (local.get $p2) (f32.add (local.get $p1) (local.get $p1))) (local.get $p0))))
+    (local.set $c (f32.mul (f32.const 3) (f32.sub (local.get $p1) (local.get $p0))))
+    (f32.add (f32.mul (f32.add (f32.mul (f32.add (f32.mul (local.get $a) (local.get $t)) (local.get $b)) (local.get $t))
+      (local.get $c)) (local.get $t)) (local.get $p0)))
+
+  ;; SkChopCubicAt at one $t: $c1 = ab, $c2 = abc, $c3 = abcd, $c4 = bcd,
+  ;; $c5 = cd.
+  (func $measureChopCubic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32) (param $t f32)
+    (local $bcx f32) (local $bcy f32)
+    (if (f32.eq (local.get $t) (f32.const 1))
+      (then
+        (global.set $c1x (local.get $x1)) (global.set $c1y (local.get $y1))
+        (global.set $c2x (local.get $x2)) (global.set $c2y (local.get $y2))
+        (global.set $c3x (local.get $x3)) (global.set $c3y (local.get $y3))
+        (global.set $c4x (local.get $x3)) (global.set $c4y (local.get $y3))
+        (global.set $c5x (local.get $x3)) (global.set $c5y (local.get $y3))
+        (return)))
+    (global.set $c1x (call $lerp (local.get $x0) (local.get $x1) (local.get $t)))
+    (global.set $c1y (call $lerp (local.get $y0) (local.get $y1) (local.get $t)))
+    (local.set $bcx (call $lerp (local.get $x1) (local.get $x2) (local.get $t)))
+    (local.set $bcy (call $lerp (local.get $y1) (local.get $y2) (local.get $t)))
+    (global.set $c5x (call $lerp (local.get $x2) (local.get $x3) (local.get $t)))
+    (global.set $c5y (call $lerp (local.get $y2) (local.get $y3) (local.get $t)))
+    (global.set $c2x (call $lerp (global.get $c1x) (local.get $bcx) (local.get $t)))
+    (global.set $c2y (call $lerp (global.get $c1y) (local.get $bcy) (local.get $t)))
+    (global.set $c4x (call $lerp (local.get $bcx) (global.get $c5x) (local.get $t)))
+    (global.set $c4y (call $lerp (local.get $bcy) (global.get $c5y) (local.get $t)))
+    (global.set $c3x (call $lerp (global.get $c2x) (global.get $c4x) (local.get $t)))
+    (global.set $c3y (call $lerp (global.get $c2y) (global.get $c4y) (local.get $t))))
+
+  ;; SkChopQuadAt: $c1 = p01, $c2 = the point at $t, $c3 = p12.
+  (func $chopQuad (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32) (param $t f32)
+    (global.set $c1x (call $lerp (local.get $x0) (local.get $x1) (local.get $t)))
+    (global.set $c1y (call $lerp (local.get $y0) (local.get $y1) (local.get $t)))
+    (global.set $c3x (call $lerp (local.get $x1) (local.get $x2) (local.get $t)))
+    (global.set $c3y (call $lerp (local.get $y1) (local.get $y2) (local.get $t)))
+    (global.set $c2x (call $lerp (global.get $c1x) (global.get $c3x) (local.get $t)))
+    (global.set $c2y (call $lerp (global.get $c1y) (global.get $c3y) (local.get $t))))
+
+  ;; SkConic::chopAt($t, dst[2]) of the conic $kx0 to $kw: the first
+  ;; conic's control point $c1, the split point $c2, its weight $cw0; the
+  ;; second conic's control point $c3, its weight $cw1. Returns whether all
+  ;; values are finite.
+  (func $chopConic (param $t f32) (result i32)
+    (local $ax f32) (local $ay f32) (local $az f32) (local $bx f32) (local $by f32) (local $bz f32)
+    (local $mx f32) (local $my f32) (local $mz f32) (local $root f32)
+    ;; p3d_interp of (x0, y0, 1), (x1 w, y1 w, w), (x2, y2, 1).
+    (local.set $ax (call $lerp (f32.mul (global.get $kx0) (f32.const 1)) (f32.mul (global.get $kx1) (global.get $kw)) (local.get $t)))
+    (local.set $bx (call $lerp (f32.mul (global.get $kx1) (global.get $kw)) (f32.mul (global.get $kx2) (f32.const 1)) (local.get $t)))
+    (local.set $mx (call $lerp (local.get $ax) (local.get $bx) (local.get $t)))
+    (local.set $ay (call $lerp (f32.mul (global.get $ky0) (f32.const 1)) (f32.mul (global.get $ky1) (global.get $kw)) (local.get $t)))
+    (local.set $by (call $lerp (f32.mul (global.get $ky1) (global.get $kw)) (f32.mul (global.get $ky2) (f32.const 1)) (local.get $t)))
+    (local.set $my (call $lerp (local.get $ay) (local.get $by) (local.get $t)))
+    (local.set $az (call $lerp (f32.const 1) (global.get $kw) (local.get $t)))
+    (local.set $bz (call $lerp (global.get $kw) (f32.const 1) (local.get $t)))
+    (local.set $mz (call $lerp (local.get $az) (local.get $bz) (local.get $t)))
+    (global.set $c1x (f32.div (local.get $ax) (local.get $az))) (global.set $c1y (f32.div (local.get $ay) (local.get $az)))
+    (global.set $c2x (f32.div (local.get $mx) (local.get $mz))) (global.set $c2y (f32.div (local.get $my) (local.get $mz)))
+    (global.set $c3x (f32.div (local.get $bx) (local.get $bz))) (global.set $c3y (f32.div (local.get $by) (local.get $bz)))
+    (local.set $root (f32.sqrt (local.get $mz)))
+    (global.set $cw0 (f32.div (local.get $az) (local.get $root)))
+    (global.set $cw1 (f32.div (local.get $bz) (local.get $root)))
+    (i32.and
+      (i32.and (i32.and (call $finitef (global.get $c1x)) (call $finitef (global.get $c1y)))
+        (i32.and (call $finitef (global.get $c2x)) (call $finitef (global.get $c2y))))
+      (i32.and (i32.and (call $finitef (global.get $c3x)) (call $finitef (global.get $c3y)))
+        (i32.and (call $finitef (global.get $cw0)) (call $finitef (global.get $cw1))))))
+
+  ;; One coordinate of the conic's numerator and the denominator at $t.
+  (func $conicNumerator (param $p0 f32) (param $p1 f32) (param $p2 f32) (param $t f32) (result f32)
+    (call $quadCoefficients (local.get $p0) (local.get $p1) (local.get $p2) (global.get $kw) (local.get $t)))
+  (func $conicDenominator (param $t f32) (result f32)
+    (local $b f32)
+    (local.set $b (f32.mul (f32.sub (global.get $kw) (f32.const 1)) (f32.const 2)))
+    (f32.add (f32.mul (f32.add (f32.mul (f32.sub (f32.const 0) (local.get $b)) (local.get $t)) (local.get $b)) (local.get $t))
+      (f32.const 1)))
+
+  ;; SkConic::chopAt($t1, $t2, dst) of the conic $kx0 to $kw, in the
+  ;; general case: the control point $c1, the end point $c2, the weight
+  ;; $cw0.
+  (func $chopConicBetween (param $t1 f32) (param $t2 f32)
+    (local $mid f32) (local $az f32) (local $dz f32) (local $cz f32) (local $bz f32)
+    (local $ax f32) (local $ay f32) (local $dx f32) (local $dy f32) (local $cx f32) (local $cy f32)
+    (local.set $mid (f32.div (f32.add (local.get $t1) (local.get $t2)) (f32.const 2)))
+    (local.set $ax (call $conicNumerator (global.get $kx0) (global.get $kx1) (global.get $kx2) (local.get $t1)))
+    (local.set $ay (call $conicNumerator (global.get $ky0) (global.get $ky1) (global.get $ky2) (local.get $t1)))
+    (local.set $az (call $conicDenominator (local.get $t1)))
+    (local.set $dx (call $conicNumerator (global.get $kx0) (global.get $kx1) (global.get $kx2) (local.get $mid)))
+    (local.set $dy (call $conicNumerator (global.get $ky0) (global.get $ky1) (global.get $ky2) (local.get $mid)))
+    (local.set $dz (call $conicDenominator (local.get $mid)))
+    (local.set $cx (call $conicNumerator (global.get $kx0) (global.get $kx1) (global.get $kx2) (local.get $t2)))
+    (local.set $cy (call $conicNumerator (global.get $ky0) (global.get $ky1) (global.get $ky2) (local.get $t2)))
+    (local.set $cz (call $conicDenominator (local.get $t2)))
+    (local.set $bz (f32.sub (f32.add (local.get $dz) (local.get $dz)) (f32.mul (f32.add (local.get $az) (local.get $cz)) (f32.const 0.5))))
+    (global.set $c1x (f32.div (f32.sub (f32.add (local.get $dx) (local.get $dx)) (f32.mul (f32.add (local.get $ax) (local.get $cx)) (f32.const 0.5)))
+      (local.get $bz)))
+    (global.set $c1y (f32.div (f32.sub (f32.add (local.get $dy) (local.get $dy)) (f32.mul (f32.add (local.get $ay) (local.get $cy)) (f32.const 0.5)))
+      (local.get $bz)))
+    (global.set $c2x (f32.div (local.get $cx) (local.get $cz)))
+    (global.set $c2y (f32.div (local.get $cy) (local.get $cz)))
+    (global.set $cw0 (f32.div (local.get $bz) (f32.sqrt (f32.mul (local.get $az) (local.get $cz))))))
+
+  ;; ------------------------------------------------------ the dashes
+
+  (func $outMove (param $x f32) (param $y f32)
+    (if (i32.lt_s (call $pathMove (global.get $DASH_SLOT) (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)))
+          (i32.const 0))
+      (then (global.set $measureFailed (i32.const 1)))))
+  (func $outLine (param $x f32) (param $y f32)
+    (if (i32.lt_s (call $pathLine (global.get $DASH_SLOT) (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)))
+          (i32.const 0))
+      (then (global.set $measureFailed (i32.const 1)))))
+  (func $outQuad (param $x1 f32) (param $y1 f32) (param $x f32) (param $y f32)
+    (if (i32.lt_s (call $pathQuad (global.get $DASH_SLOT) (f64.promote_f32 (local.get $x1)) (f64.promote_f32 (local.get $y1))
+          (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)))
+          (i32.const 0))
+      (then (global.set $measureFailed (i32.const 1)))))
+  (func $outConic (param $x1 f32) (param $y1 f32) (param $x f32) (param $y f32) (param $w f32)
+    (if (i32.lt_s (call $pathConic (global.get $DASH_SLOT) (f64.promote_f32 (local.get $x1)) (f64.promote_f32 (local.get $y1))
+          (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)) (f64.promote_f32 (local.get $w)))
+          (i32.const 0))
+      (then (global.set $measureFailed (i32.const 1)))))
+  (func $outCubic (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32) (param $x f32) (param $y f32)
+    (if (i32.lt_s (call $pathCubic (global.get $DASH_SLOT) (f64.promote_f32 (local.get $x1)) (f64.promote_f32 (local.get $y1))
+          (f64.promote_f32 (local.get $x2)) (f64.promote_f32 (local.get $y2))
+          (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)))
+          (i32.const 0))
+      (then (global.set $measureFailed (i32.const 1)))))
+
+  ;; SkContourMeasure_segTo of the segment of $type whose points start at
+  ;; MEASURE_POINTS[$index], from $startT to $stopT.
+  (func $segmentTo (param $index i32) (param $type i32) (param $startT f32) (param $stopT f32)
+    (local $x0 f32) (local $y0 f32) (local $x1 f32) (local $y1 f32) (local $x2 f32) (local $y2 f32) (local $x3 f32) (local $y3 f32)
+    (local $t f32) (local $header i32)
+    (if (f32.eq (local.get $startT) (local.get $stopT))
+      (then
+        ;; A dash of zero length is a zero-length line, which caps draw.
+        (if (call $pathCount (global.get $DASH_SLOT))
+          (then
+            (local.set $header (call $pathHeader (global.get $DASH_SLOT)))
+            (call $outLine (f32.demote_f64 (f64.load offset=16 (local.get $header)))
+              (f32.demote_f64 (f64.load offset=24 (local.get $header))))))
+        (return)))
+    (local.set $x0 (call $pointX (local.get $index))) (local.set $y0 (call $pointY (local.get $index)))
+    (local.set $x1 (call $pointX (i32.add (local.get $index) (i32.const 1))))
+    (local.set $y1 (call $pointY (i32.add (local.get $index) (i32.const 1))))
+    (if (i32.eqz (local.get $type))
+      (then
+        (if (f32.eq (local.get $stopT) (f32.const 1))
+          (then (call $outLine (local.get $x1) (local.get $y1)))
+          (else (call $outLine (call $lerp (local.get $x0) (local.get $x1) (local.get $stopT))
+            (call $lerp (local.get $y0) (local.get $y1) (local.get $stopT)))))
+        (return)))
+    (local.set $x2 (call $pointX (i32.add (local.get $index) (i32.const 2))))
+    (local.set $y2 (call $pointY (i32.add (local.get $index) (i32.const 2))))
+    (if (i32.eq (local.get $type) (i32.const 1))
+      (then
+        (if (f32.eq (local.get $startT) (f32.const 0))
+          (then
+            (if (f32.eq (local.get $stopT) (f32.const 1))
+              (then (call $outQuad (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)))
+              (else
+                (call $chopQuad (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+                  (local.get $stopT))
+                (call $outQuad (global.get $c1x) (global.get $c1y) (global.get $c2x) (global.get $c2y)))))
+          (else
+            (call $chopQuad (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (local.get $startT))
+            (if (f32.eq (local.get $stopT) (f32.const 1))
+              (then (call $outQuad (global.get $c3x) (global.get $c3y) (local.get $x2) (local.get $y2)))
+              (else
+                (local.set $t (f32.div (f32.sub (local.get $stopT) (local.get $startT)) (f32.sub (f32.const 1) (local.get $startT))))
+                (call $chopQuad (global.get $c2x) (global.get $c2y) (global.get $c3x) (global.get $c3y) (local.get $x2) (local.get $y2)
+                  (local.get $t))
+                (call $outQuad (global.get $c1x) (global.get $c1y) (global.get $c2x) (global.get $c2y))))))
+        (return)))
+    (local.set $x3 (call $pointX (i32.add (local.get $index) (i32.const 3))))
+    (local.set $y3 (call $pointY (i32.add (local.get $index) (i32.const 3))))
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then
+        ;; SkConic(pts[0], pts[2], pts[3], pts[1].fX)
+        (global.set $kx0 (local.get $x0)) (global.set $ky0 (local.get $y0))
+        (global.set $kx1 (local.get $x2)) (global.set $ky1 (local.get $y2))
+        (global.set $kx2 (local.get $x3)) (global.set $ky2 (local.get $y3))
+        (global.set $kw (local.get $x1))
+        (if (f32.eq (local.get $startT) (f32.const 0))
+          (then
+            (if (f32.eq (local.get $stopT) (f32.const 1))
+              (then (call $outConic (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3) (local.get $x1)))
+              (else
+                (if (call $chopConic (local.get $stopT))
+                  (then (call $outConic (global.get $c1x) (global.get $c1y) (global.get $c2x) (global.get $c2y) (global.get $cw0)))))))
+          (else
+            (if (f32.eq (local.get $stopT) (f32.const 1))
+              (then
+                (if (call $chopConic (local.get $startT))
+                  (then (call $outConic (global.get $c3x) (global.get $c3y) (local.get $x3) (local.get $y3) (global.get $cw1)))))
+              (else
+                (call $chopConicBetween (local.get $startT) (local.get $stopT))
+                (call $outConic (global.get $c1x) (global.get $c1y) (global.get $c2x) (global.get $c2y) (global.get $cw0))))))
+        (return)))
+    (if (f32.eq (local.get $startT) (f32.const 0))
+      (then
+        (if (f32.eq (local.get $stopT) (f32.const 1))
+          (then (call $outCubic (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)))
+          (else
+            (call $measureChopCubic (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (local.get $x3) (local.get $y3) (local.get $stopT))
+            (call $outCubic (global.get $c1x) (global.get $c1y) (global.get $c2x) (global.get $c2y)
+              (global.get $c3x) (global.get $c3y)))))
+      (else
+        (call $measureChopCubic (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+          (local.get $x3) (local.get $y3) (local.get $startT))
+        (if (f32.eq (local.get $stopT) (f32.const 1))
+          (then (call $outCubic (global.get $c4x) (global.get $c4y) (global.get $c5x) (global.get $c5y) (local.get $x3) (local.get $y3)))
+          (else
+            (local.set $t (f32.div (f32.sub (local.get $stopT) (local.get $startT)) (f32.sub (f32.const 1) (local.get $startT))))
+            (call $measureChopCubic (global.get $c3x) (global.get $c3y) (global.get $c4x) (global.get $c4y) (global.get $c5x) (global.get $c5y)
+              (local.get $x3) (local.get $y3) (local.get $t))
+            (call $outCubic (global.get $c1x) (global.get $c1y) (global.get $c2x) (global.get $c2y)
+              (global.get $c3x) (global.get $c3y)))))))
+
+  ;; SkContourMeasure::getSegment into path slot 2.
+  (func $getSegment (param $startD f32) (param $stopD f32) (param $moveTo i32)
+    (local $segment i32) (local $startT f32) (local $stop i32) (local $stopT f32) (local $index i32)
+    (if (f32.lt (local.get $startD) (f32.const 0)) (then (local.set $startD (f32.const 0))))
+    (if (f32.gt (local.get $stopD) (global.get $measureLength)) (then (local.set $stopD (global.get $measureLength))))
+    (if (i32.eqz (f32.le (local.get $startD) (local.get $stopD))) (then (return)))
+    (if (i32.eqz (call $arrayCount (global.get $MEASURE_SEGMENTS))) (then (return)))
+    (call $distanceToSegment (local.get $startD))
+    (local.set $segment (global.get $segmentAt))
+    (local.set $startT (global.get $segmentT))
+    (if (i32.eqz (call $finitef (local.get $startT))) (then (return)))
+    (call $distanceToSegment (local.get $stopD))
+    (local.set $stop (global.get $segmentAt))
+    (local.set $stopT (global.get $segmentT))
+    (if (i32.eqz (call $finitef (local.get $stopT))) (then (return)))
+    (if (local.get $moveTo)
+      (then
+        (call $segmentPoint (call $segmentIndex (local.get $segment)) (i32.load offset=8 (local.get $segment)) (local.get $startT))
+        (call $outMove (global.get $evX) (global.get $evY))))
+    (if (i32.eq (call $segmentIndex (local.get $segment)) (call $segmentIndex (local.get $stop)))
+      (then
+        (call $segmentTo (call $segmentIndex (local.get $segment)) (i32.load offset=8 (local.get $segment))
+          (local.get $startT) (local.get $stopT))
+        (return)))
+    (loop $each
+      (call $segmentTo (call $segmentIndex (local.get $segment)) (i32.load offset=8 (local.get $segment))
+        (local.get $startT) (f32.const 1))
+      ;; Segment::Next: the first segment of the next point index.
+      (local.set $index (call $segmentIndex (local.get $segment)))
+      (loop $next
+        (local.set $segment (i32.add (local.get $segment) (i32.const 16)))
+        (br_if $next (i32.eq (call $segmentIndex (local.get $segment)) (local.get $index))))
+      (local.set $startT (f32.const 0))
+      (br_if $each (i32.lt_s (call $segmentIndex (local.get $segment)) (call $segmentIndex (local.get $stop)))))
+    (call $segmentTo (call $segmentIndex (local.get $segment)) (i32.load offset=8 (local.get $segment))
+      (f32.const 0) (local.get $stopT)))
+
+  ;; SpecialLineRec::addSegment: the dash from $d0 to $d1 as a polygon.
+  (func $lineSegment (param $d0 f32) (param $d1 f32)
+    (local $x0 f32) (local $y0 f32) (local $x1 f32) (local $y1 f32)
+    (if (f32.gt (local.get $d1) (global.get $lineLength)) (then (local.set $d1 (global.get $lineLength))))
+    (local.set $x0 (f32.add (global.get $lineX) (f32.mul (global.get $lineTangentX) (local.get $d0))))
+    (local.set $x1 (f32.add (global.get $lineX) (f32.mul (global.get $lineTangentX) (local.get $d1))))
+    (local.set $y0 (f32.add (global.get $lineY) (f32.mul (global.get $lineTangentY) (local.get $d0))))
+    (local.set $y1 (f32.add (global.get $lineY) (f32.mul (global.get $lineTangentY) (local.get $d1))))
+    (call $outMove (f32.add (local.get $x0) (global.get $lineNormalX)) (f32.add (local.get $y0) (global.get $lineNormalY)))
+    (call $outLine (f32.add (local.get $x1) (global.get $lineNormalX)) (f32.add (local.get $y1) (global.get $lineNormalY)))
+    (call $outLine (f32.sub (local.get $x1) (global.get $lineNormalX)) (f32.sub (local.get $y1) (global.get $lineNormalY)))
+    (call $outLine (f32.sub (local.get $x0) (global.get $lineNormalX)) (f32.sub (local.get $y0) (global.get $lineNormalY))))
+
+  ;; SkDashPath::ValidDashPath and CalcDashParameters of the state's dash
+  ;; list and offset. Returns 0 when the list does not dash.
+  (func $dashParameters (result i32)
+    (local $count i32) (local $i i32) (local $length f32) (local $phase f32) (local $gap f32)
+    (local.set $count (i32.load offset=880 (global.get $CURRENT)))
+    (if (i32.or (i32.lt_u (local.get $count) (i32.const 2)) (i32.and (local.get $count) (i32.const 1)))
+      (then (return (i32.const 0))))
+    (block $summed (loop $sum
+      (br_if $summed (i32.ge_u (local.get $i) (local.get $count)))
+      (if (f32.lt (call $interval (local.get $i)) (f32.const 0)) (then (return (i32.const 0))))
+      (local.set $length (f32.add (local.get $length) (call $interval (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $sum)))
+    (local.set $phase (f32.demote_f64 (f64.load offset=872 (global.get $CURRENT))))
+    (if (i32.eqz (i32.and (f32.gt (local.get $length) (f32.const 0))
+          (i32.and (call $finitef (local.get $phase)) (call $finitef (local.get $length)))))
+      (then (return (i32.const 0))))
+    (global.set $intervalLength (local.get $length))
+    (if (f32.lt (local.get $phase) (f32.const 0))
+      (then
+        (local.set $phase (f32.neg (local.get $phase)))
+        (if (f32.gt (local.get $phase) (local.get $length))
+          (then (local.set $phase (call $fmodf (local.get $phase) (local.get $length)))))
+        (local.set $phase (f32.sub (local.get $length) (local.get $phase)))
+        (if (f32.eq (local.get $phase) (local.get $length)) (then (local.set $phase (f32.const 0)))))
+      (else
+        (if (f32.ge (local.get $phase) (local.get $length))
+          (then (local.set $phase (call $fmodf (local.get $phase) (local.get $length)))))))
+    ;; find_first_interval
+    (global.set $initialDashIndex (i32.const 0))
+    (global.set $initialDashLength (call $interval (i32.const 0)))
+    (local.set $i (i32.const 0))
+    (block $found (loop $find
+      (br_if $found (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $gap (call $interval (local.get $i)))
+      (if (i32.or (f32.gt (local.get $phase) (local.get $gap))
+            (i32.and (f32.eq (local.get $phase) (local.get $gap)) (f32.ne (local.get $gap) (f32.const 0))))
+        (then (local.set $phase (f32.sub (local.get $phase) (local.get $gap))))
+        (else
+          (global.set $initialDashIndex (local.get $i))
+          (global.set $initialDashLength (f32.sub (local.get $gap) (local.get $phase)))
+          (br $found)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $find)))
+    (i32.const 1))
+
+  ;; Whether DASH_SOURCE is one line: a move and a line (SkPath::isLine).
+  (func $sourceIsLine (result i32)
+    (local $at i32)
+    (if (i32.ne (call $arrayCount (global.get $DASH_SOURCE)) (i32.const 6)) (then (return (i32.const 0))))
+    (local.set $at (call $arrayBase (global.get $DASH_SOURCE)))
+    (i32.and (i32.eqz (i32.load offset=0 (local.get $at))) (i32.eq (i32.load offset=12 (local.get $at)) (i32.const 1))))
+
+  ;; SkDashPath::InternalFilter of DASH_SOURCE into path slot 2, for the
+  ;; stroke of the current state. $resScale is the transform's largest
+  ;; scale factor. Returns 1 to stroke slot 2, 2 to fill it (a dashed line
+  ;; with butt caps: SpecialLineRec makes each dash a polygon and the
+  ;; stroke a fill), 0 to stroke the source undashed (no valid dash list,
+  ;; or more than SkDashPath::kMaxDashCount dashes), or -1.
+  (func $dashPath (param $resScale f32) (result i32)
+    (local $count i32) (local $special i32) (local $at i32) (local $x0 f32) (local $y0 f32) (local $x1 f32) (local $y1 f32)
+    (local $inverse f32) (local $estimate f32) (local $contour i32) (local $dashCount f32) (local $skipFirst i32)
+    (local $added i32) (local $length f32) (local $index i32) (local $distance f64) (local $dashLength f64)
+    (if (i32.eqz (call $dashParameters)) (then (return (i32.const 0))))
+    (local.set $count (i32.load offset=880 (global.get $CURRENT)))
+    (call $pathClear (global.get $DASH_SLOT))
+    (global.set $measureFailed (i32.const 0))
+    (if (i32.eqz (call $arrayCount (global.get $DASH_SOURCE))) (then (return (i32.const 1))))
+    (local.set $at (call $arrayBase (global.get $DASH_SOURCE)))
+    ;; cull_path without a cull rectangle: a zero-length line grows by a
+    ;; tiny amount, so that its caps draw.
+    (if (call $sourceIsLine)
+      (then
+        (local.set $x0 (f32.load offset=4 (local.get $at))) (local.set $y0 (f32.load offset=8 (local.get $at)))
+        (local.set $x1 (f32.load offset=16 (local.get $at))) (local.set $y1 (f32.load offset=20 (local.get $at)))
+        (if (i32.and (f32.eq (local.get $x0) (local.get $x1)) (f32.eq (local.get $y0) (local.get $y1)))
+          (then
+            (local.set $x1 (f32.add (local.get $x1)
+              (f32.mul (f32.max (f32.const 1.001) (local.get $x1)) (f32.const 0.000244140625))))
+            (f32.store offset=16 (local.get $at) (local.get $x1))))
+        ;; SpecialLineRec::init
+        (if (i32.eqz (i32.load offset=88 (global.get $CURRENT)))
+          (then
+            (global.set $lineLength (call $pointLength (f32.sub (local.get $x0) (local.get $x1)) (f32.sub (local.get $y0) (local.get $y1))))
+            (global.set $lineTangentX (f32.sub (local.get $x1) (local.get $x0)))
+            (global.set $lineTangentY (f32.sub (local.get $y1) (local.get $y0)))
+            (if (i32.eqz (i32.and (f32.eq (global.get $lineTangentX) (f32.const 0)) (f32.eq (global.get $lineTangentY) (f32.const 0))))
+              (then
+                (local.set $inverse (f32.div (f32.const 1) (global.get $lineLength)))
+                (global.set $lineTangentX (f32.mul (global.get $lineTangentX) (local.get $inverse)))
+                (global.set $lineTangentY (f32.mul (global.get $lineTangentY) (local.get $inverse)))
+                (if (i32.and (call $finitef (global.get $lineTangentX)) (call $finitef (global.get $lineTangentY)))
+                  (then
+                    ;; RotateCCW, scaled by half the stroke width.
+                    (global.set $lineNormalX (f32.mul (global.get $lineTangentY)
+                      (f32.div (f32.demote_f64 (f64.load offset=56 (global.get $CURRENT))) (f32.const 2))))
+                    (global.set $lineNormalY (f32.mul (f32.neg (global.get $lineTangentX))
+                      (f32.div (f32.demote_f64 (f64.load offset=56 (global.get $CURRENT))) (f32.const 2))))
+                    (local.set $estimate (f32.div (f32.mul (global.get $lineLength)
+                      (f32.convert_i32_s (i32.shr_u (local.get $count) (i32.const 1)))) (global.get $intervalLength)))
+                    (if (f32.eq (local.get $estimate) (local.get $estimate))
+                      (then
+                        (global.set $lineX (local.get $x0))
+                        (global.set $lineY (local.get $y0))
+                        (local.set $special (i32.const 1))))))))))))
+    ;; SkContourMeasureIter: a path with a value that is not finite has no
+    ;; contours.
+    (global.set $measureTolerance (f32.mul (f32.const 0.5) (f32.div (f32.const 1) (local.get $resScale))))
+    (global.set $measureCursor (i32.const 0))
+    (global.set $measureLength (f32.const 0))
+    (global.set $measureClosed (i32.const 0))
+    (if (call $sourceFinite) (then (local.set $contour (call $measureNext))))
+    (loop $contours
+      (local.set $length (select (global.get $measureLength) (f32.const 0) (local.get $contour)))
+      (local.set $skipFirst (i32.and (local.get $contour) (global.get $measureClosed)))
+      (local.set $added (i32.const 0))
+      (local.set $index (global.get $initialDashIndex))
+      (local.set $dashCount (f32.add (local.get $dashCount)
+        (f32.div (f32.mul (local.get $length) (f32.convert_i32_s (i32.shr_u (local.get $count) (i32.const 1))))
+          (global.get $intervalLength))))
+      (if (f32.gt (local.get $dashCount) (f32.const 1000000))
+        (then (call $pathClear (global.get $DASH_SLOT)) (return (i32.const 0))))
+      (local.set $distance (f64.const 0))
+      (local.set $dashLength (f64.promote_f32 (global.get $initialDashLength)))
+      (block $walked (loop $walk
+        (br_if $walked (i32.eqz (f64.lt (local.get $distance) (f64.promote_f32 (local.get $length)))))
+        (local.set $added (i32.const 0))
+        (if (i32.and (i32.eqz (i32.and (local.get $index) (i32.const 1))) (i32.eqz (local.get $skipFirst)))
+          (then
+            (local.set $added (i32.const 1))
+            (if (local.get $special)
+              (then (call $lineSegment (f32.demote_f64 (local.get $distance))
+                (f32.demote_f64 (f64.add (local.get $distance) (local.get $dashLength)))))
+              (else (call $getSegment (f32.demote_f64 (local.get $distance))
+                (f32.demote_f64 (f64.add (local.get $distance) (local.get $dashLength))) (i32.const 1))))))
+        (local.set $distance (f64.add (local.get $distance) (local.get $dashLength)))
+        (local.set $skipFirst (i32.const 0))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (if (i32.eq (local.get $index) (local.get $count)) (then (local.set $index (i32.const 0))))
+        (local.set $dashLength (f64.promote_f32 (call $interval (local.get $index))))
+        (br $walk)))
+      ;; A closed contour that starts in a dash joins its last dash.
+      (if (i32.and (i32.and (local.get $contour) (global.get $measureClosed))
+            (i32.and (i32.eqz (i32.and (global.get $initialDashIndex) (i32.const 1)))
+              (f32.ge (global.get $initialDashLength) (f32.const 0))))
+        (then (call $getSegment (f32.const 0) (global.get $initialDashLength) (i32.eqz (local.get $added)))))
+      (if (global.get $measureFailed) (then (return (i32.const -1))))
+      (if (local.get $contour)
+        (then
+          (local.set $contour (call $measureNext))
+          (br_if $contours (local.get $contour)))))
+    (if (global.get $measureFailed) (then (return (i32.const -1))))
+    (select (i32.const 2) (i32.const 1) (local.get $special)))
+
+  ;; Whether every value of DASH_SOURCE is finite (SkPath::isFinite).
+  (func $sourceFinite (result i32)
+    (local $at i32) (local $end i32) (local $verb i32) (local $k i32) (local $values i32)
+    (local.set $at (call $arrayBase (global.get $DASH_SOURCE)))
+    (local.set $end (i32.add (local.get $at) (i32.shl (call $arrayCount (global.get $DASH_SOURCE)) (i32.const 2))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $verb (i32.load (local.get $at)))
+      (local.set $values (call $verbValues (local.get $verb)))
+      (local.set $k (i32.const 1))
+      (block $checked (loop $check
+        (br_if $checked (i32.gt_u (local.get $k) (local.get $values)))
+        (if (i32.eqz (call $finitef (f32.load (i32.add (local.get $at) (i32.shl (local.get $k) (i32.const 2))))))
+          (then (return (i32.const 0))))
+        (local.set $k (i32.add (local.get $k) (i32.const 1)))
+        (br $check)))
+      (local.set $at (i32.add (local.get $at) (i32.shl (i32.add (local.get $values) (i32.const 1)) (i32.const 2))))
+      (br $each)))
+    (i32.const 1))
+
+  ;; Dashes path $slot for the current state's stroke into slot 2 (the
+  ;; stroke space set). Returns as $dashPath does.
+  (func $dashSlot (param $slot i32) (result i32)
+    (call $setStrokeSpace (local.get $slot))
+    (if (i32.lt_s (call $dashSourceFromSlot (local.get $slot)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $dashPath (call $maximumScale (call $ctm (i32.const 0)) (call $ctm (i32.const 8))
+      (call $ctm (i32.const 16)) (call $ctm (i32.const 24)))))

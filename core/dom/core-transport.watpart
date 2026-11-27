@@ -1,0 +1,2305 @@
+  ;; Owner-specific pointer directories. Every field offset, flag and pool
+  ;; identity is generated from dom-interfaces.json.
+  ;; EngineFrameInput flags and EngineFrameResolution flags.
+  (global $ENGINE_FRAME_INPUT_DIRECT i32 (i32.const 1))
+  (global $ENGINE_RESOLUTION_FONT i32 (i32.const 1))
+  (global $ENGINE_RESOLUTION_IMAGE i32 (i32.const 2))
+  (global $ENGINE_RESOLUTION_LAYERS i32 (i32.const 16))
+  (global $ENGINE_RESOLUTION_HOST_OWNED i32 (i32.const 32))
+  (global $ENGINE_RESOLUTION_FLAGS i32 (i32.const 51))
+  (global $engineCaptureReady (mut i32) (i32.const 0))
+  (global $engineCaptureKind (mut i32) (i32.const 0))
+  (global $engineCaptureHandle (mut i64) (i64.const 0))
+  (global $engineCaptureFlags (mut i32) (i32.const 0))
+  (global $engineCaptureDisplay (mut i32) (i32.const 0))
+  (func $engineCaptureSource (param $kind i32) (param $handle i64) (param $flags i32) (param $display i32)
+    (global.set $engineCaptureKind (local.get $kind))
+    (global.set $engineCaptureHandle (local.get $handle))
+    (global.set $engineCaptureFlags (local.get $flags))
+    (global.set $engineCaptureDisplay (local.get $display))
+    (global.set $engineCaptureReady (i32.const 1)))
+
+  ;; Typed SceneBuildBox -> engine-record publication boundary. The source
+  ;; pointer remains available here with native textPointer/textLength,
+  ;; whiteSpace and provenance fields; host JavaScript never reconstructs it.
+  ;; A first line's variant row lowers as its original's kind with its own
+  ;; record (scene-build.watpart $sceneFirstLineActivateRow).
+  (func $coreTransportPublishSceneBox (param $source i32) (result i32)
+    (local $kind i32) (local $display i32) (local $flags i32)
+    (local $handle i64) (local $result i32) (local $lowered i32)
+    (global.set $fontResolutionFace (i32.load (i32.add (local.get $source) (global.get $SceneBuildBox_font))))
+    (local.set $kind (i32.load8_u (i32.add (local.get $source) (global.get $SceneBuildBox_kind))))
+    (local.set $display (i32.load8_u (i32.add (local.get $source) (global.get $SceneBuildBox_display))))
+    (local.set $flags (i32.load16_u (i32.add (local.get $source) (global.get $SceneBuildBox_flags))))
+    (local.set $handle (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_context))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 11)))
+      (then (local.set $handle (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_handle))))))
+    (call $sceneSvgActivateRow (local.get $source))
+    (local.set $lowered (call $sceneFirstLineActivateRow (local.get $source)))
+    (local.set $result
+      (call $engineRecordWriteBox
+        (select (i32.const 1) (local.get $lowered) (i32.eq (local.get $lowered) (i32.const 18)))
+        (local.get $handle) (local.get $flags) (local.get $display)))
+    (global.set $sceneSvgActiveInstance (i32.const 0))
+    (global.set $sceneFirstLineNode (i32.const 0))
+    (global.set $sceneFirstLineOverride (i32.const 0))
+    (if (local.get $result)
+      (then (call $engineCaptureSource
+        (local.get $kind) (local.get $handle) (local.get $flags) (local.get $display))))
+    (local.get $result))
+  (func $coreRead (param $record i32) (param $offset i32) (result i32)
+    (i32.load (i32.add (local.get $record) (local.get $offset))))
+  (func $coreWrite (param $record i32) (param $offset i32) (param $value i32)
+    (i32.store (i32.add (local.get $record) (local.get $offset)) (local.get $value)))
+  (func $coreRange (param $pointer i32) (param $length i32) (result i32)
+    (i32.and (i32.le_u (local.get $length) (global.get $coreTransportMaximumBytes))
+      (call $validByteRange (local.get $pointer) (local.get $length))))
+  (func $coreBlockWrite (param $entry i32) (param $kind i32) (param $base i32) (param $data i32) (param $length i32)
+    (call $coreWrite (local.get $entry) (global.get $CoreTransportBlock_poolKind) (local.get $kind))
+    (call $coreWrite (local.get $entry) (global.get $CoreTransportBlock_sourceBase) (local.get $base))
+    (call $coreWrite (local.get $entry) (global.get $CoreTransportBlock_data) (local.get $data))
+    (call $coreWrite (local.get $entry) (global.get $CoreTransportBlock_format) (call $corePoolFormat (call $corePoolLegacy (local.get $kind))))
+    (call $coreWrite (local.get $entry) (global.get $CoreTransportBlock_reserved) (i32.const 0))
+    (call $coreWrite (local.get $entry) (global.get $CoreTransportBlock_sourceLength) (local.get $length)))
+
+  (func $engineRecordCaptureExport (export "engine_record_capture") (param $identity i64) (param $revision i64) (result i32)
+    (local $cursor i32) (local $count i32) (local $length i32) (local $kind i32)
+    (local $output i32) (local $blocks i32) (local $entry i32) (local $previous i32)
+    (local $source i32) (local $sourceKind i32) (local $sourceHandle i64)
+    (call $beginOperation)
+    (if (global.get $resourceTransferState)
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $source (call $sceneCapturedBox (local.get $identity) (local.get $revision)))
+    (if (i32.eqz (local.get $source)) (then (return (i32.const 0))))
+    (local.set $sourceKind (i32.load8_u (i32.add (local.get $source) (global.get $SceneBuildBox_kind))))
+    (if (i32.ne (local.get $sourceKind) (i32.const 13))
+      (then
+        (if (i32.eqz (call $coreTransportPublishSceneBox (local.get $source)))
+          (then (return (i32.const 0))))))
+    (if (i32.or (i32.eqz (global.get $engineRecord)) (i32.eqz (global.get $engineCaptureReady)))
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $sourceHandle (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_context))))
+    (if (i32.or (i32.eq (local.get $sourceKind) (i32.const 1))
+      (i32.or (i32.eq (local.get $sourceKind) (i32.const 11)) (i32.eq (local.get $sourceKind) (i32.const 13))))
+      (then (local.set $sourceHandle (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_handle))))))
+    (if (i32.or (i64.ne (local.get $sourceHandle) (global.get $engineCaptureHandle))
+      (i32.or (i32.ne (local.get $sourceKind) (global.get $engineCaptureKind))
+        (i32.or (i32.ne (i32.load16_u (i32.add (local.get $source) (global.get $SceneBuildBox_flags))) (global.get $engineCaptureFlags))
+          (i32.ne (i32.load8_u (i32.add (local.get $source) (global.get $SceneBuildBox_display))) (global.get $engineCaptureDisplay)))))
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $cursor (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+    (block $counted (loop $counting
+      (br_if $counted (i32.ge_u (local.get $cursor) (global.get $engineBlockCursor)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.const 8) (i32.load offset=4 (local.get $cursor)))))
+      (br $counting)))
+    (local.set $output (call $tryAllocate (i32.add (global.get $CoreTransportCapture_SIZE)
+      (i32.mul (local.get $count) (global.get $CoreTransportBlock_SIZE)))))
+    (if (i32.eqz (local.get $output)) (then
+      (call $coreTransportAllocationError (i32.add (global.get $CoreTransportCapture_SIZE)
+        (i32.mul (local.get $count) (global.get $CoreTransportBlock_SIZE)))) (return (i32.const 0))))
+    (drop (call $releaseTransient (local.get $output)))
+    (memory.fill (local.get $output) (i32.const 0) (global.get $CoreTransportCapture_SIZE))
+    (local.set $blocks (i32.add (local.get $output) (global.get $CoreTransportCapture_SIZE)))
+    (call $coreWrite (local.get $output) (global.get $CoreTransportCapture_record) (global.get $engineRecord))
+    (call $coreWrite (local.get $output) (global.get $CoreTransportCapture_recordLength) (global.get $ENGINE_LAYOUT_NODE_SIZE))
+    (call $coreWrite (local.get $output) (global.get $CoreTransportCapture_blocks) (local.get $blocks))
+    (call $coreWrite (local.get $output) (global.get $CoreTransportCapture_blockCount) (local.get $count))
+    ;; The current producer owns precisely BOX/BACKGROUND/BOX_SHADOW/SVG.
+    (call $coreWrite (local.get $output) (global.get $CoreTransportCapture_flags) (global.get $coreTransportOwnedFlags))
+    (call $coreWrite (local.get $output) (global.get $CoreTransportCapture_boxFlags)
+      (i32.load16_u (i32.add (local.get $source) (global.get $SceneBuildBox_flags))))
+    (i64.store (i32.add (local.get $output) (global.get $CoreTransportCapture_stableId))
+      (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_stableId))))
+    (i64.store (i32.add (local.get $output) (global.get $CoreTransportCapture_sourceRevision))
+      (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_sourceRevision))))
+    (local.set $cursor (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+    (local.set $count (i32.const 0))
+    (block $done (loop $copy
+      (br_if $done (i32.ge_u (local.get $cursor) (global.get $engineBlockCursor)))
+      (local.set $kind (call $corePoolKind (i32.load (local.get $cursor))))
+      (if (i32.eqz (local.get $kind)) (then (call $resourceError) (return (i32.const 0))))
+      (local.set $length (i32.load offset=4 (local.get $cursor)))
+      (local.set $entry (i32.add (local.get $blocks) (i32.mul (local.get $count) (global.get $CoreTransportBlock_SIZE))))
+      ;; Canonical kind/base order, independent of the old blob's write order.
+      (block $insert (loop $sort
+        (br_if $insert (i32.eq (local.get $entry) (local.get $blocks)))
+        (local.set $previous (i32.sub (local.get $entry) (global.get $CoreTransportBlock_SIZE)))
+        (br_if $insert (i32.le_u (call $coreRead (local.get $previous) (global.get $CoreTransportBlock_poolKind)) (local.get $kind)))
+        (memory.copy (local.get $entry) (local.get $previous) (global.get $CoreTransportBlock_SIZE))
+        (local.set $entry (local.get $previous)) (br $sort)))
+      (call $coreBlockWrite (local.get $entry) (local.get $kind) (i32.const 0) (i32.add (local.get $cursor) (i32.const 8)) (local.get $length))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.const 8) (local.get $length)))) (br $copy)))
+    (call $setStringOutput (local.get $output) (global.get $CoreTransportCapture_SIZE)) (i32.const 1))
+
+
+  ;; ---- Record publication and frame publication ---------------------
+  ;; A serialization lowers every row of its build into one retained
+  ;; publication: the row's engine record followed by its pool blocks (u32
+  ;; legacy pool, u32 length, payload), unrelocated. A frame then applies the
+  ;; host's resolutions and relocation to a publication's rows and lays out
+  ;; this frame's records and pool regions. The host appends each region
+  ;; once; it never holds a record or a block. Publications live until the
+  ;; host releases them, so serializations of several surfaces over one
+  ;; document coexist; the frame input and output blocks are retained and
+  ;; grow on demand.
+  ;;
+  ;; Publication header: next u32 @0, count u32 @4, used u32 @8, capacity
+  ;; u32 @12, firstIdentity i64 @16, revision i64 @24, table u32 @32
+  ;; (count+1 row offsets), rows u32 @36 (row storage), identities u32 @40:
+  ;; per row the first 24 bytes of its SceneBuildBox (kind, display, flags,
+  ;; owner, handle, context), retained with the publication because the
+  ;; build output itself is transient; row revisions @44 (resolution serial
+  ;; u32 and SVG attribute revision u32), cascade generation @48, reused count
+  ;; @52, lowered-anew row list @56 / count @60, changed-at-index row
+  ;; list @64 / count @68, font table generation @72, face index
+  ;; generation @76; predecessor capture revision i64 @80 (0: no reuse).
+  ;; Text arena @88 / byte length @92, captured Run40 metadata @96,
+  ;; retained reference count @100, direct source publications @104/count @108,
+  ;; requested scroll offsets @112 (16 bytes per row, $publicationScrollRecord;
+  ;; 0 for a direct-input publication), the row revision @116
+  ;; (engine_record_scroll_restate, engine_record_transform_restate), and
+  ;; the rows' child lists @120 ($publicationChildRecord; 0 for a
+  ;; direct-input publication), and each row's predecessor for frame
+  ;; damage @124 (u32 per row, $publicationFindKey: the previous row of the
+  ;; same box as index + 1, 0 for none; 0 for a direct-input publication),
+  ;; the direct-input fields @128..144, the text-overflow markers @148
+  ;; (publication-text.watpart) and the rows' after-change records @152
+  ;; ($publicationAfterChangeCapture). The header is 160 bytes.
+  (global $publicationHead (mut i32) (i32.const 0))
+  (global $publicationRevisionSize i32 (i32.const 8))
+  (global $publicationAttributeRevision (mut i32) (i32.const 0))
+  (func $publicationRevisionSlot (param $publication i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=44 (local.get $publication)) (i32.mul (local.get $index) (global.get $publicationRevisionSize))))
+  (global $frameInput (mut i32) (i32.const 0))
+  (global $frameOutput (mut i32) (i32.const 0))
+  ;; Stable per-row pool spans from the last complete frame. Sparse publication
+  ;; validates every block length before replacing any retained engine bytes.
+  (global $frameSpans (mut i32) (i32.const 0))
+  (global $frameSpanCount (mut i32) (i32.const 0))
+  (global $framePatchIndex (mut i32) (i32.const -1))
+  ;; Counts the engine frames (engine_record_frame, analytical resets):
+  ;; rows that one wrote are the engine's while the count holds.
+  (global $engineFrameSerial (mut i32) (i32.const 0))
+
+  (func $frameRetain (param $current i32) (param $bytes i32) (result i32)
+    (if (local.get $current)
+      (then
+        (if (i32.ge_u (call $blockCapacity (local.get $current)) (local.get $bytes))
+          (then (return (local.get $current))))
+        (call $free (local.get $current))))
+    (call $tryAllocate (local.get $bytes)))
+
+  (func $publicationFind (param $handle i32) (result i32)
+    (local $cursor i32)
+    (local.set $cursor (global.get $publicationHead))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $cursor)))
+      (if (i32.eq (local.get $cursor) (local.get $handle)) (then (return (local.get $cursor))))
+      (local.set $cursor (i32.load (local.get $cursor)))
+      (br $walk)))
+    (i32.const 0))
+
+  (func $publicationFindRevision (param $revision i64) (result i32)
+    (local $cursor i32)
+    (local.set $cursor (global.get $publicationHead))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $cursor)))
+      (if (i64.eq (i64.load offset=24 (local.get $cursor)) (local.get $revision)) (then (return (local.get $cursor))))
+      (local.set $cursor (i32.load (local.get $cursor)))
+      (br $walk)))
+    (i32.const 0))
+
+  ;; Records in $publication the child list of each of its $count rows as
+  ;; the last scene build gives them, so the publication keeps its tree
+  ;; after a later build replaces the build output: per row its first child
+  ;; position u32 and child count u32 (8 bytes), then every child index
+  ;; u32, at offset 120. 0 with the allocation error.
+  (func $publicationChildRecord (param $publication i32) (param $count i32) (result i32)
+    (local $index i32) (local $row i32) (local $children i32) (local $total i32) (local $record i32)
+    (local $cursor i32)
+    (block $counted (loop $rows
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $total (i32.add (local.get $total) (i32.load (i32.add
+        (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE)))
+        (global.get $SceneBuildBox_childCount)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rows)))
+    (local.set $record (call $tryAllocate (i32.add (i32.mul (local.get $count) (i32.const 8)) (i32.mul (local.get $total) (i32.const 4)))))
+    (if (i32.eqz (local.get $record))
+      (then (call $coreTransportAllocationError (i32.add (i32.mul (local.get $count) (i32.const 8)) (i32.mul (local.get $total) (i32.const 4))))
+        (return (i32.const 0))))
+    (local.set $children (i32.add (local.get $record) (i32.mul (local.get $count) (i32.const 8))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $copy
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (local.set $total (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_childCount))))
+      (i32.store (i32.add (local.get $record) (i32.mul (local.get $index) (i32.const 8))) (local.get $cursor))
+      (i32.store offset=4 (i32.add (local.get $record) (i32.mul (local.get $index) (i32.const 8))) (local.get $total))
+      (memory.copy (i32.add (local.get $children) (i32.mul (local.get $cursor) (i32.const 4)))
+        (i32.add (global.get $sceneOutputChildren)
+          (i32.mul (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_childOffset))) (i32.const 4)))
+        (i32.mul (local.get $total) (i32.const 4)))
+      (local.set $cursor (i32.add (local.get $cursor) (local.get $total)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $copy)))
+    (i32.store offset=120 (local.get $publication) (local.get $record))
+    (i32.const 1))
+
+  (func $publicationFree (param $publication i32)
+    (local $sources i32) (local $count i32) (local $index i32) (local $source i32)
+    (if (i32.gt_u (i32.load offset=100 (local.get $publication)) (i32.const 1))
+      (then
+        (i32.store offset=100 (local.get $publication) (i32.sub (i32.load offset=100 (local.get $publication)) (i32.const 1)))
+        (return)))
+    (local.set $sources (i32.load offset=104 (local.get $publication)))
+    (local.set $count (i32.load offset=108 (local.get $publication)))
+    (block $done (loop $sources
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $source (i32.load (i32.add (local.get $sources) (i32.mul (local.get $index) (i32.const 4)))))
+      (if (local.get $source) (then (call $publicationFree (local.get $source))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sources)))
+    (call $publicationTextArenaRelease (i32.load offset=88 (local.get $publication)))
+    (call $publicationAfterChangeFree (local.get $publication))
+    (call $free (i32.load offset=96 (local.get $publication)))
+    (call $free (local.get $sources))
+    (call $free (i32.load offset=32 (local.get $publication)))
+    (call $free (i32.load offset=36 (local.get $publication)))
+    (call $free (i32.load offset=40 (local.get $publication)))
+    (call $free (i32.load offset=44 (local.get $publication)))
+    (call $free (i32.load offset=56 (local.get $publication)))
+    (call $free (i32.load offset=64 (local.get $publication)))
+    (call $free (i32.load offset=112 (local.get $publication)))
+    ;; The text-overflow markers of the rows (publication-text.watpart).
+    (call $publicationMarkersFree (local.get $publication))
+    (call $free (i32.load offset=120 (local.get $publication)))
+    (call $free (i32.load offset=124 (local.get $publication)))
+    (call $free (i32.load offset=156 (local.get $publication)))
+    (if (i32.eq (i32.load offset=48 (local.get $publication)) (i32.const -1)) (then
+      (local.set $sources (i32.load offset=132 (local.get $publication)))
+      (local.set $index (i32.const 0))
+      (block $patchesDone (loop $patches
+        (br_if $patchesDone (i32.or (i32.eqz (local.get $sources))
+          (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $publication)))))
+        (call $free (i32.load (i32.add (local.get $sources) (i32.mul (local.get $index) (i32.const 4)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $patches)))
+      (call $free (local.get $sources))
+      (call $free (i32.load offset=128 (local.get $publication)))
+      (call $free (i32.load offset=136 (local.get $publication)))))
+    (call $free (local.get $publication)))
+
+  ;; The element a row's lowering reads: the box's own element for an
+  ;; element or contents root, else the context element (0 when detached).
+  (func $publicationRowElement (param $row i32) (result i64)
+    (local $kind i32)
+    (local.set $kind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 11)))
+      (then (return (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle))))))
+    (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_context))))
+  ;; The element's current resolution serial (computed.watpart), resolving
+  ;; it first so the serial describes the record this build lowers. A
+  ;; ::before or ::after box or text (kinds 14, 15, 4, 5) lowers the
+  ;; pseudo-element's kept record instead, so it takes that record's
+  ;; serial. $publicationAttributeRevision is a second lowering input: the
+  ;; raw attribute revision of the element, whose lowering reads raw
+  ;; attributes besides computed style (SVG geometry and transforms, table
+  ;; spans, replaced size hints), and the serial of the html root for its
+  ;; body, whose overflow the root's decides (engine-record.watpart,
+  ;; $engineOverflowPropagates); the body's lowering reads no raw attribute.
+  (func $publicationRowSerial (param $row i32) (result i32)
+    (local $handle i64) (local $node i32) (local $pseudoKind i32) (local $parent i32)
+    (global.set $publicationAttributeRevision (i32.const 0))
+    (local.set $handle (call $publicationRowElement (local.get $row)))
+    (if (i64.eqz (local.get $handle)) (then (return (i32.const 0))))
+    (local.set $node (call $scopeRequireElement (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (global.set $publicationAttributeRevision (i32.load offset=96 (local.get $node)))
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (local.set $pseudoKind (call $scenePseudoKind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind)))))
+    (if (local.get $pseudoKind)
+      (then (return (call $computedPseudoSerial (local.get $node) (local.get $handle) (local.get $pseudoKind)))))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))) (i32.const 1))
+      (then
+        (local.set $parent (call $engineOverflowRootOf (local.get $node)))
+        (if (local.get $parent)
+          (then (global.set $publicationAttributeRevision (i32.load offset=208 (local.get $parent)))))))
+    (i32.load offset=208 (local.get $node)))
+  ;; The previous publication's row with the build row's identity, as
+  ;; index + 1 (0: none), searched forward from $cursor over at most
+  ;; $publicationScanLimit rows. Rows keep their relative order between
+  ;; builds (the scene walk is breadth-first), so an insertion or removal
+  ;; shifts every later row by its own row count and the previous row is
+  ;; a short scan ahead; a bound keeps a wholesale change linear. The
+  ;; viewport row (kind 13), whose lowering reads the viewport size, never
+  ;; matches, nor does a first line's variant row, whose record the build
+  ;; resolves again over its variant parent's (scene-build.watpart
+  ;; $sceneFirstLineRecord).
+  (global $publicationScanLimit i32 (i32.const 512))
+  (func $publicationFindRow (param $previous i32) (param $cursor i32) (param $row i32) (result i32)
+    (local $kind i32) (local $count i32) (local $limit i32)
+    (local.set $kind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))))
+    (if (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 13)) (i32.eq (local.get $kind) (i32.const 18)))
+          (call $sceneFirstLineKind (local.get $kind)))
+      (then (return (i32.const 0))))
+    (local.set $count (i32.load offset=4 (local.get $previous)))
+    (local.set $limit (i32.add (local.get $cursor) (global.get $publicationScanLimit)))
+    (if (i32.lt_u (local.get $count) (local.get $limit)) (then (local.set $limit (local.get $count))))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $limit)))
+      (if (i32.eqz (call $bytesDiffer (call $publicationIdentity (local.get $previous) (local.get $cursor)) (local.get $row) (i32.const 24)))
+        (then (return (i32.add (local.get $cursor) (i32.const 1)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $scan)))
+    (i32.const 0))
+  ;; The previous publication's row of the same box as build row $row, as
+  ;; index + 1 (0: none): the same kind, display, flags, node and context,
+  ;; whatever its owner. An insertion or removal moves the owner index of
+  ;; each row under a moved row, so $publicationFindRow does not find them;
+  ;; frame damage still pairs them. Searched forward from $cursor like
+  ;; $publicationFindRow.
+  (func $publicationFindKey (param $previous i32) (param $cursor i32) (param $row i32) (result i32)
+    (local $count i32) (local $limit i32) (local $candidate i32)
+    (local.set $count (i32.load offset=4 (local.get $previous)))
+    (local.set $limit (i32.add (local.get $cursor) (global.get $publicationScanLimit)))
+    (if (i32.lt_u (local.get $count) (local.get $limit)) (then (local.set $limit (local.get $count))))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $limit)))
+      (local.set $candidate (call $publicationIdentity (local.get $previous) (local.get $cursor)))
+      (if (i32.and
+            (i32.eq (i32.load (local.get $candidate)) (i32.load (local.get $row)))
+            (i32.eqz (call $bytesDiffer (i32.add (local.get $candidate) (i32.const 8)) (i32.add (local.get $row) (i32.const 8)) (i32.const 16))))
+        (then (return (i32.add (local.get $cursor) (i32.const 1)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $scan)))
+    (i32.const 0))
+  ;; Whether the previous publication's row $match (index + 1) lowers the
+  ;; bytes that build row $row lowers, apart from its place in the tree:
+  ;; the same computed-style serial and SVG attribute revision, no paint
+  ;; server, and the same text.
+  ;;
+  ;; The resolution serial describes the ELEMENT's computed style, and for
+  ;; a text row $publicationRowSerial reads the containing element (the
+  ;; row's context handle), so it says nothing about the text a row
+  ;; lowers. Character data is a lowering input of its own: a text node
+  ;; whose data is rewritten keeps its handle, its containing element,
+  ;; that element's style and therefore its serial. So compare the span's
+  ;; BYTES, not its pointer: the arena is immutable per build, so identical
+  ;; text lands at a fresh address every time. A row that carries no text
+  ;; has length 0 on both sides and compares equal. A publication that
+  ;; captured no runs (offset 96 unset) cannot answer what its rows
+  ;; lowered, so a row with text does not match it.
+  ;;
+  ;; A row whose paint names a paint server (SceneBuildBox.host bits 4 and
+  ;; 8) paints through another element, which neither its serial nor its
+  ;; attribute revision describes: it never matches.
+  (func $publicationRowLowersAs (param $previous i32) (param $match i32) (param $row i32)
+    (param $serial i32) (param $attributeRevision i32) (result i32)
+    (local $textLength i32) (local $previousRun i32)
+    (if (i32.or
+          (i32.ne (local.get $serial) (i32.load (call $publicationRevisionSlot (local.get $previous) (i32.sub (local.get $match) (i32.const 1)))))
+          (i32.ne (local.get $attributeRevision) (i32.load offset=4 (call $publicationRevisionSlot (local.get $previous) (i32.sub (local.get $match) (i32.const 1))))))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_host))) (i32.const 12))
+      (then (return (i32.const 0))))
+    (local.set $textLength (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textLength))))
+    (local.set $previousRun (i32.load offset=96 (local.get $previous)))
+    (if (i32.eqz (local.get $previousRun))
+      (then (return (i32.eqz (local.get $textLength)))))
+    (local.set $previousRun (i32.add (local.get $previousRun)
+      (i32.mul (i32.sub (local.get $match) (i32.const 1)) (i32.const 40))))
+    (if (i32.ne (local.get $textLength) (i32.load offset=4 (local.get $previousRun)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $textLength)) (then (return (i32.const 1))))
+    (i32.eqz (call $bytesDiffer
+      (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textPointer)))
+      (i32.load (local.get $previousRun))
+      (local.get $textLength))))
+  ;; Whether the record and blocks staged as the current record equal row
+  ;; $match (index + 1) of $previous, apart from the child span
+  ;; (ENGINE_LAYOUT_NODE_OFFSET_CHILD_OFFSET and _CHILD_COUNT), which says
+  ;; where the children sit. Both are unrelocated: pool offsets count from
+  ;; the row's own blocks.
+  (func $publicationRowBytesEqual (param $previous i32) (param $match i32) (result i32)
+    (local $table i32) (local $start i32) (local $length i32) (local $skip i32)
+    (local.set $table (i32.add (i32.load offset=32 (local.get $previous)) (i32.mul (i32.sub (local.get $match) (i32.const 1)) (i32.const 4))))
+    (local.set $start (i32.load (local.get $table)))
+    (local.set $length (i32.sub (i32.load offset=4 (local.get $table)) (local.get $start)))
+    (if (i32.ne (local.get $length) (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord)))
+      (then (return (i32.const 0))))
+    (local.set $skip (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHILD_COUNT) (i32.const 2)))
+    (i32.eqz (call $bytesDiffer
+      (i32.add (i32.add (i32.load offset=36 (local.get $previous)) (local.get $start)) (local.get $skip))
+      (i32.add (global.get $engineRecord) (local.get $skip))
+      (i32.sub (local.get $length) (local.get $skip)))))
+  ;; Records row $index as lowered anew (engine_record_lowered): its bytes
+  ;; are not the previous publication's.
+  (func $publicationNoteLowered (param $publication i32) (param $index i32)
+    (i32.store (i32.add (i32.load offset=56 (local.get $publication)) (i32.mul (i32.load offset=60 (local.get $publication)) (i32.const 4)))
+      (local.get $index))
+    (i32.store offset=60 (local.get $publication) (i32.add (i32.load offset=60 (local.get $publication)) (i32.const 1))))
+  ;; Records row $index as changed at that index (engine_record_changed):
+  ;; lowered anew, or reused from another index.
+  (func $publicationNoteChanged (param $publication i32) (param $index i32)
+    (i32.store (i32.add (i32.load offset=64 (local.get $publication)) (i32.mul (i32.load offset=68 (local.get $publication)) (i32.const 4)))
+      (local.get $index))
+    (i32.store offset=68 (local.get $publication) (i32.add (i32.load offset=68 (local.get $publication)) (i32.const 1))))
+  ;; Stages the previous publication's row $index as the current record.
+  (func $publicationStageCopy (param $previous i32) (param $index i32)
+    (local $table i32) (local $start i32) (local $length i32)
+    (call $engineBeginRecord)
+    (local.set $table (i32.load offset=32 (local.get $previous)))
+    (local.set $start (i32.load (i32.add (local.get $table) (i32.mul (local.get $index) (i32.const 4)))))
+    (local.set $length (i32.sub (i32.load (i32.add (local.get $table) (i32.mul (i32.add (local.get $index) (i32.const 1)) (i32.const 4)))) (local.get $start)))
+    (memory.copy (global.get $engineRecord) (i32.add (i32.load offset=36 (local.get $previous)) (local.get $start)) (local.get $length))
+    (global.set $engineBlockCursor (i32.add (global.get $engineRecord) (local.get $length))))
+
+  ;; The retained identity of row $index: kind u8 @0, display u8 @1, flags
+  ;; u16 @2, owner i32 @4, handle i64 @8, context i64 @16.
+  (func $publicationIdentity (param $publication i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=40 (local.get $publication)) (i32.mul (local.get $index) (i32.const 24))))
+
+  ;; Appends the current record and its blocks as row $index.
+  (func $publicationAppend (param $publication i32) (param $index i32) (result i32)
+    (local $length i32) (local $used i32) (local $capacity i32) (local $rows i32) (local $grown i32)
+    (local.set $length (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord)))
+    (local.set $used (i32.load offset=8 (local.get $publication)))
+    (local.set $capacity (i32.load offset=12 (local.get $publication)))
+    (local.set $rows (i32.load offset=36 (local.get $publication)))
+    (if (i32.gt_u (i32.add (local.get $used) (local.get $length)) (local.get $capacity))
+      (then
+        (local.set $capacity (i32.mul (local.get $capacity) (i32.const 2)))
+        (if (i32.lt_u (local.get $capacity) (i32.add (local.get $used) (local.get $length)))
+          (then (local.set $capacity (i32.add (local.get $used) (local.get $length)))))
+        (local.set $grown (call $tryAllocate (local.get $capacity)))
+        (if (i32.eqz (local.get $grown))
+          (then (call $coreTransportAllocationError (local.get $capacity)) (return (i32.const 0))))
+        (memory.copy (local.get $grown) (local.get $rows) (local.get $used))
+        (call $free (local.get $rows))
+        (local.set $rows (local.get $grown))
+        (i32.store offset=36 (local.get $publication) (local.get $rows))
+        (i32.store offset=12 (local.get $publication) (local.get $capacity))))
+    (memory.copy (i32.add (local.get $rows) (local.get $used)) (global.get $engineRecord) (local.get $length))
+    (i32.store (i32.add (i32.load offset=32 (local.get $publication)) (i32.mul (local.get $index) (i32.const 4))) (local.get $used))
+    (i32.store offset=8 (local.get $publication) (i32.add (local.get $used) (local.get $length)))
+    (i32.const 1))
+
+  ;; Gives row $index of $publication (of $count rows, whose row table holds
+  ;; $count + 1 starts) $length bytes in place: the rows after it move by
+  ;; the difference, and their starts with them. A patch of a row whose
+  ;; record or pool blocks change size then keeps every other row of the
+  ;; publication. 0 with the allocation error set.
+  (func $publicationRowResize (param $publication i32) (param $index i32) (param $count i32) (param $length i32) (result i32)
+    (local $table i32) (local $start i32) (local $end i32) (local $delta i32) (local $used i32)
+    (local $capacity i32) (local $rows i32) (local $grown i32) (local $row i32)
+    (local.set $table (i32.load offset=32 (local.get $publication)))
+    (local.set $start (i32.load (i32.add (local.get $table) (i32.mul (local.get $index) (i32.const 4)))))
+    (local.set $end (i32.load (i32.add (local.get $table) (i32.mul (i32.add (local.get $index) (i32.const 1)) (i32.const 4)))))
+    (local.set $delta (i32.sub (local.get $length) (i32.sub (local.get $end) (local.get $start))))
+    (if (i32.eqz (local.get $delta)) (then (return (i32.const 1))))
+    (local.set $used (i32.load offset=8 (local.get $publication)))
+    (local.set $capacity (i32.load offset=12 (local.get $publication)))
+    (local.set $rows (i32.load offset=36 (local.get $publication)))
+    (if (i32.gt_s (i32.add (local.get $used) (local.get $delta)) (local.get $capacity))
+      (then
+        (local.set $capacity (i32.add (i32.mul (local.get $capacity) (i32.const 2)) (local.get $delta)))
+        (local.set $grown (call $tryAllocate (local.get $capacity)))
+        (if (i32.eqz (local.get $grown))
+          (then (call $coreTransportAllocationError (local.get $capacity)) (return (i32.const 0))))
+        (memory.copy (local.get $grown) (local.get $rows) (local.get $used))
+        (call $free (local.get $rows))
+        (local.set $rows (local.get $grown))
+        (i32.store offset=36 (local.get $publication) (local.get $rows))
+        (i32.store offset=12 (local.get $publication) (local.get $capacity))))
+    (memory.copy (i32.add (local.get $rows) (i32.add (local.get $end) (local.get $delta)))
+      (i32.add (local.get $rows) (local.get $end)) (i32.sub (local.get $used) (local.get $end)))
+    (local.set $row (i32.add (local.get $index) (i32.const 1)))
+    (block $done (loop $starts
+      (br_if $done (i32.gt_u (local.get $row) (local.get $count)))
+      (i32.store (i32.add (local.get $table) (i32.mul (local.get $row) (i32.const 4)))
+        (i32.add (i32.load (i32.add (local.get $table) (i32.mul (local.get $row) (i32.const 4)))) (local.get $delta)))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $starts)))
+    (i32.store offset=8 (local.get $publication) (i32.add (local.get $used) (local.get $delta)))
+    (i32.const 1))
+
+  ;; Written for every row: a reused record carries the span its element
+  ;; had when last lowered, and a child list can empty without touching
+  ;; the element's own record. So do the row's first-line link and line
+  ;; style (scene-build.watpart $sceneFirstLineRows): a variant row names
+  ;; its original, and an original row its variant, by node index.
+  (func $publicationWriteChildren (param $row i32)
+    (local $count i32) (local $first i32) (local $link i32)
+    (local.set $count (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_childCount))))
+    (if (local.get $count)
+      (then
+        (local.set $first (i32.load (i32.add (global.get $sceneOutputChildren)
+          (i32.mul (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_childOffset))) (i32.const 4)))))
+        (i32.store (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHILD_OFFSET))
+          (i32.add (global.get $ENGINE_LAYOUT_BUFFER_BASE) (i32.mul (local.get $first) (global.get $ENGINE_LAYOUT_NODE_SIZE)))))
+      (else
+        (i32.store (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHILD_OFFSET)) (i32.const 0))))
+    (i32.store16 (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHILD_COUNT)) (local.get $count))
+    (if (global.get $sceneFirstLineRows)
+      (then (local.set $link (i32.load (i32.add (global.get $sceneFirstLineRows)
+        (i32.shl (i32.div_u (i32.sub (local.get $row) (global.get $sceneOutput)) (global.get $SceneBuildBox_SIZE)) (i32.const 3)))))))
+    (i32.store (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FIRST_LINE))
+      (select (i32.sub (local.get $link) (i32.const 1)) (i32.const 0) (local.get $link)))
+    (i32.store8 (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LINE_STYLE))
+      (call $sceneFirstLineKind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))))))
+
+  ;; Whether $length bytes at $a and $b differ.
+  (func $bytesDiffer (param $a i32) (param $b i32) (param $length i32) (result i32)
+    (local $end i32)
+    (local.set $end (i32.add (local.get $a) (local.get $length)))
+    ;; Eight bytes at a time (unaligned loads are legal); the tail by byte.
+    (block $wordsDone (loop $words
+      (br_if $wordsDone (i32.lt_u (i32.sub (local.get $end) (local.get $a)) (i32.const 8)))
+      (if (i64.ne (i64.load (local.get $a)) (i64.load (local.get $b))) (then (return (i32.const 1))))
+      (local.set $a (i32.add (local.get $a) (i32.const 8)))
+      (local.set $b (i32.add (local.get $b) (i32.const 8)))
+      (br $words)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $a) (local.get $end)))
+      (if (i32.ne (i32.load8_u (local.get $a)) (i32.load8_u (local.get $b))) (then (return (i32.const 1))))
+      (local.set $a (i32.add (local.get $a) (i32.const 1)))
+      (local.set $b (i32.add (local.get $b) (i32.const 1)))
+      (br $each)))
+    (i32.const 0))
+
+  ;; The engine's write-if-changed contract: a row's style bytes before
+  ;; CHANGED_GEN plus the explicitly tracked author inputs past it
+  ;; (scroll requests, sticky, content language, the font stack, overflow
+  ;; clipping, direction, transforms, insets, orphans, widows, an SVG
+  ;; shape's currentcolor paint bits, line-break and word-break,
+  ;; text-indent, the justification byte after it: the justify bit of
+  ;; text-align, text-align-last and text-justify, and size containment).
+  ;; A changed content language or line-break byte stamps the row's
+  ;; CHANGED_GEN, so the engine shapes and breaks its text again. The flow
+  ;; origin bits sit before CHANGED_GEN.
+  (func $frameRowDiffers (param $destination i32) (param $source i32) (result i32)
+    (if (call $bytesDiffer (local.get $destination) (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHANGED_GEN)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_POSITION_STICKY))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_POSITION_STICKY)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LANGUAGE))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LANGUAGE)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LINE_BREAK))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LINE_BREAK)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FONT_STACK))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FONT_STACK)) (i32.const 2)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_OVERFLOW_CLIP_MARGIN))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_OVERFLOW_CLIP_MARGIN)) (i32.const 4)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_OVERFLOW_CLIP_BOX))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_OVERFLOW_CLIP_BOX)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLL_ORIGIN_RIGHT))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLL_ORIGIN_RIGHT)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_UNICODE_BIDI))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_UNICODE_BIDI)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_INLINE_DIRECTION_RTL))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_INLINE_DIRECTION_RTL)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLL_LEFT))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLL_LEFT)) (i32.const 8)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_X))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_X)) (i32.const 32)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_INSET_TOP_PERCENT))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_INSET_TOP_PERCENT)) (i32.const 24)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PAINT_CURRENT_COLOR))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PAINT_CURRENT_COLOR)) (i32.const 1)) (then (return (i32.const 1))))
+    ;; text-indent (0x300..0x308), the page-margin box (0x309), the page
+    ;; name (0x30A..0x30B), the justification byte (0x30C) and the
+    ;; individual transform properties (0x310..0x32C); a text row's paint
+    ;; fields (0x330..0x37F).
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_DECORATION_COLORS))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_DECORATION_COLORS))
+      (global.get $ENGINE_TEXT_PAINT_FIELDS_SIZE)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_INDENT))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_INDENT)) (i32.const 45)) (then (return (i32.const 1))))
+    ;; The percentage parts of the margins and paddings and their length
+    ;; expressions (0x380..0x3AF).
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_TOP_PERCENT))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_TOP_PERCENT))
+      (i32.sub (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_EDGE_EXPRESSIONS) (i32.const 16))
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_TOP_PERCENT))) (then (return (i32.const 1))))
+    ;; word-spacing, tab-size and their flags (0x3B0..0x3B8).
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_WORD_SPACING))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_WORD_SPACING))
+      (i32.sub (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_SPACING_FLAGS) (i32.const 1))
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_WORD_SPACING))) (then (return (i32.const 1))))
+    ;; The motion path definition (0x3BC); layout writes the motion after it.
+    (if (i32.ne (i32.load (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MOTION_PATH)))
+          (i32.load (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MOTION_PATH))))
+      (then (return (i32.const 1))))
+    ;; The sizes whose value is stretch (0x3D8).
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_STRETCH_FLAGS))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_STRETCH_FLAGS)) (i32.const 1)) (then (return (i32.const 1))))
+    ;; field-sizing (0x3DA) and the calc-size() sizes (0x3DB).
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FIELD_SIZING_CONTENT))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FIELD_SIZING_CONTENT)) (i32.const 2)) (then (return (i32.const 1))))
+    ;; accent-color and -webkit-text-fill-color (0x3E0 .. 0x3E8), and the
+    ;; line style and first-line link (0x3E9 .. 0x3EF).
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ACCENT_COLOR))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ACCENT_COLOR)) (i32.const 16)) (then (return (i32.const 1))))
+    ;; Size containment (0x32E).
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SIZE_CONTAINMENT))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SIZE_CONTAINMENT)) (i32.const 1)) (then (return (i32.const 1))))
+    (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ORPHANS))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ORPHANS)) (i32.const 2)))
+
+  ;; Pool places. A frame puts each row's pool blocks at a base in each pool
+  ;; (frame spans: per row and pool, the base and the length, 72 bytes per
+  ;; row), and relocation adds the base to the record's pool offsets and
+  ;; indices ($engineRecordRelocate). The base of a row moves when a row
+  ;; before it holds more or fewer blocks, or when a patch places the row's
+  ;; grown blocks at the pool's end; the row's content does not change. A
+  ;; row is compared with its predecessor in its own place
+  ;; ($frameRowAligned): the spans of the last full frame
+  ;; ($frameSpansPrevious), or of the patched row before the patch
+  ;; ($frameRowSpansOld), give the old bases.
+  (global $frameSpansPrevious (mut i32) (i32.const 0))
+  (global $frameSpansPreviousCount (mut i32) (i32.const 0))
+  (global $frameRowSpansOld (mut i32) (i32.const 0))
+  ;; The end of each pool's blocks after the last full direct frame and
+  ;; the patches after it: a patch places grown blocks there (u32 per pool,
+  ;; at pool x 4; valid while $framePoolEndsValid).
+  (global $framePoolEnds (mut i32) (i32.const 0))
+  (global $framePoolEndsValid (mut i32) (i32.const 0))
+  (global $frameRowScratch (mut i32) (i32.const 0))
+  (global $frameRowLengths (mut i32) (i32.const 0))
+  ;; Whether the last $frameRowAligned row's blocks moved to another base.
+  (global $frameRowPoolsMoved (mut i32) (i32.const 0))
+
+  ;; Pool digests of the current row ($frameRowDigests), FNV-1a over its
+  ;; blocks before relocation: the bytes count from the row's own bases,
+  ;; so a row whose blocks only moved keeps its digests. Relocation writes
+  ;; one input into the blocks, the images of the background layers; the
+  ;; digests take those too. The layout digest covers the pool that layout
+  ;; reads, the grid templates (pool 1); a search of the engine's layout
+  ;; sources (engine-layout, engine-flex, engine-block-grid,
+  ;; engine-intrinsic, engine-multicolumn) finds the other pools' record
+  ;; fields only in paint, damage and the animation samples. The paint
+  ;; digest covers the other pools.
+  (global $frameDigestAll (mut i32) (i32.const 0))
+  (global $frameDigestLayout (mut i32) (i32.const 0))
+  (global $frameDigestPaint (mut i32) (i32.const 0))
+
+  (func $frameRowDigests (param $layers i32) (param $layerCount i32)
+    (local $cursor i32) (local $end i32) (local $length i32) (local $layout i32)
+    (local $all i32) (local $part i32) (local $value i32)
+    (global.set $frameDigestAll (i32.const 0x811c9dc5))
+    (global.set $frameDigestLayout (i32.const 0x811c9dc5))
+    (global.set $frameDigestPaint (i32.const 0x811c9dc5))
+    (local.set $cursor (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+    (block $done (loop $blocks
+      (br_if $done (i32.ge_u (local.get $cursor) (global.get $engineBlockCursor)))
+      (local.set $layout (i32.eq (i32.load (local.get $cursor)) (i32.const 1)))
+      (local.set $length (i32.load offset=4 (local.get $cursor)))
+      (local.set $all (global.get $frameDigestAll))
+      (local.set $part (select (global.get $frameDigestLayout) (global.get $frameDigestPaint) (local.get $layout)))
+      (local.set $all (i32.mul (i32.xor (local.get $all) (local.get $length)) (i32.const 16777619)))
+      (local.set $part (i32.mul (i32.xor (local.get $part) (local.get $length)) (i32.const 16777619)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 8)))
+      (local.set $end (i32.add (local.get $cursor) (local.get $length)))
+      (block $hashed (loop $hash
+        (br_if $hashed (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $value (i32.load8_u (local.get $cursor)))
+        (local.set $all (i32.mul (i32.xor (local.get $all) (local.get $value)) (i32.const 16777619)))
+        (local.set $part (i32.mul (i32.xor (local.get $part) (local.get $value)) (i32.const 16777619)))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br $hash)))
+      (global.set $frameDigestAll (local.get $all))
+      (if (local.get $layout)
+        (then (global.set $frameDigestLayout (local.get $part)))
+        (else (global.set $frameDigestPaint (local.get $part))))
+      (br $blocks)))
+    (local.set $end (i32.add (local.get $layers) (i32.mul (local.get $layerCount) (i32.const 4))))
+    (local.set $all (global.get $frameDigestAll))
+    (local.set $part (global.get $frameDigestPaint))
+    (block $imaged (loop $images
+      (br_if $imaged (i32.ge_u (local.get $layers) (local.get $end)))
+      (local.set $value (call $coreRead (local.get $layers) (i32.const 0)))
+      (local.set $all (i32.mul (i32.xor (local.get $all) (local.get $value)) (i32.const 16777619)))
+      (local.set $part (i32.mul (i32.xor (local.get $part) (local.get $value)) (i32.const 16777619)))
+      (local.set $layers (i32.add (local.get $layers) (i32.const 4)))
+      (br $images)))
+    (global.set $frameDigestAll (local.get $all))
+    (global.set $frameDigestPaint (local.get $part)))
+
+  ;; The length of each pool's blocks of the row from $record to $end (a
+  ;; record, then blocks of u32 pool, u32 length, payload) at $out, u32 per
+  ;; pool at pool x 4.
+  (func $frameRowBlockLengths (param $record i32) (param $end i32) (param $out i32)
+    (local $cursor i32) (local $pool i32)
+    (memory.fill (local.get $out) (i32.const 0) (i32.const 40))
+    (local.set $cursor (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+    (block $done (loop $blocks
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $pool (i32.load (local.get $cursor)))
+      (if (i32.and (i32.ge_u (local.get $pool) (i32.const 1)) (i32.le_u (local.get $pool) (i32.const 9)))
+        (then (i32.store (i32.add (local.get $out) (i32.shl (local.get $pool) (i32.const 2)))
+          (i32.add (i32.load (i32.add (local.get $out) (i32.shl (local.get $pool) (i32.const 2))))
+            (i32.load offset=4 (local.get $cursor))))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.const 8) (i32.load offset=4 (local.get $cursor)))))
+      (br $blocks))))
+
+  ;; The predecessor record $destination of the current record in the
+  ;; current record's place: a copy (scratch, valid until the next call)
+  ;; whose pool offsets and indices take the current bases where a pool
+  ;; holds as many bytes of the row as it did ($oldSpans, 72 bytes, or 0:
+  ;; unknown) and the offset counts the same from its base. Sets
+  ;; $frameRowPoolsMoved when such a pool's base moved.
+  (func $frameRowAligned (param $destination i32) (param $oldSpans i32) (result i32)
+    (local $scratch i32) (local $pool i32) (local $old i32) (local $delta i32)
+    (global.set $frameRowPoolsMoved (i32.const 0))
+    (local.set $scratch (global.get $frameRowScratch))
+    (memory.copy (local.get $scratch) (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_SIZE))
+    (if (i32.eqz (local.get $oldSpans)) (then (return (local.get $scratch))))
+    (call $frameRowBlockLengths (global.get $engineRecord) (global.get $engineBlockCursor) (global.get $frameRowLengths))
+    (local.set $pool (i32.const 1))
+    (loop $pools
+      (local.set $old (i32.add (local.get $oldSpans) (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8))))
+      (if (i32.and (i32.ne (i32.load offset=4 (local.get $old)) (i32.const 0))
+            (i32.eq (i32.load offset=4 (local.get $old))
+              (i32.load (i32.add (global.get $frameRowLengths) (i32.shl (local.get $pool) (i32.const 2))))))
+        (then
+          (local.set $delta (i32.sub (call $frameCursor (local.get $pool)) (i32.load (local.get $old))))
+          (if (local.get $delta)
+            (then
+              (global.set $frameRowPoolsMoved (i32.const 1))
+              (call $frameRowAlignPool (local.get $scratch) (local.get $pool) (local.get $delta))))))
+      (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+      (br_if $pools (i32.le_u (local.get $pool) (i32.const 9))))
+    (local.get $scratch))
+
+  ;; The fixed buffers of the pool places, made once.
+  (func $frameRowBuffers
+    (if (global.get $frameRowScratch) (then (return)))
+    (global.set $frameRowScratch (call $allocate (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+    (global.set $frameRowLengths (call $allocate (i32.const 40)))
+    (global.set $frameRowSpansOld (call $allocate (i32.const 72)))
+    (global.set $framePoolEnds (call $allocate (i32.const 40))))
+
+  ;; The fields of pool $pool in $scratch that relocation moves, each
+  ;; aligned when it counts the same from a base $delta bytes earlier.
+  (func $frameRowAlignPool (param $scratch i32) (param $pool i32) (param $delta i32)
+    (if (i32.eq (local.get $pool) (i32.const 1))
+      (then
+        (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_COL_TEMPLATE_OFFSET) (local.get $delta) (i32.const 0))
+        (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_ROW_TEMPLATE_OFFSET) (local.get $delta) (i32.const 0))))
+    (if (i32.eq (local.get $pool) (i32.const 2))
+      (then (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_LAYERS_OFFSET) (local.get $delta) (i32.const 0))))
+    (if (i32.eq (local.get $pool) (i32.const 3))
+      (then (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_STOP_OFFSET) (local.get $delta) (i32.const 0))))
+    (if (i32.eq (local.get $pool) (i32.const 4))
+      (then
+        (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SHADOW_OFFSET) (local.get $delta) (i32.const 0))
+        (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_SHADOW_OFFSET) (local.get $delta) (i32.const 0))))
+    (if (i32.eq (local.get $pool) (i32.const 5))
+      (then (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_OFFSET) (local.get $delta) (i32.const 0))))
+    (if (i32.eq (local.get $pool) (i32.const 6))
+      (then
+        (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FILTER_OFFSET) (local.get $delta) (i32.const 0))
+        (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BACKDROP_FILTER_OFFSET) (local.get $delta) (i32.const 0))))
+    (if (i32.eq (local.get $pool) (i32.const 7))
+      (then (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CLIP_PATH_INDEX)
+        (i32.div_s (local.get $delta) (global.get $ENGINE_CLIP_PATH_ENTRY_SIZE)) (i32.const 1))))
+    (if (i32.eq (local.get $pool) (i32.const 8))
+      (then (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MASK_LAYERS_OFFSET) (local.get $delta) (i32.const 0))))
+    (if (i32.eq (local.get $pool) (i32.const 9))
+      (then (call $frameRowAlignField (local.get $scratch) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_IMAGE_INDEX)
+        (i32.div_s (local.get $delta) (global.get $ENGINE_BORDER_IMAGE_ENTRY_SIZE)) (i32.const 1)))))
+
+  ;; Takes the current record's value of the field at $field (u32, or u16
+  ;; with $short) into $scratch when the scratch value plus $delta is it.
+  (func $frameRowAlignField (param $scratch i32) (param $field i32) (param $delta i32) (param $short i32)
+    (local $current i32)
+    (if (local.get $short)
+      (then
+        (local.set $current (i32.load16_u (i32.add (global.get $engineRecord) (local.get $field))))
+        (if (i32.eq (i32.and (i32.add (i32.load16_u (i32.add (local.get $scratch) (local.get $field))) (local.get $delta)) (i32.const 0xFFFF))
+              (local.get $current))
+          (then (i32.store16 (i32.add (local.get $scratch) (local.get $field)) (local.get $current))))
+        (return)))
+    (local.set $current (i32.load (i32.add (global.get $engineRecord) (local.get $field))))
+    (if (i32.eq (i32.add (i32.load (i32.add (local.get $scratch) (local.get $field))) (local.get $delta)) (local.get $current))
+      (then (i32.store (i32.add (local.get $scratch) (local.get $field)) (local.get $current)))))
+
+  ;; Paint fields: the style bytes no layout function reads. A search of
+  ;; the engine's layout sources (engine-layout, engine-flex,
+  ;; engine-block-grid, engine-intrinsic, engine-multicolumn) finds them
+  ;; only in the animation property table and the animation samples that
+  ;; write them; paint and damage read them. In offset order: the
+  ;; FLAG_HAS_BACKGROUND, FLAG_HAS_BOX_SHADOW and FLAG_HAS_GRADIENT bits of
+  ;; the flags word (the layout sources read other bits of the word, never
+  ;; these bits; only the background color and box-shadow samples write
+  ;; them), background color, opacity, text color, the SVG geometry
+  ;; length, the counts and offsets of the shadow, gradient stop,
+  ;; background layer, text shadow, filter, backdrop filter and SVG
+  ;; geometry pools, outline color, the mask layer offset and count, the
+  ;; border image index, the clip path index and the text-decoration line.
+  ;; A background color change moves only its bit and the background
+  ;; color: the lowering writes no pool block for a background color. A
+  ;; change of a paint pool's blocks moves only its count and offset here,
+  ;; and the paint pool digest (EngineFrameFact flag 16). Border colors are
+  ;; not paint fields: collapsed table layout resolves them. Grid template
+  ;; counts and offsets are not paint fields: grid layout reads them.
+  ;; A text row's paint fields (TEXT_PAINT_FIELDS_SIZE bytes from
+  ;; LAYOUT_NODE_OFFSET_TEXT_DECORATION_COLORS: the decoration details, the
+  ;; SVG paint order, text-decoration-skip-ink and the emphasis mark) are
+  ;; paint fields.
+  ;;
+  ;; Whether a row that differs ($frameRowDiffers) from its predecessor
+  ;; differs only in paint fields (EngineFrameFact flag 8). Every other
+  ;; author byte is compared, the whole tail past the layout scratch
+  ;; included, so an input that $frameRowDiffers does not list is never
+  ;; read as paint-only.
+  (func $frameRowPaintOnly (param $destination i32) (param $source i32) (result i32)
+    (local $from i32)
+    (if (call $frameRowRangeDiffers (local.get $destination) (local.get $source)
+          (i32.const 0) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLAGS))
+      (then (return (i32.const 0))))
+    (if (i32.and
+          (i32.xor
+            (i32.load16_u (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLAGS)))
+            (i32.load16_u (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLAGS))))
+          (i32.xor (i32.or (global.get $ENGINE_LAYOUT_FLAG_HAS_BACKGROUND)
+            (i32.or (global.get $ENGINE_LAYOUT_FLAG_HAS_BOX_SHADOW) (global.get $ENGINE_LAYOUT_FLAG_HAS_GRADIENT)))
+            (i32.const -1)))
+      (then (return (i32.const 0))))
+    (local.set $from (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLAGS) (i32.const 2)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_BG_COLOR) (i32.const 16)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_OPACITY) (i32.const 4)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR) (i32.const 16)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_LENGTH) (i32.const 2)))
+    ;; SHADOW_COUNT up to and with GEOM_OFFSET: the six paint pool counts,
+    ;; then the seven paint pool offsets.
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_SHADOW_COUNT)
+      (i32.sub (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_OFFSET) (i32.const 4)) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SHADOW_COUNT))))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (i32.const 16)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_MASK_LAYERS_OFFSET) (i32.const 4)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_MASK_LAYER_COUNT) (i32.const 1)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_IMAGE_INDEX) (i32.const 2)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_CLIP_PATH_INDEX) (i32.const 2)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_DECORATION) (i32.const 1)))
+    ;; The layout scratch from CHANGED_GEN up to SCROLL_LEFT is not compared.
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHANGED_GEN)
+      (i32.sub (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLL_LEFT) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHANGED_GEN))))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_PAINT_GEN) (i32.const 4)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_DECORATION_COLORS) (global.get $ENGINE_TEXT_PAINT_FIELDS_SIZE)))
+    (if (i32.eq (local.get $from) (i32.const -1)) (then (return (i32.const 0))))
+    (i32.eqz (call $frameRowRangeDiffers (local.get $destination) (local.get $source)
+      (local.get $from) (global.get $ENGINE_LAYOUT_NODE_SIZE))))
+  ;; The bytes from $from up to the paint field at $field (of $length
+  ;; bytes): -1 when they differ (or $from is -1), else the offset past the
+  ;; field.
+  (func $frameRowPaintField (param $destination i32) (param $source i32) (param $from i32)
+    (param $field i32) (param $length i32) (result i32)
+    (if (i32.eq (local.get $from) (i32.const -1)) (then (return (i32.const -1))))
+    (if (call $frameRowRangeDiffers (local.get $destination) (local.get $source) (local.get $from) (local.get $field))
+      (then (return (i32.const -1))))
+    (i32.add (local.get $field) (local.get $length)))
+  (func $frameRowRangeDiffers (param $destination i32) (param $source i32) (param $from i32) (param $to i32) (result i32)
+    (call $bytesDiffer (i32.add (local.get $destination) (local.get $from)) (i32.add (local.get $source) (local.get $from))
+      (i32.sub (local.get $to) (local.get $from))))
+
+  ;; Adds ($sign 1) or removes ($sign -1) the classic auto scrollbars
+  ;; $bars (SCROLLBAR_VERTICAL_APPLIED, SCROLLBAR_HORIZONTAL_APPLIED) on
+  ;; engine row $row, as the engine's $scrollbarApply does: the bar's side
+  ;; of the padding by the thickness, a content-box length the other way,
+  ;; and the APPLIED bits. A bar on a reserved side (the viewport's stable
+  ;; scrollbar-gutter) changes only its bit.
+  (func $frameRowScrollbars (param $row i32) (param $bars i32) (param $sign f32)
+    (local $layout i32) (local $thickness f32) (local $delta f32) (local $padding i32) (local $size i32)
+    (local $axis i32) (local $state i32)
+    (local.set $layout (i32.load8_u (i32.add (local.get $row) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLLBAR_LAYOUT))))
+    (local.set $thickness (select (f32.const 11) (f32.const 15)
+      (i32.eq (i32.and (local.get $layout) (global.get $ENGINE_SCROLLBAR_THICKNESS_MASK))
+        (i32.shl (i32.const 2) (global.get $ENGINE_SCROLLBAR_THICKNESS_SHIFT)))))
+    (local.set $delta (f32.mul (local.get $thickness) (local.get $sign)))
+    (loop $axes
+      (if (i32.and
+            (i32.ne (i32.and (local.get $bars)
+              (select (global.get $ENGINE_SCROLLBAR_VERTICAL_APPLIED) (global.get $ENGINE_SCROLLBAR_HORIZONTAL_APPLIED)
+                (i32.eqz (local.get $axis)))) (i32.const 0))
+            (i32.eqz (i32.and (local.get $layout)
+              (select (global.get $ENGINE_SCROLLBAR_VERTICAL_RESERVED) (global.get $ENGINE_SCROLLBAR_HORIZONTAL_RESERVED)
+                (i32.eqz (local.get $axis))))))
+        (then
+          (if (i32.eqz (local.get $axis))
+            (then
+              (local.set $padding (select (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_LEFT) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_RIGHT)
+                (i32.and (local.get $layout) (global.get $ENGINE_SCROLLBAR_VERTICAL_LEFT))))
+              (local.set $size (global.get $ENGINE_LAYOUT_NODE_OFFSET_WIDTH)))
+            (else
+              (local.set $padding (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_BOTTOM))
+              (local.set $size (global.get $ENGINE_LAYOUT_NODE_OFFSET_HEIGHT))))
+          (f32.store (i32.add (local.get $row) (local.get $padding))
+            (f32.add (f32.load (i32.add (local.get $row) (local.get $padding))) (local.get $delta)))
+          (if (i32.and
+                (i32.eqz (i32.load8_u (i32.add (local.get $row) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BOX_SIZING))))
+                (i32.eq (i32.load8_u (i32.add (local.get $row)
+                  (select (global.get $ENGINE_LAYOUT_NODE_OFFSET_WIDTH_TAG) (global.get $ENGINE_LAYOUT_NODE_OFFSET_HEIGHT_TAG)
+                    (i32.eqz (local.get $axis)))))
+                  (global.get $ENGINE_SIZE_TAG_LENGTH)))
+            (then
+              (f32.store (i32.add (local.get $row) (local.get $size))
+                (f32.max (f32.const 0)
+                  (f32.sub (f32.load (i32.add (local.get $row) (local.get $size))) (local.get $delta))))))))
+      (local.set $axis (i32.add (local.get $axis) (i32.const 1)))
+      (br_if $axes (i32.lt_u (local.get $axis) (i32.const 2))))
+    (local.set $state (i32.load8_u (i32.add (local.get $row) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLLBAR_STATE))))
+    (i32.store8 (i32.add (local.get $row) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLLBAR_STATE))
+      (if (result i32) (f32.gt (local.get $sign) (f32.const 0))
+        (then (i32.or (local.get $state) (local.get $bars)))
+        (else (i32.and (local.get $state) (i32.xor (local.get $bars) (i32.const -1)))))))
+
+  ;; Whether the last engine_record_publish failed on a font: a face
+  ;; without a renderer binding, or a font-family with no face.
+  (func (export "engine_record_font_failed") (result i32)
+    (global.get $fontFailure))
+
+  ;; Publication header (160 bytes): 0 next, 4 row count, 8 bytes used, 12
+  ;; byte capacity, 16 first identity, 24 revision, 32 row offset table, 36
+  ;; rows, 40 identity sidecar, 44 resolution serials, 48 cascade generation
+  ;; (computed.watpart) at publication, 52 reused row count (diagnostic),
+  ;; 56 lowered row index list (u32 each), 60 its count, 156 the scene
+  ;; build's boxes of the rows (SceneBuildBox each; 0 for an authored
+  ;; publication).
+  ;;
+  ;; Incremental lowering: when the most recent live publication was made
+  ;; under the same cascade generation, only inline-style mutations happened
+  ;; since, so every row whose identity and element record are unchanged
+  ;; takes the previous publication's lowered bytes (child span rewritten
+  ;; from this build); the rest are lowered anew.
+  ;;
+  ;; $scrollOwner is the scroll owner of the render surface the build is for
+  ;; (0 for a build without one): the publication records each row's
+  ;; requested scroll offsets from it as the build reads them.
+  (func $engineRecordPublishExport (export "engine_record_publish") (param $root i64) (param $width f64) (param $height f64) (param $scrollOwner i64) (result i32)
+    (local $count i32) (local $index i32) (local $row i32) (local $kind i32)
+    (local $publication i32) (local $table i32) (local $rows i32) (local $ok i32) (local $identities i32)
+    (local $serials i32) (local $previous i32) (local $generation i32) (local $document i32) (local $reused i32)
+    (local $lowered i32) (local $changed i32) (local $cursor i32) (local $match i32) (local $serial i32)
+    (local $previousRun i32) (local $textLength i32)
+    (local $attributeRevision i32) (local $owner i32) (local $scroll i32)
+    (local $predecessors i32) (local $predecessor i32) (local $keyCursor i32) (local $boxes i32)
+    (call $beginOperation)
+    (global.set $fontFailure (i32.const 0))
+    ;; The scene builds of the publication are done: the animated generated
+    ;; content that each of them took ends here ($sceneGeneratedOverride).
+    (call $sceneReleaseOverrides)
+    ;; An owner bound to another document holds states of other nodes.
+    (if (i64.ne (local.get $scrollOwner) (i64.const 0))
+      (then
+        (local.set $owner (call $scrollOwnerRequire (local.get $scrollOwner)))
+        (if (i32.eqz (local.get $owner)) (then (return (i32.const 0))))
+        (if (i32.and (i64.ne (i64.load offset=16 (local.get $owner)) (i64.const 0))
+            (i64.ne (i64.load offset=16 (local.get $owner))
+              (call $handleForIndex (call $scopeDocumentIndex (i32.wrap_i64 (local.get $root))))))
+          (then (call $continuationError) (return (i32.const 0))))))
+    (if (i32.eqz (call $fontRenderSelectDocument
+        (call $handleForIndex (call $scopeDocumentIndex (i32.wrap_i64 (local.get $root))))))
+      (then (return (i32.const 0))))
+    (call $fontResolutionBegin)
+    (local.set $count (global.get $sceneCapturePublishedCount))
+    (if (i32.or (i32.eqz (local.get $count)) (i64.ne (global.get $sceneBuildRoot) (local.get $root)))
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $document (call $scopeNode (call $scopeDocumentIndex (i32.wrap_i64 (local.get $root)))))
+    (local.set $generation (i32.load offset=208 (local.get $document)))
+    ;; Rows are reused only from a publication made under this cascade
+    ;; generation, font table generation and face index generation: a
+    ;; record's lowering reads the cascade (every declaration), the font
+    ;; store (its face) and the catalog's scoped source binding.
+    (local.set $previous (global.get $publicationHead))
+    ;; Authored sources and renderer joins share this registry but have no
+    ;; DOM identity/serial lowering baseline. Skip every such publication.
+    (block $domPredecessor (loop $previousPublication
+      (br_if $domPredecessor (i32.eqz (local.get $previous)))
+      (br_if $domPredecessor (i32.ne (i32.load offset=48 (local.get $previous)) (i32.const -1)))
+      (local.set $previous (i32.load (local.get $previous)))
+      (br $previousPublication)))
+    (if (i32.and (i32.ne (local.get $previous) (i32.const 0))
+          (i32.or (i32.ne (i32.load offset=48 (local.get $previous)) (local.get $generation))
+            (i32.or (i32.ne (i32.load offset=72 (local.get $previous)) (global.get $fontTableGeneration))
+                    (i32.ne (i32.load offset=76 (local.get $previous)) (global.get $fontFaceGeneration)))))
+      (then (local.set $previous (i32.const 0))))
+    (local.set $publication (call $tryAllocate (i32.const 160)))
+    (if (i32.eqz (local.get $publication))
+      (then (call $coreTransportAllocationError (i32.const 160)) (return (i32.const 0))))
+    (local.set $table (call $tryAllocate (i32.mul (i32.add (local.get $count) (i32.const 1)) (i32.const 4))))
+    (local.set $rows (call $tryAllocate (i32.mul (local.get $count) (i32.const 1024))))
+    (local.set $identities (call $tryAllocate (i32.mul (local.get $count) (i32.const 24))))
+    (local.set $serials (call $tryAllocate (i32.mul (local.get $count) (global.get $publicationRevisionSize))))
+    (local.set $lowered (call $tryAllocate (i32.mul (local.get $count) (i32.const 4))))
+    (local.set $changed (call $tryAllocate (i32.mul (local.get $count) (i32.const 4))))
+    (local.set $scroll (call $tryAllocate (i32.mul (local.get $count) (i32.const 16))))
+    (local.set $predecessors (call $tryAllocate (i32.mul (local.get $count) (i32.const 4))))
+    (if (i32.or (i32.or (i32.eqz (local.get $table)) (i32.or (i32.eqz (local.get $serials)) (i32.or (i32.eqz (local.get $lowered)) (i32.eqz (local.get $changed)))))
+        (i32.or (i32.or (i32.eqz (local.get $rows)) (i32.eqz (local.get $identities)))
+          (i32.or (i32.eqz (local.get $scroll)) (i32.eqz (local.get $predecessors)))))
+      (then
+        (call $free (local.get $publication)) (call $free (local.get $table)) (call $free (local.get $rows)) (call $free (local.get $identities))
+        (call $free (local.get $serials)) (call $free (local.get $lowered)) (call $free (local.get $changed)) (call $free (local.get $scroll))
+        (call $free (local.get $predecessors))
+        (call $coreTransportAllocationError (i32.mul (local.get $count) (i32.const 1088)))
+        (return (i32.const 0))))
+    (memory.fill (local.get $predecessors) (i32.const 0) (i32.mul (local.get $count) (i32.const 4)))
+    (memory.fill (local.get $publication) (i32.const 0) (i32.const 160))
+    (call $publicationScrollRecord (local.get $publication) (local.get $owner) (local.get $scroll))
+    (i32.store offset=100 (local.get $publication) (i32.const 1))
+    (i32.store offset=4 (local.get $publication) (local.get $count))
+    (i32.store offset=12 (local.get $publication) (i32.mul (local.get $count) (i32.const 1024)))
+    (i64.store offset=16 (local.get $publication) (global.get $sceneCaptureFirstIdentity))
+    (i64.store offset=24 (local.get $publication) (global.get $sceneCaptureRevision))
+    (if (local.get $previous) (then
+      (i64.store offset=80 (local.get $publication) (i64.load offset=24 (local.get $previous)))))
+    (i32.store offset=32 (local.get $publication) (local.get $table))
+    (i32.store offset=36 (local.get $publication) (local.get $rows))
+    (i32.store offset=40 (local.get $publication) (local.get $identities))
+    (i32.store offset=44 (local.get $publication) (local.get $serials))
+    (i32.store offset=48 (local.get $publication) (local.get $generation))
+    (i32.store offset=72 (local.get $publication) (global.get $fontTableGeneration))
+    (i32.store offset=76 (local.get $publication) (global.get $fontFaceGeneration))
+    (i32.store offset=56 (local.get $publication) (local.get $lowered))
+    (i32.store offset=64 (local.get $publication) (local.get $changed))
+    (i32.store offset=124 (local.get $publication) (local.get $predecessors))
+    (if (i32.eqz (call $publicationChildRecord (local.get $publication) (local.get $count)))
+      (then (call $publicationFree (local.get $publication)) (return (i32.const 0))))
+    ;; The scene build's boxes of the rows: the frame publication resolves
+    ;; and requests their images from them (engine_record_frame_publish,
+    ;; engine_record_image_requests), whatever scene build ran since.
+    (local.set $boxes (call $tryAllocate (i32.mul (local.get $count) (global.get $SceneBuildBox_SIZE))))
+    (if (i32.eqz (local.get $boxes))
+      (then (call $publicationFree (local.get $publication))
+        (call $coreTransportAllocationError (i32.mul (local.get $count) (global.get $SceneBuildBox_SIZE)))
+        (return (i32.const 0))))
+    (memory.copy (local.get $boxes) (global.get $sceneOutput) (i32.mul (local.get $count) (global.get $SceneBuildBox_SIZE)))
+    (i32.store offset=156 (local.get $publication) (local.get $boxes))
+    (if (i32.eqz (call $publicationTextCapture (local.get $publication)))
+      (then (call $publicationFree (local.get $publication)) (return (i32.const 0))))
+    (block $done (loop $lower
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (memory.copy (call $publicationIdentity (local.get $publication) (local.get $index)) (local.get $row) (i32.const 24))
+      (local.set $kind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))))
+      ;; A detached text root has no record: an empty row.
+      (if (i32.and (i32.eq (local.get $kind) (i32.const 2))
+        (i64.eqz (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_context)))))
+        (then
+          (i32.store (i32.add (local.get $table) (i32.mul (local.get $index) (i32.const 4))) (i32.load offset=8 (local.get $publication)))
+          (i64.store (call $publicationRevisionSlot (local.get $publication) (local.get $index)) (i64.const 0))
+          (call $publicationNoteLowered (local.get $publication) (local.get $index))
+          (call $publicationNoteChanged (local.get $publication) (local.get $index))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $lower)))
+      ;; Each row is its own transient generation, as one capture was.
+      (call $rotateTransient)
+      ;; Reuse requires matching identity and the same lowering
+      ;; ($publicationRowLowersAs: serial, SVG attribute revision, no paint
+      ;; server, text bytes) under this cascade. A text row whose bytes the
+      ;; serial alone let through would be reused with the previous build's
+      ;; span, absent from the change set, and paint the old string with no
+      ;; damage.
+      (local.set $serial (select (i32.const 0) (call $publicationRowSerial (local.get $row)) (i32.eq (local.get $kind) (i32.const 13))))
+      (local.set $attributeRevision (global.get $publicationAttributeRevision))
+      (local.set $match (i32.const 0))
+      (local.set $predecessor (i32.const 0))
+      (if (local.get $previous) (then
+        (local.set $match (call $publicationFindRow (local.get $previous) (local.get $cursor) (local.get $row)))
+        (if (local.get $match) (then
+          (local.set $cursor (local.get $match))
+          (if (i32.eqz (call $publicationRowLowersAs (local.get $previous) (local.get $match) (local.get $row)
+                (local.get $serial) (local.get $attributeRevision)))
+            (then (local.set $match (i32.const 0))))))
+        ;; The row's predecessor for frame damage: the previous row of the
+        ;; same box whatever its place in the tree (publication @124).
+        (local.set $predecessor (call $publicationFindKey (local.get $previous) (local.get $keyCursor) (local.get $row)))
+        (if (local.get $predecessor) (then (local.set $keyCursor (local.get $predecessor))))))
+      (i32.store (i32.add (local.get $predecessors) (i32.mul (local.get $index) (i32.const 4))) (local.get $predecessor))
+      (if (local.get $match)
+        (then
+          (call $publicationStageCopy (local.get $previous) (i32.sub (local.get $match) (i32.const 1)))
+          ;; A row that moved keeps its bytes but is a change at this
+          ;; index: the engine's per-index state (layout cache, text
+          ;; runs) belongs to whatever sat here last frame.
+          (if (i32.ne (i32.sub (local.get $match) (i32.const 1)) (local.get $index))
+            (then (call $publicationNoteChanged (local.get $publication) (local.get $index))))
+          (local.set $reused (i32.add (local.get $reused) (i32.const 1)))
+          (local.set $ok (i32.const 1)))
+        (else
+          (call $publicationNoteLowered (local.get $publication) (local.get $index))
+          (call $publicationNoteChanged (local.get $publication) (local.get $index))
+          (if (i32.eq (local.get $kind) (i32.const 13))
+            (then (local.set $ok (call $engineRecordViewportWrite
+              (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle))) (local.get $width) (local.get $height))))
+            (else (local.set $ok (call $coreTransportPublishSceneBox (local.get $row)))))))
+      (if (global.get $errorKind) (then (local.set $ok (i32.const 0))))
+      ;; The engine's child span is a layout-buffer address and a count; the
+      ;; build's contiguous child indices give both, so the host writes nothing.
+      (if (local.get $ok) (then (call $publicationWriteChildren (local.get $row))))
+      (if (i32.and (local.get $ok) (i32.eqz (local.get $match))) (then
+        (local.set $ok (call $svgPathCaptureRow (local.get $index) (local.get $row)))))
+      (if (i32.and (local.get $ok) (i32.eqz (local.get $match))) (then
+        (local.set $ok (call $svgPaintCaptureRow (local.get $row)))))
+      (if (local.get $ok) (then (local.set $ok (call $publicationAppend (local.get $publication) (local.get $index)))))
+      (if (i32.eqz (local.get $ok))
+        (then
+          (call $publicationFree (local.get $publication))
+          (call $coreTransportRowErrorDetail (local.get $index))
+          (return (i32.const 0))))
+      (i32.store (call $publicationRevisionSlot (local.get $publication) (local.get $index)) (local.get $serial))
+      (i32.store offset=4 (call $publicationRevisionSlot (local.get $publication) (local.get $index)) (local.get $attributeRevision))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $lower)))
+    (i32.store offset=52 (local.get $publication) (local.get $reused))
+    (i32.store (i32.add (local.get $table) (i32.mul (local.get $count) (i32.const 4))) (i32.load offset=8 (local.get $publication)))
+    (i32.store (local.get $publication) (global.get $publicationHead))
+    (global.set $publicationHead (local.get $publication))
+    (call $computedRestyleBegin (i64.load offset=24 (local.get $publication)))
+    (if (i32.eqz (call $publicationAfterChangeCapture (local.get $publication)))
+      (then
+        (global.set $publicationHead (i32.load (local.get $publication)))
+        (call $publicationFree (local.get $publication))
+        (return (i32.const 0))))
+    (global.set $fontResolutionFace (i32.const 0))
+    (local.get $publication))
+
+  ;; ---- Rows by element, for restyles of the last scene build ----------
+  ;; The rows of the last scene build grouped by the element each row's
+  ;; lowering reads ($publicationRowElement), and those elements in a tree
+  ;; whose parent of an element is its nearest flat-tree ancestor with
+  ;; rows. Built at the first restyle of a build ($restyleIndexRevision, its
+  ;; publication's revision) in one pass over the rows and one over the node
+  ;; slots; a restyle leaves rows and elements as they are. Per node index
+  ;; below $restyleIndexNodes, 16 bytes: first row + 1 (0: no row), first
+  ;; child and next sibling (node indices, 0: none), the restyle stamp of
+  ;; its last read. Per row, the element's next row + 1.
+  (global $restyleIndexRevision (mut i64) (i64.const 0))
+  (global $restyleIndexNodes (mut i32) (i32.const 0))
+  (global $restyleIndexElements (mut i32) (i32.const 0))
+  (global $restyleIndexRows (mut i32) (i32.const 0))
+  (global $restyleIndexStamp (mut i32) (i32.const 0))
+  ;; The elements a restyle still has to read (node indices).
+  (global $restyleWork (mut i32) (i32.const 0))
+  (global $restyleWorkCapacity (mut i32) (i32.const 0))
+  ;; Rows restyles read, a work counter (computed_restyle_counts kind 2),
+  ;; and whether the last row read moved its element's own serial.
+  (global $publicationRestyleRowsVisited (mut i32) (i32.const 0))
+  (global $publicationRestyleMoved (mut i32) (i32.const 0))
+
+  ;; 1 when the index describes the build of revision $revision, else 0
+  ;; with the error set.
+  (func $restyleIndexEnsure (param $revision i64) (param $count i32) (result i32)
+    (local $nodes i32) (local $elements i32) (local $rows i32) (local $index i32)
+    (local $element i32) (local $entry i32) (local $parent i32)
+    (if (i32.and (i64.eq (global.get $restyleIndexRevision) (local.get $revision))
+          (i32.ne (global.get $restyleIndexElements) (i32.const 0)))
+      (then (return (i32.const 1))))
+    (call $free (global.get $restyleIndexElements))
+    (call $free (global.get $restyleIndexRows))
+    (global.set $restyleIndexElements (i32.const 0))
+    (global.set $restyleIndexRows (i32.const 0))
+    (local.set $nodes (global.get $nextNodeIndex))
+    (local.set $elements (call $tryAllocate (i32.shl (local.get $nodes) (i32.const 4))))
+    (local.set $rows (call $tryAllocate (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 2))))
+    (if (i32.or (i32.eqz (local.get $elements)) (i32.eqz (local.get $rows)))
+      (then
+        (call $free (local.get $elements)) (call $free (local.get $rows))
+        (call $coreTransportAllocationError (i32.shl (local.get $nodes) (i32.const 4)))
+        (return (i32.const 0))))
+    (memory.fill (local.get $elements) (i32.const 0) (i32.shl (local.get $nodes) (i32.const 4)))
+    ;; From the last row, so each element's rows are listed in row order.
+    (local.set $index (local.get $count))
+    (block $grouped (loop $group
+      (br_if $grouped (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $element (i32.wrap_i64 (call $publicationRowElement
+        (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))))
+      (if (i32.and (i32.ne (local.get $element) (i32.const 0)) (i32.lt_u (local.get $element) (local.get $nodes)))
+        (then
+          (local.set $entry (i32.add (local.get $elements) (i32.shl (local.get $element) (i32.const 4))))
+          (i32.store (i32.add (local.get $rows) (i32.shl (local.get $index) (i32.const 2))) (i32.load (local.get $entry)))
+          (i32.store (local.get $entry) (i32.add (local.get $index) (i32.const 1)))))
+      (br $group)))
+    (local.set $element (i32.const 1))
+    (block $linked (loop $link
+      (br_if $linked (i32.ge_u (local.get $element) (local.get $nodes)))
+      (local.set $entry (i32.add (local.get $elements) (i32.shl (local.get $element) (i32.const 4))))
+      (if (i32.load (local.get $entry))
+        (then
+          (local.set $parent (call $slotFlatTreeParentIndex (local.get $element)))
+          (block $found (loop $ancestors
+            (br_if $found (i32.eqz (local.get $parent)))
+            (br_if $found (i32.ne (i32.load (i32.add (local.get $elements) (i32.shl (local.get $parent) (i32.const 4)))) (i32.const 0)))
+            (local.set $parent (call $slotFlatTreeParentIndex (local.get $parent)))
+            (br $ancestors)))
+          (if (local.get $parent)
+            (then
+              (i32.store offset=8 (local.get $entry)
+                (i32.load offset=4 (i32.add (local.get $elements) (i32.shl (local.get $parent) (i32.const 4)))))
+              (i32.store offset=4 (i32.add (local.get $elements) (i32.shl (local.get $parent) (i32.const 4)))
+                (local.get $element))))))
+      (local.set $element (i32.add (local.get $element) (i32.const 1)))
+      (br $link)))
+    (global.set $restyleIndexNodes (local.get $nodes))
+    (global.set $restyleIndexElements (local.get $elements))
+    (global.set $restyleIndexRows (local.get $rows))
+    (global.set $restyleIndexRevision (local.get $revision))
+    (i32.const 1))
+
+  ;; Appends node index $element to the restyle's elements to read, $used
+  ;; long. The new length, or -1 with the error set.
+  (func $restyleWorkPush (param $used i32) (param $element i32) (result i32)
+    (local $capacity i32) (local $grown i32)
+    (if (i32.ge_u (local.get $used) (global.get $restyleWorkCapacity))
+      (then
+        (local.set $capacity (select (i32.shl (global.get $restyleWorkCapacity) (i32.const 1)) (i32.const 256)
+          (global.get $restyleWorkCapacity)))
+        (local.set $grown (call $tryAllocate (i32.shl (local.get $capacity) (i32.const 2))))
+        (if (i32.eqz (local.get $grown))
+          (then (call $coreTransportAllocationError (i32.shl (local.get $capacity) (i32.const 2))) (return (i32.const -1))))
+        (memory.copy (local.get $grown) (global.get $restyleWork) (i32.shl (local.get $used) (i32.const 2)))
+        (call $free (global.get $restyleWork))
+        (global.set $restyleWork (local.get $grown))
+        (global.set $restyleWorkCapacity (local.get $capacity))))
+    (i32.store (i32.add (global.get $restyleWork) (i32.shl (local.get $used) (i32.const 2))) (local.get $element))
+    (i32.add (local.get $used) (i32.const 1)))
+
+  ;; Reads row $index of the last build as the publication lowers it: its
+  ;; element resolves (an element box's generated content too), and when
+  ;; its serial moved, (row index, serial) becomes entry $restyledCount of
+  ;; $restyled. Sets $publicationRestyleMoved when the serial of a row that
+  ;; lowers the element's own record moved. The entry count, or -1 with the
+  ;; error set.
+  (func $publicationRestyleRow (param $publication i32) (param $index i32) (param $restyled i32) (param $restyledCount i32)
+    (result i32)
+    (local $row i32) (local $kind i32) (local $serial i32) (local $entry i32)
+    (local.set $row (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+    (local.set $kind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))))
+    ;; The viewport row reads only the viewport size, and a detached text
+    ;; root has an empty row: the publication never reuses either, and
+    ;; neither has an element to restyle.
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 13))
+          (i32.and (i32.eq (local.get $kind) (i32.const 2))
+            (i64.eqz (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_context))))))
+      (then (return (local.get $restyledCount))))
+    (global.set $publicationRestyleRowsVisited (i32.add (global.get $publicationRestyleRowsVisited) (i32.const 1)))
+    (local.set $serial (call $publicationRowSerial (local.get $row)))
+    (if (i32.eqz (global.get $errorKind))
+      (then (if (i32.eq (local.get $kind) (i32.const 1)) (then (call $publicationRestyleGenerated (local.get $row))))))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (if (i32.eq (local.get $serial) (i32.load (call $publicationRevisionSlot (local.get $publication) (local.get $index))))
+      (then (return (local.get $restyledCount))))
+    (if (i32.eqz (call $scenePseudoKind (local.get $kind)))
+      (then (global.set $publicationRestyleMoved (i32.const 1))))
+    (local.set $entry (i32.add (local.get $restyled) (i32.shl (local.get $restyledCount) (i32.const 3))))
+    (i32.store (local.get $entry) (local.get $index))
+    (i32.store offset=4 (local.get $entry) (local.get $serial))
+    (i32.add (local.get $restyledCount) (i32.const 1)))
+
+  ;; The rows a restyle reads, into $restyled in row order: the count of
+  ;; rows whose serial moved, or -1 with the error set. A listed element's
+  ;; record may have moved; an element that is not listed is stale only
+  ;; when its flat-tree parent's serial moved (computed.watpart
+  ;; $computedIsCurrent), so the restyle reads the rows of each listed
+  ;; element, and those of an element's children in the index when a row
+  ;; of its own record moved; an element with no row in between resolves
+  ;; with its first descendant that has one. While a record of $document
+  ;; waits on a font family answer (document offset 140, computed.watpart
+  ;; $computedSetPending) or a listed element is newer than the index,
+  ;; every row is read.
+  (func $publicationRestyleRead (param $publication i32) (param $document i32) (param $restyled i32) (param $count i32) (result i32)
+    (local $used i32) (local $cursor i32) (local $element i32) (local $entry i32) (local $next i32)
+    (local $restyledCount i32) (local $stamp i32) (local $child i32) (local $all i32)
+    (local.set $all (i32.ne (i32.load offset=140 (local.get $document)) (i32.const 0)))
+    (if (i32.eqz (local.get $all))
+      (then
+        (if (i32.eqz (call $restyleIndexEnsure (i64.load offset=24 (local.get $publication)) (local.get $count)))
+          (then (return (i32.const -1))))
+        (block $seeded (loop $seed
+          (br_if $seeded (i32.ge_u (local.get $cursor) (global.get $computedRestyleCount)))
+          (local.set $element (i32.load (i32.add (global.get $computedRestyleList) (i32.shl (local.get $cursor) (i32.const 2)))))
+          (if (i32.ge_u (local.get $element) (global.get $restyleIndexNodes))
+            (then (local.set $all (i32.const 1)) (br $seeded)))
+          (local.set $used (call $restyleWorkPush (local.get $used) (local.get $element)))
+          (if (i32.lt_s (local.get $used) (i32.const 0)) (then (return (i32.const -1))))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+          (br $seed)))))
+    (if (local.get $all)
+      (then
+        (local.set $cursor (i32.const 0))
+        (block $scanned (loop $scan
+          (br_if $scanned (i32.ge_u (local.get $cursor) (local.get $count)))
+          (local.set $restyledCount (call $publicationRestyleRow (local.get $publication) (local.get $cursor)
+            (local.get $restyled) (local.get $restyledCount)))
+          (if (i32.lt_s (local.get $restyledCount) (i32.const 0)) (then (return (i32.const -1))))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+          (br $scan)))
+        (return (local.get $restyledCount))))
+    (global.set $restyleIndexStamp (i32.add (global.get $restyleIndexStamp) (i32.const 1)))
+    (local.set $stamp (global.get $restyleIndexStamp))
+    (block $read (loop $work
+      (br_if $read (i32.eqz (local.get $used)))
+      (local.set $used (i32.sub (local.get $used) (i32.const 1)))
+      (local.set $element (i32.load (i32.add (global.get $restyleWork) (i32.shl (local.get $used) (i32.const 2)))))
+      (br_if $work (i32.eqz (local.get $element)))
+      (local.set $entry (i32.add (global.get $restyleIndexElements) (i32.shl (local.get $element) (i32.const 4))))
+      (br_if $work (i32.eq (i32.load offset=12 (local.get $entry)) (local.get $stamp)))
+      (i32.store offset=12 (local.get $entry) (local.get $stamp))
+      (global.set $publicationRestyleMoved (i32.const 0))
+      (local.set $next (i32.load (local.get $entry)))
+      (block $rowsRead (loop $rows
+        (br_if $rowsRead (i32.eqz (local.get $next)))
+        (local.set $next (i32.sub (local.get $next) (i32.const 1)))
+        (local.set $restyledCount (call $publicationRestyleRow (local.get $publication) (local.get $next)
+          (local.get $restyled) (local.get $restyledCount)))
+        (if (i32.lt_s (local.get $restyledCount) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $next (i32.load (i32.add (global.get $restyleIndexRows) (i32.shl (local.get $next) (i32.const 2)))))
+        (br $rows)))
+      (if (global.get $publicationRestyleMoved)
+        (then
+          (local.set $child (i32.load offset=4 (local.get $entry)))
+          (block $pushed (loop $children
+            (br_if $pushed (i32.eqz (local.get $child)))
+            (local.set $used (call $restyleWorkPush (local.get $used) (local.get $child)))
+            (if (i32.lt_s (local.get $used) (i32.const 0)) (then (return (i32.const -1))))
+            (local.set $child (i32.load offset=8 (i32.add (global.get $restyleIndexElements) (i32.shl (local.get $child) (i32.const 4)))))
+            (br $children)))))
+      (br $work)))
+    (call $publicationRestyleSort (local.get $restyled) (local.get $restyledCount))
+    (local.get $restyledCount))
+
+  ;; Sorts $count 8-byte (row index, serial) entries by row index (Shell
+  ;; sort, gaps 3h + 1).
+  (func $publicationRestyleSort (param $entries i32) (param $count i32)
+    (local $gap i32) (local $index i32) (local $probe i32) (local $key i64) (local $other i64)
+    (local.set $gap (i32.const 1))
+    (block $sized (loop $size
+      (br_if $sized (i32.ge_u (i32.add (i32.mul (local.get $gap) (i32.const 3)) (i32.const 1)) (local.get $count)))
+      (local.set $gap (i32.add (i32.mul (local.get $gap) (i32.const 3)) (i32.const 1)))
+      (br $size)))
+    (block $sorted (loop $gaps
+      (br_if $sorted (i32.eqz (local.get $gap)))
+      (local.set $index (local.get $gap))
+      (block $passed (loop $pass
+        (br_if $passed (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $key (i64.load (i32.add (local.get $entries) (i32.shl (local.get $index) (i32.const 3)))))
+        (local.set $probe (local.get $index))
+        (block $placed (loop $shift
+          (br_if $placed (i32.lt_u (local.get $probe) (local.get $gap)))
+          (local.set $other (i64.load (i32.add (local.get $entries)
+            (i32.shl (i32.sub (local.get $probe) (local.get $gap)) (i32.const 3)))))
+          (br_if $placed (i32.le_u (i32.wrap_i64 (local.get $other)) (i32.wrap_i64 (local.get $key))))
+          (i64.store (i32.add (local.get $entries) (i32.shl (local.get $probe) (i32.const 3))) (local.get $other))
+          (local.set $probe (i32.sub (local.get $probe) (local.get $gap)))
+          (br $shift)))
+        (i64.store (i32.add (local.get $entries) (i32.shl (local.get $probe) (i32.const 3))) (local.get $key))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $pass)))
+      (local.set $gap (i32.div_u (local.get $gap) (i32.const 3)))
+      (br $gaps))))
+
+  ;; ---- Restyle of a retained publication (frames.watpart mode 4) -----
+  ;; A frame whose mutations since the publication only restyled elements
+  ;; restyles the publication in place instead of building the scene: the
+  ;; build's rows ($sceneOutput) still describe the box tree while no
+  ;; record changed its scene structure (computed.watpart
+  ;; $computedStructuralChanges). Every listed element (the restyle list)
+  ;; resolves, and so does every row of a listed element and of each
+  ;; flat-tree descendant whose parent's serial moved ($publicationRestyleRead):
+  ;; each element box among them whose pseudo-element verdict an
+  ;; invalidation dropped resolves its ::before and ::after as the build
+  ;; does, so a pseudo-element that starts or stops generating content
+  ;; counts as a structural change. Each row whose resolution serial moved
+  ;; is lowered again from its build row and written over its bytes, or
+  ;; the row storage is written again when a row's length changed. The
+  ;; publication keeps its handle, revision, identities and text; its
+  ;; lowered and changed lists become the restyled rows, and later
+  ;; publications and restyles take it as their predecessor.
+  ;;
+  ;; Result: 0 restyled. A refusal leaves the publication as it was: 1 it
+  ;; is not the last scene build's publication, 2 the restyle list
+  ;; describes another publication, 3 the cascade, font table or face
+  ;; index generation moved, 4 the list overflowed, 5 a row of the root or
+  ;; of a flat-tree child of the root moved (the root's writing context and
+  ;; the canvas background come from them), 6 a listed element is display:
+  ;; contents and has generated boxes, which hang on no element box to be
+  ;; found by ($publicationContentsGenerated), 7 a record changed its scene
+  ;; structure. -1 with the actual ABI error.
+  (global $ENGINE_RESTYLE_DONE i32 (i32.const 0))
+  (global $ENGINE_RESTYLE_REFUSED_BUILD i32 (i32.const 1))
+  (global $ENGINE_RESTYLE_REFUSED_LIST i32 (i32.const 2))
+  (global $ENGINE_RESTYLE_REFUSED_GENERATION i32 (i32.const 3))
+  (global $ENGINE_RESTYLE_REFUSED_OVERFLOW i32 (i32.const 4))
+  (global $ENGINE_RESTYLE_REFUSED_ROOT i32 (i32.const 5))
+  (global $ENGINE_RESTYLE_REFUSED_CONTENTS i32 (i32.const 6))
+  (global $ENGINE_RESTYLE_REFUSED_STRUCTURE i32 (i32.const 7))
+  ;; The refusals of frame_restyle_retained before the restyle: a mutation
+  ;; since the last frame other than a state change that only restyles,
+  ;; or another viewport size or scale than the retained scene's.
+  (global $ENGINE_RESTYLE_REFUSED_MUTATION i32 (i32.const 8))
+  (global $ENGINE_RESTYLE_REFUSED_VIEWPORT i32 (i32.const 9))
+
+  ;; Frame mode 4: restyles the retained publication $handle in place when
+  ;; nothing but a restyle-only state changed ($notRestyleOnly 0) and the
+  ;; frame's viewport ($width, $height, $scale) is the retained scene's
+  ;; ($sceneWidth, $sceneHeight, $sceneScale). Returns ENGINE_RESTYLE_DONE
+  ;; or the ENGINE_RESTYLE_REFUSED_* reason.
+  (func $frameRestyleRetained (export "frame_restyle_retained") (param $handle i32) (param $root i64) (param $notRestyleOnly i32)
+    (param $sceneWidth f64) (param $sceneHeight f64) (param $sceneScale f64)
+    (param $width f64) (param $height f64) (param $scale f64) (result i32)
+    (if (local.get $notRestyleOnly) (then (return (global.get $ENGINE_RESTYLE_REFUSED_MUTATION))))
+    (if (i32.or (i32.or (f64.ne (local.get $sceneWidth) (local.get $width)) (f64.ne (local.get $sceneHeight) (local.get $height)))
+        (f64.ne (local.get $sceneScale) (local.get $scale)))
+      (then (return (global.get $ENGINE_RESTYLE_REFUSED_VIEWPORT))))
+    (call $engineRecordRestyle (local.get $handle) (local.get $root)))
+
+  (func $engineRecordRestyle (export "engine_record_restyle") (param $handle i32) (param $root i64) (result i32)
+    (local $publication i32) (local $count i32) (local $rootIndex i32) (local $document i32)
+    (local $cursor i32) (local $index i32) (local $node i32) (local $row i32) (local $kind i32)
+    (local $serial i32) (local $serials i32) (local $restyled i32) (local $restyledCount i32)
+    (local $staged i32) (local $stagedUsed i32) (local $stagedCapacity i32) (local $stagedStarts i32)
+    (local $length i32) (local $grown i32) (local $table i32) (local $rows i32) (local $total i32)
+    (local $output i32) (local $previousEnd i32) (local $start i32) (local $end i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $handle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const -1))))
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const -1))))
+    (local.set $count (i32.load offset=4 (local.get $publication)))
+    (if (i32.or (i32.or (i32.eqz (local.get $count)) (i32.ne (global.get $sceneCapturePublishedCount) (local.get $count)))
+          (i32.or (i64.ne (global.get $sceneBuildRoot) (local.get $root))
+            (i64.ne (global.get $sceneCaptureRevision) (i64.load offset=24 (local.get $publication)))))
+      (then (return (i32.const 1))))
+    (if (i64.ne (global.get $computedRestyleRevision) (i64.load offset=24 (local.get $publication)))
+      (then (return (i32.const 2))))
+    ;; Instances inherit through use edges, outside the DOM restyle walk,
+    ;; and so do a first line's variants, through their variant parents
+    ;; (scene-build.watpart $sceneFirstLines). A new scene build resolves
+    ;; those edges before publishing any changes.
+    (if (i32.or (global.get $sceneSvgInstanceCount) (global.get $sceneFirstLineCount)) (then (return (i32.const 7))))
+    (local.set $rootIndex (i32.wrap_i64 (local.get $root)))
+    (local.set $document (call $scopeNode (call $scopeDocumentIndex (local.get $rootIndex))))
+    (if (i32.or (i32.ne (i32.load offset=48 (local.get $publication)) (i32.load offset=208 (local.get $document)))
+          (i32.or (i32.ne (i32.load offset=72 (local.get $publication)) (global.get $fontTableGeneration))
+            (i32.ne (i32.load offset=76 (local.get $publication)) (global.get $fontFaceGeneration))))
+      (then (return (i32.const 3))))
+    (if (global.get $computedRestyleOverflow) (then (return (i32.const 4))))
+    (if (i32.eqz (call $fontRenderSelectDocument
+        (call $handleForIndex (call $scopeDocumentIndex (local.get $rootIndex)))))
+      (then (return (i32.const -1))))
+    (call $fontResolutionBegin)
+    ;; The listed elements resolve first: an element without a box (inside
+    ;; display: none) has no row to resolve it by, and its display may be
+    ;; what changed.
+    (block $listed (loop $list
+      (br_if $listed (i32.ge_u (local.get $cursor) (global.get $computedRestyleCount)))
+      (local.set $index (i32.load (i32.add (global.get $computedRestyleList) (i32.shl (local.get $cursor) (i32.const 2)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (local.set $node (call $publicationRestyleListedElement (local.get $index)))
+      (br_if $list (i32.eqz (local.get $node)))
+      (local.set $kind (call $sceneDisplay (local.get $node)))
+      (if (global.get $errorKind) (then (return (i32.const -1))))
+      (if (i32.eq (local.get $kind) (i32.const 8))
+        (then
+          (if (call $publicationContentsGenerated (local.get $publication) (local.get $index) (local.get $node))
+            (then (return (i32.const 6))))))
+      (br $list)))
+    ;; The rows whose serial moved are listed with their new serial (8
+    ;; bytes each: row index, serial), in row order.
+    (local.set $restyled (call $tryAllocate (i32.shl (local.get $count) (i32.const 3))))
+    (if (i32.eqz (local.get $restyled))
+      (then (call $coreTransportAllocationError (i32.shl (local.get $count) (i32.const 3))) (return (i32.const -1))))
+    (local.set $restyledCount (call $publicationRestyleRead (local.get $publication) (local.get $document) (local.get $restyled) (local.get $count)))
+    (if (i32.lt_s (local.get $restyledCount) (i32.const 0)) (then (call $free (local.get $restyled)) (return (i32.const -1))))
+    (if (i32.ne (global.get $computedStructuralChanges) (global.get $computedStructuralBaseline))
+      (then (call $free (local.get $restyled)) (return (i32.const 7))))
+    (local.set $cursor (i32.const 0))
+    (block $rootRead (loop $rootRows
+      (br_if $rootRead (i32.ge_u (local.get $cursor) (local.get $restyledCount)))
+      (local.set $row (i32.add (global.get $sceneOutput)
+        (i32.mul (i32.load (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))) (global.get $SceneBuildBox_SIZE))))
+      (local.set $index (i32.wrap_i64 (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle)))))
+      (if (i32.or (i32.eq (local.get $index) (local.get $rootIndex))
+            (i32.eq (call $slotFlatTreeParentIndex (local.get $index)) (local.get $rootIndex)))
+        (then (call $free (local.get $restyled)) (return (i32.const 5))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $rootRows)))
+    ;; Each restyled row is lowered again into a staging block (bytes in
+    ;; row order, and each row's start), before the publication changes.
+    (local.set $stagedStarts (call $tryAllocate (i32.shl (i32.add (local.get $restyledCount) (i32.const 1)) (i32.const 2))))
+    (local.set $stagedCapacity (i32.const 4096))
+    (local.set $staged (call $tryAllocate (local.get $stagedCapacity)))
+    (if (i32.or (i32.eqz (local.get $stagedStarts)) (i32.eqz (local.get $staged)))
+      (then
+        (call $free (local.get $restyled)) (call $free (local.get $stagedStarts)) (call $free (local.get $staged))
+        (call $coreTransportAllocationError (local.get $stagedCapacity)) (return (i32.const -1))))
+    (local.set $cursor (i32.const 0))
+    (block $lowered (loop $lower
+      (br_if $lowered (i32.ge_u (local.get $cursor) (local.get $restyledCount)))
+      (local.set $index (i32.load (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))))
+      (local.set $row (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (call $rotateTransient)
+      (local.set $length (call $coreTransportPublishSceneBox (local.get $row)))
+      (if (global.get $errorKind) (then (local.set $length (i32.const 0))))
+      (if (local.get $length) (then (call $publicationWriteChildren (local.get $row))))
+      (if (local.get $length) (then
+        (local.set $length (call $svgPathCaptureRow (local.get $index) (local.get $row)))))
+      (if (local.get $length) (then
+        (local.set $length (call $svgPaintCaptureRow (local.get $row)))))
+      (if (i32.eqz (local.get $length))
+        (then
+          (if (i32.eqz (global.get $errorKind)) (then (call $resourceError)))
+          (call $coreTransportRowErrorDetail (local.get $index))
+          (call $free (local.get $restyled)) (call $free (local.get $stagedStarts)) (call $free (local.get $staged))
+          (return (i32.const -1))))
+      (local.set $length (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord)))
+      (if (i32.gt_u (i32.add (local.get $stagedUsed) (local.get $length)) (local.get $stagedCapacity))
+        (then
+          (local.set $stagedCapacity (i32.shl (local.get $stagedCapacity) (i32.const 1)))
+          (if (i32.lt_u (local.get $stagedCapacity) (i32.add (local.get $stagedUsed) (local.get $length)))
+            (then (local.set $stagedCapacity (i32.add (local.get $stagedUsed) (local.get $length)))))
+          (local.set $grown (call $tryAllocate (local.get $stagedCapacity)))
+          (if (i32.eqz (local.get $grown))
+            (then
+              (call $free (local.get $restyled)) (call $free (local.get $stagedStarts)) (call $free (local.get $staged))
+              (call $coreTransportAllocationError (local.get $stagedCapacity)) (return (i32.const -1))))
+          (memory.copy (local.get $grown) (local.get $staged) (local.get $stagedUsed))
+          (call $free (local.get $staged))
+          (local.set $staged (local.get $grown))))
+      (memory.copy (i32.add (local.get $staged) (local.get $stagedUsed)) (global.get $engineRecord) (local.get $length))
+      (i32.store (i32.add (local.get $stagedStarts) (i32.shl (local.get $cursor) (i32.const 2))) (local.get $stagedUsed))
+      (local.set $stagedUsed (i32.add (local.get $stagedUsed) (local.get $length)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $lower)))
+    (i32.store (i32.add (local.get $stagedStarts) (i32.shl (local.get $restyledCount) (i32.const 2))) (local.get $stagedUsed))
+    ;; When every restyled row was lowered again to its former length, each
+    ;; is written over its own bytes and the row storage stays.
+    (local.set $table (i32.load offset=32 (local.get $publication)))
+    (local.set $rows (i32.load offset=36 (local.get $publication)))
+    (local.set $cursor (i32.const 0))
+    (block $resized (loop $compare
+      (if (i32.ge_u (local.get $cursor) (local.get $restyledCount))
+        (then
+          (local.set $cursor (i32.const 0))
+          (block $written (loop $write
+            (br_if $written (i32.ge_u (local.get $cursor) (local.get $restyledCount)))
+            (local.set $index (i32.load (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))))
+            (local.set $start (i32.load (i32.add (local.get $stagedStarts) (i32.shl (local.get $cursor) (i32.const 2)))))
+            (memory.copy
+              (i32.add (local.get $rows) (i32.load (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 2)))))
+              (i32.add (local.get $staged) (local.get $start))
+              (i32.sub (i32.load (i32.add (local.get $stagedStarts) (i32.shl (i32.add (local.get $cursor) (i32.const 1)) (i32.const 2))))
+                (local.get $start)))
+            (i32.store (call $publicationRevisionSlot (local.get $publication) (local.get $index))
+              (i32.load offset=4 (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))))
+            (call $publicationRestyleNote (local.get $publication) (local.get $cursor) (local.get $index))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+            (br $write)))
+          (i32.store offset=60 (local.get $publication) (local.get $restyledCount))
+          (i32.store offset=68 (local.get $publication) (local.get $restyledCount))
+          (i32.store offset=52 (local.get $publication) (i32.sub (local.get $count) (local.get $restyledCount)))
+          (call $free (local.get $restyled)) (call $free (local.get $stagedStarts)) (call $free (local.get $staged))
+          (call $computedRestyleBegin (i64.load offset=24 (local.get $publication)))
+          (if (i32.eqz (call $publicationAfterChangeCapture (local.get $publication))) (then (return (i32.const -1))))
+          (return (i32.const 0))))
+      (local.set $index (i32.load (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))))
+      (br_if $resized (i32.ne
+        (i32.sub (i32.load (i32.add (local.get $stagedStarts) (i32.shl (i32.add (local.get $cursor) (i32.const 1)) (i32.const 2))))
+          (i32.load (i32.add (local.get $stagedStarts) (i32.shl (local.get $cursor) (i32.const 2)))))
+        (i32.sub (i32.load (i32.add (local.get $table) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 2))))
+          (i32.load (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 2)))))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $compare)))
+    ;; The row storage again, in row order: each run of kept rows copied as
+    ;; one block and its offsets moved, each restyled row from staging.
+    (local.set $table (i32.load offset=32 (local.get $publication)))
+    (local.set $rows (i32.load offset=36 (local.get $publication)))
+    (local.set $total (i32.add (i32.load offset=8 (local.get $publication)) (local.get $stagedUsed)))
+    (local.set $cursor (i32.const 0))
+    (block $measured (loop $measure
+      (br_if $measured (i32.ge_u (local.get $cursor) (local.get $restyledCount)))
+      (local.set $index (i32.load (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))))
+      (local.set $total (i32.sub (local.get $total)
+        (i32.sub (i32.load (i32.add (local.get $table) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 2))))
+          (i32.load (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 2)))))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $measure)))
+    (local.set $grown (call $tryAllocate (local.get $total)))
+    (if (i32.eqz (local.get $grown))
+      (then
+        (call $free (local.get $restyled)) (call $free (local.get $stagedStarts)) (call $free (local.get $staged))
+        (call $coreTransportAllocationError (local.get $total)) (return (i32.const -1))))
+    (local.set $cursor (i32.const 0))
+    (loop $rebuild
+      ;; The kept rows before the next restyled row (every remaining row
+      ;; after the last one), then that row.
+      (local.set $index
+        (if (result i32) (i32.lt_u (local.get $cursor) (local.get $restyledCount))
+          (then (i32.load (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))))
+          (else (local.get $count))))
+      (local.set $start (i32.load (i32.add (local.get $table) (i32.shl (local.get $previousEnd) (i32.const 2)))))
+      (local.set $end (i32.load (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 2)))))
+      (memory.copy (i32.add (local.get $grown) (local.get $output)) (i32.add (local.get $rows) (local.get $start))
+        (i32.sub (local.get $end) (local.get $start)))
+      (block $moved (loop $move
+        (br_if $moved (i32.ge_u (local.get $previousEnd) (local.get $index)))
+        (local.set $entry (i32.add (local.get $table) (i32.shl (local.get $previousEnd) (i32.const 2))))
+        (i32.store (local.get $entry) (i32.add (i32.sub (i32.load (local.get $entry)) (local.get $start)) (local.get $output)))
+        (local.set $previousEnd (i32.add (local.get $previousEnd) (i32.const 1)))
+        (br $move)))
+      (local.set $output (i32.add (local.get $output) (i32.sub (local.get $end) (local.get $start))))
+      (if (i32.lt_u (local.get $cursor) (local.get $restyledCount))
+        (then
+          (i32.store (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 2))) (local.get $output))
+          (local.set $start (i32.load (i32.add (local.get $stagedStarts) (i32.shl (local.get $cursor) (i32.const 2)))))
+          (local.set $length (i32.sub
+            (i32.load (i32.add (local.get $stagedStarts) (i32.shl (i32.add (local.get $cursor) (i32.const 1)) (i32.const 2))))
+            (local.get $start)))
+          (memory.copy (i32.add (local.get $grown) (local.get $output)) (i32.add (local.get $staged) (local.get $start)) (local.get $length))
+          (local.set $output (i32.add (local.get $output) (local.get $length)))
+          (i32.store (call $publicationRevisionSlot (local.get $publication) (local.get $index))
+            (i32.load offset=4 (i32.add (local.get $restyled) (i32.shl (local.get $cursor) (i32.const 3)))))
+          (call $publicationRestyleNote (local.get $publication) (local.get $cursor) (local.get $index))
+          (local.set $previousEnd (i32.add (local.get $index) (i32.const 1)))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+          (br $rebuild))))
+    (i32.store (i32.add (local.get $table) (i32.shl (local.get $count) (i32.const 2))) (local.get $output))
+    (call $free (local.get $rows))
+    (i32.store offset=36 (local.get $publication) (local.get $grown))
+    (i32.store offset=8 (local.get $publication) (local.get $output))
+    (i32.store offset=12 (local.get $publication) (local.get $total))
+    (i32.store offset=60 (local.get $publication) (local.get $restyledCount))
+    (i32.store offset=68 (local.get $publication) (local.get $restyledCount))
+    (i32.store offset=52 (local.get $publication) (i32.sub (local.get $count) (local.get $restyledCount)))
+    (call $free (local.get $restyled)) (call $free (local.get $stagedStarts)) (call $free (local.get $staged))
+    (call $computedRestyleBegin (i64.load offset=24 (local.get $publication)))
+    (if (i32.eqz (call $publicationAfterChangeCapture (local.get $publication))) (then (return (i32.const -1))))
+    (i32.const 0))
+  ;; Writes restyled row $index as entry $position of the publication's
+  ;; lowered and changed lists (their counts are set once the rows are).
+  (func $publicationRestyleNote (param $publication i32) (param $position i32) (param $index i32)
+    (i32.store (i32.add (i32.load offset=56 (local.get $publication)) (i32.shl (local.get $position) (i32.const 2))) (local.get $index))
+    (i32.store (i32.add (i32.load offset=64 (local.get $publication)) (i32.shl (local.get $position) (i32.const 2))) (local.get $index)))
+  ;; The element of a restyle list entry, or 0 for a slot that no longer
+  ;; holds an element.
+  (func $publicationRestyleListedElement (param $index i32) (result i32)
+    (local $node i32)
+    (if (i32.or (i32.eqz (local.get $index)) (i32.ge_u (local.get $index) (global.get $nextNodeIndex))) (then (return (i32.const 0))))
+    (local.set $node (i32.load (call $slotPointer (local.get $index))))
+    (if (i32.lt_u (local.get $node) (global.get $heapBase)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (local.get $node))
+  ;; Whether a listed display: contents element $index ($node) has
+  ;; generated boxes in the restyle: a ::before or ::after it generates now
+  ;; (resolved as the build does), or a generated box (kinds 14, 15, 25,
+  ;; 26) of publication $publication that it owns. Its generated boxes hang
+  ;; on no box of its own, so the restyle cannot find them; an element
+  ;; without any (the slots of shadow trees) restyles as its children do.
+  (func $publicationContentsGenerated (param $publication i32) (param $index i32) (param $node i32) (result i32)
+    (local $row i32) (local $count i32) (local $identity i32) (local $kind i32) (local $handle i64)
+    (if (call $sceneGeneratedResolve (local.get $index) (local.get $node) (i32.const 1)) (then (return (i32.const 1))))
+    (if (global.get $errorKind) (then (return (i32.const 1))))
+    (if (call $sceneGeneratedResolve (local.get $index) (local.get $node) (i32.const 2)) (then (return (i32.const 1))))
+    (if (global.get $errorKind) (then (return (i32.const 1))))
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (local.set $count (i32.load offset=4 (local.get $publication)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $row) (local.get $count)))
+      (local.set $identity (call $publicationIdentity (local.get $publication) (local.get $row)))
+      (local.set $kind (i32.load8_u (local.get $identity)))
+      (if (i32.and
+            (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 14)) (i32.eq (local.get $kind) (i32.const 15)))
+              (i32.or (i32.eq (local.get $kind) (i32.const 25)) (i32.eq (local.get $kind) (i32.const 26))))
+            (i64.eq (i64.load offset=8 (local.get $identity)) (local.get $handle)))
+        (then (return (i32.const 1))))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rows)))
+    (i32.const 0))
+  ;; An element box whose pseudo-element verdict an invalidation dropped
+  ;; (node offset 220) resolves its ::before and ::after as the build does
+  ;; (scene-build.watpart $sceneFillElement), so a pseudo-element that
+  ;; starts or stops generating content changes the structure counter.
+  (func $publicationRestyleGenerated (param $row i32)
+    (local $index i32) (local $node i32)
+    (local.set $index (i32.wrap_i64 (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle)))))
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.eq (i32.load offset=220 (local.get $node)) (call $computedCascadeGeneration (local.get $node))) (then (return)))
+    (if (i32.eqz (call $sceneGeneratesContent (local.get $node)
+        (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_display))))) (then (return)))
+    (drop (call $sceneGeneratedResolve (local.get $index) (local.get $node) (i32.const 1)))
+    (if (global.get $errorKind) (then (return)))
+    (drop (call $sceneGeneratedResolve (local.get $index) (local.get $node) (i32.const 2))))
+
+  (func (export "engine_record_previous") (param $handle i32) (result i64)
+    (local $publication i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $handle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i64.const 0))))
+    (i64.load offset=80 (local.get $publication)))
+
+  (func (export "engine_record_revision") (param $handle i32) (result i64)
+    (local $publication i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $handle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i64.const 0))))
+    (i64.load offset=24 (local.get $publication)))
+
+  (func (export "engine_record_lowered") (param $handle i32) (result i32)
+    (local $publication i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $handle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const -1))))
+    (call $setStringOutput (i32.load offset=56 (local.get $publication)) (i32.mul (i32.load offset=60 (local.get $publication)) (i32.const 4)))
+    (i32.load offset=60 (local.get $publication)))
+
+  (func (export "engine_record_changed") (param $handle i32) (result i32)
+    (local $publication i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $handle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const -1))))
+    (call $setStringOutput (i32.load offset=64 (local.get $publication)) (i32.mul (i32.load offset=68 (local.get $publication)) (i32.const 4)))
+    (i32.load offset=68 (local.get $publication)))
+
+  (func (export "engine_record_reused") (param $handle i32) (result i32)
+    (local $publication i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $handle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const -1))))
+    (i32.load offset=52 (local.get $publication)))
+
+  (func $engineRecordRelease (export "engine_record_release") (param $handle i32) (result i32)
+    (local $cursor i32) (local $previous i32)
+    (call $beginOperation)
+    (local.set $cursor (global.get $publicationHead))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $cursor)))
+      (if (i32.eq (local.get $cursor) (local.get $handle))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (i32.load (local.get $cursor))))
+            (else (global.set $publicationHead (i32.load (local.get $cursor)))))
+          (call $publicationFree (local.get $cursor))
+          (return (i32.const 1))))
+      (local.set $previous (local.get $cursor))
+      (local.set $cursor (i32.load (local.get $cursor)))
+      (br $walk)))
+    (call $resourceError) (i32.const 0))
+
+  ;; A published row's unrelocated record and blocks, by build provenance.
+  (func $engineRecordPublishedRow (export "engine_record_published_row") (param $identity i64) (param $revision i64) (result i32)
+    (local $publication i32) (local $index i64) (local $table i32) (local $start i32) (local $end i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFindRevision (local.get $revision)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const 0))))
+    (local.set $index (i64.sub (local.get $identity) (i64.load offset=16 (local.get $publication))))
+    (if (i32.or (i64.lt_u (local.get $identity) (i64.load offset=16 (local.get $publication)))
+      (i64.ge_u (local.get $index) (i64.extend_i32_u (i32.load offset=4 (local.get $publication)))))
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $table (i32.load offset=32 (local.get $publication)))
+    (local.set $start (i32.load (i32.add (local.get $table) (i32.mul (i32.wrap_i64 (local.get $index)) (i32.const 4)))))
+    (local.set $end (i32.load (i32.add (local.get $table) (i32.mul (i32.add (i32.wrap_i64 (local.get $index)) (i32.const 1)) (i32.const 4)))))
+    (if (i32.eq (local.get $start) (local.get $end)) (then (call $resourceError) (return (i32.const 0))))
+    (call $setStringOutput (i32.add (i32.load offset=36 (local.get $publication)) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+    (i32.const 1))
+
+  (func $engineRecordFrameInputExport (export "engine_record_frame_input") (param $count i32) (param $imageCount i32) (result i32)
+    (local $bytes i32)
+    (call $beginOperation)
+    (global.set $framePatchIndex (i32.const -1))
+    (if (i32.or (i32.gt_u (local.get $count) (global.get $coreTransportMaximumEntries))
+      (i32.gt_u (local.get $imageCount) (i32.const 0x03700000)))
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $bytes (i32.add (global.get $EngineFrameInput_SIZE)
+      (i32.add (i32.mul (local.get $count) (global.get $EngineFrameResolution_SIZE))
+        (i32.mul (local.get $imageCount) (i32.const 4)))))
+    (global.set $frameInput (call $frameRetain (global.get $frameInput) (local.get $bytes)))
+    (if (i32.eqz (global.get $frameInput))
+      (then (call $coreTransportAllocationError (local.get $bytes)) (return (i32.const 0))))
+    (memory.fill (global.get $frameInput) (i32.const 0) (local.get $bytes))
+    (global.get $frameInput))
+
+  ;; A patch row holds at most one block per pool. Its blocks may be
+  ;; shorter than the row's spans, or absent; longer blocks move to the
+  ;; pool's end in a direct frame, else the frame declines
+  ;; (engine_record_frame).
+  (func $engineRecordFramePatchInputExport (export "engine_record_frame_patch_input") (param $publication i32) (param $index i32) (param $imageCount i32) (result i32)
+    (local $table i32) (local $cursor i32) (local $end i32) (local $pool i32)
+    (local $length i32) (local $seen i32) (local $bytes i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $publication)))
+    (if (i32.or (i32.eqz (local.get $publication))
+      (i32.ge_u (local.get $index) (global.get $frameSpanCount)))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $publication)) (global.get $frameSpanCount))
+      (then (return (i32.const 0))))
+    (local.set $table (i32.load offset=32 (local.get $publication)))
+    (local.set $cursor (i32.add (i32.load offset=36 (local.get $publication))
+      (i32.load (i32.add (local.get $table) (i32.mul (local.get $index) (i32.const 4))))))
+    (local.set $end (i32.add (i32.load offset=36 (local.get $publication))
+      (i32.load (i32.add (local.get $table) (i32.mul (i32.add (local.get $index) (i32.const 1)) (i32.const 4))))))
+    (if (i32.lt_u (i32.sub (local.get $end) (local.get $cursor)) (global.get $ENGINE_LAYOUT_NODE_SIZE))
+      (then (return (i32.const 0))))
+    (local.set $cursor (i32.add (local.get $cursor) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+    (block $done (loop $blocks
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $pool (i32.load (local.get $cursor)))
+      (if (i32.or (i32.lt_u (local.get $pool) (i32.const 1)) (i32.gt_u (local.get $pool) (global.get $coreTransportPoolCount)))
+        (then (return (i32.const 0))))
+      (local.set $length (i32.load offset=4 (local.get $cursor)))
+      (if (i32.and (local.get $seen) (i32.shl (i32.const 1) (local.get $pool)))
+        (then (return (i32.const 0))))
+      (local.set $seen (i32.or (local.get $seen) (i32.shl (i32.const 1) (local.get $pool))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.const 8) (local.get $length))))
+      (br $blocks)))
+    (local.set $bytes (i32.add (global.get $EngineFrameInput_SIZE)
+      (i32.add (global.get $EngineFrameResolution_SIZE) (i32.mul (local.get $imageCount) (i32.const 4)))))
+    (global.set $frameInput (call $frameRetain (global.get $frameInput) (local.get $bytes)))
+    (if (i32.eqz (global.get $frameInput))
+      (then (call $coreTransportAllocationError (local.get $bytes)) (return (i32.const 0))))
+    (memory.fill (global.get $frameInput) (i32.const 0) (local.get $bytes))
+    (global.set $framePatchIndex (local.get $index))
+    (global.get $frameInput))
+
+  ;; This frame's running cursor of $pool: the host's starting cursor plus
+  ;; the bytes already published into the pool's region.
+  (func $frameCursor (param $pool i32) (result i32)
+    (i32.add
+      (call $coreRead (global.get $frameInput) (call $corePoolCursorOffset (local.get $pool)))
+      (call $coreRead (global.get $frameOutput) (i32.add (call $corePoolRegionOffset (local.get $pool)) (i32.const 4)))))
+
+  ;; A failed row reports its index as the error's first detail, unless the
+  ;; error has details of its own (an observed value and its limit), which
+  ;; the host message keeps.
+  (func $coreTransportRowErrorDetail (param $index i32)
+    (if (i32.eqz (i32.or (global.get $errorDetailA) (global.get $errorDetailB)))
+      (then (global.set $errorDetailA (local.get $index)))))
+  ;; The frame leaves no relocated record behind: a later capture lowers its
+  ;; own row from a clean record state.
+  (func $frameFail (param $index i32) (result i32)
+    (global.set $resourceTransferState (i32.const 0))
+    (call $coreTransportRowErrorDetail (local.get $index))
+    (global.set $outputPointer (i32.const 0)) (global.set $outputLength (i32.const 0))
+    (i32.const 0))
+  ;; engine_record_frame outcomes besides 0 with the error.
+  (global $ENGINE_FRAME_RECORDED i32 (i32.const 1))
+  (global $ENGINE_FRAME_DECLINED i32 (i32.const 2))
+  ;; A patch the row's spans cannot hold: nothing written, no error; the
+  ;; host publishes a full frame instead.
+  (func $frameDecline (result i32)
+    (global.set $resourceTransferState (i32.const 0))
+    (global.set $outputPointer (i32.const 0)) (global.set $outputLength (i32.const 0))
+    (global.get $ENGINE_FRAME_DECLINED))
+
+
+  ;; The bytes of the blocks of pool $pool in the $count published rows.
+  (func $framePoolBlockBytes (param $table i32) (param $rows i32) (param $count i32) (param $pool i32) (result i32)
+    (local $index i32) (local $cursor i32) (local $end i32) (local $bytes i32)
+    (block $done (loop $rowsLoop
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $cursor (i32.add (i32.add (local.get $rows) (global.get $ENGINE_LAYOUT_NODE_SIZE))
+        (i32.load (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 2))))))
+      (local.set $end (i32.add (local.get $rows)
+        (i32.load (i32.add (local.get $table) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 2))))))
+      (block $blocksDone (loop $blocks
+        (br_if $blocksDone (i32.ge_u (local.get $cursor) (local.get $end)))
+        (if (i32.eq (i32.load (local.get $cursor)) (local.get $pool))
+          (then (local.set $bytes (i32.add (local.get $bytes) (i32.load offset=4 (local.get $cursor))))))
+        (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 8)) (i32.load offset=4 (local.get $cursor))))
+        (br $blocks)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rowsLoop)))
+    (local.get $bytes))
+
+  (func $engineRecordFrameExport (export "engine_record_frame") (result i32)
+    (local $input i32) (local $output i32) (local $count i32) (local $index i32)
+    (local $res i32) (local $flags i32) (local $publication i32) (local $table i32) (local $rows i32)
+    (local $records i32) (local $facts i32) (local $bytes i32) (local $pool i32)
+    (local $cursor i32) (local $length i32) (local $region i32) (local $regionLength i32)
+    (local $payload i32) (local $end i32) (local $aligned i32)
+    (local $images i32) (local $layers i32) (local $layerCount i32) (local $start i32)
+    (local $direct i32) (local $destination i32) (local $previous i32) (local $fact i32)
+    (local $widths i32) (local $usedWidthsLow i64) (local $usedWidthsHigh i64) (local $differs i32)
+    (local $previousPaint i32) (local $appliedBars i32)
+    (call $beginOperation)
+    (global.set $engineFrameSerial (i32.add (global.get $engineFrameSerial) (i32.const 1)))
+    (local.set $input (global.get $frameInput))
+    (if (i32.eqz (local.get $input)) (then (call $resourceError) (return (i32.const 0))))
+    (local.set $count (call $coreRead (local.get $input) (global.get $EngineFrameInput_count)))
+    (local.set $publication (call $publicationFind (call $coreRead (local.get $input) (global.get $EngineFrameInput_publication))))
+    (if (i32.or (i32.eqz (local.get $publication))
+      (if (result i32) (i32.eq (global.get $framePatchIndex) (i32.const -1))
+        (then (i32.ne (local.get $count) (i32.load offset=4 (local.get $publication))))
+        (else (i32.ne (local.get $count) (i32.const 1)))))
+      (then (call $resourceError) (return (i32.const 0))))
+    (call $frameMetaReserve (i32.load offset=4 (local.get $publication)))
+    ;; The layout of these rows asks for their default anchors
+    ;; (anchor-position.watpart $anchorQuery).
+    (call $anchorFrameSet (local.get $publication) (i32.eq (global.get $framePatchIndex) (i32.const -1)))
+    (call $frameRowBuffers)
+    (if (i32.eq (global.get $framePatchIndex) (i32.const -1))
+      (then
+        (global.set $frameTextCursor (global.get $ENGINE_TEXT_SOURCE_BASE))
+        ;; The spans of the last full frame give each row's old bases.
+        (global.set $frameSpansPreviousCount (i32.const 0))
+        (if (global.get $frameSpans)
+          (then
+            (global.set $frameSpansPrevious (call $frameRetain (global.get $frameSpansPrevious)
+              (i32.mul (i32.add (global.get $frameSpanCount) (i32.const 1)) (i32.const 72))))
+            (if (i32.eqz (global.get $frameSpansPrevious)) (then (call $resourceError) (return (i32.const 0))))
+            (memory.copy (global.get $frameSpansPrevious) (global.get $frameSpans) (i32.mul (global.get $frameSpanCount) (i32.const 72)))
+            (global.set $frameSpansPreviousCount (global.get $frameSpanCount))))
+        (global.set $frameSpans (call $frameRetain (global.get $frameSpans) (i32.mul (local.get $count) (i32.const 72))))
+        (if (i32.eqz (global.get $frameSpans)) (then (call $resourceError) (return (i32.const 0))))
+        (global.set $frameSpanCount (local.get $count))
+        (memory.fill (global.get $frameSpans) (i32.const 0) (i32.mul (local.get $count) (i32.const 72))))
+      (else
+        (memory.copy (global.get $frameRowSpansOld)
+          (i32.add (global.get $frameSpans) (i32.mul (global.get $framePatchIndex) (i32.const 72))) (i32.const 72))
+        (local.set $pool (i32.const 1))
+        (loop $restoreCursors
+          (call $coreWrite (local.get $input) (call $corePoolCursorOffset (local.get $pool))
+            (i32.load (i32.add (global.get $frameSpans)
+              (i32.add (i32.mul (global.get $framePatchIndex) (i32.const 72))
+                (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8))))))
+          (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+          (br_if $restoreCursors (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))))
+    (local.set $table (i32.load offset=32 (local.get $publication)))
+    (local.set $rows (i32.load offset=36 (local.get $publication)))
+    ;; ENGINE_FRAME_INPUT_DIRECT: the frame writes rows into this memory's
+    ;; engine layout buffer (below). A resolution row's flags say which of
+    ;; its fields the host resolved: the font index, the image index, the
+    ;; layer images, or a host-owned row with no record.
+    (local.set $images (i32.add (i32.add (local.get $input) (global.get $EngineFrameInput_SIZE))
+      (i32.mul (local.get $count) (global.get $EngineFrameResolution_SIZE))))
+    (local.set $direct (i32.and (call $coreRead (local.get $input) (global.get $EngineFrameInput_flags)) (global.get $ENGINE_FRAME_INPUT_DIRECT)))
+    (if (i32.and (call $coreRead (local.get $input) (global.get $EngineFrameInput_flags)) (i32.xor (global.get $ENGINE_FRAME_INPUT_DIRECT) (i32.const -1)))
+      (then (call $resourceError) (return (i32.const 0))))
+    ;; A direct frame writes rows into the engine layout buffer of this
+    ;; same memory and pools at their engine bases; the output holds only
+    ;; the header and the facts. Otherwise the output holds the records and
+    ;; one region per pool with the capacity left past its starting cursor.
+    (if (i32.and (local.get $direct)
+      (i32.gt_u (i32.mul (local.get $count) (global.get $ENGINE_LAYOUT_NODE_SIZE)) (global.get $ENGINE_LAYOUT_BUFFER_SIZE)))
+      (then (call $resourceError) (return (i32.const 0))))
+    ;; A direct patch whose row needs more of a pool than its span holds
+    ;; places that pool's blocks at the pool's end, when the pool has room;
+    ;; the other rows keep their places. A patch that does not fit declines.
+    (if (i32.and (i32.and (local.get $direct) (global.get $framePoolEndsValid))
+          (i32.ne (global.get $framePatchIndex) (i32.const -1)))
+      (then
+        (call $frameRowBlockLengths
+          (i32.add (local.get $rows) (i32.load (i32.add (local.get $table) (i32.mul (global.get $framePatchIndex) (i32.const 4)))))
+          (i32.add (local.get $rows) (i32.load (i32.add (local.get $table) (i32.mul (i32.add (global.get $framePatchIndex) (i32.const 1)) (i32.const 4)))))
+          (global.get $frameRowLengths))
+        (local.set $pool (i32.const 1))
+        (loop $grow
+          (local.set $length (i32.load (i32.add (global.get $frameRowLengths) (i32.shl (local.get $pool) (i32.const 2)))))
+          (local.set $region (i32.add (global.get $frameSpans)
+            (i32.add (i32.mul (global.get $framePatchIndex) (i32.const 72))
+              (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8)))))
+          (local.set $cursor (i32.load (i32.add (global.get $framePoolEnds) (i32.shl (local.get $pool) (i32.const 2)))))
+          (if (i32.and (i32.gt_u (local.get $length) (i32.load offset=4 (local.get $region)))
+                (i32.and (i32.le_u (i32.add (local.get $cursor) (local.get $length)) (call $corePoolCapacity (local.get $pool)))
+                  (i32.eqz (i32.rem_u (local.get $cursor) (call $corePoolStride (local.get $pool))))))
+            (then
+              (call $coreWrite (local.get $input) (call $corePoolCursorOffset (local.get $pool)) (local.get $cursor))
+              (i32.store (local.get $region) (local.get $cursor))
+              (i32.store offset=4 (local.get $region) (local.get $length))
+              (i32.store (i32.add (global.get $framePoolEnds) (i32.shl (local.get $pool) (i32.const 2)))
+                (i32.add (local.get $cursor) (local.get $length)))))
+          (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+          (br_if $grow (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))))
+    ;; A direct full frame moves each record pool to a larger block when
+    ;; the blocks of its rows do not fit past the starting cursor
+    ;; ($recordPoolEnsure).
+    (if (i32.and (local.get $direct) (i32.eq (global.get $framePatchIndex) (i32.const -1)))
+      (then
+        (local.set $pool (i32.const 1))
+        (loop $ensure
+          (if (i32.eqz (call $renderer_engine_recordPoolEnsure (local.get $pool)
+              (i32.add (call $coreRead (local.get $input) (call $corePoolCursorOffset (local.get $pool)))
+                (call $framePoolBlockBytes (local.get $table) (local.get $rows) (local.get $count) (local.get $pool)))))
+            (then (call $coreTransportAllocationError (call $corePoolCapacity (local.get $pool))) (return (i32.const 0))))
+          (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+          (br_if $ensure (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))))
+    (local.set $bytes (i32.add (global.get $EngineFrameOutput_SIZE)
+      (i32.mul (local.get $count) (global.get $EngineFrameFact_SIZE))))
+    (if (i32.eqz (local.get $direct))
+      (then (local.set $bytes (i32.add (local.get $bytes) (i32.mul (local.get $count) (global.get $ENGINE_LAYOUT_NODE_SIZE))))))
+    (local.set $pool (i32.const 1))
+    (loop $cursors
+      (local.set $cursor (call $coreRead (local.get $input) (call $corePoolCursorOffset (local.get $pool))))
+      (if (i32.or (i32.gt_u (local.get $cursor) (call $corePoolCapacity (local.get $pool)))
+        (i32.rem_u (local.get $cursor) (call $corePoolStride (local.get $pool))))
+        (then (call $resourceError) (return (i32.const 0))))
+      (if (i32.eqz (local.get $direct))
+        (then (local.set $bytes (i32.add (local.get $bytes)
+          (if (result i32) (i32.eq (global.get $framePatchIndex) (i32.const -1))
+            (then (i32.sub (call $corePoolCapacity (local.get $pool)) (local.get $cursor)))
+            (else (i32.load offset=4 (i32.add (global.get $frameSpans)
+              (i32.add (i32.mul (global.get $framePatchIndex) (i32.const 72))
+                (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8)))))))))))
+      (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+      (br_if $cursors (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))
+    (global.set $frameOutput (call $frameRetain (global.get $frameOutput) (local.get $bytes)))
+    (if (i32.eqz (global.get $frameOutput))
+      (then (call $coreTransportAllocationError (local.get $bytes)) (return (i32.const 0))))
+    (local.set $output (global.get $frameOutput))
+    (memory.fill (local.get $output) (i32.const 0) (local.get $bytes))
+    (if (local.get $direct)
+      (then
+        (local.set $facts (i32.add (local.get $output) (global.get $EngineFrameOutput_SIZE)))
+        (local.set $records (global.get $ENGINE_LAYOUT_BUFFER_BASE)))
+      (else
+        (local.set $records (i32.add (local.get $output) (global.get $EngineFrameOutput_SIZE)))
+        (local.set $facts (i32.add (local.get $records) (i32.mul (local.get $count) (global.get $ENGINE_LAYOUT_NODE_SIZE))))))
+    (call $coreWrite (local.get $output) (global.get $EngineFrameOutput_count) (local.get $count))
+    (call $coreWrite (local.get $output) (global.get $EngineFrameOutput_records) (local.get $records))
+    (call $coreWrite (local.get $output) (global.get $EngineFrameOutput_facts) (local.get $facts))
+    (local.set $region (i32.add (local.get $facts) (i32.mul (local.get $count) (global.get $EngineFrameFact_SIZE))))
+    (local.set $pool (i32.const 1))
+    (loop $regions
+      (if (local.get $direct)
+        (then (call $coreWrite (local.get $output) (call $corePoolRegionOffset (local.get $pool))
+          (i32.add (call $corePoolBase (local.get $pool)) (call $coreRead (local.get $input) (call $corePoolCursorOffset (local.get $pool))))))
+        (else
+          (call $coreWrite (local.get $output) (call $corePoolRegionOffset (local.get $pool)) (local.get $region))
+          (local.set $region (i32.add (local.get $region)
+            (if (result i32) (i32.eq (global.get $framePatchIndex) (i32.const -1))
+              (then (i32.sub (call $corePoolCapacity (local.get $pool))
+                (call $coreRead (local.get $input) (call $corePoolCursorOffset (local.get $pool)))))
+              (else (i32.load offset=4 (i32.add (global.get $frameSpans)
+                (i32.add (i32.mul (global.get $framePatchIndex) (i32.const 72))
+                  (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8)))))))))))
+      (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+      (br_if $regions (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))
+    (call $svgLayoutRowsBegin (i32.load offset=4 (local.get $publication)) (global.get $framePatchIndex))
+    (if (global.get $errorKind) (then (return (call $frameFail (i32.const 0)))))
+    (block $done (loop $rowsLoop
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $res (i32.add (i32.add (local.get $input) (global.get $EngineFrameInput_SIZE))
+        (i32.mul (local.get $index) (global.get $EngineFrameResolution_SIZE))))
+      (local.set $flags (call $coreRead (local.get $res) (global.get $EngineFrameResolution_flags)))
+      (if (i32.or (call $coreRead (local.get $res) (global.get $EngineFrameResolution_reserved))
+        (i32.and (local.get $flags) (i32.xor (global.get $ENGINE_RESOLUTION_FLAGS) (i32.const -1))))
+        (then (call $resourceError) (return (call $frameFail (local.get $index)))))
+      (local.set $start (select (local.get $index) (global.get $framePatchIndex) (i32.eq (global.get $framePatchIndex) (i32.const -1))))
+      (local.set $end (i32.load (i32.add (local.get $table) (i32.mul (i32.add (local.get $start) (i32.const 1)) (i32.const 4)))))
+      (local.set $start (i32.load (i32.add (local.get $table) (i32.mul (local.get $start) (i32.const 4)))))
+      ;; Host-owned rows and empty rows keep a zero record and fact.
+      (if (i32.or (i32.and (local.get $flags) (global.get $ENGINE_RESOLUTION_HOST_OWNED)) (i32.eq (local.get $start) (local.get $end)))
+        (then (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $rowsLoop)))
+      ;; The published row becomes the current record and blocks.
+      (if (i32.eq (global.get $framePatchIndex) (i32.const -1))
+        (then
+          (local.set $pool (i32.const 1))
+          (loop $saveCursors
+            (i32.store (i32.add (global.get $frameSpans)
+              (i32.add (i32.mul (local.get $index) (i32.const 72))
+                (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8))))
+              (call $frameCursor (local.get $pool)))
+            (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+            (br_if $saveCursors (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))))
+      (call $engineBeginRecord)
+      (memory.copy (global.get $engineRecord) (i32.add (local.get $rows) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+      (global.set $engineBlockCursor (i32.add (global.get $engineRecord) (i32.sub (local.get $end) (local.get $start))))
+      ;; A host-resolved font is a stack of that one face.
+      (if (i32.and (local.get $flags) (global.get $ENGINE_RESOLUTION_FONT))
+        (then
+          (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FONT_INDEX)
+            (call $coreRead (local.get $res) (global.get $EngineFrameResolution_fontIndex)))
+          (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FONT_STACK) (i32.const 0))))
+      (if (i32.load offset=120 (local.get $publication)) (then
+        (if (i32.eqz (call $svgPathJoinPublicationRow (local.get $publication)
+          (select (local.get $index) (global.get $framePatchIndex) (i32.eq (global.get $framePatchIndex) (i32.const -1)))))
+          (then (return (call $frameFail (local.get $index)))))))
+      (local.set $layerCount (i32.const 0)) (local.set $layers (i32.const 0))
+      (if (i32.and (local.get $flags) (global.get $ENGINE_RESOLUTION_LAYERS))
+        (then
+          (local.set $layerCount (call $coreRead (local.get $res) (global.get $EngineFrameResolution_backgroundImageCount)))
+          (local.set $layers (call $coreRead (local.get $res) (global.get $EngineFrameResolution_backgroundImages)))
+          (if (i32.or (i32.gt_u (local.get $layerCount) (i32.const 511))
+            (i32.gt_u (i32.add (local.get $layers) (local.get $layerCount))
+              (call $coreRead (local.get $input) (global.get $EngineFrameInput_imageCount))))
+            (then (call $resourceError) (return (call $frameFail (local.get $index)))))
+          (local.set $layers (i32.add (local.get $images) (i32.mul (local.get $layers) (i32.const 4))))
+          ;; Relocation writes the layers' images into the row's pool
+          ;; blocks, which frame damage cannot compare with the painted row.
+          (if (i32.and (i32.eq (global.get $framePatchIndex) (i32.const -1)) (i32.ne (local.get $layerCount) (i32.const 0)))
+            (then (call $renderer_engine_damageMapRowDiffers (local.get $index))))))
+      (call $frameRowDigests (local.get $layers) (local.get $layerCount))
+      (if (i32.eqz (call $engineRecordRelocate
+        (call $frameCursor (i32.const 1)) (call $frameCursor (i32.const 2)) (call $frameCursor (i32.const 3))
+        (call $frameCursor (i32.const 4)) (call $frameCursor (i32.const 5))
+        (call $frameCursor (i32.const 6)) (call $frameCursor (i32.const 7))
+        (call $frameCursor (i32.const 8)) (call $frameCursor (i32.const 9))
+        (select (call $coreRead (local.get $res) (global.get $EngineFrameResolution_imageIndex))
+          (global.get $IMAGE_INDEX_NONE) (i32.and (local.get $flags) (global.get $ENGINE_RESOLUTION_IMAGE)))
+        (local.get $layers) (local.get $layerCount)))
+        (then (return (call $frameFail (local.get $index)))))
+      ;; A patched row rewrites its pool spans in place; blocks that need
+      ;; more than the row's span would overrun the next row's. A direct
+      ;; patch moved such a span to the pool's end above when the pool had
+      ;; room. Otherwise decline the patch before writing anything: the
+      ;; host answers with a full frame. The region lengths serve as the
+      ;; per-pool accumulator (a patch frame carries one row) and are
+      ;; cleared again before the real copy below.
+      (if (i32.ne (global.get $framePatchIndex) (i32.const -1))
+        (then
+          (local.set $cursor (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+          (block $measured (loop $measure
+            (br_if $measured (i32.ge_u (local.get $cursor) (global.get $engineBlockCursor)))
+            (local.set $pool (i32.load (local.get $cursor)))
+            (local.set $length (i32.add (i32.load offset=4 (local.get $cursor))
+              (call $coreRead (local.get $output) (i32.add (call $corePoolRegionOffset (local.get $pool)) (i32.const 4)))))
+            (if (i32.gt_u (local.get $length)
+              (i32.load offset=4 (i32.add (global.get $frameSpans)
+                (i32.add (i32.mul (global.get $framePatchIndex) (i32.const 72))
+                  (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8))))))
+              (then (return (call $frameDecline))))
+            (call $coreWrite (local.get $output) (i32.add (call $corePoolRegionOffset (local.get $pool)) (i32.const 4)) (local.get $length))
+            (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 8)) (i32.load offset=4 (local.get $cursor))))
+            (br $measure)))
+          (local.set $pool (i32.const 1))
+          (loop $clearRegions
+            (call $coreWrite (local.get $output) (i32.add (call $corePoolRegionOffset (local.get $pool)) (i32.const 4)) (i32.const 0))
+            (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+            (br_if $clearRegions (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))))
+      (local.set $destination (i32.add (local.get $records)
+        (i32.mul (select (global.get $framePatchIndex) (local.get $index)
+          (i32.and (local.get $direct) (i32.ne (global.get $framePatchIndex) (i32.const -1))))
+          (global.get $ENGINE_LAYOUT_NODE_SIZE))))
+      (local.set $fact (i32.add (local.get $facts) (i32.mul (local.get $index) (global.get $EngineFrameFact_SIZE))))
+      (if (local.get $direct)
+        (then
+          ;; Write-if-changed: report whether the tracked style bytes moved
+          ;; and preserve both generations until native text
+          ;; completion/stamping.
+          (local.set $previous (i32.load (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHANGED_GEN))))
+          (local.set $previousPaint (i32.load (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PAINT_GEN))))
+          (call $coreWrite (local.get $fact) (global.get $EngineFrameFact_previousGeneration) (local.get $previous))
+          ;; Collapsed table layout replaces a row's border widths with its
+          ;; used widths in place. Compare the authored widths the row was
+          ;; published with, and keep the used widths of an unchanged row:
+          ;; otherwise every frame restamps every collapsed cell.
+          (local.set $widths (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_TOP)))
+          (local.set $usedWidthsLow (i64.load (local.get $widths)))
+          (local.set $usedWidthsHigh (i64.load offset=8 (local.get $widths)))
+          (memory.copy (local.get $widths)
+            (call $renderer_engine_authoredBorderWidths
+              (i32.div_u (i32.sub (local.get $destination) (local.get $records)) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+            (i32.const 16))
+          ;; The engine adds classic auto scrollbars to a row's padding in
+          ;; place (engine-flex.watpart, $settleClassicScrollbars). Compare
+          ;; the row without them, and keep them on an unchanged row. A row
+          ;; that differs records them in its fact: when it keeps its
+          ;; layout generation (scroll-only or paint-only), the layout it
+          ;; keeps was laid out with them, and $engineRecordStamp restores
+          ;; them.
+          (local.set $appliedBars (i32.and
+            (i32.load8_u (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCROLLBAR_STATE)))
+            (i32.or (global.get $ENGINE_SCROLLBAR_VERTICAL_APPLIED) (global.get $ENGINE_SCROLLBAR_HORIZONTAL_APPLIED))))
+          (if (local.get $appliedBars)
+            (then (call $frameRowScrollbars (local.get $destination) (local.get $appliedBars) (f32.const -1))))
+          ;; The predecessor is compared in the row's current place: blocks
+          ;; that only moved (a row before them changed size) do not make
+          ;; the row differ.
+          (local.set $aligned (call $frameRowAligned (local.get $destination)
+            (if (result i32) (i32.eq (global.get $framePatchIndex) (i32.const -1))
+              (then (select
+                (i32.add (global.get $frameSpansPrevious) (i32.mul (local.get $index) (i32.const 72)))
+                (i32.const 0)
+                (i32.lt_u (local.get $index) (global.get $frameSpansPreviousCount))))
+              (else (global.get $frameRowSpansOld)))))
+          (local.set $differs (call $frameRowDiffers (local.get $aligned) (global.get $engineRecord)))
+          (call $coreWrite (local.get $fact) (global.get $EngineFrameFact_appliedScrollbars)
+            (select (local.get $appliedBars) (i32.const 0) (local.get $differs)))
+          ;; Flag 2: the row differs. Flag 8 with it: only in paint fields,
+          ;; against a predecessor row; a first write is a layout input. A
+          ;; row whose blocks moved and that does not differ takes flags 2
+          ;; and 8 too: commands that paint keep pool offsets, so its paint
+          ;; is made again, and its layout is kept.
+          (if (local.get $differs)
+            (then (call $coreWrite (local.get $fact) (global.get $EngineFrameFact_flags)
+              (if (result i32) (i32.eqz (local.get $previous))
+                (then (i32.const 2))
+                (else (select (i32.const 10) (i32.const 2)
+                  (call $frameRowPaintOnly (local.get $aligned) (global.get $engineRecord)))))))
+            (else (if (i32.and (global.get $frameRowPoolsMoved) (i32.ne (local.get $previous) (i32.const 0)))
+              (then (call $coreWrite (local.get $fact) (global.get $EngineFrameFact_flags) (i32.const 10))))))
+          (memory.copy (local.get $destination) (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_SIZE))
+          (i32.store (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHANGED_GEN)) (local.get $previous))
+          (i32.store (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PAINT_GEN)) (local.get $previousPaint))
+          (if (i32.eqz (local.get $differs))
+            (then
+              (i64.store (local.get $widths) (local.get $usedWidthsLow))
+              (i64.store offset=8 (local.get $widths) (local.get $usedWidthsHigh))
+              (if (local.get $appliedBars)
+                (then (call $frameRowScrollbars (local.get $destination) (local.get $appliedBars) (f32.const 1)))))))
+        (else
+          (memory.copy (local.get $destination) (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_SIZE))))
+      ;; Blocks land in their pool regions; the fact takes the digests of
+      ;; their bytes before relocation ($frameRowDigests).
+      (local.set $cursor (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_SIZE)))
+      (block $blocksDone (loop $blocks
+        (br_if $blocksDone (i32.ge_u (local.get $cursor) (global.get $engineBlockCursor)))
+        (local.set $pool (i32.load (local.get $cursor)))
+        (local.set $length (i32.load offset=4 (local.get $cursor)))
+        (if (i32.eq (global.get $framePatchIndex) (i32.const -1))
+          (then
+            (i32.store offset=4 (i32.add (global.get $frameSpans)
+              (i32.add (i32.mul (local.get $index) (i32.const 72))
+                (i32.mul (i32.sub (local.get $pool) (i32.const 1)) (i32.const 8))))
+              (local.get $length))))
+        (local.set $payload (i32.add (local.get $cursor) (i32.const 8)))
+        (local.set $region (call $coreRead (local.get $output) (call $corePoolRegionOffset (local.get $pool))))
+        (local.set $regionLength (call $coreRead (local.get $output) (i32.add (call $corePoolRegionOffset (local.get $pool)) (i32.const 4))))
+        (memory.copy (i32.add (local.get $region) (local.get $regionLength)) (local.get $payload) (local.get $length))
+        (call $coreWrite (local.get $output) (i32.add (call $corePoolRegionOffset (local.get $pool)) (i32.const 4))
+          (i32.add (local.get $regionLength) (local.get $length)))
+        (local.set $cursor (i32.add (local.get $payload) (local.get $length)))
+        (br $blocks)))
+      (call $coreWrite (local.get $fact) (global.get $EngineFrameFact_flags)
+        (i32.or (call $coreRead (local.get $fact) (global.get $EngineFrameFact_flags)) (i32.const 1)))
+      (call $coreWrite (local.get $fact) (global.get $EngineFrameFact_poolDigest) (global.get $frameDigestAll))
+      (if (local.get $direct)
+        (then (call $framePublishDigest
+          (select (local.get $index) (global.get $framePatchIndex) (i32.eq (global.get $framePatchIndex) (i32.const -1)))
+          (local.get $fact))))
+      (call $svgLayoutRowsNote
+        (select (local.get $index) (global.get $framePatchIndex) (i32.eq (global.get $framePatchIndex) (i32.const -1)))
+        (global.get $engineRecord) (global.get $engineBlockCursor))
+      (if (global.get $errorKind) (then (return (call $frameFail (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rowsLoop)))
+    (global.set $resourceTransferState (i32.const 0))
+    ;; A full direct frame ends each pool's blocks where a later patch
+    ;; places grown blocks.
+    (if (i32.eq (global.get $framePatchIndex) (i32.const -1))
+      (then
+        (global.set $framePoolEndsValid (local.get $direct))
+        (if (local.get $direct)
+          (then
+            (local.set $pool (i32.const 1))
+            (loop $ends
+              (i32.store (i32.add (global.get $framePoolEnds) (i32.shl (local.get $pool) (i32.const 2)))
+                (call $frameCursor (local.get $pool)))
+              (local.set $pool (i32.add (local.get $pool) (i32.const 1)))
+              (br_if $ends (i32.le_u (local.get $pool) (global.get $coreTransportPoolCount))))))))
+    (call $setStringOutput (local.get $output) (global.get $EngineFrameOutput_SIZE))
+    (global.get $ENGINE_FRAME_RECORDED))

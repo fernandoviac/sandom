@@ -1,0 +1,92 @@
+  ;; Per-operation memos of values that a node takes from its ancestors.
+  ;; A walk that visits parents before children (a scene or geometry build,
+  ;; a style resolution) reads each node's value from its parent's instead
+  ;; of walking every ancestor, which keeps a deep tree linear. A memo entry
+  ;; is valid for one pass ($computedPass): a host operation, cut short by
+  ;; every mutation of the tree, of an attribute, of a slot assignment and
+  ;; of an element state inside it ($nodeMemoInvalidate).
+  ;; Each kind of value has its own table of 8-byte entries indexed by node
+  ;; index: the pass, then the value.
+  (global $NODE_MEMO_INERT i32 (i32.const 0))
+  (global $NODE_MEMO_EDITABLE i32 (i32.const 1))
+  (global $NODE_MEMO_LANGUAGE i32 (i32.const 2))
+  (global $NODE_MEMO_WHITESPACE i32 (i32.const 3))
+  (global $NODE_MEMO_WHITESPACE_NEWLINES i32 (i32.const 4))
+  (global $NODE_MEMO_ROOT i32 (i32.const 5))
+  (global $NODE_MEMO_TREE_ROOT i32 (i32.const 6))
+  (global $NODE_MEMO_KINDS i32 (i32.const 7))
+  ;; Per kind: table pointer and capacity (8 bytes each).
+  (global $nodeMemoTables (mut i32) (i32.const 0))
+  ;; The ancestors that lookups have not found in their memo, as a stack: a
+  ;; lookup pushes above $nodeMemoChainTop and pops back to where it began,
+  ;; so a lookup that runs inside another's computation keeps its entries.
+  (global $nodeMemoChain (mut i32) (i32.const 0))
+  (global $nodeMemoChainCapacity (mut i32) (i32.const 0))
+  (global $nodeMemoChainTop (mut i32) (i32.const 0))
+
+  ;; A mutation of the tree or of an attribute inside an operation: the
+  ;; memos of the operation no longer hold ($computedPass advances, which
+  ;; only makes the computed records re-check their ancestors).
+  (func $nodeMemoInvalidate
+    (global.set $computedPass (i32.add (global.get $computedPass) (i32.const 1))))
+
+  ;; The entry of node $index in memo $kind, the table grown to hold it.
+  (func $nodeMemoEntry (param $kind i32) (param $index i32) (result i32)
+    (local $slot i32) (local $capacity i32) (local $grown i32)
+    (if (i32.eqz (global.get $nodeMemoTables))
+      (then
+        (global.set $nodeMemoTables (call $allocate (i32.mul (global.get $NODE_MEMO_KINDS) (i32.const 8))))
+        (memory.fill (global.get $nodeMemoTables) (i32.const 0) (i32.mul (global.get $NODE_MEMO_KINDS) (i32.const 8)))))
+    (local.set $slot (i32.add (global.get $nodeMemoTables) (i32.mul (local.get $kind) (i32.const 8))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $slot)))
+      (then
+        (local.set $capacity (i32.add (global.get $nextNodeIndex) (i32.const 64)))
+        (if (i32.le_u (local.get $capacity) (local.get $index))
+          (then (local.set $capacity (i32.add (local.get $index) (i32.const 64)))))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 8))))
+        (memory.fill (local.get $grown) (i32.const 0) (i32.mul (local.get $capacity) (i32.const 8)))
+        (if (i32.load (local.get $slot))
+          (then
+            (memory.copy (local.get $grown) (i32.load (local.get $slot)) (i32.mul (i32.load offset=4 (local.get $slot)) (i32.const 8)))
+            (call $free (i32.load (local.get $slot)))))
+        (i32.store (local.get $slot) (local.get $grown))
+        (i32.store offset=4 (local.get $slot) (local.get $capacity))))
+    (i32.add (i32.load (local.get $slot)) (i32.mul (local.get $index) (i32.const 8))))
+
+  ;; Whether node $index has a value of this operation in memo $kind; the
+  ;; value is then $nodeMemoValue.
+  (global $nodeMemoValue (mut i32) (i32.const 0))
+  (func $nodeMemoFind (param $kind i32) (param $index i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $nodeMemoEntry (local.get $kind) (local.get $index)))
+    (if (i32.ne (i32.load (local.get $entry)) (global.get $computedPass)) (then (return (i32.const 0))))
+    (global.set $nodeMemoValue (i32.load offset=4 (local.get $entry)))
+    (i32.const 1))
+
+  (func $nodeMemoStore (param $kind i32) (param $index i32) (param $value i32)
+    (local $entry i32)
+    (local.set $entry (call $nodeMemoEntry (local.get $kind) (local.get $index)))
+    (i32.store (local.get $entry) (global.get $computedPass))
+    (i32.store offset=4 (local.get $entry) (local.get $value)))
+
+  ;; Pushes node $index on the chain.
+  (func $nodeMemoChainPush (param $index i32)
+    (local $capacity i32) (local $grown i32) (local $count i32)
+    (local.set $count (global.get $nodeMemoChainTop))
+    (if (i32.ge_u (local.get $count) (global.get $nodeMemoChainCapacity))
+      (then
+        (local.set $capacity (i32.add (i32.mul (local.get $count) (i32.const 2)) (i32.const 64)))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 4))))
+        (if (global.get $nodeMemoChain)
+          (then
+            (memory.copy (local.get $grown) (global.get $nodeMemoChain) (i32.mul (local.get $count) (i32.const 4)))
+            (call $free (global.get $nodeMemoChain))))
+        (global.set $nodeMemoChain (local.get $grown))
+        (global.set $nodeMemoChainCapacity (local.get $capacity))))
+    (i32.store (i32.add (global.get $nodeMemoChain) (i32.mul (local.get $count) (i32.const 4))) (local.get $index))
+    (global.set $nodeMemoChainTop (i32.add (local.get $count) (i32.const 1))))
+
+  ;; Pops the top node of the chain.
+  (func $nodeMemoChainPop (result i32)
+    (global.set $nodeMemoChainTop (i32.sub (global.get $nodeMemoChainTop) (i32.const 1)))
+    (i32.load (i32.add (global.get $nodeMemoChain) (i32.mul (global.get $nodeMemoChainTop) (i32.const 4)))))

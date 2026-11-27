@@ -1,0 +1,369 @@
+  ;; The at-rules of active style sheets that the host reads outside the
+  ;; cascade: @font-face, @page and @keyframes rules, inside the @media
+  ;; rules that match the media environment (media_environment_set) and the
+  ;; @supports rules whose condition holds, and the keyframes of a
+  ;; @keyframes rule by offset.
+  (data (i32.const 0x036efd60) "fromtokeyframes")
+
+  ;; Whether the condition of rule $rule holds: an @media rule's (kind 4)
+  ;; media query list, an @supports rule's (kind 12) condition; 0 for
+  ;; another rule, whose prelude no condition evaluator reads.
+  (func $cssRuleConditionHolds (param $rule i32) (result i32)
+    (if (i32.eq (i32.load offset=4 (local.get $rule)) (i32.const 4))
+      (then (return (call $mediaMatches (i32.load offset=16 (local.get $rule)) (i32.const 0) (i32.load offset=20 (local.get $rule))))))
+    (if (i32.eq (i32.load offset=4 (local.get $rule)) (i32.const 12))
+      (then (return (call $supportsCondition (i32.load offset=16 (local.get $rule)) (i32.const 0) (i32.load offset=20 (local.get $rule))))))
+    (i32.const 0))
+
+  ;; Emits the handle of each rule from $rule on whose name is $name (ASCII
+  ;; case-insensitively), in rule order, through matching @media (kind 4)
+  ;; and @supports (kind 12) rules. Returns the count.
+  (func $cssActiveNamedEmit (param $rule i32) (param $name i32) (param $length i32) (result i32)
+    (local $count i32) (local $kind i32) (local $handle i64)
+    (block $done (loop $rules
+      (br_if $done (i32.eqz (local.get $rule)))
+      (local.set $kind (i32.load offset=4 (local.get $rule)))
+      (if (call $htmlEqualInsensitive (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule))
+            (local.get $name) (local.get $length))
+        (then
+          (local.set $handle (call $cssRuleHandle (local.get $rule)))
+          (call $cssUrlEmitNumber (i32.wrap_i64 (local.get $handle)))
+          (call $cssUrlEmitNumber (i32.wrap_i64 (i64.shr_u (local.get $handle) (i64.const 32))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1))))
+        (else
+          (if (call $cssRuleConditionHolds (local.get $rule))
+            (then
+              (local.set $count (i32.add (local.get $count)
+                (call $cssActiveNamedEmit (i32.load offset=36 (local.get $rule)) (local.get $name) (local.get $length))))))))
+      (local.set $rule (i32.load (local.get $rule)))
+      (br $rules)))
+    (local.get $count))
+
+  ;; The rules of sheet $sheet named $name (font-face, page, keyframes) that
+  ;; are active in the media environment: u64 rule handles in rule order as
+  ;; standard output; the count the result.
+  (func (export "css_active_named_rules") (param $sheet i32) (param $name i32) (param $length i32) (result i32)
+    (local $record i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $record (call $cssRequireSheet (local.get $sheet)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $name) (local.get $length)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (drop (call $cssActiveNamedEmit (i32.load offset=8 (local.get $record)) (local.get $name) (local.get $length)))
+    (global.set $serializeBuffer (call $allocateTransient (global.get $serializeCursor)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (local.set $count (call $cssActiveNamedEmit (i32.load offset=8 (local.get $record)) (local.get $name) (local.get $length)))
+    (call $setStringOutput (global.get $serializeBuffer) (global.get $serializeCursor))
+    (local.get $count))
+
+  ;; Whether a rule from $rule on, at any depth, is a @keyframes rule.
+  (func $cssDeclaresKeyframes (param $rule i32) (result i32)
+    (block $done (loop $rules
+      (br_if $done (i32.eqz (local.get $rule)))
+      (if (call $htmlEqualInsensitive (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule))
+            (i32.const 0x036efd66) (i32.const 9))
+        (then (return (i32.const 1))))
+      (if (call $cssDeclaresKeyframes (i32.load offset=36 (local.get $rule))) (then (return (i32.const 1))))
+      (local.set $rule (i32.load (local.get $rule)))
+      (br $rules)))
+    (i32.const 0))
+
+  ;; The active scope record of scope root $root, or 0 with an error.
+  (func $cssActiveScope (param $root i64) (result i32)
+    (local $node i32)
+    (call $slotReconcilePending)
+    (local.set $node (call $scopeRequireRoot (local.get $root)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (call $scopeActive (call $nodeIndexFromPointer (local.get $node))))
+
+  ;; Whether an active sheet of scope root $root (a document or a shadow
+  ;; root) holds a @keyframes rule. Without one, no element of the scope
+  ;; has an animation definition (animation-candidates.watpart
+  ;; css_tree_declares_keyframes).
+  (func $cssScopeDeclaresKeyframes (param $root i64) (result i32)
+    (local $scope i32) (local $index i32) (local $sheet i32)
+    (local.set $scope (call $cssActiveScope (local.get $root)))
+    (if (i32.eqz (local.get $scope)) (then (return (i32.const 0))))
+    (block $done (loop $sheets
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $scope))))
+      (local.set $sheet (call $cssRequireSheet
+        (i32.load (i32.add (i32.load offset=24 (local.get $scope)) (i32.mul (local.get $index) (i32.const 8))))))
+      (if (i32.eqz (local.get $sheet)) (then (return (i32.const 0))))
+      (if (call $cssDeclaresKeyframes (i32.load offset=8 (local.get $sheet))) (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sheets)))
+    (i32.const 0))
+
+
+  ;; The value of a name that is a <custom-ident> or a <string>: the
+  ;; decoded string or escaped identifier, else the text itself; its
+  ;; length in $cssNameValueLength.
+  (global $cssNameValueLength (mut i32) (i32.const 0))
+  (func $cssNameValue (param $pointer i32) (param $length i32) (result i32)
+    (local $quoted i32)
+    (global.set $cssNameValueLength (local.get $length))
+    (if (call $fieldIsEscapedIdent (local.get $pointer) (local.get $length))
+      (then
+        ;; An identifier's escapes decode as a string's do.
+        (local.set $quoted (call $allocateTransient (i32.add (local.get $length) (i32.const 2))))
+        (i32.store8 (local.get $quoted) (i32.const 34))
+        (memory.copy (i32.add (local.get $quoted) (i32.const 1)) (local.get $pointer) (local.get $length))
+        (i32.store8 (i32.add (local.get $quoted) (i32.add (local.get $length) (i32.const 1))) (i32.const 34))
+        (local.set $pointer (local.get $quoted))
+        (local.set $length (i32.add (local.get $length) (i32.const 2)))))
+    (if (i32.eqz (call $fieldIsQuotedString (local.get $pointer) (local.get $length))) (then (return (local.get $pointer))))
+    (global.set $cssNameValueLength (global.get $cssStringLength))
+    (global.get $cssStringPointer))
+  ;; The last @keyframes rule from $rule on whose prelude is $name, through
+  ;; matching @media and @supports rules, after $found; or $found. A name
+  ;; and a prelude match as the <custom-ident> or <string> value they hold
+  ;; (CSS Animations 1 §3.2, §4): "foo" names @keyframes foo.
+  (func $cssKeyframesFind (param $rule i32) (param $name i32) (param $length i32) (param $found i32) (result i32)
+    (local $kind i32) (local $prelude i32) (local $preludeLength i32)
+    (local.set $name (call $cssNameValue (local.get $name) (local.get $length)))
+    (local.set $length (global.get $cssNameValueLength))
+    (block $done (loop $rules
+      (br_if $done (i32.eqz (local.get $rule)))
+      (local.set $kind (i32.load offset=4 (local.get $rule)))
+      (if (call $htmlEqualInsensitive (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule))
+            (i32.const 0x036efd66) (i32.const 9))
+        (then
+          (local.set $prelude (call $cssNameValue (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule))))
+          (local.set $preludeLength (global.get $cssNameValueLength))
+          (if (call $stringsEqual (local.get $prelude) (local.get $preludeLength)
+                (local.get $name) (local.get $length))
+            (then (local.set $found (local.get $rule)))))
+        (else
+          (if (call $cssRuleConditionHolds (local.get $rule))
+            (then
+              (local.set $found
+                (call $cssKeyframesFind (i32.load offset=36 (local.get $rule)) (local.get $name) (local.get $length) (local.get $found)))))))
+      (local.set $rule (i32.load (local.get $rule)))
+      (br $rules)))
+    (local.get $found))
+
+  ;; The @keyframes rule named $name for scope root $root: the last one in
+  ;; the scope's active sheets in the media environment, or 0.
+  (func $cssKeyframesRuleOperation (export "css_keyframes_rule") (param $root i64) (param $name i32) (param $length i32) (result i64)
+    (local $scope i32) (local $index i32) (local $sheet i32) (local $found i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $name) (local.get $length)))
+      (then (call $continuationError) (return (i64.const 0))))
+    (local.set $scope (call $cssActiveScope (local.get $root)))
+    (if (i32.eqz (local.get $scope)) (then (return (i64.const 0))))
+    (block $done (loop $sheets
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $scope))))
+      (local.set $sheet (call $cssRequireSheet
+        (i32.load (i32.add (i32.load offset=24 (local.get $scope)) (i32.mul (local.get $index) (i32.const 8))))))
+      (if (i32.eqz (local.get $sheet)) (then (return (i64.const 0))))
+      (local.set $found (call $cssKeyframesFind (i32.load offset=8 (local.get $sheet)) (local.get $name) (local.get $length) (local.get $found)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sheets)))
+    (call $cssRuleHandle (local.get $found)))
+
+  ;; The canonical text of the keyframe selector list [$pointer, +$length)
+  ;; (CSS Animations 1 §3 and §6.2.2, keyText): the selectors joined by
+  ;; ", ", each trimmed of white space. A selector is from, as 0%, or to, as
+  ;; 100% (ASCII case-insensitive), or a <percentage>, which a
+  ;; <timeline-range-name> may precede (Scroll-driven Animations 1 §4.3),
+  ;; written in lowercase and one space. A percentage token is its number
+  ;; in canonical form ($cssNumberText) then %, so .5% is 0.5% and 1e1% is
+  ;; 10%; without a range name it is a <percentage [0,100]>. A math
+  ;; function of type <percentage> (CSS Values 4 §10,
+  ;; $lengthResolveNumberOrPercentage) keeps its text. Transient, its
+  ;; length in $cssKeyframeSelectorLength; 0 for an invalid list: an empty
+  ;; selector, another token, or a percentage token outside 0% to 100%
+  ;; without a range name.
+  (global $cssKeyframeSelectorLength (mut i32) (i32.const 0))
+  (func $cssKeyframeSelectorCanonical (param $pointer i32) (param $length i32) (result i32)
+    (local $out i32) (local $written i32) (local $cursor i32) (local $comma i32) (local $depth i32) (local $byte i32)
+    (local $start i32) (local $end i32) (local $numberEnd i32) (local $value f64) (local $text i32) (local $nameEnd i32)
+    (local $named i32)
+    (local.set $out (call $allocateTransient (i32.add (i32.mul (local.get $length) (i32.const 2)) (i32.const 32))))
+    (loop $selectors
+      ;; The selector ends at a comma outside parentheses.
+      (local.set $comma (local.get $cursor))
+      (block $found (loop $bytes
+        (br_if $found (i32.ge_u (local.get $comma) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $comma))))
+        (br_if $found (i32.and (i32.eqz (local.get $depth)) (i32.eq (local.get $byte) (i32.const 44))))
+        (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 41)) (i32.ne (local.get $depth) (i32.const 0)))
+          (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+        (local.set $comma (i32.add (local.get $comma) (i32.const 1)))
+        (br $bytes)))
+      (local.set $start (call $cssTrimStart (local.get $pointer) (local.get $cursor) (local.get $comma)))
+      (local.set $end (call $cssTrimEnd (local.get $pointer) (local.get $start) (local.get $comma)))
+      (if (i32.eq (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+      (if (local.get $written)
+        (then
+          (i32.store16 (i32.add (local.get $out) (local.get $written)) (i32.const 0x202c))
+          (local.set $written (i32.add (local.get $written) (i32.const 2)))))
+      (local.set $value (f64.const nan))
+      (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+            (i32.const 0x036efd60) (i32.const 4))
+        (then (local.set $value (f64.const 0))))
+      (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+            (i32.const 0x036efd64) (i32.const 2))
+        (then (local.set $value (f64.const 100))))
+      ;; $selector ends at the number of a selector, $next after a
+      ;; selector written whole.
+      (block $next (block $selector
+        (br_if $selector (f64.eq (local.get $value) (local.get $value)))
+        ;; A <timeline-range-name> (the list at 0x03602a5f) and white space.
+        (local.set $named (i32.const 0))
+        (local.set $nameEnd (local.get $start))
+        (block $nameScanned (loop $letters
+          (br_if $nameScanned (i32.ge_u (local.get $nameEnd) (local.get $end)))
+          (local.set $byte (i32.or (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 32)))
+          (br_if $nameScanned (i32.and (i32.ne (local.get $byte) (i32.const 45))
+            (i32.ge_u (i32.sub (local.get $byte) (i32.const 97)) (i32.const 26))))
+          (local.set $nameEnd (i32.add (local.get $nameEnd) (i32.const 1)))
+          (br $letters)))
+        (if (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+              (then (i32.and (call $selectorWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))))
+                (i32.ge_s (call $fieldMatchIndex (i32.const 0x03602a5f) (i32.const 7)
+                  (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $nameEnd) (local.get $start)) (i32.const 1))
+                  (i32.const 0))))
+              (else (i32.const 0)))
+          (then
+            (local.set $named (i32.const 1))
+            (block $lowered (loop $name
+              (br_if $lowered (i32.ge_u (local.get $start) (local.get $nameEnd)))
+              (i32.store8 (i32.add (local.get $out) (local.get $written))
+                (i32.or (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 32)))
+              (local.set $written (i32.add (local.get $written) (i32.const 1)))
+              (local.set $start (i32.add (local.get $start) (i32.const 1)))
+              (br $name)))
+            (i32.store8 (i32.add (local.get $out) (local.get $written)) (i32.const 32))
+            (local.set $written (i32.add (local.get $written) (i32.const 1)))
+            (local.set $start (call $cssTrimStart (local.get $pointer) (local.get $nameEnd) (local.get $end)))))
+        ;; A math function of type <percentage> keeps its text.
+        (if (i32.eq (call $lengthResolveNumberOrPercentage (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+              (i32.const 2))
+          (then
+            (memory.copy (i32.add (local.get $out) (local.get $written)) (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+            (local.set $written (i32.add (local.get $written) (i32.sub (local.get $end) (local.get $start))))
+            (br $next)))
+        (local.set $numberEnd (call $cssSignedNumberEnd (i32.add (local.get $pointer) (local.get $start)) (i32.add (local.get $pointer) (local.get $end))))
+        (if (i32.or (i32.eqz (local.get $numberEnd))
+              (i32.ne (i32.add (local.get $numberEnd) (i32.const 1)) (i32.add (local.get $pointer) (local.get $end))))
+          (then (return (i32.const 0))))
+        (if (i32.ne (i32.load8_u (local.get $numberEnd)) (i32.const 37)) (then (return (i32.const 0))))
+        (local.set $value (call $cssParseNumber (i32.add (local.get $pointer) (local.get $start))
+          (i32.sub (local.get $numberEnd) (i32.add (local.get $pointer) (local.get $start)))))
+        (if (i32.eqz (select
+              (f64.eq (f64.sub (local.get $value) (local.get $value)) (f64.const 0))
+              (i32.and (f64.ge (local.get $value) (f64.const 0)) (f64.le (local.get $value) (f64.const 100)))
+              (local.get $named)))
+          (then (return (i32.const 0)))))
+      (local.set $text (call $cssNumberText (local.get $value)))
+      (memory.copy (i32.add (local.get $out) (local.get $written)) (local.get $text) (global.get $cssNumberTextLength))
+      (local.set $written (i32.add (local.get $written) (global.get $cssNumberTextLength)))
+      (i32.store8 (i32.add (local.get $out) (local.get $written)) (i32.const 37))
+      (local.set $written (i32.add (local.get $written) (i32.const 1))))
+      (local.set $cursor (i32.add (local.get $comma) (i32.const 1)))
+      (br_if $selectors (i32.lt_u (local.get $comma) (local.get $length))))
+    (global.set $cssKeyframeSelectorLength (local.get $written))
+    (local.get $out))
+
+  ;; The offset of keyframe selector [$start, $end) of $pointer, ASCII
+  ;; whitespace trimmed: 0 for from, 1 for to, else the number that starts
+  ;; it divided by 100; NaN for an offset that is not finite or outside 0
+  ;; to 1.
+  (func $cssKeyframeOffset (param $pointer i32) (param $start i32) (param $end i32) (result f64)
+    (local $offset f64)
+    (local.set $start (call $cssTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+    (local.set $end (call $cssTrimEnd (local.get $pointer) (local.get $start) (local.get $end)))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+          (i32.const 0x036efd60) (i32.const 4))
+      (then (return (f64.const 0))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+          (i32.const 0x036efd64) (i32.const 2))
+      (then (return (f64.const 1))))
+    (local.set $offset (f64.div
+      (call $fieldParseFloat (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+      (f64.const 100)))
+    (if (i32.and (f64.ge (local.get $offset) (f64.const 0)) (f64.le (local.get $offset) (f64.const 1)))
+      (then (return (local.get $offset))))
+    (f64.const nan))
+
+  ;; The keyframes of @keyframes rule $handle, ordered by offset: each
+  ;; record (KEYFRAME_RECORD_SIZE bytes) is the offset (f64), the index of
+  ;; the keyframe at that offset (u32; the records of one offset share it),
+  ;; and the handle of a keyframe rule whose selector list names the offset
+  ;; (u64). The records of one offset keep rule order, so later
+  ;; declarations override earlier ones. Selectors with an offset outside 0
+  ;; to 1 name none. Standard output; the record count the result.
+  (global $KEYFRAME_RECORD_SIZE i32 (i32.const 24))
+  (global $KEYFRAME_RECORD_OFFSET i32 (i32.const 0))
+  (global $KEYFRAME_RECORD_FRAME i32 (i32.const 8))
+  (global $KEYFRAME_RECORD_RULE i32 (i32.const 16))
+  (func $cssKeyframesFramesOperation (export "css_keyframes_frames") (param $handle i64) (result i32)
+    (local $rule i32) (local $frame i32) (local $count i32) (local $capacity i32) (local $records i32)
+    (local $pointer i32) (local $length i32) (local $start i32) (local $index i32) (local $offset f64)
+    (local $record i32) (local $previous i32) (local $frameIndex i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    ;; Each selector of a frame is at least one byte and a comma.
+    (local.set $frame (i32.load offset=36 (local.get $rule)))
+    (block $counted (loop $frames
+      (br_if $counted (i32.eqz (local.get $frame)))
+      (local.set $capacity (i32.add (local.get $capacity)
+        (i32.add (i32.div_u (i32.load offset=20 (local.get $frame)) (i32.const 2)) (i32.const 1))))
+      (local.set $frame (i32.load (local.get $frame)))
+      (br $frames)))
+    (local.set $records (call $allocateTransient
+      (i32.add (i32.mul (local.get $capacity) (global.get $KEYFRAME_RECORD_SIZE)) (i32.const 8))))
+    (local.set $frame (i32.load offset=36 (local.get $rule)))
+    (block $collected (loop $frames
+      (br_if $collected (i32.eqz (local.get $frame)))
+      (local.set $pointer (i32.load offset=16 (local.get $frame)))
+      (local.set $length (i32.load offset=20 (local.get $frame)))
+      (local.set $start (i32.const 0))
+      (local.set $index (i32.const 0))
+      (block $selectors (loop $bytes
+        (if (if (result i32) (i32.ge_u (local.get $index) (local.get $length))
+              (then (i32.const 1))
+              (else (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 44))))
+          (then
+            (local.set $offset (call $cssKeyframeOffset (local.get $pointer) (local.get $start) (local.get $index)))
+            (if (f64.eq (local.get $offset) (local.get $offset))
+              (then
+                ;; Insert after every record with an offset at most this one.
+                (local.set $record (i32.add (local.get $records) (i32.mul (local.get $count) (global.get $KEYFRAME_RECORD_SIZE))))
+                (block $placed (loop $shift
+                  (br_if $placed (i32.eq (local.get $record) (local.get $records)))
+                  (local.set $previous (i32.sub (local.get $record) (global.get $KEYFRAME_RECORD_SIZE)))
+                  (br_if $placed (f64.le (f64.load (local.get $previous)) (local.get $offset)))
+                  (memory.copy (local.get $record) (local.get $previous) (global.get $KEYFRAME_RECORD_SIZE))
+                  (local.set $record (local.get $previous))
+                  (br $shift)))
+                (f64.store offset=$KEYFRAME_RECORD_OFFSET (local.get $record) (local.get $offset))
+                (i64.store offset=$KEYFRAME_RECORD_RULE (local.get $record) (call $cssRuleHandle (local.get $frame)))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+            (br_if $selectors (i32.ge_u (local.get $index) (local.get $length)))
+            (local.set $start (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+      (local.set $frame (i32.load (local.get $frame)))
+      (br $frames)))
+    ;; Number the keyframes: one per distinct offset.
+    (local.set $index (i32.const 0))
+    (local.set $frameIndex (i32.const -1))
+    (block $numbered (loop $numbering
+      (br_if $numbered (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $index) (global.get $KEYFRAME_RECORD_SIZE))))
+      (if (i32.or (i32.eqz (local.get $index))
+            (f64.ne (f64.load (local.get $record)) (f64.load (i32.sub (local.get $record) (global.get $KEYFRAME_RECORD_SIZE)))))
+        (then (local.set $frameIndex (i32.add (local.get $frameIndex) (i32.const 1)))))
+      (i32.store offset=$KEYFRAME_RECORD_FRAME (local.get $record) (local.get $frameIndex))
+      (i32.store offset=12 (local.get $record) (i32.const 0))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $numbering)))
+    (call $setStringOutput (local.get $records) (i32.mul (local.get $count) (global.get $KEYFRAME_RECORD_SIZE)))
+    (local.get $count))

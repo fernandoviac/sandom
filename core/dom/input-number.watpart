@@ -1,0 +1,1270 @@
+  ;; The number and range input types (HTML §4.10.5.1.12, §4.10.5.1.13):
+  ;; their value sanitization, their minimum, maximum, step and step base,
+  ;; the validity flags rangeUnderflow, rangeOverflow and stepMismatch,
+  ;; valueAsNumber, and stepUp() and stepDown() (HTML §4.10.5.4).
+  ;;
+  ;; Numbers are f64. Each number keeps the count of decimals of the text it
+  ;; came from ($numberDecimals): a stepped value rounds to the most
+  ;; decimals of the value, the step and the step base, so 0.2 stepped by
+  ;; 0.1 writes 0.3, as in Chrome.
+
+  (global $INPUT_TYPE_NUMBER_BIT i32 (i32.const 0x10000))
+  (global $INPUT_TYPE_RANGE_BIT i32 (i32.const 0x20000))
+  ;; The sanitization code of the number type ($inputControlSanitizeAs).
+  (global $INPUT_SANITIZE_NUMBER i32 (i32.const 16))
+  ;; The results of input_control_step and input_control_value_as_number_set.
+  (global $NUMBER_STEP_UNCHANGED i32 (i32.const 0))
+  (global $NUMBER_STEP_CHANGED i32 (i32.const 1))
+  (global $NUMBER_STEP_NOT_APPLICABLE i32 (i32.const 2))
+  (global $NUMBER_STEP_ANY i32 (i32.const 3))
+
+  (data (i32.const 0x036f9400) "min\00max\00step\00any\00")
+  (data (i32.const 0x036f9420) "Value must be greater than or equal to ")
+  (data (i32.const 0x036f9450) "Value must be less than or equal to ")
+  (data (i32.const 0x036f9480) "Please enter a valid value. The two nearest valid values are ")
+  (data (i32.const 0x036f94c0) " and ")
+  (data (i32.const 0x036f94c8) "Please enter a valid value. The nearest valid value is ")
+  (data (i32.const 0x036f9500) ".")
+  (data (i32.const 0x036f9508) "Please enter a number.")
+
+  ;; The decimals of the last number that $numberParse read: its fraction
+  ;; digits less its exponent, at least 0.
+  (global $numberDecimals (mut i32) (i32.const 0))
+
+  (func $inputIsNumber (param $index i32) (result i32)
+    (i32.eq (call $selectorInputTypeBit (local.get $index)) (global.get $INPUT_TYPE_NUMBER_BIT)))
+  (func $inputIsRange (param $index i32) (result i32)
+    (i32.eq (call $selectorInputTypeBit (local.get $index)) (global.get $INPUT_TYPE_RANGE_BIT)))
+  ;; A number or a range input: the types with a numeric value, a minimum,
+  ;; a maximum and a step.
+  (func $inputIsNumeric (param $index i32) (result i32)
+    (i32.or (call $inputIsNumber (local.get $index)) (call $inputIsRange (local.get $index))))
+
+  ;; The sanitization code of input $index: its control type, or
+  ;; INPUT_SANITIZE_NUMBER for a number input.
+  (func $inputSanitizeType (param $index i32) (result i32)
+    (local $bit i32)
+    (if (call $inputIsNumber (local.get $index)) (then (return (global.get $INPUT_SANITIZE_NUMBER))))
+    (local.set $bit (call $inputDateBit (local.get $index)))
+    (if (local.get $bit) (then (return (i32.add (global.get $INPUT_SANITIZE_DATE_BASE) (i32.ctz (local.get $bit))))))
+    (call $inputControlType (local.get $index)))
+
+  (func $numberDigit (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (local $byte i32)
+    (if (i32.ge_u (local.get $at) (local.get $length)) (then (return (i32.const 0))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $at))))
+    (i32.and (i32.ge_u (local.get $byte) (i32.const 0x30)) (i32.le_u (local.get $byte) (i32.const 0x39))))
+
+  (func $numberDigitsEnd (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (block $done (loop $digits
+      (br_if $done (i32.eqz (call $numberDigit (local.get $pointer) (local.get $at) (local.get $length))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $digits)))
+    (local.get $at))
+
+  (func $numberByteIs (param $pointer i32) (param $at i32) (param $length i32) (param $byte i32) (result i32)
+    (if (i32.ge_u (local.get $at) (local.get $length)) (then (return (i32.const 0))))
+    (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (local.get $byte)))
+
+  ;; Whether [$pointer, +$length) is a valid floating-point number (HTML
+  ;; §2.3.4.3): an optional "-", digits with an optional "." and digits,
+  ;; or "." and digits, then an optional "e" or "E", an optional sign and
+  ;; digits; and its value is finite.
+  (func $numberValidText (param $pointer i32) (param $length i32) (result i32)
+    (local $at i32) (local $end i32)
+    (if (call $numberByteIs (local.get $pointer) (i32.const 0) (local.get $length) (i32.const 0x2d))
+      (then (local.set $at (i32.const 1))))
+    (local.set $end (call $numberDigitsEnd (local.get $pointer) (local.get $at) (local.get $length)))
+    (if (call $numberByteIs (local.get $pointer) (local.get $end) (local.get $length) (i32.const 0x2e))
+      (then
+        (if (i32.eqz (call $numberDigit (local.get $pointer) (i32.add (local.get $end) (i32.const 1)) (local.get $length)))
+          (then (return (i32.const 0))))
+        (local.set $end (call $numberDigitsEnd (local.get $pointer) (i32.add (local.get $end) (i32.const 1)) (local.get $length))))
+      (else
+        (if (i32.eq (local.get $end) (local.get $at)) (then (return (i32.const 0))))))
+    (if (i32.or (call $numberByteIs (local.get $pointer) (local.get $end) (local.get $length) (i32.const 0x65))
+          (call $numberByteIs (local.get $pointer) (local.get $end) (local.get $length) (i32.const 0x45)))
+      (then
+        (local.set $at (i32.add (local.get $end) (i32.const 1)))
+        (if (i32.or (call $numberByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2b))
+              (call $numberByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2d)))
+          (then (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+        (local.set $end (call $numberDigitsEnd (local.get $pointer) (local.get $at) (local.get $length)))
+        (if (i32.eq (local.get $end) (local.get $at)) (then (return (i32.const 0))))))
+    (if (i32.ne (local.get $end) (local.get $length)) (then (return (i32.const 0))))
+    (f64.eq (call $numberParse (local.get $pointer) (local.get $length))
+      (call $numberParse (local.get $pointer) (local.get $length))))
+
+  ;; The rules for parsing floating-point number values (HTML §2.3.4.3):
+  ;; NaN for an error, also for a value that rounds past the largest
+  ;; finite number; -0 reads as 0. Sets $numberDecimals.
+  (func $numberParse (param $pointer i32) (param $length i32) (result f64)
+    (local $at i32) (local $start i32) (local $end i32) (local $fraction i32) (local $exponent i32)
+    (local $exponentNegative i32) (local $mark i32) (local $value f64) (local $decimals i32)
+    (global.set $numberDecimals (i32.const 0))
+    (local.set $at (call $htmlSkipWhitespace (local.get $pointer) (i32.const 0) (local.get $length)))
+    (if (i32.ge_u (local.get $at) (local.get $length)) (then (return (f64.const nan))))
+    (local.set $start (local.get $at))
+    (if (call $numberByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2d))
+      (then (local.set $at (i32.add (local.get $at) (i32.const 1))))
+      (else
+        (if (call $numberByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2b))
+          (then
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (local.set $start (local.get $at))))))
+    (if (i32.ge_u (local.get $at) (local.get $length)) (then (return (f64.const nan))))
+    (local.set $end (call $numberDigitsEnd (local.get $pointer) (local.get $at) (local.get $length)))
+    (if (i32.eq (local.get $end) (local.get $at))
+      (then
+        ;; "." and a digit start a fraction of zero; anything else is an error.
+        (if (i32.eqz (i32.and (call $numberByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2e))
+              (call $numberDigit (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length))))
+          (then (return (f64.const nan))))))
+    (if (i32.and (call $numberByteIs (local.get $pointer) (local.get $end) (local.get $length) (i32.const 0x2e))
+          (call $numberDigit (local.get $pointer) (i32.add (local.get $end) (i32.const 1)) (local.get $length)))
+      (then
+        (local.set $mark (call $numberDigitsEnd (local.get $pointer) (i32.add (local.get $end) (i32.const 1)) (local.get $length)))
+        (local.set $fraction (i32.sub (local.get $mark) (i32.add (local.get $end) (i32.const 1))))
+        (local.set $end (local.get $mark))))
+    (if (i32.or (call $numberByteIs (local.get $pointer) (local.get $end) (local.get $length) (i32.const 0x65))
+          (call $numberByteIs (local.get $pointer) (local.get $end) (local.get $length) (i32.const 0x45)))
+      (then
+        (local.set $mark (i32.add (local.get $end) (i32.const 1)))
+        (if (call $numberByteIs (local.get $pointer) (local.get $mark) (local.get $length) (i32.const 0x2d))
+          (then (local.set $exponentNegative (i32.const 1)) (local.set $mark (i32.add (local.get $mark) (i32.const 1))))
+          (else (if (call $numberByteIs (local.get $pointer) (local.get $mark) (local.get $length) (i32.const 0x2b))
+            (then (local.set $mark (i32.add (local.get $mark) (i32.const 1)))))))
+        (if (call $numberDigit (local.get $pointer) (local.get $mark) (local.get $length))
+          (then
+            (local.set $at (local.get $mark))
+            (local.set $mark (call $numberDigitsEnd (local.get $pointer) (local.get $mark) (local.get $length)))
+            (block $read (loop $digits
+              (br_if $read (i32.ge_u (local.get $at) (local.get $mark)))
+              (if (i32.lt_u (local.get $exponent) (i32.const 100000))
+                (then (local.set $exponent (i32.add (i32.mul (local.get $exponent) (i32.const 10))
+                  (i32.sub (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (i32.const 0x30))))))
+              (local.set $at (i32.add (local.get $at) (i32.const 1)))
+              (br $digits)))
+            (local.set $end (local.get $mark))))))
+    (local.set $value (call $cssParseNumber (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))))
+    (if (i32.eqz (f64.lt (f64.abs (local.get $value)) (f64.const inf))) (then (return (f64.const nan))))
+    (local.set $decimals (select (i32.sub (local.get $fraction) (local.get $exponent))
+      (i32.add (local.get $fraction) (local.get $exponent)) (i32.eqz (local.get $exponentNegative))))
+    (global.set $numberDecimals (select (local.get $decimals) (i32.const 0) (i32.gt_s (local.get $decimals) (i32.const 0))))
+    (f64.add (local.get $value) (f64.const 0)))
+
+  ;; The characters of [$pointer, +$length) that a user can type into a
+  ;; number input, as Chrome takes them: ASCII digits, ".", ",", "+", "-",
+  ;; "e" and "E". A transient copy; its length in $numberTypedTextLength.
+  (global $numberTypedTextLength (mut i32) (i32.const 0))
+  (func $numberTypedText (param $pointer i32) (param $length i32) (result i32)
+    (local $copy i32) (local $read i32) (local $write i32) (local $byte i32)
+    (local.set $copy (call $allocateTransient (i32.add (local.get $length) (i32.const 1))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $read) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $read))))
+      (if (i32.or (i32.and (i32.ge_u (local.get $byte) (i32.const 0x30)) (i32.le_u (local.get $byte) (i32.const 0x39)))
+            (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 0x2e)) (i32.eq (local.get $byte) (i32.const 0x2c)))
+              (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 0x2b)) (i32.eq (local.get $byte) (i32.const 0x2d)))
+                (i32.or (i32.eq (local.get $byte) (i32.const 0x65)) (i32.eq (local.get $byte) (i32.const 0x45))))))
+        (then
+          (i32.store8 (i32.add (local.get $copy) (local.get $write)) (local.get $byte))
+          (local.set $write (i32.add (local.get $write) (i32.const 1)))))
+      (local.set $read (i32.add (local.get $read) (i32.const 1)))
+      (br $bytes)))
+    (global.set $numberTypedTextLength (local.get $write))
+    (local.get $copy))
+
+  ;; The value sanitization algorithm of the number type: a value that is
+  ;; not a valid floating-point number becomes the empty string.
+  (func $numberSanitize (param $pointer i32) (param $length i32)
+    (if (call $numberValidText (local.get $pointer) (local.get $length))
+      (then (call $setStringOutput (local.get $pointer) (local.get $length)))
+      (else (call $setStringOutput (i32.const 0) (i32.const 0)))))
+
+  ;; The number of attribute $name of $index by the rules for parsing
+  ;; floating-point number values, NaN when it is absent or an error.
+  (func $numberAttribute (param $index i32) (param $name i32) (param $nameLength i32) (result f64)
+    (local $attribute i32)
+    (global.set $numberDecimals (i32.const 0))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (local.get $name) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (f64.const nan))))
+    (call $numberParse (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+
+  ;; The minimum and the maximum of $index; those of a range input come
+  ;; from $rangeMinimum and $rangeMaximum.
+  (func $numberMinimum (param $index i32) (result f64)
+    (local $bit i32)
+    (if (call $inputIsRange (local.get $index)) (then (return (call $rangeMinimum (local.get $index)))))
+    (local.set $bit (call $inputDateBit (local.get $index)))
+    (if (local.get $bit) (then (return (call $dateAttribute (local.get $index) (local.get $bit) (i32.const 0x036f9400) (i32.const 3)))))
+    (call $numberAttribute (local.get $index) (i32.const 0x036f9400) (i32.const 3)))
+  (func $numberMaximum (param $index i32) (result f64)
+    (local $bit i32)
+    (if (call $inputIsRange (local.get $index)) (then (return (call $rangeMaximum (local.get $index)))))
+    (local.set $bit (call $inputDateBit (local.get $index)))
+    (if (local.get $bit) (then (return (call $dateAttribute (local.get $index) (local.get $bit) (i32.const 0x036f9404) (i32.const 3)))))
+    (call $numberAttribute (local.get $index) (i32.const 0x036f9404) (i32.const 3)))
+  ;; The minimum and the maximum of $index as a range input: the default
+  ;; minimum is 0 and the default maximum 100, and a maximum below the
+  ;; minimum is the minimum (HTML §4.10.5.1.13).
+  (func $rangeMinimum (param $index i32) (result f64)
+    (local $minimum f64)
+    (local.set $minimum (call $numberAttribute (local.get $index) (i32.const 0x036f9400) (i32.const 3)))
+    (if (f64.ne (local.get $minimum) (local.get $minimum))
+      (then (global.set $numberDecimals (i32.const 0)) (return (f64.const 0))))
+    (local.get $minimum))
+  (func $rangeMaximum (param $index i32) (result f64)
+    (local $maximum f64) (local $decimals i32) (local $minimum f64)
+    (local.set $maximum (call $numberAttribute (local.get $index) (i32.const 0x036f9404) (i32.const 3)))
+    (local.set $decimals (global.get $numberDecimals))
+    (if (f64.ne (local.get $maximum) (local.get $maximum)) (then (local.set $maximum (f64.const 100)) (local.set $decimals (i32.const 0))))
+    (local.set $minimum (call $rangeMinimum (local.get $index)))
+    (if (f64.lt (local.get $maximum) (local.get $minimum))
+      (then (return (local.get $minimum))))
+    (global.set $numberDecimals (local.get $decimals))
+    (local.get $maximum))
+  ;; The type attribute of input $index changes from range: its value
+  ;; becomes the range value that the getter gave, so the new type
+  ;; sanitizes that value (HTML §4.10.5, "type attribute changes state").
+  (func $rangeKeepValue (param $index i32)
+    (call $inputControlValueAs (local.get $index) (i32.const 0) (i32.const 0))
+    (call $rangeSanitize (local.get $index) (global.get $outputPointer) (global.get $outputLength))
+    (if (i32.and (i32.load offset=4 (call $selectionNode (local.get $index))) (i32.const 8))
+      (then (drop (call $inputControlSetValue (local.get $index) (global.get $outputPointer) (global.get $outputLength))))
+      (else (call $inputControlOverrideSet (local.get $index) (global.get $outputPointer) (global.get $outputLength)))))
+  ;; The value of control $index as the value getter, form submission and
+  ;; the validity flags read it, as the output: for a number input the
+  ;; sanitized text that the user typed ($inputControlValue keeps that
+  ;; text), for a range input its value sanitized against its minimum,
+  ;; maximum and step ($rangeSanitize), for any other control its value.
+  (func $inputControlApiValue (param $index i32) (result i32)
+    (drop (call $inputControlValue (local.get $index)))
+    (if (call $inputIsNumber (local.get $index))
+      (then (call $numberSanitize (global.get $outputPointer) (global.get $outputLength))))
+    (if (call $inputIsRange (local.get $index))
+      (then (call $rangeSanitize (local.get $index) (global.get $outputPointer) (global.get $outputLength))))
+    (if (call $inputIsColor (local.get $index))
+      (then (call $colorWellSanitize (local.get $index) (global.get $outputPointer) (global.get $outputLength))))
+    (if (call $inputIsFile (local.get $index)) (then (call $fileValue (local.get $index))))
+    (i32.const 1))
+
+  ;; The value sanitization algorithm of the range type, as the output: a
+  ;; value that is not a valid floating-point number becomes the default
+  ;; value (the minimum plus half the difference to the maximum, or the
+  ;; minimum when the maximum is below it); a value below the minimum
+  ;; becomes the minimum, one above the maximum the maximum; a value that
+  ;; suffers from a step mismatch rounds to the nearest aligned value
+  ;; within the minimum and the maximum, the greater one of two. The
+  ;; result is the best representation of the number. Each read applies
+  ;; it, so a change of min, max or step applies at once.
+  (func $rangeSanitize (param $index i32) (param $pointer i32) (param $length i32)
+    (local $value f64) (local $decimals i32) (local $minimum f64) (local $maximum f64)
+    (local $k f64) (local $low f64) (local $high f64)
+    (local.set $minimum (call $rangeMinimum (local.get $index)))
+    (local.set $maximum (call $rangeMaximum (local.get $index)))
+    (global.set $numberDecimals (i32.const 0))
+    (if (call $numberValidText (local.get $pointer) (local.get $length))
+      (then
+        (local.set $value (call $numberParse (local.get $pointer) (local.get $length)))
+        (local.set $decimals (global.get $numberDecimals)))
+      (else
+        (local.set $value (f64.add (local.get $minimum) (f64.div (f64.sub (local.get $maximum) (local.get $minimum)) (f64.const 2))))
+        (local.set $decimals (i32.const 16))))
+    (if (f64.lt (local.get $value) (local.get $minimum)) (then (local.set $value (local.get $minimum))))
+    (if (f64.gt (local.get $value) (local.get $maximum)) (then (local.set $value (local.get $maximum))))
+    (if (call $numberStepLoad (local.get $index))
+      (then
+        (if (i32.eqz (call $numberAligned (local.get $value) (local.get $decimals)))
+          (then
+            (local.set $k (f64.div (f64.sub (local.get $value) (global.get $numberStepBaseValue)) (global.get $numberStepValue)))
+            (local.set $low (call $numberStepAt (f64.floor (local.get $k)) (local.get $decimals)))
+            (local.set $high (call $numberStepAt (f64.ceil (local.get $k)) (local.get $decimals)))
+            ;; The nearer of the two, the greater when they are as near.
+            (local.set $value (select (local.get $low) (local.get $high)
+              (f64.lt (f64.sub (local.get $value) (local.get $low)) (f64.sub (local.get $high) (local.get $value)))))
+            (if (f64.gt (local.get $value) (local.get $maximum)) (then (local.set $value (local.get $low))))
+            (if (f64.lt (local.get $value) (local.get $minimum)) (then (local.set $value (local.get $high))))))))
+    (call $setStringOutput (call $cssNumberText (f64.add (local.get $value) (f64.const 0))) (global.get $cssNumberTextLength)))
+
+  ;; Whether number input $index suffers from bad input: the user typed
+  ;; text that is not a valid floating-point number.
+  (func $numberBadInput (param $index i32) (result i32)
+    (drop (call $inputControlValue (local.get $index)))
+    (if (i32.eqz (global.get $outputLength)) (then (return (i32.const 0))))
+    (i32.eqz (call $numberValidText (global.get $outputPointer) (global.get $outputLength))))
+
+  ;; The value of $index as a number (the algorithm to convert a string to
+  ;; a number), NaN for an empty value; its decimals in $numberDecimals.
+  (func $numberValue (param $index i32) (result f64)
+    (local $bit i32)
+    (drop (call $inputControlApiValue (local.get $index)))
+    (global.set $numberDecimals (i32.const 0))
+    (if (i32.eqz (global.get $outputLength)) (then (return (f64.const nan))))
+    (local.set $bit (call $inputDateBit (local.get $index)))
+    (if (local.get $bit) (then (return (call $dateParse (local.get $bit) (global.get $outputPointer) (global.get $outputLength)))))
+    (call $numberParse (global.get $outputPointer) (global.get $outputLength)))
+
+  ;; The allowed value step of $index: the step attribute, when it parses
+  ;; to a number above zero, else the default step 1 (the step scale factor
+  ;; of the number type is 1); NaN for "any". Its decimals in
+  ;; $numberDecimals.
+  (func $numberStep (param $index i32) (result f64)
+    (local $attribute i32) (local $step f64)
+    (if (call $inputDateBit (local.get $index))
+      (then (return (call $dateStep (local.get $index) (call $inputDateBit (local.get $index))))))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036f9408) (i32.const 4)))
+    (global.set $numberDecimals (i32.const 0))
+    (if (i32.eqz (local.get $attribute)) (then (return (f64.const 1))))
+    (if (call $attributeNameMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (i32.const 0x036f940d) (i32.const 3) (i32.const 1))
+      (then (return (f64.const nan))))
+    (local.set $step (call $numberParse (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+    (if (f64.gt (local.get $step) (f64.const 0)) (then (return (local.get $step))))
+    (global.set $numberDecimals (i32.const 0))
+    (f64.const 1))
+
+  ;; The step base of $index: its minimum, else the number of its value
+  ;; content attribute, else 0. Its decimals in $numberDecimals.
+  (func $numberStepBase (param $index i32) (result f64)
+    (local $base f64)
+    (if (call $inputDateBit (local.get $index))
+      (then (return (call $dateStepBase (local.get $index) (call $inputDateBit (local.get $index))))))
+    (local.set $base (call $numberMinimum (local.get $index)))
+    (if (f64.eq (local.get $base) (local.get $base)) (then (return (local.get $base))))
+    (local.set $base (call $numberAttribute (local.get $index) (i32.const 0x036e5830) (i32.const 5)))
+    (if (f64.eq (local.get $base) (local.get $base)) (then (return (local.get $base))))
+    (global.set $numberDecimals (i32.const 0))
+    (f64.const 0))
+
+  ;; $value rounded to $decimals decimals (at most 16).
+  (func $numberRound (param $value f64) (param $decimals i32) (result f64)
+    (local $scale f64)
+    (if (i32.gt_s (local.get $decimals) (i32.const 16)) (then (return (local.get $value))))
+    (local.set $scale (call $numberPowerOfTen (local.get $decimals)))
+    (f64.div (f64.nearest (f64.mul (local.get $value) (local.get $scale))) (local.get $scale)))
+
+  (func $numberPowerOfTen (param $exponent i32) (result f64)
+    (local $result f64)
+    (local.set $result (f64.const 1))
+    (block $done (loop $multiply
+      (br_if $done (i32.le_s (local.get $exponent) (i32.const 0)))
+      (local.set $result (f64.mul (local.get $result) (f64.const 10)))
+      (local.set $exponent (i32.sub (local.get $exponent) (i32.const 1)))
+      (br $multiply)))
+    (local.get $result))
+
+  ;; The step state of $index for $numberAligned and $numberAlignedNear:
+  ;; the allowed value step, the step base and the decimals to round to.
+  (global $numberStepValue (mut f64) (f64.const 1))
+  (global $numberStepBaseValue (mut f64) (f64.const 0))
+  (global $numberStepDecimals (mut i32) (i32.const 0))
+  ;; Loads the step state of $index; 0 when its step is "any".
+  (func $numberStepLoad (param $index i32) (result i32)
+    (local $decimals i32)
+    (global.set $numberStepValue (call $numberStep (local.get $index)))
+    (local.set $decimals (global.get $numberDecimals))
+    (global.set $numberStepBaseValue (call $numberStepBase (local.get $index)))
+    (if (i32.gt_s (global.get $numberDecimals) (local.get $decimals)) (then (local.set $decimals (global.get $numberDecimals))))
+    (global.set $numberStepDecimals (local.get $decimals))
+    (f64.eq (global.get $numberStepValue) (global.get $numberStepValue)))
+
+  ;; The value base + $k × step, rounded to the step decimals and to
+  ;; $decimals.
+  (func $numberStepAt (param $k f64) (param $decimals i32) (result f64)
+    (if (i32.lt_s (local.get $decimals) (global.get $numberStepDecimals)) (then (local.set $decimals (global.get $numberStepDecimals))))
+    (call $numberRound (f64.add (global.get $numberStepBaseValue) (f64.mul (local.get $k) (global.get $numberStepValue)))
+      (local.get $decimals)))
+
+  ;; Whether $value (with $decimals decimals), less the step base, is an
+  ;; integral multiple of the step.
+  (func $numberAligned (param $value f64) (param $decimals i32) (result i32)
+    (local $k f64)
+    (if (i32.lt_s (local.get $decimals) (global.get $numberStepDecimals)) (then (local.set $decimals (global.get $numberStepDecimals))))
+    (local.set $k (f64.nearest (f64.div (f64.sub (local.get $value) (global.get $numberStepBaseValue)) (global.get $numberStepValue))))
+    (f64.eq (call $numberStepAt (local.get $k) (local.get $decimals)) (call $numberRound (local.get $value) (local.get $decimals))))
+
+  ;; The aligned value nearest to $value on the side $up (1 at or above, 0
+  ;; at or below).
+  (func $numberAlignedNear (param $value f64) (param $decimals i32) (param $up i32) (result f64)
+    (local $k f64)
+    (if (call $numberAligned (local.get $value) (local.get $decimals))
+      (then (return (call $numberRound (local.get $value)
+        (select (local.get $decimals) (global.get $numberStepDecimals) (i32.gt_s (local.get $decimals) (global.get $numberStepDecimals)))))))
+    (local.set $k (f64.div (f64.sub (local.get $value) (global.get $numberStepBaseValue)) (global.get $numberStepValue)))
+    (call $numberStepAt (select (f64.ceil (local.get $k)) (f64.floor (local.get $k)) (local.get $up)) (local.get $decimals)))
+
+  ;; rangeUnderflow, rangeOverflow, stepMismatch and badInput of a number
+  ;; input, and the first three of a date or time input. A time input with
+  ;; a maximum below its minimum has a reversed range (HTML §4.10.5.1.10,
+  ;; a periodic domain): its value suffers from both an underflow and an
+  ;; overflow when it is above the maximum and below the minimum.
+  (func $numberValidityFlags (param $index i32) (result i32)
+    (local $value f64) (local $decimals i32) (local $minimum f64) (local $maximum f64) (local $flags i32)
+    (if (i32.eqz (i32.or (call $inputIsNumber (local.get $index)) (i32.ne (call $inputDateBit (local.get $index)) (i32.const 0))))
+      (then (return (i32.const 0))))
+    (if (call $inputIsNumber (local.get $index))
+      (then (if (call $numberBadInput (local.get $index)) (then (return (global.get $VALIDITY_BAD_INPUT))))))
+    ;; Date fields whose parts name no valid value (input-date-fields.watpart).
+    (if (call $dateFieldsBadInput (local.get $index)) (then (return (global.get $VALIDITY_BAD_INPUT))))
+    (local.set $value (call $numberValue (local.get $index)))
+    (local.set $decimals (global.get $numberDecimals))
+    (if (f64.ne (local.get $value) (local.get $value)) (then (return (i32.const 0))))
+    (local.set $minimum (call $numberMinimum (local.get $index)))
+    (local.set $maximum (call $numberMaximum (local.get $index)))
+    (if (i32.and (i32.eq (call $inputDateBit (local.get $index)) (global.get $INPUT_TYPE_TIME_BIT))
+          (f64.lt (local.get $maximum) (local.get $minimum)))
+      (then
+        (if (i32.and (f64.gt (local.get $value) (local.get $maximum)) (f64.lt (local.get $value) (local.get $minimum)))
+          (then (local.set $flags (i32.or (global.get $VALIDITY_RANGE_UNDERFLOW) (global.get $VALIDITY_RANGE_OVERFLOW))))))
+      (else
+        (if (f64.lt (local.get $value) (local.get $minimum))
+          (then (local.set $flags (global.get $VALIDITY_RANGE_UNDERFLOW))))
+        (if (f64.gt (local.get $value) (local.get $maximum))
+          (then (local.set $flags (i32.or (local.get $flags) (global.get $VALIDITY_RANGE_OVERFLOW)))))))
+    (if (call $numberStepLoad (local.get $index))
+      (then
+        (if (i32.eqz (call $numberAligned (local.get $value) (local.get $decimals)))
+          (then (local.set $flags (i32.or (local.get $flags) (global.get $VALIDITY_STEP_MISMATCH)))))))
+    (local.get $flags))
+
+  ;; Whether number input $index has range limitations: a minimum or a
+  ;; maximum.
+  (func $numberRangeLimited (param $index i32) (result i32)
+    (if (i32.eqz (call $inputIsStepped (local.get $index))) (then (return (i32.const 0))))
+    (i32.or (f64.eq (call $numberMinimum (local.get $index)) (call $numberMinimum (local.get $index)))
+      (f64.eq (call $numberMaximum (local.get $index)) (call $numberMaximum (local.get $index)))))
+
+  ;; Appends value $value of input $index to the message: a number, or the
+  ;; value string of a date or time input.
+  (func $numberMessageNumber (param $index i32) (param $value f64)
+    (local $bit i32)
+    (local.set $bit (call $inputDateBit (local.get $index)))
+    (if (local.get $bit) (then
+      (if (call $dateSerialize (local.get $bit) (local.get $value))
+        (then (call $specifiedAppend (global.get $outputPointer) (global.get $outputLength))))
+      (return)))
+    (call $specifiedAppend (call $cssNumberText (local.get $value)) (global.get $cssNumberTextLength)))
+
+  ;; The validation message of rangeUnderflow, rangeOverflow or
+  ;; stepMismatch in $flags, as Chrome words it, as the output; 0 when
+  ;; $flags holds none of them. A date or time input says "Value must be
+  ;; X or later." and "or earlier.", as Chrome does.
+  (func $numberValidityMessage (param $index i32) (param $flags i32) (result i32)
+    (local $value f64) (local $decimals i32) (local $below f64) (local $above f64) (local $limit f64)
+    (call $specifiedStart (i32.const 128))
+    (if (i32.and (local.get $flags) (global.get $VALIDITY_BAD_INPUT)) (then
+      (if (call $inputDateBit (local.get $index))
+        (then (call $setStringOutput (i32.const 0x036d7e00) (i32.const 75)))
+        (else (call $setStringOutput (i32.const 0x036f9508) (i32.const 22))))
+      (return (i32.const 1))))
+    (if (i32.and (i32.ne (call $inputDateBit (local.get $index)) (i32.const 0))
+          (i32.ne (i32.and (local.get $flags) (i32.or (global.get $VALIDITY_RANGE_UNDERFLOW) (global.get $VALIDITY_RANGE_OVERFLOW))) (i32.const 0)))
+      (then
+        (call $specifiedAppend (i32.const 0x036d7c40) (i32.const 14))
+        (if (i32.and (local.get $flags) (global.get $VALIDITY_RANGE_UNDERFLOW))
+          (then
+            (call $numberMessageNumber (local.get $index) (call $numberMinimum (local.get $index)))
+            (call $specifiedAppend (i32.const 0x036d7c50) (i32.const 10)))
+          (else
+            (call $numberMessageNumber (local.get $index) (call $numberMaximum (local.get $index)))
+            (call $specifiedAppend (i32.const 0x036d7c60) (i32.const 12))))
+        (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+        (return (i32.const 1))))
+    (if (i32.and (local.get $flags) (global.get $VALIDITY_RANGE_UNDERFLOW)) (then
+      (call $specifiedAppend (i32.const 0x036f9420) (i32.const 39))
+      (call $numberMessageNumber (local.get $index) (call $numberMinimum (local.get $index)))
+      (call $specifiedAppend (i32.const 0x036f9500) (i32.const 1))
+      (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+      (return (i32.const 1))))
+    (if (i32.and (local.get $flags) (global.get $VALIDITY_RANGE_OVERFLOW)) (then
+      (call $specifiedAppend (i32.const 0x036f9450) (i32.const 36))
+      (call $numberMessageNumber (local.get $index) (call $numberMaximum (local.get $index)))
+      (call $specifiedAppend (i32.const 0x036f9500) (i32.const 1))
+      (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+      (return (i32.const 1))))
+    (if (i32.eqz (i32.and (local.get $flags) (global.get $VALIDITY_STEP_MISMATCH))) (then (return (i32.const 0))))
+    (local.set $value (call $numberValue (local.get $index)))
+    (local.set $decimals (global.get $numberDecimals))
+    (drop (call $numberStepLoad (local.get $index)))
+    (local.set $below (call $numberAlignedNear (local.get $value) (local.get $decimals) (i32.const 0)))
+    (local.set $above (call $numberAlignedNear (local.get $value) (local.get $decimals) (i32.const 1)))
+    ;; A neighbour past the minimum or the maximum is no valid value.
+    (local.set $limit (call $numberMinimum (local.get $index)))
+    (if (f64.lt (local.get $below) (local.get $limit)) (then (local.set $below (f64.const nan))))
+    (local.set $limit (call $numberMaximum (local.get $index)))
+    (if (f64.gt (local.get $above) (local.get $limit)) (then (local.set $above (f64.const nan))))
+    (if (i32.and (f64.eq (local.get $below) (local.get $below)) (f64.eq (local.get $above) (local.get $above)))
+      (then
+        (call $specifiedAppend (i32.const 0x036f9480) (i32.const 61))
+        (call $numberMessageNumber (local.get $index) (local.get $below))
+        (call $specifiedAppend (i32.const 0x036f94c0) (i32.const 5))
+        (call $numberMessageNumber (local.get $index) (local.get $above)))
+      (else
+        (call $specifiedAppend (i32.const 0x036f94c8) (i32.const 55))
+        (call $numberMessageNumber (local.get $index) (select (local.get $below) (local.get $above) (f64.eq (local.get $below) (local.get $below))))))
+    (call $specifiedAppend (i32.const 0x036f9500) (i32.const 1))
+    (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+    (i32.const 1))
+
+  ;; Sets the value of $index to the best representation of $value as a
+  ;; floating-point number (ECMAScript Number::toString), or for a date or
+  ;; time input to the value string of $value, as the value setter does.
+  ;; NUMBER_STEP_CHANGED when the value changed. A date or time number
+  ;; that no value string represents sets the empty value, as Chrome does.
+  (func $numberValueWrite (param $index i32) (param $value f64) (result i32)
+    (local $text i32) (local $bit i32)
+    (local.set $bit (call $inputDateBit (local.get $index)))
+    (if (local.get $bit) (then
+      (if (i32.eqz (call $dateSerialize (local.get $bit) (local.get $value))) (then (call $setStringOutput (i32.const 0) (i32.const 0))))
+      (if (i32.eq (call $inputControlValueSetSteps (local.get $index) (global.get $outputPointer) (global.get $outputLength)) (i32.const 2))
+        (then (return (global.get $NUMBER_STEP_CHANGED))))
+      (return (global.get $NUMBER_STEP_UNCHANGED))))
+    (local.set $text (call $cssNumberText (f64.add (local.get $value) (f64.const 0))))
+    (if (i32.eq (call $inputControlValueSetSteps (local.get $index) (local.get $text) (global.get $cssNumberTextLength)) (i32.const 2))
+      (then (return (global.get $NUMBER_STEP_CHANGED))))
+    (global.get $NUMBER_STEP_UNCHANGED))
+
+  ;; stepUp($count) ($down 0) or stepDown($count) ($down 1) on a number, a
+  ;; range, or a date or time input (HTML §4.10.5.4). An empty value steps
+  ;; from $empty, else from zero as HTML says. Pinned: a date or time input
+  ;; steps from the current date or time, as Chrome does
+  ;; (DefaultValueForStepUp); the binding passes it (input-controls.js).
+  (func $numberStepBy (param $index i32) (param $count f64) (param $down i32) (param $empty f64) (result i32)
+    (local $minimum f64) (local $maximum f64) (local $value f64) (local $before f64) (local $decimals i32)
+    (local $low f64)
+    (if (i32.eqz (call $inputIsStepped (local.get $index))) (then (return (global.get $NUMBER_STEP_NOT_APPLICABLE))))
+    (if (i32.eqz (call $numberStepLoad (local.get $index))) (then (return (global.get $NUMBER_STEP_ANY))))
+    (local.set $minimum (call $numberMinimum (local.get $index)))
+    (local.set $maximum (call $numberMaximum (local.get $index)))
+    ;; Step 3: a minimum above the maximum.
+    (if (f64.gt (local.get $minimum) (local.get $maximum)) (then (return (global.get $NUMBER_STEP_UNCHANGED))))
+    ;; Step 4: no aligned value between the minimum and the maximum.
+    (if (i32.and (f64.eq (local.get $minimum) (local.get $minimum)) (f64.eq (local.get $maximum) (local.get $maximum)))
+      (then
+        (local.set $low (call $numberAlignedNear (local.get $minimum) (i32.const 0) (i32.const 1)))
+        (if (f64.gt (local.get $low) (local.get $maximum)) (then (return (global.get $NUMBER_STEP_UNCHANGED))))))
+    ;; Step 5: the value, else $empty, else zero.
+    (local.set $value (call $numberValue (local.get $index)))
+    (local.set $decimals (global.get $numberDecimals))
+    (if (f64.ne (local.get $value) (local.get $value))
+      (then
+        (local.set $value (select (f64.const 0) (local.get $empty) (f64.ne (local.get $empty) (local.get $empty))))
+        (local.set $decimals (i32.const 0))))
+    (local.set $before (local.get $value))
+    ;; Step 7: an unaligned value goes to its aligned neighbour; an aligned
+    ;; value moves by $count steps.
+    (if (call $numberAligned (local.get $value) (local.get $decimals))
+      (then
+        (local.set $value (call $numberRound
+          (f64.add (local.get $value) (f64.mul (f64.mul (global.get $numberStepValue) (local.get $count))
+            (select (f64.const -1) (f64.const 1) (local.get $down))))
+          (select (local.get $decimals) (global.get $numberStepDecimals) (i32.gt_s (local.get $decimals) (global.get $numberStepDecimals))))))
+      (else (local.set $value (call $numberAlignedNear (local.get $value) (local.get $decimals) (i32.eqz (local.get $down))))))
+    ;; Steps 8 and 9: within the minimum and the maximum.
+    (if (f64.lt (local.get $value) (local.get $minimum))
+      (then (local.set $value (call $numberAlignedNear (local.get $minimum) (i32.const 0) (i32.const 1)))))
+    (if (f64.gt (local.get $value) (local.get $maximum))
+      (then (local.set $value (call $numberAlignedNear (local.get $maximum) (i32.const 0) (i32.const 0)))))
+    ;; Step 10: a step that would move against its direction does nothing.
+    (if (i32.or (i32.and (local.get $down) (f64.lt (local.get $before) (local.get $value)))
+          (i32.and (i32.eqz (local.get $down)) (f64.gt (local.get $before) (local.get $value))))
+      (then (return (global.get $NUMBER_STEP_UNCHANGED))))
+    (if (f64.ne (f64.abs (local.get $value)) (f64.const inf))
+      (then (return (call $numberValueWrite (local.get $index) (local.get $value)))))
+    (global.get $NUMBER_STEP_UNCHANGED))
+
+  ;; ArrowUp ($key 3) and ArrowDown (4) without Alt, Control or Meta in
+  ;; number input $index that the user can edit: one step up or down, as
+  ;; the user's stepping, which fires input and change when the value
+  ;; changes (Chrome). While the field's suggestion popup shows, the arrows
+  ;; move its rows instead ($datalistKey). Returns 1 when the key stepped;
+  ;; the caret stays.
+  (func $numberKey (param $batch i32) (param $index i32) (param $target i64) (param $key i32) (param $flags i32) (result i32)
+    (if (i32.eqz (call $inputIsNumber (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or (i32.eq (local.get $key) (i32.const 3)) (i32.eq (local.get $key) (i32.const 4)))) (then (return (i32.const 0))))
+    (if (i32.and (local.get $flags) (i32.const 28)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputEditable (local.get $index))) (then (return (i32.const 0))))
+    (if (i64.eq (global.get $datalistField) (local.get $target)) (then (return (i32.const 0))))
+    (call $numberUserStep (local.get $batch) (local.get $index) (local.get $target) (i32.eq (local.get $key) (i32.const 4)))
+    (i32.const 1))
+
+  ;; One step of number input $index ($target) by the user, up or down
+  ;; ($down 1): a value that changes is a value edit and fires input and
+  ;; change (Chrome).
+  (func $numberUserStep (param $batch i32) (param $index i32) (param $target i64) (param $down i32)
+    (if (i32.eq (call $numberStepBy (local.get $index) (f64.const 1) (local.get $down) (f64.const nan)) (global.get $NUMBER_STEP_CHANGED))
+      (then
+        (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_VALUE_EDITED) (i32.const 0) (i32.const 0) (i32.const 0)
+          (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (local.get $target))
+        (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (local.get $target)))))
+
+  ;; The default action of a wheel over $target in batch $batch: over a
+  ;; number input that has focus and that the user can edit (the field, or
+  ;; its spin buttons), a wheel without Control or Meta steps it once, up
+  ;; for a wheel up ($deltaY below 0), as Chrome and Firefox step it, in
+  ;; place of a scroll. Returns 1 when the wheel goes to the field, also
+  ;; at a limit where the step does not move it.
+  (func $numberWheel (param $batch i32) (param $target i64) (param $deltaY f64) (param $flags i32) (result i32)
+    (local $index i32) (local $host i32)
+    (if (i32.and (local.get $flags) (i32.const 24)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (local.set $host (local.get $index))
+    (if (i32.eqz (call $inputIsNumber (local.get $host))) (then (local.set $host (call $numberSpinHost (local.get $index)))))
+    (if (i32.eqz (local.get $host))
+      (then
+        ;; The column itself, between its halves.
+        (if (i32.load offset=20 (call $slotNode (local.get $index)))
+          (then (local.set $host (call $numberSpinHost (i32.load offset=20 (call $slotNode (local.get $index)))))))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i64.ne (call $inputFocusGet (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $host)))) (i32.const 1))
+          (call $handleForIndex (local.get $host)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputEditable (local.get $host))) (then (return (i32.const 0))))
+    ;; Without its spin buttons (appearance: textfield) the field takes no
+    ;; wheel steps, as in Chrome, where the spin button steps on a wheel.
+    (if (i32.eqz (call $numberSpinShown (local.get $host))) (then (return (i32.const 0))))
+    (if (f64.eq (local.get $deltaY) (f64.const 0)) (then (return (i32.const 0))))
+    (call $numberUserStep (local.get $batch) (local.get $host) (call $handleForIndex (local.get $host))
+      (f64.gt (local.get $deltaY) (f64.const 0)))
+    (i32.const 1))
+
+  ;; ---- Spin buttons (design/interaction.md, "Number spin buttons")
+  ;; The end button of a number input's user-agent root
+  ;; (datalist-popup.watpart) is its spin buttons: class spin, an up span
+  ;; and a down span. The root's sheet shows them while the pointer is on
+  ;; the field or the field has focus.
+  (data (i32.const 0x036f9530) "spin\00aria-disabled\00textfield")
+
+  ;; Whether number input $index has its spin buttons: its computed
+  ;; appearance is not textfield, which takes them away, as Chrome's
+  ;; LayoutTheme and Firefox drop the inner spin button for it.
+  (func $numberSpinShown (param $index i32) (result i32)
+    (local $record i32) (local $entry i32)
+    (local.set $record (i32.load offset=184 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 1))))
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x036eb700) (i32.const 10)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 1))))
+    (call $propertyTrim (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))
+    (i32.eqz (call $htmlEqualInsensitive (global.get $propertyStart) (i32.sub (global.get $propertyEnd) (global.get $propertyStart))
+      (i32.const 0x036f9543) (i32.const 9))))
+
+  ;; The number input whose spin half $index is, or 0: $index is a span of
+  ;; the end button of a number input's user-agent root.
+  (func $numberSpinHost (param $index i32) (result i32)
+    (local $button i32) (local $root i32) (local $host i32)
+    (local.set $button (i32.load offset=16 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $button)) (then (return (i32.const 0))))
+    (local.set $root (i32.load offset=16 (call $slotNode (local.get $button))))
+    (if (i32.eqz (local.get $root)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (call $slotNode (local.get $root))) (i32.const 11)) (then (return (i32.const 0))))
+    (local.set $host (i32.load offset=40 (call $slotNode (local.get $root))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.ne (call $inputUserAgentRoot (local.get $host)) (local.get $root)) (then (return (i32.const 0))))
+    (if (i32.ne (call $inputEndButton (local.get $host)) (local.get $button)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputIsNumber (local.get $host))) (then (return (i32.const 0))))
+    (local.get $host))
+
+  ;; The default action of a press on $target in batch $batch: a press on
+  ;; a spin half of a number input that the user can edit focuses the field
+  ;; and steps it, up for the first half and down for the second, and holds
+  ;; the half: while the press lasts and the pointer stays on the half, the
+  ;; step repeats (input_spin_repeat_delay). Returns 1 when the target is a
+  ;; spin half.
+  (func $numberSpinPress (param $batch i32) (param $target i64) (result i32)
+    (local $index i32) (local $host i32) (local $down i32)
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (local.set $host (call $numberSpinHost (local.get $index)))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (i32.const 0) (i32.const 0) (i32.const 0)
+      (call $handleForIndex (local.get $host)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (if (call $inputEditable (local.get $host))
+      (then
+        (local.set $down (i32.ne (i32.load offset=20 (call $slotNode (i32.load offset=16 (call $slotNode (local.get $index))))) (local.get $index)))
+        (call $numberUserStep (local.get $batch) (local.get $host) (call $handleForIndex (local.get $host)) (local.get $down))
+        (global.set $numberSpinHeldHost (call $handleForIndex (local.get $host)))
+        (global.set $numberSpinHeldHalf (local.get $target))
+        (global.set $numberSpinHeldDown (local.get $down))
+        (global.set $numberSpinDue (f64.const nan))))
+    (i32.const 1))
+
+  ;; The held spin half: its field, the half, the direction, and the time
+  ;; of its next step (NaN until the delay starts). Chrome's spin button
+  ;; waits 500ms before the first repeat and repeats every 50ms.
+  (global $numberSpinHeldHost (mut i64) (i64.const 0))
+  (global $numberSpinHeldHalf (mut i64) (i64.const 0))
+  (global $numberSpinHeldDown (mut i32) (i32.const 0))
+  (global $numberSpinDue (mut f64) (f64.const nan))
+  (global $NUMBER_SPIN_FIRST_DELAY f64 (f64.const 500))
+  (global $NUMBER_SPIN_INTERVAL f64 (f64.const 50))
+
+  ;; A pointer went up or was cancelled: no spin half is held.
+  (func $numberSpinRelease
+    (global.set $numberSpinHeldHost (i64.const 0))
+    (global.set $numberSpinHeldHalf (i64.const 0))
+    (global.set $numberSpinDue (f64.const nan)))
+
+  ;; Whether a spin half is held: a host reads its clock for
+  ;; input_spin_repeat_delay only then.
+  (func (export "input_spin_held") (result i32)
+    (i64.ne (global.get $numberSpinHeldHost) (i64.const 0)))
+
+  ;; The milliseconds from $now until the held spin half of input state
+  ;; $stateHandle steps again, 0 when it is due, or -1 when no half is held
+  ;; or the pointer is off it. A pointer that leaves the half pauses the
+  ;; repeat; when it comes back, the first delay starts again, as in
+  ;; Chrome. A field that the user can no longer edit ends the hold.
+  (func (export "input_spin_repeat_delay") (param $stateHandle i64) (param $now f64) (result f64)
+    (local $state i32)
+    (call $inputBeginOperation)
+    (local.set $state (call $inputStateRequire (local.get $stateHandle)))
+    (if (i32.eqz (local.get $state)) (then (return (f64.const -1))))
+    (call $numberSpinRepeatDelay (local.get $state) (local.get $now)))
+  (func $numberSpinRepeatDelay (param $state i32) (param $now f64) (result f64)
+    (if (i64.eqz (global.get $numberSpinHeldHost)) (then (return (f64.const -1))))
+    (if (i32.or (i32.eqz (call $datalistLive (global.get $numberSpinHeldHost)))
+          (i32.eqz (call $datalistLive (global.get $numberSpinHeldHalf))))
+      (then (call $numberSpinRelease) (return (f64.const -1))))
+    (if (i32.eqz (call $inputEditable (i32.wrap_i64 (global.get $numberSpinHeldHost))))
+      (then (call $numberSpinRelease) (return (f64.const -1))))
+    (if (i32.eqz (call $inputPointerHovered (local.get $state) (global.get $numberSpinHeldHalf)))
+      (then (global.set $numberSpinDue (f64.const nan)) (return (f64.const -1))))
+    (if (f64.ne (global.get $numberSpinDue) (global.get $numberSpinDue))
+      (then (global.set $numberSpinDue (f64.add (local.get $now) (global.get $NUMBER_SPIN_FIRST_DELAY)))))
+    (f64.max (f64.const 0) (f64.sub (global.get $numberSpinDue) (local.get $now))))
+
+  ;; A run of input state $stateHandle that steps the held spin half once
+  ;; (record kind 24, $numberSpinRepeatPrepare), or 0 when no step is due
+  ;; at $now.
+  (func (export "input_spin_repeat_begin") (param $stateHandle i64) (param $now f64) (result i64)
+    (local $state i32) (local $batch i32) (local $record i32) (local $handle i64)
+    (call $inputBeginOperation)
+    (local.set $state (call $inputStateRequire (local.get $stateHandle)))
+    (if (i32.eqz (local.get $state)) (then (return (i64.const 0))))
+    (if (i32.load offset=60 (local.get $state)) (then (call $continuationError) (return (i64.const 0))))
+    (if (f64.ne (call $numberSpinRepeatDelay (local.get $state) (local.get $now)) (f64.const 0)) (then (return (i64.const 0))))
+    ;; The steps keep their 50ms beat from the first one, whatever the time
+    ;; of the frame that runs each; a late frame takes one step, not the
+    ;; ones it missed.
+    (global.set $numberSpinDue (f64.add (global.get $numberSpinDue) (global.get $NUMBER_SPIN_INTERVAL)))
+    (if (f64.le (global.get $numberSpinDue) (local.get $now))
+      (then (global.set $numberSpinDue (f64.add (local.get $now) (global.get $NUMBER_SPIN_INTERVAL)))))
+    (local.set $handle (call $continuationCreate (i32.const 51) (i64.load offset=16 (local.get $state)) (i32.const 256)))
+    (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
+    (local.set $batch (call $continuationFind (local.get $handle) (i32.const 51)))
+    (local.set $record (call $allocate (global.get $INPUT_RECORD_SIZE)))
+    (memory.fill (local.get $record) (i32.const 0) (global.get $INPUT_RECORD_SIZE))
+    (i32.store (local.get $record) (i32.const 24))
+    (i64.store offset=88 (local.get $record) (global.get $numberSpinHeldHost))
+    (i32.store offset=132 (local.get $record) (global.get $numberSpinHeldDown))
+    (i64.store offset=40 (local.get $batch) (local.get $stateHandle))
+    (i32.store offset=56 (local.get $batch) (local.get $record))
+    (i32.store offset=60 (local.get $batch) (global.get $INPUT_RECORD_SIZE))
+    (i32.store offset=64 (local.get $batch) (i32.const 1))
+    (i32.store offset=56 (local.get $state) (i32.add (i32.load offset=56 (local.get $state)) (i32.const 1)))
+    (call $inputPointerNodeSet (local.get $batch) (i32.const 176) (global.get $numberSpinHeldHost))
+    (local.get $handle))
+  (func $numberSpinRepeatPrepare (param $batch i32) (param $record i32) (result i32)
+    (local $target i64)
+    (if (i32.load offset=100 (local.get $batch)) (then (return (i32.const 0))))
+    (local.set $target (i64.load offset=88 (local.get $record)))
+    (call $numberUserStep (local.get $batch) (i32.wrap_i64 (local.get $target)) (local.get $target) (i32.load offset=132 (local.get $record)))
+    (i32.store offset=100 (local.get $batch) (i32.const 99))
+    (i32.const 1))
+
+  ;; Marks the spin halves of number input $index that a step cannot move:
+  ;; the up half at the maximum, the down half at the minimum
+  ;; (aria-disabled, which the sheet dims); for a range input, places its
+  ;; thumb ($rangeSync).
+  (func $numberSpinSync (param $index i32)
+    (local $button i32) (local $value f64)
+    (if (call $inputIsRange (local.get $index)) (then (call $rangeSync (local.get $index)) (return)))
+    (if (call $inputIsColor (local.get $index)) (then (call $colorWellSync (local.get $index)) (return)))
+    (if (call $inputDateBit (local.get $index)) (then (call $dateFieldsSync (local.get $index)) (return)))
+    (if (i32.eqz (call $inputIsNumber (local.get $index))) (then (return)))
+    (local.set $button (call $inputEndButton (local.get $index)))
+    (if (i32.eqz (local.get $button)) (then (return)))
+    (local.set $value (call $numberValue (local.get $index)))
+    (call $numberSpinMark (i32.load offset=20 (call $slotNode (local.get $button)))
+      (f64.ge (local.get $value) (call $numberMaximum (local.get $index))))
+    (call $numberSpinMark (i32.load offset=24 (call $slotNode (local.get $button)))
+      (f64.le (local.get $value) (call $numberMinimum (local.get $index)))))
+
+  ;; Writes the fraction of range input $index's value between its minimum
+  ;; and its maximum, 0 when they are equal, as --p in the style of its
+  ;; slider, which places the thumb and the filled part, and syncs its
+  ;; tick marks ($rangeTicksSync).
+  (data (i32.const 0x036f96e8) "--p: ")
+  (func $rangeSync (param $index i32)
+    (local $button i32) (local $minimum f64) (local $maximum f64) (local $fraction f64) (local $attribute i32)
+    (local.set $button (call $inputEndButton (local.get $index)))
+    (if (i32.eqz (local.get $button)) (then (return)))
+    (local.set $minimum (call $rangeMinimum (local.get $index)))
+    (local.set $maximum (call $rangeMaximum (local.get $index)))
+    (if (f64.gt (local.get $maximum) (local.get $minimum))
+      (then (local.set $fraction (f64.div (f64.sub (call $numberValue (local.get $index)) (local.get $minimum))
+        (f64.sub (local.get $maximum) (local.get $minimum))))))
+    ;; While the user drags this slider the thumb stands at the pointer,
+    ;; between the steps the value snaps to.
+    (if (i64.eq (global.get $rangeDragHost) (call $handleForIndex (local.get $index)))
+      (then (if (f64.eq (global.get $rangeDragFraction) (global.get $rangeDragFraction))
+        (then (local.set $fraction (global.get $rangeDragFraction))))))
+    (if (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036cdbb5) (i32.const 4))
+      (then (global.set $rangeListSeen (i32.const 1))))
+    (call $specifiedStart (i32.const 32))
+    (call $specifiedAppend (i32.const 0x036f96e8) (i32.const 5))
+    (call $specifiedAppend (call $cssNumberText (local.get $fraction)) (global.get $cssNumberTextLength))
+    (call $rangeStyleSet (local.get $button))
+    (call $rangeTicksSync (local.get $index) (local.get $button) (local.get $minimum) (local.get $maximum)))
+
+  ;; Sets the style of element $index to the specified buffer, when it
+  ;; differs.
+  (func $rangeStyleSet (param $index i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (call $slotNode (local.get $index)) (i32.const 0x036ffc32) (i32.const 5)))
+    (if (i32.and (i32.ne (local.get $attribute) (i32.const 0))
+          (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+            (global.get $specifiedPointer) (global.get $specifiedLength)))
+      (then (return)))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $index)) (i32.const 0x036ffc32) (i32.const 5)
+      (global.get $specifiedPointer) (global.get $specifiedLength)))
+
+  ;; The tick marks of range input $index, as Chrome draws the ticks of a
+  ;; list: in a b element after the slider's thumb, one b element for each
+  ;; option of its list whose value is a valid floating-point number
+  ;; between $minimum and $maximum, its fraction along the travel as --t
+  ;; in its style. The sheet lays them along the inline axis, so they
+  ;; follow the writing mode and the direction (datalist-popup.watpart).
+  (data (i32.const 0x036f97a8) "--t: ")
+  (func $rangeTicksSync (param $index i32) (param $button i32) (param $minimum f64) (param $maximum f64)
+    (local $source i32) (local $container i32) (local $tick i32) (local $next i32) (local $option i32) (local $value f64)
+    (local $documentIndex i32)
+    (local.set $source (call $formSuggestionsSource (local.get $index)))
+    (local.set $container (i32.load offset=24 (call $slotNode (local.get $button))))
+    (if (i32.and (i32.ne (local.get $container) (i32.const 0))
+          (i32.eqz (call $formHtmlTag (local.get $container) (i32.const 0x036ffc09) (i32.const 1))))
+      (then (local.set $container (i32.const 0))))
+    (if (i32.and (i32.eqz (local.get $source)) (i32.eqz (local.get $container))) (then (return)))
+    (local.set $documentIndex (i32.load offset=12 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $container))
+      (then
+        (local.set $container (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc09) (i32.const 1)))
+        (if (i32.eqz (local.get $container)) (then (return)))
+        (call $detailsAppend (local.get $button) (local.get $container))))
+    (local.set $tick (i32.load offset=20 (call $slotNode (local.get $container))))
+    (if (local.get $source)
+      (then
+        (local.set $option (call $formNext (local.get $source) (local.get $source)))
+        (block $done (loop $options
+          (br_if $done (i32.eqz (local.get $option)))
+          (if (call $formHtmlTag (local.get $option) (i32.const 0x036e580d) (i32.const 6))
+            (then
+              (drop (call $inputControlValue (local.get $option)))
+              (if (call $numberValidText (global.get $outputPointer) (global.get $outputLength))
+                (then
+                  (local.set $value (call $numberParse (global.get $outputPointer) (global.get $outputLength)))
+                  (if (i32.and (f64.ge (local.get $value) (local.get $minimum)) (f64.le (local.get $value) (local.get $maximum)))
+                    (then
+                      (if (i32.eqz (local.get $tick))
+                        (then
+                          (local.set $tick (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc09) (i32.const 1)))
+                          (if (i32.eqz (local.get $tick)) (then (return)))
+                          (call $detailsAppend (local.get $container) (local.get $tick))))
+                      (call $specifiedStart (i32.const 32))
+                      (call $specifiedAppend (i32.const 0x036f97a8) (i32.const 5))
+                      (call $specifiedAppend (call $cssNumberText (select (f64.const 0)
+                          (f64.div (f64.sub (local.get $value) (local.get $minimum)) (f64.sub (local.get $maximum) (local.get $minimum)))
+                          (f64.eq (local.get $maximum) (local.get $minimum))))
+                        (global.get $cssNumberTextLength))
+                      (call $rangeStyleSet (local.get $tick))
+                      (local.set $tick (i32.load offset=32 (call $slotNode (local.get $tick))))))))))
+          (local.set $option (call $formNext (local.get $option) (local.get $source)))
+          (br $options)))))
+    ;; The ticks past the last option go.
+    (block $gone (loop $extra
+      (br_if $gone (i32.eqz (local.get $tick)))
+      (local.set $next (i32.load offset=32 (call $slotNode (local.get $tick))))
+      (drop (call $removeChildNode (call $handleForIndex (local.get $container)) (call $handleForIndex (local.get $tick))))
+      (local.set $tick (local.get $next))
+      (br $extra))))
+
+  ;; The ticks follow the list: once some range input has had a list
+  ;; attribute ($rangeListSeen), a change that can move a list's options
+  ;; (a datalist or an option inserted or removed, an attribute of an
+  ;; element in a datalist, an id, a text change in a datalist) syncs every
+  ;; range input of the document again. The walks cost nothing until then.
+  (global $rangeListSeen (mut i32) (i32.const 0))
+  (data (i32.const 0x036f9790) "id")
+
+  ;; Whether element $index is in a datalist, or is one.
+  (func $rangeInDatalist (param $index i32) (result i32)
+    (local $depth i32)
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $formHtmlTag (local.get $index) (i32.const 0x036e590d) (i32.const 8)) (then (return (i32.const 1))))
+      (local.set $index (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br $up)))
+    (i32.const 0))
+
+  ;; Whether the subtree of $root holds a datalist or an option.
+  (func $rangeListSubtree (param $root i32) (result i32)
+    (local $index i32)
+    (local.set $index (local.get $root))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (i32.or (call $formHtmlTag (local.get $index) (i32.const 0x036e590d) (i32.const 8))
+            (call $formHtmlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6)))
+        (then (return (i32.const 1))))
+      (local.set $index (call $selectionNextNode (local.get $index) (local.get $root)))
+      (br $nodes)))
+    (i32.const 0))
+
+  ;; Syncs every range input in the tree of $root and in the shadow trees
+  ;; under it.
+  (func $rangeSyncTree (param $root i32)
+    (local $index i32) (local $node i32)
+    (local.set $index (local.get $root))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $inputIsRange (local.get $index)) (then (call $rangeSync (local.get $index))))
+      (local.set $node (call $selectionNode (local.get $index)))
+      (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 1)) (i32.ne (i32.load offset=36 (local.get $node)) (i32.const 0)))
+        (then (call $rangeSyncTree (i32.load offset=36 (local.get $node)))))
+      (local.set $index (call $selectionNextNode (local.get $index) (local.get $root)))
+      (br $nodes))))
+
+  ;; Node $handle was inserted, or removed from document $document.
+  (func $rangeListInserted (param $handle i64)
+    (local $index i32)
+    (if (i32.eqz (global.get $rangeListSeen)) (then (return)))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (call $rangeListSubtree (local.get $index))
+      (then (call $rangeSyncTree (i32.load offset=12 (call $slotNode (local.get $index)))))))
+  (func $rangeListRemoved (param $document i64) (param $removed i64)
+    (if (i32.eqz (global.get $rangeListSeen)) (then (return)))
+    (if (call $rangeListSubtree (i32.wrap_i64 (local.get $removed)))
+      (then (call $rangeSyncTree (i32.wrap_i64 (local.get $document))))))
+
+  ;; Attribute $attribute of element $index changed: an id anywhere, or
+  ;; any attribute in a datalist.
+  (func $rangeListAttributeChanged (param $index i32) (param $attribute i32)
+    (if (i32.eqz (global.get $rangeListSeen)) (then (return)))
+    (if (i32.eqz (i32.or (call $rangeInDatalist (local.get $index))
+          (call $stringsEqual (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute)) (i32.const 0x036f9790) (i32.const 2))))
+      (then (return)))
+    (call $rangeSyncTree (i32.load offset=12 (call $slotNode (local.get $index)))))
+
+  ;; The data of text node $index changed: an option's text in a datalist
+  ;; gives its value.
+  (func $rangeListTextChanged (param $index i32)
+    (local $parent i32)
+    (if (i32.eqz (global.get $rangeListSeen)) (then (return)))
+    (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $parent)) (then (return)))
+    (if (call $rangeInDatalist (local.get $parent))
+      (then (call $rangeSyncTree (i32.load offset=12 (call $slotNode (local.get $index)))))))
+
+  ;; ---- Slider interaction (design/interaction.md, "Range slider")
+  ;; The thumb's diameter, as the sheet draws it (datalist-popup.watpart).
+  (global $RANGE_THUMB f64 (f64.const 16))
+
+  ;; The range input that element $index is, or whose slider holds it, or 0.
+  (func $rangeHost (param $index i32) (result i32)
+    (local $parent i32) (local $host i32) (local $depth i32)
+    (block $done (loop $up
+      (if (call $inputIsRange (local.get $index)) (then (return (local.get $index))))
+      (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (i32.eq (i32.load (call $slotNode (local.get $parent))) (i32.const 11))
+        (then
+          (local.set $host (i32.load offset=40 (call $slotNode (local.get $parent))))
+          (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+          (if (i32.and (call $inputIsRange (local.get $host)) (i32.eq (call $inputUserAgentRoot (local.get $host)) (local.get $parent)))
+            (then (return (local.get $host))))
+          (return (i32.const 0))))
+      (local.set $index (local.get $parent))
+      (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+      (br_if $up (i32.lt_u (local.get $depth) (i32.const 4)))))
+    (i32.const 0))
+
+  ;; Whether range input $index lays its slider out from the end of its
+  ;; inline axis: its direction is rtl.
+  (func $rangeReversed (param $index i32) (result i32)
+    (local $record i32)
+    (local.set $record (i32.load offset=184 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.eq (i32.load offset=84 (local.get $record)) (i32.const 1)))
+  ;; Whether range input $index is vertical: its writing mode is vertical,
+  ;; so its inline axis, which the slider runs along, goes down.
+  (func $rangeVertical (param $index i32) (result i32)
+    (local $record i32)
+    (local.set $record (i32.load offset=184 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.ne (i32.load offset=88 (local.get $record)) (i32.const 0)))
+  ;; The start and the length of the content box of range input $index in
+  ;; snapshot $snapshot along the slider's axis, the length less a thumb.
+  (global $rangeAxisStart (mut f64) (f64.const 0))
+  (global $rangeAxisTravel (mut f64) (f64.const 0))
+  (func $rangeAxisLoad (param $index i32) (param $snapshot i64)
+    (local $node i64) (local $vertical i32)
+    (local.set $node (call $handleForIndex (local.get $index)))
+    (local.set $vertical (call $rangeVertical (local.get $index)))
+    (global.set $rangeAxisStart (call $geometry_value (local.get $snapshot) (local.get $node)
+      (select (global.get $GEOMETRY_CONTENT_Y) (global.get $GEOMETRY_CONTENT_X) (local.get $vertical))))
+    (global.set $rangeAxisTravel (f64.sub (call $geometry_value (local.get $snapshot) (local.get $node)
+      (select (global.get $GEOMETRY_CONTENT_HEIGHT) (global.get $GEOMETRY_CONTENT_WIDTH) (local.get $vertical)))
+      (global.get $RANGE_THUMB))))
+  ;; The pointer's coordinate along the slider's axis of range input $index.
+  (func $rangeAxisPoint (param $index i32) (param $x f64) (param $y f64) (result f64)
+    (select (local.get $y) (local.get $x) (call $rangeVertical (local.get $index))))
+
+  ;; The value of range input $index under the pointer at $at along its
+  ;; axis in snapshot $snapshot, less $offset: the thumb's centre at $at -
+  ;; $offset, between half a thumb in from each end of the content box.
+  (func $rangeValueAt (param $index i32) (param $snapshot i64) (param $at f64) (param $offset f64) (result f64)
+    (local $fraction f64) (local $minimum f64)
+    (call $rangeAxisLoad (local.get $index) (local.get $snapshot))
+    (if (f64.gt (global.get $rangeAxisTravel) (f64.const 0))
+      (then (local.set $fraction (f64.div (f64.sub (f64.sub (f64.sub (local.get $at) (local.get $offset)) (global.get $rangeAxisStart))
+        (f64.div (global.get $RANGE_THUMB) (f64.const 2))) (global.get $rangeAxisTravel)))))
+    (local.set $fraction (f64.min (f64.const 1) (f64.max (f64.const 0) (local.get $fraction))))
+    (if (call $rangeReversed (local.get $index)) (then (local.set $fraction (f64.sub (f64.const 1) (local.get $fraction)))))
+    (local.set $minimum (call $rangeMinimum (local.get $index)))
+    (f64.add (local.get $minimum) (f64.mul (local.get $fraction) (f64.sub (call $rangeMaximum (local.get $index)) (local.get $minimum)))))
+
+  ;; Where the thumb's centre of range input $index stands along its axis
+  ;; in snapshot $snapshot.
+  (func $rangeThumbAt (param $index i32) (param $snapshot i64) (result f64)
+    (local $minimum f64) (local $maximum f64) (local $fraction f64)
+    (local.set $minimum (call $rangeMinimum (local.get $index)))
+    (local.set $maximum (call $rangeMaximum (local.get $index)))
+    (if (f64.gt (local.get $maximum) (local.get $minimum))
+      (then (local.set $fraction (f64.div (f64.sub (call $numberValue (local.get $index)) (local.get $minimum))
+        (f64.sub (local.get $maximum) (local.get $minimum))))))
+    (if (call $rangeReversed (local.get $index)) (then (local.set $fraction (f64.sub (f64.const 1) (local.get $fraction)))))
+    (call $rangeAxisLoad (local.get $index) (local.get $snapshot))
+    (f64.add (f64.add (global.get $rangeAxisStart) (f64.div (global.get $RANGE_THUMB) (f64.const 2)))
+      (f64.mul (local.get $fraction) (global.get $rangeAxisTravel))))
+
+  ;; Sets range input $index ($target) to $value as the user does: the
+  ;; value sanitizes (clamped and rounded to the step) and, when it
+  ;; changes, it is a value edit that fires input, and change too when
+  ;; $change is 1. Returns 1 when the value changed.
+  (func $rangeUserSet (param $batch i32) (param $index i32) (param $target i64) (param $value f64) (param $change i32) (result i32)
+    (local $text i32) (local $length i32)
+    (if (f64.ne (local.get $value) (local.get $value)) (then (return (i32.const 0))))
+    (local.set $text (call $cssNumberText (f64.add (local.get $value) (f64.const 0))))
+    (call $rangeSanitize (local.get $index) (local.get $text) (global.get $cssNumberTextLength))
+    (local.set $length (global.get $outputLength))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $outputPointer) (local.get $length))
+    (drop (call $inputControlApiValue (local.get $index)))
+    (if (call $stringsEqual (local.get $text) (local.get $length) (global.get $outputPointer) (global.get $outputLength))
+      (then (return (i32.const 0))))
+    (drop (call $inputControlValueSetSteps (local.get $index) (local.get $text) (local.get $length)))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_VALUE_EDITED) (i32.const 0) (i32.const 0) (i32.const 0)
+      (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (local.get $target))
+    (if (local.get $change) (then (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (local.get $target))))
+    (i32.const 1))
+
+  ;; The keys of a focused, enabled range input, without Alt, Control or
+  ;; Meta, as Chrome takes them: ArrowRight and ArrowUp one step up,
+  ;; ArrowLeft and ArrowDown one step down (ArrowLeft and ArrowRight swap
+  ;; in rtl), PageUp and PageDown a tenth of the range (at least a step),
+  ;; Home the minimum and End the maximum. Each change fires input and
+  ;; change. Returns 1 when the key is one of them.
+  (func $rangeKey (param $batch i32) (param $index i32) (param $target i64) (param $key i32) (param $flags i32) (result i32)
+    (local $up i32) (local $step f64) (local $minimum f64) (local $maximum f64)
+    (if (i32.eqz (call $inputIsRange (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_u (local.get $key) (i32.const 1)) (i32.gt_u (local.get $key) (i32.const 8))) (then (return (i32.const 0))))
+    (if (i32.and (local.get $flags) (i32.const 28)) (then (return (i32.const 0))))
+    (if (call $inputControlDisabled (local.get $index)) (then (return (i32.const 0))))
+    (local.set $minimum (call $rangeMinimum (local.get $index)))
+    (local.set $maximum (call $rangeMaximum (local.get $index)))
+    (if (i32.eq (local.get $key) (i32.const 7))
+      (then (drop (call $rangeUserSet (local.get $batch) (local.get $index) (local.get $target) (local.get $minimum) (i32.const 1))) (return (i32.const 1))))
+    (if (i32.eq (local.get $key) (i32.const 8))
+      (then (drop (call $rangeUserSet (local.get $batch) (local.get $index) (local.get $target) (local.get $maximum) (i32.const 1))) (return (i32.const 1))))
+    (local.set $up (i32.or (i32.eq (local.get $key) (i32.const 2)) (i32.or (i32.eq (local.get $key) (i32.const 3)) (i32.eq (local.get $key) (i32.const 5)))))
+    (if (i32.and (i32.le_u (local.get $key) (i32.const 2)) (call $rangeReversed (local.get $index)))
+      (then (local.set $up (i32.eqz (local.get $up)))))
+    (local.set $step (call $numberStep (local.get $index)))
+    (if (i32.le_u (local.get $key) (i32.const 4))
+      (then
+        ;; step="any" moves a hundredth of the range, as in Chrome.
+        (if (f64.ne (local.get $step) (local.get $step))
+          (then
+            (drop (call $rangeUserSet (local.get $batch) (local.get $index) (local.get $target)
+              (f64.add (call $numberValue (local.get $index))
+                (f64.mul (f64.div (f64.sub (local.get $maximum) (local.get $minimum)) (f64.const 100))
+                  (select (f64.const 1) (f64.const -1) (local.get $up)))) (i32.const 1)))
+            (return (i32.const 1))))
+        (if (i32.eq (call $numberStepBy (local.get $index) (f64.const 1) (i32.eqz (local.get $up)) (f64.const nan)) (global.get $NUMBER_STEP_CHANGED))
+          (then
+            (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_VALUE_EDITED) (i32.const 0) (i32.const 0) (i32.const 0)
+              (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+            (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (local.get $target))
+            (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (local.get $target))))
+        (return (i32.const 1))))
+    (if (f64.ne (local.get $step) (local.get $step)) (then (local.set $step (f64.const 0))))
+    (local.set $step (f64.max (local.get $step) (f64.div (f64.sub (local.get $maximum) (local.get $minimum)) (f64.const 10))))
+    (drop (call $rangeUserSet (local.get $batch) (local.get $index) (local.get $target)
+      (f64.add (call $numberValue (local.get $index)) (select (local.get $step) (f64.neg (local.get $step)) (local.get $up))) (i32.const 1)))
+    (i32.const 1))
+
+  ;; The drag under way: the range input, how far the pointer was from the
+  ;; thumb's centre when it pressed the thumb (0 for a press on the track,
+  ;; which brings the thumb's centre under the pointer), and the value at
+  ;; the press (allocated), to which change compares the value at the end.
+  (global $rangeDragHost (mut i64) (i64.const 0))
+  (global $rangeDragOffset (mut f64) (f64.const 0))
+  ;; The fraction of the travel under the pointer, where the thumb stands
+  ;; during the drag ($rangeSync); NaN outside a drag.
+  (global $rangeDragFraction (mut f64) (f64.const nan))
+  (global $rangeDragStart (mut i32) (i32.const 0))
+  (global $rangeDragStartLength (mut i32) (i32.const 0))
+
+  ;; The default action of a press on $target at ($x, $y) in batch $batch:
+  ;; a press on a range input focuses it and, when it is enabled, starts a
+  ;; drag: a press on the thumb keeps the thumb where it is, a press on the
+  ;; track moves the thumb's centre under the pointer and fires input.
+  ;; Returns 1 when the target is a range input or its slider.
+  (func $rangePress (param $batch i32) (param $target i64) (param $x f64) (param $y f64) (result i32)
+    (local $index i32) (local $host i64) (local $snapshot i64) (local $offset f64)
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const 0))))
+    (local.set $index (call $rangeHost (i32.wrap_i64 (local.get $target))))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (if (call $inputControlDisabled (local.get $index)) (then (return (i32.const 0))))
+    (local.set $host (call $handleForIndex (local.get $index)))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (i32.const 0) (i32.const 0) (i32.const 0)
+      (local.get $host) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (local.set $snapshot (i64.load offset=48 (local.get $batch)))
+    (local.set $offset (f64.sub (call $rangeAxisPoint (local.get $index) (local.get $x) (local.get $y))
+      (call $rangeThumbAt (local.get $index) (local.get $snapshot))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (f64.gt (f64.abs (local.get $offset)) (f64.div (global.get $RANGE_THUMB) (f64.const 2)))
+      (then (local.set $offset (f64.const 0))))
+    (call $rangeDragEnd)
+    (drop (call $inputControlApiValue (local.get $index)))
+    (global.set $rangeDragStart (call $copyString (global.get $outputPointer) (global.get $outputLength) (i32.const 0)))
+    (global.set $rangeDragStartLength (global.get $outputLength))
+    (global.set $rangeDragHost (local.get $host))
+    (global.set $rangeDragOffset (local.get $offset))
+    (call $rangeDragTo (local.get $batch) (local.get $index)
+      (call $rangeValueAt (local.get $index) (local.get $snapshot) (call $rangeAxisPoint (local.get $index) (local.get $x) (local.get $y)) (local.get $offset)))
+    (i32.const 1))
+
+  ;; A move of the pointer to ($x, $y) during a drag: the thumb follows, and
+  ;; a change of the value fires input. Returns 1 during a drag.
+  (func $rangeMove (param $batch i32) (param $x f64) (param $y f64) (result i32)
+    (local $index i32)
+    (if (i64.eqz (global.get $rangeDragHost)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (global.get $rangeDragHost))) (then (call $rangeDragEnd) (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (global.get $rangeDragHost)))
+    (if (i32.eqz (call $inputIsRange (local.get $index))) (then (call $rangeDragEnd) (return (i32.const 0))))
+    (call $rangeDragTo (local.get $batch) (local.get $index)
+      (call $rangeValueAt (local.get $index) (i64.load offset=48 (local.get $batch))
+        (call $rangeAxisPoint (local.get $index) (local.get $x) (local.get $y)) (global.get $rangeDragOffset)))
+    (i32.const 1))
+
+  ;; The pointer stands over the unsnapped value $value of the dragged range
+  ;; input $index: the value takes $value rounded to the step (input fires
+  ;; when it changes), and the thumb stands at $value itself.
+  (func $rangeDragTo (param $batch i32) (param $index i32) (param $value f64)
+    (local $minimum f64) (local $maximum f64)
+    (local.set $minimum (call $rangeMinimum (local.get $index)))
+    (local.set $maximum (call $rangeMaximum (local.get $index)))
+    (global.set $rangeDragFraction (f64.const 0))
+    (if (f64.gt (local.get $maximum) (local.get $minimum))
+      (then (global.set $rangeDragFraction (f64.div (f64.sub (local.get $value) (local.get $minimum))
+        (f64.sub (local.get $maximum) (local.get $minimum))))))
+    (drop (call $rangeUserSet (local.get $batch) (local.get $index) (global.get $rangeDragHost) (local.get $value) (i32.const 0)))
+    (call $rangeSync (local.get $index)))
+
+  ;; A pointer went up or was cancelled: the drag ends, and change fires
+  ;; when the value differs from the value at the press.
+  (func $rangeRelease (param $batch i32)
+    (local $index i32)
+    (if (i64.eqz (global.get $rangeDragHost)) (then (return)))
+    (if (call $datalistLive (global.get $rangeDragHost))
+      (then
+        (local.set $index (i32.wrap_i64 (global.get $rangeDragHost)))
+        (drop (call $inputControlApiValue (local.get $index)))
+        (if (i32.eqz (call $stringsEqual (global.get $outputPointer) (global.get $outputLength)
+              (global.get $rangeDragStart) (global.get $rangeDragStartLength)))
+          (then (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (global.get $rangeDragHost))))))
+    (call $rangeDragEnd)
+    ;; The thumb settles on the value's step.
+    (if (local.get $index) (then (call $rangeSync (local.get $index)))))
+  ;; While a drag lasts the cursor is grabbing, in $setStringOutput, also
+  ;; off the slider: 1 then, else 0.
+  (data (i32.const 0x036f9798) "grabbing")
+  (func $rangeDragCursor (result i32)
+    (if (i64.eqz (global.get $rangeDragHost)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.const 0x036f9798) (i32.const 8))
+    (i32.const 1))
+  (func $rangeDragEnd
+    (call $free (global.get $rangeDragStart))
+    (global.set $rangeDragStart (i32.const 0))
+    (global.set $rangeDragStartLength (i32.const 0))
+    (global.set $rangeDragHost (i64.const 0))
+    (global.set $rangeDragOffset (f64.const 0))
+    (global.set $rangeDragFraction (f64.const nan)))
+
+  ;; The accessibility action set-value on range input $index ($target):
+  ;; the text [$pointer, +$length) as a number, as the user sets it, with
+  ;; input and change. 0 when the text is no valid floating-point number.
+  (func $rangeSetValue (param $batch i32) (param $index i32) (param $target i64) (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eqz (call $numberValidText (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (drop (call $rangeUserSet (local.get $batch) (local.get $index) (local.get $target)
+      (call $numberParse (local.get $pointer) (local.get $length)) (i32.const 1)))
+    (i32.const 1))
+  (func $numberSpinMark (param $half i32) (param $limited i32)
+    (local $marked i32)
+    (if (i32.eqz (local.get $half)) (then (return)))
+    (local.set $marked (i32.ne (call $findAttribute (call $slotNode (local.get $half)) (i32.const 0x036f9535) (i32.const 13)) (i32.const 0)))
+    (if (i32.eq (local.get $marked) (local.get $limited)) (then (return)))
+    (if (local.get $limited)
+      (then (call $datalistSetAttribute (call $handleForIndex (local.get $half)) (i32.const 0x036f9535) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4)))
+      (else (drop (call $removeElementAttribute (call $handleForIndex (local.get $half)) (i32.const 0x036f9535) (i32.const 13))))))
+
+  ;; stepUp(n) ($down 0) and stepDown(n) ($down 1), an empty value stepping
+  ;; from $empty (NaN for zero): NUMBER_STEP_*. The binding throws an
+  ;; InvalidStateError for NUMBER_STEP_NOT_APPLICABLE and NUMBER_STEP_ANY.
+  (func (export "input_control_step") (param $handle i64) (param $count f64) (param $down i32) (param $empty f64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $numberStepBy (i32.wrap_i64 (local.get $handle)) (local.get $count) (local.get $down) (local.get $empty)))
+
+  ;; valueAsNumber: the value of a number, range, date or time input as a
+  ;; number, else NaN.
+  (func (export "input_control_value_as_number") (param $handle i64) (result f64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (f64.const nan))))
+    (if (i32.eqz (call $inputIsStepped (i32.wrap_i64 (local.get $handle)))) (then (return (f64.const nan))))
+    (call $numberValue (i32.wrap_i64 (local.get $handle))))
+
+  ;; The valueAsNumber setter for a finite or NaN $value (the binding
+  ;; throws a TypeError for an infinite one): NaN sets the empty value, a
+  ;; number its best representation, or the value string of a date or
+  ;; time input. NUMBER_STEP_NOT_APPLICABLE for an element that
+  ;; valueAsNumber does not apply to.
+  (func (export "input_control_value_as_number_set") (param $handle i64) (param $value f64) (result i32)
+    (local $index i32)
+    (call $beginOperation)
+    ;; The document log has no operation for this change
+    ;; (document-log.watpart): a recording or gated document refuses it.
+    (if (call $logRefusesUnlogged (local.get $handle)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.eqz (call $inputIsStepped (local.get $index))) (then (return (global.get $NUMBER_STEP_NOT_APPLICABLE))))
+    (if (f64.ne (local.get $value) (local.get $value))
+      (then
+        (if (i32.eq (call $inputControlValueSetSteps (local.get $index) (i32.const 0) (i32.const 0)) (i32.const 2))
+          (then (return (global.get $NUMBER_STEP_CHANGED))))
+        (return (global.get $NUMBER_STEP_UNCHANGED))))
+    (call $numberValueWrite (local.get $index) (local.get $value)))

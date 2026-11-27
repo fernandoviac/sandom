@@ -1,0 +1,878 @@
+  ;; Canvas 2D text layout (docs/specifications/canvas-2d.md, "Text"). The
+  ;; host lays the canvas text out alone, one text node for each Blink word,
+  ;; and canvas_text_layout computes from the shaped glyphs what Chrome's
+  ;; canvas computes from its own: Blink's PlainTextNode splits the text into
+  ;; bidi runs and words and shapes each word alone, ShapeResult sums 16.16
+  ;; fixed-point advances (TextRunLayoutUnit), TextMetrics sums the words in
+  ;; single precision and unites the glyph bounds, and its font metrics and
+  ;; baselines follow SimpleFontData and TextMetrics::GetFontBaseline.
+
+  ;; One glyph of the layout (32 bytes): u32 id, u32 font index, u32
+  ;; synthesized, u32 bidi level, u32 character (byte offset in the text),
+  ;; u32 unscaled advance, f64 advance in TextRunLayoutUnit.
+  (global $canvasTextGlyphs (mut i32) (i32.const 0))
+  (global $canvasTextGlyphCapacity (mut i32) (i32.const 0))
+  (global $canvasTextSource (mut i32) (i32.const 0))
+  (global $canvasTextSourceCapacity (mut i32) (i32.const 0))
+  ;; Bidi runs (12 bytes: start, end, level) and the words of one run (8
+  ;; bytes: start, end).
+  (global $canvasTextRuns (mut i32) (i32.const 0))
+  (global $canvasTextWords (mut i32) (i32.const 0))
+  (global $canvasTextOutput (mut i32) (i32.const 0))
+  (global $canvasTextOutputCapacity (mut i32) (i32.const 0))
+  ;; Outline fonts of this layout (16 bytes: font index, f32 size, hb font,
+  ;; unused); at most 16.
+  (global $canvasTextFonts (mut i32) (i32.const 0))
+  (global $canvasTextFontCount (mut i32) (i32.const 0))
+  ;; The layout's scalars.
+  (global $canvasTextSize (mut f64) (f64.const 0))
+  (global $canvasTextSynthesizedSize (mut f64) (f64.const 0))
+  (global $canvasTextPrimary (mut i32) (i32.const 0))
+  (global $canvasTextSlope (mut f64) (f64.const 0))
+  (global $canvasTextSpaced (mut i32) (i32.const 0))
+  ;; A rectangle accumulator (x, y, width, height; empty when not present).
+  (global $canvasTextRectPresent (mut i32) (i32.const 0))
+  (global $canvasTextRectX (mut f64) (f64.const 0))
+  (global $canvasTextRectY (mut f64) (f64.const 0))
+  (global $canvasTextRectWidth (mut f64) (f64.const 0))
+  (global $canvasTextRectHeight (mut f64) (f64.const 0))
+  ;; The glyph box canvasTextGlyphBox found.
+  (global $canvasTextBoxX (mut f64) (f64.const 0))
+  (global $canvasTextBoxY (mut f64) (f64.const 0))
+  (global $canvasTextBoxWidth (mut f64) (f64.const 0))
+  (global $canvasTextBoxHeight (mut f64) (f64.const 0))
+
+  (func $canvasTextF32 (param $value f64) (result f64)
+    (f64.promote_f32 (f32.demote_f64 (local.get $value))))
+  (func $canvasTextBe16 (param $pointer i32) (result i32)
+    (i32.or (i32.shl (i32.load8_u (local.get $pointer)) (i32.const 8)) (i32.load8_u offset=1 (local.get $pointer))))
+  (func $canvasTextBe32 (param $pointer i32) (result i32)
+    (i32.or (i32.shl (call $canvasTextBe16 (local.get $pointer)) (i32.const 16)) (call $canvasTextBe16 (i32.add (local.get $pointer) (i32.const 2)))))
+  (func $canvasTextBeSigned16 (param $pointer i32) (result i32)
+    (i32.extend16_s (call $canvasTextBe16 (local.get $pointer))))
+
+  (func $canvasTextFontEntry (param $font i32) (result i32)
+    (i32.add (global.get $renderer_engine_FONT_TABLE_BASE) (i32.mul (local.get $font) (global.get $renderer_engine_FONT_TABLE_ENTRY_SIZE))))
+  (func $canvasTextSubdividedUpem (param $font i32) (result f64)
+    (f64.convert_i32_u (i32.load offset=4 (call $canvasTextFontEntry (local.get $font)))))
+  (func $canvasTextUpem (param $font i32) (result f64)
+    (f64.div (call $canvasTextSubdividedUpem (local.get $font)) (f64.const 512)))
+  (func $canvasTextVariationWidth (param $font i32) (result f32)
+    (f32.load (i32.add (global.get $renderer_engine_FONT_VARIATION_TABLE_BASE) (i32.shl (local.get $font) (i32.const 3)))))
+  (func $canvasTextVariationSlant (param $font i32) (result f32)
+    (f32.load offset=4 (i32.add (global.get $renderer_engine_FONT_VARIATION_TABLE_BASE) (i32.shl (local.get $font) (i32.const 3)))))
+
+  ;; The table record offset of $tag in the face bytes of $font, and its
+  ;; length in $canvasTextTableLength; 0 when absent.
+  (global $canvasTextTableLength (mut i32) (i32.const 0))
+  (func $canvasTextTable (param $font i32) (param $tag i32) (result i32)
+    (local $entry i32) (local $bytes i32) (local $directory i32) (local $count i32) (local $index i32) (local $record i32)
+    (local.set $entry (call $canvasTextFontEntry (local.get $font)))
+    (local.set $bytes (i32.load offset=24 (local.get $entry)))
+    (global.set $canvasTextTableLength (i32.const 0))
+    (if (i32.eq (call $canvasTextBe32 (local.get $bytes)) (i32.const 0x74746366))
+      (then (local.set $directory (call $canvasTextBe32 (i32.add (local.get $bytes)
+        (i32.add (i32.const 12) (i32.shl (i32.load offset=36 (local.get $entry)) (i32.const 2))))))))
+    (local.set $count (call $canvasTextBe16 (i32.add (local.get $bytes) (i32.add (local.get $directory) (i32.const 4)))))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (i32.add (local.get $bytes) (i32.add (local.get $directory) (i32.add (i32.const 12) (i32.shl (local.get $index) (i32.const 4))))))
+      (if (i32.eq (call $canvasTextBe32 (local.get $record)) (local.get $tag))
+        (then
+          (global.set $canvasTextTableLength (call $canvasTextBe32 (i32.add (local.get $record) (i32.const 12))))
+          (return (i32.add (local.get $bytes) (call $canvasTextBe32 (i32.add (local.get $record) (i32.const 8)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (i32.const 0))
+
+  ;; The hmtx advance of $glyph in font units, or -1.
+  (func $canvasTextHmtxAdvance (param $font i32) (param $glyph i32) (result i32)
+    (local $hhea i32) (local $hmtx i32) (local $metrics i32)
+    (local.set $hhea (call $canvasTextTable (local.get $font) (i32.const 0x68686561)))
+    (local.set $hmtx (call $canvasTextTable (local.get $font) (i32.const 0x686D7478)))
+    (if (i32.or (i32.eqz (local.get $hhea)) (i32.eqz (local.get $hmtx))) (then (return (i32.const -1))))
+    (local.set $metrics (call $canvasTextBe16 (i32.add (local.get $hhea) (i32.const 34))))
+    (if (i32.eqz (local.get $metrics)) (then (return (i32.const -1))))
+    (if (i32.ge_u (local.get $glyph) (local.get $metrics)) (then (local.set $glyph (i32.sub (local.get $metrics) (i32.const 1)))))
+    (call $canvasTextBe16 (i32.add (local.get $hmtx) (i32.shl (local.get $glyph) (i32.const 2)))))
+
+  ;; trunc(f32(units × size / upem) × 65536): Skia's width truncated to 16.16.
+  (func $canvasTextWidth (param $units f64) (param $size f64) (param $upem f64) (result f64)
+    (f64.trunc (f64.mul (call $canvasTextF32 (f64.div (f64.mul (local.get $units) (local.get $size)) (local.get $upem))) (f64.const 65536))))
+
+  ;; A glyph's advance in TextRunLayoutUnit as Blink's shaper makes it: the
+  ;; hmtx advance as a width, and HarfBuzz's GPOS adjustment at the font's
+  ;; 16.16 scale (hb_font_t::em_mult). $advance is in the subdivided units of
+  ;; $primary; a fallback face's advance was rescaled to them, rounded, which
+  ;; a face of no more units per em undoes exactly. A variable face's
+  ;; deltas are the engine's own, so its whole advance scales as a width.
+  (func $canvasTextShapedAdvance (param $advance f64) (param $size f64) (param $font i32) (param $primary i32) (result f64)
+    (local $upem f64) (local $faceUpem f64) (local $units f64) (local $base i32) (local $delta f64) (local $multiplier f64)
+    (local.set $upem (call $canvasTextSubdividedUpem (local.get $primary)))
+    (local.set $faceUpem (call $canvasTextSubdividedUpem (local.get $font)))
+    (if (i32.ne (local.get $font) (local.get $primary))
+      (then
+        (if (f64.gt (local.get $faceUpem) (local.get $upem))
+          (then (return (call $canvasTextWidth (local.get $advance) (local.get $size) (local.get $upem)))))
+        (local.set $advance (f64.floor (f64.add (f64.div (f64.mul (local.get $advance) (local.get $faceUpem)) (local.get $upem)) (f64.const 0.5))))
+        (local.set $upem (local.get $faceUpem))))
+    (local.set $units (f64.div (f64.mul (local.get $advance) (call $canvasTextUpem (local.get $font))) (local.get $upem)))
+    (local.set $base (i32.const -1))
+    (if (i32.and (i32.eqz (call $canvasTextTable (local.get $font) (i32.const 0x66766172)))
+          (f64.eq (local.get $units) (f64.floor (local.get $units))))
+      (then (local.set $base (call $canvasTextHmtxAdvance (local.get $font) (call $canvasTextGlyphIdOf (global.get $canvasTextCurrentGlyph))))))
+    (if (i32.or (i32.lt_s (local.get $base) (i32.const 0)) (f64.eq (local.get $advance) (f64.const 0)))
+      (then (return (call $canvasTextWidth (local.get $advance) (local.get $size) (local.get $upem)))))
+    (local.set $delta (f64.sub (local.get $units) (f64.convert_i32_s (local.get $base))))
+    (if (f64.eq (local.get $delta) (f64.const 0))
+      (then (return (call $canvasTextWidth (f64.convert_i32_s (local.get $base)) (local.get $size) (call $canvasTextUpem (local.get $font))))))
+    (local.set $multiplier (f64.trunc (f64.div (f64.mul (f64.trunc (f64.mul (local.get $size) (f64.const 65536))) (f64.const 65536))
+      (call $canvasTextUpem (local.get $font)))))
+    (f64.add (call $canvasTextWidth (f64.convert_i32_s (local.get $base)) (local.get $size) (call $canvasTextUpem (local.get $font)))
+      (f64.floor (f64.div (f64.add (f64.mul (local.get $delta) (local.get $multiplier)) (f64.const 32768)) (f64.const 65536)))))
+  (global $canvasTextCurrentGlyph (mut i32) (i32.const 0))
+  (func $canvasTextGlyph (param $index i32) (result i32)
+    (i32.add (global.get $canvasTextGlyphs) (i32.shl (local.get $index) (i32.const 5))))
+  (func $canvasTextGlyphIdOf (param $glyph i32) (result i32) (i32.load (local.get $glyph)))
+  (func $canvasTextCharacter (param $index i32) (result i32) (i32.load offset=16 (call $canvasTextGlyph (local.get $index))))
+  (func $canvasTextAdvance (param $index i32) (result f64) (f64.load offset=24 (call $canvasTextGlyph (local.get $index))))
+
+  ;; The code point at byte $at of the text and its byte length in
+  ;; $canvasTextCodeLength.
+  (global $canvasTextCodeLength (mut i32) (i32.const 1))
+  (func $canvasTextCodePoint (param $at i32) (result i32)
+    (local $pointer i32) (local $lead i32)
+    (local.set $pointer (i32.add (global.get $canvasTextSource) (local.get $at)))
+    (local.set $lead (i32.load8_u (local.get $pointer)))
+    (if (i32.lt_u (local.get $lead) (i32.const 0x80)) (then (global.set $canvasTextCodeLength (i32.const 1)) (return (local.get $lead))))
+    (if (i32.lt_u (local.get $lead) (i32.const 0xE0))
+      (then (global.set $canvasTextCodeLength (i32.const 2))
+        (return (i32.or (i32.shl (i32.and (local.get $lead) (i32.const 0x1F)) (i32.const 6)) (i32.and (i32.load8_u offset=1 (local.get $pointer)) (i32.const 0x3F))))))
+    (if (i32.lt_u (local.get $lead) (i32.const 0xF0))
+      (then (global.set $canvasTextCodeLength (i32.const 3))
+        (return (i32.or (i32.or (i32.shl (i32.and (local.get $lead) (i32.const 0x0F)) (i32.const 12))
+          (i32.shl (i32.and (i32.load8_u offset=1 (local.get $pointer)) (i32.const 0x3F)) (i32.const 6)))
+          (i32.and (i32.load8_u offset=2 (local.get $pointer)) (i32.const 0x3F))))))
+    (global.set $canvasTextCodeLength (i32.const 4))
+    (i32.or (i32.or (i32.shl (i32.and (local.get $lead) (i32.const 0x07)) (i32.const 18))
+      (i32.shl (i32.and (i32.load8_u offset=1 (local.get $pointer)) (i32.const 0x3F)) (i32.const 12)))
+      (i32.or (i32.shl (i32.and (i32.load8_u offset=2 (local.get $pointer)) (i32.const 0x3F)) (i32.const 6))
+        (i32.and (i32.load8_u offset=3 (local.get $pointer)) (i32.const 0x3F)))))
+
+  (func $canvasTextBetween (param $code i32) (param $low i32) (param $high i32) (result i32)
+    (i32.and (i32.ge_u (local.get $code) (local.get $low)) (i32.le_u (local.get $code) (local.get $high))))
+  (func $canvasTextCjkOrEmoji (param $code i32) (result i32)
+    (i32.or (i32.or (i32.or (call $canvasTextBetween (local.get $code) (i32.const 0x1100) (i32.const 0x11FF))
+          (call $canvasTextBetween (local.get $code) (i32.const 0x2E80) (i32.const 0xA4CF)))
+        (i32.or (call $canvasTextBetween (local.get $code) (i32.const 0xAC00) (i32.const 0xD7AF))
+          (call $canvasTextBetween (local.get $code) (i32.const 0xF900) (i32.const 0xFAFF))))
+      (i32.or (i32.or (call $canvasTextBetween (local.get $code) (i32.const 0xFE30) (i32.const 0xFE4F))
+          (call $canvasTextBetween (local.get $code) (i32.const 0xFF00) (i32.const 0xFFEF)))
+        (i32.or (call $canvasTextBetween (local.get $code) (i32.const 0x1F000) (i32.const 0x1FAFF))
+          (call $canvasTextBetween (local.get $code) (i32.const 0x20000) (i32.const 0x3FFFD))))))
+  (func $canvasTextWordBreak (param $code i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $code) (i32.const 32)) (i32.eq (local.get $code) (i32.const 9)))
+      (i32.or (i32.eq (local.get $code) (i32.const 0x200B)) (call $canvasTextCjkOrEmoji (local.get $code)))))
+
+  ;; Blink's NextWordEndIndex (PlainTextNode) from byte $index before $end:
+  ;; a space, a tab or a CJK or emoji character is a word of its own; other
+  ;; words end at one.
+  (func $canvasTextWordEnd (param $index i32) (param $end i32) (result i32)
+    (local $code i32) (local $next i32)
+    (local.set $code (call $canvasTextCodePoint (local.get $index)))
+    (local.set $next (i32.add (local.get $index) (global.get $canvasTextCodeLength)))
+    (if (i32.or (call $canvasTextWordBreak (local.get $code)) (i32.ge_u (local.get $next) (local.get $end)))
+      (then (return (local.get $next))))
+    (block $done (loop $characters
+      (br_if $done (i32.ge_u (local.get $next) (local.get $end)))
+      (br_if $done (call $canvasTextWordBreak (call $canvasTextCodePoint (local.get $next))))
+      (local.set $next (i32.add (local.get $next) (global.get $canvasTextCodeLength)))
+      (br $characters)))
+    (local.get $next))
+
+  ;; The words of the UTF-8 text at $text ($length bytes). First the HTML
+  ;; "text preparation algorithm" step 2 (Blink's
+  ;; IsNormalizedCanvasSpaceCharacter) in place: a tab, line feed, form
+  ;; feed or carriage return becomes a space. Then the word ends (byte
+  ;; offsets, u32 at $out): Blink's words, which the host lays out as a
+  ;; text node each, as Blink's PlainTextNode shapes each word alone. Empty
+  ;; text is one empty word. $out holds up to $length ends, and at least
+  ;; one. Returns the count.
+  (func (export "canvas_text_word_ends") (param $text i32) (param $length i32) (param $out i32) (result i32)
+    (local $source i32) (local $at i32) (local $count i32) (local $byte i32)
+    (if (i32.eqz (local.get $length))
+      (then (i32.store (local.get $out) (i32.const 0)) (return (i32.const 1))))
+    (block $prepared (loop $bytes
+      (br_if $prepared (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $text) (local.get $at))))
+      (if (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 9)) (i32.eq (local.get $byte) (i32.const 10)))
+            (i32.or (i32.eq (local.get $byte) (i32.const 12)) (i32.eq (local.get $byte) (i32.const 13))))
+        (then (i32.store8 (i32.add (local.get $text) (local.get $at)) (i32.const 32))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $bytes)))
+    (local.set $at (i32.const 0))
+    (local.set $source (global.get $canvasTextSource))
+    (global.set $canvasTextSource (local.get $text))
+    (block $done (loop $words
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $at (call $canvasTextWordEnd (local.get $at) (local.get $length)))
+      (i32.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 2))) (local.get $at))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $words)))
+    (global.set $canvasTextSource (local.get $source))
+    (local.get $count))
+
+  ;; The layout's rectUnion into the accumulator: an absent or empty
+  ;; accumulator takes the rectangle as it is, even an empty one; an empty
+  ;; rectangle leaves a nonempty accumulator; otherwise gfx::RectF::Union in
+  ;; single precision.
+  (func $canvasTextRectUnion (param $x f64) (param $y f64) (param $width f64) (param $height f64)
+    (local $right f64) (local $bottom f64)
+    (if (i32.or (i32.eqz (global.get $canvasTextRectPresent))
+          (i32.or (f64.le (global.get $canvasTextRectWidth) (f64.const 0)) (f64.le (global.get $canvasTextRectHeight) (f64.const 0))))
+      (then
+        (global.set $canvasTextRectPresent (i32.const 1))
+        (global.set $canvasTextRectX (local.get $x)) (global.set $canvasTextRectY (local.get $y))
+        (global.set $canvasTextRectWidth (local.get $width)) (global.set $canvasTextRectHeight (local.get $height))
+        (return)))
+    (if (i32.or (f64.le (local.get $width) (f64.const 0)) (f64.le (local.get $height) (f64.const 0))) (then (return)))
+    (local.set $right (f64.max (call $canvasTextF32 (f64.add (global.get $canvasTextRectX) (global.get $canvasTextRectWidth)))
+      (call $canvasTextF32 (f64.add (local.get $x) (local.get $width)))))
+    (local.set $bottom (f64.max (call $canvasTextF32 (f64.add (global.get $canvasTextRectY) (global.get $canvasTextRectHeight)))
+      (call $canvasTextF32 (f64.add (local.get $y) (local.get $height)))))
+    (global.set $canvasTextRectX (f64.min (global.get $canvasTextRectX) (local.get $x)))
+    (global.set $canvasTextRectY (f64.min (global.get $canvasTextRectY) (local.get $y)))
+    (global.set $canvasTextRectWidth (call $canvasTextF32 (f64.sub (local.get $right) (global.get $canvasTextRectX))))
+    (global.set $canvasTextRectHeight (call $canvasTextF32 (f64.sub (local.get $bottom) (global.get $canvasTextRectY)))))
+
+  ;; Whether Chrome synthesizes the slant for $font: a style of a slope of
+  ;; 14deg or more (Blink's kItalicThreshold) on a face that is neither
+  ;; italic nor slanted by a 'slnt' axis.
+  (func $canvasTextOblique (param $font i32) (result i32)
+    (i32.and (f64.ge (global.get $canvasTextSlope) (f64.const 14))
+      (i32.and (i32.eqz (i32.load offset=40 (call $canvasTextFontEntry (local.get $font))))
+        (f32.eq (call $canvasTextVariationSlant (local.get $font)) (f32.const 0)))))
+
+  ;; A new outline font of $font at the optical size $size (opsz, slnt,
+  ;; wght and wdth as the face's: wght only for a face with a weight, wdth
+  ;; only for a face with a width), in font units.
+  (func $canvasTextCreateOutlineFont (param $font i32) (param $size f64) (result i32)
+    (local $records i32) (local $count i32) (local $hbFont i32) (local $weight i32)
+    (local.set $records (call $allocate (i32.const 32)))
+    (i32.store (local.get $records) (i32.const 0x6F70737A))
+    (f32.store offset=4 (local.get $records) (f32.demote_f64 (local.get $size)))
+    (i32.store offset=8 (local.get $records) (i32.const 0x736C6E74))
+    (f32.store offset=12 (local.get $records) (call $canvasTextVariationSlant (local.get $font)))
+    (local.set $count (i32.const 2))
+    (local.set $weight (i32.load16_u offset=20 (call $canvasTextFontEntry (local.get $font))))
+    (if (local.get $weight)
+      (then
+        (i32.store (i32.add (local.get $records) (i32.const 16)) (i32.const 0x77676874))
+        (f32.store (i32.add (local.get $records) (i32.const 20)) (f32.convert_i32_u (local.get $weight)))
+        (local.set $count (i32.const 3))))
+    (if (f32.ne (call $canvasTextVariationWidth (local.get $font)) (f32.const 0))
+      (then
+        (i32.store (i32.add (local.get $records) (i32.shl (local.get $count) (i32.const 3))) (i32.const 0x77647468))
+        (f32.store (i32.add (local.get $records) (i32.add (i32.shl (local.get $count) (i32.const 3)) (i32.const 4)))
+          (call $canvasTextVariationWidth (local.get $font)))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+    (local.set $hbFont (call $glyphCreateFont (local.get $font) (local.get $records) (local.get $count) (i32.const 1)))
+    (call $free (local.get $records))
+    (local.get $hbFont))
+
+  ;; The outline font of $font at $size; one for each face and size of the
+  ;; layout.
+  (func $canvasTextOutlineFont (param $font i32) (param $size f64) (result i32)
+    (local $index i32) (local $entry i32) (local $hbFont i32)
+    (block $done (loop $fonts
+      (br_if $done (i32.ge_u (local.get $index) (global.get $canvasTextFontCount)))
+      (local.set $entry (i32.add (global.get $canvasTextFonts) (i32.shl (local.get $index) (i32.const 4))))
+      (if (i32.and (i32.eq (i32.load (local.get $entry)) (local.get $font)) (f64.eq (f64.promote_f32 (f32.load offset=4 (local.get $entry))) (local.get $size)))
+        (then (return (i32.load offset=8 (local.get $entry)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fonts)))
+    (local.set $hbFont (call $canvasTextCreateOutlineFont (local.get $font) (local.get $size)))
+    (if (i32.ge_u (global.get $canvasTextFontCount) (i32.const 16)) (then (unreachable)))
+    (local.set $entry (i32.add (global.get $canvasTextFonts) (i32.shl (global.get $canvasTextFontCount) (i32.const 4))))
+    (i32.store (local.get $entry) (local.get $font))
+    (f32.store offset=4 (local.get $entry) (f32.demote_f64 (local.get $size)))
+    (i32.store offset=8 (local.get $entry) (local.get $hbFont))
+    (global.set $canvasTextFontCount (i32.add (global.get $canvasTextFontCount) (i32.const 1)))
+    (local.get $hbFont))
+
+  ;; The outline of $glyph of $font at the optical size $opticalSize, in
+  ;; font units, for strokeText: glyph_outline_extract's verb stream at the
+  ;; returned address, glyph_outline_length bytes. A synthesized small
+  ;; capital keeps the optical size of the layout's size, as Blink's
+  ;; SmallCapsFontData keeps the variations of its face.
+  (func (export "canvas_text_glyph_outline") (param $font i32) (param $opticalSize f64) (param $glyph i32) (result i32)
+    (local $hbFont i32)
+    (local.set $hbFont (call $canvasTextCreateOutlineFont (local.get $font) (local.get $opticalSize)))
+    (global.set $glyphOutlineLength (i32.const 0))
+    (call $glyphDraw (local.get $hbFont) (local.get $glyph) (global.get $glyphOutlineFunctions))
+    (call $renderer_engine_hb_font_destroy (local.get $hbFont))
+    (global.get $glyphOutlineBuffer))
+
+  ;; Skia's bounds of glyph $index in px with y down into $canvasTextBox*:
+  ;; the control box of its outline (slanted x + 0.25 × y for a synthesized
+  ;; oblique), each coordinate times f32(size / upem) in single precision.
+  ;; Result 0 for a glyph without ink.
+  (func $canvasTextGlyphBox (param $index i32) (result i32)
+    (local $glyph i32) (local $font i32) (local $size f64) (local $skew f64) (local $verbs i32) (local $end i32)
+    (local $verb i32) (local $points i32) (local $x f64) (local $y f64) (local $scale f64)
+    (local $xMin f64) (local $yMin f64) (local $xMax f64) (local $yMax f64) (local $left f64) (local $top f64)
+    (local.set $glyph (call $canvasTextGlyph (local.get $index)))
+    (local.set $font (i32.load offset=4 (local.get $glyph)))
+    (local.set $size (select (global.get $canvasTextSynthesizedSize) (global.get $canvasTextSize) (i32.load offset=8 (local.get $glyph))))
+    (if (call $canvasTextOblique (local.get $font)) (then (local.set $skew (f64.const 0.25))))
+    (global.set $glyphOutlineLength (i32.const 0))
+    (call $glyphDraw (call $canvasTextOutlineFont (local.get $font) (local.get $size)) (i32.load (local.get $glyph)) (global.get $glyphOutlineFunctions))
+    (local.set $verbs (global.get $glyphOutlineBuffer))
+    (local.set $end (i32.add (local.get $verbs) (global.get $glyphOutlineLength)))
+    (local.set $xMin (f64.const inf)) (local.set $yMin (f64.const inf))
+    (local.set $xMax (f64.const -inf)) (local.set $yMax (f64.const -inf))
+    (block $done (loop $stream
+      (br_if $done (i32.ge_u (local.get $verbs) (local.get $end)))
+      (local.set $verb (i32.load8_u (local.get $verbs)))
+      (local.set $verbs (i32.add (local.get $verbs) (i32.const 1)))
+      (local.set $points (select (i32.const 1) (select (i32.const 2) (select (i32.const 3) (i32.const 0) (i32.eq (local.get $verb) (i32.const 3)))
+        (i32.eq (local.get $verb) (i32.const 2))) (i32.lt_u (local.get $verb) (i32.const 2))))
+      (block $pointsDone (loop $pointLoop
+        (br_if $pointsDone (i32.eqz (local.get $points)))
+        (local.set $y (f64.promote_f32 (f32.load offset=4 (local.get $verbs))))
+        (local.set $x (call $canvasTextF32 (f64.add (f64.promote_f32 (f32.load (local.get $verbs)))
+          (call $canvasTextF32 (f64.mul (local.get $skew) (local.get $y))))))
+        (local.set $xMin (f64.min (local.get $xMin) (local.get $x))) (local.set $xMax (f64.max (local.get $xMax) (local.get $x)))
+        (local.set $yMin (f64.min (local.get $yMin) (local.get $y))) (local.set $yMax (f64.max (local.get $yMax) (local.get $y)))
+        (local.set $verbs (i32.add (local.get $verbs) (i32.const 8)))
+        (local.set $points (i32.sub (local.get $points) (i32.const 1)))
+        (br $pointLoop)))
+      (br $stream)))
+    (if (f64.eq (local.get $xMin) (f64.const inf)) (then (return (i32.const 0))))
+    (local.set $scale (call $canvasTextF32 (f64.div (local.get $size) (call $canvasTextUpem (local.get $font)))))
+    (local.set $left (call $canvasTextF32 (f64.mul (local.get $xMin) (local.get $scale))))
+    (local.set $top (call $canvasTextF32 (f64.mul (f64.neg (local.get $yMax)) (local.get $scale))))
+    (global.set $canvasTextBoxX (local.get $left))
+    (global.set $canvasTextBoxY (local.get $top))
+    (global.set $canvasTextBoxWidth (call $canvasTextF32 (f64.sub (call $canvasTextF32 (f64.mul (local.get $xMax) (local.get $scale))) (local.get $left))))
+    (global.set $canvasTextBoxHeight (call $canvasTextF32 (f64.sub (call $canvasTextF32 (f64.mul (f64.neg (local.get $yMin)) (local.get $scale))) (local.get $top))))
+    (i32.and (f64.gt (global.get $canvasTextBoxWidth) (f64.const 0)) (f64.gt (global.get $canvasTextBoxHeight) (f64.const 0))))
+
+  ;; The engine's $fontMetricPx: the scale truncated to 16.16 fixed point,
+  ;; then rounded half up.
+  (func $canvasTextMetricPx (param $units f64) (param $scale f64) (result f64)
+    (call $canvasTextF32 (f64.floor (f64.add (f64.div (f64.mul (local.get $units) (f64.floor (f64.mul (local.get $scale) (f64.const 33554432))))
+      (f64.const 33554432)) (f64.const 0.5)))))
+
+  ;; SimpleFontData::NormalizedTypoAscentAndDescent: the ascent in
+  ;; LayoutUnit (1/64 px) into $canvasTextTypoAscent and the descent into
+  ;; $canvasTextTypoDescent; 0 when the ascent and height do not qualify.
+  (global $canvasTextTypoAscent (mut f64) (f64.const 0))
+  (global $canvasTextTypoDescent (mut f64) (f64.const 0))
+  (func $canvasTextNormalize (param $ascent f64) (param $height f64) (result i32)
+    (local $ascentLayout f64)
+    (if (i32.or (i32.eqz (f64.gt (local.get $height) (f64.const 0)))
+          (i32.or (f64.lt (local.get $ascent) (f64.const 0)) (f64.gt (local.get $ascent) (local.get $height))))
+      (then (return (i32.const 0))))
+    (local.set $ascentLayout (f64.floor (f64.add (f64.mul (call $canvasTextF32 (f64.div
+      (call $canvasTextF32 (f64.mul (call $canvasTextF32 (local.get $ascent)) (global.get $canvasTextSize)))
+      (call $canvasTextF32 (local.get $height)))) (f64.const 64)) (f64.const 0.5))))
+    (global.set $canvasTextTypoAscent (local.get $ascentLayout))
+    (global.set $canvasTextTypoDescent (f64.sub (f64.floor (f64.add (call $canvasTextF32 (f64.mul (global.get $canvasTextSize) (f64.const 64))) (f64.const 0.5)))
+      (local.get $ascentLayout)))
+    (i32.const 1))
+
+  ;; Lays out the canvas text of the text nodes listed at $nodes ($count
+  ;; u32 node indexes, in order, laid out by the last layout) for $size, the
+  ;; letter and word spacings in px and the slope in degrees. Returns the
+  ;; output: f64 width, ink bounds x, y, width and height (all 0 without
+  ;; ink), the primary face's ascent, descent and line gap, its normalized
+  ;; typographic ascent and descent in LayoutUnit (1/64 px), the size and
+  ;; the synthesized small-caps size (at 0 to 88); u32 glyph count at 136,
+  ;; the primary font index at 140; from 144, one 24-byte record for each
+  ;; glyph in drawing order: u32 glyph id, u32 font index (bit 15 a
+  ;; synthesized small capital), u32 synthesized oblique, u32 unused, f64 x
+  ;; of its origin from the left end of the baseline. The output lives until
+  ;; the next call.
+  (global $CANVAS_TEXT_LAYOUT_WIDTH i32 (i32.const 0))
+  (global $CANVAS_TEXT_LAYOUT_INK i32 (i32.const 8))
+  (global $CANVAS_TEXT_LAYOUT_ASCENT i32 (i32.const 40))
+  (global $CANVAS_TEXT_LAYOUT_DESCENT i32 (i32.const 48))
+  (global $CANVAS_TEXT_LAYOUT_LINE_GAP i32 (i32.const 56))
+  (global $CANVAS_TEXT_LAYOUT_TYPO_ASCENT i32 (i32.const 64))
+  (global $CANVAS_TEXT_LAYOUT_TYPO_DESCENT i32 (i32.const 72))
+  (global $CANVAS_TEXT_LAYOUT_SIZE i32 (i32.const 80))
+  (global $CANVAS_TEXT_LAYOUT_SYNTHESIZED_SIZE i32 (i32.const 88))
+  (global $CANVAS_TEXT_LAYOUT_GLYPH_COUNT i32 (i32.const 136))
+  (global $CANVAS_TEXT_LAYOUT_PRIMARY_FONT i32 (i32.const 140))
+  (global $CANVAS_TEXT_LAYOUT_GLYPHS i32 (i32.const 144))
+  (global $CANVAS_TEXT_GLYPH_SIZE i32 (i32.const 24))
+  (global $CANVAS_TEXT_GLYPH_ID i32 (i32.const 0))
+  (global $CANVAS_TEXT_GLYPH_FONT i32 (i32.const 4))
+  (global $CANVAS_TEXT_GLYPH_OBLIQUE i32 (i32.const 8))
+  (global $CANVAS_TEXT_GLYPH_RUN_FONT i32 (i32.const 12))
+  (global $CANVAS_TEXT_GLYPH_X i32 (i32.const 16))
+
+  ;; The run font of each of the $count output glyphs at $glyphs
+  ;; (CANVAS_TEXT_GLYPH_RUN_FONT): fillText and strokeText draw one font for
+  ;; each face and size, numbered in the order of first use; a synthesized
+  ;; small capital draws at the synthesized size.
+  (func $canvasTextRunFonts (param $glyphs i32) (param $count i32)
+    (local $index i32) (local $other i32) (local $glyph i32) (local $font i32) (local $size f64) (local $fonts i32)
+    (local $otherGlyph i32) (local $otherFont i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $glyph (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $CANVAS_TEXT_GLYPH_SIZE))))
+      (local.set $font (i32.load offset=$CANVAS_TEXT_GLYPH_FONT (local.get $glyph)))
+      (local.set $size (call $canvasTextRunFontSize (local.get $font)))
+      (local.set $other (i32.const 0))
+      (block $found (loop $earlier
+        (if (i32.eq (local.get $other) (local.get $index))
+          (then
+            (i32.store offset=$CANVAS_TEXT_GLYPH_RUN_FONT (local.get $glyph) (local.get $fonts))
+            (local.set $fonts (i32.add (local.get $fonts) (i32.const 1)))
+            (br $found)))
+        (local.set $otherGlyph (i32.add (local.get $glyphs) (i32.mul (local.get $other) (global.get $CANVAS_TEXT_GLYPH_SIZE))))
+        (local.set $otherFont (i32.load offset=$CANVAS_TEXT_GLYPH_FONT (local.get $otherGlyph)))
+        (if (i32.and
+              (i32.eq (i32.and (local.get $otherFont) (global.get $renderer_engine_SHAPED_GLYPH_FONT_INDEX))
+                (i32.and (local.get $font) (global.get $renderer_engine_SHAPED_GLYPH_FONT_INDEX)))
+              (f64.eq (call $canvasTextRunFontSize (local.get $otherFont)) (local.get $size)))
+          (then
+            (i32.store offset=$CANVAS_TEXT_GLYPH_RUN_FONT (local.get $glyph)
+              (i32.load offset=$CANVAS_TEXT_GLYPH_RUN_FONT (local.get $otherGlyph)))
+            (br $found)))
+        (local.set $other (i32.add (local.get $other) (i32.const 1)))
+        (br $earlier)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+  (func $canvasTextRunFontSize (param $font i32) (result f64)
+    (select (global.get $canvasTextSynthesizedSize) (global.get $canvasTextSize)
+      (i32.ne (i32.and (local.get $font) (global.get $renderer_engine_SHAPED_GLYPH_FONT_SYNTHESIZED)) (i32.const 0))))
+  (func (export "canvas_text_layout") (param $nodes i32) (param $count i32) (param $size f32)
+    (param $letterSpacing f64) (param $wordSpacing f64) (param $slope f64) (result i32)
+    (local $index i32) (local $node i32) (local $run i32) (local $glyphBase i32) (local $glyphCount i32)
+    (local $total i32) (local $length i32) (local $text i32) (local $glyph i32) (local $engineGlyph i32)
+    (local $fontField i32) (local $start i32) (local $letterRaw f64) (local $wordRaw f64) (local $spacing f64)
+    (local $code i32) (local $character i32) (local $runCount i32) (local $maximum i32) (local $lowestOdd i32)
+    (local $level i32) (local $end i32) (local $swap i32) (local $left i32) (local $right i32)
+    (local $runIndex i32) (local $rtl i32) (local $firstCharacter i32) (local $lastCharacter i32) (local $wordEnd i32)
+    (local $wordCount i32) (local $first i32) (local $wordIndex i32) (local $out i32) (local $outGlyph i32)
+    (local $xpos f64) (local $inkPresent i32) (local $inkX f64) (local $inkY f64) (local $inkWidth f64) (local $inkHeight f64)
+    (local $itemWidth f64) (local $runAdvance f64) (local $itemRaw f64) (local $glyphStart i32) (local $glyphEnd i32)
+    (local $runRaw f64) (local $origin f64) (local $minX f64) (local $maxX f64) (local $minY f64) (local $maxY f64)
+    (local $x f64) (local $order i32) (local $runWidth f64) (local $itemFirstGlyph i32) (local $orderedCount i32)
+    (local $ascent f64) (local $descent f64) (local $lineGap f64) (local $scale f64) (local $os2 i32)
+    (local $typoAscender i32) (local $typoDescender i32) (local $baselineY f64) (local $dx f64) (local $alignFactor f64)
+    (local $bx f64) (local $by f64) (local $bw f64) (local $bh f64) (local $item i32) (local $orderBase i32)
+    (global.set $canvasTextSize (f64.promote_f32 (local.get $size)))
+    (global.set $canvasTextSlope (local.get $slope))
+    (local.set $node (i32.add (global.get $renderer_engine_LAYOUT_BUFFER_BASE)
+      (i32.mul (i32.load (local.get $nodes)) (global.get $renderer_engine_NODE_SIZE))))
+    (global.set $canvasTextPrimary (call $renderer_engine_nodePrimaryFont (local.get $node)))
+    (global.set $canvasTextSynthesizedSize (f64.promote_f32 (call $renderer_engine_capsSynthesizedSize
+      (f32.load (i32.add (local.get $node) (global.get $renderer_engine_NODE_FONT_SIZE))))))
+    (if (i32.eqz (global.get $canvasTextFonts)) (then (global.set $canvasTextFonts (call $allocate (i32.const 256)))))
+    (global.set $canvasTextFontCount (i32.const 0))
+    ;; The text and the glyphs, in logical order.
+    (block $done (loop $sum
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $run (i32.add (global.get $renderer_engine_TEXT_RUN_DIR_BASE)
+        (i32.mul (i32.load (i32.add (local.get $nodes) (i32.shl (local.get $index) (i32.const 2)))) (global.get $renderer_engine_TEXT_RUN_ENTRY_SIZE))))
+      (local.set $total (i32.add (local.get $total)
+        (i32.load (i32.add (local.get $run) (global.get $renderer_engine_TEXT_RUN_OFFSET_TEXT_LENGTH)))))
+      (local.set $glyphCount (i32.add (local.get $glyphCount)
+        (i32.load (i32.add (local.get $run) (global.get $renderer_engine_TEXT_RUN_OFFSET_GLYPH_COUNT)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sum)))
+    (if (i32.lt_u (global.get $canvasTextSourceCapacity) (i32.add (local.get $total) (i32.const 4)))
+      (then
+        (if (global.get $canvasTextSource) (then (call $free (global.get $canvasTextSource))))
+        (global.set $canvasTextSourceCapacity (i32.add (local.get $total) (i32.const 64)))
+        (global.set $canvasTextSource (call $allocate (global.get $canvasTextSourceCapacity)))))
+    (if (i32.lt_u (global.get $canvasTextGlyphCapacity) (i32.add (local.get $glyphCount) (i32.const 1)))
+      (then
+        (if (global.get $canvasTextGlyphs) (then
+          (call $free (global.get $canvasTextGlyphs)) (call $free (global.get $canvasTextRuns)) (call $free (global.get $canvasTextWords))))
+        (global.set $canvasTextGlyphCapacity (i32.add (local.get $glyphCount) (i32.const 64)))
+        (global.set $canvasTextGlyphs (call $allocate (i32.shl (global.get $canvasTextGlyphCapacity) (i32.const 5))))
+        (global.set $canvasTextRuns (call $allocate (i32.mul (global.get $canvasTextGlyphCapacity) (i32.const 12))))
+        (global.set $canvasTextWords (call $allocate (i32.shl (global.get $canvasTextGlyphCapacity) (i32.const 3))))))
+    (local.set $index (i32.const 0))
+    (local.set $total (i32.const 0))
+    (local.set $glyph (i32.const 0))
+    (block $done (loop $nodesLoop
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $run (i32.add (global.get $renderer_engine_TEXT_RUN_DIR_BASE)
+        (i32.mul (i32.load (i32.add (local.get $nodes) (i32.shl (local.get $index) (i32.const 2)))) (global.get $renderer_engine_TEXT_RUN_ENTRY_SIZE))))
+      (local.set $length (i32.load (i32.add (local.get $run) (global.get $renderer_engine_TEXT_RUN_OFFSET_TEXT_LENGTH))))
+      (memory.copy (i32.add (global.get $canvasTextSource) (local.get $total))
+        (i32.load (i32.add (local.get $run) (global.get $renderer_engine_TEXT_RUN_OFFSET_TEXT_OFFSET))) (local.get $length))
+      (local.set $glyphBase (i32.load (i32.add (local.get $run) (global.get $renderer_engine_TEXT_RUN_OFFSET_GLYPH_OFFSET))))
+      (local.set $start (i32.const 0))
+      (block $glyphsDone (loop $glyphs
+        (br_if $glyphsDone (i32.ge_u (local.get $start)
+          (i32.load (i32.add (local.get $run) (global.get $renderer_engine_TEXT_RUN_OFFSET_GLYPH_COUNT)))))
+        (local.set $engineGlyph (i32.add (local.get $glyphBase) (i32.mul (local.get $start) (global.get $renderer_engine_SHAPED_GLYPH_ENTRY_SIZE))))
+        (local.set $text (call $canvasTextGlyph (local.get $glyph)))
+        (local.set $fontField (i32.load16_u offset=16 (local.get $engineGlyph)))
+        (i32.store (local.get $text) (i32.load16_u (local.get $engineGlyph)))
+        (i32.store offset=4 (local.get $text) (i32.and (local.get $fontField) (i32.const 0x7FFF)))
+        (i32.store offset=8 (local.get $text) (i32.ne (i32.and (local.get $fontField) (i32.const 0x8000)) (i32.const 0)))
+        (i32.store offset=12 (local.get $text) (i32.and (i32.shr_u (i32.load16_u offset=6 (local.get $engineGlyph)) (i32.const 8)) (i32.const 0x7F)))
+        (i32.store offset=16 (local.get $text) (i32.add (local.get $total)
+          (select (i32.load offset=8 (local.get $engineGlyph)) (local.get $length)
+            (i32.le_u (i32.load offset=8 (local.get $engineGlyph)) (local.get $length)))))
+        (global.set $canvasTextCurrentGlyph (local.get $text))
+        (f64.store offset=24 (local.get $text)
+          (if (result f64) (i32.load offset=8 (local.get $text))
+            (then (call $canvasTextShapedAdvance (f64.convert_i32_s (i32.load offset=20 (local.get $engineGlyph)))
+              (global.get $canvasTextSynthesizedSize) (i32.load offset=4 (local.get $text)) (i32.load offset=4 (local.get $text))))
+            (else (call $canvasTextShapedAdvance (f64.convert_i32_s (i32.load offset=2 (local.get $engineGlyph)))
+              (global.get $canvasTextSize) (i32.load offset=4 (local.get $text)) (global.get $canvasTextPrimary)))))
+        (local.set $glyph (i32.add (local.get $glyph) (i32.const 1)))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (br $glyphs)))
+      (local.set $total (i32.add (local.get $total) (local.get $length)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $nodesLoop)))
+    (i32.store (i32.add (global.get $canvasTextSource) (local.get $total)) (i32.const 0))
+    ;; The spacings at each cluster end (ShapeResultSpacing), in
+    ;; TextRunLayoutUnit.
+    (local.set $letterRaw (f64.trunc (call $canvasTextF32 (f64.mul (call $canvasTextF32 (local.get $letterSpacing)) (f64.const 65536)))))
+    (local.set $wordRaw (f64.trunc (call $canvasTextF32 (f64.mul (call $canvasTextF32 (local.get $wordSpacing)) (f64.const 65536)))))
+    (global.set $canvasTextSpaced (i32.or (f64.ne (local.get $letterRaw) (f64.const 0)) (f64.ne (local.get $wordRaw) (f64.const 0))))
+    (if (global.get $canvasTextSpaced)
+      (then
+        (local.set $index (i32.const 0))
+        (block $done (loop $spacings
+          (br_if $done (i32.ge_u (local.get $index) (local.get $glyphCount)))
+          (local.set $character (call $canvasTextCharacter (local.get $index)))
+          (if (if (result i32) (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $glyphCount))
+                (then (i32.const 1))
+                (else (i32.ne (call $canvasTextCharacter (i32.add (local.get $index) (i32.const 1))) (local.get $character))))
+            (then
+              (local.set $code (if (result i32) (i32.lt_u (local.get $character) (local.get $total))
+                (then (call $canvasTextCodePoint (local.get $character))) (else (i32.const 0))))
+              (local.set $spacing (f64.const 0))
+              (if (i32.and (i32.ne (local.get $code) (i32.const 0x200B)) (i32.ne (local.get $code) (i32.const 0xFEFF)))
+                (then (local.set $spacing (local.get $letterRaw))))
+              (if (i32.or (i32.and (i32.eq (local.get $code) (i32.const 32)) (i32.ne (local.get $character) (i32.const 0)))
+                    (i32.eq (local.get $code) (i32.const 0xA0)))
+                (then (local.set $spacing (f64.add (local.get $spacing) (local.get $wordRaw)))))
+              (f64.store offset=24 (call $canvasTextGlyph (local.get $index))
+                (f64.add (call $canvasTextAdvance (local.get $index)) (local.get $spacing)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $spacings)))))
+    ;; Bidi runs from the levels, in visual order (UAX #9 L2).
+    (local.set $index (i32.const 0))
+    (local.set $lowestOdd (i32.const 1000))
+    (block $done (loop $runs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $glyphCount)))
+      (local.set $level (i32.load offset=12 (call $canvasTextGlyph (local.get $index))))
+      (local.set $end (i32.add (local.get $index) (i32.const 1)))
+      (block $runEnd (loop $sameLevel
+        (br_if $runEnd (i32.ge_u (local.get $end) (local.get $glyphCount)))
+        (br_if $runEnd (i32.ne (i32.load offset=12 (call $canvasTextGlyph (local.get $end))) (local.get $level)))
+        (local.set $end (i32.add (local.get $end) (i32.const 1)))
+        (br $sameLevel)))
+      (local.set $run (i32.add (global.get $canvasTextRuns) (i32.mul (local.get $runCount) (i32.const 12))))
+      (i32.store (local.get $run) (local.get $index))
+      (i32.store offset=4 (local.get $run) (local.get $end))
+      (i32.store offset=8 (local.get $run) (local.get $level))
+      (if (i32.gt_u (local.get $level) (local.get $maximum)) (then (local.set $maximum (local.get $level))))
+      (if (i32.and (i32.and (local.get $level) (i32.const 1)) (i32.lt_u (local.get $level) (local.get $lowestOdd)))
+        (then (local.set $lowestOdd (local.get $level))))
+      (local.set $runCount (i32.add (local.get $runCount) (i32.const 1)))
+      (local.set $index (local.get $end))
+      (br $runs)))
+    (local.set $level (local.get $maximum))
+    (block $reordered (loop $levels
+      (br_if $reordered (i32.or (i32.lt_u (local.get $level) (local.get $lowestOdd)) (i32.eqz (local.get $level))))
+      (local.set $start (i32.const 0))
+      (block $levelDone (loop $sequences
+        (br_if $levelDone (i32.ge_u (local.get $start) (local.get $runCount)))
+        (if (i32.lt_u (i32.load offset=8 (i32.add (global.get $canvasTextRuns) (i32.mul (local.get $start) (i32.const 12)))) (local.get $level))
+          (then (local.set $start (i32.add (local.get $start) (i32.const 1))) (br $sequences)))
+        (local.set $end (local.get $start))
+        (block $sequenceEnd (loop $extend
+          (br_if $sequenceEnd (i32.ge_u (local.get $end) (local.get $runCount)))
+          (br_if $sequenceEnd (i32.lt_u (i32.load offset=8 (i32.add (global.get $canvasTextRuns) (i32.mul (local.get $end) (i32.const 12)))) (local.get $level)))
+          (local.set $end (i32.add (local.get $end) (i32.const 1)))
+          (br $extend)))
+        (local.set $left (local.get $start))
+        (local.set $right (i32.sub (local.get $end) (i32.const 1)))
+        (block $reversed (loop $reverse
+          (br_if $reversed (i32.ge_s (local.get $left) (local.get $right)))
+          (call $canvasTextSwapRuns (local.get $left) (local.get $right))
+          (local.set $left (i32.add (local.get $left) (i32.const 1)))
+          (local.set $right (i32.sub (local.get $right) (i32.const 1)))
+          (br $reverse)))
+        (local.set $start (local.get $end))
+        (br $sequences)))
+      (local.set $level (i32.sub (local.get $level) (i32.const 1)))
+      (br $levels)))
+    ;; The output.
+    (local.set $length (i32.add (i32.const 144) (i32.mul (local.get $glyphCount) (i32.const 24))))
+    (if (i32.lt_u (global.get $canvasTextOutputCapacity) (local.get $length))
+      (then
+        (if (global.get $canvasTextOutput) (then (call $free (global.get $canvasTextOutput))))
+        (global.set $canvasTextOutputCapacity (i32.add (local.get $length) (i32.const 1024)))
+        (global.set $canvasTextOutput (call $allocate (global.get $canvasTextOutputCapacity)))))
+    (local.set $out (global.get $canvasTextOutput))
+    (memory.fill (local.get $out) (i32.const 0) (local.get $length))
+    (local.set $outGlyph (i32.add (local.get $out) (i32.const 144)))
+    ;; Each run splits into words, which a right-to-left run takes in
+    ;; reverse; each word is an item of glyphs in visual order.
+    (local.set $runIndex (i32.const 0))
+    (block $runsDone (loop $runItems
+      (br_if $runsDone (i32.ge_u (local.get $runIndex) (local.get $runCount)))
+      (local.set $run (i32.add (global.get $canvasTextRuns) (i32.mul (local.get $runIndex) (i32.const 12))))
+      (local.set $rtl (i32.and (i32.load offset=8 (local.get $run)) (i32.const 1)))
+      (local.set $firstCharacter (call $canvasTextCharacter (i32.load (local.get $run))))
+      (local.set $lastCharacter (if (result i32) (i32.lt_u (i32.load offset=4 (local.get $run)) (local.get $glyphCount))
+        (then (call $canvasTextCharacter (i32.load offset=4 (local.get $run)))) (else (local.get $total))))
+      (if (i32.lt_u (local.get $lastCharacter) (i32.add (local.get $firstCharacter) (i32.const 1)))
+        (then (local.set $lastCharacter (i32.add (local.get $firstCharacter) (i32.const 1)))))
+      (local.set $wordCount (i32.const 0))
+      (local.set $glyph (i32.load (local.get $run)))
+      (local.set $character (local.get $firstCharacter))
+      (block $wordsDone (loop $words
+        (br_if $wordsDone (i32.ge_u (local.get $character) (local.get $lastCharacter)))
+        (local.set $wordEnd (call $canvasTextWordEnd (local.get $character) (local.get $lastCharacter)))
+        (local.set $first (local.get $glyph))
+        (block $taken (loop $take
+          (br_if $taken (i32.ge_u (local.get $glyph) (i32.load offset=4 (local.get $run))))
+          (br_if $taken (i32.ge_u (call $canvasTextCharacter (local.get $glyph)) (local.get $wordEnd)))
+          (local.set $glyph (i32.add (local.get $glyph) (i32.const 1)))
+          (br $take)))
+        (if (i32.gt_u (local.get $glyph) (local.get $first))
+          (then
+            (i32.store (i32.add (global.get $canvasTextWords) (i32.shl (local.get $wordCount) (i32.const 3))) (local.get $first))
+            (i32.store offset=4 (i32.add (global.get $canvasTextWords) (i32.shl (local.get $wordCount) (i32.const 3))) (local.get $glyph))
+            (local.set $wordCount (i32.add (local.get $wordCount) (i32.const 1)))))
+        (local.set $character (local.get $wordEnd))
+        (br $words)))
+      (local.set $wordIndex (i32.const 0))
+      (block $itemsDone (loop $items
+        (br_if $itemsDone (i32.ge_u (local.get $wordIndex) (local.get $wordCount)))
+        (local.set $item (i32.add (global.get $canvasTextWords) (i32.shl
+          (select (i32.sub (i32.sub (local.get $wordCount) (i32.const 1)) (local.get $wordIndex)) (local.get $wordIndex) (local.get $rtl))
+          (i32.const 3))))
+        (local.set $glyphStart (i32.load (local.get $item)))
+        (local.set $glyphEnd (i32.load offset=4 (local.get $item)))
+        (local.set $orderedCount (i32.sub (local.get $glyphEnd) (local.get $glyphStart)))
+        ;; The item: runs of one face in visual order (ShapeResultRun).
+        (global.set $canvasTextRectPresent (i32.const 0))
+        (local.set $itemWidth (f64.const 0))
+        (local.set $runAdvance (f64.const 0))
+        (local.set $itemRaw (f64.const 0))
+        (local.set $itemFirstGlyph (local.get $outGlyph))
+        (local.set $start (i32.const 0))
+        (block $faceRunsDone (loop $faceRuns
+          (br_if $faceRunsDone (i32.ge_u (local.get $start) (local.get $orderedCount)))
+          (local.set $end (i32.add (local.get $start) (i32.const 1)))
+          (block $faceRunEnd (loop $sameFace
+            (br_if $faceRunEnd (i32.ge_u (local.get $end) (local.get $orderedCount)))
+            (br_if $faceRunEnd (i32.ne
+              (i32.load offset=4 (call $canvasTextGlyph (call $canvasTextOrdered (local.get $glyphStart) (local.get $glyphEnd) (local.get $end) (local.get $rtl))))
+              (i32.load offset=4 (call $canvasTextGlyph (call $canvasTextOrdered (local.get $glyphStart) (local.get $glyphEnd) (local.get $start) (local.get $rtl))))))
+            (br_if $faceRunEnd (i32.ne
+              (i32.load offset=8 (call $canvasTextGlyph (call $canvasTextOrdered (local.get $glyphStart) (local.get $glyphEnd) (local.get $end) (local.get $rtl))))
+              (i32.load offset=8 (call $canvasTextGlyph (call $canvasTextOrdered (local.get $glyphStart) (local.get $glyphEnd) (local.get $start) (local.get $rtl))))))
+            (local.set $end (i32.add (local.get $end) (i32.const 1)))
+            (br $sameFace)))
+          (local.set $runRaw (f64.const 0))
+          (local.set $index (local.get $start))
+          (block $sumDone (loop $sumRun
+            (br_if $sumDone (i32.ge_u (local.get $index) (local.get $end)))
+            (local.set $runRaw (f64.add (local.get $runRaw)
+              (call $canvasTextAdvance (call $canvasTextOrdered (local.get $glyphStart) (local.get $glyphEnd) (local.get $index) (local.get $rtl)))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $sumRun)))
+          ;; InlineLayoutUnit::FromFloatCeil(run_advance), then the glyph
+          ;; origins in fixed point.
+          (local.set $origin (f64.ceil (call $canvasTextF32 (f64.mul (local.get $runAdvance) (f64.const 65536)))))
+          (local.set $minX (f64.const 0)) (local.set $maxX (f64.const 0))
+          (local.set $minY (f64.const 0)) (local.set $maxY (f64.const 0))
+          (local.set $index (local.get $start))
+          (block $placed (loop $place
+            (br_if $placed (i32.ge_u (local.get $index) (local.get $end)))
+            (local.set $order (call $canvasTextOrdered (local.get $glyphStart) (local.get $glyphEnd) (local.get $index) (local.get $rtl)))
+            (local.set $text (call $canvasTextGlyph (local.get $order)))
+            (i32.store (local.get $outGlyph) (i32.load (local.get $text)))
+            (i32.store offset=4 (local.get $outGlyph) (i32.or (i32.load offset=4 (local.get $text))
+              (i32.shl (i32.load offset=8 (local.get $text)) (i32.const 15))))
+            (i32.store offset=8 (local.get $outGlyph) (call $canvasTextOblique (i32.load offset=4 (local.get $text))))
+            (f64.store offset=16 (local.get $outGlyph) (local.get $itemRaw))
+            (if (call $canvasTextGlyphBox (local.get $order))
+              (then
+                (local.set $x (call $canvasTextF32 (f64.add (global.get $canvasTextBoxX) (call $canvasTextF32 (f64.div (local.get $origin) (f64.const 65536))))))
+                (if (i32.and (f64.eq (local.get $minX) (f64.const 0)) (f64.eq (local.get $maxX) (f64.const 0)))
+                  (then
+                    (local.set $minX (local.get $x))
+                    (local.set $maxX (call $canvasTextF32 (f64.add (local.get $x) (global.get $canvasTextBoxWidth))))
+                    (local.set $minY (global.get $canvasTextBoxY))
+                    (local.set $maxY (call $canvasTextF32 (f64.add (global.get $canvasTextBoxY) (global.get $canvasTextBoxHeight)))))
+                  (else
+                    (local.set $minX (f64.min (local.get $minX) (local.get $x)))
+                    (local.set $maxX (f64.max (local.get $maxX) (call $canvasTextF32 (f64.add (local.get $x) (global.get $canvasTextBoxWidth)))))
+                    (local.set $minY (f64.min (local.get $minY) (global.get $canvasTextBoxY)))
+                    (local.set $maxY (f64.max (local.get $maxY) (call $canvasTextF32 (f64.add (global.get $canvasTextBoxY) (global.get $canvasTextBoxHeight)))))))))
+            (local.set $origin (f64.add (local.get $origin) (call $canvasTextAdvance (local.get $order))))
+            (local.set $itemRaw (f64.add (local.get $itemRaw) (call $canvasTextAdvance (local.get $order))))
+            (local.set $outGlyph (i32.add (local.get $outGlyph) (i32.const 24)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $place)))
+          (call $canvasTextRectUnion (local.get $minX) (local.get $minY)
+            (call $canvasTextF32 (f64.sub (local.get $maxX) (local.get $minX))) (call $canvasTextF32 (f64.sub (local.get $maxY) (local.get $minY))))
+          (local.set $runWidth (f64.div (call $canvasTextF32 (select (local.get $runRaw) (f64.max (f64.const 0) (local.get $runRaw)) (global.get $canvasTextSpaced)))
+            (f64.const 65536)))
+          (local.set $runAdvance (call $canvasTextF32 (f64.add (local.get $runAdvance) (call $canvasTextF32 (local.get $runWidth)))))
+          (local.set $itemWidth (call $canvasTextF32 (f64.add (local.get $itemWidth) (call $canvasTextF32 (local.get $runWidth)))))
+          (local.set $start (local.get $end))
+          (br $faceRuns)))
+        ;; TextMetrics::MeasureRuns: the items' widths summed in single
+        ;; precision, their ink bounds united at those positions; each glyph
+        ;; at the item's x plus its offset.
+        (local.set $text (local.get $itemFirstGlyph))
+        (block $positioned (loop $position
+          (br_if $positioned (i32.ge_u (local.get $text) (local.get $outGlyph)))
+          (f64.store offset=16 (local.get $text) (call $canvasTextF32 (f64.add (local.get $xpos)
+            (call $canvasTextF32 (f64.div (f64.load offset=16 (local.get $text)) (f64.const 65536))))))
+          (local.set $text (i32.add (local.get $text) (i32.const 24)))
+          (br $position)))
+        (if (global.get $canvasTextRectPresent)
+          (then
+            (local.set $bx (call $canvasTextF32 (f64.add (global.get $canvasTextRectX) (local.get $xpos))))
+            (local.set $by (global.get $canvasTextRectY))
+            (local.set $bw (global.get $canvasTextRectWidth))
+            (local.set $bh (global.get $canvasTextRectHeight))
+            (global.set $canvasTextRectPresent (local.get $inkPresent))
+            (global.set $canvasTextRectX (local.get $inkX)) (global.set $canvasTextRectY (local.get $inkY))
+            (global.set $canvasTextRectWidth (local.get $inkWidth)) (global.set $canvasTextRectHeight (local.get $inkHeight))
+            (call $canvasTextRectUnion (local.get $bx) (local.get $by) (local.get $bw) (local.get $bh))
+            (local.set $inkPresent (global.get $canvasTextRectPresent))
+            (local.set $inkX (global.get $canvasTextRectX)) (local.set $inkY (global.get $canvasTextRectY))
+            (local.set $inkWidth (global.get $canvasTextRectWidth)) (local.set $inkHeight (global.get $canvasTextRectHeight))))
+        (local.set $xpos (call $canvasTextF32 (f64.add (local.get $xpos) (local.get $itemWidth))))
+        (local.set $wordIndex (i32.add (local.get $wordIndex) (i32.const 1)))
+        (br $items)))
+      (local.set $runIndex (i32.add (local.get $runIndex) (i32.const 1)))
+      (br $runItems)))
+    (call $canvasTextReleaseFonts)
+    ;; The primary face's metrics: ascent, descent and line gap rounded as
+    ;; the engine's $fontMetricPx, the normalized typographic ascent and
+    ;; descent (OS/2 sTypoAscender and sTypoDescender, else the ascent and
+    ;; descent).
+    (local.set $node (call $canvasTextFontEntry (global.get $canvasTextPrimary)))
+    (local.set $scale (call $canvasTextF32 (f64.div (global.get $canvasTextSize) (call $canvasTextSubdividedUpem (global.get $canvasTextPrimary)))))
+    (local.set $ascent (call $canvasTextMetricPx (f64.convert_i32_s (i32.load offset=8 (local.get $node))) (local.get $scale)))
+    (local.set $descent (call $canvasTextMetricPx (f64.neg (f64.convert_i32_s (i32.load offset=12 (local.get $node)))) (local.get $scale)))
+    (local.set $lineGap (call $canvasTextMetricPx (f64.convert_i32_s (i32.load offset=16 (local.get $node))) (local.get $scale)))
+    (global.set $canvasTextTypoAscent (f64.const 0)) (global.set $canvasTextTypoDescent (f64.const 0))
+    (local.set $os2 (call $canvasTextTable (global.get $canvasTextPrimary) (i32.const 0x4F532F32)))
+    (local.set $code (i32.const 0))
+    (if (i32.and (i32.ne (local.get $os2) (i32.const 0)) (i32.ge_u (global.get $canvasTextTableLength) (i32.const 72)))
+      (then
+        (local.set $typoAscender (call $canvasTextBeSigned16 (i32.add (local.get $os2) (i32.const 68))))
+        (local.set $typoDescender (call $canvasTextBeSigned16 (i32.add (local.get $os2) (i32.const 70))))
+        (if (i32.gt_s (local.get $typoAscender) (i32.const 0))
+          (then (local.set $code (call $canvasTextNormalize (f64.convert_i32_s (local.get $typoAscender))
+            (f64.convert_i32_s (i32.sub (local.get $typoAscender) (local.get $typoDescender)))))))))
+    (if (i32.eqz (local.get $code))
+      (then
+        (if (i32.eqz (call $canvasTextNormalize (local.get $ascent) (call $canvasTextF32 (f64.add (local.get $ascent) (local.get $descent)))))
+          (then (global.set $canvasTextTypoAscent (f64.const 0)) (global.set $canvasTextTypoDescent (f64.const 0))))))
+    (if (i32.eqz (local.get $inkPresent))
+      (then (local.set $inkX (f64.const 0)) (local.set $inkY (f64.const 0)) (local.set $inkWidth (f64.const 0)) (local.set $inkHeight (f64.const 0))))
+    (f64.store (local.get $out) (local.get $xpos))
+    (f64.store offset=8 (local.get $out) (local.get $inkX))
+    (f64.store offset=16 (local.get $out) (local.get $inkY))
+    (f64.store offset=24 (local.get $out) (local.get $inkWidth))
+    (f64.store offset=32 (local.get $out) (local.get $inkHeight))
+    (f64.store offset=40 (local.get $out) (local.get $ascent))
+    (f64.store offset=48 (local.get $out) (local.get $descent))
+    (f64.store offset=56 (local.get $out) (local.get $lineGap))
+    (f64.store offset=64 (local.get $out) (global.get $canvasTextTypoAscent))
+    (f64.store offset=72 (local.get $out) (global.get $canvasTextTypoDescent))
+    (f64.store offset=80 (local.get $out) (global.get $canvasTextSize))
+    (f64.store offset=88 (local.get $out) (global.get $canvasTextSynthesizedSize))
+    (i32.store offset=136 (local.get $out) (local.get $glyphCount))
+    (i32.store offset=140 (local.get $out) (global.get $canvasTextPrimary))
+    (call $canvasTextRunFonts (i32.add (local.get $out) (global.get $CANVAS_TEXT_LAYOUT_GLYPHS)) (local.get $glyphCount))
+    (local.get $out))
+
+  ;; TextMetrics::Update and the placement of a draw for a layout of
+  ;; canvas_text_layout (its width, ink bounds, ascent, descent and
+  ;; normalized typographic ascent and descent) and the text style:
+  ;; textAlign (start, end, left, right, center), textBaseline (top,
+  ;; hanging, middle, alphabetic, ideographic, bottom), the direction (1
+  ;; rtl). Returns 12 f64: width, actualBoundingBoxLeft,
+  ;; actualBoundingBoxRight, fontBoundingBoxAscent, fontBoundingBoxDescent,
+  ;; actualBoundingBoxAscent, actualBoundingBoxDescent, hangingBaseline,
+  ;; alphabeticBaseline, ideographicBaseline, the align factor (0, 0.5 or 1
+  ;; of the width) and the y of the alphabetic baseline from the given y
+  ;; (TextMetrics::GetFontBaseline). The output lives until the next call.
+  (global $canvasTextMeasureOutput (mut i32) (i32.const 0))
+  (global $CANVAS_TEXT_MEASURE_COUNT i32 (i32.const 12))
+  (global $CANVAS_TEXT_MEASURE_ALIGN_FACTOR i32 (i32.const 80))
+  (global $CANVAS_TEXT_MEASURE_BASELINE_Y i32 (i32.const 88))
+  (func (export "canvas_text_measure") (param $width f64) (param $inkX f64) (param $inkY f64) (param $inkWidth f64) (param $inkHeight f64)
+    (param $ascent f64) (param $descent f64) (param $typoAscent f64) (param $typoDescent f64)
+    (param $textAlign i32) (param $textBaseline i32) (param $direction i32) (result i32)
+    (local $out i32) (local $baselineY f64) (local $dx f64) (local $alignFactor f64)
+    (if (i32.eqz (global.get $canvasTextMeasureOutput)) (then (global.set $canvasTextMeasureOutput (call $allocate (i32.const 96)))))
+    (local.set $out (global.get $canvasTextMeasureOutput))
+    (if (i32.eqz (local.get $textBaseline)) (then (local.set $baselineY (call $canvasTextF32 (f64.div (local.get $typoAscent) (f64.const 64))))))
+    (if (i32.eq (local.get $textBaseline) (i32.const 1)) (then (local.set $baselineY (call $canvasTextF32 (f64.div (f64.mul (local.get $ascent) (f64.const 80)) (f64.const 100))))))
+    (if (i32.eq (local.get $textBaseline) (i32.const 2))
+      (then (local.set $baselineY (call $canvasTextF32 (f64.div (call $canvasTextF32 (f64.sub
+        (call $canvasTextF32 (f64.div (local.get $typoAscent) (f64.const 64)))
+        (call $canvasTextF32 (f64.div (local.get $typoDescent) (f64.const 64))))) (f64.const 2))))))
+    (if (i32.eq (local.get $textBaseline) (i32.const 4)) (then (local.set $baselineY (call $canvasTextF32 (f64.neg (local.get $descent))))))
+    (if (i32.eq (local.get $textBaseline) (i32.const 5))
+      (then (local.set $baselineY (call $canvasTextF32 (f64.div (f64.neg (local.get $typoDescent)) (f64.const 64))))))
+    (if (i32.eq (local.get $textAlign) (i32.const 4))
+      (then (local.set $alignFactor (f64.const 0.5)) (local.set $dx (call $canvasTextF32 (f64.div (local.get $width) (f64.const 2))))))
+    (if (i32.or (i32.eq (local.get $textAlign) (i32.const 3))
+          (i32.or (i32.and (i32.eqz (local.get $textAlign)) (i32.eq (local.get $direction) (i32.const 1)))
+            (i32.and (i32.eq (local.get $textAlign) (i32.const 1)) (i32.ne (local.get $direction) (i32.const 1)))))
+      (then (local.set $alignFactor (f64.const 1)) (local.set $dx (local.get $width))))
+    (f64.store (local.get $out) (local.get $width))
+    (f64.store offset=8 (local.get $out) (call $canvasTextF32 (f64.add (f64.neg (local.get $inkX)) (local.get $dx))))
+    (f64.store offset=16 (local.get $out) (call $canvasTextF32 (f64.sub (call $canvasTextF32 (f64.add (local.get $inkX) (local.get $inkWidth))) (local.get $dx))))
+    (f64.store offset=24 (local.get $out) (call $canvasTextF32 (f64.sub (local.get $ascent) (local.get $baselineY))))
+    (f64.store offset=32 (local.get $out) (call $canvasTextF32 (f64.add (local.get $descent) (local.get $baselineY))))
+    (f64.store offset=40 (local.get $out) (call $canvasTextF32 (f64.sub (f64.neg (local.get $inkY)) (local.get $baselineY))))
+    (f64.store offset=48 (local.get $out) (call $canvasTextF32 (f64.add (call $canvasTextF32 (f64.add (local.get $inkY) (local.get $inkHeight))) (local.get $baselineY))))
+    (f64.store offset=56 (local.get $out) (call $canvasTextF32 (f64.sub (call $canvasTextF32 (f64.div (f64.mul (local.get $ascent) (f64.const 80)) (f64.const 100))) (local.get $baselineY))))
+    (f64.store offset=64 (local.get $out) (call $canvasTextF32 (f64.neg (local.get $baselineY))))
+    (f64.store offset=72 (local.get $out) (call $canvasTextF32 (f64.sub (f64.neg (local.get $descent)) (local.get $baselineY))))
+    (f64.store offset=80 (local.get $out) (local.get $alignFactor))
+    (f64.store offset=88 (local.get $out) (local.get $baselineY))
+    (local.get $out))
+
+  ;; The glyph index of position $position of the word [$start, $end) in
+  ;; visual order.
+  (func $canvasTextOrdered (param $start i32) (param $end i32) (param $position i32) (param $rtl i32) (result i32)
+    (select (i32.sub (i32.sub (local.get $end) (i32.const 1)) (local.get $position)) (i32.add (local.get $start) (local.get $position)) (local.get $rtl)))
+  (func $canvasTextSwapRuns (param $left i32) (param $right i32)
+    (local $a i32) (local $b i32) (local $value i32) (local $offset i32)
+    (local.set $a (i32.add (global.get $canvasTextRuns) (i32.mul (local.get $left) (i32.const 12))))
+    (local.set $b (i32.add (global.get $canvasTextRuns) (i32.mul (local.get $right) (i32.const 12))))
+    (block $done (loop $fields
+      (br_if $done (i32.ge_u (local.get $offset) (i32.const 12)))
+      (local.set $value (i32.load (i32.add (local.get $a) (local.get $offset))))
+      (i32.store (i32.add (local.get $a) (local.get $offset)) (i32.load (i32.add (local.get $b) (local.get $offset))))
+      (i32.store (i32.add (local.get $b) (local.get $offset)) (local.get $value))
+      (local.set $offset (i32.add (local.get $offset) (i32.const 4)))
+      (br $fields))))
+  (func $canvasTextReleaseFonts
+    (local $index i32)
+    (block $done (loop $fonts
+      (br_if $done (i32.ge_u (local.get $index) (global.get $canvasTextFontCount)))
+      (call $renderer_engine_hb_font_destroy (i32.load offset=8 (i32.add (global.get $canvasTextFonts) (i32.shl (local.get $index) (i32.const 4)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fonts)))
+    (global.set $canvasTextFontCount (i32.const 0)))

@@ -1,0 +1,804 @@
+
+  (global $effectBase i32 (i32.const 65536))
+  (global $effectStride i32 (i32.const 48))
+  (global $sampleBase i32 (i32.const 262144))
+  (global $maximumEffects i32 (i32.const 4096))
+  (global $maximumSamples i32 (i32.const 65536))
+  (global $effectCount (mut i32) (i32.const 0))
+  (global $sampleCount (mut i32) (i32.const 0))
+  (global $frameBudget (mut i32) (i32.const 0))
+  (global $classification (mut i32) (i32.const 0))
+  (global $finiteEnd (mut f64) (f64.const 0))
+  (global $scheduleStart (mut f64) (f64.const 0))
+  (global $scheduleEnd (mut f64) (f64.const 0))
+  (global $error (mut i32) (i32.const 0))
+  (global $maximumSignedInteger i64 (i64.const 9223372036854775807))
+  (global $recurrenceNumerator (mut i64) (i64.const 0))
+  (global $recurrenceDenominator (mut i64) (i64.const 1))
+  (global $maximumPeriodMilliseconds (mut i64) (i64.const 0))
+
+  (func $greatestCommonDivisor (param $left i64) (param $right i64) (result i64)
+    (local $remainder i64)
+    (loop $divide
+      (if (i64.eqz (local.get $right)) (then (return (local.get $left))))
+      (local.set $remainder (i64.rem_u (local.get $left) (local.get $right)))
+      (local.set $left (local.get $right))
+      (local.set $right (local.get $remainder))
+      (br $divide))
+    (local.get $left))
+
+  (func $multiplicationOverflows (param $left i64) (param $right i64) (result i32)
+    (i64.gt_u
+      (local.get $left)
+      (i64.div_u (global.get $maximumSignedInteger) (local.get $right))))
+
+  (func $finite (param $value f64) (result i32)
+    (i32.and (f64.eq (local.get $value) (local.get $value)) (f64.lt (f64.abs (local.get $value)) (f64.const inf))))
+
+  (func (export "motion_reset")
+    (global.set $effectCount (i32.const 0))
+    (global.set $classification (global.get $MOTION_STATIC))
+    (global.set $finiteEnd (f64.const 0))
+    (global.set $error (i32.const 0)))
+
+  ;; flags: MOTION_EFFECT_PROGRESSING, MOTION_EFFECT_EXTERNAL_TIMELINE.
+  (global $MOTION_EFFECT_PROGRESSING i32 (i32.const 1))
+  (global $MOTION_EFFECT_EXTERNAL_TIMELINE i32 (i32.const 2))
+  (func (export "motion_add_effect")
+    (param $flags i32)
+    (param $startTime f64)
+    (param $delay f64)
+    (param $duration f64)
+    (param $iterations f64)
+    (param $playbackRate f64)
+    (result i32)
+    (local $index i32)
+    (local $address i32)
+    (local $absoluteRate f64)
+    (local $activeStart f64)
+    (local $endTime f64)
+    (if (i32.ge_u (global.get $effectCount) (global.get $maximumEffects))
+      (then (global.set $error (i32.const 1)) (return (i32.const -1))))
+    (if
+      (i32.eqz
+        (i32.and
+          (i32.and (call $finite (local.get $startTime)) (call $finite (local.get $delay)))
+          (i32.and (call $finite (local.get $duration)) (i32.and (f64.ge (local.get $duration) (f64.const 0)) (f64.ge (local.get $iterations) (f64.const 0))))))
+      (then (global.set $error (i32.const 2)) (return (i32.const -1))))
+    (local.set $absoluteRate (f64.abs (local.get $playbackRate)))
+    (if (f64.eq (local.get $absoluteRate) (f64.const 0))
+      (then (local.set $absoluteRate (f64.const 1))))
+    (local.set $activeStart
+      (f64.add
+        (local.get $startTime)
+        (f64.div (f64.max (f64.const 0) (local.get $delay)) (local.get $absoluteRate))))
+    (if (call $finite (local.get $iterations))
+      (then
+        (local.set $endTime
+          (f64.add
+            (local.get $startTime)
+            (f64.div
+              (f64.max (f64.const 0) (f64.add (local.get $delay) (f64.mul (local.get $duration) (local.get $iterations))))
+              (local.get $absoluteRate)))))
+      (else (local.set $endTime (f64.const inf))))
+    (local.set $index (global.get $effectCount))
+    (local.set $address (i32.add (global.get $effectBase) (i32.mul (local.get $index) (global.get $effectStride))))
+    (f64.store (local.get $address) (local.get $activeStart))
+    (f64.store (i32.add (local.get $address) (i32.const 8)) (local.get $endTime))
+    (f64.store (i32.add (local.get $address) (i32.const 16)) (local.get $duration))
+    (f64.store (i32.add (local.get $address) (i32.const 24)) (local.get $iterations))
+    (f64.store (i32.add (local.get $address) (i32.const 32)) (local.get $absoluteRate))
+    (f64.store (i32.add (local.get $address) (i32.const 40)) (local.get $delay))
+    (global.set $effectCount (i32.add (local.get $index) (i32.const 1)))
+    (if
+      (i32.and
+        (i32.ne (i32.and (local.get $flags) (i32.const 1)) (i32.const 0))
+        (i32.ne (i32.and (local.get $flags) (i32.const 2)) (i32.const 0)))
+      (then
+        (global.set $classification (global.get $MOTION_EXTERNAL))))
+    (if
+      (i32.and
+        (i32.ne (i32.and (local.get $flags) (i32.const 1)) (i32.const 0))
+        (i32.and
+          (i32.eqz (i32.and (local.get $flags) (i32.const 2)))
+          (i32.eqz (call $finite (local.get $endTime)))))
+      (then
+        (if (i32.lt_u (global.get $classification) (global.get $MOTION_UNBOUNDED))
+          (then
+            (global.set $classification (global.get $MOTION_UNBOUNDED))))))
+    (if
+      (i32.and
+        (i32.ne (i32.and (local.get $flags) (i32.const 1)) (i32.const 0))
+        (i32.and
+          (i32.eqz (i32.and (local.get $flags) (i32.const 2)))
+          (call $finite (local.get $endTime))))
+      (then
+        (if (i32.eq (global.get $classification) (global.get $MOTION_STATIC))
+          (then
+            (global.set $classification (global.get $MOTION_FINITE))))
+        (if (f64.gt (local.get $endTime) (global.get $finiteEnd))
+          (then
+            (global.set $finiteEnd (local.get $endTime))))))
+    (local.get $index))
+
+  ;; The motion of the inspected effects: static, finite, unbounded, or
+  ;; external (a scroll-driven timeline).
+  (global $MOTION_STATIC i32 (i32.const 0))
+  (global $MOTION_FINITE i32 (i32.const 1))
+  (global $MOTION_UNBOUNDED i32 (i32.const 2))
+  (global $MOTION_EXTERNAL i32 (i32.const 3))
+  (func (export "motion_classification") (result i32) (global.get $classification))
+  (func (export "motion_finite_end") (result f64) (global.get $finiteEnd))
+  (func (export "motion_effect_start") (param $index i32) (result f64)
+    (f64.load (i32.add (global.get $effectBase) (i32.mul (local.get $index) (global.get $effectStride)))))
+  (func (export "motion_effect_end") (param $index i32) (result f64)
+    (f64.load (i32.add (i32.add (global.get $effectBase) (i32.mul (local.get $index) (global.get $effectStride))) (i32.const 8))))
+  (func (export "motion_error") (result i32) (global.get $error))
+
+  ;; ---- Inspection timing (binding: createMotionModel in
+  ;; src/dom/render-surface.js).
+  (global $phaseMembership (mut f64) (f64.const 0))
+  (global $phaseIterationIndex (mut f64) (f64.const 0))
+  (global $phaseIterationProgress (mut f64) (f64.const 0))
+
+  ;; An animation's start time: its own when it has one, else the time
+  ;; its current time places it at under the playback rate (a rate of 0
+  ;; or NaN counts as 1).
+  (func (export "motion_effect_start_time") (param $hasStart i32) (param $start f64) (param $now f64)
+      (param $currentTime f64) (param $playbackRate f64) (result f64)
+    (local $rate f64)
+    (if (local.get $hasStart) (then (return (local.get $start))))
+    (local.set $rate (f64.abs (local.get $playbackRate)))
+    (if (i32.or (f64.eq (local.get $rate) (f64.const 0)) (f64.ne (local.get $rate) (local.get $rate)))
+      (then (local.set $rate (f64.const 1))))
+    (f64.sub (local.get $now) (f64.div (local.get $currentTime) (local.get $rate))))
+
+  ;; Whether an effect progresses: its animation runs at a rate other than
+  ;; 0 and its keyframes can change the rendered output.
+  (func (export "motion_effect_progressing") (param $running i32) (param $playbackRate f64) (param $changesNothing i32) (result i32)
+    (i32.and (i32.and (local.get $running) (f64.ne (local.get $playbackRate) (f64.const 0)))
+      (i32.eqz (local.get $changesNothing))))
+
+  ;; The phase of an effect at an inspection: MOTION_PHASE_EXTERNAL (a
+  ;; scroll-driven timeline), else MOTION_PHASE_BEFORE, _ACTIVE or _AFTER its
+  ;; active interval of $duration * $iterations from its active time.
+  ;; $fill: 0 none, 1 forwards, 2 backwards, 3 both. motion_phase_value
+  ;; reads MOTION_PHASE_VALUE_MEMBERSHIP, whether the effect applies at the
+  ;; inspection (active, or before with a backwards fill, or after with a
+  ;; forwards fill), _ITERATION_INDEX and _ITERATION_PROGRESS (NaN outside
+  ;; the active phase or for a 0 duration).
+  (global $MOTION_PHASE_BEFORE i32 (i32.const 0))
+  (global $MOTION_PHASE_ACTIVE i32 (i32.const 1))
+  (global $MOTION_PHASE_AFTER i32 (i32.const 2))
+  (global $MOTION_PHASE_EXTERNAL i32 (i32.const 3))
+  (global $MOTION_PHASE_VALUE_MEMBERSHIP i32 (i32.const 0))
+  (global $MOTION_PHASE_VALUE_ITERATION_INDEX i32 (i32.const 1))
+  (global $MOTION_PHASE_VALUE_ITERATION_PROGRESS i32 (i32.const 2))
+  (func (export "motion_effect_phase") (param $external i32) (param $activeTime f64) (param $duration f64)
+      (param $iterations f64) (param $fill i32) (result i32)
+    (local $phase i32) (local $index f64)
+    (local.set $phase
+      (if (result i32) (local.get $external)
+        (then (global.get $MOTION_PHASE_EXTERNAL))
+        (else (if (result i32) (f64.lt (local.get $activeTime) (f64.const 0))
+          (then (global.get $MOTION_PHASE_BEFORE))
+          (else (select (global.get $MOTION_PHASE_ACTIVE) (global.get $MOTION_PHASE_AFTER)
+            (f64.lt (local.get $activeTime) (f64.mul (local.get $duration) (local.get $iterations)))))))))
+    (global.set $phaseMembership (f64.convert_i32_u
+      (i32.or (i32.eq (local.get $phase) (global.get $MOTION_PHASE_ACTIVE))
+        (i32.or
+          (i32.and (i32.eq (local.get $phase) (global.get $MOTION_PHASE_BEFORE)) (i32.ne (i32.and (local.get $fill) (i32.const 2)) (i32.const 0)))
+          (i32.and (i32.eq (local.get $phase) (global.get $MOTION_PHASE_AFTER)) (i32.ne (i32.and (local.get $fill) (i32.const 1)) (i32.const 0)))))))
+    (global.set $phaseIterationIndex (f64.const nan))
+    (global.set $phaseIterationProgress (f64.const nan))
+    (if (i32.and (i32.eq (local.get $phase) (global.get $MOTION_PHASE_ACTIVE)) (f64.gt (local.get $duration) (f64.const 0)))
+      (then
+        (local.set $index (f64.floor (f64.div (local.get $activeTime) (local.get $duration))))
+        (global.set $phaseIterationIndex (local.get $index))
+        (global.set $phaseIterationProgress
+          (f64.div (f64.sub (local.get $activeTime) (f64.mul (local.get $index) (local.get $duration))) (local.get $duration)))))
+    (local.get $phase))
+
+  (func (export "motion_phase_value") (param $index i32) (result f64)
+    (if (result f64) (i32.eq (local.get $index) (global.get $MOTION_PHASE_VALUE_MEMBERSHIP))
+      (then (global.get $phaseMembership))
+      (else (select (global.get $phaseIterationIndex) (global.get $phaseIterationProgress)
+        (i32.eq (local.get $index) (global.get $MOTION_PHASE_VALUE_ITERATION_INDEX))))))
+
+  ;; The duration left of a finite motion after $now, or NaN when the
+  ;; motion is not finite.
+  (func (export "motion_finite_duration") (param $now f64) (result f64)
+    (if (result f64) (i32.eq (global.get $classification) (global.get $MOTION_FINITE))
+      (then (f64.max (f64.const 0) (f64.sub (global.get $finiteEnd) (local.get $now))))
+      (else (f64.const nan))))
+
+  (func (export "recurrence_prepare") (param $maximumPeriod i64) (result i32)
+    (if (i64.le_s (local.get $maximumPeriod) (i64.const 0))
+      (then (global.set $error (i32.const 2)) (return (i32.const 0))))
+    (global.set $recurrenceNumerator (i64.const 0))
+    (global.set $recurrenceDenominator (i64.const 1))
+    (global.set $maximumPeriodMilliseconds (local.get $maximumPeriod))
+    (global.set $error (i32.const 0))
+    (i32.const 1))
+
+  (func (export "recurrence_add_effect_period")
+    (param $durationNumerator i64)
+    (param $durationDenominator i64)
+    (param $playbackRateNumerator i64)
+    (param $playbackRateDenominator i64)
+    (param $directionCycle i64)
+    (result i32)
+    (local $periodNumerator i64)
+    (local $periodDenominator i64)
+    (local $divisor i64)
+    (local $sharedNumerator i64)
+    (local $sharedDenominator i64)
+    (if
+      (i32.or
+        (i32.or
+          (i64.le_s (local.get $durationNumerator) (i64.const 0))
+          (i64.le_s (local.get $durationDenominator) (i64.const 0)))
+        (i32.or
+          (i32.or
+            (i64.le_s (local.get $playbackRateNumerator) (i64.const 0))
+            (i64.le_s (local.get $playbackRateDenominator) (i64.const 0)))
+          (i64.le_s (local.get $directionCycle) (i64.const 0))))
+      (then (global.set $error (i32.const 2)) (return (i32.const 0))))
+    (if
+      (call $multiplicationOverflows
+        (local.get $durationNumerator)
+        (local.get $playbackRateDenominator))
+      (then (global.set $error (i32.const 4)) (return (i32.const 0))))
+    (local.set $periodNumerator
+      (i64.mul
+        (local.get $durationNumerator)
+        (local.get $playbackRateDenominator)))
+    (if
+      (call $multiplicationOverflows
+        (local.get $periodNumerator)
+        (local.get $directionCycle))
+      (then (global.set $error (i32.const 4)) (return (i32.const 0))))
+    (local.set $periodNumerator
+      (i64.mul (local.get $periodNumerator) (local.get $directionCycle)))
+    (if
+      (call $multiplicationOverflows
+        (local.get $durationDenominator)
+        (local.get $playbackRateNumerator))
+      (then (global.set $error (i32.const 4)) (return (i32.const 0))))
+    (local.set $periodDenominator
+      (i64.mul
+        (local.get $durationDenominator)
+        (local.get $playbackRateNumerator)))
+    (local.set $divisor
+      (call $greatestCommonDivisor
+        (local.get $periodNumerator)
+        (local.get $periodDenominator)))
+    (local.set $periodNumerator
+      (i64.div_u (local.get $periodNumerator) (local.get $divisor)))
+    (local.set $periodDenominator
+      (i64.div_u (local.get $periodDenominator) (local.get $divisor)))
+    (if (i64.eqz (global.get $recurrenceNumerator))
+      (then
+        (local.set $sharedNumerator (local.get $periodNumerator))
+        (local.set $sharedDenominator (local.get $periodDenominator)))
+      (else
+        (local.set $divisor
+          (call $greatestCommonDivisor
+            (global.get $recurrenceNumerator)
+            (local.get $periodNumerator)))
+        (local.set $sharedNumerator
+          (i64.div_u (global.get $recurrenceNumerator) (local.get $divisor)))
+        (if
+          (call $multiplicationOverflows
+            (local.get $sharedNumerator)
+            (local.get $periodNumerator))
+          (then (global.set $error (i32.const 4)) (return (i32.const 0))))
+        (local.set $sharedNumerator
+          (i64.mul
+            (local.get $sharedNumerator)
+            (local.get $periodNumerator)))
+        (local.set $sharedDenominator
+          (call $greatestCommonDivisor
+            (global.get $recurrenceDenominator)
+            (local.get $periodDenominator)))))
+    (if
+      (i32.and
+        (i64.le_u
+          (global.get $maximumPeriodMilliseconds)
+          (i64.div_u
+            (global.get $maximumSignedInteger)
+            (local.get $sharedDenominator)))
+        (i64.gt_u
+          (local.get $sharedNumerator)
+          (i64.mul
+            (global.get $maximumPeriodMilliseconds)
+            (local.get $sharedDenominator))))
+      (then (global.set $error (i32.const 5)) (return (i32.const 0))))
+    (global.set $recurrenceNumerator (local.get $sharedNumerator))
+    (global.set $recurrenceDenominator (local.get $sharedDenominator))
+    (i32.const 1))
+
+  (func (export "recurrence_period_numerator") (result i64)
+    (global.get $recurrenceNumerator))
+  (func (export "recurrence_period_denominator") (result i64)
+    (global.get $recurrenceDenominator))
+
+  ;; The schedule keeps its samples in two parts of the sample area. Entries
+  ;; 0 to $sampleCount − 1 are the sorted part: distinct times in increasing
+  ;; order. The last $pendingCount entries of the area are the pending part:
+  ;; times that are not in the sorted part, in the order of addition, which
+  ;; can repeat each other. $addSample keeps two times the pending count not
+  ;; above the free entries ($maximumSamples − $sampleCount), so that
+  ;; $mergePending can merge the pending part into the sorted part without
+  ;; a write over an entry that it did not read. Each export that reads the
+  ;; samples merges the pending part first.
+  (global $pendingCount (mut i32) (i32.const 0))
+
+  (func $sampleAddress (param $index i32) (result i32)
+    (i32.add (global.get $sampleBase) (i32.shl (local.get $index) (i32.const 3))))
+
+  ;; The index of the first sorted sample that is not below $time (a binary
+  ;; search), or $sampleCount.
+  (func $locateSample (param $time f64) (result i32)
+    (local $low i32)
+    (local $high i32)
+    (local $middle i32)
+    (local.set $high (global.get $sampleCount))
+    (block $located
+      (loop $locate
+        (br_if $located (i32.ge_u (local.get $low) (local.get $high)))
+        (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+        (if (f64.lt (f64.load (call $sampleAddress (local.get $middle))) (local.get $time))
+          (then (local.set $low (i32.add (local.get $middle) (i32.const 1))))
+          (else (local.set $high (local.get $middle))))
+        (br $locate)))
+    (local.get $low))
+
+  ;; Whether sorted sample $index exists and is $time.
+  (func $sortedSampleIs (param $index i32) (param $time f64) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $sampleCount)) (then (return (i32.const 0))))
+    (f64.eq (f64.load (call $sampleAddress (local.get $index))) (local.get $time)))
+
+  ;; Moves entry $root of the max-heap of $count entries from sample entry
+  ;; $first down to its place.
+  (func $siftPending (param $first i32) (param $root i32) (param $count i32)
+    (local $child i32)
+    (local $value f64)
+    (local $childValue f64)
+    (local $otherValue f64)
+    (local.set $value (f64.load (call $sampleAddress (i32.add (local.get $first) (local.get $root)))))
+    (block $placed
+      (loop $down
+        (local.set $child (i32.add (i32.shl (local.get $root) (i32.const 1)) (i32.const 1)))
+        (br_if $placed (i32.ge_u (local.get $child) (local.get $count)))
+        (local.set $childValue (f64.load (call $sampleAddress (i32.add (local.get $first) (local.get $child)))))
+        (if (i32.lt_u (i32.add (local.get $child) (i32.const 1)) (local.get $count))
+          (then
+            (local.set $otherValue
+              (f64.load (call $sampleAddress (i32.add (i32.add (local.get $first) (local.get $child)) (i32.const 1)))))
+            (if (f64.gt (local.get $otherValue) (local.get $childValue))
+              (then
+                (local.set $child (i32.add (local.get $child) (i32.const 1)))
+                (local.set $childValue (local.get $otherValue))))))
+        (br_if $placed (i32.eqz (f64.gt (local.get $childValue) (local.get $value))))
+        (f64.store (call $sampleAddress (i32.add (local.get $first) (local.get $root))) (local.get $childValue))
+        (local.set $root (local.get $child))
+        (br $down)))
+    (f64.store (call $sampleAddress (i32.add (local.get $first) (local.get $root))) (local.get $value)))
+
+  ;; Sorts the pending part (a heapsort), removes its repeats, and merges
+  ;; it into the sorted part from the end. The cost is O(p log p + s) for p
+  ;; pending and s sorted samples.
+  (func $mergePending
+    (local $first i32)
+    (local $index i32)
+    (local $end i32)
+    (local $kept i32)
+    (local $value f64)
+    (local $sorted i32)
+    (local $pending i32)
+    (local $write i32)
+    (local $pendingValue f64)
+    (if (i32.eqz (global.get $pendingCount)) (then (return)))
+    (local.set $first (i32.sub (global.get $maximumSamples) (global.get $pendingCount)))
+    (local.set $index (i32.shr_u (global.get $pendingCount) (i32.const 1)))
+    (block $built
+      (loop $build
+        (br_if $built (i32.eqz (local.get $index)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (call $siftPending (local.get $first) (local.get $index) (global.get $pendingCount))
+        (br $build)))
+    (local.set $end (global.get $pendingCount))
+    (block $ordered
+      (loop $extract
+        (br_if $ordered (i32.le_u (local.get $end) (i32.const 1)))
+        (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+        (local.set $value (f64.load (call $sampleAddress (i32.add (local.get $first) (local.get $end)))))
+        (f64.store (call $sampleAddress (i32.add (local.get $first) (local.get $end)))
+          (f64.load (call $sampleAddress (local.get $first))))
+        (f64.store (call $sampleAddress (local.get $first)) (local.get $value))
+        (call $siftPending (local.get $first) (i32.const 0) (local.get $end))
+        (br $extract)))
+    ;; The distinct pending times move to the end of the area: entries
+    ;; $maximumSamples − $kept to $maximumSamples − 1.
+    (local.set $kept (i32.const 1))
+    (local.set $index (i32.sub (global.get $maximumSamples) (i32.const 1)))
+    (block $distinct
+      (loop $repeats
+        (br_if $distinct (i32.le_u (local.get $index) (local.get $first)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (local.set $value (f64.load (call $sampleAddress (local.get $index))))
+        (if (f64.ne (local.get $value)
+              (f64.load (call $sampleAddress (i32.sub (global.get $maximumSamples) (local.get $kept)))))
+          (then
+            (local.set $kept (i32.add (local.get $kept) (i32.const 1)))
+            (f64.store (call $sampleAddress (i32.sub (global.get $maximumSamples) (local.get $kept))) (local.get $value))))
+        (br $repeats)))
+    (local.set $sorted (global.get $sampleCount))
+    (local.set $pending (local.get $kept))
+    (local.set $write (i32.add (local.get $sorted) (local.get $pending)))
+    (block $merged
+      (loop $merge
+        (br_if $merged (i32.eqz (local.get $pending)))
+        (local.set $write (i32.sub (local.get $write) (i32.const 1)))
+        (local.set $pendingValue
+          (f64.load (call $sampleAddress
+            (i32.sub (i32.add (i32.sub (global.get $maximumSamples) (local.get $kept)) (local.get $pending)) (i32.const 1)))))
+        (if
+          (if (result i32) (local.get $sorted)
+            (then (f64.gt (f64.load (call $sampleAddress (i32.sub (local.get $sorted) (i32.const 1)))) (local.get $pendingValue)))
+            (else (i32.const 0)))
+          (then
+            (local.set $sorted (i32.sub (local.get $sorted) (i32.const 1)))
+            (f64.store (call $sampleAddress (local.get $write)) (f64.load (call $sampleAddress (local.get $sorted)))))
+          (else
+            (local.set $pending (i32.sub (local.get $pending) (i32.const 1)))
+            (f64.store (call $sampleAddress (local.get $write)) (local.get $pendingValue))))
+        (br $merge)))
+    (global.set $sampleCount (i32.add (global.get $sampleCount) (local.get $kept)))
+    (global.set $pendingCount (i32.const 0)))
+
+  ;; Adds $time to the schedule when it is in the schedule window and not
+  ;; already in it. A time that is not a number is outside the window. Sets
+  ;; error 1 and returns 0 when the schedule already holds $maximumSamples
+  ;; distinct times.
+  (func $addSample (param $time f64) (result i32)
+    (local $index i32)
+    (if
+      (i32.eqz
+        (i32.and (f64.ge (local.get $time) (global.get $scheduleStart)) (f64.le (local.get $time) (global.get $scheduleEnd))))
+      (then (return (i32.const 1))))
+    (if (call $sortedSampleIs (call $locateSample (local.get $time)) (local.get $time)) (then (return (i32.const 1))))
+    (if
+      (i32.gt_u
+        (i32.shl (i32.add (global.get $pendingCount) (i32.const 1)) (i32.const 1))
+        (i32.sub (global.get $maximumSamples) (global.get $sampleCount)))
+      (then
+        (if (global.get $pendingCount)
+          (then
+            (call $mergePending)
+            (if (call $sortedSampleIs (call $locateSample (local.get $time)) (local.get $time)) (then (return (i32.const 1))))))
+        (if (i32.ge_u (global.get $sampleCount) (global.get $maximumSamples))
+          (then (global.set $error (i32.const 1)) (return (i32.const 0))))
+        ;; One free entry: the time goes into the sorted part.
+        (if (i32.eq (i32.sub (global.get $maximumSamples) (global.get $sampleCount)) (i32.const 1))
+          (then
+            (local.set $index (call $locateSample (local.get $time)))
+            (memory.copy
+              (call $sampleAddress (i32.add (local.get $index) (i32.const 1)))
+              (call $sampleAddress (local.get $index))
+              (i32.shl (i32.sub (global.get $sampleCount) (local.get $index)) (i32.const 3)))
+            (f64.store (call $sampleAddress (local.get $index)) (local.get $time))
+            (global.set $sampleCount (i32.add (global.get $sampleCount) (i32.const 1)))
+            (return (i32.const 1))))))
+    (global.set $pendingCount (i32.add (global.get $pendingCount) (i32.const 1)))
+    (f64.store (call $sampleAddress (i32.sub (global.get $maximumSamples) (global.get $pendingCount))) (local.get $time))
+    (i32.const 1))
+
+  ;; The frame budget is at most $maximumSamples: a larger budget sets
+  ;; error 6, because the schedule cannot hold it.
+  (func (export "schedule_prepare") (param $startTime f64) (param $endTime f64) (param $budget i32) (result i32)
+    (if
+      (i32.eqz
+        (i32.and
+          (i32.and (call $finite (local.get $startTime)) (call $finite (local.get $endTime)))
+          (i32.and (f64.ge (local.get $endTime) (local.get $startTime)) (i32.gt_s (local.get $budget) (i32.const 0)))))
+      (then (global.set $error (i32.const 2)) (return (i32.const 0))))
+    (if (i32.gt_s (local.get $budget) (global.get $maximumSamples))
+      (then (global.set $error (i32.const 6)) (return (i32.const 0))))
+    (global.set $scheduleStart (local.get $startTime))
+    (global.set $scheduleEnd (local.get $endTime))
+    (global.set $frameBudget (local.get $budget))
+    (global.set $sampleCount (i32.const 0))
+    (global.set $pendingCount (i32.const 0))
+    (global.set $error (i32.const 0))
+    (drop (call $addSample (local.get $startTime)))
+    (drop (call $addSample (local.get $endTime)))
+    (i32.const 1))
+  (func (export "schedule_set_frame_budget") (param $budget i32) (result i32)
+    (if (i32.le_s (local.get $budget) (i32.const 0))
+      (then (global.set $error (i32.const 2)) (return (i32.const 0))))
+    (if (i32.gt_s (local.get $budget) (global.get $maximumSamples))
+      (then (global.set $error (i32.const 6)) (return (i32.const 0))))
+    (global.set $frameBudget (local.get $budget))
+    (i32.const 1))
+  ;; The largest frame budget that the schedule can hold.
+  (func (export "schedule_sample_limit") (result i32)
+    (global.get $maximumSamples))
+
+  ;; The time of keyframe $offset in iteration $iteration of an effect that
+  ;; starts at $start with $duration and the absolute rate $rate.
+  (func $iterationTime (param $start f64) (param $iteration f64) (param $offset f64) (param $duration f64) (param $rate f64) (result f64)
+    (f64.add
+      (local.get $start)
+      (f64.div (f64.mul (f64.add (local.get $iteration) (local.get $offset)) (local.get $duration)) (local.get $rate))))
+
+  ;; The first iteration, not below $minimum, whose keyframe $offset time is
+  ;; not before the schedule start, or a value not below $iterations when no
+  ;; such iteration exists. The result is an f64, so that an effect that
+  ;; started many iterations before the schedule does not wrap a counter.
+  ;; The estimate from the elapsed time is corrected one iteration at a
+  ;; time. Sets error 1 and returns -1 when the iteration is not an exact
+  ;; f64 integer, or when the correction exceeds the sample capacity: then
+  ;; the times of consecutive iterations are not distinct and the schedule
+  ;; cannot hold them.
+  (func $firstIteration (param $start f64) (param $offset f64) (param $duration f64) (param $rate f64)
+    (param $minimum f64) (param $iterations f64) (result f64)
+    (local $iteration f64)
+    (local $steps i32)
+    (local.set $iteration
+      (f64.max
+        (local.get $minimum)
+        (f64.floor
+          (f64.sub
+            (f64.div (f64.mul (f64.sub (global.get $scheduleStart) (local.get $start)) (local.get $rate)) (local.get $duration))
+            (local.get $offset)))))
+    (if (f64.ge (local.get $iteration) (local.get $iterations)) (then (return (local.get $iteration))))
+    (if (i32.eqz (f64.lt (local.get $iteration) (f64.const 0x1p53)))
+      (then (global.set $error (i32.const 1)) (return (f64.const -1))))
+    (loop $down
+      (if
+        (i32.and
+          (f64.gt (local.get $iteration) (local.get $minimum))
+          (f64.ge
+            (call $iterationTime (local.get $start) (f64.sub (local.get $iteration) (f64.const 1)) (local.get $offset) (local.get $duration) (local.get $rate))
+            (global.get $scheduleStart)))
+        (then
+          (if (i32.ge_u (local.get $steps) (global.get $maximumSamples))
+            (then (global.set $error (i32.const 1)) (return (f64.const -1))))
+          (local.set $steps (i32.add (local.get $steps) (i32.const 1)))
+          (local.set $iteration (f64.sub (local.get $iteration) (f64.const 1)))
+          (br $down))))
+    (loop $up
+      (if
+        (f64.lt
+          (call $iterationTime (local.get $start) (local.get $iteration) (local.get $offset) (local.get $duration) (local.get $rate))
+          (global.get $scheduleStart))
+        (then
+          (if (i32.ge_u (local.get $steps) (global.get $maximumSamples))
+            (then (global.set $error (i32.const 1)) (return (f64.const -1))))
+          (local.set $steps (i32.add (local.get $steps) (i32.const 1)))
+          (local.set $iteration (f64.add (local.get $iteration) (f64.const 1)))
+          (br $up))))
+    (local.get $iteration))
+
+  ;; Adds the keyframe $offset time of each iteration from $first, before
+  ;; $iterations, up to the schedule end (inclusive when $inclusive is 1).
+  ;; With $addPrior, also adds the time 0.001 ms before each keyframe time.
+  ;; Sets error 1 and returns 0 when the iterations in the schedule exceed
+  ;; the sample capacity.
+  (func $addIterations (param $start f64) (param $offset f64) (param $duration f64) (param $rate f64)
+    (param $iterations f64) (param $first f64) (param $inclusive i32) (param $addPrior i32) (result i32)
+    (local $iteration f64)
+    (local $time f64)
+    (local $visited i32)
+    (local.set $iteration (local.get $first))
+    (loop $iterationsLoop
+      (if (f64.ge (local.get $iteration) (local.get $iterations)) (then (return (i32.const 1))))
+      (local.set $time
+        (call $iterationTime (local.get $start) (local.get $iteration) (local.get $offset) (local.get $duration) (local.get $rate)))
+      (if (f64.gt (local.get $time) (global.get $scheduleEnd)) (then (return (i32.const 1))))
+      (if (i32.and (i32.eqz (local.get $inclusive)) (f64.eq (local.get $time) (global.get $scheduleEnd)))
+        (then (return (i32.const 1))))
+      (if (i32.ge_u (local.get $visited) (global.get $maximumSamples))
+        (then (global.set $error (i32.const 1)) (return (i32.const 0))))
+      (if (local.get $addPrior)
+        (then
+          (if (i32.eqz (call $addSample (f64.sub (local.get $time) (f64.const 0.001)))) (then (return (i32.const 0))))))
+      (if (i32.eqz (call $addSample (local.get $time))) (then (return (i32.const 0))))
+      (local.set $visited (i32.add (local.get $visited) (i32.const 1)))
+      (local.set $iteration (f64.add (local.get $iteration) (f64.const 1)))
+      (br $iterationsLoop))
+    (i32.const 1))
+
+  (func (export "schedule_add_effect") (param $effectIndex i32) (result i32)
+    (local $address i32)
+    (local $start f64)
+    (local $end f64)
+    (local $duration f64)
+    (local $iterations f64)
+    (local $rate f64)
+    (local $first f64)
+    (if (i32.ge_u (local.get $effectIndex) (global.get $effectCount))
+      (then (global.set $error (i32.const 2)) (return (i32.const 0))))
+    (local.set $address (i32.add (global.get $effectBase) (i32.mul (local.get $effectIndex) (global.get $effectStride))))
+    (local.set $start (f64.load (local.get $address)))
+    (local.set $end (f64.load (i32.add (local.get $address) (i32.const 8))))
+    (local.set $duration (f64.load (i32.add (local.get $address) (i32.const 16))))
+    (local.set $iterations (f64.load (i32.add (local.get $address) (i32.const 24))))
+    (local.set $rate (f64.load (i32.add (local.get $address) (i32.const 32))))
+    (if (i32.eqz (call $addSample (local.get $start))) (then (return (i32.const 0))))
+    (if (call $finite (local.get $end))
+      (then (if (i32.eqz (call $addSample (local.get $end))) (then (return (i32.const 0))))))
+    (if (f64.eq (local.get $duration) (f64.const 0)) (then (return (i32.const 1))))
+    (if (f64.le (local.get $iterations) (f64.const 1)) (then (return (i32.const 1))))
+    (local.set $first
+      (call $firstIteration (local.get $start) (f64.const 0) (local.get $duration) (local.get $rate) (f64.const 1) (local.get $iterations)))
+    (if (f64.lt (local.get $first) (f64.const 0)) (then (return (i32.const 0))))
+    (call $addIterations (local.get $start) (f64.const 0) (local.get $duration) (local.get $rate)
+      (local.get $iterations) (local.get $first) (i32.const 0) (i32.const 0)))
+
+  (func (export "schedule_add_keyframe") (param $effectIndex i32) (param $offset f64) (param $addPrior i32) (result i32)
+    (local $address i32)
+    (local $start f64)
+    (local $duration f64)
+    (local $iterations f64)
+    (local $rate f64)
+    (local $first f64)
+    (if
+      (i32.or
+        (i32.ge_u (local.get $effectIndex) (global.get $effectCount))
+        (i32.eqz (i32.and (call $finite (local.get $offset)) (i32.and (f64.ge (local.get $offset) (f64.const 0)) (f64.le (local.get $offset) (f64.const 1))))))
+      (then (global.set $error (i32.const 2)) (return (i32.const 0))))
+    (local.set $address (i32.add (global.get $effectBase) (i32.mul (local.get $effectIndex) (global.get $effectStride))))
+    (local.set $start (f64.load (local.get $address)))
+    (local.set $duration (f64.load (i32.add (local.get $address) (i32.const 16))))
+    (local.set $iterations (f64.load (i32.add (local.get $address) (i32.const 24))))
+    (local.set $rate (f64.load (i32.add (local.get $address) (i32.const 32))))
+    (if (f64.eq (local.get $duration) (f64.const 0)) (then (return (i32.const 1))))
+    (if (f64.le (local.get $iterations) (f64.const 0)) (then (return (i32.const 1))))
+    (local.set $first
+      (call $firstIteration (local.get $start) (local.get $offset) (local.get $duration) (local.get $rate) (f64.const 0) (local.get $iterations)))
+    (if (f64.lt (local.get $first) (f64.const 0)) (then (return (i32.const 0))))
+    (call $addIterations (local.get $start) (local.get $offset) (local.get $duration) (local.get $rate)
+      (local.get $iterations) (local.get $first) (i32.const 1) (local.get $addPrior)))
+
+  ;; The fill of schedule_finalize adds the midpoint of the longest
+  ;; interval between consecutive samples (the earliest of equal longest
+  ;; intervals), until the schedule holds the frame budget. The two parts
+  ;; of a split interval are not longer than it, so the lengths of the split
+  ;; intervals do not increase during the fill. Thus the fill splits each
+  ;; interval that is longer than a threshold length T, and then the first
+  ;; $fillTies intervals of length T in a depth-first order from the
+  ;; earliest time (an interval before its parts). schedule_finalize finds
+  ;; T with a binary search on the bits of the length, and then writes all
+  ;; samples in one pass. The cost is O(64 (s + b)) for s samples and a
+  ;; budget b, and does not need more memory than the sample area.
+  (global $fillThreshold (mut f64) (f64.const 0))
+  (global $fillTies (mut i32) (i32.const 0))
+  (global $fillCursor (mut i32) (i32.const 0))
+
+  ;; The number of splits in the interval from $low to $high when each
+  ;; interval longer than $fillThreshold is split, or a number above
+  ;; $limit. An interval whose midpoint is not strictly between its ends
+  ;; cannot be split.
+  (func $countSplits (param $low f64) (param $high f64) (param $limit i32) (result i32)
+    (local $middle f64)
+    (local $count i32)
+    (if (i32.eqz (f64.gt (f64.sub (local.get $high) (local.get $low)) (global.get $fillThreshold)))
+      (then (return (i32.const 0))))
+    (local.set $middle (f64.div (f64.add (local.get $low) (local.get $high)) (f64.const 2)))
+    (if (i32.eqz (i32.and (f64.gt (local.get $middle) (local.get $low)) (f64.lt (local.get $middle) (local.get $high))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $limit)) (then (return (i32.const 1))))
+    (local.set $count
+      (i32.add (i32.const 1)
+        (call $countSplits (local.get $low) (local.get $middle) (i32.sub (local.get $limit) (i32.const 1)))))
+    (if (i32.gt_u (local.get $count) (local.get $limit)) (then (return (local.get $count))))
+    (i32.add (local.get $count)
+      (call $countSplits (local.get $middle) (local.get $high) (i32.sub (local.get $limit) (local.get $count)))))
+
+  ;; The number of splits of the schedule when each interval longer than
+  ;; $threshold is split, or a number above $limit.
+  (func $splitsAbove (param $threshold f64) (param $limit i32) (result i32)
+    (local $index i32)
+    (local $count i32)
+    (global.set $fillThreshold (local.get $threshold))
+    (block $counted
+      (loop $intervals
+        (br_if $counted (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (global.get $sampleCount)))
+        (local.set $count
+          (i32.add (local.get $count)
+            (call $countSplits
+              (f64.load (call $sampleAddress (local.get $index)))
+              (f64.load (call $sampleAddress (i32.add (local.get $index) (i32.const 1))))
+              (i32.sub (local.get $limit) (local.get $count)))))
+        (br_if $counted (i32.gt_u (local.get $count) (local.get $limit)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $intervals)))
+    (local.get $count))
+
+  ;; Writes the midpoints of the split parts of the interval from $low to
+  ;; $high in increasing order at entry $fillCursor: each part longer than
+  ;; $fillThreshold, and parts of length $fillThreshold while $fillTies is
+  ;; not 0.
+  (func $writeSplits (param $low f64) (param $high f64)
+    (local $span f64)
+    (local $middle f64)
+    (local.set $span (f64.sub (local.get $high) (local.get $low)))
+    (if (i32.eqz (f64.ge (local.get $span) (global.get $fillThreshold))) (then (return)))
+    (local.set $middle (f64.div (f64.add (local.get $low) (local.get $high)) (f64.const 2)))
+    (if (i32.eqz (i32.and (f64.gt (local.get $middle) (local.get $low)) (f64.lt (local.get $middle) (local.get $high))))
+      (then (return)))
+    (if (f64.eq (local.get $span) (global.get $fillThreshold))
+      (then
+        (if (i32.eqz (global.get $fillTies)) (then (return)))
+        (global.set $fillTies (i32.sub (global.get $fillTies) (i32.const 1)))))
+    (call $writeSplits (local.get $low) (local.get $middle))
+    (f64.store (call $sampleAddress (global.get $fillCursor)) (local.get $middle))
+    (global.set $fillCursor (i32.add (global.get $fillCursor) (i32.const 1)))
+    (call $writeSplits (local.get $middle) (local.get $high)))
+
+  ;; Fills the schedule to the frame budget (see $fillThreshold). Sets
+  ;; error 3 and returns 0 when the schedule holds more samples than the
+  ;; budget. When no interval can be split before the schedule holds the
+  ;; budget (consecutive samples are adjacent f64 values), the schedule
+  ;; keeps fewer samples than the budget.
+  (func (export "schedule_finalize") (result i32)
+    (local $needed i32)
+    (local $low i64)
+    (local $high i64)
+    (local $middle i64)
+    (local $first i32)
+    (local $index i32)
+    (local $time f64)
+    (call $mergePending)
+    (if (i32.gt_u (global.get $sampleCount) (global.get $frameBudget))
+      (then (global.set $error (i32.const 3)) (return (i32.const 0))))
+    (local.set $needed (i32.sub (global.get $frameBudget) (global.get $sampleCount)))
+    (if (i32.eqz (local.get $needed)) (then (return (i32.const 1))))
+    ;; The smallest threshold, as the bits of a non-negative f64, at which
+    ;; the splits are not more than the needed samples. At +0 every
+    ;; interval is split; at +infinity no interval is split.
+    (if (i32.gt_u (call $splitsAbove (f64.const 0) (local.get $needed)) (local.get $needed))
+      (then
+        (local.set $high (i64.const 0x7ff0000000000000))
+        (block $found
+          (loop $search
+            (br_if $found (i64.le_u (i64.sub (local.get $high) (local.get $low)) (i64.const 1)))
+            (local.set $middle (i64.add (local.get $low) (i64.shr_u (i64.sub (local.get $high) (local.get $low)) (i64.const 1))))
+            (if (i32.le_u (call $splitsAbove (f64.reinterpret_i64 (local.get $middle)) (local.get $needed)) (local.get $needed))
+              (then (local.set $high (local.get $middle)))
+              (else (local.set $low (local.get $middle))))
+            (br $search)))))
+    (global.set $fillTies
+      (i32.sub (local.get $needed) (call $splitsAbove (f64.reinterpret_i64 (local.get $high)) (local.get $needed))))
+    ;; The samples move to the end of the area. The pass writes each sample
+    ;; and the midpoints after it from entry 0; because the budget is at
+    ;; most $maximumSamples, a write never reaches a sample that the pass
+    ;; did not read.
+    (local.set $first (i32.sub (global.get $maximumSamples) (global.get $sampleCount)))
+    (memory.copy (call $sampleAddress (local.get $first)) (call $sampleAddress (i32.const 0))
+      (i32.shl (global.get $sampleCount) (i32.const 3)))
+    (global.set $fillCursor (i32.const 0))
+    (block $written
+      (loop $samples
+        (br_if $written (i32.ge_u (local.get $index) (global.get $sampleCount)))
+        (local.set $time (f64.load (call $sampleAddress (i32.add (local.get $first) (local.get $index)))))
+        (f64.store (call $sampleAddress (global.get $fillCursor)) (local.get $time))
+        (global.set $fillCursor (i32.add (global.get $fillCursor) (i32.const 1)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (if (i32.lt_u (local.get $index) (global.get $sampleCount))
+          (then
+            (call $writeSplits (local.get $time)
+              (f64.load (call $sampleAddress (i32.add (local.get $first) (local.get $index)))))))
+        (br $samples)))
+    (global.set $sampleCount (global.get $fillCursor))
+    (i32.const 1))
+
+  (func (export "schedule_count") (result i32)
+    (call $mergePending)
+    (global.get $sampleCount))
+  (func (export "schedule_time") (param $index i32) (result f64)
+    (call $mergePending)
+    (f64.load (call $sampleAddress (local.get $index))))

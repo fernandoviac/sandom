@@ -1,0 +1,446 @@
+  ;; Overlay scrollbar visibility (design/scrollbars.md, decision 2; binding:
+  ;; src/dom/scrollbar-visibility.js). The binding keeps one bar record per
+  ;; scroller and orientation and passes its numbers in: idle since, hovered,
+  ;; track since and expand since, where NaN is an animation that has not
+  ;; started and -Infinity a complete one. The results go to eight f64 slots
+  ;; at 0x036c9700 (scroll_bar_value): 0-3 the bar record, 4-6 the thumb
+  ;; alpha, the track alpha and the expansion of the sampled visibility.
+  ;;
+  ;; The timings are Chromium's macOS overlay animator
+  ;; (ui/native_theme/scrollbar_animator_mac.h, OverlayScrollbarAnimatorMac):
+  ;; kFadeOutDelay 500 ms, and kAnimationDuration 250 ms for the fade-out, the
+  ;; track fade-in and the thumb expansion, each eased with EASE_IN_OUT.
+  ;; A pointer that enters a hidden bar leaves it hidden, as in Chromium.
+  ;; Visibility states: SCROLL_BAR_HIDDEN, SCROLL_BAR_FADING, SCROLL_BAR_SHOWN.
+  (global $SCROLL_BAR_HIDDEN i32 (i32.const 0))
+  (global $SCROLL_BAR_FADING i32 (i32.const 1))
+  (global $SCROLL_BAR_SHOWN i32 (i32.const 2))
+
+  ;; CSS ease-in-out, cubic-bezier(0.42, 0, 0.58, 1). x(s) is solved by 40
+  ;; bisection steps; y(s) is 3s^2 - 2s^3 because y1 = 0 and y2 = 1.
+  (func $scrollbarEase (param $progress f64) (result f64)
+    (local $low f64) (local $high f64) (local $middle f64) (local $step i32) (local $s f64)
+    (if (f64.le (local.get $progress) (f64.const 0)) (then (return (f64.const 0))))
+    (if (f64.ge (local.get $progress) (f64.const 1)) (then (return (f64.const 1))))
+    (local.set $high (f64.const 1))
+    (block $done (loop $bisect
+      (br_if $done (i32.ge_s (local.get $step) (i32.const 40)))
+      (local.set $middle (f64.div (f64.add (local.get $low) (local.get $high)) (f64.const 2)))
+      (if (f64.lt (call $scrollbarCurveX (local.get $middle)) (local.get $progress))
+        (then (local.set $low (local.get $middle)))
+        (else (local.set $high (local.get $middle))))
+      (local.set $step (i32.add (local.get $step) (i32.const 1)))
+      (br $bisect)))
+    (local.set $s (f64.div (f64.add (local.get $low) (local.get $high)) (f64.const 2)))
+    (f64.mul (f64.mul (local.get $s) (local.get $s))
+      (f64.sub (f64.const 3) (f64.mul (f64.const 2) (local.get $s)))))
+
+  ;; (((1 - 3 * 0.58 + 3 * 0.42) * s + (3 * 0.58 - 6 * 0.42)) * s + 3 * 0.42) * s,
+  ;; with each constant evaluated in the same double steps.
+  (func $scrollbarCurveX (param $s f64) (result f64)
+    (f64.mul
+      (f64.add
+        (f64.mul
+          (f64.add
+            (f64.mul
+              (f64.add (f64.sub (f64.const 1) (f64.mul (f64.const 3) (f64.const 0.58)))
+                (f64.mul (f64.const 3) (f64.const 0.42)))
+              (local.get $s))
+            (f64.sub (f64.mul (f64.const 3) (f64.const 0.58)) (f64.mul (f64.const 6) (f64.const 0.42))))
+          (local.get $s))
+        (f64.mul (f64.const 3) (f64.const 0.42)))
+      (local.get $s)))
+
+  ;; Eased progress of an animation that starts at $start (NaN: not started).
+  (func $scrollbarRamp (param $start f64) (param $time f64) (result f64)
+    (if (f64.ne (local.get $start) (local.get $start)) (then (return (f64.const 0))))
+    (call $scrollbarEase (f64.div (f64.sub (local.get $time) (local.get $start)) (f64.const 250))))
+
+  (func $scrollbarSlot (param $index i32) (param $value f64)
+    (f64.store (i32.add (i32.const 0x036c9700) (i32.shl (local.get $index) (i32.const 3))) (local.get $value)))
+
+  ;; Samples one bar into slots 4-6 and returns its state code. $present 0:
+  ;; no bar (hidden). The fade-out stops the track fade-in and the expansion
+  ;; where they are; a track that had started to show fades out from full.
+  (func $scrollbarSample (param $present i32) (param $idle f64) (param $hovered i32) (param $track f64) (param $expand f64) (param $time f64) (result i32)
+    (local $fadeStart f64) (local $fade f64) (local $thumb f64)
+    (call $scrollbarSlot (i32.const 4) (f64.const 0))
+    (call $scrollbarSlot (i32.const 5) (f64.const 0))
+    (call $scrollbarSlot (i32.const 6) (f64.const 0))
+    (if (i32.eqz (local.get $present)) (then (return (i32.const 0))))
+    (local.set $fadeStart (f64.add (local.get $idle) (f64.const 500)))
+    (if (i32.or (local.get $hovered) (f64.lt (local.get $time) (local.get $fadeStart)))
+      (then
+        (call $scrollbarSlot (i32.const 4) (f64.const 1))
+        (call $scrollbarSlot (i32.const 5) (call $scrollbarRamp (local.get $track) (local.get $time)))
+        (call $scrollbarSlot (i32.const 6) (call $scrollbarRamp (local.get $expand) (local.get $time)))
+        (return (i32.const 2))))
+    (local.set $fade (call $scrollbarRamp (local.get $fadeStart) (local.get $time)))
+    (if (f64.ge (local.get $fade) (f64.const 1)) (then (return (i32.const 0))))
+    (local.set $thumb (f64.sub (f64.const 1) (local.get $fade)))
+    (call $scrollbarSlot (i32.const 4) (local.get $thumb))
+    (call $scrollbarSlot (i32.const 5)
+      (select (local.get $thumb) (f64.const 0)
+        (f64.gt (call $scrollbarRamp (local.get $track) (local.get $fadeStart)) (f64.const 0))))
+    (call $scrollbarSlot (i32.const 6) (call $scrollbarRamp (local.get $expand) (local.get $fadeStart)))
+    (if (result i32) (f64.eq (local.get $thumb) (f64.const 0))
+      (then (i32.const 0))
+      (else (select (i32.const 1) (i32.const 2) (f64.lt (local.get $thumb) (f64.const 1))))))
+
+  ;; One result slot of the last sample or advance.
+  (func (export "scroll_bar_value") (param $index i32) (result f64)
+    (f64.load (i32.add (i32.const 0x036c9700) (i32.shl (local.get $index) (i32.const 3)))))
+
+  ;; Advances one overlay bar to the frame at $time. $scrolled: its value
+  ;; differs from the presented frame's; $pointer: a pointer is in the bar
+  ;; or drags its thumb. Returns the state code, plus 4 when the bar keeps a
+  ;; record (slots 0-3); slots 4-6 hold the sampled visibility.
+  (func $scrollBarAdvance (param $present i32) (param $idle f64) (param $wasHovered i32) (param $track f64) (param $expand f64)
+      (param $scrolled i32) (param $pointer i32) (param $time f64) (result i32)
+    (local $currentState i32) (local $currentTrack f64) (local $currentExpansion f64) (local $entering i32)
+    (local.set $currentState (call $scrollbarSample (local.get $present) (local.get $idle) (local.get $wasHovered)
+      (local.get $track) (local.get $expand) (local.get $time)))
+    (local.set $currentTrack (call $scrollbarSlotLoad (i32.const 5)))
+    (local.set $currentExpansion (call $scrollbarSlotLoad (i32.const 6)))
+    ;; A hidden bar stays hidden under a pointer that enters it, as
+    ;; Chromium's OverlayScrollbarAnimatorMac::MouseDidEnter ignores it
+    ;; while the thumb is transparent: only a scroll shows it.
+    (if (i32.eqz (local.get $currentState))
+      (then
+        (if (i32.eqz (local.get $scrolled))
+          (then (return (i32.const 0))))
+        (local.set $idle (local.get $time))
+        (local.set $wasHovered (i32.const 0))
+        (local.set $track (f64.const nan))
+        (local.set $expand (f64.const nan))
+        ;; A scroll under the pointer shows the track and the wide thumb at
+        ;; once (OverlayScrollbarAnimatorMac::DidScroll).
+        (if (i32.and (local.get $scrolled) (local.get $pointer))
+          (then
+            (local.set $track (f64.const -inf))
+            (local.set $expand (f64.const -inf))))))
+    (local.set $entering (i32.and (local.get $pointer) (i32.eqz (local.get $wasHovered))))
+    ;; A scroll or an entering pointer cancels a running fade-out: the thumb
+    ;; is whole again, and so is a track that had started to show.
+    (if (i32.and (i32.eq (local.get $currentState) (i32.const 1)) (i32.or (local.get $scrolled) (local.get $entering)))
+      (then
+        (local.set $track (select (f64.const -inf) (f64.const nan) (f64.gt (local.get $currentTrack) (f64.const 0))))
+        (local.set $expand (select (f64.const -inf) (f64.const nan) (f64.gt (local.get $currentExpansion) (f64.const 0))))
+        (local.set $idle (local.get $time))))
+    (if (local.get $scrolled) (then (local.set $idle (local.get $time))))
+    (if (local.get $entering)
+      (then
+        (if (f64.lt (call $scrollbarRamp (local.get $track) (local.get $time)) (f64.const 1))
+          (then (local.set $track (local.get $time))))
+        (if (f64.lt (call $scrollbarRamp (local.get $expand) (local.get $time)) (f64.const 1))
+          (then (local.set $expand (local.get $time))))))
+    (if (i32.and (local.get $wasHovered) (i32.eqz (local.get $pointer))) (then (local.set $idle (local.get $time))))
+    ;; A finished animation is complete for every later time.
+    (if (f64.eq (call $scrollbarRamp (local.get $track) (local.get $time)) (f64.const 1)) (then (local.set $track (f64.const -inf))))
+    (if (f64.eq (call $scrollbarRamp (local.get $expand) (local.get $time)) (f64.const 1)) (then (local.set $expand (f64.const -inf))))
+    (call $scrollbarSlot (i32.const 0) (local.get $idle))
+    (call $scrollbarSlot (i32.const 1) (f64.convert_i32_u (local.get $pointer)))
+    (call $scrollbarSlot (i32.const 2) (local.get $track))
+    (call $scrollbarSlot (i32.const 3) (local.get $expand))
+    (i32.or (i32.const 4)
+      (call $scrollbarSample (i32.const 1) (local.get $idle) (local.get $pointer)
+        (local.get $track) (local.get $expand) (local.get $time))))
+
+  (func $scrollbarSlotLoad (param $index i32) (result f64)
+    (f64.load (i32.add (i32.const 0x036c9700) (i32.shl (local.get $index) (i32.const 3)))))
+
+  ;; Whether a later frame can change this kept bar without input: it is
+  ;; shown and not held by the pointer, or its track or thumb still animates.
+  (func $scrollBarAnimating (param $hovered i32) (param $track f64) (param $expand f64) (result i32)
+    (i32.or (i32.eqz (local.get $hovered))
+      (i32.or (f64.ne (local.get $track) (f64.const -inf)) (f64.ne (local.get $expand) (f64.const -inf)))))
+
+  ;; Whether two visibility records paint alike (pointer codes: 0 none,
+  ;; 1 hover, 2 pressed).
+  (func $scrollBarSame (param $stateA i32) (param $thumbA f64) (param $trackA f64) (param $expansionA f64) (param $pointerA i32)
+      (param $stateB i32) (param $thumbB f64) (param $trackB f64) (param $expansionB f64) (param $pointerB i32) (result i32)
+    (i32.and
+      (i32.and (i32.eq (local.get $stateA) (local.get $stateB)) (f64.eq (local.get $thumbA) (local.get $thumbB)))
+      (i32.and
+        (i32.and (f64.eq (local.get $trackA) (local.get $trackB)) (f64.eq (local.get $expansionA) (local.get $expansionB)))
+        (i32.eq (local.get $pointerA) (local.get $pointerB)))))
+
+  ;; Whether the bars need a frame: $kind 0 active (a pointer change waits,
+  ;; or an overlay bar animates), 1 due (a pointer change waits, or an
+  ;; overlay frame now paints differently from the presented one).
+  (func $scrollBarNeedsFrame (param $classic i32) (param $pointerChanged i32) (param $overlayReason i32) (result i32)
+    (i32.or (local.get $pointerChanged) (i32.and (i32.eqz (local.get $classic)) (local.get $overlayReason))))
+
+  ;; The bar set of one render surface: the overlay bars it presents, the
+  ;; bar under the pointer and the bar whose thumb a pointer presses. The
+  ;; host names a bar by its scroller's node handle (0 for the viewport) and
+  ;; its orientation (SCROLL_BAR_HORIZONTAL, SCROLL_BAR_VERTICAL).
+  ;;
+  ;; Set (72 bytes): magic0, classic4, pointerChanged8, pointer element16
+  ;; (i64), pointer orientation24, pointer present28, pressed element32
+  ;; (i64), pressed orientation40, pressed present44, bars48, count52,
+  ;; capacity56, next bars60, next count64, next capacity68.
+  ;; Bar (88 bytes): element0 (i64), orientation8, kept12 (a timing
+  ;; record), hovered16, idle24, track32, expand40, value48 (its scroll
+  ;; value), painted state56, painted pointer60, painted thumb alpha64,
+  ;; painted track alpha72, painted expansion80.
+  (global $SCROLL_BAR_HORIZONTAL i32 (i32.const 0))
+  (global $SCROLL_BAR_VERTICAL i32 (i32.const 1))
+  ;; The slots of scroll_bar_value that a sample fills.
+  (global $SCROLL_BAR_VALUE_THUMB i32 (i32.const 4))
+  (global $SCROLL_BAR_VALUE_TRACK i32 (i32.const 5))
+  (global $SCROLL_BAR_VALUE_EXPANSION i32 (i32.const 6))
+  ;; Pointer codes of a bar: none, hover, pressed.
+  (global $SCROLL_BAR_POINTER_NONE i32 (i32.const 0))
+  (global $SCROLL_BAR_POINTER_HOVER i32 (i32.const 1))
+  (global $SCROLL_BAR_POINTER_PRESSED i32 (i32.const 2))
+  (global $scrollBarSetMagic i32 (i32.const 0x52414253))
+  (global $scrollBarSize i32 (i32.const 88))
+
+  (func (export "scroll_bars_create") (param $classic i32) (result i32)
+    (local $set i32)
+    (call $beginOperation)
+    (local.set $set (call $allocate (i32.const 72)))
+    (memory.fill (local.get $set) (i32.const 0) (i32.const 72))
+    (i32.store (local.get $set) (global.get $scrollBarSetMagic))
+    (i32.store offset=4 (local.get $set) (i32.ne (local.get $classic) (i32.const 0)))
+    (local.get $set))
+
+  (func $scrollBarSetRequire (param $set i32) (result i32)
+    (if (i32.or (i32.eqz (local.get $set)) (i32.ne (i32.load (local.get $set)) (global.get $scrollBarSetMagic)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.get $set))
+
+  (func (export "scroll_bars_release") (param $set i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (call $free (i32.load offset=48 (local.get $set)))
+    (call $free (i32.load offset=60 (local.get $set)))
+    (i32.store (local.get $set) (i32.const 0))
+    (call $free (local.get $set))
+    (i32.const 1))
+
+  ;; The bar of $element and $orientation in the list at $list, or 0.
+  (func $scrollBarFind (param $list i32) (param $count i32) (param $element i64) (param $orientation i32) (result i32)
+    (local $index i32) (local $bar i32)
+    (block $done (loop $bars
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $bar (i32.add (local.get $list) (i32.mul (local.get $index) (global.get $scrollBarSize))))
+      (if (i32.and (i64.eq (i64.load (local.get $bar)) (local.get $element))
+          (i32.eq (i32.load offset=8 (local.get $bar)) (local.get $orientation)))
+        (then (return (local.get $bar))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bars)))
+    (i32.const 0))
+
+  (func $scrollBarPointerCode (param $set i32) (param $element i64) (param $orientation i32) (result i32)
+    (if (i32.and (i32.load offset=44 (local.get $set))
+        (i32.and (i64.eq (i64.load offset=32 (local.get $set)) (local.get $element))
+          (i32.eq (i32.load offset=40 (local.get $set)) (local.get $orientation))))
+      (then (return (global.get $SCROLL_BAR_POINTER_PRESSED))))
+    (if (i32.and (i32.load offset=28 (local.get $set))
+        (i32.and (i64.eq (i64.load offset=16 (local.get $set)) (local.get $element))
+          (i32.eq (i32.load offset=24 (local.get $set)) (local.get $orientation))))
+      (then (return (global.get $SCROLL_BAR_POINTER_HOVER))))
+    (global.get $SCROLL_BAR_POINTER_NONE))
+
+  ;; Input dispatch reports the bar under the pointer ($present 0: none)
+  ;; and, with $setPressed, the bar whose thumb a pointer presses
+  ;; ($pressedPresent 0 on release). Returns 1 when either changed: a bar
+  ;; needs a frame for it.
+  (func (export "scroll_bars_note_pointer") (param $set i32)
+    (param $present i32) (param $element i64) (param $orientation i32)
+    (param $setPressed i32) (param $pressedPresent i32) (param $pressedElement i64) (param $pressedOrientation i32) (result i32)
+    (local $changed i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (if (i32.or (i32.ne (i32.load offset=28 (local.get $set)) (i32.ne (local.get $present) (i32.const 0)))
+        (i32.and (local.get $present)
+          (i32.or (i64.ne (i64.load offset=16 (local.get $set)) (local.get $element))
+            (i32.ne (i32.load offset=24 (local.get $set)) (local.get $orientation)))))
+      (then
+        (i32.store offset=28 (local.get $set) (i32.ne (local.get $present) (i32.const 0)))
+        (i64.store offset=16 (local.get $set) (local.get $element))
+        (i32.store offset=24 (local.get $set) (local.get $orientation))
+        (local.set $changed (i32.const 1))))
+    (if (i32.and (local.get $setPressed)
+        (i32.or (i32.ne (i32.load offset=44 (local.get $set)) (i32.ne (local.get $pressedPresent) (i32.const 0)))
+          (i32.and (local.get $pressedPresent)
+            (i32.or (i64.ne (i64.load offset=32 (local.get $set)) (local.get $pressedElement))
+              (i32.ne (i32.load offset=40 (local.get $set)) (local.get $pressedOrientation))))))
+      (then
+        (i32.store offset=44 (local.get $set) (i32.ne (local.get $pressedPresent) (i32.const 0)))
+        (i64.store offset=32 (local.get $set) (local.get $pressedElement))
+        (i32.store offset=40 (local.get $set) (local.get $pressedOrientation))
+        (local.set $changed (i32.const 1))))
+    (if (local.get $changed) (then (i32.store offset=8 (local.get $set) (i32.const 1))))
+    (local.get $changed))
+
+  ;; The pointer code of a bar (SCROLL_BAR_POINTER_*): a pressed thumb
+  ;; before a hovered bar.
+  (func (export "scroll_bars_pointer") (param $set i32) (param $element i64) (param $orientation i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (call $scrollBarPointerCode (local.get $set) (local.get $element) (local.get $orientation)))
+
+  ;; The visibility of a bar at $time without advancing, from its kept
+  ;; record (a classic bar is always shown): the state code, slots 4-6.
+  (func $scrollBarSampleAt (param $set i32) (param $element i64) (param $orientation i32) (param $time f64) (result i32)
+    (local $bar i32) (local $kept i32)
+    (local.set $bar (call $scrollBarFind (i32.load offset=48 (local.get $set)) (i32.load offset=52 (local.get $set))
+      (local.get $element) (local.get $orientation)))
+    (if (local.get $bar) (then (local.set $kept (i32.load offset=12 (local.get $bar)))))
+    (if (i32.load offset=4 (local.get $set))
+      (then
+        (call $scrollbarSlot (global.get $SCROLL_BAR_VALUE_THUMB) (f64.const 1))
+        (call $scrollbarSlot (global.get $SCROLL_BAR_VALUE_TRACK) (f64.const 1))
+        (call $scrollbarSlot (global.get $SCROLL_BAR_VALUE_EXPANSION) (f64.const 0))
+        (return (i32.const 2))))
+    (if (i32.eqz (local.get $kept))
+      (then (return (call $scrollbarSample (i32.const 0) (f64.const 0) (i32.const 0) (f64.const nan) (f64.const nan) (local.get $time)))))
+    (call $scrollbarSample (i32.const 1) (f64.load offset=24 (local.get $bar)) (i32.load offset=16 (local.get $bar))
+      (f64.load offset=32 (local.get $bar)) (f64.load offset=40 (local.get $bar)) (local.get $time)))
+  (func (export "scroll_bars_sample") (param $set i32) (param $element i64) (param $orientation i32) (param $time f64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (call $scrollBarSampleAt (local.get $set) (local.get $element) (local.get $orientation) (local.get $time)))
+
+  ;; A frame advances every bar it presents: scroll_bars_advance_begin,
+  ;; one scroll_bars_step per bar in order, scroll_bars_advance_end. A step
+  ;; returns the bar's state code (slots 4-6 its visibility); a bar whose
+  ;; value differs from the last frame's has scrolled.
+  (func (export "scroll_bars_advance_begin") (param $set i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (call $scrollBarsAdvanceBegin (local.get $set))
+    (i32.const 1))
+  (func $scrollBarsAdvanceBegin (param $set i32)
+    (i32.store offset=64 (local.get $set) (i32.const 0)))
+
+  (func (export "scroll_bars_step") (param $set i32) (param $element i64) (param $orientation i32) (param $value f64) (param $time f64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (call $scrollBarsStep (local.get $set) (local.get $element) (local.get $orientation) (local.get $value) (local.get $time)))
+  (func $scrollBarsStep (param $set i32) (param $element i64) (param $orientation i32) (param $value f64) (param $time f64) (result i32)
+    (local $before i32) (local $bar i32) (local $pointer i32) (local $outcome i32) (local $state i32) (local $grown i32)
+    (local.set $before (call $scrollBarFind (i32.load offset=48 (local.get $set)) (i32.load offset=52 (local.get $set))
+      (local.get $element) (local.get $orientation)))
+    (local.set $pointer (call $scrollBarPointerCode (local.get $set) (local.get $element) (local.get $orientation)))
+    (if (i32.ge_u (i32.load offset=64 (local.get $set)) (i32.load offset=68 (local.get $set)))
+      (then
+        (i32.store offset=68 (local.get $set) (select (i32.shl (i32.load offset=68 (local.get $set)) (i32.const 1)) (i32.const 8)
+          (i32.load offset=68 (local.get $set))))
+        (local.set $grown (call $allocate (i32.mul (i32.load offset=68 (local.get $set)) (global.get $scrollBarSize))))
+        (if (i32.load offset=60 (local.get $set)) (then
+          (memory.copy (local.get $grown) (i32.load offset=60 (local.get $set))
+            (i32.mul (i32.load offset=64 (local.get $set)) (global.get $scrollBarSize)))
+          (call $free (i32.load offset=60 (local.get $set)))))
+        (i32.store offset=60 (local.get $set) (local.get $grown))))
+    (local.set $bar (i32.add (i32.load offset=60 (local.get $set)) (i32.mul (i32.load offset=64 (local.get $set)) (global.get $scrollBarSize))))
+    (i32.store offset=64 (local.get $set) (i32.add (i32.load offset=64 (local.get $set)) (i32.const 1)))
+    (memory.fill (local.get $bar) (i32.const 0) (global.get $scrollBarSize))
+    (i64.store (local.get $bar) (local.get $element))
+    (i32.store offset=8 (local.get $bar) (local.get $orientation))
+    (f64.store offset=48 (local.get $bar) (local.get $value))
+    (if (i32.load offset=4 (local.get $set))
+      (then (local.set $state (call $scrollBarSampleAt (local.get $set) (local.get $element) (local.get $orientation) (local.get $time))))
+      (else
+        (local.set $outcome (if (result i32) (local.get $before)
+          (then (call $scrollBarAdvance (i32.load offset=12 (local.get $before)) (f64.load offset=24 (local.get $before))
+            (i32.load offset=16 (local.get $before)) (f64.load offset=32 (local.get $before)) (f64.load offset=40 (local.get $before))
+            (f64.ne (f64.load offset=48 (local.get $before)) (local.get $value)) (i32.ne (local.get $pointer) (i32.const 0)) (local.get $time)))
+          (else (call $scrollBarAdvance (i32.const 0) (f64.const 0) (i32.const 0) (f64.const nan) (f64.const nan)
+            (i32.const 0) (i32.ne (local.get $pointer) (i32.const 0)) (local.get $time)))))
+        (local.set $state (i32.and (local.get $outcome) (i32.const 3)))
+        (if (i32.and (local.get $outcome) (i32.const 4)) (then
+          (i32.store offset=12 (local.get $bar) (i32.const 1))
+          (f64.store offset=24 (local.get $bar) (call $scrollbarSlotLoad (i32.const 0)))
+          (i32.store offset=16 (local.get $bar) (f64.eq (call $scrollbarSlotLoad (i32.const 1)) (f64.const 1)))
+          (f64.store offset=32 (local.get $bar) (call $scrollbarSlotLoad (i32.const 2)))
+          (f64.store offset=40 (local.get $bar) (call $scrollbarSlotLoad (i32.const 3)))))))
+    (i32.store offset=56 (local.get $bar) (local.get $state))
+    (i32.store offset=60 (local.get $bar) (local.get $pointer))
+    (f64.store offset=64 (local.get $bar) (call $scrollbarSlotLoad (global.get $SCROLL_BAR_VALUE_THUMB)))
+    (f64.store offset=72 (local.get $bar) (call $scrollbarSlotLoad (global.get $SCROLL_BAR_VALUE_TRACK)))
+    (f64.store offset=80 (local.get $bar) (call $scrollbarSlotLoad (global.get $SCROLL_BAR_VALUE_EXPANSION)))
+    (local.get $state))
+
+  ;; The stepped bars replace the presented ones; a pointer change is paid.
+  (func (export "scroll_bars_advance_end") (param $set i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (call $scrollBarsAdvanceEnd (local.get $set))
+    (i32.const 1))
+  (func $scrollBarsAdvanceEnd (param $set i32)
+    (local $list i32) (local $capacity i32)
+    (local.set $list (i32.load offset=48 (local.get $set)))
+    (local.set $capacity (i32.load offset=56 (local.get $set)))
+    (i32.store offset=48 (local.get $set) (i32.load offset=60 (local.get $set)))
+    (i32.store offset=52 (local.get $set) (i32.load offset=64 (local.get $set)))
+    (i32.store offset=56 (local.get $set) (i32.load offset=68 (local.get $set)))
+    (i32.store offset=60 (local.get $set) (local.get $list))
+    (i32.store offset=68 (local.get $set) (local.get $capacity))
+    (i32.store offset=64 (local.get $set) (i32.const 0))
+    (i32.store offset=8 (local.get $set) (i32.const 0)))
+
+  ;; Advances every bar of the frame whose geometry tail is $tail
+  ;; ($tailLength bytes, scrollbars_tail or geometry_scrollbars_tail) to
+  ;; the frame at $time, in tail order, as scroll_bars_advance_begin, one
+  ;; scroll_bars_step per bar and scroll_bars_advance_end do; a bar's value
+  ;; is its scroll value. Returns the count of bars, -1 with the error.
+  (func (export "scroll_bars_advance") (param $set i32) (param $tail i32) (param $tailLength i32) (param $time f64) (result i32)
+    (local $count i32) (local $index i32) (local $block i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const -1))))
+    (local.set $count (call $scrollbarsTailCount (local.get $tail) (local.get $tailLength)))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const -1))))
+    (call $scrollBarsAdvanceBegin (local.get $set))
+    (block $done (loop $bars
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $block (i32.add (i32.add (local.get $tail) (global.get $GEOMETRY_TAIL_HEADER_SIZE))
+        (i32.mul (local.get $index) (global.get $GEOMETRY_SCROLLBAR_SIZE))))
+      (drop (call $scrollBarsStep (local.get $set) (i64.load offset=$GEOMETRY_SCROLLBAR_TARGET (local.get $block))
+        (i32.load offset=$GEOMETRY_SCROLLBAR_VERTICAL (local.get $block))
+        (f64.load offset=$GEOMETRY_SCROLLBAR_VALUES (local.get $block)) (local.get $time)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bars)))
+    (call $scrollBarsAdvanceEnd (local.get $set))
+    (local.get $count))
+
+  ;; Whether a later frame can change a bar without input: a pointer change
+  ;; waits, or an overlay bar animates.
+  (func (export "scroll_bars_active") (param $set i32) (result i32)
+    (local $index i32) (local $bar i32) (local $animating i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (block $done (loop $bars
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=52 (local.get $set))))
+      (local.set $bar (i32.add (i32.load offset=48 (local.get $set)) (i32.mul (local.get $index) (global.get $scrollBarSize))))
+      (if (i32.load offset=12 (local.get $bar))
+        (then (local.set $animating (i32.or (local.get $animating)
+          (call $scrollBarAnimating (i32.load offset=16 (local.get $bar)) (f64.load offset=32 (local.get $bar)) (f64.load offset=40 (local.get $bar)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bars)))
+    (call $scrollBarNeedsFrame (i32.load offset=4 (local.get $set)) (i32.load offset=8 (local.get $set)) (local.get $animating)))
+
+  ;; Whether a frame at $time paints a presented bar differently from how
+  ;; the last frame painted it, or a pointer change waits.
+  (func (export "scroll_bars_due") (param $set i32) (param $time f64) (result i32)
+    (local $index i32) (local $bar i32) (local $differs i32) (local $state i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollBarSetRequire (local.get $set))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=4 (local.get $set))) (then
+      (block $done (loop $bars
+        (br_if $done (i32.ge_u (local.get $index) (i32.load offset=52 (local.get $set))))
+        (local.set $bar (i32.add (i32.load offset=48 (local.get $set)) (i32.mul (local.get $index) (global.get $scrollBarSize))))
+        (local.set $state (call $scrollBarSampleAt (local.get $set) (i64.load (local.get $bar)) (i32.load offset=8 (local.get $bar)) (local.get $time)))
+        (if (i32.eqz (call $scrollBarSame
+            (local.get $state) (call $scrollbarSlotLoad (global.get $SCROLL_BAR_VALUE_THUMB))
+            (call $scrollbarSlotLoad (global.get $SCROLL_BAR_VALUE_TRACK)) (call $scrollbarSlotLoad (global.get $SCROLL_BAR_VALUE_EXPANSION))
+            (call $scrollBarPointerCode (local.get $set) (i64.load (local.get $bar)) (i32.load offset=8 (local.get $bar)))
+            (i32.load offset=56 (local.get $bar)) (f64.load offset=64 (local.get $bar)) (f64.load offset=72 (local.get $bar))
+            (f64.load offset=80 (local.get $bar)) (i32.load offset=60 (local.get $bar))))
+          (then (local.set $differs (i32.const 1))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bars)))))
+    (call $scrollBarNeedsFrame (i32.load offset=4 (local.get $set)) (i32.load offset=8 (local.get $set)) (local.get $differs)))

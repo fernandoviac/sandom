@@ -1,0 +1,826 @@
+  ;; JPEG XL rules for the libjxl binding (src/jpeg-xl.js): the color
+  ;; encoding of a decoded stream, the messages of the codec's statuses,
+  ;; frame blend mode names, the encoding settings of a request, and the
+  ;; checks and tick timing of an animation request.
+  ;;
+  ;; A standalone module: the binding loads it without the renderer core.
+  ;; Texts are zero-terminated pieces at 1024, by index. css-numbers.watpart
+  ;; keeps its scratch at 8192.
+
+  (data (i32.const 1024)
+    "srgb\00" "rec2020\00" "display-p3\00" "linear\00" "pq\00" "hlg\00" "gamma\00" "icc\00"
+    "decodeJXL\00" "decodeJXLSequence\00" "decodeJXLBoxes\00" "encodeJXL\00" "encodeJXLAnimation\00"
+    ": the stream carries neither a supported encoded color profile nor ICC profile bytes\00"
+    ": animated JPEG XL is not supported in a still-image decoder (the stream carries \00"
+    " frames)\00"
+    ": extra channels beyond one alpha channel are not supported\00"
+    " failed (\00" "): \00"
+    "not a JPEG XL stream\00"
+    "the codestream is corrupt or uses an unsupported feature\00"
+    "the decoder ran out of memory\00"
+    "unknown decoder status\00"
+    "the encoder ran out of memory\00"
+    "encoder error\00"
+    "the encode session was driven out of order\00"
+    "a frame of an animated sequence carries a zero duration\00"
+    "libjxl encoder error \00"
+    "opening the sequence\00" "adding the \00" " box\00" "adding frame \00" "finishing the sequence\00"
+    "replace\00" "add\00" "blend\00" "muladd\00" "mul\00" "unknown-\00"
+    ": unsupported color encoding \00" "/\00" "float16\00" "float32\00"
+    ": bitDepth must be a number, \22float16\22 or \22float32\22, got \00"
+    "encodeJXLAnimation: frames must be a non-empty array of sample buffers\00"
+    "encodeJXLAnimation: \00" " frames need \00" " durations, got \00"
+    "encodeJXLAnimation: frameDurations must be a non-empty array of millisecond durations\00"
+    "encodeJXLAnimation: every frame duration must be a positive finite millisecond count, got \00"
+    "auto\00"
+    "encodeJXLAnimation: timebase must be \22auto\22 or an integer tick rate in 1..1073741824, got \00"
+    "frame \00" " lasts \00" " ms, which rounds to zero ticks at \00" " ticks per second\00"
+    " ms, which overflows the 32-bit tick field at \00"
+    "encodeJXLAnimation: timebase \00" " drifts \00"
+    " ms from the requested schedule, past the 0.5 ms limit\00"
+    "encodeJXLAnimation: no timebase in 1000, 10000, 100000, 1000000 ticks per second can carry this schedule: \00"
+    "encodeJXLAnimation: the closest timebase (\00" " ticks per second) drifts \00"
+    "infinite\00"
+    "encodeJXLAnimation: repetitionCount must be \22infinite\22 or a positive integer play count, got \00"
+    "encodeJXLAnimation: metadataBoxes must be an array of box records\00"
+    "encodeJXLAnimation: metadata box \00" " must be an object\00"
+    " accepts only [type, payload, compressed], got \22\00" "\22\00"
+    " type \00" " is outside the closed set \22Exif\22, \22xml \22, \22jumb\22, \22sdrr\22\00"
+    " requires a non-empty Uint8Array payload\00"
+    " compressed must be a boolean\00"
+    "Exif\00" "xml \00" "jumb\00" "sdrr\00" "type\00" "payload\00" "compressed\00"
+    "encodeJXLAnimation: frame \00" " carries \00" " samples, the sequence contract is \00"
+    " is a \00" ", the sequence contract is \00" "undefined\00" "[object Object]\00"
+    "d65\00")
+
+  ;; css-numbers.watpart allocates its one scratch block of 8192 bytes.
+  (func $allocate (param $bytes i32) (result i32)
+    (if (i32.gt_u (local.get $bytes) (i32.const 8192)) (then (unreachable)))
+    (i32.const 8192))
+
+  (func $piece (param $index i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.const 1024))
+    (block $found (loop $pieces
+      (br_if $found (i32.eqz (local.get $index)))
+      (loop $text
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br_if $text (i32.load8_u (i32.sub (local.get $at) (i32.const 1)))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $pieces)))
+    (local.get $at))
+
+  (func $pieceLength (param $index i32) (result i32)
+    (local $at i32) (local $length i32)
+    (local.set $at (call $piece (local.get $index)))
+    (block $done (loop $bytes
+      (br_if $done (i32.eqz (i32.load8_u (i32.add (local.get $at) (local.get $length)))))
+      (local.set $length (i32.add (local.get $length) (i32.const 1)))
+      (br $bytes)))
+    (local.get $length))
+
+  ;; ---- Message text ----
+
+  (global $text (mut i32) (i32.const 0))
+  (global $textLength (mut i32) (i32.const 0))
+
+  (func $textBegin
+    (global.set $text (i32.const 0))
+    (global.set $textLength (i32.const 0)))
+
+  (func $append (param $bytes i32) (param $length i32)
+    (local $grown i32)
+    (local.set $grown (call $allocateTransient (i32.add (global.get $textLength) (local.get $length))))
+    (memory.copy (local.get $grown) (global.get $text) (global.get $textLength))
+    (memory.copy (i32.add (local.get $grown) (global.get $textLength)) (local.get $bytes) (local.get $length))
+    (global.set $text (local.get $grown))
+    (global.set $textLength (i32.add (global.get $textLength) (local.get $length))))
+
+  (func $appendPiece (param $index i32)
+    (call $append (call $piece (local.get $index)) (call $pieceLength (local.get $index))))
+
+  ;; ECMAScript Number::toString of $value.
+  (func $appendNumber (param $value f64)
+    (call $append (call $cssNumberText (local.get $value)) (global.get $cssNumberTextLength)))
+
+  ;; The value's JSON text, as JSON.stringify writes it ("undefined" where
+  ;; it gives none).
+  (func $appendJson (param $value i32)
+    (call $append (call $hostValueJson (local.get $value)) (call $hostValueJsonLength (local.get $value))))
+
+  ;; The value as a template literal writes it: a string's text, an
+  ;; object's "[object Object]", else its JSON text.
+  (func $appendString (param $value i32)
+    (if (i32.eq (call $hostValueTag (local.get $value)) (i32.const 3))
+      (then (call $append (call $hostValueText (local.get $value)) (call $hostValueTextLength (local.get $value))) (return)))
+    (if (i32.eq (call $hostValueTag (local.get $value)) (i32.const 5)) (then (call $appendPiece (i32.const 87)) (return)))
+    (call $appendJson (local.get $value)))
+
+  (func $fail (result i32)
+    (call $setError (i32.const 1) (global.get $text) (global.get $textLength) (i32.const 0) (i32.const 0))
+    (i32.const 0))
+
+  (func $textOutput (result i32)
+    (call $setStringOutput (global.get $text) (global.get $textLength))
+    (i32.const 1))
+
+  ;; The text of piece $index as output.
+  (func (export "jxl_text") (param $index i32) (result i32)
+    (call $beginOperation)
+    (call $setStringOutput (call $piece (local.get $index)) (call $pieceLength (local.get $index)))
+    (i32.const 1))
+
+  ;; ---- Values ----
+
+  (func $isString (param $value i32) (param $piece i32) (result i32)
+    (i32.and (i32.eq (call $hostValueTag (local.get $value)) (i32.const 3))
+      (call $stringsEqual (call $hostValueText (local.get $value)) (call $hostValueTextLength (local.get $value))
+        (call $piece (local.get $piece)) (call $pieceLength (local.get $piece)))))
+
+  (func $isNumber (param $value i32) (result i32)
+    (i32.eq (call $hostValueTag (local.get $value)) (i32.const 2)))
+
+  ;; Number.isInteger.
+  (func $isInteger (param $value i32) (result i32)
+    (local $number f64)
+    (if (i32.eqz (call $isNumber (local.get $value))) (then (return (i32.const 0))))
+    (local.set $number (call $hostValueNumber (local.get $value)))
+    (i32.and (f64.eq (f64.sub (local.get $number) (local.get $number)) (f64.const 0))
+      (f64.eq (f64.trunc (local.get $number)) (local.get $number))))
+
+  ;; Math.round: the nearest integer, a tie toward +Infinity.
+  (func $round (param $value f64) (result f64)
+    (local $floor f64)
+    (local.set $floor (f64.floor (local.get $value)))
+    (select (f64.add (local.get $floor) (f64.const 1)) (local.get $floor)
+      (f64.ge (f64.sub (local.get $value) (local.get $floor)) (f64.const 0.5))))
+
+  ;; ---- Decoding ----
+
+  ;; The color encoding of a decoded stream: its encoded (enum) profile when
+  ;; the stream has one with a D65 white point (1), primaries sRGB (1),
+  ;; Rec. 2020 (9) or Display P3 (11), and a transfer of BT.709 (1, the
+  ;; "rec2020" family), linear (8), sRGB (13), PQ (16), HLG (18) or a pure
+  ;; gamma curve (65535 with a positive gamma), else its ICC profile.
+  ;; Returns 1 with output u32 primaries piece, u32 transfer piece and the
+  ;; f64 curve parameter 1 / gamma (NaN for none); 0 with the error, named
+  ;; by operation piece $label, for a stream with neither.
+  (func (export "jxl_decoded_color") (param $label i32) (param $haveEncoded i32) (param $primaries i32)
+    (param $transfer i32) (param $whitePoint i32) (param $gamma f64) (param $hasIcc i32) (result i32)
+    (local $primariesPiece i32) (local $transferPiece i32) (local $parameter f64) (local $out i32)
+    (call $beginOperation)
+    (local.set $primariesPiece (i32.const -1))
+    (local.set $transferPiece (i32.const -1))
+    (local.set $parameter (f64.const nan))
+    (if (i32.and (local.get $haveEncoded) (i32.eq (local.get $whitePoint) (i32.const 1)))
+      (then
+        (if (i32.eq (local.get $primaries) (i32.const 1)) (then (local.set $primariesPiece (i32.const 0))))
+        (if (i32.eq (local.get $primaries) (i32.const 9)) (then (local.set $primariesPiece (i32.const 1))))
+        (if (i32.eq (local.get $primaries) (i32.const 11)) (then (local.set $primariesPiece (i32.const 2))))
+        (if (i32.ge_s (local.get $primariesPiece) (i32.const 0))
+          (then
+            (if (i32.and (i32.eq (local.get $transfer) (i32.const 65535)) (f64.gt (local.get $gamma) (f64.const 0)))
+              (then (local.set $transferPiece (i32.const 6))
+                (local.set $parameter (f64.div (f64.const 1) (local.get $gamma))))
+              (else
+                (if (i32.eq (local.get $transfer) (i32.const 1)) (then (local.set $transferPiece (i32.const 1))))
+                (if (i32.eq (local.get $transfer) (i32.const 8)) (then (local.set $transferPiece (i32.const 3))))
+                (if (i32.eq (local.get $transfer) (i32.const 13)) (then (local.set $transferPiece (i32.const 0))))
+                (if (i32.eq (local.get $transfer) (i32.const 16)) (then (local.set $transferPiece (i32.const 4))))
+                (if (i32.eq (local.get $transfer) (i32.const 18)) (then (local.set $transferPiece (i32.const 5))))))))))
+    (if (i32.lt_s (local.get $transferPiece) (i32.const 0))
+      (then
+        (if (i32.eqz (local.get $hasIcc))
+          (then
+            (call $textBegin)
+            (call $appendPiece (local.get $label))
+            (call $appendPiece (i32.const 13))
+            (return (call $fail))))
+        (local.set $primariesPiece (i32.const 0))
+        (local.set $transferPiece (i32.const 7))))
+    (local.set $out (call $allocateTransient (global.get $DECODED_COLOR_SIZE)))
+    (i32.store offset=$DECODED_COLOR_PRIMARIES (local.get $out) (local.get $primariesPiece))
+    (i32.store offset=$DECODED_COLOR_TRANSFER (local.get $out) (local.get $transferPiece))
+    (f64.store offset=$DECODED_COLOR_PARAMETER (local.get $out) (local.get $parameter))
+    (i32.store offset=$DECODED_COLOR_WHITE_POINT (local.get $out) (global.get $WHITE_POINT_D65_PIECE))
+    (i32.store offset=$DECODED_COLOR_PROFILE (local.get $out) (i32.eq (local.get $transferPiece) (i32.const 7)))
+    (f64.store offset=$DECODED_COLOR_LUMINANCE (local.get $out) (global.get $REFERENCE_WHITE_LUMINANCE))
+    (call $setStringOutput (local.get $out) (global.get $DECODED_COLOR_SIZE))
+    (i32.const 1))
+
+  ;; The name of JxlBlendMode $mode, as output: replace, add, blend, muladd,
+  ;; mul, else "unknown-" and the number.
+  (func (export "jxl_blend_mode") (param $mode i32) (result i32)
+    (call $beginOperation)
+    (call $textBegin)
+    (if (i32.lt_u (local.get $mode) (i32.const 5))
+      (then (call $appendPiece (i32.add (i32.const 33) (local.get $mode))))
+      (else (call $appendPiece (i32.const 38)) (call $appendNumber (f64.convert_i32_u (local.get $mode)))))
+    (call $textOutput))
+
+  ;; " failed (<status>): <reason>" after the operation's name.
+  (func $appendFailure (param $status i32) (param $reason i32)
+    (call $appendPiece (i32.const 17))
+    (call $appendNumber (f64.convert_i32_s (local.get $status)))
+    (call $appendPiece (i32.const 18))
+    (call $appendPiece (local.get $reason)))
+
+  (func $decodeReason (param $status i32) (result i32)
+    (if (i32.eq (local.get $status) (i32.const 1)) (then (return (i32.const 19))))
+    (if (i32.eq (local.get $status) (i32.const 2)) (then (return (i32.const 20))))
+    (if (i32.eq (local.get $status) (i32.const 5)) (then (return (i32.const 21))))
+    (i32.const 22))
+
+  ;; The outcome of codec call $call with status $status: 0 decodeJXL
+  ;; ($detail its frame count), 1 decodeJXLSequence, 2 decodeJXLBoxes,
+  ;; 3 encodeJXL, and the encode session's 4 opening, 5 adding a box
+  ;; ($detail its type index: Exif, "xml ", jumb, sdrr), 6 adding frame
+  ;; $detail and 7 finishing. Returns 0 to proceed, 1 when a sequence
+  ;; decode finds a still image, or -1 with the error.
+  (func (export "jxl_check") (param $call i32) (param $status i32) (param $detail i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (local.get $status)) (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $call) (i32.const 1)) (i32.eq (local.get $status) (i32.const 6)))
+      (then (return (i32.const 1))))
+    (call $textBegin)
+    (if (i32.le_u (local.get $call) (i32.const 2))
+      (then
+        (call $appendPiece (i32.add (i32.const 8) (local.get $call)))
+        (if (i32.and (i32.eqz (local.get $call)) (i32.eq (local.get $status) (i32.const 3)))
+          (then
+            (call $appendPiece (i32.const 14))
+            (call $appendNumber (f64.convert_i32_u (local.get $detail)))
+            (call $appendPiece (i32.const 15))
+            (drop (call $fail)) (return (i32.const -1))))
+        (if (i32.and (i32.le_u (local.get $call) (i32.const 1)) (i32.eq (local.get $status) (i32.const 4)))
+          (then (call $appendPiece (i32.const 16)) (drop (call $fail)) (return (i32.const -1))))
+        (call $appendFailure (local.get $status) (call $decodeReason (local.get $status)))
+        (drop (call $fail)) (return (i32.const -1))))
+    (if (i32.eq (local.get $call) (i32.const 3))
+      (then
+        (call $appendPiece (i32.const 11))
+        (call $appendFailure (local.get $status) (select (i32.const 23) (i32.const 24) (i32.eq (local.get $status) (i32.const 5))))
+        (drop (call $fail)) (return (i32.const -1))))
+    ;; "encodeJXLAnimation: <operation> failed (<status>): <reason>"
+    (call $appendPiece (i32.const 45))
+    (if (i32.eq (local.get $call) (i32.const 4)) (then (call $appendPiece (i32.const 28))))
+    (if (i32.eq (local.get $call) (i32.const 5))
+      (then (call $appendPiece (i32.const 29)) (call $appendPiece (i32.add (global.get $BOX_TYPE_PIECE) (local.get $detail))) (call $appendPiece (i32.const 30))))
+    (if (i32.eq (local.get $call) (i32.const 6))
+      (then (call $appendPiece (i32.const 31)) (call $appendNumber (f64.convert_i32_u (local.get $detail)))))
+    (if (i32.eq (local.get $call) (i32.const 7)) (then (call $appendPiece (i32.const 32))))
+    (call $appendPiece (i32.const 17))
+    (call $appendNumber (f64.convert_i32_s (local.get $status)))
+    (call $appendPiece (i32.const 18))
+    (if (i32.eq (local.get $status) (i32.const 5)) (then (call $appendPiece (i32.const 23))))
+    (if (i32.eq (local.get $status) (i32.const 6)) (then (call $appendPiece (i32.const 25))))
+    (if (i32.eq (local.get $status) (i32.const 7)) (then (call $appendPiece (i32.const 26))))
+    (if (i32.eqz (i32.or (i32.or (i32.eq (local.get $status) (i32.const 5)) (i32.eq (local.get $status) (i32.const 6)))
+        (i32.eq (local.get $status) (i32.const 7))))
+      (then
+        (if (i32.ge_s (local.get $status) (i32.const 100))
+          (then (call $appendPiece (i32.const 27)) (call $appendNumber (f64.convert_i32_s (i32.sub (local.get $status) (i32.const 100)))))
+          (else (call $appendPiece (i32.const 24))))))
+    (drop (call $fail))
+    (i32.const -1))
+
+  ;; ---- Encoding ----
+
+  ;; Settings: i32 color space (0 sRGB, 1 Display P3 with the sRGB curve,
+  ;; 2 Rec. 2020 PQ, 3 Rec. 2020 HLG), i32 exponent bits, f64 bits, i32
+  ;; sample action (0 none, 1 pack the float samples to integer bits,
+  ;; 2 round them to binary16), i32 codec sample kind (0 uint8, 1 uint16,
+  ;; 2 float32).
+  (global $SETTINGS_SIZE i32 (i32.const 24))
+  (global $SETTINGS_COLOR_SPACE i32 (i32.const 0))
+  (global $SETTINGS_EXPONENT_BITS i32 (i32.const 4))
+  (global $SETTINGS_BITS i32 (i32.const 8))
+  (global $SETTINGS_ACTION i32 (i32.const 16))
+  (global $SETTINGS_SAMPLE_KIND i32 (i32.const 20))
+  ;; The jxl_decoded_color output (DECODED_COLOR_*): the primaries,
+  ;; transfer and white point pieces, whether the encoding keeps the ICC
+  ;; profile (the icc transfer), the curve parameter and the reference
+  ;; white luminance.
+  (global $DECODED_COLOR_SIZE i32 (i32.const 32))
+  (global $DECODED_COLOR_PRIMARIES i32 (i32.const 0))
+  (global $DECODED_COLOR_TRANSFER i32 (i32.const 4))
+  (global $DECODED_COLOR_PARAMETER i32 (i32.const 8))
+  (global $DECODED_COLOR_WHITE_POINT i32 (i32.const 16))
+  (global $DECODED_COLOR_PROFILE i32 (i32.const 20))
+  (global $DECODED_COLOR_LUMINANCE i32 (i32.const 24))
+  (global $WHITE_POINT_D65_PIECE i32 (i32.const 88))
+  (global $REFERENCE_WHITE_LUMINANCE f64 (f64.const 203))
+  ;; The sample actions of a settings record.
+  (global $SETTINGS_ACTION_PACK i32 (i32.const 1))
+  (global $SETTINGS_ACTION_HALF i32 (i32.const 2))
+  ;; The codec calls of jxl_check and the operation name pieces of
+  ;; jxl_decoded_color.
+  (global $JXL_CALL_DECODE i32 (i32.const 0))
+  (global $JXL_CALL_DECODE_SEQUENCE i32 (i32.const 1))
+  (global $JXL_CALL_BOXES i32 (i32.const 2))
+  (global $JXL_CALL_ENCODE i32 (i32.const 3))
+  (global $JXL_CALL_SESSION_OPEN i32 (i32.const 4))
+  (global $JXL_CALL_SESSION_BOX i32 (i32.const 5))
+  (global $JXL_CALL_SESSION_FRAME i32 (i32.const 6))
+  (global $JXL_CALL_SESSION_FINISH i32 (i32.const 7))
+  (global $JXL_LABEL_DECODE i32 (i32.const 8))
+  (global $JXL_LABEL_DECODE_SEQUENCE i32 (i32.const 9))
+  ;; The words of one frame's metadata in a decoded sequence (the libjxl
+  ;; binding's jxl_anim_meta_ptr rows, jxl_anim_meta_words long): duration
+  ;; ticks, x and y (signed), width, height, blend mode, blend source and
+  ;; whether the frame is saved as a reference.
+  (global $FRAME_META_DURATION i32 (i32.const 0))
+  (global $FRAME_META_X i32 (i32.const 1))
+  (global $FRAME_META_Y i32 (i32.const 2))
+  (global $FRAME_META_WIDTH i32 (i32.const 3))
+  (global $FRAME_META_HEIGHT i32 (i32.const 4))
+  (global $FRAME_META_BLEND_MODE i32 (i32.const 5))
+  (global $FRAME_META_BLEND_SOURCE i32 (i32.const 6))
+  (global $FRAME_META_SAVE_AS_REFERENCE i32 (i32.const 7))
+  ;; The jxl_animation_request output (ANIMATION_*) after the settings, and
+  ;; its box rows (ANIMATION_BOX_*); the u32 frame ticks follow the boxes.
+  (global $ANIMATION_TICKS_PER_SECOND i32 (i32.const 24))
+  (global $ANIMATION_EXACT i32 (i32.const 32))
+  (global $ANIMATION_LOOPS i32 (i32.const 36))
+  (global $ANIMATION_WORST_ERROR i32 (i32.const 40))
+  (global $ANIMATION_BOX_COUNT i32 (i32.const 48))
+  (global $ANIMATION_FRAME_COUNT i32 (i32.const 52))
+  (global $ANIMATION_BOXES i32 (i32.const 56))
+  (global $ANIMATION_BOX_SIZE i32 (i32.const 8))
+  (global $ANIMATION_BOX_TYPE i32 (i32.const 0))
+  (global $ANIMATION_BOX_COMPRESSED i32 (i32.const 4))
+  ;; The text piece of the first metadata box type; box type index i is
+  ;; piece BOX_TYPE_PIECE + i.
+  (global $BOX_TYPE_PIECE i32 (i32.const 74))
+  (global $SAMPLE_UINT8 i32 (i32.const 0))
+  (global $SAMPLE_UINT16 i32 (i32.const 1))
+  (global $SAMPLE_FLOAT32 i32 (i32.const 2))
+
+  ;; Writes the settings of $primaries, $transfer and $bitDepth (host
+  ;; values) for samples of $sampleType (0 uint8, 1 uint16, 2 float32) at
+  ;; $out; returns 0 with the error, named by operation piece $label.
+  (func $encodeSettings (param $label i32) (param $primaries i32) (param $transfer i32) (param $bitDepth i32)
+    (param $sampleType i32) (param $out i32) (result i32)
+    (local $space i32) (local $bits f64) (local $exponent i32) (local $action i32) (local $kind i32)
+    (local.set $space (i32.const -1))
+    (if (call $isString (local.get $primaries) (i32.const 0))
+      (then (if (call $isString (local.get $transfer) (i32.const 0)) (then (local.set $space (i32.const 0))))))
+    (if (call $isString (local.get $primaries) (i32.const 2))
+      (then (if (call $isString (local.get $transfer) (i32.const 0)) (then (local.set $space (i32.const 1))))))
+    (if (call $isString (local.get $primaries) (i32.const 1))
+      (then
+        (if (call $isString (local.get $transfer) (i32.const 4)) (then (local.set $space (i32.const 2))))
+        (if (call $isString (local.get $transfer) (i32.const 5)) (then (local.set $space (i32.const 3))))))
+    (if (i32.lt_s (local.get $space) (i32.const 0))
+      (then
+        (call $textBegin)
+        (call $appendPiece (local.get $label))
+        (call $appendPiece (i32.const 39))
+        (call $appendString (local.get $primaries))
+        (call $appendPiece (i32.const 40))
+        (call $appendString (local.get $transfer))
+        (return (call $fail))))
+    (if (call $isString (local.get $bitDepth) (i32.const 41))
+      (then (local.set $bits (f64.const 16)) (local.set $exponent (i32.const 5)))
+      (else (if (call $isString (local.get $bitDepth) (i32.const 42))
+        (then (local.set $bits (f64.const 32)) (local.set $exponent (i32.const 8)))
+        (else
+          (if (i32.eqz (call $isNumber (local.get $bitDepth)))
+            (then
+              (call $textBegin)
+              (call $appendPiece (local.get $label))
+              (call $appendPiece (i32.const 43))
+              (call $appendJson (local.get $bitDepth))
+              (return (call $fail))))
+          (local.set $bits (call $hostValueNumber (local.get $bitDepth)))))))
+    (local.set $kind (local.get $sampleType))
+    (if (i32.eq (local.get $sampleType) (global.get $SAMPLE_FLOAT32))
+      (then
+        (if (i32.eqz (local.get $exponent))
+          (then (local.set $action (global.get $SETTINGS_ACTION_PACK))
+            (local.set $kind (select (global.get $SAMPLE_UINT8) (global.get $SAMPLE_UINT16) (f64.eq (local.get $bits) (f64.const 8))))))
+        (if (i32.eq (local.get $exponent) (i32.const 5)) (then (local.set $action (global.get $SETTINGS_ACTION_HALF))))))
+    (i32.store offset=$SETTINGS_COLOR_SPACE (local.get $out) (local.get $space))
+    (i32.store offset=$SETTINGS_EXPONENT_BITS (local.get $out) (local.get $exponent))
+    (f64.store offset=$SETTINGS_BITS (local.get $out) (local.get $bits))
+    (i32.store offset=$SETTINGS_ACTION (local.get $out) (local.get $action))
+    (i32.store offset=$SETTINGS_SAMPLE_KIND (local.get $out) (local.get $kind))
+    (i32.const 1))
+
+  ;; The settings of an encodeJXL request: host values primaries, transfer
+  ;; function and bit depth, for samples of $sampleType. Returns 1 with the
+  ;; settings as output, or 0 with the error.
+  (func (export "jxl_encode_settings") (param $values i32) (param $length i32) (param $sampleType i32) (result i32)
+    (local $primaries i32) (local $transfer i32) (local $out i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $length))
+    (local.set $primaries (local.get $values))
+    (local.set $transfer (call $hostValueNext (local.get $primaries)))
+    (local.set $out (call $allocateTransient (global.get $SETTINGS_SIZE)))
+    (if (i32.eqz (call $encodeSettings (i32.const 11) (local.get $primaries) (local.get $transfer)
+        (call $hostValueNext (local.get $transfer)) (local.get $sampleType) (local.get $out)))
+      (then (return (i32.const 0))))
+    (call $setStringOutput (local.get $out) (global.get $SETTINGS_SIZE))
+    (i32.const 1))
+
+  ;; ---- Animation timing ----
+
+  (global $MAX_TICKS_PER_SECOND f64 (f64.const 1073741824))
+  (global $MAX_DURATION_TICKS f64 (f64.const 4294967295))
+  (global $TIMEBASE_ERROR_LIMIT f64 (f64.const 0.5))
+
+  ;; A schedule: f64 ticks per second, i32 exact, i32 rejected, f64 worst
+  ;; boundary error in milliseconds, then u32 ticks per frame.
+  (global $schedule (mut i32) (i32.const 0))
+
+  ;; Whether $value lands on a tick: within a relative 1e-9 of an integer.
+  (func $integerTicks (param $value f64) (result i32)
+    (f64.le (f64.abs (f64.sub (local.get $value) (call $round (local.get $value))))
+      (f64.mul (f64.const 1e-9) (f64.max (f64.const 1) (f64.abs (local.get $value))))))
+
+  ;; Converts the millisecond durations (the $count number entries from
+  ;; $first) to integer ticks at $rate into a new schedule, rounding the
+  ;; cumulative presentation time. A frame of zero ticks, or of more than
+  ;; the 32-bit tick field holds, rejects the schedule with its message as
+  ;; the current text.
+  (func $scheduleTicks (param $first i32) (param $count i32) (param $rate f64) (result i32)
+    (local $schedule i32) (local $index i32) (local $entry i32) (local $duration f64) (local $cumulative f64)
+    (local $exact f64) (local $coded f64) (local $frameTicks f64) (local $error f64) (local $worst f64) (local $isExact i32)
+    (local.set $schedule (call $allocateTransient (i32.add (i32.const 24) (i32.shl (local.get $count) (i32.const 2)))))
+    (local.set $isExact (i32.const 1))
+    (local.set $entry (local.get $first))
+    (block $done (loop $frames
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $duration (call $hostValueNumber (local.get $entry)))
+      (local.set $cumulative (f64.add (local.get $cumulative) (local.get $duration)))
+      (local.set $exact (f64.div (f64.mul (local.get $cumulative) (local.get $rate)) (f64.const 1000)))
+      (local.set $frameTicks (f64.sub (call $round (local.get $exact)) (local.get $coded)))
+      (if (i32.eqz (call $integerTicks (local.get $exact))) (then (local.set $isExact (i32.const 0))))
+      (if (i32.or (f64.lt (local.get $frameTicks) (f64.const 1)) (f64.gt (local.get $frameTicks) (global.get $MAX_DURATION_TICKS)))
+        (then
+          (call $textBegin)
+          (call $appendPiece (i32.const 52))
+          (call $appendNumber (f64.convert_i32_u (local.get $index)))
+          (call $appendPiece (i32.const 53))
+          (call $appendJson (local.get $entry))
+          (call $appendPiece (select (i32.const 54) (i32.const 56) (f64.lt (local.get $frameTicks) (f64.const 1))))
+          (call $appendNumber (local.get $rate))
+          (call $appendPiece (i32.const 55))
+          (i32.store offset=12 (local.get $schedule) (i32.const 1))
+          (return (local.get $schedule))))
+      (local.set $coded (f64.add (local.get $coded) (local.get $frameTicks)))
+      (i32.store (i32.add (i32.add (local.get $schedule) (i32.const 24)) (i32.shl (local.get $index) (i32.const 2)))
+        (i32.trunc_f64_u (local.get $frameTicks)))
+      (local.set $error (f64.div (f64.mul (f64.abs (f64.sub (local.get $coded) (local.get $exact))) (f64.const 1000)) (local.get $rate)))
+      (if (f64.gt (local.get $error) (local.get $worst)) (then (local.set $worst (local.get $error))))
+      (local.set $entry (call $hostValueNext (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $frames)))
+    (f64.store (local.get $schedule) (local.get $rate))
+    (i32.store offset=8 (local.get $schedule) (local.get $isExact))
+    (i32.store offset=12 (local.get $schedule) (i32.const 0))
+    (f64.store offset=16 (local.get $schedule) (local.get $worst))
+    (local.get $schedule))
+
+  ;; "... drifts <worst> ms from the requested schedule, past the 0.5 ms limit"
+  (func $appendDrift (param $schedule i32)
+    (call $appendNumber (f64.load offset=16 (local.get $schedule)))
+    (call $appendPiece (i32.const 59)))
+
+  ;; The schedule of the durations (host value $durations) at $timebase:
+  ;; an explicit integer tick rate used as given, or "auto": the coarsest
+  ;; of 1000, 10000, 100000 and 1000000 ticks per second that carries
+  ;; every boundary exactly, else the one with the smallest boundary error.
+  ;; Either must stay within 0.5 ms of the requested schedule. Returns the
+  ;; schedule, or 0 with the error.
+  (func $animationTiming (param $durations i32) (param $timebase i32) (result i32)
+    (local $count i32) (local $entry i32) (local $index i32) (local $number f64) (local $schedule i32)
+    (local $best i32) (local $rate f64) (local $rejected i32)
+    (if (i32.or (i32.ne (call $hostValueTag (local.get $durations)) (i32.const 6))
+        (f64.eq (call $hostValueNumber (local.get $durations)) (f64.const 0)))
+      (then (call $textBegin) (call $appendPiece (i32.const 48)) (return (call $fail))))
+    (local.set $count (i32.trunc_f64_u (call $hostValueNumber (local.get $durations))))
+    (local.set $entry (call $hostValueFirstChild (local.get $durations)))
+    (block $checked (loop $entries
+      (br_if $checked (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $number (call $hostValueNumber (local.get $entry)))
+      (if (i32.eqz (i32.and (call $isNumber (local.get $entry))
+          (i32.and (f64.eq (f64.sub (local.get $number) (local.get $number)) (f64.const 0)) (f64.gt (local.get $number) (f64.const 0)))))
+        (then (call $textBegin) (call $appendPiece (i32.const 49)) (call $appendJson (local.get $entry)) (return (call $fail))))
+      (local.set $entry (call $hostValueNext (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.set $entry (call $hostValueFirstChild (local.get $durations)))
+    (if (i32.eqz (call $isString (local.get $timebase) (i32.const 50)))
+      (then
+        (local.set $number (call $hostValueNumber (local.get $timebase)))
+        (if (i32.eqz (i32.and (call $isInteger (local.get $timebase))
+            (i32.and (f64.ge (local.get $number) (f64.const 1)) (f64.le (local.get $number) (global.get $MAX_TICKS_PER_SECOND)))))
+          (then (call $textBegin) (call $appendPiece (i32.const 51)) (call $appendJson (local.get $timebase)) (return (call $fail))))
+        (local.set $schedule (call $scheduleTicks (local.get $entry) (local.get $count) (local.get $number)))
+        (if (i32.load offset=12 (local.get $schedule))
+          (then
+            (local.set $rejected (global.get $text))
+            (local.set $index (global.get $textLength))
+            (call $textBegin)
+            (call $appendPiece (i32.const 45))
+            (call $append (local.get $rejected) (local.get $index))
+            (return (call $fail))))
+        (if (f64.gt (f64.load offset=16 (local.get $schedule)) (global.get $TIMEBASE_ERROR_LIMIT))
+          (then
+            (call $textBegin)
+            (call $appendPiece (i32.const 57))
+            (call $appendJson (local.get $timebase))
+            (call $appendPiece (i32.const 58))
+            (call $appendDrift (local.get $schedule))
+            (return (call $fail))))
+        (return (local.get $schedule))))
+    (local.set $rate (f64.const 1000))
+    (block $searched (loop $candidates
+      (br_if $searched (f64.gt (local.get $rate) (f64.const 1000000)))
+      (local.set $schedule (call $scheduleTicks (local.get $entry) (local.get $count) (local.get $rate)))
+      (if (i32.load offset=12 (local.get $schedule))
+        (then
+          ;; The last rejection's message names it.
+          (local.set $rejected (global.get $text))
+          (local.set $index (global.get $textLength)))
+        (else
+          (if (i32.load offset=8 (local.get $schedule)) (then (return (local.get $schedule))))
+          (if (i32.or (i32.eqz (local.get $best))
+              (f64.lt (f64.load offset=16 (local.get $schedule)) (f64.load offset=16 (local.get $best))))
+            (then (local.set $best (local.get $schedule))))))
+      (local.set $rate (f64.mul (local.get $rate) (f64.const 10)))
+      (br $candidates)))
+    (if (i32.eqz (local.get $best))
+      (then
+        (call $textBegin)
+        (call $appendPiece (i32.const 60))
+        (call $append (local.get $rejected) (local.get $index))
+        (return (call $fail))))
+    (if (f64.gt (f64.load offset=16 (local.get $best)) (global.get $TIMEBASE_ERROR_LIMIT))
+      (then
+        (call $textBegin)
+        (call $appendPiece (i32.const 61))
+        (call $appendNumber (f64.load (local.get $best)))
+        (call $appendPiece (i32.const 62))
+        (call $appendDrift (local.get $best))
+        (return (call $fail))))
+    (local.get $best))
+
+  ;; ---- Animation request ----
+
+  (func $appendBoxOpening (param $index i32)
+    (call $textBegin)
+    (call $appendPiece (i32.const 66))
+    (call $appendNumber (f64.convert_i32_u (local.get $index))))
+
+  (func $appendFrameOpening (param $index i32)
+    (call $textBegin)
+    (call $appendPiece (i32.const 81))
+    (call $appendNumber (f64.convert_i32_u (local.get $index))))
+
+  ;; The field $piece of object entry $box, or 0.
+  (func $field (param $box i32) (param $piece i32) (result i32)
+    (local $count i32) (local $key i32) (local $index i32)
+    (local.set $count (i32.trunc_f64_u (call $hostValueNumber (local.get $box))))
+    (local.set $key (call $hostValueFirstChild (local.get $box)))
+    (block $done (loop $fields
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $isString (local.get $key) (local.get $piece)) (then (return (call $hostValueNext (local.get $key)))))
+      (local.set $key (call $hostValueNext (call $hostValueNext (local.get $key))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fields)))
+    (i32.const 0))
+
+  ;; Checks the metadata boxes (host value $boxes: each box object with its
+  ;; payload replaced by whether it is a non-empty Uint8Array) and writes
+  ;; per box i32 type index and i32 compressed at $out. Returns 1, or 0
+  ;; with the error.
+  (func $checkBoxes (param $boxes i32) (param $out i32) (result i32)
+    (local $count i32) (local $box i32) (local $index i32) (local $key i32) (local $fields i32) (local $field i32)
+    (local $type i32) (local $typeIndex i32) (local $value i32) (local $compressed i32)
+    (if (i32.ne (call $hostValueTag (local.get $boxes)) (i32.const 6))
+      (then (call $textBegin) (call $appendPiece (i32.const 65)) (return (call $fail))))
+    (local.set $count (i32.trunc_f64_u (call $hostValueNumber (local.get $boxes))))
+    (local.set $box (call $hostValueFirstChild (local.get $boxes)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.eqz (i32.or (i32.eq (call $hostValueTag (local.get $box)) (i32.const 5)) (i32.eq (call $hostValueTag (local.get $box)) (i32.const 6))))
+        (then (call $appendBoxOpening (local.get $index)) (call $appendPiece (i32.const 67)) (return (call $fail))))
+      ;; An array box's keys are its indices: "0" first.
+      (if (i32.eq (call $hostValueTag (local.get $box)) (i32.const 6))
+        (then
+          (call $appendBoxOpening (local.get $index))
+          (if (f64.ne (call $hostValueNumber (local.get $box)) (f64.const 0))
+            (then (call $appendPiece (i32.const 68)) (call $appendNumber (f64.const 0))
+              (call $appendPiece (i32.const 69)) (return (call $fail))))
+          (call $appendPiece (i32.const 70)) (call $appendPiece (i32.const 86)) (call $appendPiece (i32.const 71))
+          (return (call $fail))))
+      (local.set $fields (i32.trunc_f64_u (call $hostValueNumber (local.get $box))))
+      (local.set $key (call $hostValueFirstChild (local.get $box)))
+      (local.set $field (i32.const 0))
+      (block $keysDone (loop $keys
+        (br_if $keysDone (i32.ge_u (local.get $field) (local.get $fields)))
+        (if (i32.eqz (i32.or (call $isString (local.get $key) (i32.const 78))
+            (i32.or (call $isString (local.get $key) (i32.const 79)) (call $isString (local.get $key) (i32.const 80)))))
+          (then
+            (call $appendBoxOpening (local.get $index))
+            (call $appendPiece (i32.const 68))
+            (call $append (call $hostValueText (local.get $key)) (call $hostValueTextLength (local.get $key)))
+            (call $appendPiece (i32.const 69))
+            (return (call $fail))))
+        (local.set $key (call $hostValueNext (call $hostValueNext (local.get $key))))
+        (local.set $field (i32.add (local.get $field) (i32.const 1)))
+        (br $keys)))
+      (local.set $type (call $field (local.get $box) (i32.const 78)))
+      (local.set $typeIndex (i32.const -1))
+      (if (local.get $type)
+        (then
+          (if (call $isString (local.get $type) (global.get $BOX_TYPE_PIECE)) (then (local.set $typeIndex (i32.const 0))))
+          (if (call $isString (local.get $type) (i32.add (global.get $BOX_TYPE_PIECE) (i32.const 1))) (then (local.set $typeIndex (i32.const 1))))
+          (if (call $isString (local.get $type) (i32.add (global.get $BOX_TYPE_PIECE) (i32.const 2))) (then (local.set $typeIndex (i32.const 2))))
+          (if (call $isString (local.get $type) (i32.add (global.get $BOX_TYPE_PIECE) (i32.const 3))) (then (local.set $typeIndex (i32.const 3))))))
+      (if (i32.lt_s (local.get $typeIndex) (i32.const 0))
+        (then
+          (call $appendBoxOpening (local.get $index))
+          (call $appendPiece (i32.const 70))
+          (if (local.get $type) (then (call $appendJson (local.get $type))) (else (call $appendPiece (i32.const 86))))
+          (call $appendPiece (i32.const 71))
+          (return (call $fail))))
+      (local.set $value (call $field (local.get $box) (i32.const 79)))
+      (if (i32.eqz (i32.and (i32.ne (local.get $value) (i32.const 0))
+          (i32.and (i32.eq (call $hostValueTag (local.get $value)) (i32.const 4)) (f64.ne (call $hostValueNumber (local.get $value)) (f64.const 0)))))
+        (then (call $appendBoxOpening (local.get $index)) (call $appendPiece (i32.const 72)) (return (call $fail))))
+      ;; compressed ?? false must be a boolean.
+      (local.set $value (call $field (local.get $box) (i32.const 80)))
+      (local.set $compressed (i32.const 0))
+      (if (local.get $value)
+        (then
+          (if (i32.eq (call $hostValueTag (local.get $value)) (i32.const 4))
+            (then (local.set $compressed (f64.ne (call $hostValueNumber (local.get $value)) (f64.const 0))))
+            (else
+              (if (i32.gt_u (call $hostValueTag (local.get $value)) (i32.const 1))
+                (then (call $appendBoxOpening (local.get $index)) (call $appendPiece (i32.const 73)) (return (call $fail))))))))
+      (i32.store offset=$ANIMATION_BOX_TYPE (i32.add (local.get $out) (i32.mul (local.get $index) (global.get $ANIMATION_BOX_SIZE))) (local.get $typeIndex))
+      (i32.store offset=$ANIMATION_BOX_COMPRESSED (i32.add (local.get $out) (i32.mul (local.get $index) (global.get $ANIMATION_BOX_SIZE))) (local.get $compressed))
+      (local.set $box (call $hostValueNext (local.get $box)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (i32.const 1))
+
+  ;; Checks an encodeJXLAnimation request and selects its timing. Host
+  ;; values: the frames (null when not an array, else per frame [sample
+  ;; count, array type name]), frameDurations, frameDurations?.length,
+  ;; repetitionCount, timebase, the primaries, transfer function and bit
+  ;; depth, the metadata boxes (payloads replaced as $checkBoxes reads
+  ;; them), width and height. $sampleType is the sample type of the first
+  ;; frame. Returns 1 with the output: the settings, f64 ticks per second,
+  ;; i32 exact, i32 loop count (0 repeats without a limit), f64 worst
+  ;; boundary error in milliseconds, i32 box count, i32 frame count, per
+  ;; box i32 type index and i32 compressed, then u32 ticks per frame. 0
+  ;; with the error.
+  (func (export "jxl_animation_request") (param $values i32) (param $length i32) (param $sampleType i32) (result i32)
+    (local $frames i32) (local $durations i32) (local $durationCount i32) (local $repetition i32) (local $timebase i32)
+    (local $primaries i32) (local $transfer i32) (local $bitDepth i32) (local $boxes i32) (local $width i32) (local $height i32)
+    (local $frameCount i32) (local $boxCount i32) (local $settings i32) (local $schedule i32) (local $loops f64)
+    (local $boxRecords i32) (local $out i32) (local $size i32) (local $frame i32) (local $index i32) (local $expected f64)
+    (local $first i32) (local $samples i32) (local $name i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $length))
+    (local.set $frames (local.get $values))
+    (local.set $durations (call $hostValueNext (local.get $frames)))
+    (local.set $durationCount (call $hostValueNext (local.get $durations)))
+    (local.set $repetition (call $hostValueNext (local.get $durationCount)))
+    (local.set $timebase (call $hostValueNext (local.get $repetition)))
+    (local.set $primaries (call $hostValueNext (local.get $timebase)))
+    (local.set $transfer (call $hostValueNext (local.get $primaries)))
+    (local.set $bitDepth (call $hostValueNext (local.get $transfer)))
+    (local.set $boxes (call $hostValueNext (local.get $bitDepth)))
+    (local.set $width (call $hostValueNext (local.get $boxes)))
+    (local.set $height (call $hostValueNext (local.get $width)))
+    (if (i32.or (i32.ne (call $hostValueTag (local.get $frames)) (i32.const 6))
+        (f64.eq (call $hostValueNumber (local.get $frames)) (f64.const 0)))
+      (then (call $textBegin) (call $appendPiece (i32.const 44)) (return (call $fail))))
+    (local.set $frameCount (i32.trunc_f64_u (call $hostValueNumber (local.get $frames))))
+    (if (i32.eqz (i32.and (call $isNumber (local.get $durationCount))
+        (f64.eq (call $hostValueNumber (local.get $durationCount)) (f64.convert_i32_u (local.get $frameCount)))))
+      (then
+        (call $textBegin)
+        (call $appendPiece (i32.const 45))
+        (call $appendNumber (f64.convert_i32_u (local.get $frameCount)))
+        (call $appendPiece (i32.const 46))
+        (call $appendNumber (f64.convert_i32_u (local.get $frameCount)))
+        (call $appendPiece (i32.const 47))
+        (if (i32.le_u (call $hostValueTag (local.get $durationCount)) (i32.const 1))
+          (then (call $appendNumber (f64.const 0)))
+          (else (call $appendString (local.get $durationCount))))
+        (return (call $fail))))
+    (local.set $settings (call $allocateTransient (global.get $SETTINGS_SIZE)))
+    (if (i32.eqz (call $encodeSettings (i32.const 12) (local.get $primaries) (local.get $transfer) (local.get $bitDepth)
+        (local.get $sampleType) (local.get $settings)))
+      (then (return (i32.const 0))))
+    (local.set $schedule (call $animationTiming (local.get $durations) (local.get $timebase)))
+    (if (i32.eqz (local.get $schedule)) (then (return (i32.const 0))))
+    (if (call $isString (local.get $repetition) (i32.const 63))
+      (then (local.set $loops (f64.const 0)))
+      (else
+        (if (i32.eqz (i32.and (call $isInteger (local.get $repetition))
+            (i32.and (f64.ge (call $hostValueNumber (local.get $repetition)) (f64.const 1))
+              (f64.le (call $hostValueNumber (local.get $repetition)) (global.get $MAX_DURATION_TICKS)))))
+          (then (call $textBegin) (call $appendPiece (i32.const 64)) (call $appendJson (local.get $repetition)) (return (call $fail))))
+        (local.set $loops (call $hostValueNumber (local.get $repetition)))))
+    (if (i32.eq (call $hostValueTag (local.get $boxes)) (i32.const 6))
+      (then (local.set $boxCount (i32.trunc_f64_u (call $hostValueNumber (local.get $boxes))))))
+    (local.set $boxRecords (call $allocateTransient (i32.shl (i32.add (local.get $boxCount) (i32.const 1)) (i32.const 3))))
+    (if (i32.eqz (call $checkBoxes (local.get $boxes) (local.get $boxRecords))) (then (return (i32.const 0))))
+    ;; One sequence contract: every frame width * height * 4 samples of the
+    ;; first frame's array type.
+    (local.set $expected (f64.mul (f64.mul (call $hostValueNumber (local.get $width)) (call $hostValueNumber (local.get $height))) (f64.const 4)))
+    (if (i32.eqz (i32.and (call $isNumber (local.get $width)) (call $isNumber (local.get $height))))
+      (then (local.set $expected (f64.const nan))))
+    (local.set $first (call $hostValueFirstChild (local.get $frames)))
+    (local.set $frame (local.get $first))
+    (block $framesDone (loop $contract
+      (br_if $framesDone (i32.ge_u (local.get $index) (local.get $frameCount)))
+      (local.set $samples (call $hostValueFirstChild (local.get $frame)))
+      (local.set $name (call $hostValueNext (local.get $samples)))
+      (if (i32.eqz (i32.and (call $isNumber (local.get $samples)) (f64.eq (call $hostValueNumber (local.get $samples)) (local.get $expected))))
+        (then
+          (call $appendFrameOpening (local.get $index))
+          (call $appendPiece (i32.const 82))
+          (call $appendString (local.get $samples))
+          (call $appendPiece (i32.const 83))
+          (call $appendNumber (local.get $expected))
+          (return (call $fail))))
+      (if (i32.eqz (call $stringsEqual (call $hostValueText (local.get $name)) (call $hostValueTextLength (local.get $name))
+          (call $hostValueText (call $hostValueNext (call $hostValueFirstChild (local.get $first))))
+          (call $hostValueTextLength (call $hostValueNext (call $hostValueFirstChild (local.get $first))))))
+        (then
+          (call $appendFrameOpening (local.get $index))
+          (call $appendPiece (i32.const 84))
+          (call $appendString (local.get $name))
+          (call $appendPiece (i32.const 85))
+          (call $appendString (call $hostValueNext (call $hostValueFirstChild (local.get $first))))
+          (return (call $fail))))
+      (local.set $frame (call $hostValueNext (local.get $frame)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $contract)))
+    (local.set $size (i32.add (i32.add (global.get $ANIMATION_BOXES) (i32.mul (local.get $boxCount) (global.get $ANIMATION_BOX_SIZE))) (i32.shl (local.get $frameCount) (i32.const 2))))
+    (local.set $out (call $allocateTransient (local.get $size)))
+    (memory.copy (local.get $out) (local.get $settings) (global.get $SETTINGS_SIZE))
+    (f64.store offset=$ANIMATION_TICKS_PER_SECOND (local.get $out) (f64.load (local.get $schedule)))
+    (i32.store offset=$ANIMATION_EXACT (local.get $out) (i32.load offset=8 (local.get $schedule)))
+    (i32.store offset=$ANIMATION_LOOPS (local.get $out) (i32.trunc_sat_f64_u (local.get $loops)))
+    (f64.store offset=$ANIMATION_WORST_ERROR (local.get $out) (f64.load offset=16 (local.get $schedule)))
+    (i32.store offset=$ANIMATION_BOX_COUNT (local.get $out) (local.get $boxCount))
+    (i32.store offset=$ANIMATION_FRAME_COUNT (local.get $out) (local.get $frameCount))
+    (memory.copy (i32.add (local.get $out) (global.get $ANIMATION_BOXES)) (local.get $boxRecords) (i32.mul (local.get $boxCount) (global.get $ANIMATION_BOX_SIZE)))
+    (memory.copy (i32.add (i32.add (local.get $out) (global.get $ANIMATION_BOXES)) (i32.mul (local.get $boxCount) (global.get $ANIMATION_BOX_SIZE)))
+      (i32.add (local.get $schedule) (i32.const 24)) (i32.shl (local.get $frameCount) (i32.const 2)))
+    (call $setStringOutput (local.get $out) (local.get $size))
+    (i32.const 1))
+
+  ;; ---- Decoded sequences ----
+
+  ;; The times of a decoded sequence's frames (host value: the duration
+  ;; ticks of each frame) at $numerator / $denominator ticks per second, as
+  ;; output f64 values: per frame its duration and its presentation time in
+  ;; milliseconds (ticks * 1000 * denominator / numerator; the presentation
+  ;; time sums the ticks before the frame), then the sum of the frame
+  ;; durations in milliseconds.
+  (func (export "jxl_sequence_times") (param $values i32) (param $length i32)
+    (param $numerator f64) (param $denominator f64) (result i32)
+    (local $count i32) (local $entry i32) (local $index i32) (local $out i32)
+    (local $ticks f64) (local $presentation f64) (local $duration f64) (local $total f64)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $length))
+    (local.set $count (i32.trunc_f64_u (call $hostValueNumber (local.get $values))))
+    (local.set $entry (call $hostValueFirstChild (local.get $values)))
+    (local.set $out (call $allocateTransient (i32.add (i32.shl (local.get $count) (i32.const 4)) (i32.const 8))))
+    (block $done (loop $frames
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $ticks (call $hostValueNumber (local.get $entry)))
+      (local.set $duration (call $ticksToMilliseconds (local.get $ticks) (local.get $numerator) (local.get $denominator)))
+      (f64.store (i32.add (local.get $out) (i32.shl (local.get $index) (i32.const 4))) (local.get $duration))
+      (f64.store offset=8 (i32.add (local.get $out) (i32.shl (local.get $index) (i32.const 4)))
+        (call $ticksToMilliseconds (local.get $presentation) (local.get $numerator) (local.get $denominator)))
+      (local.set $presentation (f64.add (local.get $presentation) (local.get $ticks)))
+      (local.set $total (f64.add (local.get $total) (local.get $duration)))
+      (local.set $entry (call $hostValueNext (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $frames)))
+    (f64.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 4))) (local.get $total))
+    (call $setStringOutput (local.get $out) (i32.add (i32.shl (local.get $count) (i32.const 4)) (i32.const 8)))
+    (i32.const 1))
+  (func $ticksToMilliseconds (param $ticks f64) (param $numerator f64) (param $denominator f64) (result f64)
+    (f64.div (f64.mul (f64.mul (local.get $ticks) (f64.const 1000)) (local.get $denominator)) (local.get $numerator)))
+
+  ;; Whether a decoded loop count repeats without a limit: the codestream
+  ;; writes 0 for that.
+  (func (export "jxl_repetition_infinite") (param $loops i32) (result i32)
+    (i32.eqz (local.get $loops)))
+
+  ;; The codec's distance argument: the Butteraugli distance in thousandths,
+  ;; rounded as Math.round rounds.
+  (func (export "jxl_distance_code") (param $distance f64) (result i32)
+    (i32.trunc_sat_f64_s (call $round (f64.mul (local.get $distance) (f64.const 1000)))))

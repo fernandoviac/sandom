@@ -1,0 +1,2620 @@
+  ;; Artifact comparison (binding: src/dom/artifact-comparison.js). The
+  ;; binding passes a host value list (compositeJson false) with the
+  ;; baseline and the current artifact. `compare` validates both against the
+  ;; exact producer shape and gives the result JSON {result, changes}.
+  ;;
+  ;; Field classification of the producers:
+  ;; - snapshot capture metadata: instance, revision, html;
+  ;; - snapshot identity: rootIdentifier, identifier, sceneIndex,
+  ;;   parentIdentifier, childIdentifiers;
+  ;; - metrics capture metadata: sizingSource, worldKey;
+  ;; - metrics identity: nodeIdentifiers, includedNodeIdentifiers,
+  ;;   nodeIdentifier, childIdentifiers, nodeIndex, operationIndex,
+  ;;   commandIndex, identifier, startCommandIndex, endCommandIndex,
+  ;;   startOperationIndex, endOperationIndex;
+  ;; - content: every other field the exact-shape checks admit.
+  ;; A producer field addition therefore fails validation until this module
+  ;; classifies and compares it deliberately. Layout facts are
+  ;; density-invariant: the artifact viewport is in CSS pixels only.
+  ;;
+  ;; A failed check sets the error message and kind (1 TypeError,
+  ;; 2 RangeError) and traps; the binding throws the error.
+  ;;
+  ;; Static memory: 0x0100 decimal digits, 0x0180 the null entry, 0x01a0
+  ;; list heads (removed subtrees, added subtrees, node pairs, changes),
+  ;; 0x0200 the state of each side, 0x0300 the literal table (address and
+  ;; length), 0x0a00 the path text of the value under check, 0x1000 the
+  ;; literals.
+  ;;
+  ;; Side state (0x80 bytes per side): 0 artifact, 4 node array, 8 node
+  ;; count, 12 node records, 16 node map, 20 operation array, 24 operation
+  ;; count, 28 operation records, 32 group array, 36 group count, 40 group
+  ;; entries, 44 group map, 48 text chunk array, 56 label length, 60 subtree
+  ;; stack.
+  ;; Node record (32 bytes): 0 entry, 4 identifier entry, 8 visit state
+  ;; (1 visiting, 2 visited), 12 parent record index + 1, 16 path entry,
+  ;; 20 token type (1 shared, 2 baseline only, 3 current only), 24 token
+  ;; number, 28 child identifier array.
+  ;; Operation record (16 bytes): 0 entry, 4 node record index, 8 token
+  ;; type, 12 token number.
+
+  (data (i32.const 0x0180) "\01\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\04\00\00\00null")
+  (global $NULL i32 (i32.const 0x0180))
+  (global $REMOVED_LIST i32 (i32.const 0x01a0))
+  (global $ADDED_LIST i32 (i32.const 0x01a8))
+  (global $PAIR_LIST i32 (i32.const 0x01b0))
+  (global $CHANGE_LIST i32 (i32.const 0x01b8))
+  (global $PATH_TEXT i32 (i32.const 0x0a00))
+  (global $PATH_CAPACITY i32 (i32.const 0x0600))
+
+  (global $literalsReady (mut i32) (i32.const 0))
+  (global $decimalStart (mut i32) (i32.const 0))
+  (global $messageStart (mut i32) (i32.const 0))
+  (global $messageLength (mut i32) (i32.const 0))
+  (global $pathLength (mut i32) (i32.const 0))
+  (global $nextToken (mut i32) (i32.const 0))
+  ;; For each paint group of a side, its token: its position in the group
+  ;; alignment (comparePaint).
+  (global $groupTokensBaseline (mut i32) (i32.const 0))
+  (global $groupTokensCurrent (mut i32) (i32.const 0))
+  (global $alignmentCount (mut i32) (i32.const 0))
+  (global $childCount (mut i32) (i32.const 0))
+
+  ;; Literal ordinals (the order of the literal data below).
+  (global $L_mustObject i32 (i32.const 0))
+  (global $L_isRequired i32 (i32.const 1))
+  (global $L_notSupported i32 (i32.const 2))
+  (global $L_mustString i32 (i32.const 3))
+  (global $L_mustStringOrNull i32 (i32.const 4))
+  (global $L_mustBoolean i32 (i32.const 5))
+  (global $L_mustFinite i32 (i32.const 6))
+  (global $L_mustPositiveFinite i32 (i32.const 7))
+  (global $L_mustNonnegative i32 (i32.const 8))
+  (global $L_mustArray i32 (i32.const 9))
+  (global $L_repeatedValue i32 (i32.const 10))
+  (global $L_period i32 (i32.const 11))
+  (global $L_exactly i32 (i32.const 12))
+  (global $L_numbers i32 (i32.const 13))
+  (global $L_cycle i32 (i32.const 14))
+  (global $L_node i32 (i32.const 15))
+  (global $L_missingChild i32 (i32.const 16))
+  (global $L_repeatedChild i32 (i32.const 17))
+  (global $L_missingRoot i32 (i32.const 18))
+  (global $L_unreachable i32 (i32.const 19))
+  (global $L_kindMustSnapshot i32 (i32.const 20))
+  (global $L_kindMustMetrics i32 (i32.const 21))
+  (global $L_versionMust i32 (i32.const 22))
+  (global $L_nodesRoot i32 (i32.const 23))
+  (global $L_repeatedIdentifier i32 (i32.const 24))
+  (global $L_repeatedScene i32 (i32.const 25))
+  (global $L_generatedInconsistent i32 (i32.const 26))
+  (global $L_kindPeriod i32 (i32.const 27))
+  (global $L_kindUnsupported i32 (i32.const 28))
+  (global $L_rootUnresolved i32 (i32.const 29))
+  (global $L_rootParent i32 (i32.const 30))
+  (global $L_inconsistentParent i32 (i32.const 31))
+  (global $L_glyphCountMismatch i32 (i32.const 32))
+  (global $L_glyphsLength i32 (i32.const 33))
+  (global $L_sourceEndPrecedes i32 (i32.const 34))
+  (global $L_sourceStartPeriod i32 (i32.const 35))
+  (global $L_atLeastOneRoot i32 (i32.const 36))
+  (global $L_includedEvery i32 (i32.const 37))
+  (global $L_includedUnknown i32 (i32.const 38))
+  (global $L_nodeUnresolved i32 (i32.const 39))
+  (global $L_kindMustPaint i32 (i32.const 40))
+  (global $L_operationRepeated i32 (i32.const 41))
+  (global $L_paintKind i32 (i32.const 42))
+  (global $L_endOperation i32 (i32.const 43))
+  (global $L_identityInconsistent i32 (i32.const 44))
+  (global $L_stackingInconsistent i32 (i32.const 45))
+  (global $L_groupRepeated i32 (i32.const 46))
+  (global $L_unknownGroup i32 (i32.const 47))
+  (global $F_paintNode i32 (i32.const 48))
+  (global $L_chunksInconsistent i32 (i32.const 49))
+  (global $L_viewportDiffers i32 (i32.const 51))
+  (global $L_differsBaseline i32 (i32.const 52))
+  (global $L_commaCurrent i32 (i32.const 53))
+  (global $L_baseline i32 (i32.const 54))
+  (global $L_current i32 (i32.const 55))
+  (global $L_snapshotKind i32 (i32.const 56))
+  (global $L_metricsKind i32 (i32.const 57))
+  (global $F_snapshot i32 (i32.const 58))
+  (global $F_snapshotNode i32 (i32.const 59))
+  (global $F_element i32 (i32.const 60))
+  (global $F_attribute i32 (i32.const 61))
+  (global $F_textSource i32 (i32.const 62))
+  (global $F_generatedSource i32 (i32.const 63))
+  (global $F_textChunk i32 (i32.const 64))
+  (global $F_point i32 (i32.const 65))
+  (global $F_rectangle i32 (i32.const 66))
+  (global $F_paintCommon i32 (i32.const 67))
+  (global $F_paintText i32 (i32.const 68))
+  (global $F_clipEntry i32 (i32.const 69))
+  (global $F_glyph i32 (i32.const 70))
+  (global $F_metrics i32 (i32.const 71))
+  (global $F_size i32 (i32.const 72))
+  (global $F_metricsNode i32 (i32.const 73))
+  (global $F_paint i32 (i32.const 74))
+  (global $F_group i32 (i32.const 75))
+  (global $F_opacityGroup i32 (i32.const 76))
+  (global $F_blendGroup i32 (i32.const 77))
+  (global $F_paintKinds i32 (i32.const 78))
+  (global $F_chunkContent i32 (i32.const 79))
+  (global $F_groupContent i32 (i32.const 80))
+  (global $F_operationContent i32 (i32.const 81))
+  (global $F_operationTextContent i32 (i32.const 82))
+  (global $N_kind i32 (i32.const 83))
+  (global $N_version i32 (i32.const 84))
+  (global $N_instance i32 (i32.const 85))
+  (global $N_revision i32 (i32.const 86))
+  (global $N_rootIdentifier i32 (i32.const 87))
+  (global $N_html i32 (i32.const 88))
+  (global $N_nodes i32 (i32.const 89))
+  (global $N_identifier i32 (i32.const 90))
+  (global $N_sceneIndex i32 (i32.const 91))
+  (global $N_parentIdentifier i32 (i32.const 92))
+  (global $N_childIdentifiers i32 (i32.const 93))
+  (global $N_source i32 (i32.const 94))
+  (global $N_element i32 (i32.const 95))
+  (global $N_localName i32 (i32.const 96))
+  (global $N_namespace i32 (i32.const 97))
+  (global $N_attributes i32 (i32.const 98))
+  (global $N_name i32 (i32.const 99))
+  (global $N_value i32 (i32.const 100))
+  (global $N_prefix i32 (i32.const 101))
+  (global $N_text i32 (i32.const 102))
+  (global $N_viewport i32 (i32.const 103))
+  (global $N_generated i32 (i32.const 104))
+  (global $N_display i32 (i32.const 105))
+  (global $N_nodeIdentifier i32 (i32.const 106))
+  (global $N_operationIndex i32 (i32.const 107))
+  (global $N_fontSize i32 (i32.const 108))
+  (global $N_lineHeight i32 (i32.const 109))
+  (global $N_ascent i32 (i32.const 110))
+  (global $N_descent i32 (i32.const 111))
+  (global $N_glyphAdvances i32 (i32.const 112))
+  (global $N_x i32 (i32.const 113))
+  (global $N_y i32 (i32.const 114))
+  (global $N_width i32 (i32.const 115))
+  (global $N_height i32 (i32.const 116))
+  (global $N_commandIndex i32 (i32.const 117))
+  (global $N_nodeIndex i32 (i32.const 118))
+  (global $N_logicalRectangle i32 (i32.const 119))
+  (global $N_affine i32 (i32.const 120))
+  (global $N_clipEntries i32 (i32.const 121))
+  (global $N_flags i32 (i32.const 122))
+  (global $N_radii i32 (i32.const 123))
+  (global $N_pathMask i32 (i32.const 124))
+  (global $N_opacity i32 (i32.const 125))
+  (global $N_blendMode i32 (i32.const 126))
+  (global $N_compositingGroupIdentifiers i32 (i32.const 127))
+  (global $N_stackingContextIdentifiers i32 (i32.const 128))
+  (global $N_glyphs i32 (i32.const 129))
+  (global $N_glyphCount i32 (i32.const 130))
+  (global $N_sourceStart i32 (i32.const 131))
+  (global $N_sourceEnd i32 (i32.const 132))
+  (global $N_rtl i32 (i32.const 133))
+  (global $N_sizingSource i32 (i32.const 134))
+  (global $N_worldKey i32 (i32.const 135))
+  (global $N_nodeIdentifiers i32 (i32.const 136))
+  (global $N_includedNodeIdentifiers i32 (i32.const 137))
+  (global $N_textChunks i32 (i32.const 139))
+  (global $N_paintOperations i32 (i32.const 140))
+  (global $N_compositingGroups i32 (i32.const 141))
+  (global $N_rectangle i32 (i32.const 143))
+  (global $N_startCommandIndex i32 (i32.const 144))
+  (global $N_endCommandIndex i32 (i32.const 145))
+  (global $N_startOperationIndex i32 (i32.const 146))
+  (global $N_endOperationIndex i32 (i32.const 147))
+  (global $N_stackingContext i32 (i32.const 148))
+  (global $N_blendLayer i32 (i32.const 149))
+  (global $N_backdropFilter i32 (i32.const 150))
+  (global $N_maskLayer i32 (i32.const 151))
+  (global $N_background i32 (i32.const 152))
+  (global $N_textShadow i32 (i32.const 153))
+  (global $N_node i32 (i32.const 154))
+  (global $N_operations i32 (i32.const 155))
+  (global $N_groupToken i32 (i32.const 156))
+  (global $N_operationToken i32 (i32.const 157))
+  (global $N_baselineOperationToken i32 (i32.const 158))
+  (global $N_currentOperationToken i32 (i32.const 159))
+  (global $N_added i32 (i32.const 160))
+  (global $N_removed i32 (i32.const 161))
+  (global $N_changed i32 (i32.const 162))
+  (global $J_match i32 (i32.const 163))
+  (global $J_changedOpen i32 (i32.const 164))
+  (global $J_changeOpen i32 (i32.const 165))
+  (global $J_nodePath i32 (i32.const 166))
+  (global $J_baselineNodePath i32 (i32.const 167))
+  (global $J_currentNodePath i32 (i32.const 168))
+  (global $J_fieldPath i32 (i32.const 169))
+  (global $J_baseline i32 (i32.const 170))
+  (global $J_current i32 (i32.const 171))
+  (global $J_baselineIdentifier i32 (i32.const 172))
+  (global $J_currentIdentifier i32 (i32.const 173))
+  (global $J_null i32 (i32.const 174))
+  (global $J_close i32 (i32.const 175))
+  (global $J_negativeZero i32 (i32.const 176))
+
+  ;; The literals, each ended by a zero byte; 0xff ends the list.
+  (data (i32.const 0x1000)
+    " must be an object.\00"
+    " is required.\00"
+    " is not a supported field.\00"
+    " must be a string.\00"
+    " must be a string or null.\00"
+    " must be a boolean.\00"
+    " must be a finite number.\00"
+    " must be a positive finite number.\00"
+    " must be a nonnegative integer.\00"
+    " must be an array.\00"
+    " contains the repeated value \00"
+    ".\00"
+    " must contain exactly \00"
+    " numbers.\00"
+    " contains a cycle at \00"
+    " node \00"
+    " contains the missing child \00"
+    " contains the repeated child \00"
+    " contains the missing root \00"
+    " contains the unreachable node \00"
+    ".kind must be \"document-html-snapshot\".\00"
+    ".kind must be \"document-layer-metrics\".\00"
+    ".version must be \00"
+    ".nodes must contain the root node.\00"
+    ".nodes contains the repeated identifier \00"
+    ".nodes contains the repeated sceneIndex \00"
+    ".generated is inconsistent with \00"
+    ".kind.\00"
+    ".kind is unsupported: \00"
+    ".rootIdentifier does not resolve to a node.\00"
+    " root node must have a null parentIdentifier.\00"
+    " has an inconsistent parentIdentifier.\00"
+    ".glyphCount does not match \00"
+    ".glyphs.length.\00"
+    ".sourceEnd must not precede \00"
+    ".sourceStart.\00"
+    ".nodeIdentifiers must contain at least one root.\00"
+    ".includedNodeIdentifiers must identify every node exactly once.\00"
+    ".includedNodeIdentifiers contains an unknown node.\00"
+    ".nodeIdentifier does not resolve to a node.\00"
+    ".kind must be \"paint\".\00"
+    ".paintOperations contains a repeated operationIndex.\00"
+    "paint\00"
+    ".endOperationIndex must be an integer of at least -1.\00"
+    " has inconsistent node identity fields.\00"
+    ".stackingContext is inconsistent with \00"
+    ".compositingGroups contains a repeated identifier.\00"
+    " contains an unknown group.\00"
+    "nodeIdentifier childIdentifiers\00"
+    " has inconsistent textChunks.\00"
+    "\00"
+    "Artifact viewport \00"
+    " differs: baseline \00"
+    ", current \00"
+    "baseline\00"
+    "current\00"
+    "document-html-snapshot\00"
+    "document-layer-metrics\00"
+    "kind version instance revision rootIdentifier html nodes\00"
+    "identifier sceneIndex parentIdentifier childIdentifiers source\00"
+    "kind localName namespace attributes\00"
+    "name value namespace prefix\00"
+    "kind text\00"
+    "kind generated display\00"
+    "nodeIdentifier text fontSize lineHeight ascent descent baseline glyphAdvances\00"
+    "x y\00"
+    "x y width height\00"
+    "operationIndex commandIndex kind nodeIndex logicalRectangle affine clipEntries opacity blendMode compositingGroupIdentifiers stackingContextIdentifiers nodeIdentifier\00"
+    "text fontSize lineHeight ascent descent baseline glyphCount glyphAdvances glyphs\00"
+    "flags x y width height radii affine pathMask\00"
+    "x width sourceStart sourceEnd rtl\00"
+    "kind version sizingSource worldKey viewport nodeIdentifiers includedNodeIdentifiers nodes textChunks\00"
+    "width height\00"
+    "nodeIdentifier childIdentifiers rectangle textChunks\00"
+    "kind version viewport nodeIdentifiers nodes paintOperations compositingGroups\00"
+    "identifier kind nodeIndex startCommandIndex endCommandIndex startOperationIndex endOperationIndex stackingContext nodeIdentifier\00"
+    "opacity blendMode\00"
+    "blendMode\00"
+    "rectangle text text-shadow image svg-path box-shadow\00"
+    "text fontSize lineHeight ascent descent baseline glyphAdvances\00"
+    "kind stackingContext\00"
+    "kind logicalRectangle affine clipEntries opacity blendMode compositingGroupIdentifiers stackingContextIdentifiers\00"
+    "text fontSize lineHeight ascent descent baseline glyphAdvances glyphs\00"
+    "kind\00"
+    "version\00"
+    "instance\00"
+    "revision\00"
+    "rootIdentifier\00"
+    "html\00"
+    "nodes\00"
+    "identifier\00"
+    "sceneIndex\00"
+    "parentIdentifier\00"
+    "childIdentifiers\00"
+    "source\00"
+    "element\00"
+    "localName\00"
+    "namespace\00"
+    "attributes\00"
+    "name\00"
+    "value\00"
+    "prefix\00"
+    "text\00"
+    "viewport\00"
+    "generated\00"
+    "display\00"
+    "nodeIdentifier\00"
+    "operationIndex\00"
+    "fontSize\00"
+    "lineHeight\00"
+    "ascent\00"
+    "descent\00"
+    "glyphAdvances\00"
+    "x\00"
+    "y\00"
+    "width\00"
+    "height\00"
+    "commandIndex\00"
+    "nodeIndex\00"
+    "logicalRectangle\00"
+    "affine\00"
+    "clipEntries\00"
+    "flags\00"
+    "radii\00"
+    "pathMask\00"
+    "opacity\00"
+    "blendMode\00"
+    "compositingGroupIdentifiers\00"
+    "stackingContextIdentifiers\00"
+    "glyphs\00"
+    "glyphCount\00"
+    "sourceStart\00"
+    "sourceEnd\00"
+    "rtl\00"
+    "sizingSource\00"
+    "worldKey\00"
+    "nodeIdentifiers\00"
+    "includedNodeIdentifiers\00"
+    "\00"
+    "textChunks\00"
+    "paintOperations\00"
+    "compositingGroups\00"
+    "\00"
+    "rectangle\00"
+    "startCommandIndex\00"
+    "endCommandIndex\00"
+    "startOperationIndex\00"
+    "endOperationIndex\00"
+    "stackingContext\00"
+    "blend-layer\00"
+    "backdrop-filter\00"
+    "mask-layer\00"
+    "background\00"
+    "text-shadow\00"
+    "node\00"
+    "operations\00"
+    "group-\00"
+    "operation-\00"
+    "baseline-operation-\00"
+    "current-operation-\00"
+    "added\00"
+    "removed\00"
+    "changed\00"
+    "{\"result\":\"match\",\"changes\":[]}\00"
+    "{\"result\":\"changed\",\"changes\":[\00"
+    "{\"change\":\"\00"
+    "\",\"nodePath\":\00"
+    ",\"baselineNodePath\":\00"
+    ",\"currentNodePath\":\00"
+    ",\"fieldPath\":\00"
+    ",\"baseline\":\00"
+    ",\"current\":\00"
+    ",\"baselineIdentifier\":\00"
+    ",\"currentIdentifier\":\00"
+    "null\00"
+    "]}\00"
+    "-0\00"
+    "\ff")
+
+  ;; ---- Literals
+
+  (func $literalsInitialize
+    (local $at i32) (local $start i32) (local $index i32) (local $slot i32)
+    (if (global.get $literalsReady) (then (return)))
+    (local.set $at (i32.const 0x1000))
+    (block $done (loop $literals
+      (br_if $done (i32.eq (i32.load8_u (local.get $at)) (i32.const 255)))
+      (local.set $start (local.get $at))
+      (block $end (loop $bytes
+        (br_if $end (i32.eqz (i32.load8_u (local.get $at))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $bytes)))
+      (local.set $slot (i32.add (i32.const 0x0300) (i32.shl (local.get $index) (i32.const 3))))
+      (i32.store (local.get $slot) (local.get $start))
+      (i32.store offset=4 (local.get $slot) (i32.sub (local.get $at) (local.get $start)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $literals)))
+    ;; The table ends where the path text begins; the literals end before the input.
+    (if (i32.or (i32.ne (local.get $index) (i32.const 177)) (i32.gt_u (local.get $at) (global.get $INPUT)))
+      (then (unreachable)))
+    (global.set $literalsReady (i32.const 1)))
+
+  (func $L (param $literal i32) (result i32)
+    (i32.load (i32.add (i32.const 0x0300) (i32.shl (local.get $literal) (i32.const 3)))))
+  (func $LL (param $literal i32) (result i32)
+    (i32.load offset=4 (i32.add (i32.const 0x0300) (i32.shl (local.get $literal) (i32.const 3)))))
+
+  ;; The end of the space-separated name at $at.
+  (func $nameEnd (param $at i32) (param $end i32) (result i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (br_if $done (i32.eq (i32.load8_u (local.get $at)) (i32.const 32)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $bytes)))
+    (local.get $at))
+
+  ;; Whether the name list $list (-1: none) holds the name at $pointer.
+  (func $listHas (param $list i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $at i32) (local $end i32) (local $nameEnd i32)
+    (if (i32.lt_s (local.get $list) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $at (call $L (local.get $list)))
+    (local.set $end (i32.add (local.get $at) (call $LL (local.get $list))))
+    (block $done (loop $names
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $nameEnd (call $nameEnd (local.get $at) (local.get $end)))
+      (if (call $stringsEqual (local.get $at) (i32.sub (local.get $nameEnd) (local.get $at)) (local.get $pointer) (local.get $length))
+        (then (return (i32.const 1))))
+      (local.set $at (i32.add (local.get $nameEnd) (i32.const 1)))
+      (br $names)))
+    (i32.const 0))
+
+  ;; ---- Values
+
+  (func $tagOf (param $entry i32) (result i32)
+    (if (result i32) (local.get $entry)
+      (then (i32.load8_u (local.get $entry)))
+      (else (i32.const 0))))
+  (func $number (param $entry i32) (result f64) (f64.load offset=4 (local.get $entry)))
+  (func $count (param $entry i32) (result i32) (i32.trunc_sat_f64_u (f64.load offset=4 (local.get $entry))))
+  (func $textPointer (param $entry i32) (result i32) (i32.add (local.get $entry) (i32.const 16)))
+  (func $textLength (param $entry i32) (result i32) (i32.load offset=12 (local.get $entry)))
+  (func $size (param $entry i32) (result i32)
+    (i32.sub (call $hostValueNext (local.get $entry)) (local.get $entry)))
+
+  (func $textEqual (param $left i32) (param $right i32) (result i32)
+    (call $stringsEqual
+      (call $textPointer (local.get $left)) (call $textLength (local.get $left))
+      (call $textPointer (local.get $right)) (call $textLength (local.get $right))))
+
+  ;; Whether $entry is the string of literal $literal.
+  (func $isText (param $entry i32) (param $literal i32) (result i32)
+    (if (i32.ne (call $tagOf (local.get $entry)) (i32.const 3)) (then (return (i32.const 0))))
+    (call $stringsEqual (call $textPointer (local.get $entry)) (call $textLength (local.get $entry))
+      (call $L (local.get $literal)) (call $LL (local.get $literal))))
+
+  ;; The value of the own field named by $name of object $object; 0 when
+  ;; the object has no such field.
+  (func $field (param $object i32) (param $name i32) (param $length i32) (result i32)
+    (local $child i32) (local $index i32) (local $count i32)
+    (if (i32.ne (call $tagOf (local.get $object)) (i32.const 5)) (then (return (i32.const 0))))
+    (local.set $count (call $count (local.get $object)))
+    (local.set $child (call $hostValueFirstChild (local.get $object)))
+    (block $done (loop $fields
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $stringsEqual (call $textPointer (local.get $child)) (call $textLength (local.get $child))
+            (local.get $name) (local.get $length))
+        (then (return (call $hostValueNext (local.get $child)))))
+      (local.set $child (call $hostValueNext (call $hostValueNext (local.get $child))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fields)))
+    (i32.const 0))
+  (func $get (param $object i32) (param $literal i32) (result i32)
+    (call $field (local.get $object) (call $L (local.get $literal)) (call $LL (local.get $literal))))
+
+  ;; Object.is.
+  (func $objectIs (param $left i32) (param $right i32) (result i32)
+    (local $tag i32) (local $x f64) (local $y f64)
+    (local.set $tag (call $tagOf (local.get $left)))
+    (if (i32.ne (local.get $tag) (call $tagOf (local.get $right))) (then (return (i32.const 0))))
+    (if (i32.le_u (local.get $tag) (i32.const 1)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $tag) (i32.const 2))
+      (then
+        (local.set $x (call $number (local.get $left)))
+        (local.set $y (call $number (local.get $right)))
+        (if (f64.ne (local.get $x) (local.get $x)) (then (return (f64.ne (local.get $y) (local.get $y)))))
+        (return (i64.eq (i64.reinterpret_f64 (local.get $x)) (i64.reinterpret_f64 (local.get $y))))))
+    (if (i32.eq (local.get $tag) (i32.const 3)) (then (return (call $textEqual (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $tag) (i32.const 4))
+      (then (return (f64.eq (call $number (local.get $left)) (call $number (local.get $right))))))
+    (i32.const 0))
+
+  ;; Deep equality: equal arrays element by element, equal records with the
+  ;; same field count and every field of $left equal in $right.
+  (func $exactlyEqual (param $left i32) (param $right i32) (result i32)
+    (local $count i32) (local $index i32) (local $leftChild i32) (local $rightChild i32) (local $value i32)
+    (if (call $objectIs (local.get $left) (local.get $right)) (then (return (i32.const 1))))
+    (if (i32.and (i32.eq (call $tagOf (local.get $left)) (i32.const 6)) (i32.eq (call $tagOf (local.get $right)) (i32.const 6)))
+      (then
+        (local.set $count (call $count (local.get $left)))
+        (if (i32.ne (local.get $count) (call $count (local.get $right))) (then (return (i32.const 0))))
+        (local.set $leftChild (call $hostValueFirstChild (local.get $left)))
+        (local.set $rightChild (call $hostValueFirstChild (local.get $right)))
+        (block $done (loop $elements
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (if (i32.eqz (call $exactlyEqual (local.get $leftChild) (local.get $rightChild))) (then (return (i32.const 0))))
+          (local.set $leftChild (call $hostValueNext (local.get $leftChild)))
+          (local.set $rightChild (call $hostValueNext (local.get $rightChild)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $elements)))
+        (return (i32.const 1))))
+    (if (i32.and (i32.eq (call $tagOf (local.get $left)) (i32.const 5)) (i32.eq (call $tagOf (local.get $right)) (i32.const 5)))
+      (then
+        (local.set $count (call $count (local.get $left)))
+        (if (i32.ne (local.get $count) (call $count (local.get $right))) (then (return (i32.const 0))))
+        (local.set $leftChild (call $hostValueFirstChild (local.get $left)))
+        (block $done (loop $fields
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (local.set $value (call $field (local.get $right)
+            (call $textPointer (local.get $leftChild)) (call $textLength (local.get $leftChild))))
+          (if (i32.eqz (local.get $value)) (then (return (i32.const 0))))
+          (if (i32.eqz (call $exactlyEqual (call $hostValueNext (local.get $leftChild)) (local.get $value)))
+            (then (return (i32.const 0))))
+          (local.set $leftChild (call $hostValueNext (call $hostValueNext (local.get $leftChild))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $fields)))
+        (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; ---- Decimal digits, messages and paths
+
+  ;; Writes the digits of $value before 0x0120; returns their count.
+  (func $decimal (param $value i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.const 0x0120))
+    (loop $digits
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (i32.store8 (local.get $at) (i32.add (i32.const 48) (i32.rem_u (local.get $value) (i32.const 10))))
+      (local.set $value (i32.div_u (local.get $value) (i32.const 10)))
+      (br_if $digits (local.get $value)))
+    (global.set $decimalStart (local.get $at))
+    (i32.sub (i32.const 0x0120) (local.get $at)))
+
+  (func $messageBegin
+    (global.set $messageStart (global.get $transientEnd))
+    (global.set $messageLength (i32.const 0)))
+  (func $messageBytes (param $pointer i32) (param $length i32)
+    (call $ensure (i32.add (i32.add (global.get $messageStart) (global.get $messageLength)) (local.get $length)))
+    (memory.copy (i32.add (global.get $messageStart) (global.get $messageLength)) (local.get $pointer) (local.get $length))
+    (global.set $messageLength (i32.add (global.get $messageLength) (local.get $length))))
+  (func $messageByte (param $byte i32)
+    (call $ensure (i32.add (i32.add (global.get $messageStart) (global.get $messageLength)) (i32.const 1)))
+    (i32.store8 (i32.add (global.get $messageStart) (global.get $messageLength)) (local.get $byte))
+    (global.set $messageLength (i32.add (global.get $messageLength) (i32.const 1))))
+  (func $messageLiteral (param $literal i32)
+    (call $messageBytes (call $L (local.get $literal)) (call $LL (local.get $literal))))
+  ;; The first $length bytes of the path text.
+  (func $messagePath (param $length i32)
+    (call $messageBytes (global.get $PATH_TEXT) (local.get $length)))
+  (func $messageJson (param $entry i32)
+    (call $messageBytes (call $hostValueJson (local.get $entry)) (call $hostValueJsonLength (local.get $entry))))
+  (func $messageDecimal (param $value i32)
+    (local $length i32)
+    (local.set $length (call $decimal (local.get $value)))
+    (call $messageBytes (global.get $decimalStart) (local.get $length)))
+  (func $fail (param $kind i32)
+    (call $setError (local.get $kind) (global.get $messageStart) (global.get $messageLength) (i32.const 0) (i32.const 0))
+    (unreachable))
+  ;; TypeError: the path text's first $length bytes, then literal $literal.
+  (func $failAt (param $length i32) (param $literal i32)
+    (call $messageBegin)
+    (call $messagePath (local.get $length))
+    (call $messageLiteral (local.get $literal))
+    (call $fail (global.get $COMPARE_ERROR_TYPE)))
+  ;; TypeError: path prefix, literal, the JSON of $entry and a period.
+  (func $failAtValue (param $length i32) (param $literal i32) (param $entry i32)
+    (call $messageBegin)
+    (call $messagePath (local.get $length))
+    (call $messageLiteral (local.get $literal))
+    (call $messageJson (local.get $entry))
+    (call $messageLiteral (global.get $L_period))
+    (call $fail (global.get $COMPARE_ERROR_TYPE)))
+  ;; TypeError: `<prefix> node <identifier><literal>`.
+  (func $failNode (param $length i32) (param $identifier i32) (param $literal i32)
+    (call $messageBegin)
+    (call $messagePath (local.get $length))
+    (call $messageLiteral (global.get $L_node))
+    (call $messageJson (local.get $identifier))
+    (call $messageLiteral (local.get $literal))
+    (call $fail (global.get $COMPARE_ERROR_TYPE)))
+
+  (func $pathBytes (param $pointer i32) (param $length i32)
+    (if (i32.gt_u (i32.add (global.get $pathLength) (local.get $length)) (global.get $PATH_CAPACITY))
+      (then (unreachable)))
+    (memory.copy (i32.add (global.get $PATH_TEXT) (global.get $pathLength)) (local.get $pointer) (local.get $length))
+    (global.set $pathLength (i32.add (global.get $pathLength) (local.get $length))))
+  (func $pathByte (param $byte i32)
+    (if (i32.ge_u (global.get $pathLength) (global.get $PATH_CAPACITY)) (then (unreachable)))
+    (i32.store8 (i32.add (global.get $PATH_TEXT) (global.get $pathLength)) (local.get $byte))
+    (global.set $pathLength (i32.add (global.get $pathLength) (i32.const 1))))
+  (func $pathLiteral (param $literal i32)
+    (call $pathBytes (call $L (local.get $literal)) (call $LL (local.get $literal))))
+  ;; `.name`
+  (func $pathField (param $literal i32)
+    (call $pathByte (i32.const 46))
+    (call $pathLiteral (local.get $literal)))
+  ;; `[index]`
+  (func $pathIndex (param $index i32)
+    (local $length i32)
+    (call $pathByte (i32.const 91))
+    (local.set $length (call $decimal (local.get $index)))
+    (call $pathBytes (global.get $decimalStart) (local.get $length))
+    (call $pathByte (i32.const 93)))
+
+  ;; ---- Maps from text to an i32 value (open addressing, FNV-1a)
+
+  (func $mapCreate (param $count i32) (result i32)
+    (local $capacity i32) (local $map i32)
+    (local.set $capacity (i32.const 8))
+    (block $sized (loop $grow
+      (br_if $sized (i32.gt_u (local.get $capacity) (i32.shl (local.get $count) (i32.const 1))))
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+      (br $grow)))
+    (local.set $map (call $allocateTransient (i32.add (i32.const 4) (i32.mul (local.get $capacity) (i32.const 12)))))
+    (memory.fill (i32.add (local.get $map) (i32.const 4)) (i32.const 0) (i32.mul (local.get $capacity) (i32.const 12)))
+    (i32.store (local.get $map) (local.get $capacity))
+    (local.get $map))
+
+  (func $mapSlot (param $map i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $hash i32) (local $index i32) (local $mask i32) (local $slot i32)
+    (local.set $hash (i32.const -2128831035))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $hash (i32.mul
+        (i32.xor (local.get $hash) (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (i32.const 16777619)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (local.set $mask (i32.sub (i32.load (local.get $map)) (i32.const 1)))
+    (local.set $index (i32.and (local.get $hash) (local.get $mask)))
+    (loop $probe
+      (local.set $slot (i32.add (i32.add (local.get $map) (i32.const 4)) (i32.mul (local.get $index) (i32.const 12))))
+      (if (i32.eqz (i32.load (local.get $slot))) (then (return (local.get $slot))))
+      (if (call $stringsEqual (i32.load (local.get $slot)) (i32.load offset=4 (local.get $slot)) (local.get $pointer) (local.get $length))
+        (then (return (local.get $slot))))
+      (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (local.get $mask)))
+      (br $probe))
+    (unreachable))
+
+  ;; The value of the text, or -1.
+  (func $mapGet (param $map i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $slot i32)
+    (local.set $slot (call $mapSlot (local.get $map) (local.get $pointer) (local.get $length)))
+    (if (result i32) (i32.load (local.get $slot))
+      (then (i32.load offset=8 (local.get $slot)))
+      (else (i32.const -1))))
+  (func $mapSet (param $map i32) (param $pointer i32) (param $length i32) (param $value i32)
+    (local $slot i32)
+    (local.set $slot (call $mapSlot (local.get $map) (local.get $pointer) (local.get $length)))
+    (i32.store (local.get $slot) (local.get $pointer))
+    (i32.store offset=4 (local.get $slot) (local.get $length))
+    (i32.store offset=8 (local.get $slot) (local.get $value)))
+  (func $mapGetText (param $map i32) (param $entry i32) (result i32)
+    (call $mapGet (local.get $map) (call $textPointer (local.get $entry)) (call $textLength (local.get $entry))))
+  (func $mapSetText (param $map i32) (param $entry i32) (param $value i32)
+    (call $mapSet (local.get $map) (call $textPointer (local.get $entry)) (call $textLength (local.get $entry)) (local.get $value)))
+  ;; An eight-byte key of a number, with -0 as 0 (SameValueZero).
+  (func $numberKey (param $value f64) (result i32)
+    (local $cell i32)
+    (local.set $cell (call $allocateTransient (i32.const 8)))
+    (f64.store (local.get $cell) (f64.add (local.get $value) (f64.const 0)))
+    (local.get $cell))
+
+  ;; ---- Synthesized values (entries in the host value format)
+
+  ;; A string entry of the two texts joined; ASCII texts only.
+  (func $synthText (param $first i32) (param $firstLength i32) (param $second i32) (param $secondLength i32) (result i32)
+    (local $length i32) (local $entry i32) (local $json i32)
+    (local.set $length (i32.add (local.get $firstLength) (local.get $secondLength)))
+    (local.set $entry (call $allocateTransient (i32.add (i32.const 22) (i32.shl (local.get $length) (i32.const 1)))))
+    (i32.store (local.get $entry) (i32.const 3))
+    (f64.store offset=4 (local.get $entry) (f64.const 0))
+    (i32.store offset=12 (local.get $entry) (local.get $length))
+    (memory.copy (i32.add (local.get $entry) (i32.const 16)) (local.get $first) (local.get $firstLength))
+    (memory.copy (i32.add (i32.add (local.get $entry) (i32.const 16)) (local.get $firstLength)) (local.get $second) (local.get $secondLength))
+    (i32.store (i32.add (i32.add (local.get $entry) (i32.const 16)) (local.get $length)) (i32.add (local.get $length) (i32.const 2)))
+    (local.set $json (i32.add (i32.add (local.get $entry) (i32.const 20)) (local.get $length)))
+    (i32.store8 (local.get $json) (i32.const 34))
+    (memory.copy (i32.add (local.get $json) (i32.const 1)) (i32.add (local.get $entry) (i32.const 16)) (local.get $length))
+    (i32.store8 (i32.add (i32.add (local.get $json) (i32.const 1)) (local.get $length)) (i32.const 34))
+    (local.get $entry))
+  (func $synthLiteral (param $literal i32) (result i32)
+    (call $synthText (call $L (local.get $literal)) (call $LL (local.get $literal)) (i32.const 0) (i32.const 0)))
+  ;; `<prefix><number>`
+  (func $synthToken (param $prefix i32) (param $number i32) (result i32)
+    (local $digits i32)
+    (local.set $digits (call $decimal (local.get $number)))
+    (call $synthText (call $L (local.get $prefix)) (call $LL (local.get $prefix)) (global.get $decimalStart) (local.get $digits)))
+  (func $synthNumber (param $value i32) (result i32)
+    (local $digits i32) (local $entry i32)
+    (local.set $digits (call $decimal (local.get $value)))
+    (local.set $entry (call $allocateTransient (i32.add (i32.const 20) (local.get $digits))))
+    (i32.store (local.get $entry) (i32.const 2))
+    (f64.store offset=4 (local.get $entry) (f64.convert_i32_u (local.get $value)))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
+    (i32.store offset=16 (local.get $entry) (local.get $digits))
+    (memory.copy (i32.add (local.get $entry) (i32.const 20)) (global.get $decimalStart) (local.get $digits))
+    (local.get $entry))
+  ;; An array (tag 6) or object (tag 5) entry of the $childCount entries
+  ;; listed at $list; $count is its length or field count.
+  (func $compositeBuild (param $tag i32) (param $list i32) (param $childCount i32) (param $count i32) (result i32)
+    (local $total i32) (local $index i32) (local $entry i32) (local $at i32) (local $child i32) (local $size i32)
+    (local.set $total (i32.const 20))
+    (block $done (loop $sizes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $childCount)))
+      (local.set $total (i32.add (local.get $total)
+        (call $size (i32.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sizes)))
+    (local.set $entry (call $allocateTransient (local.get $total)))
+    (i32.store (local.get $entry) (local.get $tag))
+    (f64.store offset=4 (local.get $entry) (f64.convert_i32_u (local.get $count)))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
+    (i32.store offset=16 (local.get $entry) (i32.const 0))
+    (local.set $at (i32.add (local.get $entry) (i32.const 20)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $index) (local.get $childCount)))
+      (local.set $child (i32.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $size (call $size (local.get $child)))
+      (memory.copy (local.get $at) (local.get $child) (local.get $size))
+      (local.set $at (i32.add (local.get $at) (local.get $size)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $children)))
+    (local.get $entry))
+  (func $arrayEmpty (result i32)
+    (call $compositeBuild (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0)))
+  ;; A copy of array $array with $element appended.
+  (func $arrayAppend (param $array i32) (param $element i32) (result i32)
+    (local $childrenStart i32) (local $childrenLength i32) (local $elementSize i32) (local $entry i32)
+    (local.set $childrenStart (call $hostValueFirstChild (local.get $array)))
+    (local.set $childrenLength (i32.sub (call $hostValueNext (local.get $array)) (local.get $childrenStart)))
+    (local.set $elementSize (call $size (local.get $element)))
+    (local.set $entry (call $allocateTransient (i32.add (i32.add (i32.const 20) (local.get $childrenLength)) (local.get $elementSize))))
+    (i32.store (local.get $entry) (i32.const 6))
+    (f64.store offset=4 (local.get $entry) (f64.convert_i32_u (i32.add (call $count (local.get $array)) (i32.const 1))))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
+    (i32.store offset=16 (local.get $entry) (i32.const 0))
+    (memory.copy (i32.add (local.get $entry) (i32.const 20)) (local.get $childrenStart) (local.get $childrenLength))
+    (memory.copy (i32.add (i32.add (local.get $entry) (i32.const 20)) (local.get $childrenLength)) (local.get $element) (local.get $elementSize))
+    (local.get $entry))
+  (func $appendIndex (param $array i32) (param $index i32) (result i32)
+    (call $arrayAppend (local.get $array) (call $synthNumber (local.get $index))))
+  (func $appendLiteral (param $array i32) (param $literal i32) (result i32)
+    (call $arrayAppend (local.get $array) (call $synthLiteral (local.get $literal))))
+  ;; [literal]
+  (func $fieldPath (param $literal i32) (result i32)
+    (call $appendLiteral (call $arrayEmpty) (local.get $literal)))
+
+  ;; ---- Checks of the value under the path text
+
+  (func $requireRecord (param $entry i32)
+    (if (i32.ne (call $tagOf (local.get $entry)) (i32.const 5))
+      (then (call $failAt (global.get $pathLength) (global.get $L_mustObject)))))
+
+  ;; The object has exactly the fields of name lists $first and $second
+  ;; (-1: none): each required in list order, then no other field.
+  (func $requireExactFields (param $object i32) (param $first i32) (param $second i32)
+    (local $list i32) (local $pass i32) (local $at i32) (local $end i32) (local $nameEnd i32)
+    (local $child i32) (local $index i32) (local $count i32)
+    (call $requireRecord (local.get $object))
+    (local.set $list (local.get $first))
+    (block $lists (loop $each
+      (if (i32.ge_s (local.get $list) (i32.const 0))
+        (then
+          (local.set $at (call $L (local.get $list)))
+          (local.set $end (i32.add (local.get $at) (call $LL (local.get $list))))
+          (block $names (loop $name
+            (br_if $names (i32.ge_u (local.get $at) (local.get $end)))
+            (local.set $nameEnd (call $nameEnd (local.get $at) (local.get $end)))
+            (if (i32.eqz (call $field (local.get $object) (local.get $at) (i32.sub (local.get $nameEnd) (local.get $at))))
+              (then
+                (call $messageBegin)
+                (call $messagePath (global.get $pathLength))
+                (call $messageByte (i32.const 46))
+                (call $messageBytes (local.get $at) (i32.sub (local.get $nameEnd) (local.get $at)))
+                (call $messageLiteral (global.get $L_isRequired))
+                (call $fail (global.get $COMPARE_ERROR_TYPE))))
+            (local.set $at (i32.add (local.get $nameEnd) (i32.const 1)))
+            (br $name)))))
+      (br_if $lists (local.get $pass))
+      (local.set $pass (i32.const 1))
+      (local.set $list (local.get $second))
+      (br $each)))
+    (local.set $count (call $count (local.get $object)))
+    (local.set $child (call $hostValueFirstChild (local.get $object)))
+    (block $done (loop $fields
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.eqz (i32.or
+            (call $listHas (local.get $first) (call $textPointer (local.get $child)) (call $textLength (local.get $child)))
+            (call $listHas (local.get $second) (call $textPointer (local.get $child)) (call $textLength (local.get $child)))))
+        (then
+          (call $messageBegin)
+          (call $messagePath (global.get $pathLength))
+          (call $messageByte (i32.const 46))
+          (call $messageBytes (call $textPointer (local.get $child)) (call $textLength (local.get $child)))
+          (call $messageLiteral (global.get $L_notSupported))
+          (call $fail (global.get $COMPARE_ERROR_TYPE))))
+      (local.set $child (call $hostValueNext (call $hostValueNext (local.get $child))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fields))))
+
+  (func $requireString (param $entry i32) (param $nullable i32)
+    (if (i32.and (local.get $nullable) (i32.eq (call $tagOf (local.get $entry)) (i32.const 1))) (then (return)))
+    (if (i32.ne (call $tagOf (local.get $entry)) (i32.const 3))
+      (then (call $failAt (global.get $pathLength)
+        (select (global.get $L_mustStringOrNull) (global.get $L_mustString) (local.get $nullable))))))
+  (func $requireBoolean (param $entry i32)
+    (if (i32.ne (call $tagOf (local.get $entry)) (i32.const 4))
+      (then (call $failAt (global.get $pathLength) (global.get $L_mustBoolean)))))
+  (func $isFinite (param $entry i32) (result i32)
+    (local $value f64)
+    (if (i32.ne (call $tagOf (local.get $entry)) (i32.const 2)) (then (return (i32.const 0))))
+    (local.set $value (call $number (local.get $entry)))
+    (f64.eq (f64.sub (local.get $value) (local.get $value)) (f64.const 0)))
+  (func $isInteger (param $entry i32) (result i32)
+    (if (i32.eqz (call $isFinite (local.get $entry))) (then (return (i32.const 0))))
+    (f64.eq (f64.trunc (call $number (local.get $entry))) (call $number (local.get $entry))))
+  (func $requireFinite (param $entry i32) (param $positive i32)
+    (if (i32.or (i32.eqz (call $isFinite (local.get $entry)))
+          (i32.and (local.get $positive) (i32.eqz (f64.gt (call $number (local.get $entry)) (f64.const 0)))))
+      (then (call $failAt (global.get $pathLength)
+        (select (global.get $L_mustPositiveFinite) (global.get $L_mustFinite) (local.get $positive))))))
+  (func $requireNonnegative (param $entry i32)
+    (if (i32.or (i32.eqz (call $isInteger (local.get $entry)))
+          (f64.lt (call $number (local.get $entry)) (f64.const 0)))
+      (then (call $failAt (global.get $pathLength) (global.get $L_mustNonnegative)))))
+  (func $requireArray (param $entry i32)
+    (if (i32.ne (call $tagOf (local.get $entry)) (i32.const 6))
+      (then (call $failAt (global.get $pathLength) (global.get $L_mustArray)))))
+  (func $requireStringArray (param $entry i32)
+    (local $child i32) (local $index i32) (local $count i32) (local $mark i32)
+    (call $requireArray (local.get $entry))
+    (local.set $mark (global.get $pathLength))
+    (local.set $count (call $count (local.get $entry)))
+    (local.set $child (call $hostValueFirstChild (local.get $entry)))
+    (block $done (loop $elements
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (call $pathIndex (local.get $index))
+      (call $requireString (local.get $child) (i32.const 0))
+      (global.set $pathLength (local.get $mark))
+      (local.set $child (call $hostValueNext (local.get $child)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $elements))))
+  (func $requireUniqueStrings (param $entry i32)
+    (local $child i32) (local $index i32) (local $count i32) (local $seen i32)
+    (call $requireStringArray (local.get $entry))
+    (local.set $count (call $count (local.get $entry)))
+    (local.set $seen (call $mapCreate (local.get $count)))
+    (local.set $child (call $hostValueFirstChild (local.get $entry)))
+    (block $done (loop $elements
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.ge_s (call $mapGetText (local.get $seen) (local.get $child)) (i32.const 0))
+        (then (call $failAtValue (global.get $pathLength) (global.get $L_repeatedValue) (local.get $child))))
+      (call $mapSetText (local.get $seen) (local.get $child) (i32.const 0))
+      (local.set $child (call $hostValueNext (local.get $child)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $elements))))
+  (func $requireNumberArray (param $entry i32) (param $requiredLength i32)
+    (local $child i32) (local $index i32) (local $count i32) (local $mark i32)
+    (call $requireArray (local.get $entry))
+    (local.set $count (call $count (local.get $entry)))
+    (if (i32.and (i32.ge_s (local.get $requiredLength) (i32.const 0)) (i32.ne (local.get $count) (local.get $requiredLength)))
+      (then
+        (call $messageBegin)
+        (call $messagePath (global.get $pathLength))
+        (call $messageLiteral (global.get $L_exactly))
+        (call $messageDecimal (local.get $requiredLength))
+        (call $messageLiteral (global.get $L_numbers))
+        (call $fail (global.get $COMPARE_ERROR_TYPE))))
+    (local.set $mark (global.get $pathLength))
+    (local.set $child (call $hostValueFirstChild (local.get $entry)))
+    (block $done (loop $elements
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (call $pathIndex (local.get $index))
+      (call $requireFinite (local.get $child) (i32.const 0))
+      (global.set $pathLength (local.get $mark))
+      (local.set $child (call $hostValueNext (local.get $child)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $elements))))
+  (func $requireAffine (param $entry i32)
+    (if (i32.eq (call $tagOf (local.get $entry)) (i32.const 1)) (then (return)))
+    (call $requireNumberArray (local.get $entry) (i32.const 6)))
+  (func $requireRectangle (param $entry i32) (param $nullable i32)
+    (if (i32.and (local.get $nullable) (i32.eq (call $tagOf (local.get $entry)) (i32.const 1))) (then (return)))
+    (call $requireExactFields (local.get $entry) (global.get $F_rectangle) (i32.const -1))
+    (call $checkFinite (local.get $entry) (global.get $N_x) (i32.const 0))
+    (call $checkFinite (local.get $entry) (global.get $N_y) (i32.const 0))
+    (call $checkFinite (local.get $entry) (global.get $N_width) (i32.const 0))
+    (call $checkFinite (local.get $entry) (global.get $N_height) (i32.const 0)))
+
+  ;; Checks of field $name of $object under `<path>.<name>`.
+  (func $checkString (param $object i32) (param $name i32) (param $nullable i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireString (call $get (local.get $object) (local.get $name)) (local.get $nullable))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkBoolean (param $object i32) (param $name i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireBoolean (call $get (local.get $object) (local.get $name)))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkFinite (param $object i32) (param $name i32) (param $positive i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireFinite (call $get (local.get $object) (local.get $name)) (local.get $positive))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkNonnegative (param $object i32) (param $name i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireNonnegative (call $get (local.get $object) (local.get $name)))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkArray (param $object i32) (param $name i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireArray (call $get (local.get $object) (local.get $name)))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkUniqueStrings (param $object i32) (param $name i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireUniqueStrings (call $get (local.get $object) (local.get $name)))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkNumberArray (param $object i32) (param $name i32) (param $requiredLength i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireNumberArray (call $get (local.get $object) (local.get $name)) (local.get $requiredLength))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkAffine (param $object i32) (param $name i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireAffine (call $get (local.get $object) (local.get $name)))
+    (global.set $pathLength (local.get $mark)))
+  (func $checkRectangle (param $object i32) (param $name i32) (param $nullable i32)
+    (local $mark i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (call $requireRectangle (call $get (local.get $object) (local.get $name)) (local.get $nullable))
+    (global.set $pathLength (local.get $mark)))
+  ;; The point field $name: exactly x and y, both finite.
+  (func $checkPoint (param $object i32) (param $name i32)
+    (local $mark i32) (local $point i32)
+    (local.set $mark (global.get $pathLength))
+    (call $pathField (local.get $name))
+    (local.set $point (call $get (local.get $object) (local.get $name)))
+    (call $requireExactFields (local.get $point) (global.get $F_point) (i32.const -1))
+    (call $checkFinite (local.get $point) (global.get $N_x) (i32.const 0))
+    (call $checkFinite (local.get $point) (global.get $N_y) (i32.const 0))
+    (global.set $pathLength (local.get $mark)))
+
+  ;; ---- Sides and node records
+
+  (func $side (param $side i32) (result i32)
+    (i32.add (i32.const 0x0200) (i32.shl (local.get $side) (i32.const 7))))
+  (func $nodeRecord (param $side i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=12 (call $side (local.get $side))) (i32.shl (local.get $index) (i32.const 5))))
+  (func $operationRecord (param $side i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=28 (call $side (local.get $side))) (i32.shl (local.get $index) (i32.const 4))))
+  ;; The node record index of the identifier entry, or -1.
+  (func $lookupNode (param $side i32) (param $identifier i32) (result i32)
+    (call $mapGetText (i32.load offset=16 (call $side (local.get $side))) (local.get $identifier)))
+  ;; Starts the path text with the side's label; returns its length.
+  (func $pathLabel (param $side i32) (result i32)
+    (global.set $pathLength (i32.const 0))
+    (call $pathLiteral (select (global.get $L_current) (global.get $L_baseline) (local.get $side)))
+    (i32.store offset=56 (call $side (local.get $side)) (global.get $pathLength))
+    (global.get $pathLength))
+  ;; The records of the children of node record $record; count in $childCount.
+  (func $childRecords (param $side i32) (param $record i32) (result i32)
+    (local $children i32) (local $count i32) (local $list i32) (local $child i32) (local $index i32)
+    (local.set $children (i32.load offset=28 (call $nodeRecord (local.get $side) (local.get $record))))
+    (local.set $count (call $count (local.get $children)))
+    (local.set $list (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (local.set $child (call $hostValueFirstChild (local.get $children)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (i32.store (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))
+        (call $lookupNode (local.get $side) (local.get $child)))
+      (local.set $child (call $hostValueNext (local.get $child)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $childCount (local.get $count))
+    (local.get $list))
+
+  ;; Allocates the node records and map of $count nodes.
+  (func $nodesBegin (param $side i32) (param $nodes i32) (param $count i32)
+    (local $state i32)
+    (local.set $state (call $side (local.get $side)))
+    (i32.store offset=4 (local.get $state) (local.get $nodes))
+    (i32.store offset=8 (local.get $state) (local.get $count))
+    (i32.store offset=12 (local.get $state) (call $allocateTransient (i32.shl (local.get $count) (i32.const 5))))
+    (memory.fill (i32.load offset=12 (local.get $state)) (i32.const 0) (i32.shl (local.get $count) (i32.const 5)))
+    (i32.store offset=16 (local.get $state) (call $mapCreate (local.get $count))))
+
+  ;; ---- Tree traversal
+
+  (func $visit (param $side i32) (param $record i32) (param $path i32) (param $prefix i32)
+    (local $node i32) (local $child i32) (local $index i32) (local $count i32) (local $childRecord i32) (local $childNode i32)
+    (local.set $node (call $nodeRecord (local.get $side) (local.get $record)))
+    (if (i32.eq (i32.load offset=8 (local.get $node)) (i32.const 1))
+      (then (call $failAtValue (local.get $prefix) (global.get $L_cycle) (i32.load offset=4 (local.get $node)))))
+    (if (i32.eq (i32.load offset=8 (local.get $node)) (i32.const 2)) (then (return)))
+    (i32.store offset=8 (local.get $node) (i32.const 1))
+    (i32.store offset=16 (local.get $node) (local.get $path))
+    (local.set $count (call $count (i32.load offset=28 (local.get $node))))
+    (local.set $child (call $hostValueFirstChild (i32.load offset=28 (local.get $node))))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $childRecord (call $lookupNode (local.get $side) (local.get $child)))
+      (if (i32.lt_s (local.get $childRecord) (i32.const 0))
+        (then
+          (call $messageBegin)
+          (call $messagePath (local.get $prefix))
+          (call $messageLiteral (global.get $L_node))
+          (call $messageJson (i32.load offset=4 (local.get $node)))
+          (call $messageLiteral (global.get $L_missingChild))
+          (call $messageJson (local.get $child))
+          (call $messageLiteral (global.get $L_period))
+          (call $fail (global.get $COMPARE_ERROR_TYPE))))
+      (local.set $childNode (call $nodeRecord (local.get $side) (local.get $childRecord)))
+      (if (i32.load offset=12 (local.get $childNode))
+        (then (call $failAtValue (local.get $prefix) (global.get $L_repeatedChild) (local.get $child))))
+      (i32.store offset=12 (local.get $childNode) (i32.add (local.get $record) (i32.const 1)))
+      (call $visit (local.get $side) (local.get $childRecord)
+        (call $appendIndex (local.get $path) (local.get $index)) (local.get $prefix))
+      (local.set $child (call $hostValueNext (local.get $child)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $children)))
+    (i32.store offset=8 (local.get $node) (i32.const 2)))
+
+  ;; Visits the tree from the roots ($roots: an array of identifiers, or
+  ;; the one identifier when $single); every node must be reached.
+  (func $traverse (param $side i32) (param $roots i32) (param $single i32)
+    (local $prefix i32) (local $root i32) (local $rootCount i32) (local $index i32) (local $record i32) (local $nodeCount i32)
+    (global.set $pathLength (i32.load offset=56 (call $side (local.get $side))))
+    (call $pathField (global.get $N_nodes))
+    (local.set $prefix (global.get $pathLength))
+    (local.set $rootCount (select (i32.const 1) (call $count (local.get $roots)) (local.get $single)))
+    (local.set $root (select (local.get $roots) (call $hostValueFirstChild (local.get $roots)) (local.get $single)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $rootCount)))
+      (local.set $record (call $lookupNode (local.get $side) (local.get $root)))
+      (if (i32.lt_s (local.get $record) (i32.const 0))
+        (then (call $failAtValue (local.get $prefix) (global.get $L_missingRoot) (local.get $root))))
+      (if (i32.ne (i32.load offset=8 (call $nodeRecord (local.get $side) (local.get $record))) (i32.const 2))
+        (then
+          (call $visit (local.get $side) (local.get $record)
+            (if (result i32) (i32.eq (local.get $rootCount) (i32.const 1))
+              (then (call $arrayEmpty))
+              (else (call $appendIndex (call $arrayEmpty) (local.get $index))))
+            (local.get $prefix))))
+      (local.set $root (call $hostValueNext (local.get $root)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.set $nodeCount (i32.load offset=8 (call $side (local.get $side))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $nodeCount)))
+      (if (i32.ne (i32.load offset=8 (call $nodeRecord (local.get $side) (local.get $index))) (i32.const 2))
+        (then (call $failAtValue (local.get $prefix) (global.get $L_unreachable)
+          (i32.load offset=4 (call $nodeRecord (local.get $side) (local.get $index))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; ---- Document snapshots
+
+  (func $validateSnapshot (param $side i32)
+    (local $label i32) (local $artifact i32) (local $nodes i32) (local $count i32) (local $node i32) (local $index i32)
+    (local $identifier i32) (local $scenes i32) (local $scene i32) (local $key i32) (local $record i32)
+    (local $source i32) (local $sourcePath i32) (local $kind i32) (local $attributes i32) (local $attribute i32)
+    (local $attributeIndex i32) (local $attributeCount i32) (local $parent i32) (local $expected i32) (local $root i32)
+    (local.set $label (call $pathLabel (local.get $side)))
+    (local.set $artifact (i32.load (call $side (local.get $side))))
+    (call $requireExactFields (local.get $artifact) (global.get $F_snapshot) (i32.const -1))
+    (if (i32.eqz (call $isText (call $get (local.get $artifact) (global.get $N_kind)) (global.get $L_snapshotKind)))
+      (then (call $failAt (local.get $label) (global.get $L_kindMustSnapshot))))
+    (call $requireVersion (local.get $artifact) (local.get $label) (i32.const 2))
+    (call $checkString (local.get $artifact) (global.get $N_instance) (i32.const 0))
+    (call $checkNonnegative (local.get $artifact) (global.get $N_revision))
+    (call $checkString (local.get $artifact) (global.get $N_rootIdentifier) (i32.const 0))
+    (call $checkString (local.get $artifact) (global.get $N_html) (i32.const 0))
+    (call $checkArray (local.get $artifact) (global.get $N_nodes))
+    (local.set $nodes (call $get (local.get $artifact) (global.get $N_nodes)))
+    (local.set $count (call $count (local.get $nodes)))
+    (if (i32.eqz (local.get $count)) (then (call $failAt (local.get $label) (global.get $L_nodesRoot))))
+    (call $nodesBegin (local.get $side) (local.get $nodes) (local.get $count))
+    (local.set $scenes (call $mapCreate (local.get $count)))
+    (local.set $node (call $hostValueFirstChild (local.get $nodes)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (global.set $pathLength (local.get $label))
+      (call $pathField (global.get $N_nodes))
+      (call $pathIndex (local.get $index))
+      (call $requireExactFields (local.get $node) (global.get $F_snapshotNode) (i32.const -1))
+      (call $checkString (local.get $node) (global.get $N_identifier) (i32.const 0))
+      (local.set $identifier (call $get (local.get $node) (global.get $N_identifier)))
+      (if (i32.ge_s (call $lookupNode (local.get $side) (local.get $identifier)) (i32.const 0))
+        (then (call $failAtValue (local.get $label) (global.get $L_repeatedIdentifier) (local.get $identifier))))
+      (call $mapSetText (i32.load offset=16 (call $side (local.get $side))) (local.get $identifier) (local.get $index))
+      (local.set $record (call $nodeRecord (local.get $side) (local.get $index)))
+      (i32.store (local.get $record) (local.get $node))
+      (i32.store offset=4 (local.get $record) (local.get $identifier))
+      (i32.store offset=28 (local.get $record) (call $get (local.get $node) (global.get $N_childIdentifiers)))
+      (call $checkNonnegative (local.get $node) (global.get $N_sceneIndex))
+      (local.set $scene (call $get (local.get $node) (global.get $N_sceneIndex)))
+      (local.set $key (call $numberKey (call $number (local.get $scene))))
+      (if (i32.ge_s (call $mapGet (local.get $scenes) (local.get $key) (i32.const 8)) (i32.const 0))
+        (then (call $failAtValue (local.get $label) (global.get $L_repeatedScene) (local.get $scene))))
+      (call $mapSet (local.get $scenes) (local.get $key) (i32.const 8) (i32.const 0))
+      (call $checkString (local.get $node) (global.get $N_parentIdentifier) (i32.const 1))
+      (call $checkUniqueStrings (local.get $node) (global.get $N_childIdentifiers))
+      (call $pathField (global.get $N_source))
+      (local.set $sourcePath (global.get $pathLength))
+      (local.set $source (call $get (local.get $node) (global.get $N_source)))
+      (call $requireRecord (local.get $source))
+      (call $checkString (local.get $source) (global.get $N_kind) (i32.const 0))
+      (local.set $kind (call $get (local.get $source) (global.get $N_kind)))
+      (block $checked
+        (if (call $isText (local.get $kind) (global.get $N_element))
+          (then
+            (call $requireExactFields (local.get $source) (global.get $F_element) (i32.const -1))
+            (call $checkString (local.get $source) (global.get $N_localName) (i32.const 0))
+            (call $checkString (local.get $source) (global.get $N_namespace) (i32.const 1))
+            (call $checkArray (local.get $source) (global.get $N_attributes))
+            (local.set $attributes (call $get (local.get $source) (global.get $N_attributes)))
+            (local.set $attributeCount (call $count (local.get $attributes)))
+            (local.set $attribute (call $hostValueFirstChild (local.get $attributes)))
+            (local.set $attributeIndex (i32.const 0))
+            (block $attributesDone (loop $attributeEach
+              (br_if $attributesDone (i32.ge_u (local.get $attributeIndex) (local.get $attributeCount)))
+              (global.set $pathLength (local.get $sourcePath))
+              (call $pathField (global.get $N_attributes))
+              (call $pathIndex (local.get $attributeIndex))
+              (call $requireExactFields (local.get $attribute) (global.get $F_attribute) (i32.const -1))
+              (call $checkString (local.get $attribute) (global.get $N_name) (i32.const 0))
+              (call $checkString (local.get $attribute) (global.get $N_value) (i32.const 0))
+              (call $checkString (local.get $attribute) (global.get $N_namespace) (i32.const 1))
+              (call $checkString (local.get $attribute) (global.get $N_prefix) (i32.const 1))
+              (local.set $attribute (call $hostValueNext (local.get $attribute)))
+              (local.set $attributeIndex (i32.add (local.get $attributeIndex) (i32.const 1)))
+              (br $attributeEach)))
+            (br $checked)))
+        (if (call $isText (local.get $kind) (global.get $N_text))
+          (then
+            (call $requireExactFields (local.get $source) (global.get $F_textSource) (i32.const -1))
+            (call $checkString (local.get $source) (global.get $N_text) (i32.const 0))
+            (br $checked)))
+        (if (i32.or (call $isText (local.get $kind) (global.get $N_viewport)) (call $isText (local.get $kind) (global.get $N_generated)))
+          (then
+            (call $requireExactFields (local.get $source) (global.get $F_generatedSource) (i32.const -1))
+            (call $checkBoolean (local.get $source) (global.get $N_generated))
+            (if (i32.ne
+                  (f64.ne (call $number (call $get (local.get $source) (global.get $N_generated))) (f64.const 0))
+                  (call $isText (local.get $kind) (global.get $N_generated)))
+              (then
+                (call $messageBegin)
+                (call $messagePath (local.get $sourcePath))
+                (call $messageLiteral (global.get $L_generatedInconsistent))
+                (call $messagePath (local.get $sourcePath))
+                (call $messageLiteral (global.get $L_kindPeriod))
+                (call $fail (global.get $COMPARE_ERROR_TYPE))))
+            (call $checkString (local.get $source) (global.get $N_display) (i32.const 0))
+            (br $checked)))
+        (call $failAtValue (local.get $sourcePath) (global.get $L_kindUnsupported) (local.get $kind)))
+      (local.set $node (call $hostValueNext (local.get $node)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.set $root (call $lookupNode (local.get $side) (call $get (local.get $artifact) (global.get $N_rootIdentifier))))
+    (if (i32.lt_s (local.get $root) (i32.const 0)) (then (call $failAt (local.get $label) (global.get $L_rootUnresolved))))
+    (if (i32.ne (call $tagOf (call $get (i32.load (call $nodeRecord (local.get $side) (local.get $root))) (global.get $N_parentIdentifier))) (i32.const 1))
+      (then (call $failAt (local.get $label) (global.get $L_rootParent))))
+    (call $traverse (local.get $side) (call $get (local.get $artifact) (global.get $N_rootIdentifier)) (i32.const 1))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (call $nodeRecord (local.get $side) (local.get $index)))
+      (local.set $parent (call $get (i32.load (local.get $record)) (global.get $N_parentIdentifier)))
+      (local.set $expected (i32.load offset=12 (local.get $record)))
+      (if (if (result i32) (local.get $expected)
+            (then (i32.or (i32.ne (call $tagOf (local.get $parent)) (i32.const 3))
+              (i32.eqz (call $textEqual (local.get $parent)
+                (i32.load offset=4 (call $nodeRecord (local.get $side) (i32.sub (local.get $expected) (i32.const 1))))))))
+            (else (i32.ne (call $tagOf (local.get $parent)) (i32.const 1))))
+        (then (call $failNode (local.get $label) (i32.load offset=4 (local.get $record)) (global.get $L_inconsistentParent))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  (func $requireVersion (param $artifact i32) (param $label i32) (param $expected i32)
+    (local $version i32)
+    (local.set $version (call $get (local.get $artifact) (global.get $N_version)))
+    (if (i32.or (i32.ne (call $tagOf (local.get $version)) (i32.const 2))
+          (f64.ne (call $number (local.get $version)) (f64.convert_i32_u (local.get $expected))))
+      (then
+        (call $messageBegin)
+        (call $messagePath (local.get $label))
+        (call $messageLiteral (global.get $L_versionMust))
+        (call $messageByte (i32.add (i32.const 48) (local.get $expected)))
+        (call $messageByte (i32.const 46))
+        (call $fail (global.get $COMPARE_ERROR_RANGE)))))
+
+  ;; ---- Layer metrics
+
+  (func $validateTextChunk (param $chunk i32)
+    (call $requireExactFields (local.get $chunk) (global.get $F_textChunk) (i32.const -1))
+    (call $checkString (local.get $chunk) (global.get $N_nodeIdentifier) (i32.const 0))
+    (call $checkString (local.get $chunk) (global.get $N_text) (i32.const 0))
+    (call $checkFinite (local.get $chunk) (global.get $N_fontSize) (i32.const 0))
+    (call $checkFinite (local.get $chunk) (global.get $N_lineHeight) (i32.const 0))
+    (call $checkFinite (local.get $chunk) (global.get $N_ascent) (i32.const 0))
+    (call $checkFinite (local.get $chunk) (global.get $N_descent) (i32.const 0))
+    (call $checkPoint (local.get $chunk) (global.get $L_baseline))
+    (call $checkNumberArray (local.get $chunk) (global.get $N_glyphAdvances) (i32.const -1)))
+
+  (func $isTextOperation (param $kind i32) (result i32)
+    (i32.or (call $isText (local.get $kind) (global.get $N_text)) (call $isText (local.get $kind) (global.get $N_textShadow))))
+
+  (func $validatePaintOperation (param $operation i32)
+    (local $kind i32) (local $isText i32) (local $mark i32) (local $entries i32) (local $entry i32) (local $index i32) (local $count i32)
+    (local $glyphs i32) (local $glyph i32) (local $glyphPath i32)
+    (call $requireRecord (local.get $operation))
+    (call $checkString (local.get $operation) (global.get $N_kind) (i32.const 0))
+    (local.set $kind (call $get (local.get $operation) (global.get $N_kind)))
+    (if (i32.eqz (call $listHas (global.get $F_paintKinds) (call $textPointer (local.get $kind)) (call $textLength (local.get $kind))))
+      (then (call $failAtValue (global.get $pathLength) (global.get $L_kindUnsupported) (local.get $kind))))
+    (local.set $isText (call $isTextOperation (local.get $kind)))
+    (call $requireExactFields (local.get $operation) (global.get $F_paintCommon)
+      (select (global.get $F_paintText) (i32.const -1) (local.get $isText)))
+    (call $checkNonnegative (local.get $operation) (global.get $N_operationIndex))
+    (call $checkNonnegative (local.get $operation) (global.get $N_commandIndex))
+    (call $checkNonnegative (local.get $operation) (global.get $N_nodeIndex))
+    (call $checkString (local.get $operation) (global.get $N_nodeIdentifier) (i32.const 0))
+    (call $checkRectangle (local.get $operation) (global.get $N_logicalRectangle) (i32.const 0))
+    (call $checkAffine (local.get $operation) (global.get $N_affine))
+    (call $checkArray (local.get $operation) (global.get $N_clipEntries))
+    (local.set $mark (global.get $pathLength))
+    (local.set $entries (call $get (local.get $operation) (global.get $N_clipEntries)))
+    (local.set $count (call $count (local.get $entries)))
+    (local.set $entry (call $hostValueFirstChild (local.get $entries)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (global.set $pathLength (local.get $mark))
+      (call $pathField (global.get $N_clipEntries))
+      (call $pathIndex (local.get $index))
+      (call $requireExactFields (local.get $entry) (global.get $F_clipEntry) (i32.const -1))
+      (call $checkNonnegative (local.get $entry) (global.get $N_flags))
+      (call $checkFinite (local.get $entry) (global.get $N_x) (i32.const 0))
+      (call $checkFinite (local.get $entry) (global.get $N_y) (i32.const 0))
+      (call $checkFinite (local.get $entry) (global.get $N_width) (i32.const 0))
+      (call $checkFinite (local.get $entry) (global.get $N_height) (i32.const 0))
+      (call $checkNumberArray (local.get $entry) (global.get $N_radii) (i32.const 8))
+      (call $checkAffine (local.get $entry) (global.get $N_affine))
+      (call $checkBoolean (local.get $entry) (global.get $N_pathMask))
+      (local.set $entry (call $hostValueNext (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $pathLength (local.get $mark))
+    (call $checkFinite (local.get $operation) (global.get $N_opacity) (i32.const 0))
+    (call $checkString (local.get $operation) (global.get $N_blendMode) (i32.const 0))
+    (call $checkUniqueStrings (local.get $operation) (global.get $N_compositingGroupIdentifiers))
+    (call $checkUniqueStrings (local.get $operation) (global.get $N_stackingContextIdentifiers))
+    (if (i32.eqz (local.get $isText)) (then (return)))
+    (call $checkString (local.get $operation) (global.get $N_text) (i32.const 0))
+    (call $checkFinite (local.get $operation) (global.get $N_fontSize) (i32.const 0))
+    (call $checkFinite (local.get $operation) (global.get $N_lineHeight) (i32.const 0))
+    (call $checkFinite (local.get $operation) (global.get $N_ascent) (i32.const 0))
+    (call $checkFinite (local.get $operation) (global.get $N_descent) (i32.const 0))
+    (call $checkPoint (local.get $operation) (global.get $L_baseline))
+    (call $checkNumberArray (local.get $operation) (global.get $N_glyphAdvances) (i32.const -1))
+    (call $checkArray (local.get $operation) (global.get $N_glyphs))
+    (call $checkNonnegative (local.get $operation) (global.get $N_glyphCount))
+    (local.set $glyphs (call $get (local.get $operation) (global.get $N_glyphs)))
+    (local.set $count (call $count (local.get $glyphs)))
+    (if (f64.ne (call $number (call $get (local.get $operation) (global.get $N_glyphCount))) (f64.convert_i32_u (local.get $count)))
+      (then
+        (call $messageBegin)
+        (call $messagePath (local.get $mark))
+        (call $messageLiteral (global.get $L_glyphCountMismatch))
+        (call $messagePath (local.get $mark))
+        (call $messageLiteral (global.get $L_glyphsLength))
+        (call $fail (global.get $COMPARE_ERROR_TYPE))))
+    (local.set $glyph (call $hostValueFirstChild (local.get $glyphs)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (global.set $pathLength (local.get $mark))
+      (call $pathField (global.get $N_glyphs))
+      (call $pathIndex (local.get $index))
+      (local.set $glyphPath (global.get $pathLength))
+      (call $requireExactFields (local.get $glyph) (global.get $F_glyph) (i32.const -1))
+      (call $checkFinite (local.get $glyph) (global.get $N_x) (i32.const 0))
+      (call $checkFinite (local.get $glyph) (global.get $N_width) (i32.const 0))
+      (call $checkNonnegative (local.get $glyph) (global.get $N_sourceStart))
+      (call $checkNonnegative (local.get $glyph) (global.get $N_sourceEnd))
+      (call $checkBoolean (local.get $glyph) (global.get $N_rtl))
+      (if (f64.lt (call $number (call $get (local.get $glyph) (global.get $N_sourceEnd)))
+            (call $number (call $get (local.get $glyph) (global.get $N_sourceStart))))
+        (then
+          (call $messageBegin)
+          (call $messagePath (local.get $glyphPath))
+          (call $messageLiteral (global.get $L_sourceEndPrecedes))
+          (call $messagePath (local.get $glyphPath))
+          (call $messageLiteral (global.get $L_sourceStartPeriod))
+          (call $fail (global.get $COMPARE_ERROR_TYPE))))
+      (local.set $glyph (call $hostValueNext (local.get $glyph)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $pathLength (local.get $mark)))
+
+  ;; Validates the text chunks in array field $name, each under
+  ;; `<label>.<name>[index]`.
+  (func $validateChunks (param $array i32) (param $name i32)
+    (local $mark i32) (local $element i32) (local $index i32) (local $count i32)
+    (local.set $mark (global.get $pathLength))
+    (local.set $count (call $count (local.get $array)))
+    (local.set $element (call $hostValueFirstChild (local.get $array)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (global.set $pathLength (local.get $mark))
+      (call $pathField (local.get $name))
+      (call $pathIndex (local.get $index))
+      (call $validateTextChunk (local.get $element))
+      (local.set $element (call $hostValueNext (local.get $element)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $pathLength (local.get $mark)))
+
+  ;; Whether the elements of $list whose nodeIdentifier is $identifier
+  ;; equal the elements of $nodeList exactly, in order.
+  (func $filteredEqual (param $nodeList i32) (param $list i32) (param $identifier i32) (result i32)
+    (local $remaining i32) (local $nodeElement i32) (local $element i32) (local $index i32) (local $count i32)
+    (local.set $remaining (call $count (local.get $nodeList)))
+    (local.set $nodeElement (call $hostValueFirstChild (local.get $nodeList)))
+    (local.set $count (call $count (local.get $list)))
+    (local.set $element (call $hostValueFirstChild (local.get $list)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $textEqual (call $get (local.get $element) (global.get $N_nodeIdentifier)) (local.get $identifier))
+        (then
+          (if (i32.eqz (local.get $remaining)) (then (return (i32.const 0))))
+          (if (i32.eqz (call $exactlyEqual (local.get $nodeElement) (local.get $element))) (then (return (i32.const 0))))
+          (local.set $nodeElement (call $hostValueNext (local.get $nodeElement)))
+          (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))))
+      (local.set $element (call $hostValueNext (local.get $element)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (i32.eqz (local.get $remaining)))
+
+  ;; Validates the roots and the nodes of $artifact; nodes have the fields
+  ;; of list $fields, and with $metrics a rectangle and text chunks. Returns
+  ;; the node count.
+  (func $validateNodes (param $side i32) (param $label i32) (param $artifact i32) (param $fields i32) (param $metrics i32)
+    (result i32)
+    (local $state i32) (local $nodes i32) (local $count i32) (local $node i32) (local $index i32) (local $identifier i32)
+    (local $record i32)
+    (local.set $state (call $side (local.get $side)))
+    (global.set $pathLength (local.get $label))
+    (call $checkUniqueStrings (local.get $artifact) (global.get $N_nodeIdentifiers))
+    (if (i32.eqz (call $count (call $get (local.get $artifact) (global.get $N_nodeIdentifiers))))
+      (then (call $failAt (local.get $label) (global.get $L_atLeastOneRoot))))
+    (call $checkArray (local.get $artifact) (global.get $N_nodes))
+    (local.set $nodes (call $get (local.get $artifact) (global.get $N_nodes)))
+    (local.set $count (call $count (local.get $nodes)))
+    (call $nodesBegin (local.get $side) (local.get $nodes) (local.get $count))
+    (local.set $node (call $hostValueFirstChild (local.get $nodes)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (global.set $pathLength (local.get $label))
+      (call $pathField (global.get $N_nodes))
+      (call $pathIndex (local.get $index))
+      (call $requireExactFields (local.get $node) (local.get $fields) (i32.const -1))
+      (call $checkString (local.get $node) (global.get $N_nodeIdentifier) (i32.const 0))
+      (local.set $identifier (call $get (local.get $node) (global.get $N_nodeIdentifier)))
+      (if (i32.ge_s (call $lookupNode (local.get $side) (local.get $identifier)) (i32.const 0))
+        (then (call $failAtValue (local.get $label) (global.get $L_repeatedIdentifier) (local.get $identifier))))
+      (call $mapSetText (i32.load offset=16 (local.get $state)) (local.get $identifier) (local.get $index))
+      (local.set $record (call $nodeRecord (local.get $side) (local.get $index)))
+      (i32.store (local.get $record) (local.get $node))
+      (i32.store offset=4 (local.get $record) (local.get $identifier))
+      (i32.store offset=28 (local.get $record) (call $get (local.get $node) (global.get $N_childIdentifiers)))
+      (call $checkUniqueStrings (local.get $node) (global.get $N_childIdentifiers))
+      (if (local.get $metrics)
+        (then
+          (call $checkRectangle (local.get $node) (global.get $N_rectangle) (i32.const 1))
+          (call $checkArray (local.get $node) (global.get $N_textChunks))
+          (call $validateChunks (call $get (local.get $node) (global.get $N_textChunks)) (global.get $N_textChunks))))
+      (local.set $node (call $hostValueNext (local.get $node)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.get $count))
+
+  (func $validateViewport (param $artifact i32) (param $label i32)
+    (local $viewport i32)
+    (global.set $pathLength (local.get $label))
+    (call $pathField (global.get $N_viewport))
+    (local.set $viewport (call $get (local.get $artifact) (global.get $N_viewport)))
+    (call $requireExactFields (local.get $viewport) (global.get $F_size) (i32.const -1))
+    (call $checkFinite (local.get $viewport) (global.get $N_width) (i32.const 1))
+    (call $checkFinite (local.get $viewport) (global.get $N_height) (i32.const 1))
+    (global.set $pathLength (local.get $label)))
+
+  (func $validateMetrics (param $side i32)
+    (local $state i32) (local $label i32) (local $artifact i32) (local $count i32) (local $node i32) (local $index i32)
+    (local $identifier i32) (local $record i32) (local $included i32) (local $element i32) (local $elementCount i32)
+    (local $list i32)
+    (local.set $state (call $side (local.get $side)))
+    (local.set $label (call $pathLabel (local.get $side)))
+    (local.set $artifact (i32.load (local.get $state)))
+    (call $requireExactFields (local.get $artifact) (global.get $F_metrics) (i32.const -1))
+    (if (i32.eqz (call $isText (call $get (local.get $artifact) (global.get $N_kind)) (global.get $L_metricsKind)))
+      (then (call $failAt (local.get $label) (global.get $L_kindMustMetrics))))
+    (call $requireVersion (local.get $artifact) (local.get $label) (i32.const 3))
+    (call $checkString (local.get $artifact) (global.get $N_sizingSource) (i32.const 0))
+    (call $checkString (local.get $artifact) (global.get $N_worldKey) (i32.const 0))
+    (call $validateViewport (local.get $artifact) (local.get $label))
+    (call $checkUniqueStrings (local.get $artifact) (global.get $N_includedNodeIdentifiers))
+    (local.set $count (call $validateNodes (local.get $side) (local.get $label) (local.get $artifact)
+      (global.get $F_metricsNode) (i32.const 1)))
+    (local.set $included (call $get (local.get $artifact) (global.get $N_includedNodeIdentifiers)))
+    (if (i32.ne (local.get $count) (call $count (local.get $included)))
+      (then (call $failAt (local.get $label) (global.get $L_includedEvery))))
+    (local.set $elementCount (call $count (local.get $included)))
+    (local.set $element (call $hostValueFirstChild (local.get $included)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $elementCount)))
+      (if (i32.lt_s (call $lookupNode (local.get $side) (local.get $element)) (i32.const 0))
+        (then (call $failAt (local.get $label) (global.get $L_includedUnknown))))
+      (local.set $element (call $hostValueNext (local.get $element)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (call $traverse (local.get $side) (call $get (local.get $artifact) (global.get $N_nodeIdentifiers)) (i32.const 0))
+
+    ;; Text chunks.
+    (global.set $pathLength (local.get $label))
+    (call $checkArray (local.get $artifact) (global.get $N_textChunks))
+    (local.set $list (call $get (local.get $artifact) (global.get $N_textChunks)))
+    (i32.store offset=48 (local.get $state) (local.get $list))
+    (local.set $elementCount (call $count (local.get $list)))
+    (local.set $element (call $hostValueFirstChild (local.get $list)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $elementCount)))
+      (global.set $pathLength (local.get $label))
+      (call $pathField (global.get $N_textChunks))
+      (call $pathIndex (local.get $index))
+      (call $validateTextChunk (local.get $element))
+      (if (i32.lt_s (call $lookupNode (local.get $side) (call $get (local.get $element) (global.get $N_nodeIdentifier))) (i32.const 0))
+        (then (call $failAt (global.get $pathLength) (global.get $L_nodeUnresolved))))
+      (local.set $element (call $hostValueNext (local.get $element)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+
+    ;; Node chunks agree with the flat list.
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (call $nodeRecord (local.get $side) (local.get $index)))
+      (local.set $node (i32.load (local.get $record)))
+      (local.set $identifier (i32.load offset=4 (local.get $record)))
+      (if (i32.eqz (call $filteredEqual (call $get (local.get $node) (global.get $N_textChunks))
+            (i32.load offset=48 (local.get $state)) (local.get $identifier)))
+        (then (call $failNode (local.get $label) (local.get $identifier) (global.get $L_chunksInconsistent))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; A paint artifact: the scene nodes of a paint command record, its
+  ;; operations and its compositing groups.
+  (func $validatePaint (param $side i32)
+    (local $state i32) (local $label i32) (local $artifact i32) (local $index i32) (local $record i32) (local $mark i32)
+    (local $elementCount i32) (local $operations i32) (local $operationSet i32) (local $key i32) (local $operation i32)
+    (local $groups i32) (local $group i32) (local $groupMap i32) (local $kind i32) (local $contentFields i32) (local $end i32)
+    (local $identifier i32) (local $value i32)
+    (local.set $state (call $side (local.get $side)))
+    (local.set $label (call $pathLabel (local.get $side)))
+    (local.set $artifact (i32.load (local.get $state)))
+    (call $requireExactFields (local.get $artifact) (global.get $F_paint) (i32.const -1))
+    (if (i32.eqz (call $isText (call $get (local.get $artifact) (global.get $N_kind)) (global.get $L_paintKind)))
+      (then (call $failAt (local.get $label) (global.get $L_kindMustPaint))))
+    (call $requireVersion (local.get $artifact) (local.get $label) (i32.const 1))
+    (call $validateViewport (local.get $artifact) (local.get $label))
+    (drop (call $validateNodes (local.get $side) (local.get $label) (local.get $artifact) (global.get $F_paintNode) (i32.const 0)))
+    (call $traverse (local.get $side) (call $get (local.get $artifact) (global.get $N_nodeIdentifiers)) (i32.const 0))
+
+    ;; Paint operations.
+    (global.set $pathLength (local.get $label))
+    (call $checkArray (local.get $artifact) (global.get $N_paintOperations))
+    (local.set $operations (call $get (local.get $artifact) (global.get $N_paintOperations)))
+    (local.set $elementCount (call $count (local.get $operations)))
+    (i32.store offset=20 (local.get $state) (local.get $operations))
+    (i32.store offset=24 (local.get $state) (local.get $elementCount))
+    (i32.store offset=28 (local.get $state) (call $allocateTransient (i32.shl (local.get $elementCount) (i32.const 4))))
+    (memory.fill (i32.load offset=28 (local.get $state)) (i32.const 0) (i32.shl (local.get $elementCount) (i32.const 4)))
+    (local.set $operationSet (call $mapCreate (local.get $elementCount)))
+    (local.set $operation (call $hostValueFirstChild (local.get $operations)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $elementCount)))
+      (global.set $pathLength (local.get $label))
+      (call $pathField (global.get $N_paintOperations))
+      (call $pathIndex (local.get $index))
+      (call $validatePaintOperation (local.get $operation))
+      (local.set $record (call $lookupNode (local.get $side) (call $get (local.get $operation) (global.get $N_nodeIdentifier))))
+      (if (i32.lt_s (local.get $record) (i32.const 0))
+        (then (call $failAt (global.get $pathLength) (global.get $L_nodeUnresolved))))
+      (local.set $key (call $numberKey (call $number (call $get (local.get $operation) (global.get $N_operationIndex)))))
+      (if (i32.ge_s (call $mapGet (local.get $operationSet) (local.get $key) (i32.const 8)) (i32.const 0))
+        (then (call $failAt (local.get $label) (global.get $L_operationRepeated))))
+      (call $mapSet (local.get $operationSet) (local.get $key) (i32.const 8) (i32.const 0))
+      (i32.store (call $operationRecord (local.get $side) (local.get $index)) (local.get $operation))
+      (i32.store offset=4 (call $operationRecord (local.get $side) (local.get $index)) (local.get $record))
+      (local.set $operation (call $hostValueNext (local.get $operation)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+
+    ;; Compositing groups.
+    (global.set $pathLength (local.get $label))
+    (call $checkArray (local.get $artifact) (global.get $N_compositingGroups))
+    (local.set $groups (call $get (local.get $artifact) (global.get $N_compositingGroups)))
+    (local.set $elementCount (call $count (local.get $groups)))
+    (i32.store offset=32 (local.get $state) (local.get $groups))
+    (i32.store offset=36 (local.get $state) (local.get $elementCount))
+    (i32.store offset=40 (local.get $state) (call $allocateTransient (i32.shl (local.get $elementCount) (i32.const 2))))
+    (local.set $groupMap (call $mapCreate (local.get $elementCount)))
+    (i32.store offset=44 (local.get $state) (local.get $groupMap))
+    (local.set $group (call $hostValueFirstChild (local.get $groups)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $elementCount)))
+      (global.set $pathLength (local.get $label))
+      (call $pathField (global.get $N_compositingGroups))
+      (call $pathIndex (local.get $index))
+      (local.set $mark (global.get $pathLength))
+      (call $requireRecord (local.get $group))
+      (call $checkString (local.get $group) (global.get $N_kind) (i32.const 0))
+      (local.set $kind (call $get (local.get $group) (global.get $N_kind)))
+      (local.set $contentFields (i32.const -2))
+      (if (call $isText (local.get $kind) (global.get $N_opacity)) (then (local.set $contentFields (global.get $F_opacityGroup))))
+      (if (call $isText (local.get $kind) (global.get $N_blendLayer)) (then (local.set $contentFields (global.get $F_blendGroup))))
+      (if (i32.or (call $isText (local.get $kind) (global.get $N_backdropFilter))
+            (i32.or (call $isText (local.get $kind) (global.get $N_maskLayer)) (call $isText (local.get $kind) (global.get $N_background))))
+        (then (local.set $contentFields (i32.const -1))))
+      (if (i32.eq (local.get $contentFields) (i32.const -2))
+        (then (call $failAtValue (local.get $mark) (global.get $L_kindUnsupported) (local.get $kind))))
+      (call $requireExactFields (local.get $group) (global.get $F_group) (local.get $contentFields))
+      (call $checkString (local.get $group) (global.get $N_identifier) (i32.const 0))
+      (if (i32.ne (call $tagOf (call $get (local.get $group) (global.get $N_nodeIndex))) (i32.const 1))
+        (then (call $checkNonnegative (local.get $group) (global.get $N_nodeIndex))))
+      (call $checkNonnegative (local.get $group) (global.get $N_startCommandIndex))
+      (call $checkNonnegative (local.get $group) (global.get $N_endCommandIndex))
+      (call $checkNonnegative (local.get $group) (global.get $N_startOperationIndex))
+      (local.set $end (call $get (local.get $group) (global.get $N_endOperationIndex)))
+      (if (i32.or (i32.eqz (call $isInteger (local.get $end))) (f64.lt (call $number (local.get $end)) (f64.const -1)))
+        (then (call $failAt (local.get $mark) (global.get $L_endOperation))))
+      (call $checkBoolean (local.get $group) (global.get $N_stackingContext))
+      (call $checkString (local.get $group) (global.get $N_nodeIdentifier) (i32.const 1))
+      (if (i32.ne
+            (i32.eq (call $tagOf (call $get (local.get $group) (global.get $N_nodeIndex))) (i32.const 1))
+            (i32.eq (call $tagOf (call $get (local.get $group) (global.get $N_nodeIdentifier))) (i32.const 1)))
+        (then (call $failAt (local.get $mark) (global.get $L_identityInconsistent))))
+      (if (call $get (local.get $group) (global.get $N_opacity))
+        (then (call $checkFinite (local.get $group) (global.get $N_opacity) (i32.const 0))))
+      (if (call $get (local.get $group) (global.get $N_blendMode))
+        (then (call $checkString (local.get $group) (global.get $N_blendMode) (i32.const 0))))
+      (if (i32.ne
+            (f64.ne (call $number (call $get (local.get $group) (global.get $N_stackingContext))) (f64.const 0))
+            (i32.or (call $isText (local.get $kind) (global.get $N_opacity)) (call $isText (local.get $kind) (global.get $N_backdropFilter))))
+        (then
+          (call $messageBegin)
+          (call $messagePath (local.get $mark))
+          (call $messageLiteral (global.get $L_stackingInconsistent))
+          (call $messagePath (local.get $mark))
+          (call $messageLiteral (global.get $L_kindPeriod))
+          (call $fail (global.get $COMPARE_ERROR_TYPE))))
+      (local.set $identifier (call $get (local.get $group) (global.get $N_identifier)))
+      (if (i32.ge_s (call $mapGetText (local.get $groupMap) (local.get $identifier)) (i32.const 0))
+        (then (call $failAt (local.get $label) (global.get $L_groupRepeated))))
+      (call $mapSetText (local.get $groupMap) (local.get $identifier) (local.get $index))
+      (local.set $value (call $get (local.get $group) (global.get $N_nodeIdentifier)))
+      (if (i32.ne (call $tagOf (local.get $value)) (i32.const 1))
+        (then
+          (if (i32.lt_s (call $lookupNode (local.get $side) (local.get $value)) (i32.const 0))
+            (then (call $failAt (local.get $mark) (global.get $L_nodeUnresolved))))))
+      (i32.store (i32.add (i32.load offset=40 (local.get $state)) (i32.shl (local.get $index) (i32.const 2))) (local.get $group))
+      (local.set $group (call $hostValueNext (local.get $group)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+
+    ;; Group references of the operations.
+    (local.set $elementCount (i32.load offset=24 (local.get $state)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $elementCount)))
+      (local.set $operation (i32.load (call $operationRecord (local.get $side) (local.get $index))))
+      (call $requireKnownGroups (local.get $side) (local.get $operation) (local.get $index) (global.get $N_compositingGroupIdentifiers))
+      (call $requireKnownGroups (local.get $side) (local.get $operation) (local.get $index) (global.get $N_stackingContextIdentifiers))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  (func $requireKnownGroups (param $side i32) (param $operation i32) (param $position i32) (param $field i32)
+    (local $identifiers i32) (local $identifier i32) (local $index i32) (local $count i32)
+    (local.set $identifiers (call $get (local.get $operation) (local.get $field)))
+    (local.set $count (call $count (local.get $identifiers)))
+    (local.set $identifier (call $hostValueFirstChild (local.get $identifiers)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.lt_s (call $mapGetText (i32.load offset=44 (call $side (local.get $side))) (local.get $identifier)) (i32.const 0))
+        (then
+          (global.set $pathLength (i32.load offset=56 (call $side (local.get $side))))
+          (call $pathField (global.get $N_paintOperations))
+          (call $pathIndex (local.get $position))
+          (call $pathField (local.get $field))
+          (call $failAt (global.get $pathLength) (global.get $L_unknownGroup))))
+      (local.set $identifier (call $hostValueNext (local.get $identifier)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  (func $requireCompatibleViewport
+    (call $requireSameViewportField (global.get $N_width))
+    (call $requireSameViewportField (global.get $N_height)))
+  (func $requireSameViewportField (param $name i32)
+    (local $baseline i32) (local $current i32)
+    (local.set $baseline (call $get (call $get (i32.load (call $side (i32.const 0))) (global.get $N_viewport)) (local.get $name)))
+    (local.set $current (call $get (call $get (i32.load (call $side (i32.const 1))) (global.get $N_viewport)) (local.get $name)))
+    (if (i32.eqz (call $objectIs (local.get $baseline) (local.get $current)))
+      (then
+        (call $messageBegin)
+        (call $messageLiteral (global.get $L_viewportDiffers))
+        (call $messageLiteral (local.get $name))
+        (call $messageLiteral (global.get $L_differsBaseline))
+        (call $messageJson (local.get $baseline))
+        (call $messageLiteral (global.get $L_commaCurrent))
+        (call $messageJson (local.get $current))
+        (call $messageLiteral (global.get $L_period))
+        (call $fail (global.get $COMPARE_ERROR_RANGE)))))
+
+  ;; ---- Alignment
+
+  ;; Whether baseline item $left and current item $right share a key:
+  ;; mode 0 always; mode 1 snapshot node records by source kind (elements by
+  ;; local name and namespace); mode 2 operation records by kind and node
+  ;; token; mode 3 compositing groups by kind and node token.
+  (func $keyEqual (param $mode i32) (param $left i32) (param $right i32) (result i32)
+    (local $leftSource i32) (local $rightSource i32) (local $leftElement i32) (local $rightElement i32)
+    (local $leftNamespace i32) (local $rightNamespace i32) (local $leftNode i32) (local $rightNode i32)
+    (if (i32.eqz (local.get $mode)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $mode) (i32.const 3))
+      (then
+        (if (i32.eqz (call $textEqual
+              (call $get (call $groupAt (i32.const 0) (local.get $left)) (global.get $N_kind))
+              (call $get (call $groupAt (i32.const 1) (local.get $right)) (global.get $N_kind))))
+          (then (return (i32.const 0))))
+        (local.set $leftNode (call $groupNodeRecord (i32.const 0) (call $groupAt (i32.const 0) (local.get $left))))
+        (local.set $rightNode (call $groupNodeRecord (i32.const 1) (call $groupAt (i32.const 1) (local.get $right))))
+        (if (i32.or (i32.eqz (local.get $leftNode)) (i32.eqz (local.get $rightNode)))
+          (then (return (i32.eq (local.get $leftNode) (local.get $rightNode)))))
+        (return (call $tokensEqual (local.get $leftNode) (local.get $rightNode)))))
+    (if (i32.eq (local.get $mode) (i32.const 1))
+      (then
+        (local.set $leftSource (call $get (i32.load (call $nodeRecord (i32.const 0) (local.get $left))) (global.get $N_source)))
+        (local.set $rightSource (call $get (i32.load (call $nodeRecord (i32.const 1) (local.get $right))) (global.get $N_source)))
+        (local.set $leftElement (call $isText (call $get (local.get $leftSource) (global.get $N_kind)) (global.get $N_element)))
+        (local.set $rightElement (call $isText (call $get (local.get $rightSource) (global.get $N_kind)) (global.get $N_element)))
+        (if (i32.eqz (i32.or (local.get $leftElement) (local.get $rightElement)))
+          (then (return (call $textEqual (call $get (local.get $leftSource) (global.get $N_kind))
+            (call $get (local.get $rightSource) (global.get $N_kind))))))
+        (if (i32.eqz (i32.and (local.get $leftElement) (local.get $rightElement))) (then (return (i32.const 0))))
+        (if (i32.eqz (call $textEqual (call $get (local.get $leftSource) (global.get $N_localName))
+              (call $get (local.get $rightSource) (global.get $N_localName))))
+          (then (return (i32.const 0))))
+        (local.set $leftNamespace (call $get (local.get $leftSource) (global.get $N_namespace)))
+        (local.set $rightNamespace (call $get (local.get $rightSource) (global.get $N_namespace)))
+        (return (call $stringsEqual
+          (call $textPointer (local.get $leftNamespace))
+          (select (i32.const 0) (call $textLength (local.get $leftNamespace)) (i32.eq (call $tagOf (local.get $leftNamespace)) (i32.const 1)))
+          (call $textPointer (local.get $rightNamespace))
+          (select (i32.const 0) (call $textLength (local.get $rightNamespace)) (i32.eq (call $tagOf (local.get $rightNamespace)) (i32.const 1)))))))
+    (if (i32.eqz (call $textEqual
+          (call $get (i32.load (call $operationRecord (i32.const 0) (local.get $left))) (global.get $N_kind))
+          (call $get (i32.load (call $operationRecord (i32.const 1) (local.get $right))) (global.get $N_kind))))
+      (then (return (i32.const 0))))
+    (local.set $leftNode (call $nodeRecord (i32.const 0) (i32.load offset=4 (call $operationRecord (i32.const 0) (local.get $left)))))
+    (local.set $rightNode (call $nodeRecord (i32.const 1) (i32.load offset=4 (call $operationRecord (i32.const 1) (local.get $right)))))
+    (call $tokensEqual (local.get $leftNode) (local.get $rightNode)))
+
+  (func $tokensEqual (param $left i32) (param $right i32) (result i32)
+    (i32.and
+      (i32.eq (i32.load offset=20 (local.get $left)) (i32.load offset=20 (local.get $right)))
+      (i32.eq (i32.load offset=24 (local.get $left)) (i32.load offset=24 (local.get $right)))))
+
+  ;; The longest common subsequence alignment of the item lists: pairs of
+  ;; (baseline index or -1, current index or -1), count in $alignmentCount.
+  (func $align (param $mode i32) (param $baseline i32) (param $baselineCount i32) (param $current i32) (param $currentCount i32) (result i32)
+    (local $columns i32) (local $table i32) (local $row i32) (local $column i32) (local $value i32) (local $alignment i32) (local $count i32)
+    (local $right i32) (local $down i32)
+    (local.set $columns (i32.add (local.get $currentCount) (i32.const 1)))
+    (local.set $table (call $allocateTransient
+      (i32.shl (i32.mul (i32.add (local.get $baselineCount) (i32.const 1)) (local.get $columns)) (i32.const 2))))
+    (memory.fill (local.get $table) (i32.const 0)
+      (i32.shl (i32.mul (i32.add (local.get $baselineCount) (i32.const 1)) (local.get $columns)) (i32.const 2)))
+    (local.set $row (local.get $baselineCount))
+    (block $rowsDone (loop $rows
+      (br_if $rowsDone (i32.eqz (local.get $row)))
+      (local.set $row (i32.sub (local.get $row) (i32.const 1)))
+      (local.set $column (local.get $currentCount))
+      (block $columnsDone (loop $columnsLoop
+        (br_if $columnsDone (i32.eqz (local.get $column)))
+        (local.set $column (i32.sub (local.get $column) (i32.const 1)))
+        (if (call $keyEqual (local.get $mode)
+              (i32.load (i32.add (local.get $baseline) (i32.shl (local.get $row) (i32.const 2))))
+              (i32.load (i32.add (local.get $current) (i32.shl (local.get $column) (i32.const 2)))))
+          (then (local.set $value (i32.add (call $lengthAt (local.get $table) (local.get $columns)
+            (i32.add (local.get $row) (i32.const 1)) (i32.add (local.get $column) (i32.const 1))) (i32.const 1))))
+          (else
+            (local.set $down (call $lengthAt (local.get $table) (local.get $columns) (i32.add (local.get $row) (i32.const 1)) (local.get $column)))
+            (local.set $right (call $lengthAt (local.get $table) (local.get $columns) (local.get $row) (i32.add (local.get $column) (i32.const 1))))
+            (local.set $value (select (local.get $down) (local.get $right) (i32.ge_u (local.get $down) (local.get $right))))))
+        (i32.store (i32.add (local.get $table) (i32.shl (i32.add (i32.mul (local.get $row) (local.get $columns)) (local.get $column)) (i32.const 2)))
+          (local.get $value))
+        (br $columnsLoop)))
+      (br $rows)))
+    (local.set $alignment (call $allocateTransient
+      (i32.shl (i32.add (local.get $baselineCount) (local.get $currentCount)) (i32.const 3))))
+    (local.set $row (i32.const 0))
+    (local.set $column (i32.const 0))
+    (block $done (loop $walk
+      (br_if $done (i32.and (i32.ge_u (local.get $row) (local.get $baselineCount)) (i32.ge_u (local.get $column) (local.get $currentCount))))
+      (block $stepped
+        (if (if (result i32) (i32.and (i32.lt_u (local.get $row) (local.get $baselineCount)) (i32.lt_u (local.get $column) (local.get $currentCount)))
+              (then (call $keyEqual (local.get $mode)
+                (i32.load (i32.add (local.get $baseline) (i32.shl (local.get $row) (i32.const 2))))
+                (i32.load (i32.add (local.get $current) (i32.shl (local.get $column) (i32.const 2))))))
+              (else (i32.const 0)))
+          (then
+            (call $alignmentPut (local.get $alignment) (local.get $count) (local.get $row) (local.get $column))
+            (local.set $row (i32.add (local.get $row) (i32.const 1)))
+            (local.set $column (i32.add (local.get $column) (i32.const 1)))
+            (br $stepped)))
+        (if (if (result i32) (i32.lt_u (local.get $column) (local.get $currentCount))
+              (then (if (result i32) (i32.eq (local.get $row) (local.get $baselineCount))
+                (then (i32.const 1))
+                (else (i32.ge_u
+                  (call $lengthAt (local.get $table) (local.get $columns) (local.get $row) (i32.add (local.get $column) (i32.const 1)))
+                  (call $lengthAt (local.get $table) (local.get $columns) (i32.add (local.get $row) (i32.const 1)) (local.get $column))))))
+              (else (i32.const 0)))
+          (then
+            (call $alignmentPut (local.get $alignment) (local.get $count) (i32.const -1) (local.get $column))
+            (local.set $column (i32.add (local.get $column) (i32.const 1)))
+            (br $stepped)))
+        (call $alignmentPut (local.get $alignment) (local.get $count) (local.get $row) (i32.const -1))
+        (local.set $row (i32.add (local.get $row) (i32.const 1))))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $walk)))
+    (global.set $alignmentCount (local.get $count))
+    (local.get $alignment))
+  (func $lengthAt (param $table i32) (param $columns i32) (param $row i32) (param $column i32) (result i32)
+    (i32.load (i32.add (local.get $table) (i32.shl (i32.add (i32.mul (local.get $row) (local.get $columns)) (local.get $column)) (i32.const 2)))))
+  (func $alignmentPut (param $alignment i32) (param $index i32) (param $baseline i32) (param $current i32)
+    (i32.store (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3))) (local.get $baseline))
+    (i32.store offset=4 (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3))) (local.get $current)))
+
+  ;; ---- Changes
+
+  (func $listAppend (param $list i32) (param $item i32)
+    (i32.store (local.get $item) (i32.const 0))
+    (if (i32.eqz (i32.load (local.get $list)))
+      (then (i32.store (local.get $list) (local.get $item)))
+      (else (i32.store (i32.load offset=4 (local.get $list)) (local.get $item))))
+    (i32.store offset=4 (local.get $list) (local.get $item)))
+
+  ;; A change: kind literal, values (entries), node paths and identifiers
+  ;; (0: null path, omitted identifier), field path.
+  (func $addChange (param $kind i32) (param $baseline i32) (param $current i32) (param $baselinePath i32) (param $currentPath i32)
+      (param $fieldPath i32) (param $baselineIdentifier i32) (param $currentIdentifier i32)
+    (local $item i32)
+    (local.set $item (call $allocateTransient (i32.const 36)))
+    (i32.store offset=4 (local.get $item) (local.get $kind))
+    (i32.store offset=8 (local.get $item) (local.get $baseline))
+    (i32.store offset=12 (local.get $item) (local.get $current))
+    (i32.store offset=16 (local.get $item) (local.get $baselinePath))
+    (i32.store offset=20 (local.get $item) (local.get $currentPath))
+    (i32.store offset=24 (local.get $item) (local.get $fieldPath))
+    (i32.store offset=28 (local.get $item) (local.get $baselineIdentifier))
+    (i32.store offset=32 (local.get $item) (local.get $currentIdentifier))
+    (call $listAppend (global.get $CHANGE_LIST) (local.get $item)))
+
+  (func $appendValueChanges (param $baseline i32) (param $current i32) (param $baselinePath i32) (param $currentPath i32)
+      (param $fieldPath i32) (param $baselineIdentifier i32) (param $currentIdentifier i32)
+    (local $baselineCount i32) (local $currentCount i32) (local $shared i32) (local $index i32)
+    (local $baselineChild i32) (local $currentChild i32) (local $key i32) (local $value i32)
+    (if (call $objectIs (local.get $baseline) (local.get $current)) (then (return)))
+    (if (i32.and (i32.eq (call $tagOf (local.get $baseline)) (i32.const 6)) (i32.eq (call $tagOf (local.get $current)) (i32.const 6)))
+      (then
+        (local.set $baselineCount (call $count (local.get $baseline)))
+        (local.set $currentCount (call $count (local.get $current)))
+        (local.set $shared (select (local.get $baselineCount) (local.get $currentCount)
+          (i32.lt_u (local.get $baselineCount) (local.get $currentCount))))
+        (local.set $baselineChild (call $hostValueFirstChild (local.get $baseline)))
+        (local.set $currentChild (call $hostValueFirstChild (local.get $current)))
+        (block $done (loop $sharedElements
+          (br_if $done (i32.ge_u (local.get $index) (local.get $shared)))
+          (call $appendValueChanges (local.get $baselineChild) (local.get $currentChild) (local.get $baselinePath) (local.get $currentPath)
+            (call $appendIndex (local.get $fieldPath) (local.get $index)) (local.get $baselineIdentifier) (local.get $currentIdentifier))
+          (local.set $baselineChild (call $hostValueNext (local.get $baselineChild)))
+          (local.set $currentChild (call $hostValueNext (local.get $currentChild)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $sharedElements)))
+        (block $done (loop $removed
+          (br_if $done (i32.ge_u (local.get $index) (local.get $baselineCount)))
+          (call $addChange (global.get $N_removed) (local.get $baselineChild) (global.get $NULL) (local.get $baselinePath) (local.get $currentPath)
+            (call $appendIndex (local.get $fieldPath) (local.get $index)) (local.get $baselineIdentifier) (local.get $currentIdentifier))
+          (local.set $baselineChild (call $hostValueNext (local.get $baselineChild)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $removed)))
+        (local.set $index (local.get $shared))
+        (block $done (loop $added
+          (br_if $done (i32.ge_u (local.get $index) (local.get $currentCount)))
+          (call $addChange (global.get $N_added) (global.get $NULL) (local.get $currentChild) (local.get $baselinePath) (local.get $currentPath)
+            (call $appendIndex (local.get $fieldPath) (local.get $index)) (local.get $baselineIdentifier) (local.get $currentIdentifier))
+          (local.set $currentChild (call $hostValueNext (local.get $currentChild)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $added)))
+        (return)))
+    (if (i32.and (i32.eq (call $tagOf (local.get $baseline)) (i32.const 5)) (i32.eq (call $tagOf (local.get $current)) (i32.const 5)))
+      (then
+        ;; Baseline fields in order, then the fields only the current has.
+        (local.set $baselineCount (call $count (local.get $baseline)))
+        (local.set $key (call $hostValueFirstChild (local.get $baseline)))
+        (block $done (loop $fields
+          (br_if $done (i32.ge_u (local.get $index) (local.get $baselineCount)))
+          (local.set $value (call $field (local.get $current) (call $textPointer (local.get $key)) (call $textLength (local.get $key))))
+          (if (local.get $value)
+            (then
+              (call $appendValueChanges (call $hostValueNext (local.get $key)) (local.get $value) (local.get $baselinePath) (local.get $currentPath)
+                (call $arrayAppend (local.get $fieldPath) (local.get $key)) (local.get $baselineIdentifier) (local.get $currentIdentifier)))
+            (else
+              (call $addChange (global.get $N_removed) (call $hostValueNext (local.get $key)) (global.get $NULL)
+                (local.get $baselinePath) (local.get $currentPath)
+                (call $arrayAppend (local.get $fieldPath) (local.get $key)) (local.get $baselineIdentifier) (local.get $currentIdentifier))))
+          (local.set $key (call $hostValueNext (call $hostValueNext (local.get $key))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $fields)))
+        (local.set $currentCount (call $count (local.get $current)))
+        (local.set $key (call $hostValueFirstChild (local.get $current)))
+        (local.set $index (i32.const 0))
+        (block $done (loop $fields
+          (br_if $done (i32.ge_u (local.get $index) (local.get $currentCount)))
+          (if (i32.eqz (call $field (local.get $baseline) (call $textPointer (local.get $key)) (call $textLength (local.get $key))))
+            (then
+              (call $addChange (global.get $N_added) (global.get $NULL) (call $hostValueNext (local.get $key))
+                (local.get $baselinePath) (local.get $currentPath)
+                (call $arrayAppend (local.get $fieldPath) (local.get $key)) (local.get $baselineIdentifier) (local.get $currentIdentifier))))
+          (local.set $key (call $hostValueNext (call $hostValueNext (local.get $key))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $fields)))
+        (return)))
+    (call $addChange (global.get $N_changed) (local.get $baseline) (local.get $current) (local.get $baselinePath) (local.get $currentPath)
+      (local.get $fieldPath) (local.get $baselineIdentifier) (local.get $currentIdentifier)))
+
+  ;; ---- Snapshot comparison
+
+  (func $compareSnapshotPair (param $baselineRecord i32) (param $currentRecord i32) (param $baselinePath i32) (param $currentPath i32)
+    (local $baselineNode i32) (local $currentNode i32) (local $baselineChildren i32) (local $baselineCount i32)
+    (local $currentChildren i32) (local $currentCount i32) (local $alignment i32) (local $alignmentCount i32) (local $index i32)
+    (local $baselineIndex i32) (local $currentIndex i32) (local $child i32)
+    (local.set $baselineNode (call $nodeRecord (i32.const 0) (local.get $baselineRecord)))
+    (local.set $currentNode (call $nodeRecord (i32.const 1) (local.get $currentRecord)))
+    (call $appendValueChanges
+      (call $get (i32.load (local.get $baselineNode)) (global.get $N_source))
+      (call $get (i32.load (local.get $currentNode)) (global.get $N_source))
+      (local.get $baselinePath) (local.get $currentPath) (call $fieldPath (global.get $N_source))
+      (i32.load offset=4 (local.get $baselineNode)) (i32.load offset=4 (local.get $currentNode)))
+    (local.set $baselineChildren (call $childRecords (i32.const 0) (local.get $baselineRecord)))
+    (local.set $baselineCount (global.get $childCount))
+    (local.set $currentChildren (call $childRecords (i32.const 1) (local.get $currentRecord)))
+    (local.set $currentCount (global.get $childCount))
+    (local.set $alignment (call $align (i32.const 1) (local.get $baselineChildren) (local.get $baselineCount)
+      (local.get $currentChildren) (local.get $currentCount)))
+    (local.set $alignmentCount (global.get $alignmentCount))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $alignmentCount)))
+      (local.set $baselineIndex (i32.load (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $currentIndex (i32.load offset=4 (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.lt_s (local.get $baselineIndex) (i32.const 0))
+        (then
+          (local.set $child (call $nodeRecord (i32.const 1)
+            (i32.load (i32.add (local.get $currentChildren) (i32.shl (local.get $currentIndex) (i32.const 2))))))
+          (call $addChange (global.get $N_added) (global.get $NULL) (call $get (i32.load (local.get $child)) (global.get $N_source))
+            (i32.const 0) (call $appendIndex (local.get $currentPath) (local.get $currentIndex))
+            (call $fieldPath (global.get $N_node)) (i32.const 0) (i32.load offset=4 (local.get $child))))
+        (else
+          (if (i32.lt_s (local.get $currentIndex) (i32.const 0))
+            (then
+              (local.set $child (call $nodeRecord (i32.const 0)
+                (i32.load (i32.add (local.get $baselineChildren) (i32.shl (local.get $baselineIndex) (i32.const 2))))))
+              (call $addChange (global.get $N_removed) (call $get (i32.load (local.get $child)) (global.get $N_source)) (global.get $NULL)
+                (call $appendIndex (local.get $baselinePath) (local.get $baselineIndex)) (i32.const 0)
+                (call $fieldPath (global.get $N_node)) (i32.load offset=4 (local.get $child)) (i32.const 0)))
+            (else
+              (call $compareSnapshotPair
+                (i32.load (i32.add (local.get $baselineChildren) (i32.shl (local.get $baselineIndex) (i32.const 2))))
+                (i32.load (i32.add (local.get $currentChildren) (i32.shl (local.get $currentIndex) (i32.const 2))))
+                (call $appendIndex (local.get $baselinePath) (local.get $baselineIndex))
+                (call $appendIndex (local.get $currentPath) (local.get $currentIndex)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; ---- Metric node alignment
+
+  ;; Gives the subtree of $record side-only tokens (depth first, children
+  ;; pushed in order) and lists it as removed (side 0) or added (side 1).
+  (func $recordUnmatched (param $side i32) (param $record i32) (param $path i32)
+    (local $stack i32) (local $depth i32) (local $node i32) (local $children i32) (local $count i32) (local $index i32) (local $item i32)
+    (local.set $stack (i32.load offset=60 (call $side (local.get $side))))
+    (i32.store (local.get $stack) (local.get $record))
+    (local.set $depth (i32.const 1))
+    (block $done (loop $pending
+      (br_if $done (i32.eqz (local.get $depth)))
+      (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+      (local.set $node (i32.load (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2)))))
+      (i32.store offset=20 (call $nodeRecord (local.get $side) (local.get $node)) (i32.add (local.get $side) (i32.const 2)))
+      (i32.store offset=24 (call $nodeRecord (local.get $side) (local.get $node)) (global.get $nextToken))
+      (global.set $nextToken (i32.add (global.get $nextToken) (i32.const 1)))
+      (local.set $children (call $childRecords (local.get $side) (local.get $node)))
+      (local.set $count (global.get $childCount))
+      (local.set $index (i32.const 0))
+      (block $pushed (loop $push
+        (br_if $pushed (i32.ge_u (local.get $index) (local.get $count)))
+        (i32.store (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2)))
+          (i32.load (i32.add (local.get $children) (i32.shl (local.get $index) (i32.const 2)))))
+        (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $push)))
+      (br $pending)))
+    (local.set $item (call $allocateTransient (i32.const 12)))
+    (i32.store offset=4 (local.get $item) (local.get $record))
+    (i32.store offset=8 (local.get $item) (local.get $path))
+    (call $listAppend (select (global.get $ADDED_LIST) (global.get $REMOVED_LIST) (local.get $side)) (local.get $item)))
+
+  (func $alignPair (param $baselineRecord i32) (param $currentRecord i32) (param $baselinePath i32) (param $currentPath i32)
+    (local $item i32) (local $baselineChildren i32) (local $baselineCount i32) (local $currentChildren i32) (local $currentCount i32)
+    (local $alignment i32) (local $alignmentCount i32) (local $index i32) (local $baselineIndex i32) (local $currentIndex i32)
+    (i32.store offset=20 (call $nodeRecord (i32.const 0) (local.get $baselineRecord)) (i32.const 1))
+    (i32.store offset=24 (call $nodeRecord (i32.const 0) (local.get $baselineRecord)) (global.get $nextToken))
+    (i32.store offset=20 (call $nodeRecord (i32.const 1) (local.get $currentRecord)) (i32.const 1))
+    (i32.store offset=24 (call $nodeRecord (i32.const 1) (local.get $currentRecord)) (global.get $nextToken))
+    (global.set $nextToken (i32.add (global.get $nextToken) (i32.const 1)))
+    (local.set $item (call $allocateTransient (i32.const 20)))
+    (i32.store offset=4 (local.get $item) (local.get $baselineRecord))
+    (i32.store offset=8 (local.get $item) (local.get $currentRecord))
+    (i32.store offset=12 (local.get $item) (local.get $baselinePath))
+    (i32.store offset=16 (local.get $item) (local.get $currentPath))
+    (call $listAppend (global.get $PAIR_LIST) (local.get $item))
+    (local.set $baselineChildren (call $childRecords (i32.const 0) (local.get $baselineRecord)))
+    (local.set $baselineCount (global.get $childCount))
+    (local.set $currentChildren (call $childRecords (i32.const 1) (local.get $currentRecord)))
+    (local.set $currentCount (global.get $childCount))
+    (local.set $alignment (call $align (i32.const 0) (local.get $baselineChildren) (local.get $baselineCount)
+      (local.get $currentChildren) (local.get $currentCount)))
+    (local.set $alignmentCount (global.get $alignmentCount))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $alignmentCount)))
+      (local.set $baselineIndex (i32.load (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $currentIndex (i32.load offset=4 (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.lt_s (local.get $baselineIndex) (i32.const 0))
+        (then
+          (call $recordUnmatched (i32.const 1)
+            (i32.load (i32.add (local.get $currentChildren) (i32.shl (local.get $currentIndex) (i32.const 2))))
+            (call $appendIndex (local.get $currentPath) (local.get $currentIndex))))
+        (else
+          (if (i32.lt_s (local.get $currentIndex) (i32.const 0))
+            (then
+              (call $recordUnmatched (i32.const 0)
+                (i32.load (i32.add (local.get $baselineChildren) (i32.shl (local.get $baselineIndex) (i32.const 2))))
+                (call $appendIndex (local.get $baselinePath) (local.get $baselineIndex))))
+            (else
+              (call $alignPair
+                (i32.load (i32.add (local.get $baselineChildren) (i32.shl (local.get $baselineIndex) (i32.const 2))))
+                (i32.load (i32.add (local.get $currentChildren) (i32.shl (local.get $currentIndex) (i32.const 2))))
+                (call $appendIndex (local.get $baselinePath) (local.get $baselineIndex))
+                (call $appendIndex (local.get $currentPath) (local.get $currentIndex)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; The node records of the side's roots; count in $childCount.
+  (func $rootRecords (param $side i32) (result i32)
+    (local $roots i32) (local $count i32) (local $list i32) (local $root i32) (local $index i32)
+    (local.set $roots (call $get (i32.load (call $side (local.get $side))) (global.get $N_nodeIdentifiers)))
+    (local.set $count (call $count (local.get $roots)))
+    (local.set $list (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (local.set $root (call $hostValueFirstChild (local.get $roots)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (i32.store (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2))) (call $lookupNode (local.get $side) (local.get $root)))
+      (local.set $root (call $hostValueNext (local.get $root)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $childCount (local.get $count))
+    (local.get $list))
+
+  (func $alignMetricNodes
+    (local $side i32) (local $baselineRoots i32) (local $baselineCount i32) (local $currentRoots i32) (local $currentCount i32)
+    (local $alignment i32) (local $alignmentCount i32) (local $index i32) (local $baselineIndex i32) (local $currentIndex i32)
+    (local $record i32)
+    (loop $sides
+      (i32.store offset=60 (call $side (local.get $side))
+        (call $allocateTransient (i32.shl (i32.load offset=8 (call $side (local.get $side))) (i32.const 2))))
+      (local.set $side (i32.add (local.get $side) (i32.const 1)))
+      (br_if $sides (i32.lt_u (local.get $side) (i32.const 2))))
+    (local.set $baselineRoots (call $rootRecords (i32.const 0)))
+    (local.set $baselineCount (global.get $childCount))
+    (local.set $currentRoots (call $rootRecords (i32.const 1)))
+    (local.set $currentCount (global.get $childCount))
+    (local.set $alignment (call $align (i32.const 0) (local.get $baselineRoots) (local.get $baselineCount)
+      (local.get $currentRoots) (local.get $currentCount)))
+    (local.set $alignmentCount (global.get $alignmentCount))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $alignmentCount)))
+      (local.set $baselineIndex (i32.load (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $currentIndex (i32.load offset=4 (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.lt_s (local.get $baselineIndex) (i32.const 0))
+        (then
+          (local.set $record (i32.load (i32.add (local.get $currentRoots) (i32.shl (local.get $currentIndex) (i32.const 2)))))
+          (call $recordUnmatched (i32.const 1) (local.get $record)
+            (i32.load offset=16 (call $nodeRecord (i32.const 1) (local.get $record)))))
+        (else
+          (if (i32.lt_s (local.get $currentIndex) (i32.const 0))
+            (then
+              (local.set $record (i32.load (i32.add (local.get $baselineRoots) (i32.shl (local.get $baselineIndex) (i32.const 2)))))
+              (call $recordUnmatched (i32.const 0) (local.get $record)
+                (i32.load offset=16 (call $nodeRecord (i32.const 0) (local.get $record)))))
+            (else
+              (local.set $record (i32.load (i32.add (local.get $baselineRoots) (i32.shl (local.get $baselineIndex) (i32.const 2)))))
+              (call $alignPair (local.get $record)
+                (i32.load (i32.add (local.get $currentRoots) (i32.shl (local.get $currentIndex) (i32.const 2))))
+                (i32.load offset=16 (call $nodeRecord (i32.const 0) (local.get $record)))
+                (i32.load offset=16 (call $nodeRecord (i32.const 1)
+                  (i32.load (i32.add (local.get $currentRoots) (i32.shl (local.get $currentIndex) (i32.const 2)))))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; ---- Content values
+
+  ;; An object of the fields of $object named by list $first, then those of
+  ;; list $second (-1: none; absent fields skipped when $optional). With
+  ;; $mapSide 0 or 1, group identifier lists become that side's group tokens.
+  (func $pick (param $object i32) (param $first i32) (param $second i32) (param $optional i32) (param $mapSide i32) (result i32)
+    (local $pairs i32) (local $count i32) (local $list i32) (local $pass i32) (local $at i32) (local $end i32) (local $nameEnd i32)
+    (local $value i32) (local $length i32)
+    (local.set $pairs (call $allocateTransient (i32.const 256)))
+    (local.set $list (local.get $first))
+    (block $lists (loop $each
+      (if (i32.ge_s (local.get $list) (i32.const 0))
+        (then
+          (local.set $at (call $L (local.get $list)))
+          (local.set $end (i32.add (local.get $at) (call $LL (local.get $list))))
+          (block $names (loop $name
+            (br_if $names (i32.ge_u (local.get $at) (local.get $end)))
+            (local.set $nameEnd (call $nameEnd (local.get $at) (local.get $end)))
+            (local.set $length (i32.sub (local.get $nameEnd) (local.get $at)))
+            (local.set $value (call $field (local.get $object) (local.get $at) (local.get $length)))
+            (if (i32.eqz (i32.and (i32.and (local.get $pass) (local.get $optional)) (i32.eqz (local.get $value))))
+              (then
+                (if (i32.and (i32.ge_s (local.get $mapSide) (i32.const 0))
+                      (i32.or
+                        (call $stringsEqual (local.get $at) (local.get $length)
+                          (call $L (global.get $N_compositingGroupIdentifiers)) (call $LL (global.get $N_compositingGroupIdentifiers)))
+                        (call $stringsEqual (local.get $at) (local.get $length)
+                          (call $L (global.get $N_stackingContextIdentifiers)) (call $LL (global.get $N_stackingContextIdentifiers)))))
+                  (then (local.set $value (call $groupTokens (local.get $mapSide) (local.get $value)))))
+                (i32.store (i32.add (local.get $pairs) (i32.shl (local.get $count) (i32.const 3)))
+                  (call $synthText (local.get $at) (local.get $length) (i32.const 0) (i32.const 0)))
+                (i32.store offset=4 (i32.add (local.get $pairs) (i32.shl (local.get $count) (i32.const 3))) (local.get $value))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+            (local.set $at (i32.add (local.get $nameEnd) (i32.const 1)))
+            (br $name)))))
+      (br_if $lists (local.get $pass))
+      (local.set $pass (i32.const 1))
+      (local.set $list (local.get $second))
+      (br $each)))
+    (call $compositeBuild (i32.const 5) (local.get $pairs) (i32.shl (local.get $count) (i32.const 1)) (local.get $count)))
+
+  ;; `group-<token>` for each group identifier of $identifiers: aligned
+  ;; groups share their token ($groupTokens of the side).
+  (func $groupTokens (param $side i32) (param $identifiers i32) (result i32)
+    (local $count i32) (local $list i32) (local $identifier i32) (local $index i32)
+    (local.set $count (call $count (local.get $identifiers)))
+    (local.set $list (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (local.set $identifier (call $hostValueFirstChild (local.get $identifiers)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (i32.store (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))
+        (call $synthToken (global.get $N_groupToken)
+          (i32.load (i32.add
+            (select (global.get $groupTokensCurrent) (global.get $groupTokensBaseline) (local.get $side))
+            (i32.shl (call $mapGetText (i32.load offset=44 (call $side (local.get $side))) (local.get $identifier)) (i32.const 2))))))
+      (local.set $identifier (call $hostValueNext (local.get $identifier)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (call $compositeBuild (i32.const 6) (local.get $list) (local.get $count) (local.get $count)))
+
+  (func $chunkContents (param $node i32) (result i32)
+    (local $chunks i32) (local $count i32) (local $list i32) (local $chunk i32) (local $index i32)
+    (local.set $chunks (call $get (local.get $node) (global.get $N_textChunks)))
+    (local.set $count (call $count (local.get $chunks)))
+    (local.set $list (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (local.set $chunk (call $hostValueFirstChild (local.get $chunks)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (i32.store (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))
+        (call $pick (local.get $chunk) (global.get $F_chunkContent) (i32.const -1) (i32.const 0) (i32.const -1)))
+      (local.set $chunk (call $hostValueNext (local.get $chunk)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (call $compositeBuild (i32.const 6) (local.get $list) (local.get $count) (local.get $count)))
+
+  ;; {rectangle, textChunks} of a metrics node.
+  (func $nodeContent (param $node i32) (result i32)
+    (local $pairs i32)
+    (local.set $pairs (call $allocateTransient (i32.const 16)))
+    (i32.store (local.get $pairs) (call $synthLiteral (global.get $N_rectangle)))
+    (i32.store offset=4 (local.get $pairs) (call $get (local.get $node) (global.get $N_rectangle)))
+    (i32.store offset=8 (local.get $pairs) (call $synthLiteral (global.get $N_textChunks)))
+    (i32.store offset=12 (local.get $pairs) (call $chunkContents (local.get $node)))
+    (call $compositeBuild (i32.const 5) (local.get $pairs) (i32.const 4) (i32.const 2)))
+
+  (func $operationContent (param $side i32) (param $operation i32) (result i32)
+    (call $pick (local.get $operation) (global.get $F_operationContent)
+      (select (global.get $F_operationTextContent) (i32.const -1)
+        (call $isTextOperation (call $get (local.get $operation) (global.get $N_kind))))
+      (i32.const 0) (local.get $side)))
+
+  (func $groupContent (param $group i32) (result i32)
+    (call $pick (local.get $group) (global.get $F_groupContent) (global.get $F_opacityGroup) (i32.const 1) (i32.const -1)))
+
+  ;; ---- Layer metrics and paint comparison
+
+  (func $compareMetrics
+    (local $item i32) (local $node i32) (local $baselineNode i32) (local $currentNode i32)
+    (call $alignMetricNodes)
+    (local.set $item (i32.load (global.get $REMOVED_LIST)))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $item)))
+      (local.set $node (call $nodeRecord (i32.const 0) (i32.load offset=4 (local.get $item))))
+      (call $addChange (global.get $N_removed) (call $nodeContent (i32.load (local.get $node))) (global.get $NULL)
+        (i32.load offset=8 (local.get $item)) (i32.const 0) (call $fieldPath (global.get $N_node))
+        (i32.load offset=4 (local.get $node)) (i32.const 0))
+      (local.set $item (i32.load (local.get $item)))
+      (br $each)))
+    (local.set $item (i32.load (global.get $ADDED_LIST)))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $item)))
+      (local.set $node (call $nodeRecord (i32.const 1) (i32.load offset=4 (local.get $item))))
+      (call $addChange (global.get $N_added) (global.get $NULL) (call $nodeContent (i32.load (local.get $node)))
+        (i32.const 0) (i32.load offset=8 (local.get $item)) (call $fieldPath (global.get $N_node))
+        (i32.const 0) (i32.load offset=4 (local.get $node)))
+      (local.set $item (i32.load (local.get $item)))
+      (br $each)))
+    (local.set $item (i32.load (global.get $PAIR_LIST)))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $item)))
+      (local.set $baselineNode (call $nodeRecord (i32.const 0) (i32.load offset=4 (local.get $item))))
+      (local.set $currentNode (call $nodeRecord (i32.const 1) (i32.load offset=8 (local.get $item))))
+      (call $appendValueChanges
+        (call $get (i32.load (local.get $baselineNode)) (global.get $N_rectangle))
+        (call $get (i32.load (local.get $currentNode)) (global.get $N_rectangle))
+        (i32.load offset=12 (local.get $item)) (i32.load offset=16 (local.get $item)) (call $fieldPath (global.get $N_rectangle))
+        (i32.load offset=4 (local.get $baselineNode)) (i32.load offset=4 (local.get $currentNode)))
+      (call $appendValueChanges
+        (call $chunkContents (i32.load (local.get $baselineNode)))
+        (call $chunkContents (i32.load (local.get $currentNode)))
+        (i32.load offset=12 (local.get $item)) (i32.load offset=16 (local.get $item)) (call $fieldPath (global.get $N_textChunks))
+        (i32.load offset=4 (local.get $baselineNode)) (i32.load offset=4 (local.get $currentNode)))
+      (local.set $item (i32.load (local.get $item)))
+      (br $each))))
+
+  ;; The node path of an operation's node.
+  (func $operationNodePath (param $side i32) (param $index i32) (result i32)
+    (i32.load offset=16 (call $nodeRecord (local.get $side) (i32.load offset=4 (call $operationRecord (local.get $side) (local.get $index))))))
+  (func $operationNodeIdentifier (param $side i32) (param $index i32) (result i32)
+    (i32.load offset=4 (call $nodeRecord (local.get $side) (i32.load offset=4 (call $operationRecord (local.get $side) (local.get $index))))))
+  ;; ["<name>", index]
+  (func $indexedPath (param $literal i32) (param $index i32) (result i32)
+    (call $appendIndex (call $fieldPath (local.get $literal)) (local.get $index)))
+  ;; The group's node path, or 0 when its nodeIdentifier is null.
+  (func $groupNodePath (param $side i32) (param $group i32) (result i32)
+    (local $identifier i32)
+    (local.set $identifier (call $get (local.get $group) (global.get $N_nodeIdentifier)))
+    (if (i32.eq (call $tagOf (local.get $identifier)) (i32.const 1)) (then (return (i32.const 0))))
+    (i32.load offset=16 (call $nodeRecord (local.get $side) (call $lookupNode (local.get $side) (local.get $identifier)))))
+  ;; The group's node identifier, or 0 (omitted) when null.
+  (func $groupNodeIdentifier (param $group i32) (result i32)
+    (local $identifier i32)
+    (local.set $identifier (call $get (local.get $group) (global.get $N_nodeIdentifier)))
+    (select (i32.const 0) (local.get $identifier) (i32.eq (call $tagOf (local.get $identifier)) (i32.const 1))))
+  (func $pathValue (param $path i32) (result i32)
+    (select (local.get $path) (global.get $NULL) (local.get $path)))
+
+  ;; The sorted operation tokens of the side's operations in the group's
+  ;; operation index range.
+  (func $groupMembers (param $side i32) (param $group i32) (result i32)
+    (local $start f64) (local $end i32) (local $count i32) (local $list i32) (local $members i32) (local $index i32)
+    (local $record i32) (local $operationIndex f64) (local $type i32)
+    (local.set $start (call $number (call $get (local.get $group) (global.get $N_startOperationIndex))))
+    (local.set $end (call $get (local.get $group) (global.get $N_endOperationIndex)))
+    (local.set $count (i32.load offset=24 (call $side (local.get $side))))
+    (local.set $list (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $record (call $operationRecord (local.get $side) (local.get $index)))
+      (local.set $operationIndex (call $number (call $get (i32.load (local.get $record)) (global.get $N_operationIndex))))
+      (if (i32.and (f64.ge (local.get $operationIndex) (local.get $start))
+            (i32.or (i32.eq (call $tagOf (local.get $end)) (i32.const 1))
+              (f64.le (local.get $operationIndex) (call $number (local.get $end)))))
+        (then
+          (local.set $type (i32.load offset=8 (local.get $record)))
+          (i32.store (i32.add (local.get $list) (i32.shl (local.get $members) (i32.const 2)))
+            (call $synthToken
+              (select (global.get $N_operationToken)
+                (select (global.get $N_baselineOperationToken) (global.get $N_currentOperationToken) (i32.eq (local.get $type) (i32.const 2)))
+                (i32.eq (local.get $type) (i32.const 1)))
+              (i32.load offset=12 (local.get $record))))
+          (local.set $members (i32.add (local.get $members) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (call $sortTexts (local.get $list) (local.get $members))
+    (call $compositeBuild (i32.const 6) (local.get $list) (local.get $members) (local.get $members)))
+
+  ;; Byte order of two string entries: negative, zero or positive.
+  (func $compareTexts (param $left i32) (param $right i32) (result i32)
+    (local $leftLength i32) (local $rightLength i32) (local $index i32) (local $difference i32)
+    (local.set $leftLength (call $textLength (local.get $left)))
+    (local.set $rightLength (call $textLength (local.get $right)))
+    (block $done (loop $bytes
+      (br_if $done (i32.or (i32.ge_u (local.get $index) (local.get $leftLength)) (i32.ge_u (local.get $index) (local.get $rightLength))))
+      (local.set $difference (i32.sub
+        (i32.load8_u (i32.add (call $textPointer (local.get $left)) (local.get $index)))
+        (i32.load8_u (i32.add (call $textPointer (local.get $right)) (local.get $index)))))
+      (if (local.get $difference) (then (return (local.get $difference))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.sub (local.get $leftLength) (local.get $rightLength)))
+
+  ;; Sorts the string entries at $list (bottom-up merge sort).
+  (func $sortTexts (param $list i32) (param $count i32)
+    (local $scratch i32) (local $width i32) (local $start i32) (local $middle i32) (local $end i32)
+    (local $left i32) (local $right i32) (local $out i32) (local $source i32) (local $target i32) (local $swap i32)
+    (local $take i32)
+    (if (i32.lt_u (local.get $count) (i32.const 2)) (then (return)))
+    (local.set $scratch (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (local.set $source (local.get $list))
+    (local.set $target (local.get $scratch))
+    (local.set $width (i32.const 1))
+    (block $sorted (loop $passes
+      (br_if $sorted (i32.ge_u (local.get $width) (local.get $count)))
+      (local.set $start (i32.const 0))
+      (block $merged (loop $runs
+        (br_if $merged (i32.ge_u (local.get $start) (local.get $count)))
+        (local.set $middle (select (i32.add (local.get $start) (local.get $width)) (local.get $count)
+          (i32.lt_u (i32.add (local.get $start) (local.get $width)) (local.get $count))))
+        (local.set $end (select (i32.add (local.get $middle) (local.get $width)) (local.get $count)
+          (i32.lt_u (i32.add (local.get $middle) (local.get $width)) (local.get $count))))
+        (local.set $left (local.get $start))
+        (local.set $right (local.get $middle))
+        (local.set $out (local.get $start))
+        (block $runDone (loop $merge
+          (br_if $runDone (i32.ge_u (local.get $out) (local.get $end)))
+          (local.set $take (i32.const 0))
+          (if (i32.lt_u (local.get $left) (local.get $middle))
+            (then
+              (if (i32.ge_u (local.get $right) (local.get $end))
+                (then (local.set $take (i32.const 1)))
+                (else
+                  (if (i32.le_s (call $compareTexts
+                        (i32.load (i32.add (local.get $source) (i32.shl (local.get $left) (i32.const 2))))
+                        (i32.load (i32.add (local.get $source) (i32.shl (local.get $right) (i32.const 2)))))
+                        (i32.const 0))
+                    (then (local.set $take (i32.const 1))))))))
+          (if (local.get $take)
+            (then
+              (i32.store (i32.add (local.get $target) (i32.shl (local.get $out) (i32.const 2)))
+                (i32.load (i32.add (local.get $source) (i32.shl (local.get $left) (i32.const 2)))))
+              (local.set $left (i32.add (local.get $left) (i32.const 1))))
+            (else
+              (i32.store (i32.add (local.get $target) (i32.shl (local.get $out) (i32.const 2)))
+                (i32.load (i32.add (local.get $source) (i32.shl (local.get $right) (i32.const 2)))))
+              (local.set $right (i32.add (local.get $right) (i32.const 1)))))
+          (local.set $out (i32.add (local.get $out) (i32.const 1)))
+          (br $merge)))
+        (local.set $start (local.get $end))
+        (br $runs)))
+      (local.set $swap (local.get $source))
+      (local.set $source (local.get $target))
+      (local.set $target (local.get $swap))
+      (local.set $width (i32.shl (local.get $width) (i32.const 1)))
+      (br $passes)))
+    (if (i32.ne (local.get $source) (local.get $list))
+      (then (memory.copy (local.get $list) (local.get $source) (i32.shl (local.get $count) (i32.const 2))))))
+
+  (func $comparePaint
+    (local $baselineCount i32) (local $currentCount i32) (local $baselineList i32) (local $currentList i32) (local $index i32)
+    (local $alignment i32) (local $alignmentCount i32) (local $baselineIndex i32) (local $currentIndex i32) (local $record i32)
+    (local $groupAlignment i32) (local $groupAlignmentCount i32) (local $baselineGroup i32) (local $currentGroup i32)
+    (local $baselinePath i32) (local $currentPath i32) (local $baselineNode i32) (local $currentNode i32) (local $tokensDiffer i32)
+    (call $alignMetricNodes)
+    ;; Groups align by kind and node; each aligned pair shares one token,
+    ;; its alignment position, so operation group references compare.
+    (local.set $baselineCount (i32.load offset=36 (call $side (i32.const 0))))
+    (local.set $currentCount (i32.load offset=36 (call $side (i32.const 1))))
+    (local.set $groupAlignment (call $align (i32.const 3)
+      (call $identityList (local.get $baselineCount)) (local.get $baselineCount)
+      (call $identityList (local.get $currentCount)) (local.get $currentCount)))
+    (local.set $groupAlignmentCount (global.get $alignmentCount))
+    (global.set $groupTokensBaseline (call $allocateTransient (i32.shl (local.get $baselineCount) (i32.const 2))))
+    (global.set $groupTokensCurrent (call $allocateTransient (i32.shl (local.get $currentCount) (i32.const 2))))
+    (block $tokened (loop $token
+      (br_if $tokened (i32.ge_u (local.get $index) (local.get $groupAlignmentCount)))
+      (local.set $baselineIndex (i32.load (i32.add (local.get $groupAlignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $currentIndex (i32.load offset=4 (i32.add (local.get $groupAlignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.ge_s (local.get $baselineIndex) (i32.const 0))
+        (then (i32.store (i32.add (global.get $groupTokensBaseline) (i32.shl (local.get $baselineIndex) (i32.const 2))) (local.get $index))))
+      (if (i32.ge_s (local.get $currentIndex) (i32.const 0))
+        (then (i32.store (i32.add (global.get $groupTokensCurrent) (i32.shl (local.get $currentIndex) (i32.const 2))) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $token)))
+    (local.set $index (i32.const 0))
+    (local.set $baselineCount (i32.load offset=24 (call $side (i32.const 0))))
+    (local.set $currentCount (i32.load offset=24 (call $side (i32.const 1))))
+    (local.set $baselineList (call $identityList (local.get $baselineCount)))
+    (local.set $currentList (call $identityList (local.get $currentCount)))
+    (local.set $alignment (call $align (i32.const 2) (local.get $baselineList) (local.get $baselineCount)
+      (local.get $currentList) (local.get $currentCount)))
+    (local.set $alignmentCount (global.get $alignmentCount))
+    (global.set $nextToken (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $alignmentCount)))
+      (local.set $baselineIndex (i32.load (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $currentIndex (i32.load offset=4 (i32.add (local.get $alignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.lt_s (local.get $baselineIndex) (i32.const 0))
+        (then
+          (local.set $record (call $operationRecord (i32.const 1) (local.get $currentIndex)))
+          (call $operationToken (local.get $record) (i32.const 3))
+          (call $addChange (global.get $N_added) (global.get $NULL) (call $operationContent (i32.const 1) (i32.load (local.get $record)))
+            (i32.const 0) (call $operationNodePath (i32.const 1) (local.get $currentIndex))
+            (call $indexedPath (global.get $N_paintOperations) (local.get $currentIndex))
+            (i32.const 0) (call $operationNodeIdentifier (i32.const 1) (local.get $currentIndex))))
+        (else
+          (if (i32.lt_s (local.get $currentIndex) (i32.const 0))
+            (then
+              (local.set $record (call $operationRecord (i32.const 0) (local.get $baselineIndex)))
+              (call $operationToken (local.get $record) (i32.const 2))
+              (call $addChange (global.get $N_removed) (call $operationContent (i32.const 0) (i32.load (local.get $record))) (global.get $NULL)
+                (call $operationNodePath (i32.const 0) (local.get $baselineIndex)) (i32.const 0)
+                (call $indexedPath (global.get $N_paintOperations) (local.get $baselineIndex))
+                (call $operationNodeIdentifier (i32.const 0) (local.get $baselineIndex)) (i32.const 0)))
+            (else
+              (i32.store offset=8 (call $operationRecord (i32.const 0) (local.get $baselineIndex)) (i32.const 1))
+              (i32.store offset=12 (call $operationRecord (i32.const 0) (local.get $baselineIndex)) (global.get $nextToken))
+              (call $operationToken (call $operationRecord (i32.const 1) (local.get $currentIndex)) (i32.const 1))
+              (call $appendValueChanges
+                (call $operationContent (i32.const 0) (i32.load (call $operationRecord (i32.const 0) (local.get $baselineIndex))))
+                (call $operationContent (i32.const 1) (i32.load (call $operationRecord (i32.const 1) (local.get $currentIndex))))
+                (call $operationNodePath (i32.const 0) (local.get $baselineIndex))
+                (call $operationNodePath (i32.const 1) (local.get $currentIndex))
+                (call $indexedPath (global.get $N_paintOperations) (local.get $currentIndex))
+                (call $operationNodeIdentifier (i32.const 0) (local.get $baselineIndex))
+                (call $operationNodeIdentifier (i32.const 1) (local.get $currentIndex)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $groupAlignmentCount)))
+      (local.set $baselineIndex (i32.load (i32.add (local.get $groupAlignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $currentIndex (i32.load offset=4 (i32.add (local.get $groupAlignment) (i32.shl (local.get $index) (i32.const 3)))))
+      (block $next
+        (if (i32.lt_s (local.get $baselineIndex) (i32.const 0))
+          (then
+            (local.set $currentGroup (call $groupAt (i32.const 1) (local.get $currentIndex)))
+            (call $addChange (global.get $N_added) (global.get $NULL) (call $groupContent (local.get $currentGroup))
+              (i32.const 0) (call $groupNodePath (i32.const 1) (local.get $currentGroup))
+              (call $indexedPath (global.get $N_compositingGroups) (local.get $currentIndex))
+              (i32.const 0) (call $groupNodeIdentifier (local.get $currentGroup)))
+            (br $next)))
+        (if (i32.lt_s (local.get $currentIndex) (i32.const 0))
+          (then
+            (local.set $baselineGroup (call $groupAt (i32.const 0) (local.get $baselineIndex)))
+            (call $addChange (global.get $N_removed) (call $groupContent (local.get $baselineGroup)) (global.get $NULL)
+              (call $groupNodePath (i32.const 0) (local.get $baselineGroup)) (i32.const 0)
+              (call $indexedPath (global.get $N_compositingGroups) (local.get $baselineIndex))
+              (call $groupNodeIdentifier (local.get $baselineGroup)) (i32.const 0))
+            (br $next)))
+        (local.set $baselineGroup (call $groupAt (i32.const 0) (local.get $baselineIndex)))
+        (local.set $currentGroup (call $groupAt (i32.const 1) (local.get $currentIndex)))
+        (local.set $baselinePath (call $groupNodePath (i32.const 0) (local.get $baselineGroup)))
+        (local.set $currentPath (call $groupNodePath (i32.const 1) (local.get $currentGroup)))
+        (local.set $baselineNode (call $groupNodeRecord (i32.const 0) (local.get $baselineGroup)))
+        (local.set $currentNode (call $groupNodeRecord (i32.const 1) (local.get $currentGroup)))
+        (local.set $tokensDiffer
+          (if (result i32) (i32.or (i32.eqz (local.get $baselineNode)) (i32.eqz (local.get $currentNode)))
+            (then (i32.ne (i32.eqz (local.get $baselineNode)) (i32.eqz (local.get $currentNode))))
+            (else (i32.eqz (call $tokensEqual (local.get $baselineNode) (local.get $currentNode))))))
+        (if (local.get $tokensDiffer)
+          (then
+            (call $addChange (global.get $N_changed) (call $pathValue (local.get $baselinePath)) (call $pathValue (local.get $currentPath))
+              (local.get $baselinePath) (local.get $currentPath)
+              (call $appendLiteral (call $indexedPath (global.get $N_compositingGroups) (local.get $currentIndex)) (global.get $N_node))
+              (call $groupNodeIdentifier (local.get $baselineGroup)) (call $groupNodeIdentifier (local.get $currentGroup)))))
+        (call $appendValueChanges (call $groupContent (local.get $baselineGroup)) (call $groupContent (local.get $currentGroup))
+          (local.get $baselinePath) (local.get $currentPath)
+          (call $indexedPath (global.get $N_compositingGroups) (local.get $currentIndex))
+          (call $groupNodeIdentifier (local.get $baselineGroup)) (call $groupNodeIdentifier (local.get $currentGroup)))
+        (call $appendValueChanges (call $groupMembers (i32.const 0) (local.get $baselineGroup)) (call $groupMembers (i32.const 1) (local.get $currentGroup))
+          (local.get $baselinePath) (local.get $currentPath)
+          (call $appendLiteral (call $indexedPath (global.get $N_compositingGroups) (local.get $currentIndex)) (global.get $N_operations))
+          (call $groupNodeIdentifier (local.get $baselineGroup)) (call $groupNodeIdentifier (local.get $currentGroup))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  (func $operationToken (param $record i32) (param $type i32)
+    (i32.store offset=8 (local.get $record) (local.get $type))
+    (i32.store offset=12 (local.get $record) (global.get $nextToken))
+    (global.set $nextToken (i32.add (global.get $nextToken) (i32.const 1))))
+  (func $identityList (param $count i32) (result i32)
+    (local $list i32) (local $index i32)
+    (local.set $list (call $allocateTransient (i32.shl (local.get $count) (i32.const 2))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (i32.store (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2))) (local.get $index))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.get $list))
+  (func $groupAt (param $side i32) (param $index i32) (result i32)
+    (i32.load (i32.add (i32.load offset=40 (call $side (local.get $side))) (i32.shl (local.get $index) (i32.const 2)))))
+  ;; The node record address of the group's node, or 0 when null.
+  (func $groupNodeRecord (param $side i32) (param $group i32) (result i32)
+    (local $identifier i32)
+    (local.set $identifier (call $get (local.get $group) (global.get $N_nodeIdentifier)))
+    (if (i32.eq (call $tagOf (local.get $identifier)) (i32.const 1)) (then (return (i32.const 0))))
+    (call $nodeRecord (local.get $side) (call $lookupNode (local.get $side) (local.get $identifier))))
+
+  ;; ---- Result JSON
+
+  (func $outputLiteral (param $literal i32)
+    (call $messageLiteral (local.get $literal)))
+  (func $emitValue (param $entry i32)
+    (local $tag i32) (local $count i32) (local $index i32) (local $child i32)
+    (local.set $tag (call $tagOf (local.get $entry)))
+    (if (i32.eq (local.get $tag) (i32.const 5))
+      (then
+        (call $messageByte (i32.const 123))
+        (local.set $count (call $count (local.get $entry)))
+        (local.set $child (call $hostValueFirstChild (local.get $entry)))
+        (block $done (loop $fields
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (if (local.get $index) (then (call $messageByte (i32.const 44))))
+          (call $messageJson (local.get $child))
+          (call $messageByte (i32.const 58))
+          (call $emitValue (call $hostValueNext (local.get $child)))
+          (local.set $child (call $hostValueNext (call $hostValueNext (local.get $child))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $fields)))
+        (call $messageByte (i32.const 125))
+        (return)))
+    (if (i32.eq (local.get $tag) (i32.const 6))
+      (then
+        (call $messageByte (i32.const 91))
+        (local.set $count (call $count (local.get $entry)))
+        (local.set $child (call $hostValueFirstChild (local.get $entry)))
+        (block $done (loop $elements
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (if (local.get $index) (then (call $messageByte (i32.const 44))))
+          (call $emitValue (local.get $child))
+          (local.set $child (call $hostValueNext (local.get $child)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $elements)))
+        (call $messageByte (i32.const 93))
+        (return)))
+    (if (i32.and (i32.eq (local.get $tag) (i32.const 2))
+          (i64.eq (i64.reinterpret_f64 (call $number (local.get $entry))) (i64.const 0x8000000000000000)))
+      (then (call $outputLiteral (global.get $J_negativeZero)) (return)))
+    (call $messageJson (local.get $entry)))
+  (func $emitPath (param $path i32)
+    (if (local.get $path)
+      (then (call $emitValue (local.get $path)))
+      (else (call $outputLiteral (global.get $J_null)))))
+
+  (func $emitResult
+    (local $item i32)
+    (local.set $item (i32.load (global.get $CHANGE_LIST)))
+    (if (i32.eqz (local.get $item))
+      (then
+        (call $setStringOutput (call $L (global.get $J_match)) (call $LL (global.get $J_match)))
+        (return)))
+    (call $messageBegin)
+    (call $outputLiteral (global.get $J_changedOpen))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $item)))
+      (if (i32.ne (local.get $item) (i32.load (global.get $CHANGE_LIST))) (then (call $messageByte (i32.const 44))))
+      (call $outputLiteral (global.get $J_changeOpen))
+      (call $outputLiteral (i32.load offset=4 (local.get $item)))
+      (call $outputLiteral (global.get $J_nodePath))
+      (call $emitPath (select (i32.load offset=20 (local.get $item)) (i32.load offset=16 (local.get $item)) (i32.load offset=20 (local.get $item))))
+      (call $outputLiteral (global.get $J_baselineNodePath))
+      (call $emitPath (i32.load offset=16 (local.get $item)))
+      (call $outputLiteral (global.get $J_currentNodePath))
+      (call $emitPath (i32.load offset=20 (local.get $item)))
+      (call $outputLiteral (global.get $J_fieldPath))
+      (call $emitValue (i32.load offset=24 (local.get $item)))
+      (call $outputLiteral (global.get $J_baseline))
+      (call $emitValue (i32.load offset=8 (local.get $item)))
+      (call $outputLiteral (global.get $J_current))
+      (call $emitValue (i32.load offset=12 (local.get $item)))
+      (if (i32.load offset=28 (local.get $item))
+        (then
+          (call $outputLiteral (global.get $J_baselineIdentifier))
+          (call $emitValue (i32.load offset=28 (local.get $item)))))
+      (if (i32.load offset=32 (local.get $item))
+        (then
+          (call $outputLiteral (global.get $J_currentIdentifier))
+          (call $emitValue (i32.load offset=32 (local.get $item)))))
+      (call $messageByte (i32.const 125))
+      (local.set $item (i32.load (local.get $item)))
+      (br $each)))
+    (call $outputLiteral (global.get $J_close))
+    (call $setStringOutput (global.get $messageStart) (global.get $messageLength)))
+
+  ;; The comparison modes of compare and the error kinds of error_kind.
+  (global $COMPARE_DOCUMENT_SNAPSHOT i32 (i32.const 0))
+  (global $COMPARE_LAYER_METRICS i32 (i32.const 1))
+  (global $COMPARE_PAINT_ARTIFACT i32 (i32.const 2))
+  (global $COMPARE_ERROR_TYPE i32 (i32.const 1))
+  (global $COMPARE_ERROR_RANGE i32 (i32.const 2))
+  ;; Compares the two artifacts of the host value list at $pointer by
+  ;; $mode.
+  (func (export "compare") (param $mode i32) (param $pointer i32) (param $length i32)
+    (local $root i32)
+    (call $beginOperation)
+    (call $literalsInitialize)
+    (memory.fill (i32.const 0x01a0) (i32.const 0) (i32.const 0x20))
+    (memory.fill (i32.const 0x0200) (i32.const 0) (i32.const 0x100))
+    (global.set $nextToken (i32.const 0))
+    (call $hostValuesBegin (local.get $pointer) (local.get $length))
+    (i32.store (call $side (i32.const 0)) (call $hostValueAt (i32.const 0)))
+    (i32.store (call $side (i32.const 1)) (call $hostValueAt (i32.const 1)))
+    (if (i32.eq (local.get $mode) (global.get $COMPARE_DOCUMENT_SNAPSHOT))
+      (then
+        (call $validateSnapshot (i32.const 0))
+        (call $validateSnapshot (i32.const 1))
+        (call $compareSnapshotPair
+          (call $lookupNode (i32.const 0) (call $get (i32.load (call $side (i32.const 0))) (global.get $N_rootIdentifier)))
+          (call $lookupNode (i32.const 1) (call $get (i32.load (call $side (i32.const 1))) (global.get $N_rootIdentifier)))
+          (call $arrayEmpty) (call $arrayEmpty)))
+      (else
+        (if (i32.eq (local.get $mode) (global.get $COMPARE_LAYER_METRICS))
+          (then
+            (call $validateMetrics (i32.const 0))
+            (call $validateMetrics (i32.const 1))
+            (call $requireCompatibleViewport)
+            (call $compareMetrics))
+          (else
+            (call $validatePaint (i32.const 0))
+            (call $validatePaint (i32.const 1))
+            (call $requireCompatibleViewport)
+            (call $comparePaint)))))
+    (call $emitResult))

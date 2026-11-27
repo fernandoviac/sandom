@@ -1,0 +1,2175 @@
+  ;; The interpolation functions of CSS Values 5: progress() (§5), the
+  ;; *-mix() notations calc-mix() and transform-mix() (§6), and the
+  ;; *-interpolate() notations calc-interpolate(), color-interpolate(),
+  ;; transform-interpolate() and interpolate() (§7).
+  ;;
+  ;; progress(), calc-mix() and calc-interpolate() are math functions: the
+  ;; length parser (lengths.watpart) reads them as kinds 27 to 29 and folds
+  ;; them where the other math functions fold. color-interpolate(),
+  ;; transform-mix(), transform-interpolate() and interpolate() resolve at
+  ;; computed-value time as the substitution functions do
+  ;; (cascade-assembly.watpart $cssSubstitutionAt kinds 10 to 13,
+  ;; computed.watpart $computedSubstituteFunction): each gives the text of
+  ;; its result, a color-mix(), a <transform-list> or a value of the
+  ;; property. Their grammar validates when the declaration parses
+  ;; ($interpolationDeclarationValid).
+  ;;
+  ;; Static data: 0x036da000 to 0x036da3ff.
+  (data (i32.const 0x036da000) "\11color-interpolate\0dtransform-mix\15transform-interpolate\0binterpolate")
+  (data (i32.const 0x036da050) "no-clamp ")
+  (data (i32.const 0x036da060) ", 0: ")
+  (data (i32.const 0x036da068) ", 1: ")
+  (data (i32.const 0x036da070) "color-mix(")
+  (data (i32.const 0x036da090) "in oklab, ")
+  ;; A quarter turn and its inverse as exact matrices, around a translate().
+  (data (i32.const 0x036da2c0) " matrix(0, 1, -1, 0, 0, 0) translate(")
+  (data (i32.const 0x036da2f0) ") matrix(0, -1, 1, 0, 0, 0) ")
+  (data (i32.const 0x036da0d8) "matrix(")
+  ;; The <hue-interpolation-method> keywords before `hue`.
+  (data (i32.const 0x036da0e0) "\07shorter\06longer\0aincreasing\0adecreasing")
+  (data (i32.const 0x036da110) "by\00in\00hue")
+  ;; The properties whose animation type is "not animatable" (the
+  ;; properties of @webref/css with that animation type): the name
+  ;; prefixes of their families, then the other names.
+  (data (i32.const 0x036da120)
+    "\09animation\0atransition\0fscroll-timeline\0dview-timeline\09timeline-\09container"
+    "\0devent-trigger\10pointer-timeline\0dtrigger-scope")
+  (data (i32.const 0x036da1a0)
+    "\07contain\09direction\09flow-from\09flow-into\13forced-color-adjust\10interpolate-size"
+    "\0creading-flow\0fscroll-behavior\14text-combine-upright\10text-orientation\0ctouch-action"
+    "\0cunicode-bidi\0bwill-change\0cwriting-mode")
+
+  ;; A percentage of an interpolation progress or input position is a
+  ;; number (CSS Values 5 §7.1.1); $lengthNumber reads one so while set.
+  (global $lengthPercentNumber (mut i32) (i32.const 0))
+
+  ;; The end of the identifier at $pointer: letters, digits, hyphens and
+  ;; underscores.
+  (func $interpolationIdentifierEnd (param $pointer i32) (param $end i32) (result i32)
+    (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $pointer)))
+      (br_if $done (i32.eqz (i32.or (call $selectorIdentifierByte (local.get $byte)) (i32.eq (local.get $byte) (i32.const 45)))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $bytes)))
+    (local.get $pointer))
+
+  ;; Whether the identifier at the length cursor is the word [$word,
+  ;; +$length), ASCII case-insensitively; moves the cursor past it.
+  (func $interpolationWordAt (param $word i32) (param $length i32) (result i32)
+    (local $end i32)
+    (local.set $end (call $interpolationIdentifierEnd (global.get $lengthCursor) (global.get $lengthEnd)))
+    (if (i32.eqz (call $selectorStringEqual (global.get $lengthCursor) (i32.sub (local.get $end) (global.get $lengthCursor))
+          (local.get $word) (local.get $length) (i32.const 1)))
+      (then (return (i32.const 0))))
+    (global.set $lengthCursor (local.get $end))
+    (i32.const 1))
+
+  ;; The number of top-level commas in [$pointer, $end).
+  (func $interpolationCommaCount (param $pointer i32) (param $end i32) (result i32)
+    (local $count i32) (local $comma i32)
+    (block $done (loop $commas
+      (local.set $comma (call $computedTopComma (local.get $pointer) (local.get $end)))
+      (br_if $done (i32.lt_s (local.get $comma) (i32.const 0)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $pointer (i32.add (local.get $comma) (i32.const 1)))
+      (br $commas)))
+    (local.get $count))
+
+  ;; ---- Easing functions (CSS Easing 2) -----------------------------------
+  ;;
+  ;; An easing descriptor is the sampling payload of easing.watpart
+  ;; ($css_easing_parse_text), copied to transient memory: kind@0 (0
+  ;; linear, 1 cubic-bezier(), 2 steps(), 3 linear()), step position@4 (0
+  ;; jump-end, 1 jump-start, 2 jump-none, 3 jump-both), f64 step count@8,
+  ;; f64 x1@16, y1@24, x2@32, y2@40, point count@48, then the f64 input and
+  ;; output of each linear() point from 56. A keyword takes its cubic-bezier()
+  ;; or steps() here (§2.2, §2.3).
+
+  ;; The index of an easing name in easing.watpart's table (0 linear, 1
+  ;; ease, 2 ease-in, 3 ease-out, 4 ease-in-out, 5 step-start, 6 step-end,
+  ;; 7 cubic-bezier, 8 steps), ASCII case-insensitively, or -1.
+  (func $interpolationEasingName (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $word i32)
+    (loop $names
+      (local.set $word (i32.add (i32.const 0x036ae000) (i32.mul (local.get $index) (i32.const 32))))
+      (if (call $selectorStringEqual (local.get $pointer) (local.get $length)
+            (i32.add (local.get $word) (i32.const 1)) (i32.load8_u (local.get $word)) (i32.const 1))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $names (i32.lt_u (local.get $index) (i32.const 9))))
+    (i32.const -1))
+
+  (func $interpolationEasingCubic (param $descriptor i32) (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (i32.store (local.get $descriptor) (i32.const 1))
+    (f64.store offset=16 (local.get $descriptor) (local.get $x1))
+    (f64.store offset=24 (local.get $descriptor) (local.get $y1))
+    (f64.store offset=32 (local.get $descriptor) (local.get $x2))
+    (f64.store offset=40 (local.get $descriptor) (local.get $y2)))
+
+  ;; The <easing-function> at the length cursor, before $end: its
+  ;; descriptor with the cursor past it; 0 with the cursor unchanged when
+  ;; the cursor is at no easing function; -1 for an invalid one.
+  (func $interpolationEasingAt (param $end i32) (result i32)
+    (local $start i32) (local $nameEnd i32) (local $tokenEnd i32) (local $index i32) (local $function i32)
+    (local $handle i64) (local $record i32) (local $size i32) (local $descriptor i32)
+    (local $errorKind i32) (local $errorPointer i32) (local $errorLength i32) (local $errorA i32) (local $errorB i32)
+    (local $errorRaw i32) (local $outputPointer i32) (local $outputLength i32)
+    (local.set $start (global.get $lengthCursor))
+    (local.set $nameEnd (call $interpolationIdentifierEnd (local.get $start) (local.get $end)))
+    (if (i32.eq (local.get $nameEnd) (local.get $start)) (then (return (i32.const 0))))
+    (local.set $index (call $interpolationEasingName (local.get $start) (i32.sub (local.get $nameEnd) (local.get $start))))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $function (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
+      (then (i32.eq (i32.load8_u (local.get $nameEnd)) (i32.const 40)))
+      (else (i32.const 0))))
+    (if (local.get $function)
+      (then
+        ;; linear(), cubic-bezier() and steps().
+        (if (i32.eqz (i32.or (i32.eqz (local.get $index)) (i32.ge_u (local.get $index) (i32.const 7)))) (then (return (i32.const 0))))
+        (local.set $tokenEnd (call $computedClosing (local.get $nameEnd) (local.get $end)))
+        (if (i32.lt_s (local.get $tokenEnd) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $tokenEnd (i32.add (local.get $tokenEnd) (i32.const 1))))
+      (else
+        (if (i32.gt_u (local.get $index) (i32.const 6)) (then (return (i32.const 0))))
+        (local.set $tokenEnd (local.get $nameEnd))))
+    ;; easing.watpart parses the text; this operation keeps its own error
+    ;; and output registers.
+    (local.set $errorKind (global.get $errorKind))
+    (local.set $errorPointer (global.get $errorPointer))
+    (local.set $errorLength (global.get $errorLength))
+    (local.set $errorA (global.get $errorDetailA))
+    (local.set $errorB (global.get $errorDetailB))
+    (local.set $errorRaw (global.get $errorRaw))
+    (local.set $outputPointer (global.get $outputPointer))
+    (local.set $outputLength (global.get $outputLength))
+    (local.set $handle (call $css_easing_parse_text (local.get $start) (i32.sub (local.get $tokenEnd) (local.get $start))))
+    (global.set $errorKind (local.get $errorKind))
+    (global.set $errorPointer (local.get $errorPointer))
+    (global.set $errorLength (local.get $errorLength))
+    (global.set $errorDetailA (local.get $errorA))
+    (global.set $errorDetailB (local.get $errorB))
+    (global.set $errorRaw (local.get $errorRaw))
+    (global.set $outputPointer (local.get $outputPointer))
+    (global.set $outputLength (local.get $outputLength))
+    (if (i64.eqz (local.get $handle)) (then (return (i32.const -1))))
+    (local.set $record (i32.add (call $cssEasingFind (local.get $handle)) (global.get $CSS_EASING_RECORD_PAYLOAD)))
+    (local.set $size (i32.add (i32.const 56) (i32.mul (i32.load offset=48 (local.get $record)) (i32.const 16))))
+    (local.set $descriptor (call $allocateTransient (local.get $size)))
+    (memory.copy (local.get $descriptor) (local.get $record) (local.get $size))
+    (drop (call $cssEasingRelease (local.get $handle)))
+    (if (i32.eqz (local.get $function))
+      (then
+        (if (i32.eq (local.get $index) (i32.const 1))
+          (then (call $interpolationEasingCubic (local.get $descriptor) (f64.const 0.25) (f64.const 0.1) (f64.const 0.25) (f64.const 1))))
+        (if (i32.eq (local.get $index) (i32.const 2))
+          (then (call $interpolationEasingCubic (local.get $descriptor) (f64.const 0.42) (f64.const 0) (f64.const 1) (f64.const 1))))
+        (if (i32.eq (local.get $index) (i32.const 3))
+          (then (call $interpolationEasingCubic (local.get $descriptor) (f64.const 0) (f64.const 0) (f64.const 0.58) (f64.const 1))))
+        (if (i32.eq (local.get $index) (i32.const 4))
+          (then (call $interpolationEasingCubic (local.get $descriptor) (f64.const 0.42) (f64.const 0) (f64.const 0.58) (f64.const 1))))
+        ;; step-start is steps(1, jump-start), step-end steps(1, jump-end).
+        (if (i32.ge_u (local.get $index) (i32.const 5))
+          (then
+            (i32.store (local.get $descriptor) (i32.const 2))
+            (i32.store offset=4 (local.get $descriptor) (i32.eq (local.get $index) (i32.const 5)))
+            (f64.store offset=8 (local.get $descriptor) (f64.const 1))))))
+    (global.set $lengthCursor (local.get $tokenEnd))
+    (local.get $descriptor))
+
+  ;; x(t) or y(t) of the unit cubic Bézier curve with control values $p1
+  ;; and $p2.
+  (func $interpolationBezier (param $p1 f64) (param $p2 f64) (param $t f64) (result f64)
+    (local $u f64)
+    (local.set $u (f64.sub (f64.const 1) (local.get $t)))
+    (f64.add
+      (f64.add
+        (f64.mul (f64.const 3) (f64.mul (f64.mul (local.get $u) (local.get $u)) (f64.mul (local.get $t) (local.get $p1))))
+        (f64.mul (f64.const 3) (f64.mul (f64.mul (local.get $u) (local.get $t)) (f64.mul (local.get $t) (local.get $p2)))))
+      (f64.mul (f64.mul (local.get $t) (local.get $t)) (local.get $t))))
+
+  ;; cubic-bezier() at input progress $x (CSS Easing 2 §3.1): the curve's y
+  ;; at the parameter whose x is $x, found by Newton steps with a bisection
+  ;; when they leave the unit interval; outside [0, 1] the tangent at the
+  ;; nearer end point.
+  (func $interpolationCubicBezier (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64) (param $x f64) (result f64)
+    (local $t f64) (local $lo f64) (local $hi f64) (local $d f64) (local $step f64) (local $u f64)
+    (local $i i32) (local $solved i32)
+    (if (f64.lt (local.get $x) (f64.const 0))
+      (then
+        (if (f64.gt (local.get $x1) (f64.const 0))
+          (then (return (f64.mul (f64.div (local.get $y1) (local.get $x1)) (local.get $x)))))
+        (if (f64.gt (local.get $x2) (f64.const 0))
+          (then (return (f64.mul (f64.div (local.get $y2) (local.get $x2)) (local.get $x)))))
+        (return (f64.const 0))))
+    (if (f64.gt (local.get $x) (f64.const 1))
+      (then
+        (if (f64.lt (local.get $x2) (f64.const 1))
+          (then (return (f64.add (f64.const 1)
+            (f64.mul (f64.div (f64.sub (local.get $y2) (f64.const 1)) (f64.sub (local.get $x2) (f64.const 1)))
+              (f64.sub (local.get $x) (f64.const 1)))))))
+        (if (f64.lt (local.get $x1) (f64.const 1))
+          (then (return (f64.add (f64.const 1)
+            (f64.mul (f64.div (f64.sub (local.get $y1) (f64.const 1)) (f64.sub (local.get $x1) (f64.const 1)))
+              (f64.sub (local.get $x) (f64.const 1)))))))
+        (return (f64.const 1))))
+    (local.set $t (local.get $x))
+    (block $newtonDone (loop $newton
+      (br_if $newtonDone (i32.ge_u (local.get $i) (i32.const 8)))
+      (local.set $u (f64.sub (f64.const 1) (local.get $t)))
+      ;; x'(t) = 3[(1-t)^2 x1 + 2(1-t) t (x2 - x1) + t^2 (1 - x2)]
+      (local.set $d (f64.mul (f64.const 3)
+        (f64.add
+          (f64.add
+            (f64.mul (f64.mul (local.get $u) (local.get $u)) (local.get $x1))
+            (f64.mul (f64.mul (f64.const 2) (f64.mul (local.get $u) (local.get $t))) (f64.sub (local.get $x2) (local.get $x1))))
+          (f64.mul (f64.mul (local.get $t) (local.get $t)) (f64.sub (f64.const 1) (local.get $x2))))))
+      (br_if $newtonDone (f64.lt (f64.abs (local.get $d)) (f64.const 1e-12)))
+      (local.set $step (f64.div (f64.sub (call $interpolationBezier (local.get $x1) (local.get $x2) (local.get $t)) (local.get $x)) (local.get $d)))
+      (local.set $t (f64.sub (local.get $t) (local.get $step)))
+      (br_if $newtonDone (i32.or (f64.lt (local.get $t) (f64.const 0)) (f64.gt (local.get $t) (f64.const 1))))
+      (br_if $newtonDone (local.tee $solved (f64.lt (f64.abs (local.get $step)) (f64.const 1e-12))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $newton)))
+    (if (i32.eqz (local.get $solved))
+      (then
+        (local.set $lo (f64.const 0)) (local.set $hi (f64.const 1)) (local.set $i (i32.const 0))
+        (block $bisectDone (loop $bisect
+          (br_if $bisectDone (i32.ge_u (local.get $i) (i32.const 60)))
+          (local.set $t (f64.mul (f64.add (local.get $lo) (local.get $hi)) (f64.const 0.5)))
+          (if (f64.lt (call $interpolationBezier (local.get $x1) (local.get $x2) (local.get $t)) (local.get $x))
+            (then (local.set $lo (local.get $t))) (else (local.set $hi (local.get $t))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $bisect)))))
+    (call $interpolationBezier (local.get $y1) (local.get $y2) (local.get $t)))
+
+  ;; The output progress of easing $descriptor (0 is linear) at input
+  ;; progress $x, with the before flag unset (CSS Easing 2 §2.1.2, §3.1,
+  ;; §4.1).
+  (func $interpolationEase (param $descriptor i32) (param $x f64) (result f64)
+    (local $kind i32) (local $steps f64) (local $position i32) (local $step f64) (local $jumps f64)
+    (local $count i32) (local $index i32) (local $a i32) (local $b i32) (local $last i32)
+    (if (i32.eqz (local.get $descriptor)) (then (return (local.get $x))))
+    (local.set $kind (i32.load (local.get $descriptor)))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then (return (call $interpolationCubicBezier
+        (f64.load offset=16 (local.get $descriptor)) (f64.load offset=24 (local.get $descriptor))
+        (f64.load offset=32 (local.get $descriptor)) (f64.load offset=40 (local.get $descriptor)) (local.get $x)))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (local.set $steps (f64.load offset=8 (local.get $descriptor)))
+        (local.set $position (i32.load offset=4 (local.get $descriptor)))
+        (local.set $step (f64.floor (f64.mul (local.get $x) (local.get $steps))))
+        (if (i32.or (i32.eq (local.get $position) (i32.const 1)) (i32.eq (local.get $position) (i32.const 3)))
+          (then (local.set $step (f64.add (local.get $step) (f64.const 1)))))
+        (if (i32.and (f64.ge (local.get $x) (f64.const 0)) (f64.lt (local.get $step) (f64.const 0)))
+          (then (local.set $step (f64.const 0))))
+        (local.set $jumps (local.get $steps))
+        (if (i32.eq (local.get $position) (i32.const 2)) (then (local.set $jumps (f64.sub (local.get $steps) (f64.const 1)))))
+        (if (i32.eq (local.get $position) (i32.const 3)) (then (local.set $jumps (f64.add (local.get $steps) (f64.const 1)))))
+        (if (i32.and (f64.le (local.get $x) (f64.const 1)) (f64.gt (local.get $step) (local.get $jumps)))
+          (then (local.set $step (local.get $jumps))))
+        (return (f64.div (local.get $step) (local.get $jumps)))))
+    (if (i32.ne (local.get $kind) (i32.const 3)) (then (return (local.get $x))))
+    ;; linear(): between the last point at or before $x and the next one.
+    (local.set $count (i32.load offset=48 (local.get $descriptor)))
+    (if (i32.eqz (local.get $count)) (then (return (local.get $x))))
+    (if (i32.eq (local.get $count) (i32.const 1)) (then (return (f64.load offset=64 (local.get $descriptor)))))
+    (block $found (loop $points
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (if (f64.le (f64.load offset=56 (i32.add (local.get $descriptor) (i32.shl (local.get $index) (i32.const 4)))) (local.get $x))
+        (then (local.set $last (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $points)))
+    (if (i32.eq (local.get $last) (i32.sub (local.get $count) (i32.const 1)))
+      (then (local.set $last (i32.sub (local.get $last) (i32.const 1)))))
+    (local.set $a (i32.add (local.get $descriptor) (i32.shl (local.get $last) (i32.const 4))))
+    (local.set $b (i32.add (local.get $a) (i32.const 16)))
+    (if (f64.eq (f64.load offset=56 (local.get $a)) (f64.load offset=56 (local.get $b)))
+      (then (return (f64.load offset=64 (local.get $b)))))
+    (f64.add (f64.load offset=64 (local.get $a))
+      (f64.mul
+        (f64.div (f64.sub (local.get $x) (f64.load offset=56 (local.get $a)))
+          (f64.sub (f64.load offset=56 (local.get $b)) (f64.load offset=56 (local.get $a))))
+        (f64.sub (f64.load offset=64 (local.get $b)) (f64.load offset=64 (local.get $a))))))
+
+  ;; ---- The interpolation map (§7.1, §7.2) --------------------------------
+  ;;
+  ;; A map record (transient, 64 bytes): f64 interpolation progress@0,
+  ;; stops@8, stop count@12, default easing@16, the global
+  ;; <color-interpolation-method>@20 to @24, then the segment the progress
+  ;; falls in: the stop before it@28, the stop after it@32 (-1 when the
+  ;; progress lies outside the stops and the map fills with the stop
+  ;; before), f64 segment progress after its easing@40, and the segment's
+  ;; color interpolation method@48 to @52.
+  ;; A stop (32 bytes): f64 input position@0, its output value@8 to @12,
+  ;; the easing@16 and color interpolation method@20 to @24 between it and
+  ;; the next stop, and its position type@28 (0 proportional, 1 an angle, 2
+  ;; a time, 3 a length).
+
+  ;; The <progress-source> or <input-position> at the length cursor: 1 with
+  ;; its value in $interpolationPositionValue and its type in
+  ;; $interpolationPositionType (as a stop's), else 0. A percentage is the
+  ;; proportional number it represents (§7.1.1).
+  (global $interpolationPositionValue (mut f64) (f64.const 0))
+  (global $interpolationPositionType (mut i32) (i32.const 0))
+  (func $interpolationPositionAt (result i32)
+    (local $outerAngle i32) (local $outerTime i32) (local $outerPercent i32) (local $node i32) (local $class i32) (local $units i32)
+    (local.set $outerAngle (global.get $lengthAngle))
+    (local.set $outerTime (global.get $lengthTime))
+    (local.set $outerPercent (global.get $lengthPercentNumber))
+    (global.set $lengthPercentNumber (i32.const 1))
+    (local.set $node (call $lengthAnyArgument))
+    (global.set $lengthPercentNumber (local.get $outerPercent))
+    (if (i32.or (global.get $lengthFailed) (i32.eqz (local.get $node))) (then (return (i32.const 0))))
+    (local.set $class (call $lengthSingleUnit (local.get $node)))
+    (global.set $interpolationPositionValue (f64.load offset=8 (local.get $node)))
+    (if (i32.eq (local.get $class) (i32.const 4))
+      (then (global.set $interpolationPositionType (i32.const 0)) (return (i32.const 1))))
+    (if (i32.ne (local.get $class) (i32.const 1)) (then (call $lengthFail) (return (i32.const 0))))
+    (local.set $units (global.get $lengthArgumentUnits))
+    (if (i32.eqz (local.get $units))
+      (then (local.set $units (select (i32.const 1) (select (i32.const 2) (i32.const 3) (local.get $outerTime)) (local.get $outerAngle)))))
+    (global.set $interpolationPositionType (local.get $units))
+    (i32.const 1))
+
+  ;; The <color-interpolation-method> at the length cursor, which is at
+  ;; `in`: `in`, a color space name, and a <hue-interpolation-method> with
+  ;; `hue`. Returns its end with the cursor there, or 0. The color kernel
+  ;; validates the names when the method mixes ($interpolationColorText).
+  (func $interpolationMethodAt (result i32)
+    (local $end i32) (local $save i32)
+    (if (i32.eqz (call $interpolationWordAt (i32.const 0x036da113) (i32.const 2))) (then (return (i32.const 0))))
+    (call $lengthSkipSpace)
+    (local.set $end (call $interpolationIdentifierEnd (global.get $lengthCursor) (global.get $lengthEnd)))
+    (if (i32.eq (local.get $end) (global.get $lengthCursor)) (then (return (i32.const 0))))
+    (global.set $lengthCursor (local.get $end))
+    (local.set $save (local.get $end))
+    (call $lengthSkipSpace)
+    (local.set $end (call $interpolationIdentifierEnd (global.get $lengthCursor) (global.get $lengthEnd)))
+    (if (i32.ge_s (call $fieldMatchIndex (i32.const 0x036da0e0) (i32.const 4) (global.get $lengthCursor)
+          (i32.sub (local.get $end) (global.get $lengthCursor)) (i32.const 1)) (i32.const 0))
+      (then
+        (global.set $lengthCursor (local.get $end))
+        (call $lengthSkipSpace)
+        (if (i32.eqz (call $interpolationWordAt (i32.const 0x036da116) (i32.const 3))) (then (return (i32.const 0))))
+        (return (global.get $lengthCursor))))
+    (global.set $lengthCursor (local.get $save))
+    (local.get $save))
+
+  ;; Parses the arguments of an interpolation notation from the length
+  ;; cursor to its closing parenthesis at $close (§7.1): the progress with
+  ;; its `by` easing, default easing and, for $mode 1 (color-interpolate()),
+  ;; <color-interpolation-method>; then the stops and the easing and method
+  ;; between two of them. The output values stay text for the caller
+  ;; ($mode 0 calc-interpolate(), 1 color-interpolate(), 2
+  ;; transform-interpolate(), 3 interpolate()). Positions normalize (§7.2),
+  ;; and the progress maps to the segment it falls in (§7.3). Returns the
+  ;; map record with the cursor at $close, or 0 with $lengthFailed.
+  (func $interpolationMapParse (param $mode i32) (param $close i32) (result i32)
+    (local $map i32) (local $outerEnd i32) (local $entryStart i32) (local $entryEnd i32)
+    (local $stops i32) (local $count i32) (local $stop i32) (local $easing i32) (local $methodStart i32) (local $methodEnd i32)
+    (local $progressSet i32) (local $byEasing i32) (local $defaultSet i32) (local $methodSet i32)
+    (local $progressType i32) (local $absoluteType i32) (local $first f64) (local $last f64) (local $anyAbsolute i32)
+    (local $index i32) (local $position f64) (local $progress f64) (local $previous f64) (local $pending i32)
+    (local $positions i32) (local $value1 f64) (local $type1 i32) (local $valueStart i32) (local $valueEnd i32)
+    (local $segment i32) (local $optionsEntry i32)
+    (local.set $outerEnd (global.get $lengthEnd))
+    (local.set $map (call $allocateTransient (i32.const 64)))
+    (memory.fill (local.get $map) (i32.const 0) (i32.const 64))
+    (local.set $stops (call $allocateTransient
+      (i32.mul (i32.add (call $interpolationCommaCount (global.get $lengthCursor) (local.get $close)) (i32.const 1)) (i32.const 64))))
+    (block $failed
+      ;; The first argument: the progress and the global options, in any
+      ;; order.
+      (local.set $entryStart (global.get $lengthCursor))
+      (local.set $entryEnd (call $computedTopComma (local.get $entryStart) (local.get $close)))
+      (br_if $failed (i32.lt_s (local.get $entryEnd) (i32.const 0)))
+      (global.set $lengthEnd (local.get $entryEnd))
+      (block $parsed (loop $tokens
+        (call $lengthSkipSpace)
+        (br_if $parsed (i32.ge_u (global.get $lengthCursor) (local.get $entryEnd)))
+        (if (call $interpolationWordAt (i32.const 0x036da110) (i32.const 2))
+          (then
+            (br_if $failed (local.get $byEasing))
+            (call $lengthSkipSpace)
+            (local.set $byEasing (call $interpolationEasingAt (local.get $entryEnd)))
+            (br_if $failed (i32.le_s (local.get $byEasing) (i32.const 0)))
+            (br $tokens)))
+        (if (i32.eq (local.get $mode) (i32.const 1))
+          (then
+            (local.set $methodStart (global.get $lengthCursor))
+            (local.set $methodEnd (call $interpolationMethodAt))
+            (if (local.get $methodEnd)
+              (then
+                (br_if $failed (local.get $methodSet))
+                (local.set $methodSet (i32.const 1))
+                (i32.store offset=20 (local.get $map) (local.get $methodStart))
+                (i32.store offset=24 (local.get $map) (local.get $methodEnd))
+                (br $tokens)))
+            (global.set $lengthCursor (local.get $methodStart))))
+        (local.set $easing (call $interpolationEasingAt (local.get $entryEnd)))
+        (br_if $failed (i32.lt_s (local.get $easing) (i32.const 0)))
+        (if (local.get $easing)
+          (then
+            (br_if $failed (local.get $defaultSet))
+            (local.set $defaultSet (i32.const 1))
+            (i32.store offset=16 (local.get $map) (local.get $easing))
+            (br $tokens)))
+        (br_if $failed (local.get $progressSet))
+        (br_if $failed (i32.eqz (call $interpolationPositionAt)))
+        (local.set $progressSet (i32.const 1))
+        (local.set $progress (global.get $interpolationPositionValue))
+        (local.set $progressType (global.get $interpolationPositionType))
+        (br $tokens)))
+      (br_if $failed (i32.eqz (local.get $progressSet)))
+      (local.set $absoluteType (local.get $progressType))
+      ;; The stops, and the options between two of them.
+      (block $stopsDone (loop $entries
+        (br_if $stopsDone (i32.ge_u (local.get $entryEnd) (local.get $close)))
+        (local.set $entryStart (i32.add (local.get $entryEnd) (i32.const 1)))
+        (local.set $entryEnd (call $computedTopComma (local.get $entryStart) (local.get $close)))
+        (if (i32.lt_s (local.get $entryEnd) (i32.const 0)) (then (local.set $entryEnd (local.get $close))))
+        (global.set $lengthCursor (local.get $entryStart))
+        (global.set $lengthEnd (local.get $entryEnd))
+        (call $lengthSkipSpace)
+        (br_if $failed (i32.ge_u (global.get $lengthCursor) (local.get $entryEnd)))
+        ;; Between-stop options: an easing function and, for colors, a
+        ;; color interpolation method.
+        (local.set $optionsEntry (i32.const 0))
+        (local.set $easing (i32.const 0))
+        (local.set $methodStart (i32.const 0))
+        (local.set $methodEnd (i32.const 0))
+        (block $options (loop $optionTokens
+          (call $lengthSkipSpace)
+          (br_if $options (i32.ge_u (global.get $lengthCursor) (local.get $entryEnd)))
+          (if (i32.eq (local.get $mode) (i32.const 1))
+            (then
+              (local.set $valueStart (global.get $lengthCursor))
+              (local.set $valueEnd (call $interpolationMethodAt))
+              (if (local.get $valueEnd)
+                (then
+                  (br_if $failed (local.get $methodEnd))
+                  (local.set $methodStart (local.get $valueStart))
+                  (local.set $methodEnd (local.get $valueEnd))
+                  (local.set $optionsEntry (i32.const 1))
+                  (br $optionTokens)))
+              (global.set $lengthCursor (local.get $valueStart))))
+          (local.set $segment (call $interpolationEasingAt (local.get $entryEnd)))
+          (br_if $failed (i32.lt_s (local.get $segment) (i32.const 0)))
+          (if (local.get $segment)
+            (then
+              (br_if $failed (local.get $easing))
+              (local.set $easing (local.get $segment))
+              (local.set $optionsEntry (i32.const 1))
+              (br $optionTokens)))
+          ;; A token that is no option: an option entry fails, a stop
+          ;; entry starts.
+          (br_if $failed (local.get $optionsEntry))
+          (br $options)))
+        (if (local.get $optionsEntry)
+          (then
+            ;; Options follow a stop and precede one.
+            (br_if $failed (i32.or (i32.eqz (local.get $count)) (local.get $pending)))
+            (local.set $pending (i32.const 1))
+            (local.set $stop (i32.add (local.get $stops) (i32.shl (i32.sub (local.get $count) (i32.const 1)) (i32.const 5))))
+            (i32.store offset=16 (local.get $stop) (local.get $easing))
+            (i32.store offset=20 (local.get $stop) (local.get $methodStart))
+            (i32.store offset=24 (local.get $stop) (local.get $methodEnd))
+            (br $entries)))
+        (local.set $pending (i32.const 0))
+        ;; A stop: one or two input positions, a colon, the output value.
+        (global.set $lengthCursor (local.get $entryStart))
+        (br_if $failed (i32.eqz (call $interpolationPositionAt)))
+        (local.set $value1 (global.get $interpolationPositionValue))
+        (local.set $type1 (global.get $interpolationPositionType))
+        (local.set $positions (i32.const 1))
+        (call $lengthSkipSpace)
+        (if (i32.ne (call $lengthPeek) (i32.const 58))
+          (then
+            (br_if $failed (i32.eqz (call $interpolationPositionAt)))
+            (local.set $positions (i32.const 2))
+            (call $lengthSkipSpace)))
+        (br_if $failed (i32.ne (call $lengthPeek) (i32.const 58)))
+        (local.set $valueStart (call $computedTrimStart (i32.add (global.get $lengthCursor) (i32.const 1)) (local.get $entryEnd)))
+        (local.set $valueEnd (call $computedTrimEnd (local.get $valueStart) (local.get $entryEnd)))
+        (br_if $failed (i32.ge_u (local.get $valueStart) (local.get $valueEnd)))
+        (local.set $index (i32.const 0))
+        (loop $positionStops
+          (local.set $stop (i32.add (local.get $stops) (i32.shl (local.get $count) (i32.const 5))))
+          (memory.fill (local.get $stop) (i32.const 0) (i32.const 32))
+          (if (i32.eqz (local.get $index))
+            (then
+              (f64.store (local.get $stop) (local.get $value1))
+              (i32.store offset=28 (local.get $stop) (local.get $type1)))
+            (else
+              (f64.store (local.get $stop) (global.get $interpolationPositionValue))
+              (i32.store offset=28 (local.get $stop) (global.get $interpolationPositionType))))
+          (i32.store offset=8 (local.get $stop) (local.get $valueStart))
+          (i32.store offset=12 (local.get $stop) (local.get $valueEnd))
+          ;; Absolute positions share one type, the progress's when it is
+          ;; absolute (§7.2.1).
+          (if (i32.load offset=28 (local.get $stop))
+            (then
+              (if (local.get $absoluteType)
+                (then (br_if $failed (i32.ne (i32.load offset=28 (local.get $stop)) (local.get $absoluteType))))
+                (else (local.set $absoluteType (i32.load offset=28 (local.get $stop)))))
+              (if (i32.eqz (local.get $anyAbsolute)) (then (local.set $first (f64.load (local.get $stop)))))
+              (local.set $last (f64.load (local.get $stop)))
+              (local.set $anyAbsolute (i32.const 1))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br_if $positionStops (i32.lt_u (local.get $index) (local.get $positions))))
+        (br $entries)))
+      (br_if $failed (i32.or (i32.eqz (local.get $count)) (local.get $pending)))
+      ;; An absolute progress needs an absolute stop to define its range.
+      (br_if $failed (i32.and (i32.ne (local.get $progressType) (i32.const 0)) (i32.eqz (local.get $anyAbsolute))))
+      ;; Normalize the absolute values against the interpolation range from
+      ;; the first absolute stop to the last (§7.2.2, §7.2.3), then fix the
+      ;; stops up into order (§7.2.4).
+      (if (local.get $progressType)
+        (then (local.set $progress (call $interpolationNormalize (local.get $progress) (local.get $first) (local.get $last)))))
+      (local.set $index (i32.const 0))
+      (block $normalized (loop $each
+        (br_if $normalized (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $stop (i32.add (local.get $stops) (i32.shl (local.get $index) (i32.const 5))))
+        (local.set $position (f64.load (local.get $stop)))
+        (if (i32.load offset=28 (local.get $stop))
+          (then (local.set $position (call $interpolationNormalize (local.get $position) (local.get $first) (local.get $last)))))
+        (if (i32.and (i32.ne (local.get $index) (i32.const 0)) (f64.lt (local.get $position) (local.get $previous)))
+          (then (local.set $position (local.get $previous))))
+        (f64.store (local.get $stop) (local.get $position))
+        (local.set $previous (local.get $position))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $each)))
+      ;; The `by` easing eases the progress as a whole (§7.1.1.1).
+      (local.set $progress (call $interpolationEase (local.get $byEasing) (local.get $progress)))
+      (f64.store (local.get $map) (local.get $progress))
+      (i32.store offset=8 (local.get $map) (local.get $stops))
+      (i32.store offset=12 (local.get $map) (local.get $count))
+      (call $interpolationSelect (local.get $map))
+      (global.set $lengthEnd (local.get $outerEnd))
+      (global.set $lengthCursor (local.get $close))
+      (return (local.get $map)))
+    (global.set $lengthEnd (local.get $outerEnd))
+    (call $lengthFail)
+    (i32.const 0))
+
+  ;; Absolute value $value as a progress over the range [$start, $end]:
+  ;; a range of one value maps that value to 0, a lesser one before the
+  ;; stops and a greater one after them.
+  (func $interpolationNormalize (param $value f64) (param $start f64) (param $end f64) (result f64)
+    (if (f64.eq (local.get $start) (local.get $end))
+      (then
+        (if (f64.eq (local.get $value) (local.get $start)) (then (return (f64.const 0))))
+        (return (select (f64.const -inf) (f64.const inf) (f64.lt (local.get $value) (local.get $start))))))
+    (f64.div (f64.sub (local.get $value) (local.get $start)) (f64.sub (local.get $end) (local.get $start))))
+
+  ;; Maps the progress of $map through its stops (§7.1.2): the last stop
+  ;; at or before the progress and the next one, with the segment progress
+  ;; through the segment's easing; outside the stops, the first or the
+  ;; last stop fills.
+  (func $interpolationSelect (param $map i32)
+    (local $stops i32) (local $count i32) (local $progress f64) (local $index i32) (local $last i32)
+    (local $from i32) (local $to i32) (local $easing i32) (local $t f64)
+    (local.set $stops (i32.load offset=8 (local.get $map)))
+    (local.set $count (i32.load offset=12 (local.get $map)))
+    (local.set $progress (f64.load (local.get $map)))
+    (local.set $last (i32.const -1))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (f64.le (f64.load (i32.add (local.get $stops) (i32.shl (local.get $index) (i32.const 5)))) (local.get $progress))
+        (then (local.set $last (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (i32.store offset=32 (local.get $map) (i32.const -1))
+    (i32.store offset=48 (local.get $map) (i32.load offset=20 (local.get $map)))
+    (i32.store offset=52 (local.get $map) (i32.load offset=24 (local.get $map)))
+    (if (i32.lt_s (local.get $last) (i32.const 0))
+      (then (i32.store offset=28 (local.get $map) (i32.const 0)) (return)))
+    (i32.store offset=28 (local.get $map) (local.get $last))
+    (if (i32.eq (local.get $last) (i32.sub (local.get $count) (i32.const 1))) (then (return)))
+    (i32.store offset=32 (local.get $map) (i32.add (local.get $last) (i32.const 1)))
+    (local.set $from (i32.add (local.get $stops) (i32.shl (local.get $last) (i32.const 5))))
+    (local.set $to (i32.add (local.get $from) (i32.const 32)))
+    (local.set $t (f64.div (f64.sub (local.get $progress) (f64.load (local.get $from)))
+      (f64.sub (f64.load (local.get $to)) (f64.load (local.get $from)))))
+    (local.set $easing (i32.load offset=16 (local.get $from)))
+    (if (i32.eqz (local.get $easing)) (then (local.set $easing (i32.load offset=16 (local.get $map)))))
+    (f64.store offset=40 (local.get $map) (call $interpolationEase (local.get $easing) (local.get $t)))
+    (if (i32.load offset=24 (local.get $from))
+      (then
+        (i32.store offset=48 (local.get $map) (i32.load offset=20 (local.get $from)))
+        (i32.store offset=52 (local.get $map) (i32.load offset=24 (local.get $from))))))
+
+  ;; ---- Math functions: progress(), calc-mix(), calc-interpolate() --------
+
+  ;; progress() of $value from $start to $end (§5): clamped to [0, 1]
+  ;; unless $noClamp; equal ends give 0, or without the clamp 0, -∞ or +∞
+  ;; as the value is equal, less or greater.
+  (func $lengthProgressValue (param $value f64) (param $start f64) (param $end f64) (param $noClamp i32) (result f64)
+    (local $result f64)
+    (if (f64.eq (local.get $start) (local.get $end))
+      (then
+        (if (i32.or (i32.eqz (local.get $noClamp)) (f64.eq (local.get $value) (local.get $start))) (then (return (f64.const 0))))
+        (return (select (f64.const -inf) (f64.const inf) (f64.lt (local.get $value) (local.get $start))))))
+    (local.set $result (f64.div (f64.sub (local.get $value) (local.get $start)) (f64.sub (local.get $end) (local.get $start))))
+    (if (local.get $noClamp) (then (return (local.get $result))))
+    (f64.min (f64.const 1) (f64.max (f64.const 0) (local.get $result))))
+
+  ;; progress(no-clamp? A, B, C) with the cursor past its parenthesis: a
+  ;; number. Its three arguments have one type; they fold to the number
+  ;; when they are numbers or values of one unit, and a percentage that
+  ;; resolves against the property's basis makes a node layout evaluates
+  ;; (operation 10).
+  (func $lengthProgress (result i32)
+    (local $noClamp i32) (local $a i32) (local $b i32) (local $c i32) (local $units i32) (local $class i32) (local $node i32)
+    (call $lengthSkipSpace)
+    (local.set $noClamp (call $interpolationWordAt (i32.const 0x036da050) (i32.const 8)))
+    (local.set $a (call $lengthAnyArgument))
+    (local.set $units (global.get $lengthArgumentUnits))
+    (if (i32.eqz (call $lengthCommaAt)) (then (call $lengthFail) (return (i32.const 0))))
+    (local.set $b (call $lengthMathArgument (local.get $units)))
+    (if (i32.eqz (call $lengthCommaAt)) (then (call $lengthFail) (return (i32.const 0))))
+    (local.set $c (call $lengthMathArgument (local.get $units)))
+    (if (i32.or (global.get $lengthFailed)
+          (i32.or (i32.eqz (local.get $a)) (i32.or (i32.eqz (local.get $b)) (i32.eqz (local.get $c)))))
+      (then (call $lengthFail) (return (i32.const 0))))
+    (if (i32.or (i32.eqz (call $lengthSameType (local.get $a) (local.get $b)))
+          (i32.eqz (call $lengthSameType (local.get $a) (local.get $c))))
+      (then (call $lengthFail) (return (i32.const 0))))
+    (local.set $class (call $lengthSingleUnit (local.get $a)))
+    (if (i32.and
+          (i32.or (i32.eq (local.get $class) (i32.const 4)) (i32.or (i32.eq (local.get $class) (i32.const 1)) (i32.eq (local.get $class) (i32.const 2))))
+          (i32.and (i32.eq (call $lengthSingleUnit (local.get $b)) (local.get $class))
+            (i32.eq (call $lengthSingleUnit (local.get $c)) (local.get $class))))
+      (then
+        (return (call $lengthNumeric
+          (call $lengthProgressValue
+            (call $lengthUnitValue (local.get $a) (local.get $class)) (call $lengthUnitValue (local.get $b) (local.get $class))
+            (call $lengthUnitValue (local.get $c) (local.get $class)) (local.get $noClamp))
+          (f64.const 0) (i32.const 4)))))
+    (local.set $node (call $lengthNode (i32.const 7)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (call $lengthAppendChild (local.get $node) (local.get $a))
+    (call $lengthAppendChild (local.get $node) (local.get $b))
+    (call $lengthAppendChild (local.get $node) (local.get $c))
+    (i32.store offset=8 (local.get $node) (i32.const 27))
+    (i32.store offset=12 (local.get $node) (local.get $noClamp))
+    (i32.store offset=4 (local.get $node) (i32.const 4))
+    (local.get $node))
+
+  ;; A weighted average (node kind 9) of function $function (0 calc-mix(),
+  ;; 1 calc-interpolate()); its items are products of their weights.
+  (func $lengthWeightedAverage (param $function i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $lengthNode (i32.const 9)))
+    (if (local.get $node) (then (i32.store offset=12 (local.get $node) (local.get $function))))
+    (local.get $node))
+  (func $lengthWeightedItem (param $average i32) (param $item i32) (param $weight f64)
+    (local $product i32)
+    (local.set $product (call $lengthNode (i32.const 6)))
+    (if (i32.eqz (local.get $product)) (then (return)))
+    (f64.store offset=8 (local.get $product) (local.get $weight))
+    (call $lengthAppendChild (local.get $product) (local.get $item))
+    (call $lengthAppendChild (local.get $average) (local.get $product)))
+
+  ;; calc-mix([<calc-sum> <percentage [0,100]>?]#) with the cursor past its
+  ;; parenthesis (§6.3): the items of one type, weighted by their
+  ;; normalized percentages (§6.1); the leftover weights a zero. Items that
+  ;; are numeric fold to their weighted sum; others make a kind 9 node.
+  (func $lengthCalcMix (result i32)
+    (local $close i32) (local $items i32) (local $count i32) (local $entry i32) (local $node i32) (local $weight f64)
+    (local $literal i32) (local $percent i32) (local $byte i32) (local $folds i32)
+    (local $specified f64) (local $omitted i32) (local $total f64) (local $index i32) (local $result i32)
+    (local.set $close (call $computedClosing (i32.sub (global.get $lengthCursor) (i32.const 1)) (global.get $lengthEnd)))
+    (if (i32.lt_s (local.get $close) (i32.const 0)) (then (call $lengthFail) (return (i32.const 0))))
+    (local.set $items (call $allocateTransient
+      (i32.shl (i32.add (call $interpolationCommaCount (global.get $lengthCursor) (local.get $close)) (i32.const 1)) (i32.const 4))))
+    (local.set $folds (i32.const 1))
+    (loop $each
+      (local.set $node (call $lengthMathArgument (i32.const 0)))
+      (if (i32.or (global.get $lengthFailed) (i32.eqz (local.get $node))) (then (call $lengthFail) (return (i32.const 0))))
+      (if (local.get $count)
+        (then
+          (if (i32.eqz (call $lengthSameType (local.get $node) (i32.load (local.get $items))))
+            (then (call $lengthFail) (return (i32.const 0))))))
+      (if (i32.eqz (call $lengthIsNumeric (local.get $node))) (then (local.set $folds (i32.const 0))))
+      (local.set $weight (f64.const nan))
+      (local.set $byte (call $lengthPeek))
+      (if (i32.and (i32.ne (local.get $byte) (i32.const 44)) (i32.ne (local.get $byte) (i32.const 41)))
+        (then
+          ;; A <percentage [0,100]>: a literal outside the range is invalid,
+          ;; a math function clamps to it. The weight is a percentage also
+          ;; inside an interpolation progress.
+          (local.set $literal (i32.or (call $lengthIsDigit (local.get $byte))
+            (i32.or (i32.eq (local.get $byte) (i32.const 46)) (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45))))))
+          (local.set $percent (global.get $lengthPercentNumber))
+          (global.set $lengthPercentNumber (i32.const 0))
+          (local.set $entry (call $lengthMathArgument (i32.const 3)))
+          (global.set $lengthPercentNumber (local.get $percent))
+          (if (i32.or (global.get $lengthFailed) (i32.or (i32.eqz (local.get $entry)) (i32.ne (call $lengthSingleUnit (local.get $entry)) (i32.const 2))))
+            (then (call $lengthFail) (return (i32.const 0))))
+          (local.set $weight (f64.load offset=16 (local.get $entry)))
+          (if (local.get $literal)
+            (then
+              (if (i32.or (f64.lt (local.get $weight) (f64.const 0)) (f64.gt (local.get $weight) (f64.const 100)))
+                (then (call $lengthFail) (return (i32.const 0)))))
+            (else (local.set $weight (f64.min (f64.const 100) (f64.max (f64.const 0) (local.get $weight))))))
+          (local.set $specified (f64.add (local.get $specified) (local.get $weight))))
+        (else (local.set $omitted (i32.add (local.get $omitted) (i32.const 1)))))
+      (local.set $entry (i32.add (local.get $items) (i32.shl (local.get $count) (i32.const 4))))
+      (i32.store (local.get $entry) (local.get $node))
+      (f64.store offset=8 (local.get $entry) (local.get $weight))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br_if $each (call $lengthCommaAt)))
+    (call $lengthSkipSpace)
+    (if (i32.ne (global.get $lengthCursor) (local.get $close)) (then (call $lengthFail) (return (i32.const 0))))
+    ;; Normalize the mix percentages (§6.1), in percent units.
+    (local.set $specified (f64.min (f64.const 100) (local.get $specified)))
+    (block $done (loop $weights
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (i32.add (local.get $items) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $weight (f64.load offset=8 (local.get $entry)))
+      (if (f64.ne (local.get $weight) (local.get $weight))
+        (then
+          (local.set $weight (f64.div (f64.sub (f64.const 100) (local.get $specified)) (f64.convert_i32_u (local.get $omitted))))
+          (f64.store offset=8 (local.get $entry) (local.get $weight))))
+      (local.set $total (f64.add (local.get $total) (local.get $weight)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $weights)))
+    ;; Weights that are all zero weigh a zero of the first item's type.
+    (if (f64.le (local.get $total) (f64.const 0))
+      (then (return (call $lengthScale (i32.load (local.get $items)) (f64.const 0)))))
+    (if (f64.le (local.get $total) (f64.const 100)) (then (local.set $total (f64.const 100))))
+    (if (i32.eqz (local.get $folds)) (then (local.set $result (call $lengthWeightedAverage (i32.const 0)))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $combine
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (i32.add (local.get $items) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $weight (f64.div (f64.load offset=8 (local.get $entry)) (local.get $total)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $combine (f64.eq (local.get $weight) (f64.const 0)))
+      (if (local.get $folds)
+        (then
+          (local.set $node (call $lengthScale (i32.load (local.get $entry)) (local.get $weight)))
+          (local.set $result
+            (if (result i32) (local.get $result)
+              (then (call $lengthAdd (local.get $result) (local.get $node) (i32.const 0)))
+              (else (local.get $node)))))
+        (else (call $lengthWeightedItem (local.get $result) (i32.load (local.get $entry)) (local.get $weight))))
+      (br $combine)))
+    (if (global.get $lengthFailed) (then (return (i32.const 0))))
+    (local.get $result))
+
+  ;; calc-interpolate() with the cursor past its parenthesis (§7.4): the
+  ;; map's two stops interpolated at the segment progress, outputs of one
+  ;; type; one stop where the map fills. Numeric outputs fold; others make
+  ;; a kind 9 node, the two-stop calc-interpolate() of §7.3.
+  (func $lengthCalcInterpolate (result i32)
+    (local $close i32) (local $map i32) (local $stops i32) (local $count i32) (local $index i32) (local $stop i32)
+    (local $outerEnd i32) (local $node i32) (local $from i32) (local $to i32) (local $first i32) (local $t f64) (local $average i32)
+    (local.set $close (call $computedClosing (i32.sub (global.get $lengthCursor) (i32.const 1)) (global.get $lengthEnd)))
+    (if (i32.lt_s (local.get $close) (i32.const 0)) (then (call $lengthFail) (return (i32.const 0))))
+    (local.set $map (call $interpolationMapParse (i32.const 0) (local.get $close)))
+    (if (i32.eqz (local.get $map)) (then (return (i32.const 0))))
+    (local.set $outerEnd (global.get $lengthEnd))
+    (local.set $stops (i32.load offset=8 (local.get $map)))
+    (local.set $count (i32.load offset=12 (local.get $map)))
+    (block $done (loop $outputs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $stop (i32.add (local.get $stops) (i32.shl (local.get $index) (i32.const 5))))
+      (global.set $lengthCursor (i32.load offset=8 (local.get $stop)))
+      (global.set $lengthEnd (i32.load offset=12 (local.get $stop)))
+      (local.set $node (call $lengthMathArgument (i32.const 0)))
+      (global.set $lengthEnd (local.get $outerEnd))
+      (if (i32.or (global.get $lengthFailed)
+            (i32.or (i32.eqz (local.get $node)) (i32.ne (global.get $lengthCursor) (i32.load offset=12 (local.get $stop)))))
+        (then (call $lengthFail) (return (i32.const 0))))
+      (if (local.get $index)
+        (then
+          (if (i32.eqz (call $lengthSameType (local.get $node) (local.get $first)))
+            (then (call $lengthFail) (return (i32.const 0)))))
+        (else (local.set $first (local.get $node))))
+      (if (i32.eq (local.get $index) (i32.load offset=28 (local.get $map))) (then (local.set $from (local.get $node))))
+      (if (i32.eq (local.get $index) (i32.load offset=32 (local.get $map))) (then (local.set $to (local.get $node))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $outputs)))
+    (global.set $lengthCursor (local.get $close))
+    (if (i32.lt_s (i32.load offset=32 (local.get $map)) (i32.const 0)) (then (return (local.get $from))))
+    (local.set $t (f64.load offset=40 (local.get $map)))
+    (if (i32.and (call $lengthIsNumeric (local.get $from)) (call $lengthIsNumeric (local.get $to)))
+      (then (return (call $lengthAdd
+        (call $lengthScale (local.get $from) (f64.sub (f64.const 1) (local.get $t)))
+        (call $lengthScale (local.get $to) (local.get $t)) (i32.const 0)))))
+    (local.set $average (call $lengthWeightedAverage (i32.const 1)))
+    (if (i32.eqz (local.get $average)) (then (return (i32.const 0))))
+    (call $lengthWeightedItem (local.get $average) (local.get $from) (f64.sub (f64.const 1) (local.get $t)))
+    (call $lengthWeightedItem (local.get $average) (local.get $to) (local.get $t))
+    (local.get $average))
+
+  ;; The math function in [$pointer, +$length) for its specified value
+  ;; (specified-math.watpart $mathResolvedFunction), parsed in the units
+  ;; $units (0 lengths, 1 angles, 2 times): 1 when it folds to one numeric
+  ;; value that depends on no element, font or viewport, with the value in
+  ;; $lengthPixels and $lengthPercentage (percent units) and its node
+  ;; flags in $lengthFoldFlags; else 0.
+  (global $lengthFoldFlags (mut i32) (i32.const 0))
+  (func $lengthFoldFunction (param $pointer i32) (param $length i32) (param $units i32) (result i32)
+    (local $kind i32) (local $root i32)
+    (global.set $lengthCursor (local.get $pointer))
+    (global.set $lengthEnd (i32.add (local.get $pointer) (local.get $length)))
+    (global.set $lengthFailed (i32.const 0))
+    (global.set $lengthFunctionDepth (i32.const 0))
+    (global.set $lengthNodeCount (i32.const 0))
+    (global.set $lengthRelative (i32.const 0))
+    (local.set $kind (call $lengthFunctionAt))
+    (if (i32.eqz (local.get $kind)) (then (return (i32.const 0))))
+    (global.set $lengthAngle (i32.eq (local.get $units) (i32.const 1)))
+    (global.set $lengthTime (i32.eq (local.get $units) (i32.const 2)))
+    (local.set $root (call $lengthFunction (local.get $kind)))
+    (global.set $lengthAngle (i32.const 0))
+    (global.set $lengthTime (i32.const 0))
+    (if (i32.or (global.get $lengthFailed) (i32.eqz (local.get $root))) (then (return (i32.const 0))))
+    (call $lengthSkipSpace)
+    (if (i32.ne (global.get $lengthCursor) (global.get $lengthEnd)) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (call $lengthIsNumeric (local.get $root))) (global.get $lengthRelative)) (then (return (i32.const 0))))
+    (global.set $lengthFoldFlags (call $lengthFlags (local.get $root)))
+    ;; A value of a foreign type folds in the parse of its own units.
+    (if (i32.and (global.get $lengthFoldFlags) (i32.or (i32.const 16) (global.get $lengthForeignMask))) (then (return (i32.const 0))))
+    (global.set $lengthPixels (f64.load offset=8 (local.get $root)))
+    (global.set $lengthPercentage (f64.load offset=16 (local.get $root)))
+    (i32.const 1))
+
+  ;; ---- Text of the results --------------------------------------------
+  ;;
+  ;; A growing buffer of the core's heap, which outlives an operation's
+  ;; transient memory, used as a stack: a function's text starts at a mark
+  ;; and ends as a transient copy of its own ($interpolationTextEnd).
+  (global $interpolationText (mut i32) (i32.const 0))
+  (global $interpolationTextLength (mut i32) (i32.const 0))
+  (global $interpolationTextCapacity (mut i32) (i32.const 0))
+  (global $interpolationResultLength (mut i32) (i32.const 0))
+  (func $interpolationTextAppend (param $pointer i32) (param $length i32)
+    (local $required i32) (local $capacity i32) (local $buffer i32)
+    (local.set $required (i32.add (global.get $interpolationTextLength) (local.get $length)))
+    (if (i32.gt_u (local.get $required) (global.get $interpolationTextCapacity))
+      (then
+        (local.set $capacity (i32.add (i32.shl (local.get $required) (i32.const 1)) (i32.const 256)))
+        (local.set $buffer (call $allocate (local.get $capacity)))
+        (if (global.get $interpolationText)
+          (then
+            (memory.copy (local.get $buffer) (global.get $interpolationText) (global.get $interpolationTextLength))
+            (call $free (global.get $interpolationText))))
+        (global.set $interpolationText (local.get $buffer))
+        (global.set $interpolationTextCapacity (local.get $capacity))))
+    (memory.copy (i32.add (global.get $interpolationText) (global.get $interpolationTextLength)) (local.get $pointer) (local.get $length))
+    (global.set $interpolationTextLength (local.get $required)))
+  (func $interpolationTextByte (param $byte i32)
+    (local $copy i32)
+    (local.set $copy (call $allocateTransient (i32.const 1)))
+    (i32.store8 (local.get $copy) (local.get $byte))
+    (call $interpolationTextAppend (local.get $copy) (i32.const 1)))
+  ;; A number as CSS reads it in a function argument: rounded to nine
+  ;; decimals, so that the rounding of the arithmetic leaves no trace
+  ;; (1 - 0.9 writes 0.1), as the shortest decimal that round-trips; 0 for
+  ;; a magnitude below 1e-6, where that decimal takes an exponent the
+  ;; transform grammar does not read.
+  (func $interpolationTextNumber (param $value f64)
+    (if (f64.lt (f64.abs (local.get $value)) (f64.const 1e6))
+      (then (local.set $value (f64.div (f64.nearest (f64.mul (local.get $value) (f64.const 1e9))) (f64.const 1e9)))))
+    (if (i32.eqz (f64.ge (f64.abs (local.get $value)) (f64.const 1e-6))) (then (local.set $value (f64.const 0))))
+    (call $interpolationTextAppend (call $cssNumberText (local.get $value)) (global.get $cssNumberTextLength)))
+  ;; The text from $mark as a transient copy, its length in
+  ;; $interpolationResultLength; the buffer returns to $mark.
+  (func $interpolationTextEnd (param $mark i32) (result i32)
+    (local $copy i32)
+    (global.set $interpolationResultLength (i32.sub (global.get $interpolationTextLength) (local.get $mark)))
+    (local.set $copy (call $allocateTransient (i32.add (global.get $interpolationResultLength) (i32.const 1))))
+    (if (global.get $interpolationResultLength)
+      (then (memory.copy (local.get $copy) (i32.add (global.get $interpolationText) (local.get $mark)) (global.get $interpolationResultLength))))
+    (global.set $interpolationTextLength (local.get $mark))
+    (local.get $copy))
+
+  ;; Prepares the length parser to read [$pointer, $end) at the top level
+  ;; (no enclosing math function, the units of a length).
+  (func $interpolationParseRange (param $pointer i32) (param $end i32)
+    (global.set $lengthCursor (local.get $pointer))
+    (global.set $lengthEnd (local.get $end))
+    (global.set $lengthFailed (i32.const 0))
+    (global.set $lengthFunctionDepth (i32.const 0))
+    (global.set $lengthNodeCount (i32.const 0))
+    (global.set $lengthAngle (i32.const 0))
+    (global.set $lengthTime (i32.const 0))
+    (global.set $lengthPercentNumber (i32.const 0)))
+
+  ;; ---- Transform lists (CSS Transforms 1 §9 to §11) ----------------------
+  ;;
+  ;; A transform function record (96 bytes): its name@0 (0 translate, 1
+  ;; translateX, 2 translateY, 3 scale, 4 scaleX, 5 scaleY, 6 rotate, 7
+  ;; skew, 8 skewX, 9 skewY, 10 matrix, as field-lists.watpart names them),
+  ;; its argument count@4, and the f64 parameters of its primitive from 8:
+  ;; translate x pixels and x fraction of the width, y pixels and y
+  ;; fraction of the height; scale x, y; rotate degrees; skew x, y degrees;
+  ;; matrix a, b, c, d, then e as pixels and fractions of the width and the
+  ;; height, then f the same.
+  (global $interpolationFunctionCount (mut i32) (i32.const 0))
+  (func $interpolationParameter (param $record i32) (param $index i32) (result f64)
+    (f64.load offset=8 (i32.add (local.get $record) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $interpolationSetParameter (param $record i32) (param $index i32) (param $value f64)
+    (f64.store offset=8 (i32.add (local.get $record) (i32.shl (local.get $index) (i32.const 3))) (local.get $value)))
+
+  ;; The identity parameters of a function named $kind.
+  (func $interpolationIdentity (param $record i32) (param $kind i32) (param $count i32)
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 96))
+    (i32.store (local.get $record) (local.get $kind))
+    (i32.store offset=4 (local.get $record) (local.get $count))
+    (if (i32.and (i32.ge_u (local.get $kind) (i32.const 3)) (i32.le_u (local.get $kind) (i32.const 5)))
+      (then
+        (call $interpolationSetParameter (local.get $record) (i32.const 0) (f64.const 1))
+        (call $interpolationSetParameter (local.get $record) (i32.const 1) (f64.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 10))
+      (then
+        (call $interpolationSetParameter (local.get $record) (i32.const 0) (f64.const 1))
+        (call $interpolationSetParameter (local.get $record) (i32.const 3) (f64.const 1)))))
+
+  ;; An <angle> in degrees in $fieldValueA: a number token (with its
+  ;; exponent, CSS Syntax 3 §4.3.12) with a unit, a unitless zero, or a math
+  ;; function of type <angle>.
+  (func $interpolationAngle (param $pointer i32) (param $length i32) (result i32)
+    (local $end i32) (local $cursor i32) (local $byte i32) (local $unit i32)
+    (if (call $lengthResolveAngle (local.get $pointer) (local.get $length))
+      (then (global.set $fieldValueA (global.get $lengthPixels)) (return (i32.const 1))))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (local.set $cursor (local.get $pointer))
+    (if (i32.lt_u (local.get $cursor) (local.get $end))
+      (then
+        (local.set $byte (i32.load8_u (local.get $cursor)))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+          (then (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))))
+    (global.set $lengthCursor (local.get $cursor))
+    (global.set $lengthEnd (local.get $end))
+    (if (i32.eqz (call $lengthParseNumber)) (then (return (i32.const 0))))
+    (local.set $cursor (global.get $lengthCursor))
+    (global.set $fieldValueA (call $fieldParseFloat (local.get $pointer) (i32.sub (local.get $cursor) (local.get $pointer))))
+    (if (i32.eq (local.get $cursor) (local.get $end)) (then (return (f64.eq (global.get $fieldValueA) (f64.const 0)))))
+    (local.set $unit (call $fieldMatchIndex (i32.const 0x03602cc0) (i32.const 4) (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)) (i32.const 1)))
+    (if (i32.lt_s (local.get $unit) (i32.const 0)) (then (return (i32.const 0))))
+    (global.set $fieldValueA (call $fieldAngleUnitDegrees (global.get $fieldValueA) (local.get $unit)))
+    (i32.const 1))
+
+  ;; Argument $index of the split function arguments ($fieldParts) as a
+  ;; parameter of $record from parameter $parameter: a length-percentage
+  ;; (pixels and fraction, $kind 0), a number (1), an angle (2) or a scale
+  ;; factor (3, $fieldScaleFactor).
+  (func $interpolationArgument (param $record i32) (param $index i32) (param $parameter i32) (param $kind i32) (result i32)
+    (local $pointer i32) (local $length i32)
+    (local.set $pointer (call $fieldPart (local.get $index)))
+    (local.set $length (call $fieldPartLength (local.get $index)))
+    (if (i32.eqz (local.get $kind))
+      (then
+        (if (i32.eqz (call $fieldLengthPercentage (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+        (call $interpolationSetParameter (local.get $record) (local.get $parameter) (global.get $fieldValueA))
+        (call $interpolationSetParameter (local.get $record) (i32.add (local.get $parameter) (i32.const 1)) (global.get $fieldValueB))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (if (i32.eqz (call $fieldTransformNumber (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (if (i32.eqz (call $interpolationAngle (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then
+        (if (i32.eqz (call $fieldScaleFactor (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))))
+    (call $interpolationSetParameter (local.get $record) (local.get $parameter) (global.get $fieldValueA))
+    (i32.const 1))
+
+  ;; The <transform-list> [$pointer, $end) as function records (transient),
+  ;; their count in $interpolationFunctionCount; `none` is no function when
+  ;; $none allows it. 0 for a value that is no transform list.
+  (func $interpolationTransformParse (param $pointer i32) (param $end i32) (param $none i32) (result i32)
+    (local $records i32) (local $count i32) (local $record i32) (local $nameEnd i32) (local $kind i32)
+    (local $close i32) (local $arguments i32) (local $ok i32)
+    (local.set $pointer (call $computedTrimStart (local.get $pointer) (local.get $end)))
+    (local.set $end (call $computedTrimEnd (local.get $pointer) (local.get $end)))
+    (global.set $interpolationFunctionCount (i32.const 0))
+    (local.set $records (call $allocateTransient (i32.mul (i32.add (call $interpolationCommaCount (local.get $pointer) (local.get $end))
+      (i32.shr_u (i32.sub (local.get $end) (local.get $pointer)) (i32.const 2))) (i32.const 96))))
+    (if (call $selectorStringEqual (local.get $pointer) (i32.sub (local.get $end) (local.get $pointer)) (i32.const 0x03602920) (i32.const 4) (i32.const 1))
+      (then (return (select (local.get $records) (i32.const 0) (local.get $none)))))
+    (if (i32.ge_u (local.get $pointer) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eqz (global.get $fieldParts)) (then (global.set $fieldParts (call $allocate (i32.const 64)))))
+    (block $done (loop $functions
+      (local.set $pointer (call $computedTrimStart (local.get $pointer) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $nameEnd (call $interpolationIdentifierEnd (local.get $pointer) (local.get $end)))
+      (local.set $kind (call $fieldMatchIndex (i32.const 0x03602dd4) (i32.const 11) (local.get $pointer)
+        (i32.sub (local.get $nameEnd) (local.get $pointer)) (i32.const 1)))
+      (if (i32.or (i32.lt_s (local.get $kind) (i32.const 0)) (i32.ge_u (local.get $nameEnd) (local.get $end))) (then (return (i32.const 0))))
+      (if (i32.ne (i32.load8_u (local.get $nameEnd)) (i32.const 40)) (then (return (i32.const 0))))
+      (local.set $close (call $computedClosing (local.get $nameEnd) (local.get $end)))
+      (if (i32.lt_s (local.get $close) (i32.const 0)) (then (return (i32.const 0))))
+      (local.set $arguments (call $fieldSplitArguments (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $close)))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $count) (i32.const 96))))
+      (call $interpolationIdentity (local.get $record) (local.get $kind) (local.get $arguments))
+      (local.set $ok (i32.const 0))
+      (block $read
+        ;; translate(x, y?), translateX(x), translateY(y).
+        (if (i32.eqz (local.get $kind))
+          (then
+            (br_if $read (i32.or (i32.lt_s (local.get $arguments) (i32.const 1)) (i32.gt_s (local.get $arguments) (i32.const 2))))
+            (br_if $read (i32.eqz (call $interpolationArgument (local.get $record) (i32.const 0) (i32.const 0) (i32.const 0))))
+            (if (i32.eq (local.get $arguments) (i32.const 2))
+              (then (br_if $read (i32.eqz (call $interpolationArgument (local.get $record) (i32.const 1) (i32.const 2) (i32.const 0))))))
+            (local.set $ok (i32.const 1))
+            (br $read)))
+        (if (i32.le_u (local.get $kind) (i32.const 2))
+          (then
+            (br_if $read (i32.ne (local.get $arguments) (i32.const 1)))
+            (local.set $ok (call $interpolationArgument (local.get $record) (i32.const 0)
+              (select (i32.const 0) (i32.const 2) (i32.eq (local.get $kind) (i32.const 1))) (i32.const 0)))
+            (br $read)))
+        ;; scale(x, y?), scaleX(x), scaleY(y).
+        (if (i32.eq (local.get $kind) (i32.const 3))
+          (then
+            (br_if $read (i32.or (i32.lt_s (local.get $arguments) (i32.const 1)) (i32.gt_s (local.get $arguments) (i32.const 2))))
+            (br_if $read (i32.eqz (call $interpolationArgument (local.get $record) (i32.const 0) (i32.const 0) (i32.const 3))))
+            (call $interpolationSetParameter (local.get $record) (i32.const 1) (call $interpolationParameter (local.get $record) (i32.const 0)))
+            (if (i32.eq (local.get $arguments) (i32.const 2))
+              (then (br_if $read (i32.eqz (call $interpolationArgument (local.get $record) (i32.const 1) (i32.const 1) (i32.const 3))))))
+            (local.set $ok (i32.const 1))
+            (br $read)))
+        (if (i32.le_u (local.get $kind) (i32.const 5))
+          (then
+            (br_if $read (i32.ne (local.get $arguments) (i32.const 1)))
+            (local.set $ok (call $interpolationArgument (local.get $record) (i32.const 0)
+              (select (i32.const 0) (i32.const 1) (i32.eq (local.get $kind) (i32.const 4))) (i32.const 3)))
+            (br $read)))
+        ;; rotate(a); skew(x, y?), skewX(x), skewY(y).
+        (if (i32.eq (local.get $kind) (i32.const 6))
+          (then
+            (br_if $read (i32.ne (local.get $arguments) (i32.const 1)))
+            (local.set $ok (call $interpolationArgument (local.get $record) (i32.const 0) (i32.const 0) (i32.const 2)))
+            (br $read)))
+        (if (i32.eq (local.get $kind) (i32.const 7))
+          (then
+            (br_if $read (i32.or (i32.lt_s (local.get $arguments) (i32.const 1)) (i32.gt_s (local.get $arguments) (i32.const 2))))
+            (br_if $read (i32.eqz (call $interpolationArgument (local.get $record) (i32.const 0) (i32.const 0) (i32.const 2))))
+            (if (i32.eq (local.get $arguments) (i32.const 2))
+              (then (br_if $read (i32.eqz (call $interpolationArgument (local.get $record) (i32.const 1) (i32.const 1) (i32.const 2))))))
+            (local.set $ok (i32.const 1))
+            (br $read)))
+        (if (i32.le_u (local.get $kind) (i32.const 9))
+          (then
+            (br_if $read (i32.ne (local.get $arguments) (i32.const 1)))
+            (local.set $ok (call $interpolationArgument (local.get $record) (i32.const 0)
+              (select (i32.const 0) (i32.const 1) (i32.eq (local.get $kind) (i32.const 8))) (i32.const 2)))
+            (br $read)))
+        ;; matrix(a, b, c, d, e, f): e and f are pixels.
+        (br_if $read (i32.ne (local.get $arguments) (i32.const 6)))
+        (local.set $kind (i32.const 0))
+        (loop $numbers
+          (br_if $read (i32.eqz (call $interpolationArgument (local.get $record) (local.get $kind)
+            (select (local.get $kind) (select (i32.const 4) (i32.const 7) (i32.eq (local.get $kind) (i32.const 4))) (i32.lt_u (local.get $kind) (i32.const 4)))
+            (i32.const 1))))
+          (local.set $kind (i32.add (local.get $kind) (i32.const 1)))
+          (br_if $numbers (i32.lt_u (local.get $kind) (i32.const 6))))
+        (local.set $ok (i32.const 1)))
+      (if (i32.eqz (local.get $ok)) (then (return (i32.const 0))))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $pointer (i32.add (local.get $close) (i32.const 1)))
+      (br $functions)))
+    (global.set $interpolationFunctionCount (local.get $count))
+    (local.get $records))
+
+  ;; The cosine of $angle radians, with a magnitude below 1e-15 (the
+  ;; rounding of a quarter turn) as exactly 0.
+  (func $interpolationCosine (param $angle f64) (result f64)
+    (local $value f64)
+    (local.set $value (call $cos (local.get $angle)))
+    (select (f64.const 0) (local.get $value) (f64.lt (f64.abs (local.get $value)) (f64.const 1e-15))))
+
+  ;; Composes function $record onto the transform globals
+  ;; (engine-transform.watpart $transformCompose).
+  (func $interpolationTransformCompose (param $record i32)
+    (local $kind i32) (local $angle f64)
+    (local.set $kind (i32.load (local.get $record)))
+    (if (i32.le_u (local.get $kind) (i32.const 2))
+      (then
+        (call $transformCompose (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+          (call $interpolationParameter (local.get $record) (i32.const 0)) (call $interpolationParameter (local.get $record) (i32.const 1)) (f64.const 0)
+          (call $interpolationParameter (local.get $record) (i32.const 2)) (f64.const 0) (call $interpolationParameter (local.get $record) (i32.const 3)))
+        (return)))
+    (if (i32.le_u (local.get $kind) (i32.const 5))
+      (then
+        (call $transformCompose (call $interpolationParameter (local.get $record) (i32.const 0)) (f64.const 0)
+          (f64.const 0) (call $interpolationParameter (local.get $record) (i32.const 1))
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 6))
+      (then
+        ;; A quarter turn's cosine is exactly 0 ($interpolationCosine).
+        (local.set $angle (f64.mul (call $interpolationParameter (local.get $record) (i32.const 0)) (f64.const 0.017453292519943295)))
+        (call $transformCompose (call $interpolationCosine (local.get $angle)) (call $interpolationCosine (f64.sub (local.get $angle) (f64.const 1.5707963267948966)))
+          (f64.neg (call $interpolationCosine (f64.sub (local.get $angle) (f64.const 1.5707963267948966)))) (call $interpolationCosine (local.get $angle))
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return)))
+    (if (i32.le_u (local.get $kind) (i32.const 9))
+      (then
+        (call $transformCompose (f64.const 1)
+          (call $transformTan (f64.mul (call $interpolationParameter (local.get $record) (i32.const 1)) (f64.const 0.017453292519943295)))
+          (call $transformTan (f64.mul (call $interpolationParameter (local.get $record) (i32.const 0)) (f64.const 0.017453292519943295)))
+          (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return)))
+    (call $transformCompose
+      (call $interpolationParameter (local.get $record) (i32.const 0)) (call $interpolationParameter (local.get $record) (i32.const 1))
+      (call $interpolationParameter (local.get $record) (i32.const 2)) (call $interpolationParameter (local.get $record) (i32.const 3))
+      (call $interpolationParameter (local.get $record) (i32.const 4)) (call $interpolationParameter (local.get $record) (i32.const 5))
+      (call $interpolationParameter (local.get $record) (i32.const 6)) (call $interpolationParameter (local.get $record) (i32.const 7))
+      (call $interpolationParameter (local.get $record) (i32.const 8)) (call $interpolationParameter (local.get $record) (i32.const 9))))
+
+  ;; The matrix record of functions [$first, $count) of $records, composed
+  ;; as the list composes them (§8).
+  (func $interpolationTransformMatrix (param $records i32) (param $first i32) (param $count i32) (param $record i32)
+    (call $transformIdentity)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $first) (local.get $count)))
+      (call $interpolationTransformCompose (i32.add (local.get $records) (i32.mul (local.get $first) (i32.const 96))))
+      (local.set $first (i32.add (local.get $first) (i32.const 1)))
+      (br $each)))
+    (call $interpolationIdentity (local.get $record) (i32.const 10) (i32.const 6))
+    (call $interpolationSetParameter (local.get $record) (i32.const 0) (global.get $transformA))
+    (call $interpolationSetParameter (local.get $record) (i32.const 1) (global.get $transformB))
+    (call $interpolationSetParameter (local.get $record) (i32.const 2) (global.get $transformC))
+    (call $interpolationSetParameter (local.get $record) (i32.const 3) (global.get $transformD))
+    (call $interpolationSetParameter (local.get $record) (i32.const 4) (global.get $transformE0))
+    (call $interpolationSetParameter (local.get $record) (i32.const 5) (global.get $transformEW))
+    (call $interpolationSetParameter (local.get $record) (i32.const 6) (global.get $transformEH))
+    (call $interpolationSetParameter (local.get $record) (i32.const 7) (global.get $transformF0))
+    (call $interpolationSetParameter (local.get $record) (i32.const 8) (global.get $transformFW))
+    (call $interpolationSetParameter (local.get $record) (i32.const 9) (global.get $transformFH)))
+
+  ;; The decomposition of the 2D matrix of $record into $out (§11.2.1, 64
+  ;; bytes: f64 scale x, scale y, angle in degrees, m11, m12, m21, m22).
+  ;; 0 for a matrix that has no inverse.
+  (func $interpolationDecompose (param $record i32) (param $out i32) (result i32)
+    (local $row0x f64) (local $row0y f64) (local $row1x f64) (local $row1y f64)
+    (local $scaleX f64) (local $scaleY f64) (local $angle f64) (local $sn f64) (local $cs f64)
+    (local $m11 f64) (local $m12 f64) (local $m21 f64) (local $m22 f64) (local $determinant f64)
+    (local.set $row0x (call $interpolationParameter (local.get $record) (i32.const 0)))
+    (local.set $row0y (call $interpolationParameter (local.get $record) (i32.const 1)))
+    (local.set $row1x (call $interpolationParameter (local.get $record) (i32.const 2)))
+    (local.set $row1y (call $interpolationParameter (local.get $record) (i32.const 3)))
+    (local.set $determinant (f64.sub (f64.mul (local.get $row0x) (local.get $row1y)) (f64.mul (local.get $row0y) (local.get $row1x))))
+    (if (f64.eq (local.get $determinant) (f64.const 0)) (then (return (i32.const 0))))
+    (local.set $scaleX (f64.sqrt (f64.add (f64.mul (local.get $row0x) (local.get $row0x)) (f64.mul (local.get $row0y) (local.get $row0y)))))
+    (local.set $scaleY (f64.sqrt (f64.add (f64.mul (local.get $row1x) (local.get $row1x)) (f64.mul (local.get $row1y) (local.get $row1y)))))
+    ;; A negative determinant flips the axis of the lesser diagonal entry.
+    (if (f64.lt (local.get $determinant) (f64.const 0))
+      (then
+        (if (f64.lt (local.get $row0x) (local.get $row1y))
+          (then (local.set $scaleX (f64.neg (local.get $scaleX))))
+          (else (local.set $scaleY (f64.neg (local.get $scaleY)))))))
+    (if (f64.ne (local.get $scaleX) (f64.const 0))
+      (then
+        (local.set $row0x (f64.div (local.get $row0x) (local.get $scaleX)))
+        (local.set $row0y (f64.div (local.get $row0y) (local.get $scaleX)))))
+    (if (f64.ne (local.get $scaleY) (f64.const 0))
+      (then
+        (local.set $row1x (f64.div (local.get $row1x) (local.get $scaleY)))
+        (local.set $row1y (f64.div (local.get $row1y) (local.get $scaleY)))))
+    (local.set $angle (call $atan2 (local.get $row0y) (local.get $row0x)))
+    (if (f64.ne (local.get $angle) (f64.const 0))
+      (then
+        (local.set $sn (f64.neg (local.get $row0y)))
+        (local.set $cs (local.get $row0x))
+        (local.set $m11 (local.get $row0x)) (local.set $m12 (local.get $row0y))
+        (local.set $m21 (local.get $row1x)) (local.set $m22 (local.get $row1y))
+        (local.set $row0x (f64.add (f64.mul (local.get $cs) (local.get $m11)) (f64.mul (local.get $sn) (local.get $m21))))
+        (local.set $row0y (f64.add (f64.mul (local.get $cs) (local.get $m12)) (f64.mul (local.get $sn) (local.get $m22))))
+        (local.set $row1x (f64.sub (f64.mul (local.get $cs) (local.get $m21)) (f64.mul (local.get $sn) (local.get $m11))))
+        (local.set $row1y (f64.sub (f64.mul (local.get $cs) (local.get $m22)) (f64.mul (local.get $sn) (local.get $m12))))))
+    (f64.store (local.get $out) (local.get $scaleX))
+    (f64.store offset=8 (local.get $out) (local.get $scaleY))
+    (f64.store offset=16 (local.get $out) (f64.mul (local.get $angle) (f64.const 57.29577951308232)))
+    (f64.store offset=24 (local.get $out) (local.get $row0x))
+    (f64.store offset=32 (local.get $out) (local.get $row0y))
+    (f64.store offset=40 (local.get $out) (local.get $row1x))
+    (f64.store offset=48 (local.get $out) (local.get $row1y))
+    (i32.const 1))
+
+  (func $interpolationLerp (param $from f64) (param $to f64) (param $t f64) (result f64)
+    (f64.add (local.get $from) (f64.mul (f64.sub (local.get $to) (local.get $from)) (local.get $t))))
+
+  ;; The interpolation of matrix records $from and $to at $t into $record
+  ;; (§11.2): their decompositions interpolate, the translation as its
+  ;; parts, then recompose as translate × rotate(angle) after the residual
+  ;; 2x2 matrix and the scale. A matrix without an inverse interpolates
+  ;; discretely (§11).
+  (func $interpolationMatrixMix (param $from i32) (param $to i32) (param $t f64) (param $record i32)
+    (local $a i32) (local $b i32) (local $index i32) (local $angleA f64) (local $angleB f64)
+    (local $scaleX f64) (local $scaleY f64) (local $angle f64) (local $m11 f64) (local $m12 f64) (local $m21 f64) (local $m22 f64)
+    (local $cos f64) (local $sin f64)
+    (local.set $a (call $allocateTransient (i32.const 128)))
+    (local.set $b (i32.add (local.get $a) (i32.const 64)))
+    (if (i32.or (i32.eqz (call $interpolationDecompose (local.get $from) (local.get $a)))
+          (i32.eqz (call $interpolationDecompose (local.get $to) (local.get $b))))
+      (then
+        (memory.copy (local.get $record) (select (local.get $from) (local.get $to) (f64.lt (local.get $t) (f64.const 0.5))) (i32.const 96))
+        (return)))
+    ;; §11.2.2: one flipped axis each becomes an unflipped rotation, and the
+    ;; rotation takes the short way.
+    (if (i32.or
+          (i32.and (f64.lt (f64.load (local.get $a)) (f64.const 0)) (f64.lt (f64.load offset=8 (local.get $b)) (f64.const 0)))
+          (i32.and (f64.lt (f64.load offset=8 (local.get $a)) (f64.const 0)) (f64.lt (f64.load (local.get $b)) (f64.const 0))))
+      (then
+        (f64.store (local.get $a) (f64.neg (f64.load (local.get $a))))
+        (f64.store offset=8 (local.get $a) (f64.neg (f64.load offset=8 (local.get $a))))
+        (f64.store offset=16 (local.get $a)
+          (f64.add (f64.load offset=16 (local.get $a))
+            (select (f64.const 180) (f64.const -180) (f64.lt (f64.load offset=16 (local.get $a)) (f64.const 0)))))))
+    (local.set $angleA (f64.load offset=16 (local.get $a)))
+    (local.set $angleB (f64.load offset=16 (local.get $b)))
+    (if (f64.eq (local.get $angleA) (f64.const 0)) (then (local.set $angleA (f64.const 360))))
+    (if (f64.eq (local.get $angleB) (f64.const 0)) (then (local.set $angleB (f64.const 360))))
+    (if (f64.gt (f64.abs (f64.sub (local.get $angleA) (local.get $angleB))) (f64.const 180))
+      (then
+        (if (f64.gt (local.get $angleA) (local.get $angleB))
+          (then (local.set $angleA (f64.sub (local.get $angleA) (f64.const 360))))
+          (else (local.set $angleB (f64.sub (local.get $angleB) (f64.const 360)))))))
+    (local.set $scaleX (call $interpolationLerp (f64.load (local.get $a)) (f64.load (local.get $b)) (local.get $t)))
+    (local.set $scaleY (call $interpolationLerp (f64.load offset=8 (local.get $a)) (f64.load offset=8 (local.get $b)) (local.get $t)))
+    (local.set $angle (f64.mul (call $interpolationLerp (local.get $angleA) (local.get $angleB) (local.get $t)) (f64.const 0.017453292519943295)))
+    (local.set $m11 (call $interpolationLerp (f64.load offset=24 (local.get $a)) (f64.load offset=24 (local.get $b)) (local.get $t)))
+    (local.set $m12 (call $interpolationLerp (f64.load offset=32 (local.get $a)) (f64.load offset=32 (local.get $b)) (local.get $t)))
+    (local.set $m21 (call $interpolationLerp (f64.load offset=40 (local.get $a)) (f64.load offset=40 (local.get $b)) (local.get $t)))
+    (local.set $m22 (call $interpolationLerp (f64.load offset=48 (local.get $a)) (f64.load offset=48 (local.get $b)) (local.get $t)))
+    (local.set $cos (call $cos (local.get $angle)))
+    (local.set $sin (call $sin (local.get $angle)))
+    (call $interpolationIdentity (local.get $record) (i32.const 10) (i32.const 6))
+    ;; The residual matrix times rotate(angle) times the scale.
+    (call $interpolationSetParameter (local.get $record) (i32.const 0)
+      (f64.mul (f64.add (f64.mul (local.get $m11) (local.get $cos)) (f64.mul (local.get $m21) (local.get $sin))) (local.get $scaleX)))
+    (call $interpolationSetParameter (local.get $record) (i32.const 1)
+      (f64.mul (f64.add (f64.mul (local.get $m12) (local.get $cos)) (f64.mul (local.get $m22) (local.get $sin))) (local.get $scaleX)))
+    (call $interpolationSetParameter (local.get $record) (i32.const 2)
+      (f64.mul (f64.sub (f64.mul (local.get $m21) (local.get $cos)) (f64.mul (local.get $m11) (local.get $sin))) (local.get $scaleY)))
+    (call $interpolationSetParameter (local.get $record) (i32.const 3)
+      (f64.mul (f64.sub (f64.mul (local.get $m22) (local.get $cos)) (f64.mul (local.get $m12) (local.get $sin))) (local.get $scaleY)))
+    (local.set $index (i32.const 4))
+    (loop $translation
+      (call $interpolationSetParameter (local.get $record) (local.get $index)
+        (call $interpolationLerp (call $interpolationParameter (local.get $from) (local.get $index))
+          (call $interpolationParameter (local.get $to) (local.get $index)) (local.get $t)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $translation (i32.lt_u (local.get $index) (i32.const 10)))))
+
+  ;; The primitive family of function $kind: 1 translate, 2 scale, or the
+  ;; function itself (10 and up) when it has no primitive of another name.
+  (func $interpolationPrimitive (param $kind i32) (result i32)
+    (if (i32.le_u (local.get $kind) (i32.const 2)) (then (return (i32.const 1))))
+    (if (i32.le_u (local.get $kind) (i32.const 5)) (then (return (i32.const 2))))
+    (i32.add (local.get $kind) (i32.const 10)))
+
+  ;; The interpolation of transform lists $a and $b ($aCount and $bCount
+  ;; functions) at $t (CSS Transforms 1 §9): the shorter list extends with
+  ;; identity functions; pairs of one name or one primitive interpolate
+  ;; their parameters (§10); from the first other pair on, the rest of each
+  ;; list interpolates as one matrix (§11). The result's count is in
+  ;; $interpolationFunctionCount.
+  (func $interpolationTransformMix (param $a i32) (param $aCount i32) (param $b i32) (param $bCount i32) (param $t f64) (result i32)
+    (local $count i32) (local $records i32) (local $index i32) (local $from i32) (local $to i32) (local $record i32)
+    (local $scratch i32) (local $parameter i32) (local $kindA i32) (local $kindB i32)
+    (local.set $count (select (local.get $aCount) (local.get $bCount) (i32.gt_u (local.get $aCount) (local.get $bCount))))
+    (local.set $records (call $allocateTransient (i32.mul (i32.add (local.get $count) (i32.const 1)) (i32.const 96))))
+    (local.set $scratch (call $allocateTransient (i32.const 288)))
+    (block $done (loop $pairs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $from (i32.add (local.get $a) (i32.mul (local.get $index) (i32.const 96))))
+      (local.set $to (i32.add (local.get $b) (i32.mul (local.get $index) (i32.const 96))))
+      (if (i32.ge_u (local.get $index) (local.get $aCount))
+        (then
+          (call $interpolationIdentity (local.get $scratch) (i32.load (local.get $to)) (i32.load offset=4 (local.get $to)))
+          (local.set $from (local.get $scratch))))
+      (if (i32.ge_u (local.get $index) (local.get $bCount))
+        (then
+          (call $interpolationIdentity (i32.add (local.get $scratch) (i32.const 96)) (i32.load (local.get $from)) (i32.load offset=4 (local.get $from)))
+          (local.set $to (i32.add (local.get $scratch) (i32.const 96)))))
+      (local.set $kindA (i32.load (local.get $from)))
+      (local.set $kindB (i32.load (local.get $to)))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $index) (i32.const 96))))
+      (if (i32.or (i32.eq (local.get $kindA) (i32.const 10))
+            (i32.ne (call $interpolationPrimitive (local.get $kindA)) (call $interpolationPrimitive (local.get $kindB))))
+        (then
+          (call $interpolationTransformMatrix (local.get $a) (local.get $index) (local.get $aCount) (local.get $scratch))
+          (call $interpolationTransformMatrix (local.get $b) (local.get $index) (local.get $bCount) (i32.add (local.get $scratch) (i32.const 96)))
+          (call $interpolationMatrixMix (local.get $scratch) (i32.add (local.get $scratch) (i32.const 96)) (local.get $t) (local.get $record))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $done)))
+      ;; One name keeps it and the larger argument count; one primitive of
+      ;; two names is that primitive with both arguments.
+      (if (i32.eq (local.get $kindA) (local.get $kindB))
+        (then
+          (i32.store (local.get $record) (local.get $kindA))
+          (i32.store offset=4 (local.get $record)
+            (select (i32.load offset=4 (local.get $from)) (i32.load offset=4 (local.get $to))
+              (i32.gt_u (i32.load offset=4 (local.get $from)) (i32.load offset=4 (local.get $to))))))
+        (else
+          (i32.store (local.get $record) (select (i32.const 0) (i32.const 3) (i32.le_u (local.get $kindA) (i32.const 2))))
+          (i32.store offset=4 (local.get $record) (i32.const 2))))
+      (local.set $parameter (i32.const 0))
+      (loop $parameters
+        (call $interpolationSetParameter (local.get $record) (local.get $parameter)
+          (call $interpolationLerp (call $interpolationParameter (local.get $from) (local.get $parameter))
+            (call $interpolationParameter (local.get $to) (local.get $parameter)) (local.get $t)))
+        (local.set $parameter (i32.add (local.get $parameter) (i32.const 1)))
+        (br_if $parameters (i32.lt_u (local.get $parameter) (i32.const 10))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $pairs)))
+    (global.set $interpolationFunctionCount (local.get $index))
+    (local.get $records))
+
+  ;; A <length-percentage> of pixels $pixels and fraction $fraction.
+  (func $interpolationTextLength (param $pixels f64) (param $fraction f64)
+    (if (f64.eq (local.get $fraction) (f64.const 0))
+      (then
+        (call $interpolationTextNumber (local.get $pixels))
+        (call $interpolationTextAppend (i32.const 0x03601280) (i32.const 2))
+        (return)))
+    (if (f64.eq (local.get $pixels) (f64.const 0))
+      (then
+        (call $interpolationTextNumber (f64.mul (local.get $fraction) (f64.const 100)))
+        (call $interpolationTextByte (i32.const 37))
+        (return)))
+    (call $interpolationTextAppend (i32.const 0x036012a0) (i32.const 5))
+    (call $interpolationTextNumber (f64.mul (local.get $fraction) (f64.const 100)))
+    (call $interpolationTextByte (i32.const 37))
+    (call $interpolationTextAppend (i32.const 0x03601344) (i32.const 3))
+    (call $interpolationTextNumber (local.get $pixels))
+    (call $interpolationTextAppend (i32.const 0x03601280) (i32.const 2))
+    (call $interpolationTextByte (i32.const 41)))
+
+  (func $interpolationTextSeparator
+    (call $interpolationTextAppend (i32.const 0x0360134c) (i32.const 2)))
+  (func $interpolationTextDegrees (param $value f64)
+    (call $interpolationTextNumber (local.get $value))
+    (call $interpolationTextAppend (i32.const 0x036ff204) (i32.const 3)))
+
+  ;; Appends the transform list of $count function records; no function is
+  ;; `none`. A matrix whose translation reads the box writes it as
+  ;; translate() before its 2x2 part, and the part of e that reads the
+  ;; height and of f that reads the width as a translate() turned by
+  ;; 90 degrees.
+  (func $interpolationTransformText (param $records i32) (param $count i32)
+    (local $index i32) (local $record i32) (local $kind i32) (local $name i32) (local $parameter i32)
+    (if (i32.eqz (local.get $count)) (then (call $interpolationTextAppend (i32.const 0x03602920) (i32.const 4)) (return)))
+    (block $done (loop $functions
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (local.get $index) (then (call $interpolationTextByte (i32.const 32))))
+      (local.set $record (i32.add (local.get $records) (i32.mul (local.get $index) (i32.const 96))))
+      (local.set $kind (i32.load (local.get $record)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (block $written
+        (if (i32.eq (local.get $kind) (i32.const 10))
+          (then
+            (if (i32.or
+                  (i32.or (f64.ne (call $interpolationParameter (local.get $record) (i32.const 5)) (f64.const 0))
+                    (f64.ne (call $interpolationParameter (local.get $record) (i32.const 6)) (f64.const 0)))
+                  (i32.or (f64.ne (call $interpolationParameter (local.get $record) (i32.const 8)) (f64.const 0))
+                    (f64.ne (call $interpolationParameter (local.get $record) (i32.const 9)) (f64.const 0))))
+              (then
+                (call $interpolationTextAppend (i32.add (i32.const 0x03602dd4) (i32.const 1)) (i32.const 9))
+                (call $interpolationTextByte (i32.const 40))
+                (call $interpolationTextLength (call $interpolationParameter (local.get $record) (i32.const 4))
+                  (call $interpolationParameter (local.get $record) (i32.const 5)))
+                (call $interpolationTextSeparator)
+                (call $interpolationTextLength (call $interpolationParameter (local.get $record) (i32.const 7))
+                  (call $interpolationParameter (local.get $record) (i32.const 9)))
+                (call $interpolationTextByte (i32.const 41))
+                (if (i32.or (f64.ne (call $interpolationParameter (local.get $record) (i32.const 6)) (f64.const 0))
+                      (f64.ne (call $interpolationParameter (local.get $record) (i32.const 8)) (f64.const 0)))
+                  (then
+                    (call $interpolationTextAppend (i32.const 0x036da2c0) (i32.const 37))
+                    (call $interpolationTextLength (f64.const 0) (call $interpolationParameter (local.get $record) (i32.const 8)))
+                    (call $interpolationTextSeparator)
+                    (call $interpolationTextLength (f64.const 0) (f64.neg (call $interpolationParameter (local.get $record) (i32.const 6))))
+                    (call $interpolationTextAppend (i32.const 0x036da2f0) (i32.const 28)))
+                  (else (call $interpolationTextByte (i32.const 32))))
+                (call $interpolationTextAppend (i32.const 0x036da0d8) (i32.const 7))
+                (local.set $parameter (i32.const 0))
+                (loop $linear
+                  (call $interpolationTextNumber (call $interpolationParameter (local.get $record) (local.get $parameter)))
+                  (call $interpolationTextSeparator)
+                  (local.set $parameter (i32.add (local.get $parameter) (i32.const 1)))
+                  (br_if $linear (i32.lt_u (local.get $parameter) (i32.const 4))))
+                (call $interpolationTextByte (i32.const 48))
+                (call $interpolationTextSeparator)
+                (call $interpolationTextByte (i32.const 48))
+                (call $interpolationTextByte (i32.const 41))
+                (br $written)))
+            (call $interpolationTextAppend (i32.const 0x036da0d8) (i32.const 7))
+            (local.set $parameter (i32.const 0))
+            (loop $numbers
+              (if (local.get $parameter) (then (call $interpolationTextSeparator)))
+              (call $interpolationTextNumber (call $interpolationParameter (local.get $record)
+                (select (local.get $parameter) (select (i32.const 4) (i32.const 7) (i32.eq (local.get $parameter) (i32.const 4)))
+                  (i32.lt_u (local.get $parameter) (i32.const 4)))))
+              (local.set $parameter (i32.add (local.get $parameter) (i32.const 1)))
+              (br_if $numbers (i32.lt_u (local.get $parameter) (i32.const 6))))
+            (call $interpolationTextByte (i32.const 41))
+            (br $written)))
+        (local.set $name (call $mathTableName (i32.const 0x03602dd4) (local.get $kind)))
+        (call $interpolationTextAppend (local.get $name) (global.get $mathNameLength))
+        (call $interpolationTextByte (i32.const 40))
+        (if (i32.le_u (local.get $kind) (i32.const 2))
+          (then
+            (if (i32.ne (local.get $kind) (i32.const 2))
+              (then (call $interpolationTextLength (call $interpolationParameter (local.get $record) (i32.const 0))
+                (call $interpolationParameter (local.get $record) (i32.const 1)))))
+            (if (i32.and (i32.eqz (local.get $kind)) (i32.eq (i32.load offset=4 (local.get $record)) (i32.const 2)))
+              (then (call $interpolationTextSeparator)))
+            (if (i32.or (i32.eq (local.get $kind) (i32.const 2))
+                  (i32.and (i32.eqz (local.get $kind)) (i32.eq (i32.load offset=4 (local.get $record)) (i32.const 2))))
+              (then (call $interpolationTextLength (call $interpolationParameter (local.get $record) (i32.const 2))
+                (call $interpolationParameter (local.get $record) (i32.const 3)))))))
+        (if (i32.and (i32.ge_u (local.get $kind) (i32.const 3)) (i32.le_u (local.get $kind) (i32.const 5)))
+          (then
+            (if (i32.ne (local.get $kind) (i32.const 5))
+              (then (call $interpolationTextNumber (call $interpolationParameter (local.get $record) (i32.const 0)))))
+            (if (i32.and (i32.eq (local.get $kind) (i32.const 3)) (i32.eq (i32.load offset=4 (local.get $record)) (i32.const 2)))
+              (then (call $interpolationTextSeparator)))
+            (if (i32.or (i32.eq (local.get $kind) (i32.const 5))
+                  (i32.and (i32.eq (local.get $kind) (i32.const 3)) (i32.eq (i32.load offset=4 (local.get $record)) (i32.const 2))))
+              (then (call $interpolationTextNumber (call $interpolationParameter (local.get $record) (i32.const 1)))))))
+        (if (i32.ge_u (local.get $kind) (i32.const 6))
+          (then
+            (if (i32.ne (local.get $kind) (i32.const 9))
+              (then (call $interpolationTextDegrees (call $interpolationParameter (local.get $record) (i32.const 0)))))
+            (if (i32.and (i32.eq (local.get $kind) (i32.const 7)) (i32.eq (i32.load offset=4 (local.get $record)) (i32.const 2)))
+              (then (call $interpolationTextSeparator)))
+            (if (i32.or (i32.eq (local.get $kind) (i32.const 9))
+                  (i32.and (i32.eq (local.get $kind) (i32.const 7)) (i32.eq (i32.load offset=4 (local.get $record)) (i32.const 2))))
+              (then (call $interpolationTextDegrees (call $interpolationParameter (local.get $record) (i32.const 1)))))))
+        (call $interpolationTextByte (i32.const 41)))
+      (br $functions))))
+
+  ;; ---- color-interpolate() (§7.5) ----------------------------------------
+
+  ;; Whether [$start, $end) is a <color-interpolation-method> that
+  ;; color-mix() takes.
+  (func $interpolationMethodValid (param $start i32) (param $end i32) (result i32)
+    (local $mark i32) (local $text i32)
+    (if (i32.eqz (local.get $end)) (then (return (i32.const 1))))
+    (local.set $mark (global.get $interpolationTextLength))
+    (call $interpolationTextAppend (i32.const 0x036da070) (i32.const 10))
+    (call $interpolationTextAppend (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+    (call $interpolationTextSeparator)
+    (call $interpolationTextAppend (i32.const 0x036da2a0) (i32.const 4))
+    (call $interpolationTextSeparator)
+    (call $interpolationTextAppend (i32.const 0x036da2a0) (i32.const 4))
+    (call $interpolationTextByte (i32.const 41))
+    (local.set $text (call $interpolationTextEnd (local.get $mark)))
+    (call $colorSupportsValue (local.get $text) (global.get $interpolationResultLength)))
+
+  ;; Appends color-mix() of colors $from and $to (stops) weighted 1 - $t
+  ;; and $t, in the color interpolation method [$method, $methodEnd) when
+  ;; there is one. Without a method the mix is in Oklab, as color-mix()
+  ;; mixes. $t outside [0, 1] (an easing that overshoots) clamps, since a
+  ;; mix percentage lies in [0%, 100%].
+  (func $interpolationColorMix (param $from i32) (param $to i32) (param $t f64) (param $method i32) (param $methodEnd i32)
+    (local.set $t (f64.min (f64.const 1) (f64.max (f64.const 0) (local.get $t))))
+    (call $interpolationTextAppend (i32.const 0x036da070) (i32.const 10))
+    (if (local.get $methodEnd)
+      (then
+        (call $interpolationTextAppend (local.get $method) (i32.sub (local.get $methodEnd) (local.get $method)))
+        (call $interpolationTextSeparator)))
+    (call $interpolationTextAppend (i32.load offset=8 (local.get $from)) (i32.sub (i32.load offset=12 (local.get $from)) (i32.load offset=8 (local.get $from))))
+    (call $interpolationTextByte (i32.const 32))
+    (call $interpolationTextNumber (f64.mul (f64.sub (f64.const 1) (local.get $t)) (f64.const 100)))
+    (call $interpolationTextByte (i32.const 37))
+    (call $interpolationTextSeparator)
+    (call $interpolationTextAppend (i32.load offset=8 (local.get $to)) (i32.sub (i32.load offset=12 (local.get $to)) (i32.load offset=8 (local.get $to))))
+    (call $interpolationTextByte (i32.const 32))
+    (call $interpolationTextNumber (f64.mul (local.get $t) (f64.const 100)))
+    (call $interpolationTextByte (i32.const 37))
+    (call $interpolationTextByte (i32.const 41)))
+
+  ;; Appends the value of the stop $stop.
+  (func $interpolationTextStop (param $stop i32)
+    (call $interpolationTextAppend (i32.load offset=8 (local.get $stop)) (i32.sub (i32.load offset=12 (local.get $stop)) (i32.load offset=8 (local.get $stop)))))
+
+  ;; The stop $index of map $map.
+  (func $interpolationStop (param $map i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=8 (local.get $map)) (i32.shl (local.get $index) (i32.const 5))))
+
+  ;; color-interpolate() with arguments [$args, $close): appends its
+  ;; result, the map's two colors mixed at the segment progress as
+  ;; color-mix() computes them, or the one color where the map fills. With
+  ;; $validate, checks every stop color and interpolation method and
+  ;; appends the first color. 0 when invalid.
+  (func $interpolationColor (param $args i32) (param $close i32) (param $validate i32) (result i32)
+    (local $map i32) (local $index i32) (local $stop i32)
+    (call $interpolationParseRange (local.get $args) (local.get $close))
+    (local.set $map (call $interpolationMapParse (i32.const 1) (local.get $close)))
+    (if (i32.eqz (local.get $map)) (then (return (i32.const 0))))
+    (if (local.get $validate)
+      (then
+        (if (i32.eqz (call $interpolationMethodValid (i32.load offset=20 (local.get $map)) (i32.load offset=24 (local.get $map))))
+          (then (return (i32.const 0))))
+        (block $done (loop $stops
+          (br_if $done (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $map))))
+          (local.set $stop (call $interpolationStop (local.get $map) (local.get $index)))
+          (if (i32.eqz (call $colorSupportsValue (i32.load offset=8 (local.get $stop))
+                (i32.sub (i32.load offset=12 (local.get $stop)) (i32.load offset=8 (local.get $stop)))))
+            (then (return (i32.const 0))))
+          (if (i32.eqz (call $interpolationMethodValid (i32.load offset=20 (local.get $stop)) (i32.load offset=24 (local.get $stop))))
+            (then (return (i32.const 0))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $stops)))
+        (call $interpolationTextStop (call $interpolationStop (local.get $map) (i32.const 0)))
+        (return (i32.const 1))))
+    (if (i32.lt_s (i32.load offset=32 (local.get $map)) (i32.const 0))
+      (then
+        (call $interpolationTextStop (call $interpolationStop (local.get $map) (i32.load offset=28 (local.get $map))))
+        (return (i32.const 1))))
+    (call $interpolationColorMix
+      (call $interpolationStop (local.get $map) (i32.load offset=28 (local.get $map)))
+      (call $interpolationStop (local.get $map) (i32.load offset=32 (local.get $map)))
+      (f64.load offset=40 (local.get $map)) (i32.load offset=48 (local.get $map)) (i32.load offset=52 (local.get $map)))
+    (i32.const 1))
+
+  ;; ---- transform-interpolate() (§7.6) and transform-mix() (§6.4) ---------
+
+  ;; transform-interpolate() with arguments [$args, $close): appends the
+  ;; map's two transform lists interpolated at the segment progress
+  ;; (CSS Transforms 1 §9), or the one list where the map fills. With
+  ;; $validate, checks every list and appends the first. 0 when invalid.
+  (func $interpolationTransform (param $args i32) (param $close i32) (param $validate i32) (result i32)
+    (local $map i32) (local $index i32) (local $stop i32) (local $from i32) (local $fromCount i32) (local $to i32) (local $result i32)
+    (call $interpolationParseRange (local.get $args) (local.get $close))
+    (local.set $map (call $interpolationMapParse (i32.const 2) (local.get $close)))
+    (if (i32.eqz (local.get $map)) (then (return (i32.const 0))))
+    (if (local.get $validate)
+      (then
+        (block $done (loop $stops
+          (br_if $done (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $map))))
+          (local.set $stop (call $interpolationStop (local.get $map) (local.get $index)))
+          (if (i32.eqz (call $interpolationTransformParse (i32.load offset=8 (local.get $stop)) (i32.load offset=12 (local.get $stop)) (i32.const 0)))
+            (then (return (i32.const 0))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $stops)))
+        (call $interpolationTextStop (call $interpolationStop (local.get $map) (i32.const 0)))
+        (return (i32.const 1))))
+    (local.set $stop (call $interpolationStop (local.get $map) (i32.load offset=28 (local.get $map))))
+    (if (i32.lt_s (i32.load offset=32 (local.get $map)) (i32.const 0))
+      (then (call $interpolationTextStop (local.get $stop)) (return (i32.const 1))))
+    (local.set $from (call $interpolationTransformParse (i32.load offset=8 (local.get $stop)) (i32.load offset=12 (local.get $stop)) (i32.const 0)))
+    (local.set $fromCount (global.get $interpolationFunctionCount))
+    (local.set $stop (call $interpolationStop (local.get $map) (i32.load offset=32 (local.get $map))))
+    (local.set $to (call $interpolationTransformParse (i32.load offset=8 (local.get $stop)) (i32.load offset=12 (local.get $stop)) (i32.const 0)))
+    (if (i32.or (i32.eqz (local.get $from)) (i32.eqz (local.get $to))) (then (return (i32.const 0))))
+    (local.set $result (call $interpolationTransformMix (local.get $from) (local.get $fromCount)
+      (local.get $to) (global.get $interpolationFunctionCount) (f64.load offset=40 (local.get $map))))
+    (call $interpolationTransformText (local.get $result) (global.get $interpolationFunctionCount))
+    (i32.const 1))
+
+  ;; The <percentage [0,100]> [$pointer, $end) of a mix item in
+  ;; $interpolationWeight (percent units): a literal outside the range is
+  ;; invalid, a math function clamps to it. 0 when it is no percentage.
+  (global $interpolationWeight (mut f64) (f64.const 0))
+  (func $interpolationWeightAt (param $pointer i32) (param $end i32) (result i32)
+    (local $byte i32) (local $weight f64)
+    (if (i32.ge_u (local.get $pointer) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.ne (call $lengthResolve (local.get $pointer) (i32.sub (local.get $end) (local.get $pointer))) (global.get $LENGTH_RESULT_PERCENTAGE))
+      (then (return (i32.const 0))))
+    (local.set $weight (global.get $lengthPercentage))
+    (local.set $byte (i32.load8_u (local.get $pointer)))
+    (if (i32.or (call $lengthIsDigit (local.get $byte))
+          (i32.or (i32.eq (local.get $byte) (i32.const 46)) (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))))
+      (then
+        (if (i32.or (f64.lt (local.get $weight) (f64.const 0)) (f64.gt (local.get $weight) (f64.const 100))) (then (return (i32.const 0)))))
+      (else (local.set $weight (f64.min (f64.const 100) (f64.max (f64.const 0) (local.get $weight))))))
+    (global.set $interpolationWeight (local.get $weight))
+    (i32.const 1))
+
+  ;; The last top-level white space in [$pointer, $end), or 0.
+  (func $interpolationLastSpace (param $pointer i32) (param $end i32) (result i32)
+    (local $depth i32) (local $byte i32) (local $found i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $pointer)))
+      (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.eq (local.get $byte) (i32.const 41)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (if (i32.and (i32.eqz (local.get $depth)) (call $computedIsSpace (local.get $byte))) (then (local.set $found (local.get $pointer))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $bytes)))
+    (local.get $found))
+
+  ;; transform-mix([<transform-list> && <percentage [0,100]>]#) with
+  ;; arguments [$args, $close) (§6.4): appends the weighted average of the
+  ;; lists by their normalized percentages (§6.1), the leftover weighing an
+  ;; identity transform. Each list mixes into the average of the lists
+  ;; before it, at its share of their weights together (CSS Transforms 1
+  ;; §9), which for two lists is their interpolation at the second weight.
+  ;; With $validate, checks every item and appends the first list. 0 when
+  ;; invalid.
+  (func $interpolationTransformMixFunction (param $args i32) (param $close i32) (param $validate i32) (result i32)
+    (local $items i32) (local $count i32) (local $item i32) (local $start i32) (local $end i32) (local $space i32)
+    (local $listStart i32) (local $listEnd i32) (local $records i32) (local $total f64) (local $weight f64) (local $index i32)
+    (local $result i32) (local $resultCount i32) (local $sum f64) (local $leftover f64)
+    ;; One item per argument, and one for the identity that the leftover
+    ;; weight weighs.
+    (local.set $items (call $allocateTransient
+      (i32.shl (i32.add (call $interpolationCommaCount (local.get $args) (local.get $close)) (i32.const 2)) (i32.const 4))))
+    (local.set $start (local.get $args))
+    (block $parsed (loop $each
+      (local.set $end (call $computedTopComma (local.get $start) (local.get $close)))
+      (if (i32.lt_s (local.get $end) (i32.const 0)) (then (local.set $end (local.get $close))))
+      (local.set $listStart (call $computedTrimStart (local.get $start) (local.get $end)))
+      (local.set $listEnd (call $computedTrimEnd (local.get $listStart) (local.get $end)))
+      ;; The percentage is the last or the first component.
+      (local.set $space (call $interpolationLastSpace (local.get $listStart) (local.get $listEnd)))
+      (if (i32.eqz (local.get $space)) (then (return (i32.const 0))))
+      (if (call $interpolationWeightAt (call $computedTrimStart (local.get $space) (local.get $listEnd)) (local.get $listEnd))
+        (then (local.set $listEnd (call $computedTrimEnd (local.get $listStart) (local.get $space))))
+        (else
+          (local.set $space (call $interpolationIdentifierEnd (local.get $listStart) (local.get $listEnd)))
+          (block $first (loop $bytes
+            (br_if $first (i32.ge_u (local.get $space) (local.get $listEnd)))
+            (br_if $first (call $computedIsSpace (i32.load8_u (local.get $space))))
+            (local.set $space (i32.add (local.get $space) (i32.const 1)))
+            (br $bytes)))
+          (if (i32.eqz (call $interpolationWeightAt (local.get $listStart) (local.get $space))) (then (return (i32.const 0))))
+          (local.set $listStart (call $computedTrimStart (local.get $space) (local.get $listEnd)))))
+      (local.set $records (call $interpolationTransformParse (local.get $listStart) (local.get $listEnd) (i32.const 0)))
+      (if (i32.eqz (local.get $records)) (then (return (i32.const 0))))
+      (local.set $item (i32.add (local.get $items) (i32.shl (local.get $count) (i32.const 4))))
+      (i32.store (local.get $item) (local.get $records))
+      (i32.store offset=4 (local.get $item) (global.get $interpolationFunctionCount))
+      (f64.store offset=8 (local.get $item) (global.get $interpolationWeight))
+      (if (i32.and (local.get $validate) (i32.eqz (local.get $count)))
+        (then (call $interpolationTextAppend (local.get $listStart) (i32.sub (local.get $listEnd) (local.get $listStart)))))
+      (local.set $total (f64.add (local.get $total) (global.get $interpolationWeight)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br_if $parsed (i32.ge_u (local.get $end) (local.get $close)))
+      (local.set $start (i32.add (local.get $end) (i32.const 1)))
+      (br $each)))
+    (if (local.get $validate) (then (return (i32.const 1))))
+    ;; Normalize (§6.1): a sum above 100% scales down; below, the leftover
+    ;; weighs the identity.
+    (if (f64.gt (local.get $total) (f64.const 100))
+      (then (local.set $leftover (f64.const 0)))
+      (else
+        (local.set $leftover (f64.sub (f64.const 100) (local.get $total)))
+        (local.set $total (f64.const 100))))
+    (block $done (loop $combine
+      (br_if $done (i32.gt_u (local.get $index) (local.get $count)))
+      (local.set $item (i32.add (local.get $items) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $weight
+        (if (result f64) (i32.lt_u (local.get $index) (local.get $count))
+          (then (f64.div (f64.load offset=8 (local.get $item)) (local.get $total)))
+          (else (f64.div (local.get $leftover) (local.get $total)))))
+      (if (i32.eq (local.get $index) (local.get $count))
+        (then (i32.store (local.get $item) (local.get $items)) (i32.store offset=4 (local.get $item) (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $combine (f64.le (local.get $weight) (f64.const 0)))
+      (local.set $sum (f64.add (local.get $sum) (local.get $weight)))
+      (if (i32.eqz (local.get $result))
+        (then
+          (local.set $result (i32.load (local.get $item)))
+          (local.set $resultCount (i32.load offset=4 (local.get $item)))
+          (br $combine)))
+      (local.set $result (call $interpolationTransformMix (local.get $result) (local.get $resultCount)
+        (i32.load (local.get $item)) (i32.load offset=4 (local.get $item)) (f64.div (local.get $weight) (local.get $sum))))
+      (local.set $resultCount (global.get $interpolationFunctionCount))
+      (br $combine)))
+    (call $interpolationTransformText (local.get $result) (local.get $resultCount))
+    (i32.const 1))
+
+  ;; ---- interpolate() (§7.7) ----------------------------------------------
+
+  (data (i32.const 0x036da270) "\03rgb\04rgba\03hsl\04hsla\03hwb\0ccurrentcolor")
+  ;; A color that color-mix() takes, to check an interpolation method.
+  (data (i32.const 0x036da2a0) "#000")
+  (data (i32.const 0x036da2b0) "rgb( / ")
+
+  ;; Whether property name [$name, +$length) matches table name [$entry,
+  ;; +$entryLength), or with $prefix starts with it, ASCII
+  ;; case-insensitively and without hyphens, so that a CSS name and its
+  ;; IDL attribute name (unicode-bidi, unicodeBidi) both match.
+  (func $interpolationNameMatches (param $name i32) (param $length i32) (param $entry i32) (param $entryLength i32) (param $prefix i32) (result i32)
+    (local $i i32) (local $j i32) (local $a i32) (local $b i32)
+    (loop $bytes
+      (block $next
+        (if (i32.lt_u (local.get $i) (local.get $length))
+          (then (if (i32.eq (i32.load8_u (i32.add (local.get $name) (local.get $i))) (i32.const 45))
+            (then (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))))
+        (if (i32.lt_u (local.get $j) (local.get $entryLength))
+          (then (if (i32.eq (i32.load8_u (i32.add (local.get $entry) (local.get $j))) (i32.const 45))
+            (then (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $next)))))
+        (if (i32.ge_u (local.get $j) (local.get $entryLength))
+          (then (return (i32.or (local.get $prefix) (i32.ge_u (local.get $i) (local.get $length))))))
+        (if (i32.ge_u (local.get $i) (local.get $length)) (then (return (i32.const 0))))
+        (local.set $a (i32.or (i32.load8_u (i32.add (local.get $name) (local.get $i))) (i32.const 32)))
+        (local.set $b (i32.load8_u (i32.add (local.get $entry) (local.get $j))))
+        (if (i32.ne (local.get $a) (local.get $b)) (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (local.set $j (i32.add (local.get $j) (i32.const 1))))
+      (br $bytes))
+    (i32.const 0))
+
+  ;; Whether property [$name, +$length) is animatable: its animation type
+  ;; is not "not animatable".
+  (func $interpolationAnimatable (param $name i32) (param $length i32) (result i32)
+    (local $entry i32) (local $index i32) (local $entryLength i32)
+    (local.set $entry (i32.const 0x036da120))
+    (loop $names
+      (local.set $entryLength (i32.load8_u (local.get $entry)))
+      (if (call $interpolationNameMatches (local.get $name) (local.get $length) (i32.add (local.get $entry) (i32.const 1))
+            (local.get $entryLength) (i32.lt_u (local.get $index) (i32.const 9)))
+        (then (return (i32.const 0))))
+      (local.set $entry (i32.add (local.get $entry) (i32.add (local.get $entryLength) (i32.const 1))))
+      (if (i32.eq (local.get $index) (i32.const 8)) (then (local.set $entry (i32.const 0x036da1a0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $names (i32.lt_u (local.get $index) (i32.const 23))))
+    (i32.const 1))
+
+  ;; The end of the component value at $pointer: a string, or bytes up to
+  ;; top-level white space, a comma or a slash.
+  (func $interpolationComponentEnd (param $pointer i32) (param $end i32) (result i32)
+    (local $depth i32) (local $byte i32) (local $quote i32)
+    (local.set $byte (i32.load8_u (local.get $pointer)))
+    (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+      (then
+        (local.set $quote (local.get $byte))
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+        (block $closed (loop $bytes
+          (br_if $closed (i32.ge_u (local.get $pointer) (local.get $end)))
+          (local.set $byte (i32.load8_u (local.get $pointer)))
+          (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+          (if (i32.eq (local.get $byte) (i32.const 92)) (then (local.set $pointer (i32.add (local.get $pointer) (i32.const 1))) (br $bytes)))
+          (br_if $closed (i32.eq (local.get $byte) (local.get $quote)))
+          (br $bytes)))
+        (return (select (local.get $end) (local.get $pointer) (i32.gt_u (local.get $pointer) (local.get $end))))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $pointer)))
+      (br_if $done (i32.and (i32.eqz (local.get $depth))
+        (i32.or (call $computedIsSpace (local.get $byte)) (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 47))))))
+      (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.eq (local.get $byte) (i32.const 41)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $bytes)))
+    (local.get $pointer))
+
+  ;; The numeric type of component [$pointer, $end): 1 a number, 2 a
+  ;; percentage, 3 a dimension, 4 a math function, or 0.
+  (func $interpolationNumericType (param $pointer i32) (param $end i32) (result i32)
+    (local $byte i32) (local $cursor i32) (local $nameEnd i32) (local $length i32)
+    (local.set $byte (i32.load8_u (local.get $pointer)))
+    (local.set $cursor (local.get $pointer))
+    (if (i32.and (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+          (i32.lt_u (i32.add (local.get $pointer) (i32.const 1)) (local.get $end)))
+      (then
+        (local.set $cursor (i32.add (local.get $pointer) (i32.const 1)))
+        (local.set $byte (i32.load8_u (local.get $cursor)))))
+    (if (i32.or (call $lengthIsDigit (local.get $byte)) (i32.eq (local.get $byte) (i32.const 46)))
+      (then
+        (local.set $cursor (call $cssNumberEnd (local.get $cursor) (local.get $end)))
+        (if (i32.eqz (local.get $cursor)) (then (return (i32.const 0))))
+        (if (i32.eq (local.get $cursor) (local.get $end)) (then (return (i32.const 1))))
+        (if (i32.and (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 37)) (i32.eq (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))
+          (then (return (i32.const 2))))
+        ;; A dimension: the number, then its unit identifier to the end.
+        (return (select (i32.const 3) (i32.const 0)
+          (i32.eq (call $interpolationIdentifierEnd (local.get $cursor) (local.get $end)) (local.get $end))))))
+    (local.set $nameEnd (call $interpolationIdentifierEnd (local.get $pointer) (local.get $end)))
+    (if (if (result i32) (i32.ge_u (local.get $nameEnd) (local.get $end))
+          (then (i32.const 1))
+          (else (i32.ne (i32.load8_u (local.get $nameEnd)) (i32.const 40))))
+      (then (return (i32.const 0))))
+    (local.set $length (i32.sub (local.get $nameEnd) (local.get $pointer)))
+    (if (i32.or
+          (i32.or (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036012a0) (i32.const 4) (i32.const 1))
+            (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03601338) (i32.const 5) (i32.const 1)))
+          (i32.or
+            (i32.or (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03601330) (i32.const 3) (i32.const 1))
+              (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03601334) (i32.const 3) (i32.const 1)))
+            (i32.ge_s (call $fieldMatchIndex (i32.const 0x03603a80) (i32.const 20) (local.get $pointer) (local.get $length) (i32.const 1)) (i32.const 0))))
+      (then (return (i32.const 4))))
+    (i32.const 0))
+
+  ;; Whether color component [$pointer, $end) is a legacy sRGB color (a
+  ;; hex color, a named color, rgb(), rgba(), hsl(), hsla() or hwb()),
+  ;; which interpolates in sRGB (CSS Color 4 §12.1).
+  (func $interpolationLegacyColor (param $pointer i32) (param $end i32) (result i32)
+    (local $nameEnd i32) (local $index i32)
+    (if (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 35)) (then (return (i32.const 1))))
+    (local.set $nameEnd (call $interpolationIdentifierEnd (local.get $pointer) (local.get $end)))
+    (local.set $index (call $fieldMatchIndex (i32.const 0x036da270) (i32.const 6) (local.get $pointer)
+      (i32.sub (local.get $nameEnd) (local.get $pointer)) (i32.const 1)))
+    (if (i32.eq (local.get $nameEnd) (local.get $end)) (then (return (i32.ne (local.get $index) (i32.const 5)))))
+    (i32.and (i32.ge_s (local.get $index) (i32.const 0)) (i32.lt_s (local.get $index) (i32.const 5))))
+
+  ;; Appends legacy sRGB colors [$a, $aEnd) and [$b, $bEnd) interpolated at
+  ;; $t in sRGB with premultiplied alpha (CSS Color 4 §12.1, §12.3), as
+  ;; rgb() of the 0 to 255 components.
+  (func $interpolationLegacyColorMix (param $a i32) (param $aEnd i32) (param $b i32) (param $bEnd i32) (param $t f64)
+    (local $from i32) (local $to i32) (local $alpha f64) (local $index i32) (local $value f64)
+    (local $outputPointer i32) (local $outputLength i32)
+    (local.set $outputPointer (global.get $outputPointer))
+    (local.set $outputLength (global.get $outputLength))
+    (local.set $from (call $allocateTransient (i32.const 64)))
+    (local.set $to (i32.add (local.get $from) (i32.const 32)))
+    (drop (call $contextParseColor (local.get $a) (i32.sub (local.get $aEnd) (local.get $a))))
+    (memory.copy (local.get $from) (call $colorResult) (i32.const 32))
+    (drop (call $contextParseColor (local.get $b) (i32.sub (local.get $bEnd) (local.get $b))))
+    (memory.copy (local.get $to) (call $colorResult) (i32.const 32))
+    (global.set $outputPointer (local.get $outputPointer))
+    (global.set $outputLength (local.get $outputLength))
+    (local.set $alpha (call $interpolationLerp (f64.load offset=24 (local.get $from)) (f64.load offset=24 (local.get $to)) (local.get $t)))
+    (call $interpolationTextAppend (i32.const 0x036da2b0) (i32.const 4))
+    (loop $channels
+      (if (local.get $index) (then (call $interpolationTextByte (i32.const 32))))
+      (local.set $value (f64.const 0))
+      (if (f64.gt (local.get $alpha) (f64.const 0))
+        (then
+          (local.set $value (f64.div
+            (call $interpolationLerp
+              (f64.mul (f64.load (i32.add (local.get $from) (i32.shl (local.get $index) (i32.const 3)))) (f64.load offset=24 (local.get $from)))
+              (f64.mul (f64.load (i32.add (local.get $to) (i32.shl (local.get $index) (i32.const 3)))) (f64.load offset=24 (local.get $to)))
+              (local.get $t))
+            (local.get $alpha)))))
+      (call $interpolationTextNumber (f64.mul (local.get $value) (f64.const 255)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $channels (i32.lt_u (local.get $index) (i32.const 3))))
+    (call $interpolationTextAppend (i32.const 0x036da2b4) (i32.const 3))
+    (call $interpolationTextNumber (local.get $alpha))
+    (call $interpolationTextByte (i32.const 41)))
+
+  ;; Appends component values [$a, $aEnd) and [$b, $bEnd) interpolated at
+  ;; $t component by component, as values interpolate by computed value
+  ;; (CSS Values 4 §3): equal components stay; numbers, dimensions,
+  ;; percentages and math functions interpolate in calc(); colors in
+  ;; color-mix(); functions of one name argument by argument. 0 when two
+  ;; components do not interpolate, so that the value interpolates
+  ;; discretely.
+  (func $interpolationValueMix (param $a i32) (param $aEnd i32) (param $b i32) (param $bEnd i32) (param $t f64) (result i32)
+    (local $aComponent i32) (local $bComponent i32) (local $byte i32) (local $separator i32) (local $first i32)
+    (local $typeA i32) (local $typeB i32) (local $nameA i32) (local $nameB i32) (local $closeA i32) (local $closeB i32) (local $colorT f64)
+    (local.set $first (i32.const 1))
+    (loop $components
+      (local.set $a (call $computedTrimStart (local.get $a) (local.get $aEnd)))
+      (local.set $b (call $computedTrimStart (local.get $b) (local.get $bEnd)))
+      (if (i32.and (i32.ge_u (local.get $a) (local.get $aEnd)) (i32.ge_u (local.get $b) (local.get $bEnd))) (then (return (i32.const 1))))
+      (if (i32.or (i32.ge_u (local.get $a) (local.get $aEnd)) (i32.ge_u (local.get $b) (local.get $bEnd))) (then (return (i32.const 0))))
+      (local.set $byte (i32.load8_u (local.get $a)))
+      (local.set $separator (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 47))))
+      (if (local.get $separator)
+        (then
+          (if (i32.ne (i32.load8_u (local.get $b)) (local.get $byte)) (then (return (i32.const 0))))
+          (if (i32.eq (local.get $byte) (i32.const 44))
+            (then (call $interpolationTextSeparator))
+            (else (call $interpolationTextByte (i32.const 32)) (call $interpolationTextByte (i32.const 47)) (call $interpolationTextByte (i32.const 32))))
+          (local.set $a (i32.add (local.get $a) (i32.const 1)))
+          (local.set $b (i32.add (local.get $b) (i32.const 1)))
+          (local.set $first (i32.const 1))
+          (br $components)))
+      (if (i32.or (i32.eq (i32.load8_u (local.get $b)) (i32.const 44)) (i32.eq (i32.load8_u (local.get $b)) (i32.const 47)))
+        (then (return (i32.const 0))))
+      (if (i32.eqz (local.get $first)) (then (call $interpolationTextByte (i32.const 32))))
+      (local.set $first (i32.const 0))
+      (local.set $aComponent (call $interpolationComponentEnd (local.get $a) (local.get $aEnd)))
+      (local.set $bComponent (call $interpolationComponentEnd (local.get $b) (local.get $bEnd)))
+      (block $mixed
+        (if (call $stringsEqual (local.get $a) (i32.sub (local.get $aComponent) (local.get $a)) (local.get $b) (i32.sub (local.get $bComponent) (local.get $b)))
+          (then (call $interpolationTextAppend (local.get $a) (i32.sub (local.get $aComponent) (local.get $a))) (br $mixed)))
+        (local.set $typeA (call $interpolationNumericType (local.get $a) (local.get $aComponent)))
+        (local.set $typeB (call $interpolationNumericType (local.get $b) (local.get $bComponent)))
+        (if (i32.or (local.get $typeA) (local.get $typeB))
+          (then
+            (if (i32.eqz (i32.and (i32.ne (local.get $typeA) (i32.const 0)) (i32.ne (local.get $typeB) (i32.const 0)))) (then (return (i32.const 0))))
+            ;; A number does not interpolate with a dimension.
+            (if (i32.and (i32.ne (local.get $typeA) (i32.const 4))
+                  (i32.and (i32.ne (local.get $typeB) (i32.const 4)) (i32.ne (i32.eq (local.get $typeA) (i32.const 1)) (i32.eq (local.get $typeB) (i32.const 1)))))
+              (then (return (i32.const 0))))
+            (call $interpolationTextAppend (i32.const 0x036012a0) (i32.const 5))
+            (call $interpolationTextAppend (local.get $a) (i32.sub (local.get $aComponent) (local.get $a)))
+            (call $interpolationTextAppend (i32.const 0x03601354) (i32.const 3))
+            (call $interpolationTextNumber (f64.sub (f64.const 1) (local.get $t)))
+            (call $interpolationTextAppend (i32.const 0x03601344) (i32.const 3))
+            (call $interpolationTextAppend (local.get $b) (i32.sub (local.get $bComponent) (local.get $b)))
+            (call $interpolationTextAppend (i32.const 0x03601354) (i32.const 3))
+            (call $interpolationTextNumber (local.get $t))
+            (call $interpolationTextByte (i32.const 41))
+            (br $mixed)))
+        (if (i32.and (call $colorSupportsValue (local.get $a) (i32.sub (local.get $aComponent) (local.get $a)))
+              (call $colorSupportsValue (local.get $b) (i32.sub (local.get $bComponent) (local.get $b))))
+          (then
+            ;; Two legacy sRGB colors interpolate in sRGB to a legacy
+            ;; color; others mix as color-mix() does, in Oklab.
+            (if (i32.and (call $interpolationLegacyColor (local.get $a) (local.get $aComponent))
+                  (call $interpolationLegacyColor (local.get $b) (local.get $bComponent)))
+              (then
+                (call $interpolationLegacyColorMix (local.get $a) (local.get $aComponent) (local.get $b) (local.get $bComponent) (local.get $t))
+                (br $mixed)))
+            (local.set $colorT (f64.min (f64.const 1) (f64.max (f64.const 0) (local.get $t))))
+            (call $interpolationTextAppend (i32.const 0x036da070) (i32.const 10))
+            (call $interpolationTextAppend (i32.const 0x036da090) (i32.const 10))
+            (call $interpolationTextAppend (local.get $a) (i32.sub (local.get $aComponent) (local.get $a)))
+            (call $interpolationTextByte (i32.const 32))
+            (call $interpolationTextNumber (f64.mul (f64.sub (f64.const 1) (local.get $colorT)) (f64.const 100)))
+            (call $interpolationTextByte (i32.const 37))
+            (call $interpolationTextSeparator)
+            (call $interpolationTextAppend (local.get $b) (i32.sub (local.get $bComponent) (local.get $b)))
+            (call $interpolationTextByte (i32.const 32))
+            (call $interpolationTextNumber (f64.mul (local.get $colorT) (f64.const 100)))
+            (call $interpolationTextByte (i32.const 37))
+            (call $interpolationTextByte (i32.const 41))
+            (br $mixed)))
+        (local.set $nameA (call $interpolationIdentifierEnd (local.get $a) (local.get $aComponent)))
+        (local.set $nameB (call $interpolationIdentifierEnd (local.get $b) (local.get $bComponent)))
+        (if (i32.or (i32.ge_u (local.get $nameA) (local.get $aComponent)) (i32.ge_u (local.get $nameB) (local.get $bComponent))) (then (return (i32.const 0))))
+        (if (i32.or (i32.ne (i32.load8_u (local.get $nameA)) (i32.const 40)) (i32.ne (i32.load8_u (local.get $nameB)) (i32.const 40)))
+          (then (return (i32.const 0))))
+        (if (i32.eqz (call $selectorStringEqual (local.get $a) (i32.sub (local.get $nameA) (local.get $a))
+              (local.get $b) (i32.sub (local.get $nameB) (local.get $b)) (i32.const 1)))
+          (then (return (i32.const 0))))
+        (local.set $closeA (call $computedClosing (local.get $nameA) (local.get $aComponent)))
+        (local.set $closeB (call $computedClosing (local.get $nameB) (local.get $bComponent)))
+        (if (i32.or (i32.lt_s (local.get $closeA) (i32.const 0)) (i32.lt_s (local.get $closeB) (i32.const 0))) (then (return (i32.const 0))))
+        (call $interpolationTextAppend (local.get $a) (i32.add (i32.sub (local.get $nameA) (local.get $a)) (i32.const 1)))
+        (if (i32.eqz (call $interpolationValueMix (i32.add (local.get $nameA) (i32.const 1)) (local.get $closeA)
+              (i32.add (local.get $nameB) (i32.const 1)) (local.get $closeB) (local.get $t)))
+          (then (return (i32.const 0))))
+        (call $interpolationTextByte (i32.const 41)))
+      (local.set $a (local.get $aComponent))
+      (local.set $b (local.get $bComponent))
+      (br $components))
+    (i32.const 0))
+
+  ;; interpolate() with arguments [$args, $close) for property [$name,
+  ;; +$nameLength): appends the map's two values interpolated at the
+  ;; segment progress, the transform lists of `transform` as lists
+  ;; interpolate, other values by component ($interpolationValueMix) and
+  ;; otherwise discretely (Web Animations 1 §5.3: the first value below a
+  ;; progress of 0.5); or the one value where the map fills. With
+  ;; $validate, checks every value as a value of the property and appends
+  ;; the first. 0 when invalid.
+  (func $interpolationWholeValue (param $name i32) (param $nameLength i32) (param $args i32) (param $close i32) (param $validate i32) (result i32)
+    (local $map i32) (local $index i32) (local $stop i32) (local $from i32) (local $to i32) (local $t f64) (local $mark i32)
+    (local $fromList i32) (local $fromCount i32) (local $toList i32)
+    (call $interpolationParseRange (local.get $args) (local.get $close))
+    (local.set $map (call $interpolationMapParse (i32.const 3) (local.get $close)))
+    (if (i32.eqz (local.get $map)) (then (return (i32.const 0))))
+    (if (local.get $validate)
+      (then
+        (block $done (loop $stops
+          (br_if $done (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $map))))
+          (local.set $stop (call $interpolationStop (local.get $map) (local.get $index)))
+          (if (i32.eqz (call $declarationSupported (local.get $name) (local.get $nameLength) (i32.load offset=8 (local.get $stop))
+                (i32.sub (i32.load offset=12 (local.get $stop)) (i32.load offset=8 (local.get $stop)))))
+            (then (return (i32.const 0))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $stops)))
+        (call $interpolationTextStop (call $interpolationStop (local.get $map) (i32.const 0)))
+        (return (i32.const 1))))
+    (local.set $from (call $interpolationStop (local.get $map) (i32.load offset=28 (local.get $map))))
+    (if (i32.lt_s (i32.load offset=32 (local.get $map)) (i32.const 0))
+      (then (call $interpolationTextStop (local.get $from)) (return (i32.const 1))))
+    (local.set $to (call $interpolationStop (local.get $map) (i32.load offset=32 (local.get $map))))
+    (local.set $t (f64.load offset=40 (local.get $map)))
+    (local.set $mark (global.get $interpolationTextLength))
+    (if (call $selectorStringEqual (local.get $name) (local.get $nameLength) (i32.const 0x03606920) (i32.const 9) (i32.const 1))
+      (then
+        (local.set $fromList (call $interpolationTransformParse (i32.load offset=8 (local.get $from)) (i32.load offset=12 (local.get $from)) (i32.const 1)))
+        (local.set $fromCount (global.get $interpolationFunctionCount))
+        (local.set $toList (call $interpolationTransformParse (i32.load offset=8 (local.get $to)) (i32.load offset=12 (local.get $to)) (i32.const 1)))
+        (if (i32.and (i32.ne (local.get $fromList) (i32.const 0)) (i32.ne (local.get $toList) (i32.const 0)))
+          (then
+            (local.set $fromList (call $interpolationTransformMix (local.get $fromList) (local.get $fromCount)
+              (local.get $toList) (global.get $interpolationFunctionCount) (local.get $t)))
+            (call $interpolationTransformText (local.get $fromList) (global.get $interpolationFunctionCount))
+            (return (i32.const 1))))))
+    (if (call $interpolationValueMix (i32.load offset=8 (local.get $from)) (i32.load offset=12 (local.get $from))
+          (i32.load offset=8 (local.get $to)) (i32.load offset=12 (local.get $to)) (local.get $t))
+      (then (return (i32.const 1))))
+    (global.set $interpolationTextLength (local.get $mark))
+    (call $interpolationTextStop (select (local.get $from) (local.get $to) (f64.lt (local.get $t) (f64.const 0.5))))
+    (i32.const 1))
+
+  ;; ---- Resolution and validation -----------------------------------------
+
+  ;; Appends the result of interpolation function $kind (10 to 13, as
+  ;; $cssSubstitutionAt numbers them) with arguments [$args, $close) in a
+  ;; declaration of property [$name, +$nameLength); with $validate, its
+  ;; representative value after checking it. 0 when invalid.
+  (func $interpolationFunction (param $kind i32) (param $name i32) (param $nameLength i32) (param $args i32) (param $close i32) (param $validate i32) (result i32)
+    (if (i32.eq (local.get $kind) (i32.const 10)) (then (return (call $interpolationColor (local.get $args) (local.get $close) (local.get $validate)))))
+    (if (i32.eq (local.get $kind) (i32.const 11)) (then (return (call $interpolationTransformMixFunction (local.get $args) (local.get $close) (local.get $validate)))))
+    (if (i32.eq (local.get $kind) (i32.const 12)) (then (return (call $interpolationTransform (local.get $args) (local.get $close) (local.get $validate)))))
+    (call $interpolationWholeValue (local.get $name) (local.get $nameLength) (local.get $args) (local.get $close) (local.get $validate)))
+
+  ;; The length context of a value that substitutes while its element's
+  ;; record builds (computed.watpart): the parent's font and the
+  ;; document's viewport, as the context phase starts from them
+  ;; (context.watpart $contextCompute). Elsewhere the context stays.
+  (global $interpolationSavedFont (mut f64) (f64.const 0))
+  (global $interpolationSavedRoot (mut f64) (f64.const 0))
+  (global $interpolationSavedAdvance (mut f64) (f64.const 0))
+  (global $interpolationSavedWidth (mut f64) (f64.const 0))
+  (global $interpolationSavedHeight (mut f64) (f64.const 0))
+  (global $interpolationSavedVertical (mut i32) (i32.const 0))
+  (global $interpolationSavedRecord (mut i32) (i32.const 0))
+  (func $interpolationContextEnter
+    (local $record i32)
+    (global.set $interpolationSavedFont (global.get $lengthFontSize))
+    (global.set $interpolationSavedRoot (global.get $lengthRootFontSize))
+    (global.set $interpolationSavedAdvance (global.get $lengthZeroAdvance))
+    (global.set $interpolationSavedWidth (global.get $lengthViewportWidth))
+    (global.set $interpolationSavedHeight (global.get $lengthViewportHeight))
+    (global.set $interpolationSavedVertical (global.get $lengthWritingVertical))
+    (global.set $interpolationSavedRecord (global.get $contextFontRecord))
+    (if (i32.ne (global.get $computedPhase) (i32.const 1)) (then (return)))
+    (if (global.get $computedParent)
+      (then
+        (call $contextSetLengthContext (f64.load offset=24 (global.get $computedParent)) (f64.load offset=32 (global.get $computedParent))
+          (i32.load offset=76 (global.get $computedParent)) (global.get $computedParent))
+        (global.set $contextFontRecord (global.get $computedParent))
+        (return)))
+    (local.set $record (call $allocateTransient (i32.const 128)))
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 128))
+    (if (i64.ne (global.get $lengthElement) (i64.const 0))
+      (then (call $computedRecordViewport (local.get $record) (call $scopeNode (i32.wrap_i64 (global.get $lengthElement)))))
+      (else
+        (f64.store offset=108 (local.get $record) (global.get $mediaViewportWidth))
+        (f64.store offset=116 (local.get $record) (global.get $mediaViewportHeight))))
+    (call $contextSetLengthContext (f64.const 16) (f64.const 16) (i32.const 0) (local.get $record))
+    (global.set $contextFontRecord (i32.const 0)))
+  (func $interpolationContextLeave
+    (global.set $lengthFontSize (global.get $interpolationSavedFont))
+    (global.set $lengthRootFontSize (global.get $interpolationSavedRoot))
+    (global.set $lengthZeroAdvance (global.get $interpolationSavedAdvance))
+    (global.set $lengthViewportWidth (global.get $interpolationSavedWidth))
+    (global.set $lengthViewportHeight (global.get $interpolationSavedHeight))
+    (global.set $lengthWritingVertical (global.get $interpolationSavedVertical))
+    (global.set $contextFontRecord (global.get $interpolationSavedRecord)))
+
+  ;; Interpolation function $kind (10 to 13) with arguments from $args to
+  ;; its closing parenthesis $closing, at computed-value time
+  ;; (computed.watpart $computedSubstituteFunction): its arguments
+  ;; substitute, then its result appends to the computed buffer. A custom
+  ;; property keeps the function. Returns $closing, or -1 when the value
+  ;; is invalid at computed-value time.
+  (func $interpolationSubstitute (param $kind i32) (param $args i32) (param $closing i32) (result i32)
+    (local $mark i32) (local $length i32) (local $copy i32) (local $textMark i32) (local $ok i32) (local $result i32)
+    (drop (call $mathTableName (i32.const 0x036da000) (i32.sub (local.get $kind) (i32.const 10))))
+    (if (i32.eqz (global.get $computedPhase))
+      (then
+        (call $computedEmit (i32.sub (local.get $args) (i32.add (global.get $mathNameLength) (i32.const 1)))
+          (i32.add (global.get $mathNameLength) (i32.const 1)))
+        (if (i32.eqz (call $computedSubstitute (local.get $args) (local.get $closing))) (then (return (i32.const -1))))
+        (call $computedEmitByte (i32.const 41))
+        (return (local.get $closing))))
+    (local.set $mark (global.get $computedBufferLength))
+    (if (i32.eqz (call $computedSubstitute (local.get $args) (local.get $closing))) (then (return (i32.const -1))))
+    (local.set $length (i32.sub (global.get $computedBufferLength) (local.get $mark)))
+    (local.set $copy (call $allocateTransient (i32.add (local.get $length) (i32.const 1))))
+    (memory.copy (local.get $copy) (i32.add (global.get $computedBuffer) (local.get $mark)) (local.get $length))
+    (global.set $computedBufferLength (local.get $mark))
+    (local.set $textMark (global.get $interpolationTextLength))
+    (call $interpolationContextEnter)
+    (local.set $ok (call $interpolationFunction (local.get $kind) (global.get $lengthRandomProperty) (global.get $lengthRandomPropertyLength)
+      (local.get $copy) (i32.add (local.get $copy) (local.get $length)) (i32.const 0)))
+    (call $interpolationContextLeave)
+    (if (i32.eqz (local.get $ok))
+      (then (global.set $interpolationTextLength (local.get $textMark)) (return (i32.const -1))))
+    (local.set $result (call $interpolationTextEnd (local.get $textMark)))
+    (call $computedEmit (local.get $result) (global.get $interpolationResultLength))
+    (local.get $closing))
+
+  ;; Whether the declaration of property [$name, +$nameLength) and value
+  ;; [$value, +$valueLength), whose value holds a function that
+  ;; $cssSubstitutionAt finds, is valid when it parses
+  ;; (cascade-assembly.watpart $declarationSupported). An arbitrary
+  ;; substitution function waits for computed-value time. Otherwise each
+  ;; interpolation function's arguments validate, interpolate() is the
+  ;; whole value of an animatable property (§7.7), and the value with each
+  ;; function in place of its first output value validates as the
+  ;; property's value.
+  (func $interpolationDeclarationValid (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32) (result i32)
+    (local $index i32) (local $byte i32) (local $quote i32) (local $previous i32) (local $kind i32) (local $end i32)
+    (local $mark i32) (local $copied i32) (local $args i32) (local $closing i32) (local $text i32) (local $start i32) (local $last i32)
+    (local.set $end (i32.add (local.get $value) (local.get $valueLength)))
+    ;; Each substitution function at the start of a token, outside a string.
+    (block $scanned (loop $bytes
+      (br_if $scanned (i32.ge_u (local.get $index) (local.get $valueLength)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $value) (local.get $index))))
+      (if (local.get $quote)
+        (then
+          (if (i32.eq (local.get $byte) (i32.const 92)) (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+          (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+        (else
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+            (then (local.set $quote (local.get $byte)))
+            (else
+              (if (i32.or (i32.eqz (local.get $index))
+                    (i32.eqz (i32.or (call $selectorIdentifierByte (local.get $previous)) (i32.eq (local.get $previous) (i32.const 45)))))
+                (then
+                  (local.set $kind (call $cssSubstitutionAt (i32.add (local.get $value) (local.get $index)) (local.get $end)))
+                  (if (i32.and (i32.ne (local.get $kind) (i32.const 0))
+                        (i32.or (i32.lt_u (local.get $kind) (i32.const 10)) (i32.eq (local.get $kind) (i32.const 14))))
+                    (then (return (i32.const 1))))))))))
+      (local.set $previous (local.get $byte))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    ;; The value with each interpolation function in place of its first
+    ;; output value.
+    (local.set $start (call $computedTrimStart (local.get $value) (local.get $end)))
+    (local.set $last (call $computedTrimEnd (local.get $start) (local.get $end)))
+    (local.set $mark (global.get $interpolationTextLength))
+    (local.set $index (i32.const 0))
+    (local.set $quote (i32.const 0))
+    (local.set $previous (i32.const 0))
+    (block $failed
+      (block $built (loop $bytes
+        (br_if $built (i32.ge_u (local.get $index) (local.get $valueLength)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $value) (local.get $index))))
+        (local.set $kind (i32.const 0))
+        (if (local.get $quote)
+          (then
+            (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+          (else
+            (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte)))
+              (else
+                (if (i32.or (i32.eqz (local.get $index))
+                      (i32.eqz (i32.or (call $selectorIdentifierByte (local.get $previous)) (i32.eq (local.get $previous) (i32.const 45)))))
+                  (then (local.set $kind (call $cssSubstitutionAt (i32.add (local.get $value) (local.get $index)) (local.get $end)))))))))
+        (if (i32.and (i32.ge_u (local.get $kind) (i32.const 10)) (i32.ne (local.get $kind) (i32.const 14)))
+          (then
+            (local.set $args (global.get $cssSubstitutionNameEnd))
+            (local.set $closing (call $computedClosing (i32.sub (local.get $args) (i32.const 1)) (local.get $end)))
+            (br_if $failed (i32.lt_s (local.get $closing) (i32.const 0)))
+            (call $interpolationTextAppend (i32.add (local.get $value) (local.get $copied)) (i32.sub (local.get $index) (local.get $copied)))
+            ;; interpolate() is the whole value of an animatable property.
+            (if (i32.eq (local.get $kind) (i32.const 13))
+              (then
+                (br_if $failed (i32.or (i32.ne (i32.add (local.get $value) (local.get $index)) (local.get $start))
+                  (i32.ne (i32.add (local.get $closing) (i32.const 1)) (local.get $last))))
+                (br_if $failed (i32.eqz (call $interpolationAnimatable (local.get $name) (local.get $nameLength))))))
+            (br_if $failed (i32.eqz (call $interpolationFunction (local.get $kind) (local.get $name) (local.get $nameLength)
+              (local.get $args) (local.get $closing) (i32.const 1))))
+            (local.set $index (i32.sub (i32.add (local.get $closing) (i32.const 1)) (local.get $value)))
+            (local.set $copied (local.get $index))
+            (local.set $previous (i32.const 41))
+            (br $bytes)))
+        (local.set $previous (local.get $byte))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+      (call $interpolationTextAppend (i32.add (local.get $value) (local.get $copied)) (i32.sub (local.get $valueLength) (local.get $copied)))
+      (local.set $text (call $interpolationTextEnd (local.get $mark)))
+      (return (call $declarationSupported (local.get $name) (local.get $nameLength) (local.get $text) (global.get $interpolationResultLength))))
+    (global.set $interpolationTextLength (local.get $mark))
+    (i32.const 0))

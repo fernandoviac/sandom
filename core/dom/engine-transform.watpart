@@ -1,0 +1,331 @@
+  ;; CSS transforms for the engine record writer. The individual translate
+  ;; property composes before the transform list. Their combined affine keeps
+  ;; translation linear in the border box — e = e0 + ew * w + eh * h,
+  ;; f = f0 + fw * w + fh * h — so percentage translation needs no provisional
+  ;; layout: the record carries a, b, c, d, e0, f0 in TRANSFORM, ew, eh, fw, fh
+  ;; in TRANSFORM_PERCENT, and TRANSFORM_KIND 1; the engine resolves the box
+  ;; and folds transform-origin at compose time. List components are value kind
+  ;; 14 (with matrix continuation kind 15); individual translate is scalar
+  ;; value kind 16. Translations carry pixel and fraction pairs.
+  (global $transformA (mut f64) (f64.const 1))
+  (global $transformB (mut f64) (f64.const 0))
+  (global $transformC (mut f64) (f64.const 0))
+  (global $transformD (mut f64) (f64.const 1))
+  (global $transformE0 (mut f64) (f64.const 0))
+  (global $transformEW (mut f64) (f64.const 0))
+  (global $transformEH (mut f64) (f64.const 0))
+  (global $transformF0 (mut f64) (f64.const 0))
+  (global $transformFW (mut f64) (f64.const 0))
+  (global $transformFH (mut f64) (f64.const 0))
+
+  ;; running = running ∘ next, where next has the linear part $na..$nd and
+  ;; the translation ($te0 + $tew * w + $teh * h, $tf0 + $tfw * w + $tfh * h).
+  (func $transformCompose (param $na f64) (param $nb f64) (param $nc f64) (param $nd f64)
+      (param $te0 f64) (param $tew f64) (param $teh f64) (param $tf0 f64) (param $tfw f64) (param $tfh f64)
+    (local $oa f64) (local $ob f64) (local $oc f64) (local $od f64)
+    (local.set $oa (global.get $transformA))
+    (local.set $ob (global.get $transformB))
+    (local.set $oc (global.get $transformC))
+    (local.set $od (global.get $transformD))
+    (global.set $transformA (f64.add (f64.mul (local.get $oa) (local.get $na)) (f64.mul (local.get $oc) (local.get $nb))))
+    (global.set $transformB (f64.add (f64.mul (local.get $ob) (local.get $na)) (f64.mul (local.get $od) (local.get $nb))))
+    (global.set $transformC (f64.add (f64.mul (local.get $oa) (local.get $nc)) (f64.mul (local.get $oc) (local.get $nd))))
+    (global.set $transformD (f64.add (f64.mul (local.get $ob) (local.get $nc)) (f64.mul (local.get $od) (local.get $nd))))
+    (global.set $transformE0 (f64.add (global.get $transformE0) (f64.add (f64.mul (local.get $oa) (local.get $te0)) (f64.mul (local.get $oc) (local.get $tf0)))))
+    (global.set $transformEW (f64.add (global.get $transformEW) (f64.add (f64.mul (local.get $oa) (local.get $tew)) (f64.mul (local.get $oc) (local.get $tfw)))))
+    (global.set $transformEH (f64.add (global.get $transformEH) (f64.add (f64.mul (local.get $oa) (local.get $teh)) (f64.mul (local.get $oc) (local.get $tfh)))))
+    (global.set $transformF0 (f64.add (global.get $transformF0) (f64.add (f64.mul (local.get $ob) (local.get $te0)) (f64.mul (local.get $od) (local.get $tf0)))))
+    (global.set $transformFW (f64.add (global.get $transformFW) (f64.add (f64.mul (local.get $ob) (local.get $tew)) (f64.mul (local.get $od) (local.get $tfw)))))
+    (global.set $transformFH (f64.add (global.get $transformFH) (f64.add (f64.mul (local.get $ob) (local.get $teh)) (f64.mul (local.get $od) (local.get $tfh))))))
+
+  ;; The tangent of $angle radians, as skewX() and skewY() take it (CSS
+  ;; Transforms 1 §15), finite for every finite angle: the angle reduces to
+  ;; r in [-pi/4, pi/4] about the nearest multiple k of pi/2, with pi/2
+  ;; split in two parts so that r keeps its digits, and tan is sin(r) /
+  ;; cos(r) for an even k, -cos(r) / sin(r) for an odd one. -90deg is
+  ;; -1.633123935319537e16, the tangent of its double-precision radians.
+  ;; $cos(x) is $sin(x + pi/2), which rounds cos(-pi/2) to 0, so sin(x) /
+  ;; cos(x) is no tangent near an odd multiple of pi/2.
+  (func $transformTan (param $angle f64) (result f64)
+    (local $k f64) (local $r f64) (local $sine f64) (local $cosine f64)
+    (local.set $k (f64.nearest (f64.div (local.get $angle) (f64.const 1.5707963267948966))))
+    (local.set $r
+      (f64.sub
+        (f64.sub (local.get $angle) (f64.mul (local.get $k) (f64.const 1.5707963267948966)))
+        (f64.mul (local.get $k) (f64.const 6.123233995736766e-17))))
+    (local.set $sine (f64.copysign (call $sin (f64.abs (local.get $r))) (local.get $r)))
+    (local.set $cosine (call $cos (f64.abs (local.get $r))))
+    (if (result f64) (f64.eq (f64.mul (f64.floor (f64.mul (local.get $k) (f64.const 0.5))) (f64.const 2)) (local.get $k))
+      (then (f64.div (local.get $sine) (local.get $cosine)))
+      (else (f64.neg (f64.div (local.get $cosine) (local.get $sine))))))
+
+  ;; The zoom of the pixel translations of a store item: the effective zoom
+  ;; of the box whose record or geometry composes ($transformWrite,
+  ;; geometry-build.watpart $geometryBuildTransform), else 1. The computed
+  ;; value keeps the unzoomed pixels.
+  (global $transformZoom (mut f64) (f64.const 1))
+
+  ;; Composes one store item (a function). Returns 0 for an unknown one.
+  (func $transformComponent (param $store i32) (param $item i32) (result i32)
+    (local $arena i32)
+    (local $slot i32)
+    (local $name i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64)
+    (local $continuation i32)
+    (local.set $arena (call $storeArena (local.get $store)))
+    (if (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 1))) (then (return (i32.const 0))))
+    (local.set $slot (i32.add (local.get $item) (i32.const 4)))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 14)) (then (return (i32.const 0))))
+    (local.set $name (call $fieldMatchIndex (i32.const 0x03602dd4) (i32.const 11)
+      (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))) (i32.load offset=56 (local.get $slot)) (i32.const 0)))
+    (local.set $a (f64.load offset=8 (local.get $slot)))
+    (local.set $b (f64.load offset=16 (local.get $slot)))
+    (local.set $c (f64.load offset=24 (local.get $slot)))
+    (local.set $d (f64.load offset=32 (local.get $slot)))
+    ;; translate(x, y): pixels and fractions of the width and height.
+    (if (i32.eq (local.get $name) (i32.const 0))
+      (then
+        (call $transformCompose (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+          (f64.mul (local.get $a) (global.get $transformZoom)) (local.get $b) (f64.const 0)
+          (f64.mul (local.get $c) (global.get $transformZoom)) (f64.const 0) (local.get $d))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 1))
+      (then
+        (call $transformCompose (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+          (f64.mul (local.get $a) (global.get $transformZoom)) (local.get $b) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 2))
+      (then
+        (call $transformCompose (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.mul (local.get $a) (global.get $transformZoom)) (f64.const 0) (local.get $b))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 3))
+      (then
+        (call $transformCompose (local.get $a) (f64.const 0) (f64.const 0) (local.get $b)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 4))
+      (then
+        (call $transformCompose (local.get $a) (f64.const 0) (f64.const 0) (f64.const 1)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 5))
+      (then
+        (call $transformCompose (f64.const 1) (f64.const 0) (f64.const 0) (local.get $a)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 6))
+      (then
+        (call $transformCompose (call $cos (local.get $a)) (call $sin (local.get $a)) (f64.neg (call $sin (local.get $a))) (call $cos (local.get $a))
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    ;; skew(x, y): b = tan(y), c = tan(x).
+    (if (i32.eq (local.get $name) (i32.const 7))
+      (then
+        (call $transformCompose (f64.const 1) (call $transformTan (local.get $b)) (call $transformTan (local.get $a)) (f64.const 1)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 8))
+      (then
+        (call $transformCompose (f64.const 1) (f64.const 0) (call $transformTan (local.get $a)) (f64.const 1)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 9))
+      (then
+        (call $transformCompose (f64.const 1) (call $transformTan (local.get $a)) (f64.const 0) (f64.const 1)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $name) (i32.const 10))
+      (then
+        (if (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 8))) (then (return (i32.const 0))))
+        (if (i32.ne (i32.load offset=144 (local.get $item)) (i32.const 1)) (then (return (i32.const 0))))
+        (local.set $continuation (i32.add (local.get $arena) (i32.load offset=140 (local.get $item))))
+        (call $transformCompose (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+          (f64.mul (f64.load offset=8 (local.get $continuation)) (global.get $transformZoom)) (f64.const 0) (f64.const 0)
+          (f64.mul (f64.load offset=16 (local.get $continuation)) (global.get $transformZoom)) (f64.const 0) (f64.const 0))
+        (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; The transform globals at identity.
+  (func $transformIdentity
+    (global.set $transformA (f64.const 1))
+    (global.set $transformB (f64.const 0))
+    (global.set $transformC (f64.const 0))
+    (global.set $transformD (f64.const 1))
+    (global.set $transformE0 (f64.const 0))
+    (global.set $transformEW (f64.const 0))
+    (global.set $transformEH (f64.const 0))
+    (global.set $transformF0 (f64.const 0))
+    (global.set $transformFW (f64.const 0))
+    (global.set $transformFH (f64.const 0)))
+
+  ;; Whether the `transform` of $store is a function list. An absent value
+  ;; is not, nor is none, which the field stores as the identity matrix
+  ;; with the declaration text none ($fieldResolveTransform).
+  (func $transformFunctionList (param $store i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x03606920) (i32.const 9)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (then (return (i32.const 0))))
+    (i32.eqz (call $fieldTextIs (i32.add (call $storeArena (local.get $store)) (i32.load offset=20 (local.get $entry)))
+      (i32.load offset=24 (local.get $entry)) (i32.const 0x03602920) (i32.const 4))))
+
+  ;; Composes the `transform` function list of $store onto the transform
+  ;; globals. 0 when a function has no box-linear form. Each entry of the
+  ;; product is a <number> of the resolved matrix() (CSS Transforms 1
+  ;; §3.2), which a product that overflows would make infinite or NaN: it
+  ;; is censored as a number ($lengthNumberCensor), NaN to 0 and a value
+  ;; beyond the largest single-precision number, the precision the engine
+  ;; record keeps, to that number.
+  (func $transformComposeList (param $store i32) (result i32)
+    (local $entry i32) (local $count i32) (local $index i32)
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x03606920) (i32.const 9)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 1))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (then (return (i32.const 1))))
+    (local.set $count (i32.load offset=28 (local.get $entry)))
+    (block $done
+      (loop $each
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (if (i32.eqz (call $transformComponent (local.get $store)
+            (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index)))))
+          (then (return (i32.const 0))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $each)))
+    (global.set $transformA (call $lengthNumberCensor (global.get $transformA)))
+    (global.set $transformB (call $lengthNumberCensor (global.get $transformB)))
+    (global.set $transformC (call $lengthNumberCensor (global.get $transformC)))
+    (global.set $transformD (call $lengthNumberCensor (global.get $transformD)))
+    (global.set $transformE0 (call $lengthNumberCensor (global.get $transformE0)))
+    (global.set $transformEW (call $lengthNumberCensor (global.get $transformEW)))
+    (global.set $transformEH (call $lengthNumberCensor (global.get $transformEH)))
+    (global.set $transformF0 (call $lengthNumberCensor (global.get $transformF0)))
+    (global.set $transformFW (call $lengthNumberCensor (global.get $transformFW)))
+    (global.set $transformFH (call $lengthNumberCensor (global.get $transformFH)))
+    (i32.const 1))
+
+  ;; Multiplies the composed transform by the linear map [[a, c], [b, d]]
+  ;; on the left: the map applies after the composed transform, to its
+  ;; linear part and to each component of its translation.
+  (func $transformPremultiply (param $a f64) (param $b f64) (param $c f64) (param $d f64)
+    (local $x f64) (local $y f64)
+    (local.set $x (global.get $transformA)) (local.set $y (global.get $transformB))
+    (global.set $transformA (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))))
+    (global.set $transformB (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y))))
+    (local.set $x (global.get $transformC)) (local.set $y (global.get $transformD))
+    (global.set $transformC (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))))
+    (global.set $transformD (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y))))
+    (local.set $x (global.get $transformE0)) (local.set $y (global.get $transformF0))
+    (global.set $transformE0 (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))))
+    (global.set $transformF0 (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y))))
+    (local.set $x (global.get $transformEW)) (local.set $y (global.get $transformFW))
+    (global.set $transformEW (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))))
+    (global.set $transformFW (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y))))
+    (local.set $x (global.get $transformEH)) (local.set $y (global.get $transformFH))
+    (global.set $transformEH (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))))
+    (global.set $transformFH (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y)))))
+
+  ;; The transform fields of the record from $store at the zoom of the
+  ;; record ($engineZoom). The individual
+  ;; translate, rotate and scale go to their own fields (CSS Transforms 2:
+  ;; the engine composes translate, rotate, scale, then `transform`, when it
+  ;; resolves the node's matrix); the transform fields hold the `transform`
+  ;; list alone: identity in form 0 when it is `none` or absent.
+  (func $transformWrite (param $store i32) (result i32)
+    (local $written i32)
+    (global.set $transformZoom (global.get $engineZoom))
+    (local.set $written (call $transformWriteFields (local.get $store)))
+    (global.set $transformZoom (f64.const 1))
+    (local.get $written))
+
+  (func $transformWriteFields (param $store i32) (result i32)
+    (local $entry i32)
+    (local $translate i32)
+    (local $rotate i32)
+    (local $scale i32)
+    (local $individual i32)
+    (local $rotateAxis i32)
+    (local $scaleX f64)
+    (local $scaleY f64)
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (f64.const 1))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (i32.const 12)) (f64.const 1))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_SCALE) (f64.const 1))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_SCALE) (i32.const 4)) (f64.const 1))
+    (call $transformIdentity)
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x03602dd5) (i32.const 9)))
+    (if (i32.and (i32.ne (local.get $entry) (i32.const 0)) (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 1)))
+      (then
+        (local.set $translate (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+        (if (i32.eq (i32.load offset=4 (local.get $translate)) (i32.const 16))
+          (then
+            ;; x pixels, x fraction of the width, y pixels, y fraction of
+            ;; the height.
+            (local.set $individual (i32.const 1))
+            (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE) (call $engineZoomed (f64.load offset=8 (local.get $translate))))
+            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE) (i32.const 4)) (f64.load offset=16 (local.get $translate)))
+            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE) (i32.const 8)) (call $engineZoomed (f64.load offset=24 (local.get $translate))))
+            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE) (i32.const 12)) (f64.load offset=32 (local.get $translate)))))))
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x036e1230) (i32.const 6)))
+    (if (i32.and (i32.ne (local.get $entry) (i32.const 0)) (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 1)))
+      (then
+        (local.set $rotate (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+        (if (i32.eq (i32.load offset=4 (local.get $rotate)) (i32.const 22))
+          (then
+            (local.set $individual (i32.const 1))
+            (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_ROTATE) (f64.load offset=8 (local.get $rotate)))))
+        ;; A rotate about another axis (value kind 26) has no field of the
+        ;; engine record: its 2D projection and the individual scale fold
+        ;; into the transform matrix below (translate, rotate, scale, then
+        ;; `transform`, so the product R * S * transform).
+        (if (i32.eq (i32.load offset=4 (local.get $rotate)) (i32.const 26))
+          (then (local.set $rotateAxis (local.get $rotate))))))
+    (local.set $scaleX (f64.const 1))
+    (local.set $scaleY (f64.const 1))
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x036e1220) (i32.const 5)))
+    (if (i32.and (i32.ne (local.get $entry) (i32.const 0)) (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 1)))
+      (then
+        (local.set $scale (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+        (if (i32.eq (i32.load offset=4 (local.get $scale)) (i32.const 21))
+          (then
+            (local.set $scaleX (f64.load offset=8 (local.get $scale)))
+            (local.set $scaleY (f64.load offset=16 (local.get $scale)))
+            (if (i32.eqz (local.get $rotateAxis))
+              (then
+                (local.set $individual (i32.const 1))
+                (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_SCALE) (local.get $scaleX))
+                (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_SCALE) (i32.const 4)) (local.get $scaleY))))))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSFORM) (local.get $individual))
+    ;; The motion path (offset-motion.watpart): layout writes its affine.
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_MOTION_PATH) (call $motionDefinition (local.get $store)))
+    (if (i32.eqz (call $transformComposeList (local.get $store)))
+      (then (return (call $gridFail (i32.const 0x03607a20) (i32.const 27)))))
+    (if (local.get $rotateAxis)
+      (then
+        (call $fieldRotateProjection (local.get $rotateAxis))
+        (call $transformPremultiply
+          (f64.mul (global.get $fieldValueA) (local.get $scaleX)) (f64.mul (global.get $fieldValueB) (local.get $scaleX))
+          (f64.mul (global.get $fieldValueC) (local.get $scaleY)) (f64.mul (global.get $fieldValueD) (local.get $scaleY)))))
+    ;; `none` and an absent transform stay form 0.
+    (if (i32.and
+          (i32.and (f64.eq (global.get $transformA) (f64.const 1)) (f64.eq (global.get $transformD) (f64.const 1)))
+          (i32.and
+            (i32.and (f64.eq (global.get $transformB) (f64.const 0)) (f64.eq (global.get $transformC) (f64.const 0)))
+            (i32.and
+              (i32.and (f64.eq (global.get $transformE0) (f64.const 0)) (f64.eq (global.get $transformF0) (f64.const 0)))
+              (i32.and
+                (i32.and (f64.eq (global.get $transformEW) (f64.const 0)) (f64.eq (global.get $transformEH) (f64.const 0)))
+                (i32.and (f64.eq (global.get $transformFW) (f64.const 0)) (f64.eq (global.get $transformFH) (f64.const 0)))))))
+      (then (return (i32.const 1))))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (global.get $transformA))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (i32.const 4)) (global.get $transformB))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (i32.const 8)) (global.get $transformC))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (i32.const 12)) (global.get $transformD))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (i32.const 16)) (global.get $transformE0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM) (i32.const 20)) (global.get $transformF0))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_PERCENT) (global.get $transformEW))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_PERCENT) (i32.const 4)) (global.get $transformEH))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_PERCENT) (i32.const 8)) (global.get $transformFW))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_PERCENT) (i32.const 12)) (global.get $transformFH))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_KIND) (global.get $ENGINE_TRANSFORM_KIND_CSS))
+    (i32.const 1))
+
+  (data (i32.const 0x03607a20) "Unknown transform component")

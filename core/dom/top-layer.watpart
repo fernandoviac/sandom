@@ -1,0 +1,2115 @@
+  ;; The top layer of each document, and the dialog element and the
+  ;; popover attribute on it (design/interaction.md and
+  ;; docs/design/dom-webassembly-core.md, "Top layer"; CSS Positioned
+  ;; Layout 4, §3 and §4; HTML, "The dialog element", "The popover
+  ;; attribute", "Inert subtrees", "Close requests and close watchers" and
+  ;; "Tracking user activation").
+  ;;
+  ;; Document record ($topLayerDocuments, linked by next@0): document@8
+  ;; (i64), top layer@16/count@20/capacity@24 and pending removals
+  ;; @28/@32/@36 and open dialogs @40/@44/@48 (lists of i64 element
+  ;; handles), close watchers @52/@56/@60 (TOP_LAYER_WATCHER entries),
+  ;; allowed number of groups@64, next user interaction allows a new
+  ;; group@68, history-action activation@72, revision@76, next group@80,
+  ;; dialog pointerdown target@88 (i64), popover pointerdown target@96
+  ;; (i64), hiding popover nesting count@104, showing popover@108, hint
+  ;; stack parent@112 (i64). The component realm has one window for each
+  ;; document, so the document owns the close watcher manager and the user
+  ;; activation of its window.
+  ;;
+  ;; Element record ($topLayerElements, linked by next@0): element@8,
+  ;; previously focused element@16 (i64, retained), is modal@24,
+  ;; returnValue@28/length@32 (owned), request close return value
+  ;; @36/@40 (owned) and present@44, request close source@48 (i64,
+  ;; retained), enable close watcher for request close@56, toggle task
+  ;; tracker: old state@60 (0 none, 1 closed, 2 open) and task token@64.
+  ;; The popover fields: visibility state@72 (1 showing), opened in popover
+  ;; mode@76 (0 null, 1 auto, 2 hint), popover trigger@80 (i64, retained),
+  ;; popover hiding@88, the popover attribute state when it showed@92
+  ;; (POPOVER_*), a pending attribute change hide@96, the explicitly set
+  ;; popovertarget element@104 (i64, weak: disposal clears it).
+  ;;
+  ;; A close watcher (TOP_LAYER_WATCHER entries): element@0, group@8, is
+  ;; running cancel action@12, kind@16 (TOP_LAYER_WATCHER_DIALOG or
+  ;; TOP_LAYER_WATCHER_POPOVER).
+  ;;
+  ;; A queued task (TOP_LAYER_TASK entries in $topLayerTasks): token@0,
+  ;; element@8 and source@16 (i64, retained until claimed), kind@24 (1
+  ;; toggle, 2 close), old state@28, new state@32, skipped@36.
+  ;;
+  ;; The element lists hold connected elements only: the removing steps
+  ;; take an element out of each of them, so they retain nothing.
+  (global $topLayerDocuments (mut i32) (i32.const 0))
+  (global $topLayerElements (mut i32) (i32.const 0))
+  (global $topLayerTasks (mut i32) (i32.const 0))
+  (global $topLayerTaskCount (mut i32) (i32.const 0))
+  (global $topLayerTaskCapacity (mut i32) (i32.const 0))
+  (global $topLayerTaskSerial (mut i32) (i32.const 0))
+  ;; Changes with every change of a top layer or of a dialog's is modal:
+  ;; the geometry fact stamp reads it, so the inert flags of the records
+  ;; and the top-layer ranks rebuild.
+  (global $topLayerRevision (mut i32) (i32.const 0))
+  ;; Set once a dialog has an open attribute: the insertion steps look for
+  ;; open dialogs only from then on.
+  (global $topLayerOpenDialogSeen (mut i32) (i32.const 0))
+  (global $TOP_LAYER_DOCUMENT_SIZE i32 (i32.const 120))
+  (global $TOP_LAYER_ELEMENT_SIZE i32 (i32.const 112))
+  (global $TOP_LAYER_WATCHER_SIZE i32 (i32.const 24))
+  (global $TOP_LAYER_WATCHER_ELEMENT i32 (i32.const 0))
+  (global $TOP_LAYER_WATCHER_GROUP i32 (i32.const 8))
+  (global $TOP_LAYER_WATCHER_RUNNING i32 (i32.const 12))
+  (global $TOP_LAYER_WATCHER_KIND i32 (i32.const 16))
+  (global $TOP_LAYER_WATCHER_DIALOG i32 (i32.const 0))
+  (global $TOP_LAYER_WATCHER_POPOVER i32 (i32.const 1))
+  (global $TOP_LAYER_TASK_SIZE i32 (i32.const 40))
+  ;; The claimed task (top_layer_task_claim): element, source, old and new
+  ;; state (1 closed, 2 open).
+  (global $TOP_LAYER_CLAIM_SIZE i32 (i32.const 24))
+  (global $TOP_LAYER_CLAIM_ELEMENT i32 (i32.const 0))
+  (global $TOP_LAYER_CLAIM_SOURCE i32 (i32.const 8))
+  (global $TOP_LAYER_CLAIM_OLD_STATE i32 (i32.const 16))
+  (global $TOP_LAYER_CLAIM_NEW_STATE i32 (i32.const 20))
+  (global $TOP_LAYER_TASK_TOGGLE i32 (i32.const 1))
+  (global $TOP_LAYER_TASK_CLOSE i32 (i32.const 2))
+  ;; The computed closed-by state (dialog_closed_by): 1 Any, 2 Close
+  ;; Request, 3 None.
+  (global $DIALOG_CLOSED_BY_ANY i32 (i32.const 1))
+  (global $DIALOG_CLOSED_BY_CLOSE_REQUEST i32 (i32.const 2))
+  (global $DIALOG_CLOSED_BY_NONE i32 (i32.const 3))
+  (data (i32.const 0x036c3400) "dialog")
+  (data (i32.const 0x036c3408) "closedby")
+  (data (i32.const 0x036c3410) "any")
+  (data (i32.const 0x036c3414) "closerequest")
+  (data (i32.const 0x036c3420) "none")
+  (data (i32.const 0x036c3424) "open")
+  (data (i32.const 0x036c3434) "modal")
+  (data (i32.const 0x036c35c0) "backdrop")
+  (data (i32.const 0x036c3630) "Escape")
+  (data (i32.const 0x036c3638) "method")
+  (data (i32.const 0x036c3640) "formmethod")
+  (data (i32.const 0x036c3650) "value")
+  (data (i32.const 0x036c3658) "0,0")
+  (data (i32.const 0x036c3660) "image")
+  (data (i32.const 0x036c3668) "input")
+  (data (i32.const 0x036c3428) "autofocus")
+  (data (i32.const 0x036c3440) "The dialog is already open as a non-modal dialog, and therefore cannot be opened as a modal dialog.")
+  (data (i32.const 0x036c34c0) "The dialog is already open as a modal dialog, and therefore cannot be opened as a non-modal dialog.")
+  (data (i32.const 0x036c3540) "The element is not in a Document.")
+  (data (i32.const 0x036c3580) "The top layer operation is not 7 to 18")
+
+  ;; Whether node $index is an HTML dialog element.
+  (func $topLayerIsDialog (param $index i32) (result i32)
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (call $detailsHtmlElementIs (call $selectionNode (local.get $index)) (i32.const 0x036c3400) (i32.const 6)))
+  (func $topLayerHasOpen (param $index i32) (result i32)
+    (i32.ne (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036c3424) (i32.const 4)) (i32.const 0)))
+  (func $topLayerConnected (param $index i32) (result i32)
+    (i64.ne (call $inputActivationDocument (local.get $index)) (i64.const 0)))
+  ;; The node document of element $index.
+  (func $topLayerNodeDocument (param $index i32) (result i64)
+    (call $handleForIndex (i32.load offset=12 (call $selectionNode (local.get $index)))))
+
+  ;; Element handle lists at offset $offset of a record: pointer, count,
+  ;; capacity.
+  (func $topLayerListIndex (param $record i32) (param $offset i32) (param $handle i64) (result i32)
+    (local $list i32) (local $count i32) (local $index i32)
+    (local.set $list (i32.load (i32.add (local.get $record) (local.get $offset))))
+    (local.set $count (i32.load offset=4 (i32.add (local.get $record) (local.get $offset))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i64.eq (i64.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 3)))) (local.get $handle))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $entries)))
+    (i32.const -1))
+  (func $topLayerListAppend (param $record i32) (param $offset i32) (param $handle i64)
+    (local $field i32) (local $count i32) (local $capacity i32) (local $grown i32)
+    (local.set $field (i32.add (local.get $record) (local.get $offset)))
+    (local.set $count (i32.load offset=4 (local.get $field)))
+    (if (i32.ge_u (local.get $count) (i32.load offset=8 (local.get $field))) (then
+      (local.set $capacity (i32.add (i32.shl (local.get $count) (i32.const 1)) (i32.const 4)))
+      (local.set $grown (call $allocate (i32.shl (local.get $capacity) (i32.const 3))))
+      (memory.copy (local.get $grown) (i32.load (local.get $field)) (i32.shl (local.get $count) (i32.const 3)))
+      (call $free (i32.load (local.get $field)))
+      (i32.store (local.get $field) (local.get $grown))
+      (i32.store offset=8 (local.get $field) (local.get $capacity))))
+    (i64.store (i32.add (i32.load (local.get $field)) (i32.shl (local.get $count) (i32.const 3))) (local.get $handle))
+    (i32.store offset=4 (local.get $field) (i32.add (local.get $count) (i32.const 1))))
+  ;; Removes $handle from the list; returns whether it was there.
+  (func $topLayerListRemove (param $record i32) (param $offset i32) (param $handle i64) (result i32)
+    (local $field i32) (local $index i32) (local $count i32) (local $at i32)
+    (local.set $index (call $topLayerListIndex (local.get $record) (local.get $offset) (local.get $handle)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $field (i32.add (local.get $record) (local.get $offset)))
+    (local.set $count (i32.sub (i32.load offset=4 (local.get $field)) (i32.const 1)))
+    (local.set $at (i32.add (i32.load (local.get $field)) (i32.shl (local.get $index) (i32.const 3))))
+    (memory.copy (local.get $at) (i32.add (local.get $at) (i32.const 8)) (i32.shl (i32.sub (local.get $count) (local.get $index)) (i32.const 3)))
+    (i32.store offset=4 (local.get $field) (local.get $count))
+    (i32.const 1))
+  (func $topLayerListAt (param $record i32) (param $offset i32) (param $index i32) (result i64)
+    (i64.load (i32.add (i32.load (i32.add (local.get $record) (local.get $offset))) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $topLayerListCount (param $record i32) (param $offset i32) (result i32)
+    (i32.load offset=4 (i32.add (local.get $record) (local.get $offset))))
+
+  ;; The record of document $document; with $create, made on first use.
+  (func $topLayerDocument (param $document i64) (param $create i32) (result i32)
+    (local $record i32)
+    (local.set $record (global.get $topLayerDocuments))
+    (block $missing (loop $records
+      (br_if $missing (i32.eqz (local.get $record)))
+      (if (i64.eq (i64.load offset=8 (local.get $record)) (local.get $document)) (then (return (local.get $record))))
+      (local.set $record (i32.load (local.get $record))) (br $records)))
+    (if (i32.or (i32.eqz (local.get $create)) (i64.eqz (local.get $document))) (then (return (i32.const 0))))
+    (local.set $record (call $allocate (global.get $TOP_LAYER_DOCUMENT_SIZE)))
+    (memory.fill (local.get $record) (i32.const 0) (global.get $TOP_LAYER_DOCUMENT_SIZE))
+    (i32.store (local.get $record) (global.get $topLayerDocuments))
+    (i64.store offset=8 (local.get $record) (local.get $document))
+    (i32.store offset=64 (local.get $record) (i32.const 1))
+    (i32.store offset=68 (local.get $record) (i32.const 1))
+    (global.set $topLayerDocuments (local.get $record))
+    (local.get $record))
+  ;; The record of element $element; with $create, made on first use.
+  (func $topLayerElement (param $element i64) (param $create i32) (result i32)
+    (local $record i32)
+    (local.set $record (global.get $topLayerElements))
+    (block $missing (loop $records
+      (br_if $missing (i32.eqz (local.get $record)))
+      (if (i64.eq (i64.load offset=8 (local.get $record)) (local.get $element)) (then (return (local.get $record))))
+      (local.set $record (i32.load (local.get $record))) (br $records)))
+    (if (i32.eqz (local.get $create)) (then (return (i32.const 0))))
+    (local.set $record (call $allocate (global.get $TOP_LAYER_ELEMENT_SIZE)))
+    (memory.fill (local.get $record) (i32.const 0) (global.get $TOP_LAYER_ELEMENT_SIZE))
+    (i32.store (local.get $record) (global.get $topLayerElements))
+    (i64.store offset=8 (local.get $record) (local.get $element))
+    (global.set $topLayerElements (local.get $record))
+    (local.get $record))
+  (func $topLayerIsModal (param $element i64) (result i32)
+    (local $record i32)
+    (local.set $record (call $topLayerElement (local.get $element) (i32.const 0)))
+    (if (result i32) (local.get $record) (then (i32.load offset=24 (local.get $record))) (else (i32.const 0))))
+  ;; Replaces the owned string at $field (pointer, length) of a record.
+  (func $topLayerStringSet (param $field i32) (param $pointer i32) (param $length i32)
+    (local $copy i32)
+    (call $free (i32.load (local.get $field)))
+    (local.set $copy (i32.const 0))
+    (if (local.get $length) (then
+      (local.set $copy (call $allocate (local.get $length)))
+      (memory.copy (local.get $copy) (local.get $pointer) (local.get $length))))
+    (i32.store (local.get $field) (local.get $copy))
+    (i32.store offset=4 (local.get $field) (local.get $length)))
+  ;; Replaces the retained element handle at $field.
+  (func $topLayerRetainSet (param $field i32) (param $handle i64)
+    (call $selectionRetainNode (local.get $handle) (i32.const 1))
+    (call $selectionRetainNode (i64.load (local.get $field)) (i32.const -1))
+    (i64.store (local.get $field) (local.get $handle)))
+
+  ;; T2: element $element is in the top layer of $record: the top layer
+  ;; holds it and the pending removals do not.
+  (func $topLayerIn (param $record i32) (param $element i64) (result i32)
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.and (i32.ge_s (call $topLayerListIndex (local.get $record) (i32.const 16) (local.get $element)) (i32.const 0))
+      (i32.lt_s (call $topLayerListIndex (local.get $record) (i32.const 28) (local.get $element)) (i32.const 0))))
+  ;; Whether element $index is in the top layer of its node document; its
+  ;; overlay computes to auto then (T3, T4).
+  (func $topLayerElementIn (param $index i32) (result i32)
+    (call $topLayerIn (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 0))
+      (call $handleForIndex (local.get $index))))
+  ;; A change of the top layer of $record that affects $element: its
+  ;; overlay, the computed adjustments of T12, the boxes of the scene and
+  ;; the inertness of the document change.
+  (func $topLayerChanged (param $record i32) (param $element i64)
+    (i32.store offset=76 (local.get $record) (i32.add (i32.load offset=76 (local.get $record)) (i32.const 1)))
+    (global.set $topLayerRevision (i32.add (global.get $topLayerRevision) (i32.const 1)))
+    (global.set $computedStructuralChanges (i32.add (global.get $computedStructuralChanges) (i32.const 1)))
+    (drop (call $elementStateInvalidate (local.get $element) (i32.const 0)))
+    (call $frameRecordMutation (i32.const 1) (local.get $element) (i32.const 0) (i32.const 0)))
+  ;; T3: adds $element to the top layer of $record.
+  (func $topLayerAdd (param $record i32) (param $element i64)
+    (drop (call $topLayerListRemove (local.get $record) (i32.const 16) (local.get $element)))
+    (drop (call $topLayerListRemove (local.get $record) (i32.const 28) (local.get $element)))
+    (call $topLayerListAppend (local.get $record) (i32.const 16) (local.get $element))
+    (call $topLayerChanged (local.get $record) (local.get $element)))
+  ;; T4: requests the removal of $element.
+  (func $topLayerRequestRemoval (param $record i32) (param $element i64)
+    (if (i32.eqz (call $topLayerIn (local.get $record) (local.get $element))) (then (return)))
+    (call $topLayerListAppend (local.get $record) (i32.const 28) (local.get $element))
+    (call $topLayerChanged (local.get $record) (local.get $element)))
+  ;; T5: removes $element from the top layer and the pending removals.
+  (func $topLayerRemoveNow (param $record i32) (param $element i64)
+    (local $removed i32)
+    (local.set $removed (call $topLayerListRemove (local.get $record) (i32.const 16) (local.get $element)))
+    (drop (call $topLayerListRemove (local.get $record) (i32.const 28) (local.get $element)))
+    (if (local.get $removed) (then (call $topLayerChanged (local.get $record) (local.get $element)))))
+  ;; T6: process top layer removals. A pending removal's overlay is none,
+  ;; since Sandom runs no discrete overlay transition, so each leaves.
+  (func $topLayerProcessRemovals (param $record i32)
+    (block $done (loop $pending
+      (br_if $done (i32.eqz (call $topLayerListCount (local.get $record) (i32.const 28))))
+      (call $topLayerRemoveNow (local.get $record) (call $topLayerListAt (local.get $record) (i32.const 28) (i32.const 0)))
+      (br $pending))))
+  (func (export "top_layer_process_removals") (param $document i64) (result i32)
+    (local $record i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))
+    (local.set $record (call $topLayerDocument (local.get $document) (i32.const 0)))
+    (if (local.get $record) (then (call $topLayerProcessRemovals (local.get $record))))
+    (i32.const 1))
+
+  ;; Whether element $index is rendered in the top layer (T2, T11): in the
+  ;; top layer of its document, connected, and no shadow-including
+  ;; inclusive ancestor has display: none.
+  (func $topLayerRendered (param $index i32) (result i32)
+    (local $current i32) (local $node i32)
+    (if (i32.eqz (call $topLayerElementIn (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $topLayerConnected (local.get $index))) (then (return (i32.const 0))))
+    (local.set $current (local.get $index))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $current)))
+      (local.set $node (call $selectionNode (local.get $current)))
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then
+        (if (i32.eqz (call $sceneDisplay (local.get $node))) (then (return (i32.const 0))))))
+      (local.set $current (i32.load offset=16 (local.get $node)))
+      (if (i32.and (i32.eqz (local.get $current)) (i32.eq (i32.load (local.get $node)) (i32.const 11)))
+        (then (local.set $current (i32.load offset=40 (local.get $node)))))
+      (br $ancestors)))
+    (i32.const 1))
+
+  ;; The scene build (scene-build.watpart $sceneBuild): the record of the
+  ;; build root's document while a build with the viewport row fills its
+  ;; boxes and that document's top layer is not empty, else 0.
+  (global $sceneTopLayerRecord (mut i32) (i32.const 0))
+  ;; The record a scene build of root $index with the viewport row reads,
+  ;; or 0 for an empty top layer.
+  (func $topLayerSceneRecord (param $index i32) (result i32)
+    (local $record i32)
+    (if (i32.eqz (global.get $topLayerDocuments)) (then (return (i32.const 0))))
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (select (local.get $record) (i32.const 0) (call $topLayerListCount (local.get $record) (i32.const 16))))
+  ;; Whether the flat-tree walk of the scene build gives element $index no
+  ;; box at its own position: it is rendered in the top layer, and the
+  ;; viewport row holds its box (T8).
+  (func $sceneTopLayerSkips (param $index i32) (result i32)
+    (if (i32.eqz (global.get $sceneTopLayerRecord)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $topLayerIn (global.get $sceneTopLayerRecord) (call $handleForIndex (local.get $index))))
+      (then (return (i32.const 0))))
+    (call $topLayerRendered (local.get $index)))
+
+  ;; The hit-test rank of node $index (geometry.watpart, record word 716):
+  ;; 0 for the document's own records; for a flat-tree inclusive
+  ;; descendant of the element at position i of its document's top layer,
+  ;; rendered there, 2i + 2 (its ::backdrop has 2i + 1). Sets
+  ;; $topLayerRankRoot to that element's index, else 0.
+  (global $topLayerRankRoot (mut i32) (i32.const 0))
+  (func $topLayerGeometryRank (param $index i32) (result i32)
+    (local $record i32) (local $current i32) (local $position i32)
+    (global.set $topLayerRankRoot (i32.const 0))
+    (if (i32.eqz (global.get $topLayerDocuments)) (then (return (i32.const 0))))
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $topLayerListCount (local.get $record) (i32.const 16))) (then (return (i32.const 0))))
+    (local.set $current (local.get $index))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (call $topLayerIn (local.get $record) (call $handleForIndex (local.get $current))) (then
+        (if (call $topLayerRendered (local.get $current)) (then
+          (local.set $position (call $topLayerListIndex (local.get $record) (i32.const 16) (call $handleForIndex (local.get $current))))
+          (global.set $topLayerRankRoot (local.get $current))
+          (return (i32.add (i32.shl (local.get $position) (i32.const 1)) (i32.const 2)))))))
+      (local.set $current (call $slotFlatTreeParentIndex (local.get $current)))
+      (br $ancestors)))
+    (i32.const 0))
+
+  ;; The dialog that blocks document $document (I3): the last dialog of its
+  ;; top layer whose is modal is set (Chrome's rule; HTML names the
+  ;; topmost dialog element of the top layer), else 0.
+  (func $topLayerBlockingDialog (param $document i64) (result i32)
+    (local $record i32) (local $index i32) (local $element i64)
+    (local.set $record (call $topLayerDocument (local.get $document) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (local.set $index (call $topLayerListCount (local.get $record) (i32.const 16)))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $element (call $topLayerListAt (local.get $record) (i32.const 16) (local.get $index)))
+      (if (i32.and (call $topLayerIsDialog (i32.wrap_i64 (local.get $element)))
+          (i32.and (call $topLayerIsModal (local.get $element)) (call $topLayerIn (local.get $record) (local.get $element))))
+        (then (return (i32.wrap_i64 (local.get $element)))))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; The computed closed-by state of dialog $index (D7): the closedby
+  ;; attribute's state, or for Auto (missing or invalid), Close Request
+  ;; for a modal dialog, else None.
+  (func $topLayerClosedBy (param $index i32) (result i32)
+    (local $attribute i32) (local $pointer i32) (local $length i32)
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036c3408) (i32.const 8)))
+    (if (local.get $attribute) (then
+      (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+      (local.set $length (i32.load offset=40 (local.get $attribute)))
+      (if (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036c3410) (i32.const 3) (i32.const 1))
+        (then (return (global.get $DIALOG_CLOSED_BY_ANY))))
+      (if (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036c3414) (i32.const 12) (i32.const 1))
+        (then (return (global.get $DIALOG_CLOSED_BY_CLOSE_REQUEST))))
+      (if (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036c3420) (i32.const 4) (i32.const 1))
+        (then (return (global.get $DIALOG_CLOSED_BY_NONE))))))
+    (select (global.get $DIALOG_CLOSED_BY_CLOSE_REQUEST) (global.get $DIALOG_CLOSED_BY_NONE)
+      (call $topLayerIsModal (call $handleForIndex (local.get $index)))))
+  (func (export "dialog_closed_by") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $topLayerClosedBy (i32.wrap_i64 (local.get $handle))))
+  ;; returnValue (D1): the last value set, initially the empty string.
+  (func (export "dialog_return_value") (param $handle i64) (result i32)
+    (local $record i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $record (call $topLayerElement (local.get $handle) (i32.const 0)))
+    (if (local.get $record)
+      (then (call $setStringOutput (i32.load offset=28 (local.get $record)) (i32.load offset=32 (local.get $record))))
+      (else (call $setStringOutput (i32.const 0) (i32.const 0))))
+    (i32.const 1))
+  (func (export "dialog_return_value_set") (param $handle i64) (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (call $continuationError) (return (i32.const 0))))
+    (call $topLayerStringSet (i32.add (call $topLayerElement (local.get $handle) (i32.const 1)) (i32.const 28))
+      (local.get $pointer) (local.get $length))
+    (i32.const 1))
+
+  ;; Close watchers (C3 to C7). A watcher is an entry of its document's
+  ;; list; consecutive entries with one group number form a group.
+  (func $topLayerWatcherAt (param $record i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=52 (local.get $record)) (i32.mul (local.get $index) (global.get $TOP_LAYER_WATCHER_SIZE))))
+  ;; The index of the close watcher of $kind of $element, or -1.
+  (func $topLayerWatcherIndex (param $record i32) (param $element i64) (param $kind i32) (result i32)
+    (local $index i32) (local $at i32)
+    (block $done (loop $watchers
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=56 (local.get $record))))
+      (local.set $at (call $topLayerWatcherAt (local.get $record) (local.get $index)))
+      (if (i32.and (i64.eq (i64.load (local.get $at)) (local.get $element)) (i32.eq (i32.load offset=16 (local.get $at)) (local.get $kind)))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $watchers)))
+    (i32.const -1))
+  (func $topLayerGroupCount (param $record i32) (result i32)
+    (local $index i32) (local $count i32) (local $group i32)
+    (block $done (loop $watchers
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=56 (local.get $record))))
+      (if (i32.or (i32.eqz (local.get $index))
+          (i32.ne (i32.load offset=8 (call $topLayerWatcherAt (local.get $record) (local.get $index))) (local.get $group)))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $group (i32.load offset=8 (call $topLayerWatcherAt (local.get $record) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $watchers)))
+    (local.get $count))
+  ;; C4: establishes the close watcher of $kind of $element.
+  (func $topLayerWatcherEstablish (param $record i32) (param $element i64) (param $kind i32)
+    (local $count i32) (local $capacity i32) (local $grown i32) (local $entry i32) (local $group i32)
+    (local.set $count (i32.load offset=56 (local.get $record)))
+    (if (i32.lt_u (call $topLayerGroupCount (local.get $record)) (i32.load offset=64 (local.get $record)))
+      (then
+        (local.set $group (i32.add (i32.load offset=80 (local.get $record)) (i32.const 1)))
+        (i32.store offset=80 (local.get $record) (local.get $group)))
+      (else (local.set $group (i32.load offset=8 (call $topLayerWatcherAt (local.get $record) (i32.sub (local.get $count) (i32.const 1)))))))
+    (if (i32.ge_u (local.get $count) (i32.load offset=60 (local.get $record))) (then
+      (local.set $capacity (i32.add (i32.shl (local.get $count) (i32.const 1)) (i32.const 4)))
+      (local.set $grown (call $allocate (i32.mul (local.get $capacity) (global.get $TOP_LAYER_WATCHER_SIZE))))
+      (memory.copy (local.get $grown) (i32.load offset=52 (local.get $record)) (i32.mul (local.get $count) (global.get $TOP_LAYER_WATCHER_SIZE)))
+      (call $free (i32.load offset=52 (local.get $record)))
+      (i32.store offset=52 (local.get $record) (local.get $grown))
+      (i32.store offset=60 (local.get $record) (local.get $capacity))))
+    (local.set $entry (call $topLayerWatcherAt (local.get $record) (local.get $count)))
+    (i64.store (local.get $entry) (local.get $element))
+    (i32.store offset=8 (local.get $entry) (local.get $group))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
+    (i32.store offset=16 (local.get $entry) (local.get $kind))
+    (i32.store offset=56 (local.get $record) (i32.add (local.get $count) (i32.const 1)))
+    (i32.store offset=68 (local.get $record) (i32.const 1)))
+  ;; Destroys the close watcher of $kind of $element; empty groups vanish
+  ;; with it.
+  (func $topLayerWatcherDestroy (param $record i32) (param $element i64) (param $kind i32)
+    (local $index i32) (local $count i32) (local $at i32)
+    (local.set $index (call $topLayerWatcherIndex (local.get $record) (local.get $element) (local.get $kind)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return)))
+    (local.set $count (i32.sub (i32.load offset=56 (local.get $record)) (i32.const 1)))
+    (local.set $at (call $topLayerWatcherAt (local.get $record) (local.get $index)))
+    (memory.copy (local.get $at) (i32.add (local.get $at) (global.get $TOP_LAYER_WATCHER_SIZE))
+      (i32.mul (i32.sub (local.get $count) (local.get $index)) (global.get $TOP_LAYER_WATCHER_SIZE)))
+    (i32.store offset=56 (local.get $record) (local.get $count)))
+  ;; The get enabled state of the close watcher of $kind of $element: a
+  ;; popover's is always enabled.
+  (func $topLayerWatcherEnabled (param $element i64) (param $kind i32) (result i32)
+    (local $record i32)
+    (if (i32.eq (local.get $kind) (global.get $TOP_LAYER_WATCHER_POPOVER)) (then (return (i32.const 1))))
+    (local.set $record (call $topLayerElement (local.get $element) (i32.const 0)))
+    (if (local.get $record) (then (if (i32.load offset=56 (local.get $record)) (then (return (i32.const 1))))))
+    (i32.ne (call $topLayerClosedBy (i32.wrap_i64 (local.get $element))) (global.get $DIALOG_CLOSED_BY_NONE)))
+  ;; C6: an activation triggering input event in the document of $target:
+  ;; the window gets transient activation ($inputUserActivationGive) and
+  ;; history-action activation, and notifies its close watcher manager.
+  (func $topLayerUserActivation (param $target i64)
+    (local $index i32) (local $record i32)
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (if (i32.eqz (call $inputFocusLive (local.get $target))) (then (return)))
+    (call $inputUserActivationGive (call $inputActivationDocument (local.get $index)))
+    (local.set $record (call $topLayerDocument
+      (if (result i64) (i32.eq (i32.load (call $selectionNode (local.get $index))) (i32.const 9))
+        (then (local.get $target)) (else (call $topLayerNodeDocument (local.get $index))))
+      (i32.const 1)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (i32.store offset=72 (local.get $record) (i32.const 1))
+    (if (i32.load offset=68 (local.get $record))
+      (then (i32.store offset=64 (local.get $record) (i32.add (i32.load offset=64 (local.get $record)) (i32.const 1)))))
+    (i32.store offset=68 (local.get $record) (i32.const 0)))
+
+  ;; D8: the dialog setup and cleanup steps.
+  (func $topLayerDialogSetup (param $element i64)
+    (local $record i32)
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $element))) (i32.const 1)))
+    (if (i32.lt_s (call $topLayerListIndex (local.get $record) (i32.const 40) (local.get $element)) (i32.const 0))
+      (then (call $topLayerListAppend (local.get $record) (i32.const 40) (local.get $element))))
+    (if (i32.lt_s (call $topLayerWatcherIndex (local.get $record) (local.get $element) (global.get $TOP_LAYER_WATCHER_DIALOG)) (i32.const 0))
+      (then (call $topLayerWatcherEstablish (local.get $record) (local.get $element) (global.get $TOP_LAYER_WATCHER_DIALOG)))))
+  (func $topLayerDialogCleanup (param $element i64)
+    (local $record i32)
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $element))) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (drop (call $topLayerListRemove (local.get $record) (i32.const 40) (local.get $element)))
+    (call $topLayerWatcherDestroy (local.get $record) (local.get $element) (global.get $TOP_LAYER_WATCHER_DIALOG)))
+  ;; The attribute change steps of the top layer, from every attribute set
+  ;; and removal: $wasPresent and $present tell whether the attribute had
+  ;; a value before and after the change. A dialog's open attribute runs
+  ;; the setup or cleanup steps (D8). A popover attribute whose state
+  ;; changes on a showing popover marks the hide that the binding runs
+  ;; next (P12, popover_attribute_take). A popovertarget attribute drops
+  ;; the explicitly set element.
+  (func $topLayerAttributeChanged (param $handle i64) (param $attribute i32) (param $wasPresent i32) (param $present i32)
+    (local $index i32) (local $record i32)
+    (if (i32.load offset=16 (local.get $attribute)) (then (return)))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.eqz (call $stringsEqual (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+          (i32.const 0x036c3424) (i32.const 4))) (then
+      (if (i32.eqz (global.get $topLayerElements)) (then (return)))
+      (if (call $stringsEqual (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+          (i32.const 0x036c3680) (i32.const 7)) (then
+        (local.set $record (call $topLayerElement (local.get $handle) (i32.const 0)))
+        (if (i32.eqz (local.get $record)) (then (return)))
+        (if (i32.and (i32.ne (i32.load offset=72 (local.get $record)) (i32.const 0))
+            (i32.ne (i32.load offset=92 (local.get $record)) (call $popoverState (local.get $index))))
+          (then (i32.store offset=96 (local.get $record) (i32.const 1))))
+        (return)))
+      (if (call $stringsEqual (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+          (i32.const 0x036c3688) (i32.const 13)) (then
+        (local.set $record (call $topLayerElement (local.get $handle) (i32.const 0)))
+        (if (local.get $record) (then (i64.store offset=104 (local.get $record) (i64.const 0))))))
+      (return)))
+    (if (i32.eqz (call $topLayerIsDialog (local.get $index))) (then (return)))
+    (if (local.get $present) (then (global.set $topLayerOpenDialogSeen (i32.const 1))))
+    (if (i32.and (i32.eqz (local.get $present)) (local.get $wasPresent))
+      (then (call $topLayerDialogCleanup (local.get $handle))))
+    (if (i32.eqz (call $topLayerConnected (local.get $index))) (then (return)))
+    (if (i32.and (local.get $present) (i32.eqz (local.get $wasPresent)))
+      (then (call $topLayerDialogSetup (local.get $handle)))))
+
+  ;; The removing steps of the top layer (D9, P12), for document $document
+  ;; after a removal: each element of its lists that left the document
+  ;; runs the dialog cleanup steps; a showing popover hides without events
+  ;; and without focus restore; the element leaves the top layer at once
+  ;; and is no longer modal. No event fires.
+  (func $topLayerRemovedSteps (param $document i64)
+    (local $record i32) (local $index i32) (local $element i64) (local $changed i32)
+    (local.set $record (call $topLayerDocument (local.get $document) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (loop $restart
+      (local.set $changed (i32.const 0))
+      (local.set $index (i32.const 0))
+      (block $done (loop $open
+        (br_if $done (i32.ge_u (local.get $index) (call $topLayerListCount (local.get $record) (i32.const 40))))
+        (local.set $element (call $topLayerListAt (local.get $record) (i32.const 40) (local.get $index)))
+        (if (i64.ne (call $inputActivationDocument (i32.wrap_i64 (local.get $element))) (local.get $document)) (then
+          (call $topLayerDialogCleanup (local.get $element))
+          (local.set $changed (i32.const 1)) (br $done)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $open)))
+      (local.set $index (i32.const 0))
+      (block $done (loop $top
+        (br_if $done (i32.ge_u (local.get $index) (call $topLayerListCount (local.get $record) (i32.const 16))))
+        (local.set $element (call $topLayerListAt (local.get $record) (i32.const 16) (local.get $index)))
+        (if (i64.ne (call $inputActivationDocument (i32.wrap_i64 (local.get $element))) (local.get $document)) (then
+          (if (call $popoverShowing (local.get $element)) (then (call $popoverHideSync (local.get $element))))
+          (call $topLayerRemoveNow (local.get $record) (local.get $element))
+          (call $topLayerModalSet (local.get $element) (i32.const 0))
+          (local.set $changed (i32.const 1)) (br $done)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $top)))
+      (br_if $restart (local.get $changed))))
+  ;; The insertion steps (HTML, dialog insertion steps): an inserted
+  ;; connected dialog with an open attribute runs the setup steps. The
+  ;; walk covers the shadow-including descendants of $inserted; it runs
+  ;; only once some dialog had an open attribute.
+  (func $topLayerInsertedSteps (param $inserted i64)
+    (local $root i32) (local $index i32) (local $node i32)
+    (if (i32.eqz (global.get $topLayerOpenDialogSeen)) (then (return)))
+    (local.set $root (i32.wrap_i64 (local.get $inserted)))
+    (if (i32.eqz (call $topLayerConnected (local.get $root))) (then (return)))
+    (local.set $index (local.get $root))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $topLayerIsDialog (local.get $index)) (then
+        (if (call $topLayerHasOpen (local.get $index))
+          (then (call $topLayerDialogSetup (call $handleForIndex (local.get $index)))))))
+      (local.set $node (call $selectionNode (local.get $index)))
+      (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 1)) (i32.ne (i32.load offset=36 (local.get $node)) (i32.const 0)))
+        (then (call $topLayerInsertedSteps (call $handleForIndex (i32.load offset=36 (local.get $node))))))
+      (local.set $index (call $selectionNextNode (local.get $index) (local.get $root))) (br $nodes))))
+
+  ;; Sets is modal of dialog $element; a change invalidates :modal.
+  (func $topLayerModalSet (param $element i64) (param $modal i32)
+    (local $record i32)
+    (local.set $record (call $topLayerElement (local.get $element) (local.get $modal)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (if (i32.eq (i32.load offset=24 (local.get $record)) (local.get $modal)) (then (return)))
+    (i32.store offset=24 (local.get $record) (local.get $modal))
+    (global.set $topLayerRevision (i32.add (global.get $topLayerRevision) (i32.const 1)))
+    (drop (call $elementStateInvalidate (local.get $element) (i32.const 0))))
+
+  ;; Collection: a queued task, a previously focused element and a request
+  ;; close source retain their nodes. Disposal of a node drops every
+  ;; reference to it.
+  (func $topLayerDisposeNode (param $handle i64)
+    (local $record i32) (local $previous i32) (local $next i32) (local $index i32) (local $task i32)
+    (local.set $record (global.get $topLayerDocuments))
+    (block $done (loop $documents
+      (br_if $done (i32.eqz (local.get $record)))
+      (local.set $next (i32.load (local.get $record)))
+      (if (i64.eq (i64.load offset=8 (local.get $record)) (local.get $handle))
+        (then
+          (if (local.get $previous) (then (i32.store (local.get $previous) (local.get $next))) (else (global.set $topLayerDocuments (local.get $next))))
+          (call $free (i32.load offset=16 (local.get $record)))
+          (call $free (i32.load offset=28 (local.get $record)))
+          (call $free (i32.load offset=40 (local.get $record)))
+          (call $free (i32.load offset=52 (local.get $record)))
+          (call $free (local.get $record)))
+        (else
+          (drop (call $topLayerListRemove (local.get $record) (i32.const 16) (local.get $handle)))
+          (drop (call $topLayerListRemove (local.get $record) (i32.const 28) (local.get $handle)))
+          (drop (call $topLayerListRemove (local.get $record) (i32.const 40) (local.get $handle)))
+          (call $topLayerWatcherDestroy (local.get $record) (local.get $handle) (global.get $TOP_LAYER_WATCHER_DIALOG))
+          (call $topLayerWatcherDestroy (local.get $record) (local.get $handle) (global.get $TOP_LAYER_WATCHER_POPOVER))
+          (if (i64.eq (i64.load offset=88 (local.get $record)) (local.get $handle)) (then (i64.store offset=88 (local.get $record) (i64.const 0))))
+          (if (i64.eq (i64.load offset=96 (local.get $record)) (local.get $handle)) (then (i64.store offset=96 (local.get $record) (i64.const 0))))
+          (if (i64.eq (i64.load offset=112 (local.get $record)) (local.get $handle)) (then (i64.store offset=112 (local.get $record) (i64.const 0))))
+          (local.set $previous (local.get $record))))
+      (local.set $record (local.get $next)) (br $documents)))
+    (local.set $previous (i32.const 0))
+    (local.set $record (global.get $topLayerElements))
+    (block $done (loop $elements
+      (br_if $done (i32.eqz (local.get $record)))
+      (local.set $next (i32.load (local.get $record)))
+      (if (i64.eq (i64.load offset=8 (local.get $record)) (local.get $handle))
+        (then
+          (if (local.get $previous) (then (i32.store (local.get $previous) (local.get $next))) (else (global.set $topLayerElements (local.get $next))))
+          (call $selectionRetainNode (i64.load offset=16 (local.get $record)) (i32.const -1))
+          (call $selectionRetainNode (i64.load offset=48 (local.get $record)) (i32.const -1))
+          (call $selectionRetainNode (i64.load offset=80 (local.get $record)) (i32.const -1))
+          (call $free (i32.load offset=28 (local.get $record)))
+          (call $free (i32.load offset=36 (local.get $record)))
+          (call $free (local.get $record)))
+        (else
+          (if (i64.eq (i64.load offset=16 (local.get $record)) (local.get $handle)) (then (i64.store offset=16 (local.get $record) (i64.const 0))))
+          (if (i64.eq (i64.load offset=48 (local.get $record)) (local.get $handle)) (then (i64.store offset=48 (local.get $record) (i64.const 0))))
+          (if (i64.eq (i64.load offset=104 (local.get $record)) (local.get $handle)) (then (i64.store offset=104 (local.get $record) (i64.const 0))))
+          (local.set $previous (local.get $record))))
+      (local.set $record (local.get $next)) (br $elements)))
+    (block $done (loop $tasks
+      (br_if $done (i32.ge_u (local.get $index) (global.get $topLayerTaskCount)))
+      (local.set $task (i32.add (global.get $topLayerTasks) (i32.mul (local.get $index) (global.get $TOP_LAYER_TASK_SIZE))))
+      (if (i64.eq (i64.load offset=8 (local.get $task)) (local.get $handle)) (then
+        (i64.store offset=8 (local.get $task) (i64.const 0)) (i32.store offset=36 (local.get $task) (i32.const 1))))
+      (if (i64.eq (i64.load offset=16 (local.get $task)) (local.get $handle)) (then (i64.store offset=16 (local.get $task) (i64.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $tasks))))
+
+  ;; Queues a task of $kind for $element and returns its token. A toggle
+  ;; task replaces the element's pending one and keeps its old state
+  ;; (D13).
+  (func $topLayerTaskQueue (param $kind i32) (param $element i64) (param $source i64) (param $old i32) (param $new i32) (result i32)
+    (local $record i32) (local $index i32) (local $task i32) (local $grown i32) (local $capacity i32)
+    (if (i32.eq (local.get $kind) (global.get $TOP_LAYER_TASK_TOGGLE)) (then
+      (local.set $record (call $topLayerElement (local.get $element) (i32.const 1)))
+      (if (i32.load offset=60 (local.get $record)) (then
+        (local.set $old (i32.load offset=60 (local.get $record)))
+        (local.set $task (call $topLayerTaskFind (i64.load offset=64 (local.get $record))))
+        (if (local.get $task) (then (i32.store offset=36 (local.get $task) (i32.const 1))))))))
+    (if (i32.ge_u (global.get $topLayerTaskCount) (global.get $topLayerTaskCapacity)) (then
+      (local.set $capacity (i32.add (i32.shl (global.get $topLayerTaskCount) (i32.const 1)) (i32.const 8)))
+      (local.set $grown (call $allocate (i32.mul (local.get $capacity) (global.get $TOP_LAYER_TASK_SIZE))))
+      (memory.copy (local.get $grown) (global.get $topLayerTasks) (i32.mul (global.get $topLayerTaskCount) (global.get $TOP_LAYER_TASK_SIZE)))
+      (call $free (global.get $topLayerTasks))
+      (global.set $topLayerTasks (local.get $grown))
+      (global.set $topLayerTaskCapacity (local.get $capacity))))
+    (global.set $topLayerTaskSerial (i32.add (global.get $topLayerTaskSerial) (i32.const 1)))
+    (local.set $task (i32.add (global.get $topLayerTasks) (i32.mul (global.get $topLayerTaskCount) (global.get $TOP_LAYER_TASK_SIZE))))
+    (memory.fill (local.get $task) (i32.const 0) (global.get $TOP_LAYER_TASK_SIZE))
+    (i64.store (local.get $task) (i64.extend_i32_u (global.get $topLayerTaskSerial)))
+    (i64.store offset=8 (local.get $task) (local.get $element))
+    (i64.store offset=16 (local.get $task) (local.get $source))
+    (call $selectionRetainNode (local.get $element) (i32.const 1))
+    (call $selectionRetainNode (local.get $source) (i32.const 1))
+    (i32.store offset=24 (local.get $task) (local.get $kind))
+    (i32.store offset=28 (local.get $task) (local.get $old))
+    (i32.store offset=32 (local.get $task) (local.get $new))
+    (global.set $topLayerTaskCount (i32.add (global.get $topLayerTaskCount) (i32.const 1)))
+    (if (i32.eq (local.get $kind) (global.get $TOP_LAYER_TASK_TOGGLE)) (then
+      (i32.store offset=60 (local.get $record) (local.get $old))
+      (i64.store offset=64 (local.get $record) (i64.extend_i32_u (global.get $topLayerTaskSerial)))))
+    (global.get $topLayerTaskSerial))
+  (func $topLayerTaskFind (param $token i64) (result i32)
+    (local $index i32) (local $task i32)
+    (block $done (loop $tasks
+      (br_if $done (i32.ge_u (local.get $index) (global.get $topLayerTaskCount)))
+      (local.set $task (i32.add (global.get $topLayerTasks) (i32.mul (local.get $index) (global.get $TOP_LAYER_TASK_SIZE))))
+      (if (i64.eq (i64.load (local.get $task)) (local.get $token)) (then (return (local.get $task))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $tasks)))
+    (i32.const 0))
+  ;; The host runs the task of $token: 0 when a later toggle replaced it or
+  ;; its element is gone, else its kind with TOP_LAYER_CLAIM in standard
+  ;; output. The task leaves the queue and a toggle clears its tracker.
+  (func (export "top_layer_task_claim") (param $token i64) (result i32)
+    (local $task i32) (local $kind i32) (local $out i32) (local $record i32) (local $element i64) (local $at i32)
+    (call $beginOperation)
+    (local.set $task (call $topLayerTaskFind (local.get $token)))
+    (if (i32.eqz (local.get $task)) (then (call $continuationError) (return (i32.const 0))))
+    (local.set $element (i64.load offset=8 (local.get $task)))
+    (local.set $kind (select (i32.const 0) (i32.load offset=24 (local.get $task))
+      (i32.or (i32.load offset=36 (local.get $task)) (i32.eqz (call $inputFocusLive (local.get $element))))))
+    (local.set $out (call $allocateTransient (global.get $TOP_LAYER_CLAIM_SIZE)))
+    (i64.store (local.get $out) (local.get $element))
+    (i64.store offset=8 (local.get $out)
+      (select (i64.load offset=16 (local.get $task)) (i64.const 0) (call $inputFocusLive (i64.load offset=16 (local.get $task)))))
+    (i32.store offset=16 (local.get $out) (i32.load offset=28 (local.get $task)))
+    (i32.store offset=20 (local.get $out) (i32.load offset=32 (local.get $task)))
+    (if (i32.eq (local.get $kind) (global.get $TOP_LAYER_TASK_TOGGLE)) (then
+      (local.set $record (call $topLayerElement (local.get $element) (i32.const 0)))
+      (if (local.get $record) (then
+        (if (i64.eq (i64.load offset=64 (local.get $record)) (local.get $token)) (then
+          (i32.store offset=60 (local.get $record) (i32.const 0))
+          (i64.store offset=64 (local.get $record) (i64.const 0))))))))
+    ;; The wrappers the host resolves keep the nodes; the task lets go.
+    (call $selectionRetainNode (i64.load offset=8 (local.get $task)) (i32.const -1))
+    (call $selectionRetainNode (i64.load offset=16 (local.get $task)) (i32.const -1))
+    (global.set $topLayerTaskCount (i32.sub (global.get $topLayerTaskCount) (i32.const 1)))
+    (local.set $at (i32.sub (local.get $task) (global.get $topLayerTasks)))
+    (memory.copy (local.get $task) (i32.add (local.get $task) (global.get $TOP_LAYER_TASK_SIZE))
+      (i32.sub (i32.mul (global.get $topLayerTaskCount) (global.get $TOP_LAYER_TASK_SIZE)) (local.get $at)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (global.get $TOP_LAYER_CLAIM_SIZE))
+    (local.get $kind))
+
+  ;; The focus delegate of $root (HTML, "focus delegate"): its autofocus
+  ;; delegate, else, with $passes 2, its first descendant in tree order
+  ;; that is sequentially focusable or a shadow host that delegates focus;
+  ;; else 0. $passes 1 answers the autofocus delegate only.
+  (func $topLayerFocusDelegate (param $root i32) (param $passes i32) (result i32)
+    (local $index i32) (local $node i32) (local $pass i32) (local $shadow i32)
+    (block $passes (loop $each
+      (br_if $passes (i32.ge_u (local.get $pass) (local.get $passes)))
+      (local.set $index (call $selectionNextNode (local.get $root) (local.get $root)))
+      (block $done (loop $descendants
+        (br_if $done (i32.eqz (local.get $index)))
+        (local.set $node (call $selectionNode (local.get $index)))
+        (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then
+          (if (i32.or (local.get $pass) (i32.ne (call $findAttribute (local.get $node) (i32.const 0x036c3428) (i32.const 9)) (i32.const 0))) (then
+            (local.set $shadow (i32.load offset=36 (local.get $node)))
+            (if (if (result i32) (local.get $shadow)
+                  (then (i32.ne (i32.and (i32.load offset=4 (call $selectionNode (local.get $shadow))) (i32.const 2)) (i32.const 0)))
+                  (else (i32.const 0)))
+              (then (return (local.get $index))))
+            (if (call $inputFocusableArea (local.get $index)) (then
+              (if (i32.or (i32.eqz (local.get $pass)) (f64.ge (call $inputControlTabIndex (local.get $index)) (f64.const 0)))
+                (then (return (local.get $index))))))))))
+        (local.set $index (call $selectionNextNode (local.get $index) (local.get $root))) (br $descendants)))
+      (local.set $pass (i32.add (local.get $pass) (i32.const 1))) (br $each)))
+    (i32.const 0))
+  ;; D10: the control the dialog focusing steps focus.
+  (func $topLayerDialogFocusControl (param $index i32) (result i32)
+    (local $control i32)
+    (if (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036c3428) (i32.const 9))
+      (then (return (local.get $index))))
+    (local.set $control (call $topLayerFocusDelegate (local.get $index) (i32.const 2)))
+    (select (local.get $control) (local.get $index) (local.get $control)))
+
+  ;; The top layer operations of an input activation (input-activation.watpart):
+  ;; show(), showModal(), close(), requestClose(), a close request (the
+  ;; Escape key) whose target is the document, showPopover(),
+  ;; hidePopover(), togglePopover() without force, with force true and
+  ;; with force false, the hide of a showing popover whose attribute
+  ;; changed state (P12), and popover light dismiss: hide popovers until
+  ;; the target, or all of them when the target is the document (P10).
+  (global $INPUT_ACTIVATION_DIALOG_SHOW i32 (i32.const 7))
+  (global $INPUT_ACTIVATION_DIALOG_SHOW_MODAL i32 (i32.const 8))
+  (global $INPUT_ACTIVATION_DIALOG_CLOSE i32 (i32.const 9))
+  (global $INPUT_ACTIVATION_DIALOG_REQUEST_CLOSE i32 (i32.const 10))
+  (global $INPUT_ACTIVATION_CLOSE_REQUEST i32 (i32.const 11))
+  (global $INPUT_ACTIVATION_SHOW_POPOVER i32 (i32.const 12))
+  (global $INPUT_ACTIVATION_HIDE_POPOVER i32 (i32.const 13))
+  (global $INPUT_ACTIVATION_TOGGLE_POPOVER i32 (i32.const 14))
+  (global $INPUT_ACTIVATION_TOGGLE_POPOVER_SHOW i32 (i32.const 15))
+  (global $INPUT_ACTIVATION_TOGGLE_POPOVER_HIDE i32 (i32.const 16))
+  (global $INPUT_ACTIVATION_POPOVER_ATTRIBUTE i32 (i32.const 17))
+  (global $INPUT_ACTIVATION_HIDE_POPOVERS_UNTIL i32 (i32.const 18))
+  (global $INPUT_ACTIVATION_TOP_LAYER_LAST i32 (i32.const 18))
+  ;; Activation entry fields of these operations (after the 168 bytes of
+  ;; input-activation.watpart): source@168 (retained), result string
+  ;; @176/@180 (owned) and present@184, subject@192 (retained: the dialog
+  ;; the close steps act on), stage after the close steps@200, last event
+  ;; canceled@204, watcher group snapshot @208/count@212/cursor@216 (16-byte
+  ;; entries: element, watcher kind), processed a close watcher@220, popover
+  ;; frames @224/count@228/capacity@232 (POPOVER_FRAME entries), stage after
+  ;; the popover frames@236, popover target activation done@240.
+  ;; Activation actions: 19 beforetoggle (detail: $toggleDetail; related:
+  ;; the source), 20 cancel (detail: cancelable), 21 add the open
+  ;; attribute, 22 remove it, 23 the top layer state of the target changed,
+  ;; 24 queue task (detail: its token).
+  ;;
+  ;; A beforetoggle detail: the old state, the new state shifted by
+  ;; TOGGLE_DETAIL_NEW_SHIFT, and TOGGLE_DETAIL_CANCELABLE; each state is
+  ;; TOGGLE_STATE_CLOSED or TOGGLE_STATE_OPEN within TOGGLE_DETAIL_STATE_MASK.
+  (global $TOGGLE_STATE_CLOSED i32 (i32.const 1))
+  (global $TOGGLE_STATE_OPEN i32 (i32.const 2))
+  (global $TOGGLE_DETAIL_STATE_MASK i32 (i32.const 3))
+  (global $TOGGLE_DETAIL_NEW_SHIFT i32 (i32.const 2))
+  (global $TOGGLE_DETAIL_CANCELABLE i32 (i32.const 16))
+  ;; The detail of a beforetoggle that opens (cancelable) or closes.
+  (func $toggleDetail (param $opening i32) (result i32)
+    (if (result i32) (local.get $opening)
+      (then (i32.or (i32.or (global.get $TOGGLE_STATE_CLOSED)
+        (i32.shl (global.get $TOGGLE_STATE_OPEN) (global.get $TOGGLE_DETAIL_NEW_SHIFT)))
+        (global.get $TOGGLE_DETAIL_CANCELABLE)))
+      (else (i32.or (global.get $TOGGLE_STATE_OPEN)
+        (i32.shl (global.get $TOGGLE_STATE_CLOSED) (global.get $TOGGLE_DETAIL_NEW_SHIFT))))))
+  (func $topLayerBeginExport (export "input_run_top_layer_begin")
+    (param $target i64) (param $operation i32) (param $source i64)
+    (param $pointer i32) (param $length i32) (param $present i32) (result i64)
+    (local $result i64)
+    (global.set $operationNested (i32.const 0)) (call $inputBeginOperation) (global.set $operationNested (i32.const 1))
+    (local.set $result (call $topLayerRunBegin (local.get $target) (local.get $operation) (local.get $source)
+      (local.get $pointer) (local.get $length) (local.get $present)))
+    (global.set $operationNested (i32.const 0)) (local.get $result))
+  (func $topLayerRunBegin (param $target i64) (param $operation i32) (param $source i64)
+    (param $pointer i32) (param $length i32) (param $present i32) (result i64)
+    (local $run i64) (local $entry i32)
+    (if (i32.or (i32.lt_u (local.get $operation) (global.get $INPUT_ACTIVATION_DIALOG_SHOW))
+        (i32.gt_u (local.get $operation) (global.get $INPUT_ACTIVATION_TOP_LAYER_LAST)))
+      (then (call $setError (i32.const 9) (i32.const 0x036c3580) (i32.const 38) (local.get $operation) (global.get $INPUT_ACTIVATION_TOP_LAYER_LAST)) (return (i64.const 0))))
+    (if (i64.ne (local.get $source) (i64.const 0))
+      (then (if (i32.eqz (call $requireNode (local.get $source))) (then (return (i64.const 0))))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (call $continuationError) (return (i64.const 0))))
+    (local.set $run (call $inputRunActivationBegin (local.get $target) (local.get $operation)))
+    (if (i64.eqz (local.get $run)) (then (return (i64.const 0))))
+    (local.set $entry (call $continuationRequire (call $inputRunTop (call $inputRunRequire (local.get $run))) (i32.const 53)))
+    (call $inputActivationStore (local.get $entry) (i32.const 168) (local.get $source))
+    (call $topLayerStringSet (i32.add (local.get $entry) (i32.const 176)) (local.get $pointer) (local.get $length))
+    (i32.store offset=184 (local.get $entry) (local.get $present))
+    (local.get $run))
+  ;; Releases the fields above when the activation is released.
+  (func $topLayerActivationRelease (param $entry i32)
+    (call $selectionRetainNode (i64.load offset=168 (local.get $entry)) (i32.const -1))
+    (call $selectionRetainNode (i64.load offset=192 (local.get $entry)) (i32.const -1))
+    (call $free (i32.load offset=176 (local.get $entry)))
+    (call $free (i32.load offset=208 (local.get $entry)))
+    (block $done (loop $frames
+      (br_if $done (i32.eqz (i32.load offset=228 (local.get $entry))))
+      (call $popoverFramePop (local.get $entry))
+      (br $frames)))
+    (call $free (i32.load offset=224 (local.get $entry))))
+  ;; Whether operation $operation is a top layer operation.
+  (func $topLayerOperation (param $operation i32) (result i32)
+    (i32.and (i32.ge_u (local.get $operation) (global.get $INPUT_ACTIVATION_DIALOG_SHOW))
+      (i32.le_u (local.get $operation) (global.get $INPUT_ACTIVATION_TOP_LAYER_LAST))))
+  (func $topLayerInvalidState (param $pointer i32) (param $length i32)
+    (call $setError (i32.const 24) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0)))
+  ;; Emits activation action $kind with $detail; the stage moves to $next.
+  (func $topLayerAction (param $entry i32) (param $next i32) (param $kind i32) (param $target i64) (param $related i64) (param $detail i32) (result i32)
+    (i32.store offset=72 (local.get $entry) (local.get $next))
+    (i32.store offset=204 (local.get $entry) (i32.const 0))
+    (call $inputActivationActionDetail (local.get $entry) (local.get $kind) (local.get $target) (local.get $related) (local.get $detail)))
+  (func $topLayerDone (param $entry i32) (result i32)
+    (i32.store offset=72 (local.get $entry) (i32.const 9))
+    (i32.const 0))
+  ;; Starts the close steps (D4) on dialog $subject with the entry's result
+  ;; string; they continue at $after.
+  (func $topLayerCloseStart (param $entry i32) (param $subject i64) (param $after i32) (result i32)
+    (call $inputActivationStore (local.get $entry) (i32.const 192) (local.get $subject))
+    (i32.store offset=200 (local.get $entry) (local.get $after))
+    (if (i32.eqz (call $topLayerHasOpen (i32.wrap_i64 (local.get $subject)))) (then
+      (i32.store offset=72 (local.get $entry) (local.get $after)) (return (i32.const -1))))
+    (call $topLayerAction (local.get $entry) (i32.const 51) (i32.const 19) (local.get $subject) (i64.load offset=168 (local.get $entry))
+      (call $toggleDetail (i32.const 0))))
+  ;; Request to close the close watcher of $kind of $subject (C5, D6), with
+  ;; $requireHistory; stage 61 continues after the cancel event, $after
+  ;; follows the request. Returns -1 when no event fires. A popover's
+  ;; cancel action returns true without an event: its close action hides
+  ;; the popover (P5).
+  (func $topLayerRequestClose (param $entry i32) (param $subject i64) (param $kind i32) (param $requireHistory i32) (param $after i32) (result i32)
+    (local $record i32) (local $watcher i32) (local $canPrevent i32) (local $index i32)
+    (call $inputActivationStore (local.get $entry) (i32.const 192) (local.get $subject))
+    (i32.store offset=200 (local.get $entry) (local.get $after))
+    (i32.store offset=72 (local.get $entry) (local.get $after))
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $subject))) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+    (local.set $index (call $topLayerWatcherIndex (local.get $record) (local.get $subject) (local.get $kind)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $topLayerWatcherEnabled (local.get $subject) (local.get $kind))) (then (return (i32.const -1))))
+    (local.set $watcher (call $topLayerWatcherAt (local.get $record) (local.get $index)))
+    (if (i32.load offset=12 (local.get $watcher)) (then (return (i32.const -1))))
+    (if (i32.eq (local.get $kind) (global.get $TOP_LAYER_WATCHER_POPOVER)) (then
+      (call $topLayerWatcherDestroy (local.get $record) (local.get $subject) (local.get $kind))
+      (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_HIDE) (local.get $subject) (i64.const 0)
+        (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_FOCUS_PREVIOUS)) (i64.const 0)))
+      (return (call $popoverFramesStart (local.get $entry) (local.get $after)))))
+    (local.set $canPrevent (i32.or (i32.eqz (local.get $requireHistory))
+      (i32.and (i32.lt_u (call $topLayerGroupCount (local.get $record)) (i32.load offset=64 (local.get $record)))
+        (i32.ne (i32.load offset=72 (local.get $record)) (i32.const 0)))))
+    (i32.store offset=12 (local.get $watcher) (i32.const 1))
+    (i32.store offset=188 (local.get $entry) (local.get $canPrevent))
+    (call $topLayerAction (local.get $entry) (i32.const 61) (i32.const 20) (local.get $subject) (i64.const 0) (local.get $canPrevent)))
+
+  ;; Stage 0 of a top layer operation: its first steps.
+  (func $topLayerActivationStart (param $entry i32) (result i32)
+    (local $operation i32) (local $target i64) (local $index i32) (local $open i32) (local $modal i32) (local $code i32)
+    (local $record i32) (local $count i32) (local $group i32) (local $snapshot i32) (local $at i32) (local $watcher i32)
+    (local $flags i32) (local $document i64)
+    (local.set $operation (i32.load offset=100 (local.get $entry)))
+    (local.set $target (i64.load offset=40 (local.get $entry)))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (if (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_CLOSE_REQUEST)) (then
+      ;; C2: the last group of the document's close watchers, last first.
+      (local.set $record (call $topLayerDocument (local.get $target) (i32.const 0)))
+      (if (i32.eqz (local.get $record)) (then (return (call $topLayerDone (local.get $entry)))))
+      (local.set $count (i32.load offset=56 (local.get $record)))
+      (if (i32.eqz (local.get $count)) (then (return (call $topLayerDone (local.get $entry)))))
+      (local.set $group (i32.load offset=8 (call $topLayerWatcherAt (local.get $record) (i32.sub (local.get $count) (i32.const 1)))))
+      (local.set $snapshot (call $allocate (i32.shl (local.get $count) (i32.const 4))))
+      (i32.store offset=208 (local.get $entry) (local.get $snapshot))
+      (local.set $at (local.get $count))
+      (block $done (loop $watchers
+        (br_if $done (i32.eqz (local.get $at)))
+        (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+        (local.set $watcher (call $topLayerWatcherAt (local.get $record) (local.get $at)))
+        (br_if $done (i32.ne (i32.load offset=8 (local.get $watcher)) (local.get $group)))
+        (local.set $snapshot (i32.add (i32.load offset=208 (local.get $entry)) (i32.shl (i32.load offset=212 (local.get $entry)) (i32.const 4))))
+        (i64.store (local.get $snapshot) (i64.load (local.get $watcher)))
+        (i32.store offset=8 (local.get $snapshot) (i32.load offset=16 (local.get $watcher)))
+        (i32.store offset=212 (local.get $entry) (i32.add (i32.load offset=212 (local.get $entry)) (i32.const 1)))
+        (br $watchers)))
+      (i32.store offset=72 (local.get $entry) (i32.const 70))
+      (return (i32.const -1))))
+    ;; The popover operations (P8, P10, P12) run as popover frames.
+    (if (i32.ge_u (local.get $operation) (global.get $INPUT_ACTIVATION_SHOW_POPOVER)) (then
+      (local.set $flags (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_FOCUS_PREVIOUS)))
+      (if (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_HIDE_POPOVERS_UNTIL)) (then
+        (local.set $document (local.get $target))
+        (if (i32.ne (i32.load (call $selectionNode (local.get $index))) (i32.const 9)) (then
+          (local.set $document (call $topLayerNodeDocument (local.get $index)))))
+        (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_UNTIL)
+          (select (i64.const 0) (local.get $target) (i64.eq (local.get $document) (local.get $target))) (i64.const 0)
+          (global.get $POPOVER_FIRE_EVENTS) (local.get $document)))
+        (return (call $popoverFramesStart (local.get $entry) (i32.const 9)))))
+      (if (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_POPOVER_ATTRIBUTE)) (then
+        (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_HIDE) (local.get $target) (i64.const 0)
+          (i32.or (local.get $flags) (global.get $POPOVER_ATTRIBUTE_HIDE)) (i64.const 0)))
+        (return (call $popoverFramesStart (local.get $entry) (i32.const 9)))))
+      (local.set $flags (i32.or (local.get $flags) (global.get $POPOVER_THROW)))
+      ;; togglePopover() (P8): a showing popover hides unless force is
+      ;; true; a hidden one shows unless force is false, which only checks
+      ;; the popover's validity.
+      (if (i32.ge_u (local.get $operation) (global.get $INPUT_ACTIVATION_TOGGLE_POPOVER)) (then
+        (local.set $operation (if (result i32) (call $popoverShowing (local.get $target))
+          (then (select (global.get $INPUT_ACTIVATION_SHOW_POPOVER) (global.get $INPUT_ACTIVATION_HIDE_POPOVER)
+            (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_TOGGLE_POPOVER_SHOW))))
+          (else (if (result i32) (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_TOGGLE_POPOVER_HIDE))
+            (then (i32.const 0))
+            (else (global.get $INPUT_ACTIVATION_SHOW_POPOVER))))))
+        (if (i32.eqz (local.get $operation)) (then
+          (local.set $code (call $popoverValidity (local.get $index) (i32.const 0) (i64.const 0)))
+          (if (i32.ge_u (local.get $code) (i32.const 2)) (then (call $popoverThrow (local.get $code)) (return (i32.const 0))))
+          (return (call $topLayerDone (local.get $entry)))))))
+      (if (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_SHOW_POPOVER))
+        (then (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_SHOW) (local.get $target)
+          (i64.load offset=168 (local.get $entry)) (global.get $POPOVER_THROW) (i64.const 0))))
+        (else (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_HIDE) (local.get $target) (i64.const 0)
+          (local.get $flags) (i64.const 0)))))
+      (return (call $popoverFramesStart (local.get $entry) (i32.const 9)))))
+    (local.set $open (call $topLayerHasOpen (local.get $index)))
+    (local.set $modal (call $topLayerIsModal (local.get $target)))
+    (if (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_DIALOG_SHOW)) (then
+      (if (i32.and (local.get $open) (i32.eqz (local.get $modal))) (then (return (call $topLayerDone (local.get $entry)))))
+      (if (local.get $open) (then (call $topLayerInvalidState (i32.const 0x036c34c0) (i32.const 99)) (return (i32.const 0))))
+      (return (call $topLayerAction (local.get $entry) (i32.const 40) (i32.const 19) (local.get $target) (i64.const 0)
+        (call $toggleDetail (i32.const 1))))))
+    (if (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_DIALOG_SHOW_MODAL)) (then
+      (if (i32.and (local.get $open) (local.get $modal)) (then (return (call $topLayerDone (local.get $entry)))))
+      (if (local.get $open) (then (call $topLayerInvalidState (i32.const 0x036c3440) (i32.const 99)) (return (i32.const 0))))
+      (if (i32.eqz (call $topLayerConnected (local.get $index))) (then (call $topLayerInvalidState (i32.const 0x036c3540) (i32.const 33)) (return (i32.const 0))))
+      (if (call $popoverShowing (local.get $target)) (then (call $topLayerInvalidState (i32.const 0x036c3780) (i32.const 90)) (return (i32.const 0))))
+      (return (call $topLayerAction (local.get $entry) (i32.const 43) (i32.const 19) (local.get $target) (i64.load offset=168 (local.get $entry))
+        (call $toggleDetail (i32.const 1))))))
+    (if (i32.eq (local.get $operation) (global.get $INPUT_ACTIVATION_DIALOG_CLOSE)) (then
+      (return (call $topLayerCloseStart (local.get $entry) (local.get $target) (i32.const 9)))))
+    ;; requestClose() (D6).
+    (if (i32.eqz (local.get $open)) (then (return (call $topLayerDone (local.get $entry)))))
+    (if (i32.eqz (call $topLayerConnected (local.get $index))) (then (return (call $topLayerDone (local.get $entry)))))
+    (local.set $record (call $topLayerElement (local.get $target) (i32.const 1)))
+    (i32.store offset=56 (local.get $record) (i32.const 1))
+    (call $topLayerStringSet (i32.add (local.get $record) (i32.const 36)) (i32.load offset=176 (local.get $entry)) (i32.load offset=180 (local.get $entry)))
+    (i32.store offset=44 (local.get $record) (i32.load offset=184 (local.get $entry)))
+    (call $topLayerRetainSet (i32.add (local.get $record) (i32.const 48)) (i64.load offset=168 (local.get $entry)))
+    (local.set $code (call $topLayerRequestClose (local.get $entry) (local.get $target) (global.get $TOP_LAYER_WATCHER_DIALOG) (i32.const 0) (i32.const 62)))
+    (if (i32.ge_s (local.get $code) (i32.const 0)) (then (return (local.get $code))))
+    (i32.const -1))
+
+  ;; The stages of a top layer operation after its start; returns the
+  ;; next activation action, 0 at the end, or -1 to advance.
+  (func $topLayerActivationNext (param $entry i32) (result i32)
+    (local $stage i32) (local $target i64) (local $subject i64) (local $index i32) (local $record i32) (local $document i64)
+    (local $control i32) (local $wasModal i32) (local $focused i64) (local $previous i64) (local $code i32) (local $element i32)
+    (local $watcher i32) (local $owner i32) (local $cursor i32)
+    (local.set $stage (i32.load offset=72 (local.get $entry)))
+    (local.set $target (i64.load offset=40 (local.get $entry)))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (local.set $subject (i64.load offset=192 (local.get $entry)))
+    ;; show() after beforetoggle (D2).
+    (if (i32.eq (local.get $stage) (i32.const 40)) (then
+      (if (i32.or (i32.load offset=204 (local.get $entry)) (call $topLayerHasOpen (local.get $index)))
+        (then (return (call $topLayerDone (local.get $entry)))))
+      (return (call $topLayerAction (local.get $entry) (i32.const 41) (i32.const 24) (local.get $target) (i64.const 0)
+        (call $topLayerTaskQueue (global.get $TOP_LAYER_TASK_TOGGLE) (local.get $target) (i64.const 0)
+          (global.get $TOGGLE_STATE_CLOSED) (global.get $TOGGLE_STATE_OPEN))))))
+    (if (i32.eq (local.get $stage) (i32.const 41)) (then
+      (return (call $topLayerAction (local.get $entry) (i32.const 42) (i32.const 21) (local.get $target) (i64.const 0) (i32.const 0)))))
+    ;; show() and showModal() hide the popovers above the dialog's topmost
+    ;; popover ancestor, or all of them, before the dialog focusing steps
+    ;; (D2, D3, P9).
+    (if (i32.eq (local.get $stage) (i32.const 42)) (then
+      (call $topLayerStorePreviouslyFocused (local.get $target))
+      (return (call $popoverDialogHide (local.get $entry) (local.get $index) (i32.const 48)))))
+    (if (i32.eq (local.get $stage) (i32.const 48)) (then
+      (return (call $topLayerAction (local.get $entry) (i32.const 46) (i32.const 11)
+        (call $handleForIndex (call $topLayerDialogFocusControl (local.get $index))) (i64.const 0) (i32.const 0)))))
+    ;; showModal() after beforetoggle (D3).
+    (if (i32.eq (local.get $stage) (i32.const 43)) (then
+      (if (i32.or (i32.or (i32.load offset=204 (local.get $entry)) (call $topLayerHasOpen (local.get $index)))
+          (i32.or (i32.eqz (call $topLayerConnected (local.get $index))) (call $popoverShowing (local.get $target))))
+        (then (return (call $topLayerDone (local.get $entry)))))
+      (return (call $topLayerAction (local.get $entry) (i32.const 44) (i32.const 24) (local.get $target) (i64.const 0)
+        (call $topLayerTaskQueue (global.get $TOP_LAYER_TASK_TOGGLE) (local.get $target) (i64.load offset=168 (local.get $entry))
+          (global.get $TOGGLE_STATE_CLOSED) (global.get $TOGGLE_STATE_OPEN))))))
+    (if (i32.eq (local.get $stage) (i32.const 44)) (then
+      (return (call $topLayerAction (local.get $entry) (i32.const 45) (i32.const 21) (local.get $target) (i64.const 0) (i32.const 0)))))
+    (if (i32.eq (local.get $stage) (i32.const 45)) (then
+      (call $topLayerModalSet (local.get $target) (i32.const 1))
+      (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 1)))
+      (if (i32.eqz (call $topLayerIn (local.get $record) (local.get $target)))
+        (then (call $topLayerAdd (local.get $record) (local.get $target))))
+      (call $topLayerStorePreviouslyFocused (local.get $target))
+      (return (call $topLayerAction (local.get $entry) (i32.const 49) (i32.const 23) (local.get $target) (i64.const 0) (i32.const 0)))))
+    (if (i32.eq (local.get $stage) (i32.const 49)) (then
+      (return (call $popoverDialogHide (local.get $entry) (local.get $index) (i32.const 47)))))
+    (if (i32.eq (local.get $stage) (i32.const 47)) (then
+      (return (call $topLayerAction (local.get $entry) (i32.const 46) (i32.const 11)
+        (call $handleForIndex (call $topLayerDialogFocusControl (local.get $index))) (i64.const 0) (i32.const 0)))))
+    ;; The popover frames.
+    (if (i32.eq (local.get $stage) (i32.const 80)) (then (return (call $popoverFramesNext (local.get $entry)))))
+    (if (i32.eq (local.get $stage) (i32.const 46)) (then (return (call $topLayerDone (local.get $entry)))))
+    ;; The close steps (D4) on the subject.
+    (if (i32.eq (local.get $stage) (i32.const 51)) (then
+      (if (i32.eqz (call $topLayerHasOpen (i32.wrap_i64 (local.get $subject)))) (then
+        (i32.store offset=72 (local.get $entry) (i32.load offset=200 (local.get $entry))) (return (i32.const -1))))
+      (return (call $topLayerAction (local.get $entry) (i32.const 52) (i32.const 24) (local.get $subject) (i64.const 0)
+        (call $topLayerTaskQueue (global.get $TOP_LAYER_TASK_TOGGLE) (local.get $subject) (i64.load offset=168 (local.get $entry))
+          (global.get $TOGGLE_STATE_OPEN) (global.get $TOGGLE_STATE_CLOSED))))))
+    (if (i32.eq (local.get $stage) (i32.const 52)) (then
+      (return (call $topLayerAction (local.get $entry) (i32.const 53) (i32.const 22) (local.get $subject) (i64.const 0) (i32.const 0)))))
+    (if (i32.eq (local.get $stage) (i32.const 53)) (then
+      (local.set $wasModal (call $topLayerIsModal (local.get $subject)))
+      (i32.store offset=188 (local.get $entry) (local.get $wasModal))
+      (if (local.get $wasModal) (then
+        (call $topLayerRequestRemoval
+          (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $subject))) (i32.const 1)) (local.get $subject))
+        (call $topLayerModalSet (local.get $subject) (i32.const 0))
+        (return (call $topLayerAction (local.get $entry) (i32.const 54) (i32.const 23) (local.get $subject) (i64.const 0) (i32.const 0)))))
+      (i32.store offset=72 (local.get $entry) (i32.const 54)) (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 54)) (then
+      (local.set $record (call $topLayerElement (local.get $subject) (i32.const 1)))
+      (if (i32.load offset=184 (local.get $entry))
+        (then (call $topLayerStringSet (i32.add (local.get $record) (i32.const 28)) (i32.load offset=176 (local.get $entry)) (i32.load offset=180 (local.get $entry)))))
+      (call $topLayerStringSet (i32.add (local.get $record) (i32.const 36)) (i32.const 0) (i32.const 0))
+      (i32.store offset=44 (local.get $record) (i32.const 0))
+      (call $topLayerRetainSet (i32.add (local.get $record) (i32.const 48)) (i64.const 0))
+      (i32.store offset=72 (local.get $entry) (i32.const 55))
+      (local.set $previous (i64.load offset=16 (local.get $record)))
+      (if (i64.ne (local.get $previous) (i64.const 0)) (then
+        ;; D5: the previously focused element takes the focus back when the
+        ;; focus is inside the dialog or the dialog was modal.
+        (call $selectionRetainNode (local.get $previous) (i32.const 1))
+        (call $topLayerRetainSet (i32.add (local.get $record) (i32.const 16)) (i64.const 0))
+        (local.set $document (call $inputActivationDocument (i32.wrap_i64 (local.get $subject))))
+        (local.set $focused (select (call $inputFocusGet (local.get $document) (i32.const 1)) (i64.const 0) (i64.ne (local.get $document) (i64.const 0))))
+        (local.set $code (i32.or (i32.load offset=188 (local.get $entry))
+          (i32.and (i64.ne (local.get $focused) (i64.const 0))
+            (call $inputFocusContains (i32.wrap_i64 (local.get $subject)) (i32.wrap_i64 (local.get $focused))))))
+        (if (i32.and (local.get $code) (i32.ne (call $inputFocusLive (local.get $previous)) (i32.const 0))) (then
+          (local.set $code (call $topLayerAction (local.get $entry) (i32.const 55) (i32.const 11) (local.get $previous) (i64.const 0) (i32.const 0)))
+          (call $selectionRetainNode (local.get $previous) (i32.const -1))
+          (return (local.get $code))))
+        (call $selectionRetainNode (local.get $previous) (i32.const -1))))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 55)) (then
+      (return (call $topLayerAction (local.get $entry) (i32.const 56) (i32.const 24) (local.get $subject) (i64.const 0)
+        (call $topLayerTaskQueue (global.get $TOP_LAYER_TASK_CLOSE) (local.get $subject) (i64.const 0) (i32.const 0) (i32.const 0))))))
+    (if (i32.eq (local.get $stage) (i32.const 56)) (then
+      (i32.store offset=72 (local.get $entry) (i32.load offset=200 (local.get $entry))) (return (i32.const -1))))
+    ;; After the cancel event of a request to close (C5).
+    (if (i32.eq (local.get $stage) (i32.const 61)) (then
+      (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $subject))) (i32.const 0)))
+      (local.set $owner (call $topLayerWatcherIndex (local.get $record) (local.get $subject) (global.get $TOP_LAYER_WATCHER_DIALOG)))
+      (if (i32.ge_s (local.get $owner) (i32.const 0))
+        (then (i32.store offset=12 (call $topLayerWatcherAt (local.get $record) (local.get $owner)) (i32.const 0))))
+      (if (i32.and (i32.load offset=204 (local.get $entry)) (i32.load offset=188 (local.get $entry))) (then
+        ;; The request returns false: history-action activation is consumed.
+        (i32.store offset=72 (local.get $record) (i32.const 0))
+        (i32.store offset=220 (local.get $entry) (i32.or (i32.load offset=220 (local.get $entry)) (i32.const 2)))
+        (i32.store offset=72 (local.get $entry) (i32.load offset=200 (local.get $entry))) (return (i32.const -1))))
+      ;; Close the close watcher: it must still be active and enabled.
+      (if (i32.or (i32.lt_s (local.get $owner) (i32.const 0))
+          (i32.eqz (call $topLayerWatcherEnabled (local.get $subject) (global.get $TOP_LAYER_WATCHER_DIALOG)))) (then
+        (i32.store offset=72 (local.get $entry) (i32.load offset=200 (local.get $entry))) (return (i32.const -1))))
+      (call $topLayerWatcherDestroy (local.get $record) (local.get $subject) (global.get $TOP_LAYER_WATCHER_DIALOG))
+      ;; The close action: close the dialog with its request close return
+      ;; value and source.
+      (local.set $element (call $topLayerElement (local.get $subject) (i32.const 1)))
+      (call $topLayerStringSet (i32.add (local.get $entry) (i32.const 176)) (i32.load offset=36 (local.get $element)) (i32.load offset=40 (local.get $element)))
+      (i32.store offset=184 (local.get $entry) (i32.load offset=44 (local.get $element)))
+      (call $inputActivationStore (local.get $entry) (i32.const 168) (i64.load offset=48 (local.get $element)))
+      (return (call $topLayerCloseStart (local.get $entry) (local.get $subject) (i32.load offset=200 (local.get $entry))))))
+    ;; requestClose() ends: the close watcher is not forced on any more.
+    (if (i32.eq (local.get $stage) (i32.const 62)) (then
+      (local.set $record (call $topLayerElement (local.get $target) (i32.const 0)))
+      (if (local.get $record) (then (i32.store offset=56 (local.get $record) (i32.const 0))))
+      (return (call $topLayerDone (local.get $entry)))))
+    ;; Process close watchers (C2, C7): each watcher of the snapshot group,
+    ;; while each request proceeds.
+    (if (i32.eq (local.get $stage) (i32.const 70)) (then
+      (local.set $cursor (i32.load offset=216 (local.get $entry)))
+      (if (i32.or (i32.ge_u (local.get $cursor) (i32.load offset=212 (local.get $entry)))
+          (i32.and (i32.load offset=220 (local.get $entry)) (i32.const 2))) (then
+        (local.set $record (call $topLayerDocument (local.get $target) (i32.const 0)))
+        (if (local.get $record) (then
+          (if (i32.gt_u (i32.load offset=64 (local.get $record)) (i32.const 1))
+            (then (i32.store offset=64 (local.get $record) (i32.sub (i32.load offset=64 (local.get $record)) (i32.const 1)))))))
+        (return (call $topLayerDone (local.get $entry)))))
+      (i32.store offset=216 (local.get $entry) (i32.add (local.get $cursor) (i32.const 1)))
+      (local.set $watcher (i32.add (i32.load offset=208 (local.get $entry)) (i32.shl (local.get $cursor) (i32.const 4))))
+      (local.set $subject (i64.load (local.get $watcher)))
+      (local.set $code (i32.load offset=8 (local.get $watcher)))
+      (if (i32.eqz (call $inputFocusLive (local.get $subject))) (then (return (i32.const -1))))
+      (if (call $topLayerWatcherEnabled (local.get $subject) (local.get $code))
+        (then (i32.store offset=220 (local.get $entry) (i32.or (i32.load offset=220 (local.get $entry)) (i32.const 1)))))
+      (call $inputActivationStore (local.get $entry) (i32.const 168) (i64.const 0))
+      (return (call $topLayerRequestClose (local.get $entry) (local.get $subject) (local.get $code) (i32.const 1) (i32.const 70)))))
+    (call $continuationError)
+    (i32.const 0))
+  ;; Sets the previously focused element of $element to the focused
+  ;; element of its document.
+  (func $topLayerStorePreviouslyFocused (param $element i64)
+    (local $document i64)
+    (local.set $document (call $inputActivationDocument (i32.wrap_i64 (local.get $element))))
+    (call $topLayerRetainSet (i32.add (call $topLayerElement (local.get $element) (i32.const 1)) (i32.const 16))
+      (select (call $inputFocusGet (local.get $document) (i32.const 1)) (i64.const 0) (i64.ne (local.get $document) (i64.const 0)))))
+
+  ;; Dialog light dismiss (HTML, "Dialog light dismiss", D11), after the
+  ;; core dispatched a trusted pointerdown ($up 0) or pointerup ($up 1) at
+  ;; $target for input record $record of batch $batch. A pointerdown
+  ;; stores the nearest clicked dialog; a pointerup on the same one, when
+  ;; it is not the topmost open dialog and that dialog's closed-by state
+  ;; is Any, queues the request to close the topmost dialog (input action
+  ;; 21, aux 1).
+  (func $topLayerLightDismiss (param $batch i32) (param $target i64) (param $record i32) (param $up i32)
+    (local $document i64) (local $doc i32) (local $count i32) (local $ancestor i64) (local $topmost i64) (local $same i32)
+    (if (i32.eqz (global.get $topLayerDocuments)) (then (return)))
+    (if (i32.eqz (call $inputFocusLive (local.get $target))) (then (return)))
+    (local.set $document (call $inputActivationDocument (i32.wrap_i64 (local.get $target))))
+    (if (i64.eqz (local.get $document)) (then (return)))
+    (local.set $doc (call $topLayerDocument (local.get $document) (i32.const 0)))
+    (if (i32.eqz (local.get $doc)) (then (return)))
+    (local.set $count (call $topLayerListCount (local.get $doc) (i32.const 40)))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $ancestor (call $topLayerClickedDialog (local.get $batch) (local.get $target) (local.get $record)))
+    (if (i32.eqz (local.get $up)) (then
+      (i64.store offset=88 (local.get $doc) (local.get $ancestor))
+      (return)))
+    (local.set $same (i64.eq (local.get $ancestor) (i64.load offset=88 (local.get $doc))))
+    (i64.store offset=88 (local.get $doc) (i64.const 0))
+    (if (i32.eqz (local.get $same)) (then (return)))
+    (local.set $topmost (call $topLayerListAt (local.get $doc) (i32.const 40) (i32.sub (local.get $count) (i32.const 1))))
+    (if (i64.eq (local.get $ancestor) (local.get $topmost)) (then (return)))
+    (if (i32.ne (call $topLayerClosedBy (i32.wrap_i64 (local.get $topmost))) (global.get $DIALOG_CLOSED_BY_ANY)) (then (return)))
+    (call $inputQueueAppend (local.get $batch) (i32.const 21) (i32.const 0) (i32.const 0) (i32.const 1) (local.get $topmost) (i64.const 0)
+      (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)))
+  ;; The nearest clicked dialog of a pointer event at $target: none when the
+  ;; target is an open modal dialog and the point is outside its border box
+  ;; (a hit on its ::backdrop), else the nearest flat-tree inclusive
+  ;; ancestor of the target that is an open dialog, or 0.
+  (func $topLayerClickedDialog (param $batch i32) (param $target i64) (param $record i32) (result i64)
+    (local $index i32) (local $snapshot i64) (local $x f64) (local $y f64) (local $left f64) (local $top f64)
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (if (i32.and (i32.and (call $topLayerIsDialog (local.get $index)) (call $topLayerHasOpen (local.get $index)))
+        (call $topLayerIsModal (local.get $target))) (then
+      (local.set $snapshot (i64.load offset=48 (local.get $batch)))
+      (if (i64.ne (local.get $snapshot) (i64.const 0)) (then
+        (local.set $x (f64.load offset=24 (local.get $record)))
+        (local.set $y (f64.load offset=32 (local.get $record)))
+        (local.set $left (call $geometry_value (local.get $snapshot) (local.get $target) (global.get $GEOMETRY_BOUNDS_X)))
+        (local.set $top (call $geometry_value (local.get $snapshot) (local.get $target) (global.get $GEOMETRY_BOUNDS_Y)))
+        (if (i32.or
+            (i32.or (f64.lt (local.get $x) (local.get $left))
+              (f64.gt (local.get $x) (f64.add (local.get $left) (call $geometry_value (local.get $snapshot) (local.get $target) (global.get $GEOMETRY_BOUNDS_WIDTH)))))
+            (i32.or (f64.lt (local.get $y) (local.get $top))
+              (f64.gt (local.get $y) (f64.add (local.get $top) (call $geometry_value (local.get $snapshot) (local.get $target) (global.get $GEOMETRY_BOUNDS_HEIGHT))))))
+          (then (return (i64.const 0))))))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (i32.and (call $topLayerIsDialog (local.get $index)) (call $topLayerHasOpen (local.get $index)))
+        (then (return (call $handleForIndex (local.get $index)))))
+      (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+      (br $ancestors)))
+    (i64.const 0))
+
+  ;; Form submission with method dialog (HTML, "Form submission algorithm",
+  ;; D12) at stage 15 of activation $entry, after the submit event: $form
+  ;; submits with $submitter (0 when it submits itself). Returns -2 when
+  ;; the method is not dialog, so that the form reaches navigation. Else
+  ;; it closes the nearest ancestor dialog of the form with the
+  ;; submitter's result: the next activation action, or -1 to advance.
+  ;; An image button's result is its selected coordinate, "x,y"
+  ;; (input-activation.watpart $inputImageCoordinateText).
+  (func $topLayerFormDialog (param $entry i32) (param $form i64) (param $submitter i64) (result i32)
+    (local $method i32) (local $index i32) (local $attribute i32) (local $type i32)
+    (if (i64.ne (local.get $submitter) (i64.const 0))
+      (then (local.set $method (call $findAttribute (call $selectionNode (i32.wrap_i64 (local.get $submitter))) (i32.const 0x036c3640) (i32.const 10)))))
+    (if (i32.eqz (local.get $method))
+      (then (local.set $method (call $findAttribute (call $selectionNode (i32.wrap_i64 (local.get $form))) (i32.const 0x036c3638) (i32.const 6)))))
+    (if (i32.eqz (local.get $method)) (then (return (i32.const -2))))
+    (if (i32.eqz (call $attributeNameMatches (i32.load offset=36 (local.get $method)) (i32.load offset=40 (local.get $method))
+        (i32.const 0x036c3400) (i32.const 6) (i32.const 1)))
+      (then (return (i32.const -2))))
+    (local.set $index (i32.load offset=16 (call $selectionNode (i32.wrap_i64 (local.get $form)))))
+    (block $found (loop $ancestors
+      (if (i32.eqz (local.get $index)) (then (return (i32.const -1))))
+      (br_if $found (call $topLayerIsDialog (local.get $index)))
+      (local.set $index (i32.load offset=16 (call $selectionNode (local.get $index))))
+      (br $ancestors)))
+    (call $topLayerStringSet (i32.add (local.get $entry) (i32.const 176)) (i32.const 0) (i32.const 0))
+    (i32.store offset=184 (local.get $entry) (i32.const 0))
+    (if (i64.ne (local.get $submitter) (i64.const 0)) (then
+      (local.set $attribute (call $findAttribute (call $selectionNode (i32.wrap_i64 (local.get $submitter))) (i32.const 0x036c3650) (i32.const 5)))
+      (if (call $detailsHtmlElementIs (call $selectionNode (i32.wrap_i64 (local.get $submitter))) (i32.const 0x036c3668) (i32.const 5)) (then
+        (local.set $type (call $findAttribute (call $selectionNode (i32.wrap_i64 (local.get $submitter))) (i32.const 0x036e582b) (i32.const 4)))
+        (if (local.get $type) (then
+          (if (call $attributeNameMatches (i32.load offset=36 (local.get $type)) (i32.load offset=40 (local.get $type))
+              (i32.const 0x036c3660) (i32.const 5) (i32.const 1)) (then
+            (call $topLayerImageResult (i32.add (local.get $entry) (i32.const 176)) (local.get $submitter))
+            (i32.store offset=184 (local.get $entry) (i32.const 1))
+            (local.set $attribute (i32.const 0))))))))
+      (if (local.get $attribute) (then
+        (call $topLayerStringSet (i32.add (local.get $entry) (i32.const 176))
+          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))
+        (i32.store offset=184 (local.get $entry) (i32.const 1))))))
+    (call $inputActivationStore (local.get $entry) (i32.const 168) (i64.const 0))
+    (call $topLayerCloseStart (local.get $entry) (call $handleForIndex (local.get $index)) (i32.load offset=72 (local.get $entry))))
+
+  ;; Sets the string at $slot to image button $submitter's selected
+  ;; coordinate, its x, a comma and its y.
+  (func $topLayerImageResult (param $slot i32) (param $submitter i64)
+    (local $x i32) (local $xLength i32) (local $text i32)
+    (call $inputImageCoordinateText (local.get $submitter) (i32.const 0))
+    (local.set $xLength (global.get $outputLength))
+    (local.set $x (call $allocateTransient (local.get $xLength)))
+    (memory.copy (local.get $x) (global.get $outputPointer) (local.get $xLength))
+    (call $inputImageCoordinateText (local.get $submitter) (i32.const 1))
+    (local.set $text (call $allocateTransient (i32.add (i32.add (local.get $xLength) (i32.const 1)) (global.get $outputLength))))
+    (memory.copy (local.get $text) (local.get $x) (local.get $xLength))
+    (i32.store8 (i32.add (local.get $text) (local.get $xLength)) (i32.const 44))
+    (memory.copy (i32.add (i32.add (local.get $text) (local.get $xLength)) (i32.const 1)) (global.get $outputPointer) (global.get $outputLength))
+    (call $topLayerStringSet (local.get $slot) (local.get $text) (i32.add (i32.add (local.get $xLength) (i32.const 1)) (global.get $outputLength))))
+
+  ;; Popovers (HTML, "The popover attribute", P1 to P13). The popover
+  ;; attribute states, and the opened in popover mode of the element
+  ;; record (@76).
+  (global $POPOVER_NONE i32 (i32.const 0))
+  (global $POPOVER_AUTO i32 (i32.const 1))
+  (global $POPOVER_MANUAL i32 (i32.const 2))
+  (global $POPOVER_HINT i32 (i32.const 3))
+  (global $POPOVER_MODE_AUTO i32 (i32.const 1))
+  (global $POPOVER_MODE_HINT i32 (i32.const 2))
+  (data (i32.const 0x036c3680) "popover")
+  (data (i32.const 0x036c3688) "popovertarget")
+  (data (i32.const 0x036c3698) "popovertargetaction")
+  (data (i32.const 0x036c36b0) "autohintshowhide")
+  (data (i32.const 0x036c36c0) "popover-open")
+  (data (i32.const 0x036c3700) "Not supported on elements that do not have a valid value for the 'popover' attribute.")
+  (data (i32.const 0x036c3780) "The dialog is already open as a Popover, and therefore cannot be opened as a modal dialog.")
+  (data (i32.const 0x036c3800) "Invalid on disconnected popover elements.")
+  (data (i32.const 0x036c3840) "Invalid on popover elements that moved to another document.")
+  (data (i32.const 0x036c3880) "Invalid on dialog elements that are open as a modal dialog.")
+  (data (i32.const 0x036c38c0) "A popover is being shown or hidden.")
+  (data (i32.const 0x036c3900) "The popover attribute changed while the popover was being shown.")
+
+  ;; Whether node $index is an HTML element.
+  (func $popoverHtml (param $index i32) (result i32)
+    (local $node i32)
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node)) (i32.const 0x03600400) (i32.const 28))))
+  ;; P1: the state of the popover attribute of element $index. A missing
+  ;; attribute is No Popover, the empty string Auto, an invalid value
+  ;; Manual; keywords compare ASCII case-insensitively.
+  (func $popoverState (param $index i32) (result i32)
+    (local $attribute i32) (local $pointer i32) (local $length i32)
+    (if (i32.eqz (call $popoverHtml (local.get $index))) (then (return (global.get $POPOVER_NONE))))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036c3680) (i32.const 7)))
+    (if (i32.eqz (local.get $attribute)) (then (return (global.get $POPOVER_NONE))))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $length (i32.load offset=40 (local.get $attribute)))
+    (if (i32.or (i32.eqz (local.get $length))
+        (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036c36b0) (i32.const 4) (i32.const 1)))
+      (then (return (global.get $POPOVER_AUTO))))
+    (if (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036c36b4) (i32.const 4) (i32.const 1))
+      (then (return (global.get $POPOVER_HINT))))
+    (global.get $POPOVER_MANUAL))
+  ;; Whether $element's popover visibility state is showing.
+  (func $popoverShowing (param $element i64) (result i32)
+    (local $record i32)
+    (local.set $record (call $topLayerElement (local.get $element) (i32.const 0)))
+    (if (result i32) (local.get $record) (then (i32.load offset=72 (local.get $record))) (else (i32.const 0))))
+  ;; $element's opened in popover mode (POPOVER_MODE_*, 0 for null).
+  (func $popoverMode (param $element i64) (result i32)
+    (local $record i32)
+    (local.set $record (call $topLayerElement (local.get $element) (i32.const 0)))
+    (if (result i32) (local.get $record) (then (i32.load offset=76 (local.get $record))) (else (i32.const 0))))
+  ;; P7, check popover validity of element $index: 1 true, 0 false; an
+  ;; exception is 2 (NotSupportedError) or 3 to 5 (InvalidStateError:
+  ;; disconnected, another document than $document, a modal dialog).
+  ;; Sandom has no fullscreen element and every document is fully active.
+  (func $popoverValidity (param $index i32) (param $expectShowing i32) (param $document i64) (result i32)
+    (local $element i64)
+    (local.set $element (call $handleForIndex (local.get $index)))
+    (if (i32.eqz (call $popoverState (local.get $index))) (then (return (i32.const 2))))
+    (if (i32.ne (call $popoverShowing (local.get $element)) (local.get $expectShowing)) (then (return (i32.const 0))))
+    (if (i32.and (i32.eqz (local.get $expectShowing)) (i32.eqz (call $topLayerConnected (local.get $index)))) (then (return (i32.const 3))))
+    (if (i32.and (i64.ne (local.get $document) (i64.const 0)) (i64.ne (call $topLayerNodeDocument (local.get $index)) (local.get $document)))
+      (then (return (i32.const 4))))
+    (if (i32.and (call $topLayerIsDialog (local.get $index)) (call $topLayerIsModal (local.get $element))) (then (return (i32.const 5))))
+    (i32.const 1))
+  ;; Throws the exception of validity code $code, or 6 (a popover is being
+  ;; shown or hidden) and 7 (the attribute changed during the show).
+  (func $popoverThrow (param $code i32)
+    (if (i32.eq (local.get $code) (i32.const 2)) (then
+      (call $setError (i32.const 13) (i32.const 0x036c3700) (i32.const 85) (i32.const 0) (i32.const 0)) (return)))
+    (if (i32.eq (local.get $code) (i32.const 3)) (then (call $topLayerInvalidState (i32.const 0x036c3800) (i32.const 41)) (return)))
+    (if (i32.eq (local.get $code) (i32.const 4)) (then (call $topLayerInvalidState (i32.const 0x036c3840) (i32.const 59)) (return)))
+    (if (i32.eq (local.get $code) (i32.const 5)) (then (call $topLayerInvalidState (i32.const 0x036c3880) (i32.const 59)) (return)))
+    (if (i32.eq (local.get $code) (i32.const 6)) (then (call $topLayerInvalidState (i32.const 0x036c38c0) (i32.const 35)) (return)))
+    (call $topLayerInvalidState (i32.const 0x036c3900) (i32.const 64)))
+
+  ;; P4: the showing popover list of $mode of document record $record: the
+  ;; elements of its top layer opened in $mode and showing, in top layer
+  ;; order.
+  (func $popoverListMatches (param $element i64) (param $mode i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $topLayerElement (local.get $element) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.and (i32.ne (i32.load offset=72 (local.get $record)) (i32.const 0)) (i32.eq (i32.load offset=76 (local.get $record)) (local.get $mode))))
+  (func $popoverListCount (param $record i32) (param $mode i32) (result i32)
+    (local $at i32) (local $count i32)
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (call $topLayerListCount (local.get $record) (i32.const 16))))
+      (if (call $popoverListMatches (call $topLayerListAt (local.get $record) (i32.const 16) (local.get $at)) (local.get $mode))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $entries)))
+    (local.get $count))
+  ;; The position of $element in the list, or -1.
+  (func $popoverListIndex (param $record i32) (param $mode i32) (param $element i64) (result i32)
+    (local $at i32) (local $position i32) (local $item i64)
+    (if (i32.or (i32.eqz (local.get $record)) (i64.eqz (local.get $element))) (then (return (i32.const -1))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (call $topLayerListCount (local.get $record) (i32.const 16))))
+      (local.set $item (call $topLayerListAt (local.get $record) (i32.const 16) (local.get $at)))
+      (if (call $popoverListMatches (local.get $item) (local.get $mode)) (then
+        (if (i64.eq (local.get $item) (local.get $element)) (then (return (local.get $position))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $entries)))
+    (i32.const -1))
+  ;; The element at $position of the list.
+  (func $popoverListAt (param $record i32) (param $mode i32) (param $position i32) (result i64)
+    (local $at i32) (local $item i64)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (call $topLayerListCount (local.get $record) (i32.const 16))))
+      (local.set $item (call $topLayerListAt (local.get $record) (i32.const 16) (local.get $at)))
+      (if (call $popoverListMatches (local.get $item) (local.get $mode)) (then
+        (if (i32.eqz (local.get $position)) (then (return (local.get $item))))
+        (local.set $position (i32.sub (local.get $position) (i32.const 1)))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $entries)))
+    (i64.const 0))
+  ;; A new allocation with the elements of the list, in order (when
+  ;; $reverse is 0) or reversed; $popoverListLength holds their count.
+  (global $popoverListLength (mut i32) (i32.const 0))
+  (func $popoverListCopy (param $record i32) (param $mode i32) (param $reverse i32) (result i32)
+    (local $count i32) (local $list i32) (local $at i32) (local $position i32) (local $item i64)
+    (local.set $count (call $popoverListCount (local.get $record) (local.get $mode)))
+    (local.set $list (call $allocate (i32.add (i32.shl (local.get $count) (i32.const 3)) (i32.const 8))))
+    (if (local.get $record) (then
+      (block $done (loop $entries
+        (br_if $done (i32.ge_u (local.get $at) (call $topLayerListCount (local.get $record) (i32.const 16))))
+        (local.set $item (call $topLayerListAt (local.get $record) (i32.const 16) (local.get $at)))
+        (if (call $popoverListMatches (local.get $item) (local.get $mode)) (then
+          (i64.store (i32.add (local.get $list) (i32.shl
+            (select (i32.sub (i32.sub (local.get $count) (i32.const 1)) (local.get $position)) (local.get $position) (local.get $reverse))
+            (i32.const 3))) (local.get $item))
+          (local.set $position (i32.add (local.get $position) (i32.const 1)))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $entries)))))
+    (global.set $popoverListLength (local.get $count))
+    (local.get $list))
+  ;; Whether $list of $count elements holds $element.
+  (func $popoverListHolds (param $list i32) (param $count i32) (param $element i64) (result i32)
+    (local $at i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (local.get $count)))
+      (if (i64.eq (i64.load (i32.add (local.get $list) (i32.shl (local.get $at) (i32.const 3)))) (local.get $element))
+        (then (return (i32.const 1))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $entries)))
+    (i32.const 0))
+  ;; The topmost auto or hint popover of $record: the last showing hint
+  ;; popover, else the last showing auto popover, else 0.
+  (func $popoverTopmostAutoOrHint (param $record i32) (result i64)
+    (local $count i32)
+    (local.set $count (call $popoverListCount (local.get $record) (global.get $POPOVER_MODE_HINT)))
+    (if (local.get $count) (then
+      (return (call $popoverListAt (local.get $record) (global.get $POPOVER_MODE_HINT) (i32.sub (local.get $count) (i32.const 1))))))
+    (local.set $count (call $popoverListCount (local.get $record) (global.get $POPOVER_MODE_AUTO)))
+    (if (local.get $count) (then
+      (return (call $popoverListAt (local.get $record) (global.get $POPOVER_MODE_AUTO) (i32.sub (local.get $count) (i32.const 1))))))
+    (i64.const 0))
+  ;; Whether node $node is a flat-tree descendant of node $ancestor.
+  (func $popoverFlatDescendant (param $node i32) (param $ancestor i32) (result i32)
+    (local.set $node (call $slotFlatTreeParentIndex (local.get $node)))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (i32.eq (local.get $node) (local.get $ancestor)) (then (return (i32.const 1))))
+      (local.set $node (call $slotFlatTreeParentIndex (local.get $node)))
+      (br $ancestors)))
+    (i32.const 0))
+  ;; P9, the topmost popover ancestor of element $index with $source: the
+  ;; last element of the showing auto popover list followed by the showing
+  ;; hint popover list that holds $index or $source in the flat tree, or 0.
+  (func $popoverTopmostAncestor (param $index i32) (param $source i64) (result i64)
+    (local $record i32) (local $autoCount i32) (local $total i32) (local $at i32) (local $item i64) (local $best i64)
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i64.const 0))))
+    (local.set $autoCount (call $popoverListCount (local.get $record) (global.get $POPOVER_MODE_AUTO)))
+    (local.set $total (i32.add (local.get $autoCount) (call $popoverListCount (local.get $record) (global.get $POPOVER_MODE_HINT))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $at) (local.get $total)))
+      (local.set $item (if (result i64) (i32.lt_u (local.get $at) (local.get $autoCount))
+        (then (call $popoverListAt (local.get $record) (global.get $POPOVER_MODE_AUTO) (local.get $at)))
+        (else (call $popoverListAt (local.get $record) (global.get $POPOVER_MODE_HINT) (i32.sub (local.get $at) (local.get $autoCount))))))
+      (if (i32.or (call $popoverFlatDescendant (local.get $index) (i32.wrap_i64 (local.get $item)))
+          (i32.and (i64.ne (local.get $source) (i64.const 0))
+            (call $popoverFlatDescendant (i32.wrap_i64 (local.get $source)) (i32.wrap_i64 (local.get $item)))))
+        (then (local.set $best (local.get $item))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $entries)))
+    (local.get $best))
+  ;; P10, the nearest inclusive open popover of node $index: its nearest
+  ;; flat-tree inclusive ancestor that is an auto or hint popover showing.
+  (func $popoverNearestOpen (param $index i32) (result i64)
+    (local $element i64)
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $element (call $handleForIndex (local.get $index)))
+      (if (i32.and (i32.ne (call $popoverMode (local.get $element)) (i32.const 0)) (call $popoverShowing (local.get $element)))
+        (then (return (local.get $element))))
+      (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+      (br $ancestors)))
+    (i64.const 0))
+  ;; Whether element $index is a button: a button element, or an input of
+  ;; type submit, image, reset or button.
+  (func $popoverIsButton (param $index i32) (result i32)
+    (local $attribute i32) (local $pointer i32) (local $length i32)
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e581d) (i32.const 6)) (then (return (i32.const 1))))
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))) (then (return (i32.const 0))))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036e582b) (i32.const 4)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $length (i32.load offset=40 (local.get $attribute)))
+    (i32.or
+      (i32.or (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036e58d5) (i32.const 6) (i32.const 1))
+        (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036e58b6) (i32.const 5) (i32.const 1)))
+      (i32.or (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036e58cf) (i32.const 5) (i32.const 1))
+        (call $attributeNameMatches (local.get $pointer) (local.get $length) (i32.const 0x036e581d) (i32.const 6) (i32.const 1)))))
+  ;; The popovertarget-associated element of element $index (HTML,
+  ;; "reflecting content attributes", Element?): the explicitly set
+  ;; element when it is in the tree of a shadow-including ancestor of
+  ;; $index, else the element of the attribute's id in the tree of $index.
+  (func $popoverTargetAssociated (param $index i32) (result i32)
+    (local $record i32) (local $explicit i64) (local $root i32) (local $current i32) (local $attribute i32)
+    (local.set $record (call $topLayerElement (call $handleForIndex (local.get $index)) (i32.const 0)))
+    (if (local.get $record) (then
+      (local.set $explicit (i64.load offset=104 (local.get $record)))
+      (if (i64.ne (local.get $explicit) (i64.const 0)) (then
+        (if (i32.eqz (call $inputFocusLive (local.get $explicit))) (then (return (i32.const 0))))
+        (local.set $root (call $selectionRoot (i32.wrap_i64 (local.get $explicit))))
+        (local.set $current (local.get $index))
+        (loop $roots
+          (local.set $current (call $selectionRoot (local.get $current)))
+          (if (i32.eq (local.get $current) (local.get $root)) (then (return (i32.wrap_i64 (local.get $explicit)))))
+          (if (i32.ne (i32.load (call $selectionNode (local.get $current))) (i32.const 11)) (then (return (i32.const 0))))
+          (local.set $current (i32.load offset=40 (call $selectionNode (local.get $current))))
+          (br_if $roots (local.get $current)))
+        (return (i32.const 0))))))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036c3688) (i32.const 13)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=40 (local.get $attribute))) (then (return (i32.const 0))))
+    (i32.wrap_i64 (call $elementByIdIn (call $selectionRoot (local.get $index))
+      (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))
+  ;; P11, the popover target element of node $index: for an enabled button
+  ;; that is not a submit button with a form owner, its popovertarget-
+  ;; associated element when that has a popover attribute; else 0.
+  (func $popoverTargetElement (param $index i32) (result i32)
+    (local $found i32)
+    (if (i32.eqz (call $popoverIsButton (local.get $index))) (then (return (i32.const 0))))
+    (if (call $inputControlDisabled (local.get $index)) (then (return (i32.const 0))))
+    (if (i32.and (i64.ne (call $inputControlForm (local.get $index)) (i64.const 0)) (call $inputControlSubmitButton (local.get $index)))
+      (then (return (i32.const 0))))
+    (local.set $found (call $popoverTargetAssociated (local.get $index)))
+    (if (i32.eqz (local.get $found)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $popoverState (local.get $found))) (then (return (i32.const 0))))
+    (local.get $found))
+  ;; P10, the nearest inclusive target popover of node $index: the target
+  ;; popover of its nearest flat-tree inclusive ancestor whose target is
+  ;; an auto or hint popover that is showing. Sandom has no commandfor, so
+  ;; the target popover is the popover target element.
+  (func $popoverNearestTarget (param $index i32) (result i64)
+    (local $target i32) (local $state i32)
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $target (call $popoverTargetElement (local.get $index)))
+      (if (local.get $target) (then
+        (local.set $state (call $popoverState (local.get $target)))
+        (if (i32.and (i32.or (i32.eq (local.get $state) (global.get $POPOVER_AUTO)) (i32.eq (local.get $state) (global.get $POPOVER_HINT)))
+            (call $popoverShowing (call $handleForIndex (local.get $target))))
+          (then (return (call $handleForIndex (local.get $target)))))))
+      (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+      (br $ancestors)))
+    (i64.const 0))
+  ;; P10, the popover stack position of $element in $record.
+  (func $popoverStackPosition (param $record i32) (param $element i64) (result i32)
+    (local $at i32)
+    (local.set $at (call $popoverListIndex (local.get $record) (global.get $POPOVER_MODE_HINT) (local.get $element)))
+    (if (i32.ge_s (local.get $at) (i32.const 0)) (then
+      (return (i32.add (i32.add (local.get $at) (call $popoverListCount (local.get $record) (global.get $POPOVER_MODE_AUTO))) (i32.const 1)))))
+    (local.set $at (call $popoverListIndex (local.get $record) (global.get $POPOVER_MODE_AUTO) (local.get $element)))
+    (if (i32.ge_s (local.get $at) (i32.const 0)) (then (return (i32.add (local.get $at) (i32.const 1)))))
+    (i32.const 0))
+  ;; P10, the topmost clicked popover of node $index.
+  (func $popoverTopmostClicked (param $record i32) (param $index i32) (result i64)
+    (local $clicked i64) (local $target i64)
+    (local.set $clicked (call $popoverNearestOpen (local.get $index)))
+    (local.set $target (call $popoverNearestTarget (local.get $index)))
+    (select (local.get $clicked) (local.get $target)
+      (i32.gt_u (call $popoverStackPosition (local.get $record) (local.get $clicked))
+        (call $popoverStackPosition (local.get $record) (local.get $target)))))
+  ;; P10, light dismiss open popovers, after the core dispatched a trusted
+  ;; pointerdown ($up 0) or pointerup ($up 1) at $target in batch $batch.
+  ;; A pointerup over the topmost clicked popover of the pointerdown queues
+  ;; the hide of the popovers until it (input action 21, aux 2; its
+  ;; target is the document when no popover was clicked).
+  (func $popoverLightDismiss (param $batch i32) (param $target i64) (param $up i32)
+    (local $document i64) (local $record i32) (local $ancestor i64) (local $same i32)
+    (if (i32.eqz (global.get $topLayerDocuments)) (then (return)))
+    (if (i32.eqz (call $inputFocusLive (local.get $target))) (then (return)))
+    (local.set $document (call $inputActivationDocument (i32.wrap_i64 (local.get $target))))
+    (if (i64.eqz (local.get $document)) (then (return)))
+    (local.set $record (call $topLayerDocument (local.get $document) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (if (i64.eqz (call $popoverTopmostAutoOrHint (local.get $record))) (then (return)))
+    (local.set $ancestor (call $popoverTopmostClicked (local.get $record) (i32.wrap_i64 (local.get $target))))
+    (if (i32.eqz (local.get $up)) (then
+      (i64.store offset=96 (local.get $record) (local.get $ancestor))
+      (return)))
+    (local.set $same (i64.eq (local.get $ancestor) (i64.load offset=96 (local.get $record))))
+    (i64.store offset=96 (local.get $record) (i64.const 0))
+    (if (i32.eqz (local.get $same)) (then (return)))
+    (call $inputQueueAppend (local.get $batch) (i32.const 21) (i32.const 0) (i32.const 0) (i32.const 2)
+      (select (local.get $ancestor) (local.get $document) (i64.ne (local.get $ancestor) (i64.const 0))) (i64.const 0)
+      (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)))
+  ;; P13: the control the popover focusing steps of element $index focus,
+  ;; or 0.
+  (func $popoverFocusControl (param $index i32) (result i32)
+    (if (call $topLayerIsDialog (local.get $index)) (then (return (call $topLayerDialogFocusControl (local.get $index)))))
+    (if (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036c3428) (i32.const 9))
+      (then (return (local.get $index))))
+    (call $topLayerFocusDelegate (local.get $index) (i32.const 1)))
+  ;; The state of a popover that stops showing (P6): no trigger, no mode,
+  ;; hidden; the hint stack parent clears when it is this popover or the
+  ;; showing hint popover list is empty.
+  (func $popoverHidden (param $record i32) (param $element i32)
+    (call $topLayerRetainSet (i32.add (local.get $element) (i32.const 80)) (i64.const 0))
+    (i32.store offset=76 (local.get $element) (i32.const 0))
+    (i32.store offset=72 (local.get $element) (i32.const 0))
+    (if (i32.or (i64.eq (i64.load offset=8 (local.get $element)) (i64.load offset=112 (local.get $record)))
+        (i32.eqz (call $popoverListCount (local.get $record) (global.get $POPOVER_MODE_HINT))))
+      (then (i64.store offset=112 (local.get $record) (i64.const 0))))
+    (global.set $topLayerRevision (i32.add (global.get $topLayerRevision) (i32.const 1)))
+    (drop (call $elementStateInvalidate (i64.load offset=8 (local.get $element)) (i32.const 0))))
+
+  ;; P6 without events: hide popover with focusPreviousElement, fireEvents
+  ;; and throwExceptions false (the removing steps, P12). Nothing yields,
+  ;; so the steps run at once.
+  (func $popoverHideSync (param $element i64)
+    (local $index i32) (local $document i64) (local $record i32) (local $state i32) (local $nested i32)
+    (local $autoContains i32) (local $hintContains i32)
+    (local.set $index (i32.wrap_i64 (local.get $element)))
+    (if (i32.ne (call $popoverValidity (local.get $index) (i32.const 1) (i64.const 0)) (i32.const 1)) (then (return)))
+    (local.set $document (call $topLayerNodeDocument (local.get $index)))
+    (local.set $record (call $topLayerDocument (local.get $document) (i32.const 1)))
+    (local.set $state (call $topLayerElement (local.get $element) (i32.const 1)))
+    (local.set $nested (i32.load offset=88 (local.get $state)))
+    (i32.store offset=88 (local.get $state) (i32.const 1))
+    (i32.store offset=104 (local.get $record) (i32.add (i32.load offset=104 (local.get $record)) (i32.const 1)))
+    (local.set $autoContains (i32.ge_s (call $popoverListIndex (local.get $record) (global.get $POPOVER_MODE_AUTO) (local.get $element)) (i32.const 0)))
+    (local.set $hintContains (i32.ge_s (call $popoverListIndex (local.get $record) (global.get $POPOVER_MODE_HINT) (local.get $element)) (i32.const 0)))
+    (block $cleanup
+      (if (i32.load offset=76 (local.get $state)) (then
+        (if (local.get $hintContains) (then (call $popoverStackSync (local.get $record) (local.get $element) (global.get $POPOVER_MODE_HINT))))
+        (if (i64.eq (local.get $element) (i64.load offset=112 (local.get $record)))
+          (then (call $popoverStackSync (local.get $record) (i64.const 0) (global.get $POPOVER_MODE_HINT))))
+        (if (local.get $autoContains) (then (call $popoverStackSync (local.get $record) (local.get $element) (global.get $POPOVER_MODE_AUTO))))
+        (br_if $cleanup (i32.ne (call $popoverValidity (local.get $index) (i32.const 1) (local.get $document)) (i32.const 1)))))
+      (call $topLayerRemoveNow (local.get $record) (local.get $element))
+      (call $popoverHidden (local.get $record) (local.get $state))
+      (call $topLayerRetainSet (i32.add (local.get $state) (i32.const 16)) (i64.const 0))
+      (call $topLayerWatcherDestroy (local.get $record) (local.get $element) (global.get $TOP_LAYER_WATCHER_POPOVER)))
+    (if (i32.eqz (local.get $nested)) (then (i32.store offset=88 (local.get $state) (i32.const 0))))
+    (i32.store offset=104 (local.get $record) (i32.sub (i32.load offset=104 (local.get $record)) (i32.const 1))))
+  ;; Hide popover stack until $endpoint for the list of $mode, without
+  ;; events.
+  (func $popoverStackSync (param $record i32) (param $endpoint i64) (param $mode i32)
+    (local $list i32) (local $count i32) (local $last i32) (local $at i32) (local $check i32) (local $item i64)
+    (local.set $list (call $popoverListCopy (local.get $record) (local.get $mode) (i32.const 0)))
+    (local.set $count (global.get $popoverListLength))
+    (local.set $last (i32.add (call $popoverListIndex (local.get $record) (local.get $mode) (local.get $endpoint)) (i32.const 1)))
+    (local.set $at (local.get $count))
+    (block $done (loop $hide
+      (br_if $done (i32.le_u (local.get $at) (local.get $last)))
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (local.set $item (i64.load (i32.add (local.get $list) (i32.shl (local.get $at) (i32.const 3)))))
+      (if (call $inputFocusLive (local.get $item)) (then (call $popoverHideSync (local.get $item))))
+      (br $hide)))
+    (local.set $check (call $popoverListCopy (local.get $record) (local.get $mode) (i32.const 1)))
+    (local.set $count (global.get $popoverListLength))
+    (local.set $at (i32.const 0))
+    (block $done (loop $rest
+      (br_if $done (i32.ge_u (local.get $at) (local.get $count)))
+      (local.set $item (i64.load (i32.add (local.get $check) (i32.shl (local.get $at) (i32.const 3)))))
+      (if (i32.eqz (call $popoverListHolds (local.get $list) (local.get $last) (local.get $item)))
+        (then (if (call $inputFocusLive (local.get $item)) (then (call $popoverHideSync (local.get $item))))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $rest)))
+    (call $free (local.get $list))
+    (call $free (local.get $check)))
+
+  ;; Popover frames: the steps of show popover (P5), hide popover (P6),
+  ;; hide popover stack until and hide popovers until, which fire events
+  ;; and so run across the activation's actions. A frame calls another by
+  ;; pushing it; the top frame runs at stage 80 of the activation, and the
+  ;; activation continues at its stage after the frames (@236) once none
+  ;; is left.
+  ;; Frame (POPOVER_FRAME_SIZE bytes): kind@0, stage@4, element@8 (i64,
+  ;; retained: the popover, or the endpoint of a stack), source@16 (i64,
+  ;; retained), flags@24 (POPOVER_*), original popover state@28, effective
+  ;; popover state@32, list@36/count@40/cursor@44 and kept list
+  ;; @48/count@52 (owned i64 lists of a stack), document@56 (i64),
+  ;; ancestor@64 and originally focused element@72 (i64, retained).
+  (global $POPOVER_FRAME_SIZE i32 (i32.const 80))
+  (global $POPOVER_FRAME_SHOW i32 (i32.const 1))
+  (global $POPOVER_FRAME_HIDE i32 (i32.const 2))
+  (global $POPOVER_FRAME_STACK i32 (i32.const 3))
+  (global $POPOVER_FRAME_UNTIL i32 (i32.const 4))
+  (global $POPOVER_THROW i32 (i32.const 1))
+  (global $POPOVER_FIRE_EVENTS i32 (i32.const 2))
+  (global $POPOVER_FOCUS_PREVIOUS i32 (i32.const 4))
+  (global $POPOVER_STACK_HINT i32 (i32.const 8))
+  (global $POPOVER_NESTED_HIDE i32 (i32.const 16))
+  (global $POPOVER_AUTO_CONTAINS i32 (i32.const 32))
+  (global $POPOVER_HINT_CONTAINS i32 (i32.const 64))
+  (global $POPOVER_RESTORE_FOCUS i32 (i32.const 128))
+  (global $POPOVER_ENDPOINT_HINT i32 (i32.const 256))
+  (global $POPOVER_OPENED i32 (i32.const 512))
+  (global $POPOVER_CLEANUP_OWED i32 (i32.const 1024))
+  ;; The hide that an attribute change owes (P12): Chrome hides the popover
+  ;; also when the attribute is gone, so the No Popover state passes the
+  ;; validity checks of the hide.
+  (global $POPOVER_ATTRIBUTE_HIDE i32 (i32.const 2048))
+  (func $popoverFramePush (param $entry i32) (param $kind i32) (param $element i64) (param $source i64) (param $flags i32) (param $document i64) (result i32)
+    (local $count i32) (local $capacity i32) (local $grown i32) (local $frame i32)
+    (local.set $count (i32.load offset=228 (local.get $entry)))
+    (if (i32.ge_u (local.get $count) (i32.load offset=232 (local.get $entry))) (then
+      (local.set $capacity (i32.add (i32.shl (local.get $count) (i32.const 1)) (i32.const 4)))
+      (local.set $grown (call $allocate (i32.mul (local.get $capacity) (global.get $POPOVER_FRAME_SIZE))))
+      (memory.copy (local.get $grown) (i32.load offset=224 (local.get $entry)) (i32.mul (local.get $count) (global.get $POPOVER_FRAME_SIZE)))
+      (call $free (i32.load offset=224 (local.get $entry)))
+      (i32.store offset=224 (local.get $entry) (local.get $grown))
+      (i32.store offset=232 (local.get $entry) (local.get $capacity))))
+    (local.set $frame (i32.add (i32.load offset=224 (local.get $entry)) (i32.mul (local.get $count) (global.get $POPOVER_FRAME_SIZE))))
+    (memory.fill (local.get $frame) (i32.const 0) (global.get $POPOVER_FRAME_SIZE))
+    (i32.store (local.get $frame) (local.get $kind))
+    (call $topLayerRetainSet (i32.add (local.get $frame) (i32.const 8)) (local.get $element))
+    (call $topLayerRetainSet (i32.add (local.get $frame) (i32.const 16)) (local.get $source))
+    (i32.store offset=24 (local.get $frame) (local.get $flags))
+    (i64.store offset=56 (local.get $frame) (local.get $document))
+    (i32.store offset=228 (local.get $entry) (i32.add (local.get $count) (i32.const 1)))
+    (local.get $frame))
+  (func $popoverFrameTop (param $entry i32) (result i32)
+    (i32.add (i32.load offset=224 (local.get $entry))
+      (i32.mul (i32.sub (i32.load offset=228 (local.get $entry)) (i32.const 1)) (global.get $POPOVER_FRAME_SIZE))))
+  ;; The cleanup steps a show or a hide owes (P5, P6): a frame that ends
+  ;; early, or whose activation ends, still runs them.
+  (func $popoverFrameCleanup (param $frame i32)
+    (local $flags i32) (local $record i32) (local $state i32)
+    (local.set $flags (i32.load offset=24 (local.get $frame)))
+    (if (i32.eqz (i32.and (local.get $flags) (global.get $POPOVER_CLEANUP_OWED))) (then (return)))
+    (i32.store offset=24 (local.get $frame) (i32.xor (local.get $flags) (global.get $POPOVER_CLEANUP_OWED)))
+    (local.set $record (call $topLayerDocument (i64.load offset=56 (local.get $frame)) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (if (i32.eq (i32.load (local.get $frame)) (global.get $POPOVER_FRAME_SHOW)) (then
+      (i32.store offset=108 (local.get $record) (i32.const 0))
+      (return)))
+    (local.set $state (call $topLayerElement (i64.load offset=8 (local.get $frame)) (i32.const 0)))
+    (if (i32.and (i32.ne (local.get $state) (i32.const 0)) (i32.eqz (i32.and (local.get $flags) (global.get $POPOVER_NESTED_HIDE))))
+      (then (i32.store offset=88 (local.get $state) (i32.const 0))))
+    (i32.store offset=104 (local.get $record) (i32.sub (i32.load offset=104 (local.get $record)) (i32.const 1))))
+  (func $popoverFramePop (param $entry i32)
+    (local $frame i32)
+    (local.set $frame (call $popoverFrameTop (local.get $entry)))
+    (call $popoverFrameCleanup (local.get $frame))
+    (call $selectionRetainNode (i64.load offset=8 (local.get $frame)) (i32.const -1))
+    (call $selectionRetainNode (i64.load offset=16 (local.get $frame)) (i32.const -1))
+    (call $selectionRetainNode (i64.load offset=64 (local.get $frame)) (i32.const -1))
+    (call $selectionRetainNode (i64.load offset=72 (local.get $frame)) (i32.const -1))
+    (call $free (i32.load offset=36 (local.get $frame)))
+    (call $free (i32.load offset=48 (local.get $frame)))
+    (i32.store offset=228 (local.get $entry) (i32.sub (i32.load offset=228 (local.get $entry)) (i32.const 1))))
+  ;; Ends the top frame; with $throw, a validity code of an exception
+  ;; throws it after the cleanup steps.
+  (func $popoverFrameEnd (param $entry i32) (param $throw i32) (param $code i32) (result i32)
+    (call $popoverFramePop (local.get $entry))
+    (if (i32.and (i32.ne (local.get $throw) (i32.const 0)) (i32.ge_u (local.get $code) (i32.const 2))) (then
+      (call $popoverThrow (local.get $code))
+      (return (i32.const 0))))
+    (i32.const -1))
+  ;; Runs the pushed frames, then continues the activation at $after.
+  (func $popoverFramesStart (param $entry i32) (param $after i32) (result i32)
+    (i32.store offset=236 (local.get $entry) (local.get $after))
+    (i32.store offset=72 (local.get $entry) (i32.const 80))
+    (i32.const -1))
+  ;; Stage 80: the next action of the top frame.
+  (func $popoverFramesNext (param $entry i32) (result i32)
+    (local $code i32) (local $frame i32) (local $kind i32)
+    (block $done (loop $frames
+      (br_if $done (i32.eqz (i32.load offset=228 (local.get $entry))))
+      (local.set $frame (call $popoverFrameTop (local.get $entry)))
+      (local.set $kind (i32.load (local.get $frame)))
+      (local.set $code
+        (if (result i32) (i32.eq (local.get $kind) (global.get $POPOVER_FRAME_SHOW))
+          (then (call $popoverShowStep (local.get $entry) (local.get $frame)))
+          (else (if (result i32) (i32.eq (local.get $kind) (global.get $POPOVER_FRAME_HIDE))
+            (then (call $popoverHideStep (local.get $entry) (local.get $frame)))
+            (else (if (result i32) (i32.eq (local.get $kind) (global.get $POPOVER_FRAME_STACK))
+              (then (call $popoverStackStep (local.get $entry) (local.get $frame)))
+              (else (call $popoverUntilStep (local.get $entry) (local.get $frame)))))))))
+      (if (i32.ge_s (local.get $code) (i32.const 0)) (then (return (local.get $code))))
+      (br $frames)))
+    (i32.store offset=72 (local.get $entry) (i32.load offset=236 (local.get $entry)))
+    (i32.const -1))
+  ;; Emits an activation action for frame $frame, which continues at $next.
+  (func $popoverAction (param $entry i32) (param $frame i32) (param $next i32) (param $kind i32) (param $target i64) (param $related i64) (param $detail i32) (result i32)
+    (i32.store offset=4 (local.get $frame) (local.get $next))
+    (call $topLayerAction (local.get $entry) (i32.const 80) (local.get $kind) (local.get $target) (local.get $related) (local.get $detail)))
+
+  ;; P5, show popover: the element, its source, and throwExceptions.
+  (func $popoverShowStep (param $entry i32) (param $frame i32) (result i32)
+    (local $stage i32) (local $element i64) (local $index i32) (local $source i64) (local $flags i32) (local $throw i32)
+    (local $document i64) (local $record i32) (local $code i32) (local $original i32) (local $effective i32) (local $ancestor i64)
+    (local $state i32) (local $control i32)
+    (local.set $stage (i32.load offset=4 (local.get $frame)))
+    (local.set $element (i64.load offset=8 (local.get $frame)))
+    (local.set $index (i32.wrap_i64 (local.get $element)))
+    (local.set $source (i64.load offset=16 (local.get $frame)))
+    (local.set $flags (i32.load offset=24 (local.get $frame)))
+    (local.set $throw (i32.and (local.get $flags) (global.get $POPOVER_THROW)))
+    (local.set $original (i32.load offset=28 (local.get $frame)))
+    (local.set $effective (i32.load offset=32 (local.get $frame)))
+    (local.set $document (i64.load offset=56 (local.get $frame)))
+    (local.set $ancestor (i64.load offset=64 (local.get $frame)))
+    (local.set $record (call $topLayerDocument (local.get $document) (i32.const 0)))
+    (if (i32.eqz (local.get $stage)) (then
+      (local.set $document (call $topLayerNodeDocument (local.get $index)))
+      (i64.store offset=56 (local.get $frame) (local.get $document))
+      (local.set $record (call $topLayerDocument (local.get $document) (i32.const 1)))
+      (if (i32.or (i32.load offset=108 (local.get $record)) (i32.load offset=104 (local.get $record)))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (i32.const 6)))))
+      (local.set $code (call $popoverValidity (local.get $index) (i32.const 0) (i64.const 0)))
+      (if (i32.ne (local.get $code) (i32.const 1))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (local.get $code)))))
+      (i32.store offset=108 (local.get $record) (i32.const 1))
+      (i32.store offset=24 (local.get $frame) (i32.or (local.get $flags) (global.get $POPOVER_CLEANUP_OWED)))
+      (return (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 1) (i32.const 19) (local.get $element) (local.get $source)
+        (call $toggleDetail (i32.const 1))))))
+    (if (i32.eq (local.get $stage) (i32.const 1)) (then
+      (if (i32.load offset=204 (local.get $entry)) (then (return (call $popoverFrameEnd (local.get $entry) (i32.const 0) (i32.const 0)))))
+      (local.set $code (call $popoverValidity (local.get $index) (i32.const 0) (local.get $document)))
+      (if (i32.ne (local.get $code) (i32.const 1))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (local.get $code)))))
+      (local.set $original (call $popoverState (local.get $index)))
+      (i32.store offset=28 (local.get $frame) (local.get $original))
+      (i32.store offset=32 (local.get $frame) (local.get $original))
+      (if (i32.eq (local.get $original) (global.get $POPOVER_MANUAL)) (then
+        (i32.store offset=4 (local.get $frame) (i32.const 4))
+        (return (i32.const -1))))
+      (local.set $ancestor (call $popoverTopmostAncestor (local.get $index) (local.get $source)))
+      (call $topLayerRetainSet (i32.add (local.get $frame) (i32.const 64)) (local.get $ancestor))
+      (if (i32.and (i64.ne (local.get $ancestor) (i64.const 0))
+          (i32.and (i32.eq (call $popoverMode (local.get $ancestor)) (global.get $POPOVER_MODE_HINT))
+            (i32.eq (local.get $original) (global.get $POPOVER_AUTO))))
+        (then (i32.store offset=32 (local.get $frame) (global.get $POPOVER_HINT))))
+      (i32.store offset=4 (local.get $frame) (i32.const 2))
+      (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_STACK) (local.get $ancestor) (i64.const 0)
+        (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_STACK_HINT)) (local.get $document)))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 2)) (then
+      (i32.store offset=4 (local.get $frame) (i32.const 3))
+      (if (i32.eq (local.get $effective) (global.get $POPOVER_AUTO)) (then
+        (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_STACK) (local.get $ancestor) (i64.const 0)
+          (global.get $POPOVER_FIRE_EVENTS) (local.get $document)))))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 3)) (then
+      (if (i32.ne (local.get $original) (call $popoverState (local.get $index)))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (i32.const 7)))))
+      (local.set $code (call $popoverValidity (local.get $index) (i32.const 0) (local.get $document)))
+      (if (i32.ne (local.get $code) (i32.const 1))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (local.get $code)))))
+      (if (i64.eqz (call $popoverTopmostAutoOrHint (local.get $record)))
+        (then (i32.store offset=24 (local.get $frame) (i32.or (local.get $flags) (global.get $POPOVER_RESTORE_FOCUS)))))
+      (i32.store offset=76 (call $topLayerElement (local.get $element) (i32.const 1))
+        (select (global.get $POPOVER_MODE_AUTO) (global.get $POPOVER_MODE_HINT) (i32.eq (local.get $effective) (global.get $POPOVER_AUTO))))
+      (call $topLayerWatcherEstablish (local.get $record) (local.get $element) (global.get $TOP_LAYER_WATCHER_POPOVER))
+      (i32.store offset=4 (local.get $frame) (i32.const 4))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 4)) (then
+      (local.set $state (call $topLayerElement (local.get $element) (i32.const 1)))
+      (call $topLayerRetainSet (i32.add (local.get $state) (i32.const 16)) (i64.const 0))
+      (call $topLayerRetainSet (i32.add (local.get $frame) (i32.const 72)) (call $inputFocusGet (local.get $document) (i32.const 1)))
+      (call $topLayerAdd (local.get $record) (local.get $element))
+      (if (i32.and (i32.eq (local.get $effective) (global.get $POPOVER_HINT)) (i64.ne (local.get $ancestor) (i64.const 0))) (then
+        (if (i32.eq (call $popoverMode (local.get $ancestor)) (global.get $POPOVER_MODE_AUTO))
+          (then (i64.store offset=112 (local.get $record) (local.get $ancestor))))))
+      (i32.store offset=72 (local.get $state) (i32.const 1))
+      (call $topLayerRetainSet (i32.add (local.get $state) (i32.const 80)) (local.get $source))
+      (i32.store offset=92 (local.get $state) (call $popoverState (local.get $index)))
+      (i32.store offset=96 (local.get $state) (i32.const 0))
+      (drop (call $elementStateInvalidate (local.get $element) (i32.const 0)))
+      (return (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 5) (i32.const 23) (local.get $element) (i64.const 0) (i32.const 0)))))
+    (if (i32.eq (local.get $stage) (i32.const 5)) (then
+      (local.set $control (call $popoverFocusControl (local.get $index)))
+      (if (local.get $control) (then
+        (return (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 6) (i32.const 11)
+          (call $handleForIndex (local.get $control)) (i64.const 0) (i32.const 0)))))
+      (i32.store offset=4 (local.get $frame) (i32.const 6))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 6)) (then
+      (if (i32.and (i32.ne (i32.and (local.get $flags) (global.get $POPOVER_RESTORE_FOCUS)) (i32.const 0))
+          (i32.ne (call $popoverState (local.get $index)) (global.get $POPOVER_NONE)))
+        (then (call $topLayerRetainSet (i32.add (call $topLayerElement (local.get $element) (i32.const 1)) (i32.const 16))
+          (i64.load offset=72 (local.get $frame)))))
+      (call $popoverFrameCleanup (local.get $frame))
+      (return (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 7) (i32.const 24) (local.get $element) (i64.const 0)
+        (call $topLayerTaskQueue (global.get $TOP_LAYER_TASK_TOGGLE) (local.get $element) (local.get $source)
+          (global.get $TOGGLE_STATE_CLOSED) (global.get $TOGGLE_STATE_OPEN))))))
+    (call $popoverFramePop (local.get $entry))
+    (i32.const -1))
+
+  ;; The validity check of a hide with $flags (P7, POPOVER_ATTRIBUTE_HIDE).
+  (func $popoverHideValidity (param $index i32) (param $document i64) (param $flags i32) (result i32)
+    (local $code i32)
+    (local.set $code (call $popoverValidity (local.get $index) (i32.const 1) (local.get $document)))
+    (if (i32.and (i32.eq (local.get $code) (i32.const 2)) (i32.ne (i32.and (local.get $flags) (global.get $POPOVER_ATTRIBUTE_HIDE)) (i32.const 0)))
+      (then (if (call $popoverShowing (call $handleForIndex (local.get $index))) (then (return (i32.const 1))) (else (return (i32.const 0))))))
+    (local.get $code))
+  ;; P6, hide popover: the element, its source, focusPreviousElement,
+  ;; fireEvents and throwExceptions.
+  (func $popoverHideStep (param $entry i32) (param $frame i32) (result i32)
+    (local $stage i32) (local $element i64) (local $index i32) (local $source i64) (local $flags i32) (local $throw i32)
+    (local $document i64) (local $record i32) (local $code i32) (local $state i32) (local $previous i64) (local $focused i64)
+    (local $pass i32)
+    (local.set $stage (i32.load offset=4 (local.get $frame)))
+    (local.set $element (i64.load offset=8 (local.get $frame)))
+    (local.set $index (i32.wrap_i64 (local.get $element)))
+    (local.set $source (i64.load offset=16 (local.get $frame)))
+    (local.set $flags (i32.load offset=24 (local.get $frame)))
+    (local.set $throw (i32.and (local.get $flags) (global.get $POPOVER_THROW)))
+    (local.set $pass (i32.and (local.get $flags) (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_FOCUS_PREVIOUS))))
+    (local.set $document (i64.load offset=56 (local.get $frame)))
+    (local.set $record (call $topLayerDocument (local.get $document) (i32.const 0)))
+    (if (i32.eqz (local.get $stage)) (then
+      (if (i32.eqz (call $inputFocusLive (local.get $element))) (then (return (call $popoverFrameEnd (local.get $entry) (i32.const 0) (i32.const 0)))))
+      (local.set $code (call $popoverHideValidity (local.get $index) (i64.const 0) (local.get $flags)))
+      (if (i32.ne (local.get $code) (i32.const 1))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (local.get $code)))))
+      (local.set $document (call $topLayerNodeDocument (local.get $index)))
+      (i64.store offset=56 (local.get $frame) (local.get $document))
+      (local.set $record (call $topLayerDocument (local.get $document) (i32.const 1)))
+      (local.set $state (call $topLayerElement (local.get $element) (i32.const 1)))
+      (if (i32.load offset=88 (local.get $state)) (then
+        (local.set $flags (i32.and (i32.or (local.get $flags) (global.get $POPOVER_NESTED_HIDE))
+          (i32.xor (global.get $POPOVER_FIRE_EVENTS) (i32.const -1))))))
+      (i32.store offset=88 (local.get $state) (i32.const 1))
+      (i32.store offset=104 (local.get $record) (i32.add (i32.load offset=104 (local.get $record)) (i32.const 1)))
+      (local.set $flags (i32.or (local.get $flags) (global.get $POPOVER_CLEANUP_OWED)))
+      (if (i32.ge_s (call $popoverListIndex (local.get $record) (global.get $POPOVER_MODE_AUTO) (local.get $element)) (i32.const 0))
+        (then (local.set $flags (i32.or (local.get $flags) (global.get $POPOVER_AUTO_CONTAINS)))))
+      (if (i32.ge_s (call $popoverListIndex (local.get $record) (global.get $POPOVER_MODE_HINT) (local.get $element)) (i32.const 0))
+        (then (local.set $flags (i32.or (local.get $flags) (global.get $POPOVER_HINT_CONTAINS)))))
+      (if (i32.eqz (i32.load offset=76 (local.get $state))) (then
+        (i32.store offset=24 (local.get $frame) (local.get $flags))
+        (i32.store offset=4 (local.get $frame) (i32.const 4))
+        (return (i32.const -1))))
+      (local.set $flags (i32.or (local.get $flags) (global.get $POPOVER_OPENED)))
+      (i32.store offset=24 (local.get $frame) (local.get $flags))
+      (i32.store offset=4 (local.get $frame) (i32.const 1))
+      (local.set $pass (i32.and (local.get $flags) (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_FOCUS_PREVIOUS))))
+      (if (i32.and (local.get $flags) (global.get $POPOVER_HINT_CONTAINS)) (then
+        (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_STACK) (local.get $element) (i64.const 0)
+          (i32.or (local.get $pass) (global.get $POPOVER_STACK_HINT)) (local.get $document)))))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 1)) (then
+      (i32.store offset=4 (local.get $frame) (i32.const 2))
+      (if (i64.eq (local.get $element) (i64.load offset=112 (local.get $record))) (then
+        (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_STACK) (i64.const 0) (i64.const 0)
+          (i32.or (local.get $pass) (global.get $POPOVER_STACK_HINT)) (local.get $document)))))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 2)) (then
+      (i32.store offset=4 (local.get $frame) (i32.const 3))
+      (if (i32.and (local.get $flags) (global.get $POPOVER_AUTO_CONTAINS)) (then
+        (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_STACK) (local.get $element) (i64.const 0)
+          (local.get $pass) (local.get $document)))))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 3)) (then
+      (local.set $code (call $popoverHideValidity (local.get $index) (local.get $document) (local.get $flags)))
+      (if (i32.ne (local.get $code) (i32.const 1))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (local.get $code)))))
+      (i32.store offset=4 (local.get $frame) (i32.const 4))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 4)) (then
+      (if (i32.and (local.get $flags) (global.get $POPOVER_FIRE_EVENTS)) (then
+        (return (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 5) (i32.const 19) (local.get $element) (local.get $source)
+          (call $toggleDetail (i32.const 0))))))
+      (call $topLayerRemoveNow (local.get $record) (local.get $element))
+      (i32.store offset=4 (local.get $frame) (i32.const 6))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 5)) (then
+      (local.set $code (call $popoverHideValidity (local.get $index) (local.get $document) (local.get $flags)))
+      (if (i32.ne (local.get $code) (i32.const 1))
+        (then (return (call $popoverFrameEnd (local.get $entry) (local.get $throw) (local.get $code)))))
+      (call $topLayerRequestRemoval (local.get $record) (local.get $element))
+      (i32.store offset=4 (local.get $frame) (i32.const 6))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 6)) (then
+      (call $popoverHidden (local.get $record) (call $topLayerElement (local.get $element) (i32.const 1)))
+      (return (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 7) (i32.const 23) (local.get $element) (i64.const 0) (i32.const 0)))))
+    (if (i32.eq (local.get $stage) (i32.const 7)) (then
+      (if (i32.and (local.get $flags) (global.get $POPOVER_FIRE_EVENTS)) (then
+        (return (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 8) (i32.const 24) (local.get $element) (i64.const 0)
+          (call $topLayerTaskQueue (global.get $TOP_LAYER_TASK_TOGGLE) (local.get $element) (local.get $source)
+            (global.get $TOGGLE_STATE_OPEN) (global.get $TOGGLE_STATE_CLOSED))))))
+      (i32.store offset=4 (local.get $frame) (i32.const 8))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 8)) (then
+      (i32.store offset=4 (local.get $frame) (i32.const 9))
+      (local.set $state (call $topLayerElement (local.get $element) (i32.const 1)))
+      (local.set $previous (i64.load offset=16 (local.get $state)))
+      (if (i64.eqz (local.get $previous)) (then (return (i32.const -1))))
+      ;; The previously focused element takes the focus back when the focus
+      ;; is inside the popover; the viewport does not scroll.
+      (call $selectionRetainNode (local.get $previous) (i32.const 1))
+      (call $topLayerRetainSet (i32.add (local.get $state) (i32.const 16)) (i64.const 0))
+      (local.set $focused (call $inputFocusGet (local.get $document) (i32.const 1)))
+      (if (i32.and (i32.and (i32.ne (i32.and (local.get $flags) (global.get $POPOVER_FOCUS_PREVIOUS)) (i32.const 0))
+            (i64.ne (local.get $focused) (i64.const 0)))
+          (i32.and (call $inputFocusContains (local.get $index) (i32.wrap_i64 (local.get $focused)))
+            (i32.ne (call $inputFocusLive (local.get $previous)) (i32.const 0)))) (then
+        (local.set $code (call $popoverAction (local.get $entry) (local.get $frame) (i32.const 9) (i32.const 11) (local.get $previous) (i64.const 0) (i32.const 0)))
+        (call $selectionRetainNode (local.get $previous) (i32.const -1))
+        (return (local.get $code))))
+      (call $selectionRetainNode (local.get $previous) (i32.const -1))
+      (return (i32.const -1))))
+    (call $topLayerWatcherDestroy (local.get $record) (local.get $element) (global.get $TOP_LAYER_WATCHER_POPOVER))
+    (call $popoverFramePop (local.get $entry))
+    (i32.const -1))
+
+  ;; Hide popover stack until (the endpoint, the list of POPOVER_STACK_HINT
+  ;; or auto, focusPreviousElement and fireEvents): each popover above the
+  ;; endpoint hides, last first; then each popover that showed meanwhile
+  ;; hides without events.
+  (func $popoverStackStep (param $entry i32) (param $frame i32) (result i32)
+    (local $stage i32) (local $flags i32) (local $mode i32) (local $record i32) (local $list i32) (local $count i32)
+    (local $last i32) (local $cursor i32) (local $item i64) (local $at i32)
+    (local.set $stage (i32.load offset=4 (local.get $frame)))
+    (local.set $flags (i32.load offset=24 (local.get $frame)))
+    (local.set $mode (select (global.get $POPOVER_MODE_HINT) (global.get $POPOVER_MODE_AUTO)
+      (i32.ne (i32.and (local.get $flags) (global.get $POPOVER_STACK_HINT)) (i32.const 0))))
+    (local.set $record (call $topLayerDocument (i64.load offset=56 (local.get $frame)) (i32.const 1)))
+    (if (i32.eqz (local.get $stage)) (then
+      (local.set $list (call $popoverListCopy (local.get $record) (local.get $mode) (i32.const 0)))
+      (local.set $count (global.get $popoverListLength))
+      (local.set $last (i32.add (call $popoverListIndex (local.get $record) (local.get $mode) (i64.load offset=8 (local.get $frame))) (i32.const 1)))
+      ;; The popovers to hide: the list from the endpoint on, reversed.
+      (i32.store offset=36 (local.get $frame) (call $allocate (i32.add (i32.shl (i32.sub (local.get $count) (local.get $last)) (i32.const 3)) (i32.const 8))))
+      (i32.store offset=40 (local.get $frame) (i32.sub (local.get $count) (local.get $last)))
+      (local.set $at (i32.const 0))
+      (block $done (loop $hide
+        (br_if $done (i32.ge_u (local.get $at) (i32.sub (local.get $count) (local.get $last))))
+        (i64.store (i32.add (i32.load offset=36 (local.get $frame)) (i32.shl (local.get $at) (i32.const 3)))
+          (i64.load (i32.add (local.get $list) (i32.shl (i32.sub (i32.sub (local.get $count) (i32.const 1)) (local.get $at)) (i32.const 3)))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $hide)))
+      ;; The popovers to keep: the list up to the endpoint.
+      (i32.store offset=48 (local.get $frame) (local.get $list))
+      (i32.store offset=52 (local.get $frame) (local.get $last))
+      (i32.store offset=4 (local.get $frame) (i32.const 1))
+      (return (i32.const -1))))
+    (local.set $cursor (i32.load offset=44 (local.get $frame)))
+    (if (i32.lt_u (local.get $cursor) (i32.load offset=40 (local.get $frame))) (then
+      (i32.store offset=44 (local.get $frame) (i32.add (local.get $cursor) (i32.const 1)))
+      (local.set $item (i64.load (i32.add (i32.load offset=36 (local.get $frame)) (i32.shl (local.get $cursor) (i32.const 3)))))
+      (if (i32.and (i32.eq (local.get $stage) (i32.const 2))
+          (call $popoverListHolds (i32.load offset=48 (local.get $frame)) (i32.load offset=52 (local.get $frame)) (local.get $item)))
+        (then (return (i32.const -1))))
+      (if (i32.eqz (call $inputFocusLive (local.get $item))) (then (return (i32.const -1))))
+      (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_HIDE) (local.get $item) (i64.const 0)
+        (i32.and (local.get $flags)
+          (select (global.get $POPOVER_FOCUS_PREVIOUS) (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_FOCUS_PREVIOUS))
+            (i32.eq (local.get $stage) (i32.const 2))))
+        (i64.const 0)))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 1)) (then
+      ;; The popovers that showed while the others hid hide without events.
+      (call $free (i32.load offset=36 (local.get $frame)))
+      (i32.store offset=36 (local.get $frame) (call $popoverListCopy (local.get $record) (local.get $mode) (i32.const 1)))
+      (i32.store offset=40 (local.get $frame) (global.get $popoverListLength))
+      (i32.store offset=44 (local.get $frame) (i32.const 0))
+      (i32.store offset=4 (local.get $frame) (i32.const 2))
+      (return (i32.const -1))))
+    (call $popoverFramePop (local.get $entry))
+    (i32.const -1))
+
+  ;; Hide popovers until (the endpoint, or the whole document for 0;
+  ;; focusPreviousElement and fireEvents): the hint stack until the
+  ;; endpoint, then the auto stack until the endpoint, or until the hint
+  ;; stack parent when the endpoint is a hint popover.
+  (func $popoverUntilStep (param $entry i32) (param $frame i32) (result i32)
+    (local $stage i32) (local $flags i32) (local $record i32) (local $endpoint i64) (local $pass i32)
+    (local.set $stage (i32.load offset=4 (local.get $frame)))
+    (local.set $flags (i32.load offset=24 (local.get $frame)))
+    (local.set $pass (i32.and (local.get $flags) (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_FOCUS_PREVIOUS))))
+    (local.set $record (call $topLayerDocument (i64.load offset=56 (local.get $frame)) (i32.const 1)))
+    (local.set $endpoint (i64.load offset=8 (local.get $frame)))
+    (if (i32.eqz (local.get $stage)) (then
+      (if (i32.ge_s (call $popoverListIndex (local.get $record) (global.get $POPOVER_MODE_HINT) (local.get $endpoint)) (i32.const 0))
+        (then (i32.store offset=24 (local.get $frame) (i32.or (local.get $flags) (global.get $POPOVER_ENDPOINT_HINT)))))
+      (i32.store offset=4 (local.get $frame) (i32.const 1))
+      (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_STACK) (local.get $endpoint) (i64.const 0)
+        (i32.or (local.get $pass) (global.get $POPOVER_STACK_HINT)) (i64.load offset=56 (local.get $frame))))
+      (return (i32.const -1))))
+    (if (i32.eq (local.get $stage) (i32.const 1)) (then
+      (i32.store offset=4 (local.get $frame) (i32.const 2))
+      (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_STACK)
+        (select (i64.load offset=112 (local.get $record)) (local.get $endpoint)
+          (i32.ne (i32.and (local.get $flags) (global.get $POPOVER_ENDPOINT_HINT)) (i32.const 0)))
+        (i64.const 0) (local.get $pass) (i64.load offset=56 (local.get $frame))))
+      (return (i32.const -1))))
+    (call $popoverFramePop (local.get $entry))
+    (i32.const -1))
+
+  ;; D2, D3: show() and showModal() hide the popovers above the topmost
+  ;; popover ancestor of dialog $index, or all of them, with events and
+  ;; without focus restore; the activation continues at $after.
+  (func $popoverDialogHide (param $entry i32) (param $index i32) (param $after i32) (result i32)
+    (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_UNTIL)
+      (call $popoverTopmostAncestor (local.get $index) (i64.const 0)) (i64.const 0)
+      (global.get $POPOVER_FIRE_EVENTS) (call $topLayerNodeDocument (local.get $index))))
+    (call $popoverFramesStart (local.get $entry) (local.get $after)))
+  ;; P11, the popover target attribute activation behavior of the click
+  ;; activation $entry, before its form submission: -1 when the frames of
+  ;; a show or a hide run (the activation continues at stage 13), else -2.
+  (func $popoverTargetActivation (param $entry i32) (result i32)
+    (local $node i32) (local $popover i32) (local $handle i64) (local $attribute i32) (local $action i32) (local $showing i32)
+    (local.set $node (i32.wrap_i64 (i64.load offset=40 (local.get $entry))))
+    (if (i32.eqz (call $inputFocusLive (i64.load offset=40 (local.get $entry)))) (then (return (i32.const -2))))
+    (local.set $popover (call $popoverTargetElement (local.get $node)))
+    (if (i32.eqz (local.get $popover)) (then (return (i32.const -2))))
+    (local.set $handle (call $handleForIndex (local.get $popover)))
+    ;; popovertargetaction: 1 show, 2 hide, 0 toggle (missing or invalid).
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $node)) (i32.const 0x036c3698) (i32.const 19)))
+    (if (local.get $attribute) (then
+      (if (call $attributeNameMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (i32.const 0x036c36b8) (i32.const 4) (i32.const 1)) (then (local.set $action (i32.const 1))))
+      (if (call $attributeNameMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (i32.const 0x036c36bc) (i32.const 4) (i32.const 1)) (then (local.set $action (i32.const 2))))))
+    (local.set $showing (call $popoverShowing (local.get $handle)))
+    (if (i32.and (i32.eq (local.get $action) (i32.const 1)) (local.get $showing)) (then (return (i32.const -2))))
+    (if (i32.and (i32.eq (local.get $action) (i32.const 2)) (i32.eqz (local.get $showing))) (then (return (i32.const -2))))
+    (if (local.get $showing)
+      (then (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_HIDE) (local.get $handle) (call $handleForIndex (local.get $node))
+        (i32.or (global.get $POPOVER_FIRE_EVENTS) (global.get $POPOVER_FOCUS_PREVIOUS)) (i64.const 0))))
+      (else
+        (if (i32.ne (call $popoverValidity (local.get $popover) (i32.const 0) (i64.const 0)) (i32.const 1)) (then (return (i32.const -2))))
+        (drop (call $popoverFramePush (local.get $entry) (global.get $POPOVER_FRAME_SHOW) (local.get $handle) (call $handleForIndex (local.get $node))
+          (i32.const 0) (i64.const 0)))))
+    (call $popoverFramesStart (local.get $entry) (i32.const 13)))
+
+  ;; Whether $handle's popover visibility state is showing (togglePopover()
+  ;; returns it, :popover-open matches it).
+  (func (export "popover_showing") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $popoverShowing (local.get $handle)))
+  ;; Takes the hide that a change of $handle's popover attribute owes (P12):
+  ;; 1 when the binding runs INPUT_ACTIVATION_POPOVER_ATTRIBUTE next.
+  (func (export "popover_attribute_take") (param $handle i64) (result i32)
+    (local $record i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $record (call $topLayerElement (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=96 (local.get $record))) (then (return (i32.const 0))))
+    (i32.store offset=96 (local.get $record) (i32.const 0))
+    (call $popoverShowing (local.get $handle)))
+  ;; popoverTargetElement: the popovertarget-associated element, or 0.
+  (func (export "popover_target_element") (param $handle i64) (result i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i64.const 0))))
+    (call $handleForIndex (call $popoverTargetAssociated (i32.wrap_i64 (local.get $handle)))))
+  ;; The explicitly set popovertarget element of $handle, after the binding
+  ;; set the attribute to the empty string.
+  (func (export "popover_target_element_set") (param $handle i64) (param $element i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $element))) (then (return (i32.const 0))))
+    (i64.store offset=104 (call $topLayerElement (local.get $handle) (i32.const 1)) (local.get $element))
+    (i32.const 1))

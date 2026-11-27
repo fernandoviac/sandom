@@ -1,0 +1,399 @@
+  ;; Scene builds and DOM publications share one immutable UTF-8 arena. The
+  ;; allocator owns an eight-byte prefix; all exposed pointers address payload.
+  (func $publicationTextArenaRetain (param $pointer i32)
+    (if (local.get $pointer)
+      (then (i32.store (i32.sub (local.get $pointer) (i32.const 8))
+        (i32.add (i32.load (i32.sub (local.get $pointer) (i32.const 8))) (i32.const 1))))))
+  (func $publicationTextArenaRelease (param $pointer i32)
+    (local $owner i32) (local $references i32)
+    (if (i32.eqz (local.get $pointer)) (then (return)))
+    (local.set $owner (i32.sub (local.get $pointer) (i32.const 8)))
+    (local.set $references (i32.sub (i32.load (local.get $owner)) (i32.const 1)))
+    (if (local.get $references)
+      (then (i32.store (local.get $owner) (local.get $references)))
+      (else (call $free (local.get $owner)))))
+
+  ;; Capture the DOM build's text metadata before another build or cascade can
+  ;; replace it. Run40 is the text_prepare input ABI. Offsets 32 and 36 hold
+  ;; the offset map of the row's text-transform in the text arena
+  ;; ($sceneTextMapRows) and its entry count, or 0 and 0.
+  (func $publicationTextCapture (param $publication i32) (result i32)
+    (local $count i32) (local $index i32) (local $rows i32) (local $row i32)
+    (local $run i32) (local $kind i32) (local $flags i32)
+    (local.set $count (i32.load offset=4 (local.get $publication)))
+    (local.set $rows (call $tryAllocate (i32.mul (local.get $count) (i32.const 40))))
+    (if (i32.eqz (local.get $rows))
+      (then (call $coreTransportAllocationError (i32.mul (local.get $count) (i32.const 40))) (return (i32.const 0))))
+    (i32.store offset=96 (local.get $publication) (local.get $rows))
+    (memory.fill (local.get $rows) (i32.const 0) (i32.mul (local.get $count) (i32.const 40)))
+    (i32.store offset=88 (local.get $publication) (global.get $sceneTextArena))
+    (i32.store offset=92 (local.get $publication) (global.get $sceneTextArenaLength))
+    (call $publicationTextArenaRetain (global.get $sceneTextArena))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (global.get $sceneOutput) (i32.mul (local.get $index) (global.get $SceneBuildBox_SIZE))))
+      (local.set $run (i32.add (local.get $rows) (i32.mul (local.get $index) (i32.const 40))))
+      (local.set $kind (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))))
+      ;; SVG text is an element box carrying its own direct text span.
+      (local.set $flags (i32.or (i32.eq (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_display))) (i32.const 23))
+        (call $sceneTextKind (local.get $kind))))
+      (i32.store (local.get $run) (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textPointer))))
+      (i32.store offset=4 (local.get $run) (i32.load (i32.add (local.get $row) (global.get $SceneBuildBox_textLength))))
+      (i32.store offset=8 (local.get $run) (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_whiteSpace))))
+      (i32.store offset=12 (local.get $run) (i32.or (local.get $flags)
+        (i32.shr_u (i32.and (i32.load16_u (i32.add (local.get $row) (global.get $SceneBuildBox_flags))) (i32.const 32)) (i32.const 4))))
+      (i32.store offset=16 (local.get $run) (i32.const -1))
+      (i32.store offset=20 (local.get $run) (local.get $index))
+      (f32.store offset=28 (local.get $run) (f32.demote_f64 (f64.load (i32.add (local.get $row) (global.get $SceneBuildBox_letterSpacing)))))
+      (i32.store offset=32 (local.get $run) (i32.load (i32.add (global.get $sceneTextMapRows) (i32.shl (local.get $index) (i32.const 3)))))
+      (i32.store offset=36 (local.get $run) (i32.load offset=4 (i32.add (global.get $sceneTextMapRows) (i32.shl (local.get $index) (i32.const 3)))))
+      ;; A row under text-overflow (box flag 32) records its marker. An
+      ;; element row names its element, another row its context element
+      ;; (core-transport.watpart's record writer).
+      (if (i32.and (i32.load16_u (i32.add (local.get $row) (global.get $SceneBuildBox_flags))) (i32.const 32))
+        (then (call $publicationMarkerCapture (local.get $publication) (local.get $index)
+          (select
+            (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_handle)))
+            (i64.load (i32.add (local.get $row) (global.get $SceneBuildBox_context)))
+            (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 11)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rows)))
+    (i32.const 1))
+
+  ;; The text-overflow marker (CSS Overflow 4 §3.2) of row $index, whose
+  ;; element is $context: the <string> of the nearest inclusive ancestor
+  ;; whose text-overflow is not clip, decoded and copied into the
+  ;; publication's marker table (offset 148: one {pointer, byte length}
+  ;; per row, a pointer of 0 for the ellipsis). A marker keeps at most 255
+  ;; bytes, cut at a character boundary.
+  (func $publicationMarkerCapture (param $publication i32) (param $index i32) (param $context i64)
+    (local $table i32) (local $node i32) (local $slot i32) (local $length i32) (local $copy i32)
+    (if (i64.eqz (local.get $context)) (then (return)))
+    (local.set $node (call $scopeRequireElement (local.get $context)))
+    (block $found (loop $ancestors
+      (if (i32.eqz (local.get $node)) (then (return)))
+      (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return)))
+      (global.set $engineStoreRecord (global.get $computedCurrent))
+      (local.set $slot (call $engineScalar (i32.const 0x03607470) (i32.const 12)))
+      (br_if $found (i32.and (i32.ne (local.get $slot) (i32.const 0))
+        (i32.eqz (call $engineSlotIsString (local.get $slot) (i32.const 0x03602741) (i32.const 4)))))
+      (local.set $node (call $htmlHintParentElement (local.get $node)))
+      (br $ancestors)))
+    (if (i32.eqz (call $fieldIsQuotedString (call $engineSlotText (local.get $slot)) (i32.load offset=56 (local.get $slot))))
+      (then (return)))
+    (local.set $length (global.get $cssStringLength))
+    (if (i32.gt_u (local.get $length) (i32.const 255))
+      (then
+        (local.set $length (i32.const 255))
+        (block $boundary (loop $back
+          (br_if $boundary (i32.ne (i32.and (i32.load8_u (i32.add (global.get $cssStringPointer) (local.get $length))) (i32.const 0xc0)) (i32.const 0x80)))
+          (local.set $length (i32.sub (local.get $length) (i32.const 1)))
+          (br $back)))))
+    (local.set $table (i32.load offset=148 (local.get $publication)))
+    (if (i32.eqz (local.get $table))
+      (then
+        (local.set $table (call $allocate (i32.shl (i32.load offset=4 (local.get $publication)) (i32.const 3))))
+        (memory.fill (local.get $table) (i32.const 0) (i32.shl (i32.load offset=4 (local.get $publication)) (i32.const 3)))
+        (i32.store offset=148 (local.get $publication) (local.get $table))))
+    ;; An empty marker keeps a pointer of its own, so it is no ellipsis.
+    (local.set $copy (call $allocate (select (local.get $length) (i32.const 1) (local.get $length))))
+    (memory.copy (local.get $copy) (global.get $cssStringPointer) (local.get $length))
+    (i32.store (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 3))) (local.get $copy))
+    (i32.store offset=4 (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 3))) (local.get $length)))
+
+  (func $publicationMarkersFree (param $publication i32)
+    (local $table i32) (local $index i32)
+    (local.set $table (i32.load offset=148 (local.get $publication)))
+    (if (i32.eqz (local.get $table)) (then (return)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $publication))))
+      (call $free (i32.load (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (call $free (local.get $table)))
+
+  ;; A transient marker table of the $count runs of $publication, or 0
+  ;; when no row has a captured marker.
+  (func $publicationMarkersGather (param $publication i32) (param $count i32) (result i32)
+    (local $table i32) (local $index i32) (local $source i32) (local $sourceTable i32) (local $sourceIndex i32)
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $source (i32.load (i32.add (i32.load offset=104 (local.get $publication)) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (local.get $source)
+        (then
+          (local.set $sourceTable (i32.load offset=148 (local.get $source)))
+          (local.set $sourceIndex (i32.load offset=20 (i32.add (global.get $directTextRuns) (i32.mul (local.get $index) (i32.const 40)))))
+          (if (i32.and (i32.ne (local.get $sourceTable) (i32.const 0)) (i32.lt_u (local.get $sourceIndex) (i32.load offset=4 (local.get $source))))
+            (then
+              (if (i32.eqz (local.get $table))
+                (then
+                  (local.set $table (call $allocateTransient (i32.shl (local.get $count) (i32.const 3))))
+                  (memory.fill (local.get $table) (i32.const 0) (i32.shl (local.get $count) (i32.const 3)))))
+              (i64.store (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 3)))
+                (i64.load (i32.add (local.get $sourceTable) (i32.shl (local.get $sourceIndex) (i32.const 3)))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rows)))
+    (local.get $table))
+
+  (func (export "engine_record_publication_text") (param $handle i32) (result i32)
+    (local $publication i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $handle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=88 (local.get $publication)) (i32.load offset=92 (local.get $publication)))
+    (i32.const 1))
+
+  ;; Source references are native retained ownership, not handles looked up
+  ;; again after the serialized scene's host wrapper releases its publication.
+  (func $directRetainTextSource (param $publication i32) (param $index i32) (param $source i32) (param $sourceIndex i32)
+    (local $entry i32) (local $previous i32) (local $run i32)
+    (local.set $entry (i32.add (i32.load offset=104 (local.get $publication)) (i32.mul (local.get $index) (i32.const 4))))
+    (local.set $previous (i32.load (local.get $entry)))
+    (if (local.get $source)
+      (then (i32.store offset=100 (local.get $source) (i32.add (i32.load offset=100 (local.get $source)) (i32.const 1)))))
+    (i32.store (local.get $entry) (local.get $source))
+    (local.set $run (i32.add (i32.load offset=96 (local.get $publication)) (i32.mul (local.get $index) (i32.const 40))))
+    (if (local.get $source)
+      (then (memory.copy (local.get $run)
+        (i32.add (i32.load offset=96 (local.get $source)) (i32.mul (local.get $sourceIndex) (i32.const 40))) (i32.const 40)))
+      (else (memory.fill (local.get $run) (i32.const 0) (i32.const 40))))
+    ;; An authored subset's implicit source index is local to that subset.
+    ;; Preserve explicit inspection indices; otherwise use the destination row.
+    (if (local.get $source) (then
+      (if (i32.eq (i32.load offset=48 (local.get $source)) (i32.const -1)) (then
+        (if (i32.eqz (call $directKind (call $directGet
+          (call $directAt (i32.load offset=140 (local.get $source)) (local.get $sourceIndex))
+          (i32.const 0x1f7877d7))))
+          (then (i32.store offset=20 (local.get $run) (local.get $index))))))))
+    (if (local.get $previous) (then (call $publicationFree (local.get $previous)))))
+
+  ;; Whether row $previousIndex of direct publication $previous retains the
+  ;; run that row $index of $publication retains: the same text bytes, the
+  ;; same offset map entries and the same run words, apart from the
+  ;; addresses of the text and of the map, the parent edge (offset 16) and
+  ;; the source row (offset 20). A publication without runs answers no.
+  (func $directRunEqual (param $previous i32) (param $previousIndex i32)
+    (param $publication i32) (param $index i32) (result i32)
+    (local $before i32) (local $after i32) (local $length i32)
+    (if (i32.or (i32.eqz (i32.load offset=96 (local.get $previous))) (i32.eqz (i32.load offset=96 (local.get $publication))))
+      (then (return (i32.const 0))))
+    (local.set $before (i32.add (i32.load offset=96 (local.get $previous)) (i32.mul (local.get $previousIndex) (i32.const 40))))
+    (local.set $after (i32.add (i32.load offset=96 (local.get $publication)) (i32.mul (local.get $index) (i32.const 40))))
+    (local.set $length (i32.load offset=4 (local.get $after)))
+    (if (i32.or (i32.ne (local.get $length) (i32.load offset=4 (local.get $before)))
+          (i32.or (call $bytesDiffer (i32.add (local.get $before) (i32.const 8)) (i32.add (local.get $after) (i32.const 8)) (i32.const 8))
+            (i32.or (call $bytesDiffer (i32.add (local.get $before) (i32.const 24)) (i32.add (local.get $after) (i32.const 24)) (i32.const 8))
+              (i32.eqz (call $directRunMapsEqual (local.get $before) (local.get $after))))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 1))))
+    (i32.eqz (call $bytesDiffer (i32.load (local.get $before)) (i32.load (local.get $after)) (local.get $length))))
+
+  ;; Whether runs $before and $after have the same offset map entries
+  ;; (offsets 32 and 36), wherever the maps are.
+  (func $directRunMapsEqual (param $before i32) (param $after i32) (result i32)
+    (if (i32.ne (i32.load offset=36 (local.get $before)) (i32.load offset=36 (local.get $after)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=36 (local.get $after))) (then (return (i32.const 1))))
+    (i32.eqz (call $bytesDiffer (i32.load offset=32 (local.get $before)) (i32.load offset=32 (local.get $after))
+      (i32.shl (i32.load offset=36 (local.get $after)) (i32.const 2)))))
+
+  ;; Before engine_direct_rebase moves row $index of direct publication
+  ;; $publication to row $sourceIndex of $target: when the last preparation
+  ;; built the row's run from the text that the row retains now, and the
+  ;; target's run holds the same bytes and offset map, that run names the
+  ;; target's text and map. The preparation's proof
+  ;; (engine_record_text_run_prepared, which compares the text and map
+  ;; pointers) then holds across the rebase, and the run names no text of a
+  ;; publication that the rebase can free.
+  (func $directTextRunRebase (param $publication i32) (param $index i32) (param $target i32) (param $sourceIndex i32)
+    (local $prepared i32) (local $run i32) (local $next i32) (local $length i32)
+    (if (i32.or
+          (i32.or (i32.eqz (global.get $directTextRuns))
+            (i32.ne (global.get $directTextRunCount) (global.get $directInputCount)))
+          (i32.or (i32.eqz (i32.load offset=96 (local.get $publication)))
+            (i32.eqz (i32.load offset=96 (local.get $target)))))
+      (then (return)))
+    (local.set $prepared (i32.add (global.get $directTextRuns) (i32.mul (local.get $index) (i32.const 40))))
+    (local.set $run (i32.add (i32.load offset=96 (local.get $publication)) (i32.mul (local.get $index) (i32.const 40))))
+    (local.set $next (i32.add (i32.load offset=96 (local.get $target)) (i32.mul (local.get $sourceIndex) (i32.const 40))))
+    (local.set $length (i32.load offset=4 (local.get $run)))
+    (if (i32.or
+          (i32.ne (i32.load (local.get $prepared)) (i32.load (local.get $run)))
+          (i32.or (i32.ne (i32.load offset=4 (local.get $prepared)) (local.get $length))
+            (i32.ne (i32.load offset=4 (local.get $next)) (local.get $length))))
+      (then (return)))
+    (if (i32.and (i32.ne (local.get $length) (i32.const 0))
+          (call $bytesDiffer (i32.load (local.get $run)) (i32.load (local.get $next)) (local.get $length)))
+      (then (return)))
+    (if (i32.eqz (call $directRunMapsEqual (local.get $run) (local.get $next))) (then (return)))
+    (i32.store (local.get $prepared) (i32.load (local.get $next)))
+    (i32.store offset=32 (local.get $prepared) (i32.load offset=32 (local.get $next))))
+
+  (global $directTextRuns (mut i32) (i32.const 0))
+  ;; Rows of the last preparation that built $directTextRuns into a batch; 0
+  ;; while no batch describes them.
+  (global $directTextRunCount (mut i32) (i32.const 0))
+  ;; The text batch handle of the last preparation that built
+  ;; $directTextRuns ($directTextRunCount rows); 0 while none does.
+  (global $directTextRunBatch (mut i32) (i32.const 0))
+  ;; One run that engine_record_text_run_prepared builds for comparison.
+  (global $directTextRunCandidate (mut i32) (i32.const 0))
+  (data (i32.const 0x036e7800) "Text run index is outside the direct publication rows")
+  (data (i32.const 0x036e7840) "No direct publication holds text runs")
+  (func $directTextMode (param $value i32) (result i32)
+    (if (call $directIs (local.get $value) (i32.const 0x8e3ffa5e)) (then (return (i32.const 1))))
+    (if (call $directIs (local.get $value) (i32.const 0x4a7ab7e6)) (then (return (i32.const 2))))
+    (if (call $directIs (local.get $value) (i32.const 0xab2d5a19)) (then (return (i32.const 3))))
+    (if (call $directIs (local.get $value) (i32.const 0x9206688b)) (then (return (i32.const 4))))
+    (if (call $directIs (local.get $value) (i32.const 0xb170bf58)) (then (return (i32.const 5))))
+    (i32.const 0))
+
+  ;; Writes the run of row $index of the direct publication into the 40
+  ;; bytes at $run, parent edge (offset 16) excepted: -1 there. The run of a
+  ;; row without text names itself as its zero-length span.
+  (func $directTextRunBuild (param $publication i32) (param $index i32) (param $run i32)
+    (local $node i32) (local $value i32) (local $flags i32)
+    (memory.fill (local.get $run) (i32.const 0) (i32.const 40))
+    (local.set $node (call $directAt (global.get $directNodes) (local.get $index)))
+    (if (i32.load (i32.add (i32.load offset=104 (local.get $publication)) (i32.mul (local.get $index) (i32.const 4))))
+      (then (memory.copy (local.get $run)
+        (i32.add (i32.load offset=96 (local.get $publication)) (i32.mul (local.get $index) (i32.const 40))) (i32.const 40)))
+      (else
+        (i32.store offset=20 (local.get $run) (local.get $index))
+        (local.set $flags (call $directIs (call $directGet (local.get $node) (i32.const 0x4569f715)) (i32.const 0xbde64e3e)))
+        (if (local.get $flags)
+          (then
+            (local.set $value (call $directGet (local.get $node) (i32.const 0xbde64e3e)))
+            (if (i32.eq (call $directKind (local.get $value)) (i32.const 2))
+              (then
+                (i32.store (local.get $run) (call $directPayload (local.get $value)))
+                (i32.store offset=4 (local.get $run) (call $directCount (local.get $value)))))))
+        (i32.store offset=12 (local.get $run) (local.get $flags))))
+    (i32.store offset=16 (local.get $run) (i32.const -1))
+    ;; A zero-length span has no source bytes. Canonicalize its pointer even
+    ;; when a retained authored source supplied its own empty-run address.
+    (if (i32.eqz (i32.load offset=4 (local.get $run))) (then (i32.store (local.get $run) (local.get $run))))
+    (local.set $value (call $directGet (local.get $node) (i32.const 0x0044e180)))
+    (if (call $directKind (local.get $value)) (then (i32.store offset=8 (local.get $run) (call $directTextMode (local.get $value)))))
+    (if (call $directIs (call $directGet (local.get $node) (i32.const 0x1a4c4a3c)) (i32.const 0x810b6cc2))
+      (then (i32.store offset=12 (local.get $run) (i32.or (i32.load offset=12 (local.get $run)) (i32.const 2)))))
+    (local.set $value (call $directGet (local.get $node) (i32.const 0x1f7877d7)))
+    (if (call $directKind (local.get $value))
+      (then (i32.store offset=20 (local.get $run) (call $directPaintU32 (call $directNumber (local.get $value) (f64.const 0))))))
+    (local.set $value (call $directGet (local.get $node) (i32.const 0x1b89c90d)))
+    (if (call $directKind (local.get $value))
+      (then (i32.store offset=24 (local.get $run) (call $directPaintU32 (call $directNumber (local.get $value) (f64.const 0))))))
+    (local.set $value (call $directGet (local.get $node) (i32.const 0xb3edcbc6)))
+    (if (call $directKind (local.get $value))
+      (then (f32.store offset=28 (local.get $run) (f32.demote_f64 (call $directNumber (local.get $value) (f64.const 0)))))))
+
+  (func $engineRecordPrepareText (export "engine_record_prepare_text") (result i32)
+    (local $publication i32) (local $count i32) (local $index i32) (local $handle i32)
+    (local $children i32) (local $child i32) (local $childIndex i32) (local $childNumber f64)
+    (call $beginOperation)
+    (global.set $renderer_engine_textPrepareError (i32.const 0))
+    (global.set $directTextRunCount (i32.const 0))
+    (global.set $directTextRunBatch (i32.const 0))
+    (local.set $publication (global.get $directPublication))
+    (if (i32.eqz (local.get $publication))
+      (then (global.set $renderer_engine_textPrepareError (i32.const 3)) (return (i32.const 0))))
+    (local.set $count (global.get $directInputCount))
+    (global.set $directTextRuns (call $frameRetain (global.get $directTextRuns) (i32.mul (local.get $count) (i32.const 40))))
+    (if (i32.eqz (global.get $directTextRuns))
+      (then (global.set $renderer_engine_textPrepareError (i32.const 2)) (return (i32.const 0))))
+    (block $done (loop $runs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (call $directTextRunBuild (local.get $publication) (local.get $index)
+        (i32.add (global.get $directTextRuns) (i32.mul (local.get $index) (i32.const 40))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $runs)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $parents
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $children (call $directGet (call $directAt (global.get $directNodes) (local.get $index)) (i32.const 0x67a9c9d2)))
+      (local.set $child (i32.const 0))
+      (block $childrenDone (loop $children
+        (br_if $childrenDone (i32.ge_u (local.get $child) (call $directCount (local.get $children))))
+        (local.set $childNumber (call $directNumber (call $directAt (local.get $children) (local.get $child)) (f64.const nan)))
+        (local.set $childIndex (i32.trunc_sat_f64_u (local.get $childNumber)))
+        (if (i32.or (f64.ne (local.get $childNumber) (f64.convert_i32_u (local.get $childIndex))) (i32.ge_u (local.get $childIndex) (local.get $count)))
+          (then (global.set $renderer_engine_textPrepareError (i32.const 7)) (return (i32.const 0))))
+        (i32.store offset=16 (i32.add (global.get $directTextRuns) (i32.mul (local.get $childIndex) (i32.const 40))) (local.get $index))
+        (local.set $child (i32.add (local.get $child) (i32.const 1)))
+        (br $children)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parents)))
+    ;; The rows' text-overflow markers: a DOM row takes the marker its
+    ;; source publication captured for it ($publicationMarkerCapture), at
+    ;; the source row index the run carries at offset 20.
+    (global.set $renderer_engine_textPrepareMarkers (call $publicationMarkersGather (local.get $publication) (local.get $count)))
+    (global.set $renderer_engine_textPrepareMarkerCount
+      (select (local.get $count) (i32.const 0) (i32.ne (global.get $renderer_engine_textPrepareMarkers) (i32.const 0))))
+    (local.set $handle (call $renderer_engine_textPrepare (global.get $directTextRuns) (local.get $count)))
+    (global.set $renderer_engine_textPrepareMarkers (i32.const 0))
+    (global.set $renderer_engine_textPrepareMarkerCount (i32.const 0))
+    (if (local.get $handle)
+      (then
+        (global.set $directTextRunCount (local.get $count))
+        (global.set $directTextRunBatch (local.get $handle))))
+    (local.get $handle))
+
+  ;; 1 when the run engine_record_prepare_text would build now for row $index
+  ;; is, byte for byte with its text pointer, the run its last successful
+  ;; preparation built: that preparation's result for the row still holds.
+  ;; The parent edge is proven through the retained parent's children list,
+  ;; or, for a row the last preparation found no parent for (the root),
+  ;; through every row's children list not naming it. 0 when the run
+  ;; differs or no preparation of this row count exists. An index outside
+  ;; the rows is an IndexSizeError.
+  (func $engineRecordTextRunPrepared (export "engine_record_text_run_prepared") (param $index i32) (result i32)
+    (local $publication i32) (local $count i32) (local $retained i32) (local $candidate i32)
+    (local $parent i32)
+    (call $beginOperation)
+    (local.set $publication (global.get $directPublication))
+    (if (i32.eqz (local.get $publication))
+      (then (call $setError (i32.const 9) (i32.const 0x036e7840) (i32.const 37) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $count (global.get $directInputCount))
+    (if (i32.ge_u (local.get $index) (local.get $count))
+      (then (call $setError (i32.const 8) (i32.const 0x036e7800) (i32.const 53) (local.get $index) (local.get $count)) (return (i32.const 0))))
+    (if (i32.or (i32.eqz (global.get $directTextRuns)) (i32.ne (global.get $directTextRunCount) (local.get $count)))
+      (then (return (i32.const 0))))
+    (global.set $directTextRunCandidate (call $frameRetain (global.get $directTextRunCandidate) (i32.const 40)))
+    (local.set $candidate (global.get $directTextRunCandidate))
+    (if (i32.eqz (local.get $candidate)) (then (return (i32.const 0))))
+    (local.set $retained (i32.add (global.get $directTextRuns) (i32.mul (local.get $index) (i32.const 40))))
+    (call $directTextRunBuild (local.get $publication) (local.get $index) (local.get $candidate))
+    ;; A self-named zero-length span is the same span at another address.
+    (if (i32.eq (i32.load (local.get $candidate)) (local.get $candidate))
+      (then (i32.store (local.get $candidate) (local.get $retained))))
+    (i32.store offset=16 (local.get $candidate) (i32.load offset=16 (local.get $retained)))
+    (if (i32.eqz (call $stringsEqual (local.get $candidate) (i32.const 40) (local.get $retained) (i32.const 40)))
+      (then (return (i32.const 0))))
+    (local.set $parent (i32.load offset=16 (local.get $retained)))
+    (if (i32.eq (local.get $parent) (i32.const -1))
+      (then (return (i32.eqz (call $directTextRunListed (local.get $index) (local.get $count))))))
+    (if (i32.ge_u (local.get $parent) (local.get $count)) (then (return (i32.const 0))))
+    (call $directTextRunChildOf (local.get $index) (local.get $parent)))
+
+  ;; Whether row $parent's children list names row $index.
+  (func $directTextRunChildOf (param $index i32) (param $parent i32) (result i32)
+    (local $children i32) (local $child i32)
+    (local.set $children (call $directGet (call $directAt (global.get $directNodes) (local.get $parent)) (i32.const 0x67a9c9d2)))
+    (block $childrenDone (loop $children
+      (br_if $childrenDone (i32.ge_u (local.get $child) (call $directCount (local.get $children))))
+      (if (f64.eq (call $directNumber (call $directAt (local.get $children) (local.get $child)) (f64.const nan))
+            (f64.convert_i32_u (local.get $index)))
+        (then (return (i32.const 1))))
+      (local.set $child (i32.add (local.get $child) (i32.const 1)))
+      (br $children)))
+    (i32.const 0))
+
+  ;; Whether any of the $count rows' children lists names row $index.
+  (func $directTextRunListed (param $index i32) (param $count i32) (result i32)
+    (local $row i32)
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $row) (local.get $count)))
+      (if (call $directTextRunChildOf (local.get $index) (local.get $row)) (then (return (i32.const 1))))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rows)))
+    (i32.const 0))

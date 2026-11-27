@@ -1,0 +1,2955 @@
+  ;; Cascade scopes: which stylesheets apply to one element, the plan cache
+  ;; over those sheet lists, and the complete cascade of one element. The
+  ;; binding only registers sheet state (connection, adoption, disabled,
+  ;; media, the user-agent sheet); the core lists the active sheets of each
+  ;; scope, matches shadow-scoped and ::part items, and offers inline
+  ;; declarations.
+  ;;
+  ;; Root record (80 bytes), one per live document or shadow root that was
+  ;; queried or adopted sheets, held by its root node at offset 272 and
+  ;; released with it ($scopeRootRelease): 0 next, 4 previous, 8 root handle, 16 adopted sheets, 20
+  ;; adopted count, 24 active entries (8 bytes: sheet, origin), 28 active
+  ;; count, 32 active generation ($scopeSheetGeneration + 1; 0 = none), 36
+  ;; user-agent sheet (documents), 40 host-context state flags (shadow roots
+  ;; whose active rules hold a :host-context() selector consulting :hover (1)
+  ;; or :active (2)), 44 state changes (documents: the style generation
+  ;; advances of element_state_invalidate since the record was made), 48
+  ;; and 52 a document's FontFaceSet sheets and their count
+  ;; (font-face-set.watpart), 56 the selector shape flags of the plans that
+  ;; resolved elements of this tree and 60 those of its rules that read its
+  ;; host's state (cascade-plan.watpart $cascadePlanNoteDocument), 64 the
+  ;; attribute names those rules read (8 bytes each: an owned copy and its
+  ;; length; a document's holds the names of every :host-context() rule),
+  ;; 68 count, 72 capacity ($scopeTreeNameAdd), 76 the serial of the last
+  ;; plan whose names the tree took.
+  ;;
+  ;; Element entry (32 bytes, in the shared entries buffer): 0 sheet, 4
+  ;; origin, 8 scope root handle (0 for a document scope), 16 part host
+  ;; handle, 24 part names pointer (space separated), 28 part names length.
+  ;;
+  ;; Plan cache record (32 bytes): 0 next, 4 key, 8 key length, 12 plan id,
+  ;; 16 host-context state flags, 20 probe state flags, 24 sequence. The key
+  ;; is the media environment followed by (sheet, revision, origin, part
+  ;; flag) per entry, so a plan is shared by every element whose scopes list
+  ;; the same sheets.
+  (global $scopeRootHead (mut i32) (i32.const 0))
+  (global $scopePlanHead (mut i32) (i32.const 0))
+  (global $scopePlanCount (mut i32) (i32.const 0))
+  (global $scopePlanLimit i32 (i32.const 256))
+  (global $scopeEntries (mut i32) (i32.const 0))
+  (global $scopeEntryCount (mut i32) (i32.const 0))
+  (global $scopeEntryCapacity (mut i32) (i32.const 0))
+  (global $scopeEntrySize i32 (i32.const 32))
+
+  (func $scopeNode (param $index i32) (result i32)
+    (i32.load (call $slotPointer (local.get $index))))
+
+  (func $scopeDocumentIndex (param $index i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 9)) (then (return (local.get $index))))
+    (i32.load offset=12 (local.get $node)))
+
+  (func $scopeConnected (param $index i32) (result i32)
+    (local $node i32)
+    (block $done
+      (loop $ancestors
+        (br_if $done (i32.eqz (local.get $index)))
+        (local.set $node (call $scopeNode (local.get $index)))
+        (if (i32.eq (i32.load (local.get $node)) (i32.const 9)) (then (return (i32.const 1))))
+        (if (i32.load offset=16 (local.get $node))
+          (then (local.set $index (i32.load offset=16 (local.get $node))))
+          (else
+            (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 11)))
+            (local.set $index (i32.load offset=40 (local.get $node)))))
+        (br $ancestors)))
+    (i32.const 0))
+
+  ;; The scope of a node: its containing shadow root, else its document.
+  (func $scopeRootIndex (param $index i32) (result i32)
+    (local $root i32)
+    (local.set $root (call $slotContainingRootIndex (local.get $index)))
+    (if (local.get $root) (then (return (local.get $root))))
+    (call $scopeDocumentIndex (local.get $index)))
+
+  ;; The encapsulation context of scope $rootIndex (a document or a shadow
+  ;; root): the number of shadow roots between it and its document, 0 for
+  ;; a document (cascade.watpart $cascadeOfferContext).
+  (func $scopeContextDepth (param $rootIndex i32) (result i32)
+    (local $node i32)
+    (local $depth i32)
+    (block $done
+      (loop $roots
+        (br_if $done (i32.eqz (local.get $rootIndex)))
+        (local.set $node (call $scopeNode (local.get $rootIndex)))
+        (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 11)))
+        (br_if $done (i32.eqz (i32.load offset=40 (local.get $node))))
+        (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+        (local.set $rootIndex (call $scopeRootIndex (i32.load offset=40 (local.get $node))))
+        (br $roots)))
+    (local.get $depth))
+
+  (func $scopeRootRecord (param $rootIndex i32) (result i32)
+    (local $node i32)
+    (local $record i32)
+    (local $head i32)
+    (local.set $node (i32.load (call $slotPointer (local.get $rootIndex))))
+    ;; A root index names a live document or shadow root.
+    (if (i32.lt_u (local.get $node) (global.get $heapBase)) (then (unreachable)))
+    (local.set $record (i32.load offset=272 (local.get $node)))
+    (if (local.get $record) (then (return (local.get $record))))
+    (local.set $record (call $allocate (i32.const 80)))
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 80))
+    (i64.store offset=8 (local.get $record) (call $handleForIndex (local.get $rootIndex)))
+    (local.set $head (global.get $scopeRootHead))
+    (i32.store (local.get $record) (local.get $head))
+    (if (local.get $head) (then (i32.store offset=4 (local.get $head) (local.get $record))))
+    (global.set $scopeRootHead (local.get $record))
+    (i32.store offset=272 (local.get $node) (local.get $record))
+    (local.get $record))
+
+  ;; Unlinks and frees the root record of node record $node, if it has one.
+  (func $scopeRootRelease (param $node i32)
+    (local $record i32)
+    (local $previous i32)
+    (local $next i32)
+    (local.set $record (i32.load offset=272 (local.get $node)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (i32.store offset=272 (local.get $node) (i32.const 0))
+    (local.set $previous (i32.load offset=4 (local.get $record)))
+    (local.set $next (i32.load (local.get $record)))
+    (if (local.get $previous)
+      (then (i32.store (local.get $previous) (local.get $next)))
+      (else (global.set $scopeRootHead (local.get $next))))
+    (if (local.get $next) (then (i32.store offset=4 (local.get $next) (local.get $previous))))
+    ;; A released sheet that only this root adopted goes with it.
+    (if (i32.load offset=16 (local.get $record))
+      (then (call $cssReleasedSheetsUnadopted (i32.load offset=16 (local.get $record)) (i32.load offset=20 (local.get $record)))))
+    (call $free (i32.load offset=16 (local.get $record)))
+    (call $free (i32.load offset=24 (local.get $record)))
+    (call $free (i32.load offset=48 (local.get $record)))
+    (call $scopeTreeNamesRelease (local.get $record))
+    (call $free (local.get $record)))
+
+  ;; Adds attribute name [$pointer, +$length) to root record $record's name
+  ;; list (offset 64) unless it holds it, as an owned copy.
+  (func $scopeTreeNameAdd (param $record i32) (param $pointer i32) (param $length i32)
+    (local $count i32) (local $capacity i32) (local $grown i32)
+    (if (call $scopeTreeHasName (local.get $record) (local.get $pointer) (local.get $length)) (then (return)))
+    (local.set $count (i32.load offset=68 (local.get $record)))
+    (local.set $capacity (i32.load offset=72 (local.get $record)))
+    (if (i32.ge_u (local.get $count) (local.get $capacity))
+      (then
+        (local.set $capacity (select (i32.const 8) (i32.shl (local.get $capacity) (i32.const 1)) (i32.eqz (local.get $capacity))))
+        (local.set $grown (call $allocate (i32.shl (local.get $capacity) (i32.const 3))))
+        (if (i32.load offset=64 (local.get $record))
+          (then
+            (memory.copy (local.get $grown) (i32.load offset=64 (local.get $record)) (i32.shl (local.get $count) (i32.const 3)))
+            (call $free (i32.load offset=64 (local.get $record)))))
+        (i32.store offset=64 (local.get $record) (local.get $grown))
+        (i32.store offset=72 (local.get $record) (local.get $capacity))))
+    (i32.store (i32.add (i32.load offset=64 (local.get $record)) (i32.shl (local.get $count) (i32.const 3)))
+      (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+    (i32.store offset=4 (i32.add (i32.load offset=64 (local.get $record)) (i32.shl (local.get $count) (i32.const 3)))
+      (local.get $length))
+    (i32.store offset=68 (local.get $record) (i32.add (local.get $count) (i32.const 1))))
+  ;; Whether root record $record's name list holds [$pointer, +$length)
+  ;; (ASCII case-insensitive, as an HTML attribute name matches).
+  (func $scopeTreeHasName (param $record i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $row i32)
+    (block $done (loop $names
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=68 (local.get $record))))
+      (local.set $row (i32.add (i32.load offset=64 (local.get $record)) (i32.shl (local.get $index) (i32.const 3))))
+      (if (call $htmlEqualInsensitive (i32.load (local.get $row)) (i32.load offset=4 (local.get $row)) (local.get $pointer) (local.get $length))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $names)))
+    (i32.const 0))
+  (func $scopeTreeNamesRelease (param $record i32)
+    (local $index i32)
+    (block $done (loop $names
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=68 (local.get $record))))
+      (call $free (i32.load (i32.add (i32.load offset=64 (local.get $record)) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $names)))
+    (call $free (i32.load offset=64 (local.get $record))))
+
+  (func $scopeFindRootRecord (param $handle i64) (result i32)
+    (local $index i32)
+    (local.set $index (call $slotLiveIndexForHandle (local.get $handle)))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (i32.load offset=272 (i32.load (call $slotPointer (local.get $index)))))
+
+  (func $scopeRequireRoot (param $handle i64) (result i32)
+    (local $node i32)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if
+      (i32.eqz
+        (i32.or
+          (i32.eq (i32.load (local.get $node)) (i32.const 9))
+          (i32.and
+            (i32.eq (i32.load (local.get $node)) (i32.const 11))
+            (i32.ne (i32.load offset=40 (local.get $node)) (i32.const 0)))))
+      (then
+        (call $setError (i32.const 5) (i32.const 0x03605b40) (i32.const 46) (i32.load (local.get $node)) (i32.const 0))
+        (return (i32.const 0))))
+    (local.get $node))
+
+  ;; The user-agent sheet a document or shadow root cascades, or 0.
+  (func (export "document_user_agent_stylesheet") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (i32.load offset=36 (call $scopeRootRecord (call $nodeIndexFromPointer (local.get $node)))))
+
+  ;; A document with scripting enabled cascades the scripting user-agent
+  ;; sheet, which hides noscript (HTML, "Rendering", 15.3.1).
+  (func (export "document_scripting_enable") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (i32.store offset=36 (call $scopeRootRecord (call $nodeIndexFromPointer (local.get $node)))
+      (call $userAgentScriptingStylesheet))
+    (call $frameStyleScopeChanged (local.get $handle))
+    (i32.const 1))
+
+  (func (export "document_user_agent_stylesheet_set") (param $handle i64) (param $sheet i32) (result i32)
+    (local $node i32)
+    (local $record i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (local.get $sheet)
+      (then (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))))
+    (local.set $record (call $scopeRootRecord (call $nodeIndexFromPointer (local.get $node))))
+    (i32.store offset=36 (local.get $record) (local.get $sheet))
+    (call $frameStyleScopeChanged (local.get $handle))
+    (i32.const 1))
+
+  ;; Replaces the adopted sheet list of a document or shadow root. $pointer
+  ;; addresses $count sheet pointers. Only a constructed sheet is
+  ;; adoptable, and only by its construction document, which the first
+  ;; adoption records: else a NotAllowedError (details: the sheet's index,
+  ;; the count) and the list is unchanged.
+  (data (i32.const 0x036efe60) "Only constructible stylesheets may be adoptedA constructed stylesheet cannot be adopted by a different document")
+  (func (export "scope_adopted_stylesheets_set")
+    (param $handle i64) (param $pointer i32) (param $count i32) (result i32)
+    (local $node i32)
+    (local $record i32)
+    (local $copy i32)
+    (local $index i32)
+    (local $sheet i32)
+    (local $document i64)
+    (local $old i32)
+    (local $oldCount i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (i32.mul (local.get $count) (i32.const 4))))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $count))
+        (return (i32.const 0))))
+    (local.set $document (call $nodeDocumentHandle (local.get $node) (i32.wrap_i64 (local.get $handle))))
+    (block $checked
+      (loop $sheets
+        (br_if $checked (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $sheet (call $cssRequireSheet (i32.load (i32.add (local.get $pointer) (i32.mul (local.get $index) (i32.const 4))))))
+        (if (i32.eqz (local.get $sheet)) (then (return (i32.const 0))))
+        (if (i32.or (i32.load offset=60 (local.get $sheet)) (i32.load offset=80 (local.get $sheet)))
+          (then
+            (call $setError (global.get $ERROR_KIND_NOT_ALLOWED) (i32.const 0x036efe60) (i32.const 45) (local.get $index) (local.get $count))
+            (return (i32.const 0))))
+        (if (i32.and (i64.ne (i64.load offset=72 (local.get $sheet)) (i64.const 0))
+              (i64.ne (i64.load offset=72 (local.get $sheet)) (local.get $document)))
+          (then
+            (call $setError (global.get $ERROR_KIND_NOT_ALLOWED) (i32.const 0x036efe8d) (i32.const 66) (local.get $index) (local.get $count))
+            (return (i32.const 0))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $sheets)))
+    (local.set $index (i32.const 0))
+    (block $recorded
+      (loop $sheets
+        (br_if $recorded (i32.ge_u (local.get $index) (local.get $count)))
+        (i64.store offset=72
+          (call $cssRequireSheet (i32.load (i32.add (local.get $pointer) (i32.mul (local.get $index) (i32.const 4)))))
+          (local.get $document))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $sheets)))
+    (local.set $record (call $scopeRootRecord (call $nodeIndexFromPointer (local.get $node))))
+    (if (local.get $count)
+      (then
+        (local.set $copy (call $allocate (i32.mul (local.get $count) (i32.const 4))))
+        (memory.copy (local.get $copy) (local.get $pointer) (i32.mul (local.get $count) (i32.const 4)))))
+    ;; The sheets that the root drops: a released one that no root adopts
+    ;; goes (stylesheet_release).
+    (local.set $old (i32.load offset=16 (local.get $record)))
+    (local.set $oldCount (i32.load offset=20 (local.get $record)))
+    (i32.store offset=16 (local.get $record) (local.get $copy))
+    (i32.store offset=20 (local.get $record) (local.get $count))
+    (if (local.get $old)
+      (then
+        (call $cssReleasedSheetsUnadopted (local.get $old) (local.get $oldCount))
+        (call $free (local.get $old))))
+    (call $frameStyleScopeChanged (local.get $handle))
+    (i32.const 1))
+
+  ;; The adoptedStyleSheets of a document or a shadow root: their count,
+  ;; with the sheets as u32 identifiers in standard output.
+  (func (export "scope_adopted_stylesheets") (param $handle i64) (result i32)
+    (local $node i32) (local $record i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $record (i32.load offset=272 (local.get $node)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=16 (local.get $record)) (i32.shl (i32.load offset=20 (local.get $record)) (i32.const 2)))
+    (i32.load offset=20 (local.get $record)))
+
+  ;; document.styleSheets (CSSOM): the author sheets of the document's
+  ;; <style> and <link> elements in tree order, as the cascade lists them:
+  ;; their count, with the sheets as u32 identifiers in standard output.
+  (func (export "document_style_sheets") (param $handle i64) (result i32)
+    (local $node i32) (local $record i32) (local $index i32) (local $entry i32) (local $sheet i32)
+    (local $output i32) (local $count i32)
+    (call $beginOperation)
+    (call $slotReconcilePending)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $record (call $scopeActive (call $nodeIndexFromPointer (local.get $node))))
+    (local.set $output (call $allocateTransient (i32.add (i32.shl (i32.load offset=28 (local.get $record)) (i32.const 2)) (i32.const 4))))
+    (block $done (loop $sheets
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $record))))
+      (local.set $entry (i32.add (i32.load offset=24 (local.get $record)) (i32.mul (local.get $index) (i32.const 8))))
+      (local.set $sheet (i32.load (local.get $entry)))
+      ;; An author sheet that an element connects.
+      (if (i32.and (i32.eq (i32.load offset=4 (local.get $entry)) (i32.const 1))
+            (i32.ne (i32.load offset=40 (local.get $sheet)) (i32.const 0)))
+        (then
+          (i32.store (i32.add (local.get $output) (i32.shl (local.get $count) (i32.const 2))) (local.get $sheet))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sheets)))
+    (call $setStringOutput (local.get $output) (i32.shl (local.get $count) (i32.const 2)))
+    (local.get $count))
+
+  (func $scopeRootAdopts (param $record i32) (param $sheet i32) (result i32)
+    (local $index i32)
+    (local $count i32)
+    (local $list i32)
+    (local.set $list (i32.load offset=16 (local.get $record)))
+    (local.set $count (i32.load offset=20 (local.get $record)))
+    (block $done
+      (loop $sheets
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (if (i32.eq (i32.load (i32.add (local.get $list) (i32.mul (local.get $index) (i32.const 4)))) (local.get $sheet))
+          (then (return (i32.const 1))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $sheets)))
+    (i32.const 0))
+
+  ;; A sheet's disabled or media state changed: every document that connects
+  ;; or adopts it resolves again.
+  (func $scopeSheetChanged (param $sheet i32)
+    (local $record i32)
+    (if (i32.load offset=40 (local.get $sheet))
+      (then (call $frameStyleScopeChanged (call $scopeSheetScope (local.get $sheet)))))
+    (local.set $record (global.get $scopeRootHead))
+    (block $done
+      (loop $records
+        (br_if $done (i32.eqz (local.get $record)))
+        (if (call $scopeRootAdopts (local.get $record) (local.get $sheet))
+          (then (call $frameStyleScopeChanged (i64.load offset=8 (local.get $record)))))
+        (local.set $record (i32.load (local.get $record)))
+        (br $records))))
+
+  ;; The scope a change of connected sheet $sheet reaches: the tree of its
+  ;; owner element (offset 24), a shadow root or the document, else its
+  ;; document (offset 32), as for an owner outside every tree.
+  (func $scopeSheetScope (param $sheet i32) (result i64)
+    (local $index i32)
+    (if (i64.eqz (i64.load offset=24 (local.get $sheet))) (then (return (i64.load offset=32 (local.get $sheet)))))
+    (local.set $index (call $slotLiveIndexForHandle (i64.load offset=24 (local.get $sheet))))
+    (if (i32.or (i32.eqz (local.get $index)) (i32.eqz (call $scopeConnected (local.get $index))))
+      (then (return (i64.load offset=32 (local.get $sheet)))))
+    (call $handleForIndex (call $scopeRootIndex (local.get $index))))
+
+  ;; Disposes the least recently used plan: the last record of the list.
+  (func $scopePlanDisposeOldest
+    (local $record i32)
+    (local $previous i32)
+    (local.set $record (global.get $scopePlanHead))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (block $last
+      (loop $records
+        (br_if $last (i32.eqz (i32.load (local.get $record))))
+        (local.set $previous (local.get $record))
+        (local.set $record (i32.load (local.get $record)))
+        (br $records)))
+    (if (local.get $previous)
+      (then (i32.store (local.get $previous) (i32.const 0)))
+      (else (global.set $scopePlanHead (i32.const 0))))
+    (drop (call $cascadePlanDispose (i32.load offset=12 (local.get $record))))
+    (call $free (i32.load offset=4 (local.get $record)))
+    (call $free (local.get $record))
+    (global.set $scopePlanCount (i32.sub (global.get $scopePlanCount) (i32.const 1))))
+
+  (func $scopePlanKeyMentions (param $record i32) (param $sheet i32) (result i32)
+    (local $pointer i32)
+    (local $end i32)
+    (local.set $pointer (i32.add (i32.load offset=4 (local.get $record)) (i32.const 36)))
+    (local.set $end (i32.add (i32.load offset=4 (local.get $record)) (i32.load offset=8 (local.get $record))))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+        (if (i32.eq (i32.load (local.get $pointer)) (local.get $sheet)) (then (return (i32.const 1))))
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 16)))
+        (br $entries)))
+    (i32.const 0))
+
+  ;; A disposed sheet leaves every adopted list and every cached plan built
+  ;; from it, so a later sheet at the same address cannot hit its plans.
+  (func $scopeSheetDisposed (param $sheet i32)
+    (local $record i32)
+    (local $previous i32)
+    (local $next i32)
+    (local $read i32)
+    (local $write i32)
+    (local $count i32)
+    (local $list i32)
+    (local.set $record (global.get $scopeRootHead))
+    (block $done
+      (loop $records
+        (br_if $done (i32.eqz (local.get $record)))
+        (if (call $scopeRootAdopts (local.get $record) (local.get $sheet))
+          (then
+            (local.set $list (i32.load offset=16 (local.get $record)))
+            (local.set $count (i32.load offset=20 (local.get $record)))
+            (local.set $read (i32.const 0))
+            (local.set $write (i32.const 0))
+            (block $compacted
+              (loop $sheets
+                (br_if $compacted (i32.ge_u (local.get $read) (local.get $count)))
+                (if (i32.ne (i32.load (i32.add (local.get $list) (i32.mul (local.get $read) (i32.const 4)))) (local.get $sheet))
+                  (then
+                    (i32.store (i32.add (local.get $list) (i32.mul (local.get $write) (i32.const 4)))
+                      (i32.load (i32.add (local.get $list) (i32.mul (local.get $read) (i32.const 4)))))
+                    (local.set $write (i32.add (local.get $write) (i32.const 1)))))
+                (local.set $read (i32.add (local.get $read) (i32.const 1)))
+                (br $sheets)))
+            (i32.store offset=20 (local.get $record) (local.get $write))
+            (call $frameStyleScopeChanged (i64.load offset=8 (local.get $record)))))
+        (if (i32.eq (i32.load offset=36 (local.get $record)) (local.get $sheet))
+          (then (i32.store offset=36 (local.get $record) (i32.const 0))))
+        (call $scopeRemoveFaceSheet (local.get $record) (local.get $sheet))
+        (local.set $record (i32.load (local.get $record)))
+        (br $records)))
+    (if (i32.load offset=40 (local.get $sheet))
+      (then (call $frameStyleScopeChanged (call $scopeSheetScope (local.get $sheet)))))
+    (local.set $record (global.get $scopePlanHead))
+    (local.set $previous (i32.const 0))
+    (block $plans
+      (loop $records
+        (br_if $plans (i32.eqz (local.get $record)))
+        (local.set $next (i32.load (local.get $record)))
+        (if (call $scopePlanKeyMentions (local.get $record) (local.get $sheet))
+          (then
+            (if (local.get $previous)
+              (then (i32.store (local.get $previous) (local.get $next)))
+              (else (global.set $scopePlanHead (local.get $next))))
+            (drop (call $cascadePlanDispose (i32.load offset=12 (local.get $record))))
+            (call $free (i32.load offset=4 (local.get $record)))
+            (call $free (local.get $record))
+            (global.set $scopePlanCount (i32.sub (global.get $scopePlanCount) (i32.const 1))))
+          (else (local.set $previous (local.get $record))))
+        (local.set $record (local.get $next))
+        (br $records))))
+
+  (func $scopeSheetOwnedBy (param $handle i64) (result i32)
+    (local $sheet i32)
+    (local.set $sheet (global.get $cssSheetHead))
+    (block $done
+      (loop $sheets
+        (br_if $done (i32.eqz (local.get $sheet)))
+        (if
+          (i32.and
+            (i32.load offset=40 (local.get $sheet))
+            (i64.eq (i64.load offset=24 (local.get $sheet)) (local.get $handle)))
+          (then (return (local.get $sheet))))
+        (local.set $sheet (i32.load offset=56 (local.get $sheet)))
+        (br $sheets)))
+    (i32.const 0))
+
+  (func $scopeAttributeMatches (param $pointer i32) (param $length i32) (param $wordPointer i32) (param $wordLength i32) (result i32)
+    (local $start i32)
+    (local $end i32)
+    (local.set $start (call $selectorTrimStart (local.get $pointer) (i32.const 0) (local.get $length)))
+    (local.set $end (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $length)))
+    (call $selectorStringEqual
+      (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))
+      (local.get $wordPointer) (local.get $wordLength) (i32.const 1)))
+
+  ;; A style element in the HTML namespace (HTMLStyleElement) or the SVG
+  ;; namespace (SVGStyleElement): both own a CSS sheet built from their text.
+  (func $scopeIsStyleElement (param $node i32) (result i32)
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0x03605b00) (i32.const 5)))
+      (then (return (i32.const 0))))
+    (i32.or (call $elementUsesHtmlNames (local.get $node))
+      (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node))
+        (i32.const 0x03607644) (i32.const 26))))
+
+  ;; Whether a <style> element's type attribute is absent, empty, or text/css.
+  (func $scopeStyleTypeAccepted (param $node i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x03605b10) (i32.const 4)))
+    (if (i32.or (i32.eqz (local.get $attribute)) (i32.eqz (i32.load offset=40 (local.get $attribute))))
+      (then (return (i32.const 1))))
+    (call $scopeAttributeMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+      (i32.const 0x03605b18) (i32.const 8)))
+
+  ;; The text of a <style> element changes when its children or their data
+  ;; change; the sum of those revisions identifies one text state.
+  (func $scopeStyleSignature (param $node i32) (result i32)
+    (local $signature i32)
+    (local $child i32)
+    (local $childNode i32)
+    (local.set $signature (i32.load offset=96 (local.get $node)))
+    (local.set $child (i32.load offset=20 (local.get $node)))
+    (block $done
+      (loop $children
+        (br_if $done (i32.eqz (local.get $child)))
+        (local.set $childNode (call $scopeNode (local.get $child)))
+        (if (i32.eq (i32.load (local.get $childNode)) (i32.const 3))
+          (then (local.set $signature (i32.add (local.get $signature) (i32.load offset=96 (local.get $childNode))))))
+        (local.set $child (i32.load offset=32 (local.get $childNode)))
+        (br $children)))
+    (local.get $signature))
+
+  ;; The concatenated text children of an element; length in $scopeTextLength.
+  (global $scopeTextLength (mut i32) (i32.const 0))
+  (func $scopeStyleText (param $node i32) (result i32)
+    (local $child i32)
+    (local $childNode i32)
+    (local $length i32)
+    (local $single i32)
+    (local $count i32)
+    (local $buffer i32)
+    (local.set $child (i32.load offset=20 (local.get $node)))
+    (block $done
+      (loop $children
+        (br_if $done (i32.eqz (local.get $child)))
+        (local.set $childNode (call $scopeNode (local.get $child)))
+        (if (i32.eq (i32.load (local.get $childNode)) (i32.const 3))
+          (then
+            (local.set $single (local.get $childNode))
+            (local.set $count (i32.add (local.get $count) (i32.const 1)))
+            (local.set $length (i32.add (local.get $length) (i32.load offset=80 (local.get $childNode))))))
+        (local.set $child (i32.load offset=32 (local.get $childNode)))
+        (br $children)))
+    (global.set $scopeTextLength (local.get $length))
+    (if (i32.eq (local.get $count) (i32.const 1))
+      (then (return (i32.load offset=76 (local.get $single)))))
+    (local.set $buffer (call $allocateTransient (i32.add (local.get $length) (i32.const 1))))
+    (local.set $length (i32.const 0))
+    (local.set $child (i32.load offset=20 (local.get $node)))
+    (block $done
+      (loop $children
+        (br_if $done (i32.eqz (local.get $child)))
+        (local.set $childNode (call $scopeNode (local.get $child)))
+        (if (i32.eq (i32.load (local.get $childNode)) (i32.const 3))
+          (then
+            (memory.copy (i32.add (local.get $buffer) (local.get $length))
+              (i32.load offset=76 (local.get $childNode)) (i32.load offset=80 (local.get $childNode)))
+            (local.set $length (i32.add (local.get $length) (i32.load offset=80 (local.get $childNode))))))
+        (local.set $child (i32.load offset=32 (local.get $childNode)))
+        (br $children)))
+    (local.get $buffer))
+
+  ;; The sheet of a <style> element, created on first use and re-parsed from
+  ;; the element's text when that text changed since the last parse. CSSOM
+  ;; edits change the sheet without touching the text, so they persist until
+  ;; the next text mutation.
+  (func $scopeEnsureStyleSheet (param $index i32) (param $node i32) (result i32)
+    (local $handle i64)
+    (local $sheet i32)
+    (local $signature i32)
+    (local $text i32)
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (local.set $sheet (call $scopeSheetOwnedBy (local.get $handle)))
+    (if (i32.eqz (local.get $sheet))
+      (then
+        (local.set $sheet (call $stylesheetCreate))
+        (i64.store offset=24 (local.get $sheet) (local.get $handle))
+        (i64.store offset=32 (local.get $sheet) (call $handleForIndex (call $scopeDocumentIndex (local.get $index))))
+        (i32.store offset=40 (local.get $sheet) (i32.const 1))
+        (i32.store offset=60 (local.get $sheet) (i32.const 1))
+        (i32.store offset=64 (local.get $sheet) (i32.const -1))))
+    (if (i32.eqz (i32.load offset=60 (local.get $sheet))) (then (return (local.get $sheet))))
+    (local.set $signature (call $scopeStyleSignature (local.get $node)))
+    (if (i32.ne (i32.load offset=64 (local.get $sheet)) (local.get $signature))
+      (then
+        (local.set $text (call $scopeStyleText (local.get $node)))
+        (drop (call $stylesheetReplace (local.get $sheet) (local.get $text) (global.get $scopeTextLength) (i32.const 0)))
+        (i32.store offset=64 (local.get $sheet) (local.get $signature))))
+    (local.get $sheet))
+
+  ;; The sheet of a style element (created and synchronized), or zero when
+  ;; the element is not a style element or its type is not CSS.
+  (func (export "scope_element_stylesheet") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $scopeIsStyleElement (local.get $node))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $scopeStyleTypeAccepted (local.get $node))) (then (return (i32.const 0))))
+    (call $scopeEnsureStyleSheet (i32.wrap_i64 (local.get $handle)) (local.get $node)))
+  (func (export "scope_style_element_disabled") (param $handle i64) (param $write i32) (param $disabled i32) (result i32)
+    (local $node i32) (local $sheet i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $scopeConnected (i32.wrap_i64 (local.get $handle)))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $scopeIsStyleElement (local.get $node))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $scopeStyleTypeAccepted (local.get $node))) (then (return (i32.const 0))))
+    (local.set $sheet (call $scopeEnsureStyleSheet (i32.wrap_i64 (local.get $handle)) (local.get $node)))
+    (if (local.get $write) (then
+      (local.set $disabled (i32.ne (local.get $disabled) (i32.const 0)))
+      (if (i32.ne (i32.load offset=44 (local.get $sheet)) (local.get $disabled)) (then
+        (i32.store offset=44 (local.get $sheet) (local.get $disabled))
+        (call $scopeSheetChanged (local.get $sheet))))))
+    (i32.load offset=44 (local.get $sheet)))
+
+  ;; Core-owned sheets die with their element.
+  (func $scopeReleaseOwnedSheets (param $node i32)
+    (local $index i32)
+    (local $sheet i32)
+    (local $next i32)
+    (if (i32.eqz (call $scopeIsStyleElement (local.get $node))) (then (return)))
+    (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+    (local.set $sheet (global.get $cssSheetHead))
+    (block $done
+      (loop $sheets
+        (br_if $done (i32.eqz (local.get $sheet)))
+        (local.set $next (i32.load offset=56 (local.get $sheet)))
+        (if (i32.and (i32.load offset=60 (local.get $sheet))
+            (i32.eq (i32.wrap_i64 (i64.load offset=24 (local.get $sheet))) (local.get $index)))
+          (then
+            (i32.store offset=40 (local.get $sheet) (i32.const 0))
+            (drop (call $stylesheetDispose (local.get $sheet)))))
+        (local.set $sheet (local.get $next))
+        (br $sheets))))
+
+  ;; The sheet an element contributes to its scope, or zero: an enabled
+  ;; <style> whose type is absent, empty, or text/css and whose media
+  ;; attribute matches, or a <link> with a loaded sheet whose media attribute
+  ;; matches.
+  (func $scopeElementSheet (param $index i32) (result i32)
+    (local $node i32)
+    (local $attribute i32)
+    (local $sheet i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (call $scopeIsStyleElement (local.get $node))
+      (then
+        (if (i32.eqz (call $scopeStyleTypeAccepted (local.get $node))) (then (return (i32.const 0))))
+        (local.set $sheet (call $scopeEnsureStyleSheet (local.get $index) (local.get $node)))
+        (if (i32.load offset=44 (local.get $sheet)) (then (return (i32.const 0))))
+        (if (call $findAttribute (local.get $node) (i32.const 0x03605bc0) (i32.const 8)) (then (return (i32.const 0))))
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x03605b20) (i32.const 5)))
+        (if (local.get $attribute)
+          (then
+            (if (i32.eqz (call $mediaMatches (i32.load offset=36 (local.get $attribute)) (i32.const 0) (i32.load offset=40 (local.get $attribute))))
+              (then (return (i32.const 0)))))
+          (else
+            (if (i32.eqz (call $mediaMatches (i32.load offset=48 (local.get $sheet)) (i32.const 0) (i32.load offset=52 (local.get $sheet))))
+              (then (return (i32.const 0))))))
+        (return (local.get $sheet))))
+    (if (i32.eqz (call $elementUsesHtmlNames (local.get $node))) (then (return (i32.const 0))))
+    (if (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0x03605b08) (i32.const 4))
+      (then
+        (local.set $sheet (call $scopeSheetOwnedBy (call $handleForIndex (local.get $index))))
+        (if (i32.eqz (local.get $sheet)) (then (return (i32.const 0))))
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x03605b20) (i32.const 5)))
+        (if (local.get $attribute)
+          (then
+            (if (i32.eqz (call $mediaMatches (i32.load offset=36 (local.get $attribute)) (i32.const 0) (i32.load offset=40 (local.get $attribute))))
+              (then (return (i32.const 0))))))
+        (return (local.get $sheet))))
+    (i32.const 0))
+
+  ;; Writes (or counts, when $list is zero) the active sheets of a scope:
+  ;; the user-agent sheet, then the sheets of style and link elements in
+  ;; tree order (shadow trees excluded), then the adopted sheets.
+  (func $scopeWriteActive (param $record i32) (param $rootIndex i32) (param $list i32) (result i32)
+    (local $count i32)
+    (local $index i32)
+    (local $node i32)
+    (local $sheet i32)
+    (local $documentRecord i32)
+    (local $adopted i32)
+    (local $adoptedCount i32)
+    (local $connected i32)
+    (local.set $documentRecord (call $scopeRootRecord (call $scopeDocumentIndex (local.get $rootIndex))))
+    (if (i32.load offset=36 (local.get $documentRecord))
+      (then
+        (if (local.get $list)
+          (then
+            (i32.store (local.get $list) (i32.load offset=36 (local.get $documentRecord)))
+            (i32.store offset=4 (local.get $list) (i32.const 0))))
+        (local.set $count (i32.const 1))
+        ;; A quirks-mode document cascades the core's quirks rules after
+        ;; its core user-agent sheet, at user-agent origin.
+        (if (i32.and (call $cssNodeQuirks (call $scopeNode (call $scopeDocumentIndex (local.get $rootIndex))))
+              (i32.or (i32.eq (i32.load offset=36 (local.get $documentRecord)) (global.get $userAgentSheet))
+                (i32.eq (i32.load offset=36 (local.get $documentRecord)) (global.get $userAgentScriptingSheet))))
+          (then
+            (if (local.get $list)
+              (then
+                (i32.store offset=8 (local.get $list) (call $userAgentQuirksStylesheet))
+                (i32.store offset=12 (local.get $list) (i32.const 0))))
+            (local.set $count (i32.const 2))))))
+    (local.set $connected (call $scopeConnected (local.get $rootIndex)))
+    (local.set $index (i32.load offset=20 (call $scopeNode (local.get $rootIndex))))
+    (block $walked
+      (loop $nodes
+        (br_if $walked (i32.eqz (local.get $index)))
+        (br_if $walked (i32.eqz (local.get $connected)))
+        (local.set $node (call $scopeNode (local.get $index)))
+        (local.set $sheet (call $scopeElementSheet (local.get $index)))
+        (if (local.get $sheet)
+          (then
+            (if (local.get $list)
+              (then
+                (i32.store (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 8))) (local.get $sheet))
+                (i32.store offset=4 (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 8))) (i32.const 1))))
+            (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+        ;; Preorder: first child, else next sibling, else the next sibling of
+        ;; the nearest ancestor below the root.
+        (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 1)) (i32.ne (i32.load offset=20 (local.get $node)) (i32.const 0)))
+          (then (local.set $index (i32.load offset=20 (local.get $node))))
+          (else
+            (block $advanced
+              (loop $ascend
+                (if (i32.load offset=32 (local.get $node))
+                  (then
+                    (local.set $index (i32.load offset=32 (local.get $node)))
+                    (br $advanced)))
+                (local.set $index (i32.load offset=16 (local.get $node)))
+                (if (i32.or (i32.eqz (local.get $index)) (i32.eq (local.get $index) (local.get $rootIndex)))
+                  (then
+                    (local.set $index (i32.const 0))
+                    (br $advanced)))
+                (local.set $node (call $scopeNode (local.get $index)))
+                (br $ascend)))))
+        (br $nodes)))
+    (local.set $adopted (i32.load offset=16 (local.get $record)))
+    (local.set $adoptedCount (i32.load offset=20 (local.get $record)))
+    (local.set $index (i32.const 0))
+    (block $done
+      (loop $sheets
+        (br_if $done (i32.ge_u (local.get $index) (local.get $adoptedCount)))
+        (if (local.get $list)
+          (then
+            (i32.store (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 8)))
+              (i32.load (i32.add (local.get $adopted) (i32.mul (local.get $index) (i32.const 4)))))
+            (i32.store offset=4 (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 8))) (i32.const 1))))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $sheets)))
+    ;; A document cascades its FontFaceSet sheets last, at author origin.
+    (if (i32.eq (call $scopeDocumentIndex (local.get $rootIndex)) (local.get $rootIndex))
+      (then
+        (local.set $adopted (i32.load offset=48 (local.get $record)))
+        (local.set $adoptedCount (i32.load offset=52 (local.get $record)))
+        (local.set $index (i32.const 0))
+        (block $faces
+          (loop $sheets
+            (br_if $faces (i32.ge_u (local.get $index) (local.get $adoptedCount)))
+            (if (local.get $list)
+              (then
+                (i32.store (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 8)))
+                  (i32.load (i32.add (local.get $adopted) (i32.mul (local.get $index) (i32.const 4)))))
+                (i32.store offset=4 (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 8))) (i32.const 1))))
+            (local.set $count (i32.add (local.get $count) (i32.const 1)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $sheets)))))
+    (local.get $count))
+
+  ;; Removes disposed sheet $sheet from the FontFaceSet sheets of root
+  ;; record $record.
+  (func $scopeRemoveFaceSheet (param $record i32) (param $sheet i32)
+    (local $list i32) (local $count i32) (local $read i32) (local $write i32)
+    (local.set $list (i32.load offset=48 (local.get $record)))
+    (local.set $count (i32.load offset=52 (local.get $record)))
+    (block $compacted (loop $sheets
+      (br_if $compacted (i32.ge_u (local.get $read) (local.get $count)))
+      (if (i32.ne (i32.load (i32.add (local.get $list) (i32.shl (local.get $read) (i32.const 2)))) (local.get $sheet))
+        (then
+          (i32.store (i32.add (local.get $list) (i32.shl (local.get $write) (i32.const 2)))
+            (i32.load (i32.add (local.get $list) (i32.shl (local.get $read) (i32.const 2)))))
+          (local.set $write (i32.add (local.get $write) (i32.const 1)))))
+      (local.set $read (i32.add (local.get $read) (i32.const 1)))
+      (br $sheets)))
+    (if (i32.ne (local.get $write) (local.get $count))
+      (then
+        (i32.store offset=52 (local.get $record) (local.get $write))
+        (call $frameStyleScopeChanged (i64.load offset=8 (local.get $record))))))
+
+  ;; The generation of a document's active sheet lists: its style
+  ;; generation less the advances that move no scope's sheets (computed.watpart
+  ;; $computedSheetsKept). Any other mutation advances it, so a stale list
+  ;; is never served.
+  (func $scopeSheetGeneration (param $documentIndex i32) (result i32)
+    (i32.sub (i32.load offset=188 (call $scopeNode (local.get $documentIndex)))
+      (i32.load offset=44 (call $scopeRootRecord (local.get $documentIndex)))))
+  ;; Counts a style generation advance of document $documentIndex that
+  ;; moves no scope's sheets.
+  (func $scopeSheetsKept (param $documentIndex i32)
+    (local $record i32)
+    (local.set $record (call $scopeRootRecord (local.get $documentIndex)))
+    (i32.store offset=44 (local.get $record) (i32.add (i32.load offset=44 (local.get $record)) (i32.const 1))))
+
+  ;; Active lists built (computed_restyle_counts kind 3).
+  (global $scopeActiveListsBuilt (mut i32) (i32.const 0))
+  ;; The root record with its active list current for its document's sheet
+  ;; generation.
+  (func $scopeActive (param $rootIndex i32) (result i32)
+    (local $record i32)
+    (local $generation i32)
+    (local $count i32)
+    (local $list i32)
+    (local.set $generation
+      (i32.add (call $scopeSheetGeneration (call $scopeDocumentIndex (local.get $rootIndex))) (i32.const 1)))
+    (local.set $record (call $scopeRootRecord (local.get $rootIndex)))
+    (if (i32.eq (i32.load offset=32 (local.get $record)) (local.get $generation))
+      (then (return (local.get $record))))
+    (global.set $scopeActiveListsBuilt (i32.add (global.get $scopeActiveListsBuilt) (i32.const 1)))
+    (local.set $count (call $scopeWriteActive (local.get $record) (local.get $rootIndex) (i32.const 0)))
+    (if (i32.load offset=24 (local.get $record)) (then (call $free (i32.load offset=24 (local.get $record)))))
+    (local.set $list (i32.const 0))
+    (if (local.get $count)
+      (then
+        (local.set $list (call $allocate (i32.mul (local.get $count) (i32.const 8))))
+        (drop (call $scopeWriteActive (local.get $record) (local.get $rootIndex) (local.get $list)))))
+    (i32.store offset=24 (local.get $record) (local.get $list))
+    (i32.store offset=28 (local.get $record) (local.get $count))
+    (i32.store offset=32 (local.get $record) (local.get $generation))
+    (local.get $record))
+
+  (func (export "scope_active_stylesheet_count") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (call $slotReconcilePending)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (i32.load offset=28 (call $scopeActive (call $nodeIndexFromPointer (local.get $node)))))
+
+  (func (export "scope_active_stylesheet_at") (param $handle i64) (param $index i32) (result i32)
+    (local $node i32)
+    (local $record i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $record (call $scopeActive (call $nodeIndexFromPointer (local.get $node))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $record)))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03605b98) (i32.const 40) (local.get $index) (i32.load offset=28 (local.get $record)))
+        (return (i32.const 0))))
+    (i32.load (i32.add (i32.load offset=24 (local.get $record)) (i32.mul (local.get $index) (i32.const 8)))))
+
+  ;; The origin of the active sheet at $index: 0 user agent (the document's
+  ;; user-agent sheet and, in quirks mode, the quirks sheet), 1 author.
+  (func (export "scope_active_stylesheet_origin") (param $handle i64) (param $index i32) (result i32)
+    (local $node i32)
+    (local $record i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const -1))))
+    (local.set $record (call $scopeActive (call $nodeIndexFromPointer (local.get $node))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $record)))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03605b98) (i32.const 40) (local.get $index) (i32.load offset=28 (local.get $record)))
+        (return (i32.const -1))))
+    (i32.load offset=4 (i32.add (i32.load offset=24 (local.get $record)) (i32.mul (local.get $index) (i32.const 8)))))
+
+  (func $scopeEntryAt (param $index i32) (result i32)
+    (i32.add (global.get $scopeEntries) (i32.mul (local.get $index) (global.get $scopeEntrySize))))
+
+  ;; Appends the active sheets of one scope to the entries buffer.
+  (func $scopePushScope
+    (param $rootIndex i32) (param $partHost i64) (param $namesPointer i32) (param $namesLength i32)
+    (local $record i32)
+    (local $active i32)
+    (local $count i32)
+    (local $index i32)
+    (local $needed i32)
+    (local $grown i32)
+    (local $entry i32)
+    (local $rootHandle i64)
+    (local.set $record (call $scopeActive (local.get $rootIndex)))
+    (local.set $active (i32.load offset=24 (local.get $record)))
+    (local.set $count (i32.load offset=28 (local.get $record)))
+    (local.set $needed (i32.add (global.get $scopeEntryCount) (local.get $count)))
+    (if (i32.gt_u (local.get $needed) (global.get $scopeEntryCapacity))
+      (then
+        (local.set $needed (select (local.get $needed) (i32.const 16) (i32.gt_u (local.get $needed) (i32.const 16))))
+        (local.set $grown (call $allocate (i32.mul (local.get $needed) (global.get $scopeEntrySize))))
+        (if (global.get $scopeEntries)
+          (then
+            (memory.copy (local.get $grown) (global.get $scopeEntries)
+              (i32.mul (global.get $scopeEntryCount) (global.get $scopeEntrySize)))
+            (call $free (global.get $scopeEntries))))
+        (global.set $scopeEntries (local.get $grown))
+        (global.set $scopeEntryCapacity (local.get $needed))))
+    ;; Document scopes filter nothing; shadow scopes filter by root handle.
+    (local.set $rootHandle
+      (select (i64.const 0) (call $handleForIndex (local.get $rootIndex))
+        (i32.eq (i32.load (call $scopeNode (local.get $rootIndex))) (i32.const 9))))
+    (block $done
+      (loop $sheets
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $entry (call $scopeEntryAt (global.get $scopeEntryCount)))
+        (i32.store offset=0 (local.get $entry) (i32.load (i32.add (local.get $active) (i32.mul (local.get $index) (i32.const 8)))))
+        (i32.store offset=4 (local.get $entry) (i32.load offset=4 (i32.add (local.get $active) (i32.mul (local.get $index) (i32.const 8)))))
+        (i64.store offset=8 (local.get $entry) (local.get $rootHandle))
+        (i64.store offset=16 (local.get $entry) (local.get $partHost))
+        (i32.store offset=24 (local.get $entry) (local.get $namesPointer))
+        (i32.store offset=28 (local.get $entry) (local.get $namesLength))
+        (global.set $scopeEntryCount (i32.add (global.get $scopeEntryCount) (i32.const 1)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $sheets))))
+
+  ;; Whether a whitespace-separated token list holds the word.
+  (func $scopeTokenListHas
+    (param $pointer i32) (param $length i32) (param $wordPointer i32) (param $wordLength i32) (result i32)
+    (local $index i32)
+    (local $start i32)
+    (block $done
+      (loop $tokens
+        (block $spaces
+          (loop $space
+            (br_if $spaces (i32.ge_u (local.get $index) (local.get $length)))
+            (br_if $spaces (i32.eqz (call $htmlWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $space)))
+        (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $start (local.get $index))
+        (block $word
+          (loop $letter
+            (br_if $word (i32.ge_u (local.get $index) (local.get $length)))
+            (br_if $word (call $htmlWhitespace (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $letter)))
+        (if (call $stringsEqual (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $index) (local.get $start))
+            (local.get $wordPointer) (local.get $wordLength))
+          (then (return (i32.const 1))))
+        (br $tokens)))
+    (i32.const 0))
+
+  ;; Maps part names through a host's exportparts attribute ("a:b, c") into
+  ;; a transient token list; the result length is in $scopeMappedLength.
+  (global $scopeMappedLength (mut i32) (i32.const 0))
+  (func $scopeExportParts (param $host i32) (param $namesPointer i32) (param $namesLength i32) (result i32)
+    (local $attribute i32)
+    (local $pointer i32)
+    (local $end i32)
+    (local $index i32)
+    (local $entryStart i32)
+    (local $entryEnd i32)
+    (local $colon i32)
+    (local $sourceStart i32)
+    (local $sourceEnd i32)
+    (local $targetStart i32)
+    (local $targetEnd i32)
+    (local $output i32)
+    (local $write i32)
+    (global.set $scopeMappedLength (i32.const 0))
+    (local.set $attribute (call $findAttribute (local.get $host) (i32.const 0x03605b30) (i32.const 11)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.load offset=40 (local.get $attribute)))
+    (local.set $output (call $allocateTransient (i32.add (local.get $end) (i32.const 1))))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.gt_u (local.get $index) (local.get $end)))
+        (local.set $entryStart (local.get $index))
+        (block $comma
+          (loop $scan
+            (br_if $comma (i32.ge_u (local.get $index) (local.get $end)))
+            (br_if $comma (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 44)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $scan)))
+        (local.set $entryEnd (local.get $index))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (local.set $colon (local.get $entryStart))
+        (block $found
+          (loop $scan
+            (br_if $found (i32.ge_u (local.get $colon) (local.get $entryEnd)))
+            (br_if $found (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $colon))) (i32.const 58)))
+            (local.set $colon (i32.add (local.get $colon) (i32.const 1)))
+            (br $scan)))
+        (local.set $sourceStart (call $selectorTrimStart (local.get $pointer) (local.get $entryStart) (local.get $colon)))
+        (local.set $sourceEnd (call $selectorTrimEnd (local.get $pointer) (local.get $sourceStart) (local.get $colon)))
+        (if (i32.lt_u (local.get $colon) (local.get $entryEnd))
+          (then
+            (local.set $targetStart (call $selectorTrimStart (local.get $pointer) (i32.add (local.get $colon) (i32.const 1)) (local.get $entryEnd)))
+            (local.set $targetEnd (call $selectorTrimEnd (local.get $pointer) (local.get $targetStart) (local.get $entryEnd))))
+          (else
+            (local.set $targetStart (local.get $sourceStart))
+            (local.set $targetEnd (local.get $sourceEnd))))
+        (if (if (result i32) (i32.lt_u (local.get $sourceStart) (local.get $sourceEnd))
+              (then
+                (call $scopeTokenListHas (local.get $namesPointer) (local.get $namesLength)
+                  (i32.add (local.get $pointer) (local.get $sourceStart)) (i32.sub (local.get $sourceEnd) (local.get $sourceStart))))
+              (else (i32.const 0)))
+          (then
+            (if (local.get $write)
+              (then
+                (i32.store8 (i32.add (local.get $output) (local.get $write)) (i32.const 32))
+                (local.set $write (i32.add (local.get $write) (i32.const 1)))))
+            (memory.copy (i32.add (local.get $output) (local.get $write))
+              (i32.add (local.get $pointer) (local.get $targetStart)) (i32.sub (local.get $targetEnd) (local.get $targetStart)))
+            (local.set $write (i32.add (local.get $write) (i32.sub (local.get $targetEnd) (local.get $targetStart))))))
+        (br $entries)))
+    (global.set $scopeMappedLength (local.get $write))
+    (local.get $output))
+
+  ;; The pseudo-element names of user-agent parts, each after its length:
+  ;; ::slider-track@01, ::slider-fill@10, ::slider-thumb@1e, ::step-control@2d,
+  ;; ::step-up@3c, ::step-down@46 (CSS Forms 1 §4.4, §4.7), ::clear-icon@52,
+  ;; ::reveal-icon@5f (§4.5), ::color-swatch@6d (§4.9), ::field-content@7c,
+  ;; ::field-component@8c and ::field-separator@9e (§4.8).
+  (data (i32.const 0x036dfe00)
+    "\0e::slider-track\0d::slider-fill\0e::slider-thumb\0e::step-control\09::step-up\0b::step-down"
+    "\0c::clear-icon\0d::reveal-icon\0e::color-swatch\0f::field-content\11::field-component\11::field-separator\00")
+  (global $userAgentPartNameLength (mut i32) (i32.const 0))
+  ;; The part name of element $index of a user-agent root, or 0, with its
+  ;; length in $userAgentPartNameLength: names ::part() cannot spell, which
+  ;; the compiled selector of the pseudo-element carries
+  ;; (selector-compile.watpart). The content slot of a details element is
+  ;; ::details-content (CSS Pseudo 4 §11.1), the part details-content; the
+  ;; select popover is ::picker(select) (CSS Forms 1 §5.1), the part
+  ;; picker(select); the select's picker icon is ::picker-icon (§5.2); the
+  ;; checkmark of an option, a checkbox or a radio button is ::checkmark
+  ;; (§4.3); the track, the fill and the thumb of a range input, a
+  ;; progress or a meter are ::slider-track, ::slider-fill and
+  ;; ::slider-thumb (§4.4); a number field's spin buttons are
+  ;; ::step-control, with ::step-up and ::step-down (§4.7); a search
+  ;; field's clear button and a password field's reveal button are
+  ;; ::clear-icon and ::reveal-icon (§4.5); a color input's swatch is
+  ;; ::color-swatch (§4.9); a date or time input's fields are its
+  ;; ::field-content, each part a ::field-component and each separator a
+  ;; ::field-separator, and the button that opens its picker its
+  ;; ::picker-icon (§4.8).
+  (func $userAgentPartName (param $index i32) (result i32)
+    (local $root i32) (local $host i32) (local $button i32) (local $track i32) (local $parent i32)
+    (global.set $userAgentPartNameLength (i32.const 11))
+    (if (call $selectIsPicker (local.get $index))
+      (then (global.set $userAgentPartNameLength (i32.const 14)) (return (i32.const 0x036de1f8))))
+    (if (call $selectIsPickerIcon (local.get $index))
+      (then (global.set $userAgentPartNameLength (i32.const 13)) (return (i32.const 0x036de250))))
+    (if (i32.or (call $optionIsCheckmark (local.get $index)) (call $inputIsCheckmark (local.get $index)))
+      (then (return (i32.const 0x036de260))))
+    (if (call $detailsIsContentSlot (local.get $index))
+      (then (global.set $userAgentPartNameLength (i32.const 15)) (return (i32.const 0x036056fb))))
+    (local.set $root (call $slotContainingRootIndex (local.get $index)))
+    (if (i32.eqz (local.get $root)) (then (return (i32.const 0))))
+    (local.set $host (i32.load offset=40 (call $slotNode (local.get $root))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=36 (call $slotNode (local.get $host))) (local.get $root)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $index) (call $inputFieldContent (local.get $host)))
+      (then (global.set $userAgentPartNameLength (i32.const 15)) (return (i32.const 0x036dfe7c))))
+    (if (call $gaugeKind (local.get $host))
+      (then (local.set $track (i32.load offset=20 (call $slotNode (local.get $root)))))
+      (else
+        (local.set $button (call $inputEndButton (local.get $host)))
+        (if (i32.eqz (local.get $button)) (then (return (i32.const 0))))
+        (if (call $inputDateBit (local.get $host))
+          (then
+            (global.set $userAgentPartNameLength (i32.const 15))
+            (if (i32.eq (local.get $index) (local.get $button)) (then (return (i32.const 0x036dfe7c))))
+            (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+            (if (i32.ne (local.get $parent) (local.get $button)) (then (return (i32.const 0))))
+            (if (call $dateFieldsIsOpener (local.get $index))
+              (then (global.set $userAgentPartNameLength (i32.const 13)) (return (i32.const 0x036de250))))
+            (global.set $userAgentPartNameLength (i32.const 17))
+            (if (call $userAgentClassIs (local.get $index) (i32.const 0x036d7c84) (i32.const 4))
+              (then (return (i32.const 0x036dfe8c))))
+            (if (call $userAgentClassIs (local.get $index) (i32.const 0x036d7c88) (i32.const 3))
+              (then (return (i32.const 0x036dfe9e))))
+            (return (i32.const 0))))
+        (if (i32.ne (local.get $index) (local.get $button))
+          (then (if (i32.eqz (i32.or (call $inputIsNumber (local.get $host)) (call $inputIsRange (local.get $host))))
+            (then (return (i32.const 0))))))
+        (if (call $inputIsColor (local.get $host))
+          (then (global.set $userAgentPartNameLength (i32.const 14)) (return (i32.const 0x036dfe6d))))
+        (if (i32.eq (call $inputControlType (local.get $host)) (i32.const 6))
+          (then (global.set $userAgentPartNameLength (i32.const 13)) (return (i32.const 0x036dfe5f))))
+        (if (i32.eq (call $inputControlType (local.get $host)) (i32.const 2))
+          (then (global.set $userAgentPartNameLength (i32.const 12)) (return (i32.const 0x036dfe52))))
+        (if (call $inputIsNumber (local.get $host))
+          (then
+            (global.set $userAgentPartNameLength (i32.const 14))
+            (if (i32.eq (local.get $index) (local.get $button)) (then (return (i32.const 0x036dfe2d))))
+            (global.set $userAgentPartNameLength (i32.const 9))
+            (if (i32.eq (local.get $index) (i32.load offset=20 (call $slotNode (local.get $button))))
+              (then (return (i32.const 0x036dfe3c))))
+            (global.set $userAgentPartNameLength (i32.const 11))
+            (if (i32.eq (local.get $index) (i32.load offset=24 (call $slotNode (local.get $button))))
+              (then (return (i32.const 0x036dfe46))))
+            (return (i32.const 0))))
+        (if (i32.eqz (call $inputIsRange (local.get $host))) (then (return (i32.const 0))))
+        (local.set $track (i32.load offset=20 (call $slotNode (local.get $button))))
+        (if (i32.eqz (local.get $track)) (then (return (i32.const 0))))
+        (global.set $userAgentPartNameLength (i32.const 14))
+        (if (i32.eq (local.get $index) (i32.load offset=32 (call $slotNode (local.get $track))))
+          (then (return (i32.const 0x036dfe1e))))))
+    (if (i32.eqz (local.get $track)) (then (return (i32.const 0))))
+    (global.set $userAgentPartNameLength (i32.const 14))
+    (if (i32.eq (local.get $index) (local.get $track)) (then (return (i32.const 0x036dfe01))))
+    (global.set $userAgentPartNameLength (i32.const 13))
+    (if (i32.eq (local.get $index) (i32.load offset=20 (call $slotNode (local.get $track))))
+      (then (return (i32.const 0x036dfe10))))
+    (i32.const 0))
+  ;; Whether element $index's class attribute starts with the class
+  ;; [$class, +$length): the class, or the class and more classes after a
+  ;; space.
+  (func $userAgentClassIs (param $index i32) (param $class i32) (param $length i32) (result i32)
+    (local $attribute i32) (local $valueLength i32)
+    (local.set $attribute (call $findAttribute (call $slotNode (local.get $index)) (i32.const 0x036ffc62) (i32.const 5)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $valueLength (i32.load offset=40 (local.get $attribute)))
+    (if (i32.lt_u (local.get $valueLength) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (local.get $length) (local.get $class) (local.get $length)))
+      (then (return (i32.const 0))))
+    (i32.or (i32.eq (local.get $valueLength) (local.get $length))
+      (i32.eq (i32.load8_u (i32.add (i32.load offset=36 (local.get $attribute)) (local.get $length))) (i32.const 32))))
+  ;; Fills the entries buffer with the sheets whose rules can match one
+  ;; element: its own scope, its shadow root (:host rules), the scope that
+  ;; slots it (::slotted rules), and every scope its exported parts reach
+  ;; (::part rules).
+  (func $scopeEntriesForElement (param $index i32)
+    (local $node i32)
+    (local $nativeRoot i32)
+    (local $slotRoot i32)
+    (local $root i32)
+    (local $host i32)
+    (local $outer i32)
+    (local $attribute i32)
+    (local $names i32)
+    (local $namesLength i32)
+    (global.set $scopeEntryCount (i32.const 0))
+    (local.set $node (call $scopeNode (local.get $index)))
+    (local.set $nativeRoot (call $scopeRootIndex (local.get $index)))
+    (call $scopePushScope (local.get $nativeRoot) (i64.const 0) (i32.const 0) (i32.const 0))
+    (if (i32.load offset=36 (local.get $node))
+      (then (call $scopePushScope (i32.load offset=36 (local.get $node)) (i64.const 0) (i32.const 0) (i32.const 0))))
+    (if (i32.load offset=144 (local.get $node))
+      (then
+        (local.set $slotRoot (call $slotContainingRootIndex (i32.load offset=144 (local.get $node))))
+        (if (i32.and (i32.ne (local.get $slotRoot) (i32.const 0)) (i32.ne (local.get $slotRoot) (local.get $nativeRoot)))
+          (then (call $scopePushScope (local.get $slotRoot) (i64.const 0) (i32.const 0) (i32.const 0))))))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x03605b28) (i32.const 4)))
+    (if (local.get $attribute)
+      (then
+        (local.set $names (i32.load offset=36 (local.get $attribute)))
+        (local.set $namesLength (i32.load offset=40 (local.get $attribute))))
+      (else
+        (local.set $names (call $userAgentPartName (local.get $index)))
+        (local.set $namesLength (global.get $userAgentPartNameLength))
+        (if (i32.eqz (local.get $names)) (then (return)))))
+    (local.set $root (call $slotContainingRootIndex (local.get $index)))
+    (block $done
+      (loop $scopes
+        (br_if $done (i32.eqz (local.get $root)))
+        (br_if $done
+          (i32.ge_u (call $selectorTrimStart (local.get $names) (i32.const 0) (local.get $namesLength)) (local.get $namesLength)))
+        (local.set $host (i32.load offset=40 (call $scopeNode (local.get $root))))
+        (br_if $done (i32.eqz (local.get $host)))
+        (local.set $outer (call $scopeRootIndex (local.get $host)))
+        (call $scopePushScope (local.get $outer) (call $handleForIndex (local.get $host)) (local.get $names) (local.get $namesLength))
+        (local.set $names (call $scopeExportParts (call $scopeNode (local.get $host)) (local.get $names) (local.get $namesLength)))
+        (local.set $namesLength (global.get $scopeMappedLength))
+        (local.set $root (call $slotContainingRootIndex (local.get $host)))
+        (br $scopes))))
+
+  ;; The cached plan record for the current entries buffer.
+  (func $scopePlanForEntries (result i32)
+    (local $key i32)
+    (local $keyLength i32)
+    (local $index i32)
+    (local $entry i32)
+    (local $write i32)
+    (local $record i32)
+    (local $planId i32)
+    (local $plan i32)
+    (local $item i32)
+    (local $count i32)
+    (local $flags i32)
+    (local.set $keyLength (i32.add (i32.const 36) (i32.mul (global.get $scopeEntryCount) (i32.const 16))))
+    (local.set $key (call $allocateTransient (local.get $keyLength)))
+    (f64.store offset=0 (local.get $key) (global.get $mediaViewportWidth))
+    (f64.store offset=8 (local.get $key) (global.get $mediaViewportHeight))
+    (i32.store offset=16 (local.get $key) (global.get $mediaType))
+    (i32.store offset=20 (local.get $key) (global.get $mediaColorScheme))
+    (i32.store offset=24 (local.get $key) (global.get $mediaReducedMotion))
+    (i32.store offset=28 (local.get $key) (global.get $mediaColorGamut))
+    (i32.store offset=32 (local.get $key) (global.get $mediaDynamicRange))
+    (local.set $write (i32.add (local.get $key) (i32.const 36)))
+    (block $written
+      (loop $entries
+        (br_if $written (i32.ge_u (local.get $index) (global.get $scopeEntryCount)))
+        (local.set $entry (call $scopeEntryAt (local.get $index)))
+        (i32.store offset=0 (local.get $write) (i32.load offset=0 (local.get $entry)))
+        (i32.store offset=4 (local.get $write) (i32.load offset=16 (i32.load offset=0 (local.get $entry))))
+        (i32.store offset=8 (local.get $write) (i32.load offset=4 (local.get $entry)))
+        (i32.store offset=12 (local.get $write) (i64.ne (i64.load offset=16 (local.get $entry)) (i64.const 0)))
+        (local.set $write (i32.add (local.get $write) (i32.const 16)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    ;; Most recently used first: a hit moves to the front, and a full cache
+    ;; disposes its least recently used plan, so a document with more scope
+    ;; combinations than the limit compiles only the plans it lacks.
+    (local.set $record (global.get $scopePlanHead))
+    (local.set $item (i32.const 0))
+    (block $missing
+      (loop $records
+        (br_if $missing (i32.eqz (local.get $record)))
+        (if (call $stringsEqual (i32.load offset=4 (local.get $record)) (i32.load offset=8 (local.get $record)) (local.get $key) (local.get $keyLength))
+          (then
+            (if (local.get $item)
+              (then
+                (i32.store (local.get $item) (i32.load (local.get $record)))
+                (i32.store (local.get $record) (global.get $scopePlanHead))
+                (global.set $scopePlanHead (local.get $record))))
+            (return (local.get $record))))
+        (local.set $item (local.get $record))
+        (local.set $record (i32.load (local.get $record)))
+        (br $records)))
+    (if (i32.ge_u (global.get $scopePlanCount) (global.get $scopePlanLimit))
+      (then (call $scopePlanDisposeOldest)))
+    (local.set $planId (call $cascadePlanCreate))
+    (local.set $plan (call $cascadePlanAt (local.get $planId)))
+    (local.set $index (i32.const 0))
+    (block $added
+      (loop $entries
+        (br_if $added (i32.ge_u (local.get $index) (global.get $scopeEntryCount)))
+        (local.set $entry (call $scopeEntryAt (local.get $index)))
+        (drop
+          (call $cascadePlanAddSheet (local.get $plan) (i32.load offset=0 (local.get $entry))
+            (i32.load offset=4 (local.get $entry)) (local.get $index)
+            (i64.ne (i64.load offset=16 (local.get $entry)) (i64.const 0))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (local.set $record (call $allocate (i32.const 32)))
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 32))
+    (i32.store offset=4 (local.get $record) (call $allocate (local.get $keyLength)))
+    (memory.copy (i32.load offset=4 (local.get $record)) (local.get $key) (local.get $keyLength))
+    (i32.store offset=8 (local.get $record) (local.get $keyLength))
+    (i32.store offset=12 (local.get $record) (local.get $planId))
+    (f64.store offset=24 (local.get $record) (f64.load offset=48 (local.get $plan)))
+    (local.set $count (i32.load offset=4 (local.get $plan)))
+    (local.set $index (i32.const 0))
+    (block $scanned
+      (loop $items
+        (br_if $scanned (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $item (call $cascadePlanItemAt (local.get $plan) (local.get $index)))
+        (local.set $flags (i32.load offset=68 (local.get $item)))
+        (i32.store offset=20 (local.get $record) (i32.or (i32.load offset=20 (local.get $record)) (local.get $flags)))
+        (if (i32.eq (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)) (i32.const 2))
+          (then (i32.store offset=16 (local.get $record) (i32.or (i32.load offset=16 (local.get $record)) (local.get $flags)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $items)))
+    (i32.store (local.get $record) (global.get $scopePlanHead))
+    (global.set $scopePlanHead (local.get $record))
+    (global.set $scopePlanCount (i32.add (global.get $scopePlanCount) (i32.const 1)))
+    (local.get $record))
+
+  ;; The plan collect entry table for the entries buffer: skipped (disabled,
+  ;; or the sheet's own media does not match) and the scope root handle.
+  (func $scopeEntryTable (result i32)
+    (local $table i32)
+    (local $index i32)
+    (local $entry i32)
+    (local $sheet i32)
+    (local $row i32)
+    (local.set $table (call $allocateTransient (i32.mul (global.get $scopeEntryCount) (i32.const 16))))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $scopeEntryCount)))
+        (local.set $entry (call $scopeEntryAt (local.get $index)))
+        (local.set $sheet (i32.load offset=0 (local.get $entry)))
+        (local.set $row (i32.add (local.get $table) (i32.mul (local.get $index) (i32.const 16))))
+        (i32.store offset=0 (local.get $row)
+          (i32.or (i32.load offset=44 (local.get $sheet))
+            (i32.eqz (call $mediaMatches (i32.load offset=48 (local.get $sheet)) (i32.const 0) (i32.load offset=52 (local.get $sheet))))))
+        (i32.store offset=4 (local.get $row) (i32.const 0))
+        (i64.store offset=8 (local.get $row) (i64.load offset=8 (local.get $entry)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (local.get $table))
+
+  ;; Matches an item's compiled program ($program, an arena offset); the
+  ;; text at [$offset, $offset + $length) names the selector in an error.
+  (func $scopeMatches (param $handle i64) (param $arena i32) (param $program i32) (param $offset i32) (param $length i32) (result i32)
+    (call $selectorProgramMatches (local.get $handle) (i32.add (local.get $arena) (local.get $program))
+      (i32.add (local.get $arena) (local.get $offset)) (local.get $length)))
+
+  ;; The element, or one of its shadow-including ancestors (CSS Scoping 1
+  ;; §3.2.1, :host-context()), matches the selector: from a shadow root the
+  ;; walk goes on at its host.
+  (func $scopeAncestorMatches (param $index i32) (param $arena i32) (param $program i32) (param $offset i32) (param $length i32) (result i32)
+    (local $node i32)
+    (block $done
+      (loop $ancestors
+        (br_if $done (i32.eqz (local.get $index)))
+        (local.set $node (call $scopeNode (local.get $index)))
+        (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 11)) (i32.ne (i32.load offset=40 (local.get $node)) (i32.const 0)))
+          (then (local.set $index (i32.load offset=40 (local.get $node))) (br $ancestors)))
+        (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+        (if (call $scopeMatches (call $handleForIndex (local.get $index)) (local.get $arena)
+            (local.get $program) (local.get $offset) (local.get $length))
+          (then (return (i32.const 1))))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (local.set $index (i32.load offset=16 (local.get $node)))
+        (br $ancestors)))
+    (i32.const 0))
+
+  ;; Whether one special item (a :host, :host-context(), ::slotted(), or
+  ;; ::part() rule) matches the element through its entry's scope.
+  (func $scopeSpecialMatches (param $plan i32) (param $item i32) (param $index i32) (param $handle i64) (result i32)
+    (local $arena i32)
+    (local $entry i32)
+    (local $shape i32)
+    (local $rootHandle i64)
+    (local $rootIndex i32)
+    (local $host i32)
+    (local $hostHandle i64)
+    (local $node i32)
+    (local $slot i32)
+    (local.set $arena (i32.load offset=12 (local.get $plan)))
+    (local.set $entry (call $scopeEntryAt (i32.load offset=24 (local.get $item))))
+    (local.set $shape (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)))
+    (if (i32.and (i32.load offset=64 (local.get $item)) (i32.const 8))
+      (then
+        ;; ::part(name) rules of an outer scope, matched by exported names.
+        (if (i32.ne (local.get $shape) (i32.const 4)) (then (return (i32.const 0))))
+        (if (i64.eqz (i64.load offset=16 (local.get $entry))) (then (return (i32.const 0))))
+        (if (i32.eqz (call $scopeTokenListHas (i32.load offset=24 (local.get $entry)) (i32.load offset=28 (local.get $entry))
+            (i32.add (local.get $arena) (i32.load offset=72 (local.get $item))) (i32.load offset=76 (local.get $item))))
+          (then (return (i32.const 0))))
+        (if (i32.eqz (i32.load offset=84 (local.get $item))) (then (return (i32.const 1))))
+        (return (call $scopeMatches (i64.load offset=16 (local.get $entry)) (local.get $arena)
+          (i32.load offset=96 (local.get $item)) (i32.load offset=80 (local.get $item)) (i32.load offset=84 (local.get $item))))))
+    (local.set $rootHandle (i64.load offset=8 (local.get $entry)))
+    (if (i64.eqz (local.get $rootHandle)) (then (return (i32.const 0))))
+    (local.set $rootIndex (i32.wrap_i64 (local.get $rootHandle)))
+    (local.set $host (i32.load offset=40 (call $scopeNode (local.get $rootIndex))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (local.set $hostHandle (call $handleForIndex (local.get $host)))
+    (if (i32.eq (local.get $shape) (i32.const 3))
+      (then
+        ;; rest::slotted(argument): the element is slotted into this scope.
+        (local.set $node (call $scopeNode (local.get $index)))
+        (local.set $slot (i32.load offset=144 (local.get $node)))
+        (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+        (if (i32.ne (call $slotContainingRootIndex (local.get $slot)) (local.get $rootIndex)) (then (return (i32.const 0))))
+        (if (i32.load offset=84 (local.get $item))
+          (then
+            (if (i32.eqz (call $scopeMatches (call $handleForIndex (local.get $slot)) (local.get $arena)
+                (i32.load offset=96 (local.get $item)) (i32.load offset=80 (local.get $item)) (i32.load offset=84 (local.get $item))))
+              (then (return (i32.const 0))))))
+        (return (call $scopeMatches (local.get $handle) (local.get $arena)
+          (i32.load offset=92 (local.get $item)) (i32.load offset=72 (local.get $item)) (i32.load offset=76 (local.get $item))))))
+    (if (i32.and (i32.or (i32.eq (local.get $shape) (i32.const 1)) (i32.eq (local.get $shape) (i32.const 2)))
+          (i32.ne (i32.load offset=84 (local.get $item)) (i32.const 0)))
+      (then
+        ;; ":host(:hover) .a": the element matches the rest first, and then
+        ;; its match reads the host's state ($scopeReadsHost).
+        (if (i32.eqz (call $scopeMatches (local.get $handle) (local.get $arena)
+              (i32.load offset=96 (local.get $item)) (i32.load offset=80 (local.get $item)) (i32.load offset=84 (local.get $item))))
+          (then (return (i32.const 0))))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (global.set $scopeReadsHost (i32.const 1))))
+    (if (i32.eq (local.get $shape) (i32.const 2))
+      (then
+        (if (i32.eqz (call $scopeAncestorMatches (local.get $host) (local.get $arena)
+            (i32.load offset=92 (local.get $item)) (i32.load offset=72 (local.get $item)) (i32.load offset=76 (local.get $item))))
+          (then (return (i32.const 0)))))
+      (else
+        (if (i32.ne (local.get $shape) (i32.const 1)) (then (return (i32.const 0))))
+        (if (i32.load offset=76 (local.get $item))
+          (then
+            (if (i32.eqz (call $scopeMatches (local.get $hostHandle) (local.get $arena)
+                (i32.load offset=92 (local.get $item)) (i32.load offset=72 (local.get $item)) (i32.load offset=76 (local.get $item))))
+              (then (return (i32.const 0))))))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (i32.load offset=84 (local.get $item)) (then (return (i32.const 1))))
+    (i32.eq (local.get $index) (local.get $host)))
+
+  ;; Set while an element's cascade collects when one of its :host() or
+  ;; :host-context() rules with a rest matched the element up to the host
+  ;; ($scopeSpecialMatches): the element's style reads its host's state
+  ;; and attributes, and the element's record keeps the answer
+  ;; (computed.watpart, record offset 220).
+  (global $scopeReadsHost (mut i32) (i32.const 0))
+
+  ;; Records, on the shadow roots of the current entries, that their rules
+  ;; consult :hover or :active through :host-context(); the hover probe
+  ;; checks those roots for every ancestor of their hosts.
+  (func $scopeMarkHostContext (param $plan i32)
+    (local $itemIndex i32)
+    (local $item i32)
+    (local $entry i32)
+    (local $record i32)
+    (local.set $itemIndex (i32.load offset=72 (local.get $plan)))
+    (block $done
+      (loop $items
+        (br_if $done (i32.eqz (local.get $itemIndex)))
+        (local.set $item (call $cascadePlanItemAt (local.get $plan) (i32.sub (local.get $itemIndex) (i32.const 1))))
+        (local.set $itemIndex (i32.load offset=52 (local.get $item)))
+        (if (i32.and (i32.eq (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)) (i32.const 2))
+            (i32.ne (i32.load offset=68 (local.get $item)) (i32.const 0)))
+          (then
+            (local.set $entry (call $scopeEntryAt (i32.load offset=24 (local.get $item))))
+            (if (i64.ne (i64.load offset=8 (local.get $entry)) (i64.const 0))
+              (then
+                (local.set $record (call $scopeRootRecord (i32.wrap_i64 (i64.load offset=8 (local.get $entry)))))
+                (i32.store offset=40 (local.get $record)
+                  (i32.or (i32.load offset=40 (local.get $record)) (i32.load offset=68 (local.get $item))))))))
+        (br $items))))
+
+  (func $scopeRequireElement (param $handle i64) (result i32)
+    (local $node i32)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (call $setError (i32.const 5) (i32.const 0x03605b70) (i32.const 33) (i32.load (local.get $node)) (i32.const 0))
+        (return (i32.const 0))))
+    (local.get $node))
+
+  ;; Offers every declaration that applies to one element or its
+  ;; pseudo-element $pseudo (UTF-8, empty for the element) into the open
+  ;; cascade: ordinary rules by subject key, shadow-scoped and ::part rules,
+  ;; then inline declarations. ::before, ::after, ::selection, ::placeholder
+  ;; and ::backdrop (ASCII case-insensitively, and the legacy :before,
+  ;; :after, :first-line and :first-letter with one colon) collect their own
+  ;; rules; any other name collects the element's.
+  (func $cascadeElementCollectOperation (export "cascade_element_collect") (param $handle i64) (param $pseudo i32) (param $length i32) (result i32)
+    (local $node i32) (local $kind i32) (local $parentIndex i32)
+    (call $beginOperation)
+    (call $slotReconcilePending)
+    (local.set $node (call $scopeRequireElement (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pseudo) (local.get $length)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $pseudo (call $readbackPseudoCanonical (local.get $pseudo) (local.get $length)))
+    (local.set $length (global.get $readbackPseudoCanonicalLength))
+    (if (i32.ge_u (local.get $length) (i32.const 2))
+      (then
+        (if (i32.eq (i32.load16_u (local.get $pseudo)) (i32.const 0x3a3a))
+          (then
+            (local.set $kind (call $selectorGeneratedPseudoKind (local.get $pseudo) (i32.const 2) (local.get $length)))
+            (if (i32.eq (local.get $kind) (i32.const 3)) (then (local.set $kind (i32.const 0)))))
+          (else
+            (if (i32.and (call $selectorLegacyPseudoAt (local.get $pseudo) (i32.const 0) (local.get $length))
+                  (i32.eq (call $selectorIdentifierEnd (local.get $pseudo) (i32.const 1) (local.get $length)) (local.get $length)))
+              (then (local.set $kind (call $selectorGeneratedPseudoKind (local.get $pseudo) (i32.const 1) (local.get $length)))))))))
+    ;; A highlight pseudo-element resolves against its parent element's
+    ;; same highlight ($computedHighlightRecord), which resolves first and
+    ;; which computed_style_resolve releases.
+    (if (global.get $cascadeHighlightParentRecord)
+      (then
+        (call $computedReleaseRecord (global.get $cascadeHighlightParentRecord))
+        (global.set $cascadeHighlightParentRecord (i32.const 0))))
+    (if (call $highlightKind (local.get $kind))
+      (then
+        (local.set $parentIndex (call $slotFlatTreeParentIndex (i32.wrap_i64 (local.get $handle))))
+        (if (local.get $parentIndex)
+          (then
+            (if (i32.eq (i32.load (call $slotNode (local.get $parentIndex))) (i32.const 1))
+              (then
+                (global.set $cascadeHighlightParentRecord
+                  (call $computedHighlightRecord (call $slotNode (local.get $parentIndex)) (local.get $kind)))
+                (if (i32.eqz (global.get $cascadeHighlightParentRecord)) (then (return (i32.const 0))))
+                (call $cascadeBegin)))))))
+    (call $cascadeCollectNode (local.get $node) (local.get $handle) (local.get $kind)))
+  (global $cascadeHighlightParentRecord (mut i32) (i32.const 0))
+
+  ;; Collects with the pseudo-element's property restriction
+  ;; ($cascadeOfferPseudo) in force.
+  (func $cascadeCollectNode (param $node i32) (param $handle i64) (param $pseudoKind i32) (result i32)
+    (local $collected i32)
+    (global.set $cascadeOfferPseudo (local.get $pseudoKind))
+    (local.set $collected (call $cascadeCollectNodeOffers (local.get $node) (local.get $handle) (local.get $pseudoKind)))
+    (global.set $cascadeOfferPseudo (i32.const 0))
+    (local.get $collected))
+
+  (func $cascadeCollectNodeOffers (param $node i32) (param $handle i64) (param $pseudoKind i32) (result i32)
+    (local $index i32)
+    (local $cache i32)
+    (local $plan i32)
+    (local $table i32)
+    (local $itemIndex i32)
+    (local $item i32)
+    (local $declaration i32)
+    (local $order f64)
+    (local $context i32)
+    (local $rootHandle i64)
+    ;; A page box (pseudo kinds 32 to 48) cascades the declarations
+    ;; the host resolved from the @page rules (scene-build.watpart).
+    (if (i32.and (i32.ge_u (local.get $pseudoKind) (i32.const 32)) (i32.le_u (local.get $pseudoKind) (i32.const 48)))
+      (then
+        (call $pageMarginOffer (i32.sub (local.get $pseudoKind) (i32.const 32)))
+        (return (i32.const 1))))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    ;; Ordinary rules and the element's own declarations are of the
+    ;; element's tree; each special item sets the context of its scope.
+    (local.set $context (call $scopeContextDepth (call $scopeRootIndex (local.get $index))))
+    (global.set $cascadeOfferContext (local.get $context))
+    (call $scopeEntriesForElement (local.get $index))
+    (local.set $cache (call $scopePlanForEntries))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $plan (call $cascadePlanAt (i32.load offset=12 (local.get $cache))))
+    (call $cascadePlanNoteDocument (local.get $plan) (local.get $index))
+    (if (i32.load offset=16 (local.get $cache)) (then (call $scopeMarkHostContext (local.get $plan))))
+    (local.set $table (call $scopeEntryTable))
+    (call $cascadeRegistrationsSelect
+      (local.get $plan) (local.get $table) (global.get $scopeEntryCount))
+    (if (i32.eqz (call $cascadePlanCollectNode (local.get $plan) (local.get $node) (local.get $handle) (local.get $pseudoKind)
+        (local.get $table) (global.get $scopeEntryCount)))
+      (then (return (i32.const 0))))
+    (local.set $itemIndex (i32.load offset=72 (local.get $plan)))
+    (block $done
+      (loop $items
+        (br_if $done (i32.eqz (local.get $itemIndex)))
+        (local.set $item (call $cascadePlanItemAt (local.get $plan) (i32.sub (local.get $itemIndex) (i32.const 1))))
+        (local.set $itemIndex (i32.load offset=52 (local.get $item)))
+        (block $skip
+          (br_if $skip (i32.ne (i32.load offset=20 (local.get $item)) (local.get $pseudoKind)))
+          (br_if $skip (i32.load (i32.add (local.get $table) (i32.mul (i32.load offset=24 (local.get $item)) (i32.const 16)))))
+          (br_if $skip (i32.eqz (call $scopeSpecialMatches (local.get $plan) (local.get $item) (local.get $index) (local.get $handle))))
+          (br_if $skip (i32.eqz (call $cascadePlanItemContainerMatches (local.get $plan) (local.get $item) (local.get $handle) (local.get $pseudoKind))))
+          (if (global.get $errorKind) (then (return (i32.const 0))))
+          (local.set $rootHandle (i64.load offset=8 (call $scopeEntryAt (i32.load offset=24 (local.get $item)))))
+          (global.set $cascadeOfferContext
+            (if (result i32) (i64.eqz (local.get $rootHandle))
+              (then (i32.const 0))
+              (else (call $scopeContextDepth (i32.wrap_i64 (local.get $rootHandle))))))
+          (call $cascadePlanOfferItem (local.get $plan) (local.get $item)))
+        (br $items)))
+    (global.set $cascadeOfferContext (local.get $context))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (local.get $pseudoKind) (then (return (i32.const 1))))
+    ;; An element in the top layer (T12): its position floor, which the
+    ;; finished cascade adjusts (cascade.watpart $cascadeTopLayerAdjust).
+    (if (global.get $topLayerDocuments) (then
+      (if (call $topLayerElementIn (local.get $index)) (then
+        (global.set $cascadeTopLayer (i32.const 1))
+        (call $cascadeOfferCandidate (i32.const 0x036c35d0) (i32.const 8) (i32.const 0x036c35e0) (i32.const 8)
+          (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (f64.const -inf) (f64.const -inf))))))
+    ;; Inline declarations sort after every sheet declaration.
+    (local.set $order (f64.load offset=24 (local.get $cache)))
+    ;; Longhands pending a system font (styles.watpart $stylePendingValue)
+    ;; compute that font: the font shorthand with the keyword comes first,
+    ;; so a longhand that the block sets wins over it.
+    (local.set $declaration (i32.load offset=120 (local.get $node)))
+    (block $offered (loop $pending
+      (br_if $offered (i32.eqz (local.get $declaration)))
+      (if (call $styleSystemFontValue (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)))
+        (then
+          (call $cascadeOfferCandidate
+            (i32.const 0x036f0150) (i32.const 4)
+            (i32.add (i32.load offset=12 (local.get $declaration)) (i32.const 1))
+            (i32.sub (i32.load offset=16 (local.get $declaration)) (i32.const 1))
+            (i32.load offset=20 (local.get $declaration))
+            (i32.const 1)
+            (i32.const 0x7fffffff) (i32.const 0) (i32.const 0)
+            (f64.const inf) (local.get $order))
+          (local.set $order (f64.add (local.get $order) (f64.const 1)))
+          (br $offered)))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br $pending)))
+    (local.set $declaration (i32.load offset=120 (local.get $node)))
+    (block $done
+      (loop $declarations
+        (br_if $done (i32.eqz (local.get $declaration)))
+        (if (i32.and (call $cascadePropertySupported (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration)))
+              (i32.eqz (call $styleSystemFontValue (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)))))
+          (then
+            ;; An inline url() resolves against the document base URL.
+            (call $urlAbsoluteValue (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration))
+              (i32.load offset=12 (local.get $node)))
+            (call $cascadeOfferCandidate
+              (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))
+              (global.get $urlValueText) (global.get $urlValueLength)
+              (i32.load offset=20 (local.get $declaration))
+              (i32.const 1)
+              (i32.const 0x7fffffff) (i32.const 0) (i32.const 0)
+              (f64.const inf) (local.get $order))
+            (local.set $order (f64.add (local.get $order) (f64.const 1)))))
+        (local.set $declaration (i32.load (local.get $declaration)))
+        (br $declarations)))
+    (if (i32.ne (call $sceneSvgTag (local.get $node)) (i32.const -1))
+      (then (call $cascadeOfferPresentationAttributes (local.get $node))))
+    (if (call $elementUsesHtmlNames (local.get $node))
+      (then
+        (global.set $htmlHintOrder (f64.const 0))
+        (call $cascadeOfferTableHints (local.get $node))
+        (call $cascadeOfferTableRuleHints (local.get $node))
+        (call $cascadeOfferTextHints (local.get $node))
+        (call $cascadeOfferListHints (local.get $node))
+        (call $cascadeOfferListCounterHints (local.get $node))
+        (call $cascadeOfferFontHints (local.get $node))
+        (call $cascadeOfferBodyMargins (local.get $node))
+        (call $cascadeOfferColorHints (local.get $node))
+        (call $cascadeOfferRuleHints (local.get $node))
+        (call $cascadeOfferTableDimensions (local.get $node))
+        (call $cascadeOfferDimensionHints (local.get $node))
+        (call $cascadeOfferEmbeddedHints (local.get $node))))
+    (i32.const 1))
+
+  ;; HTML 15.3.8: the UA center rule applies only when the parent's
+  ;; computed text-align is its initial value. This condition needs the
+  ;; resolved parent record, rather than a selector on authored syntax.
+  (func $cascadeOfferHeaderDefault (param $node i32) (param $parentRecord i32) (result i32)
+    (local $store i32) (local $slot i32)
+    (if (i32.eqz (local.get $parentRecord)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036d840c) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $elementUsesHtmlNames (local.get $node))) (then (return (i32.const 0))))
+    (local.set $store (i32.load offset=92 (local.get $parentRecord)))
+    (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x036d8474) (i32.const 9)))
+    (if (local.get $slot)
+      (then
+        (if (i32.eqz (call $sceneSlotIsString (local.get $store) (local.get $slot) (i32.const 0x03607614) (i32.const 5)))
+          (then (return (i32.const 0))))))
+    (call $cascadeOfferCandidate (i32.const 0x036d8474) (i32.const 9) (i32.const 0x036d8498) (i32.const 6)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1) (f64.const -inf) (f64.const -inf))
+    (i32.const 1))
+
+  ;; HTML table presentational hints (Blink's HTMLTableElement,
+  ;; HTMLTablePartElement and HTMLTableCellElement), below every author
+  ;; sheet like the SVG ones. A table's border attribute sets its border
+  ;; widths (an empty or invalid value is 1) and, when nonzero, an outset
+  ;; border style. A table part's align attribute sets text-align: Blink's
+  ;; -webkit-center (center, middle), center (absmiddle), -webkit-left and
+  ;; -webkit-right, else the value; Sandom's text-align has no -webkit-
+  ;; values (they also align block-level children through justify-self,
+  ;; which block layout does not implement) and takes their plain
+  ;; physical alignment. A cell then takes its table's shared cell style:
+  ;; a 1px inset border when the table has a nonzero border, and the table's
+  ;; cellpadding (1px when absent or empty)
+  ;; as padding.
+  (data (i32.const 0x036d8400) "table")
+  (data (i32.const 0x036d8408) "td")
+  (data (i32.const 0x036d840c) "th")
+  (data (i32.const 0x036d8410) "tr")
+  (data (i32.const 0x036d8414) "tbody")
+  (data (i32.const 0x036d841c) "thead")
+  (data (i32.const 0x036d8424) "tfoot")
+  (data (i32.const 0x036d842c) "border")
+  (data (i32.const 0x036d8434) "cellpadding")
+  (data (i32.const 0x036d8440) "align")
+  (data (i32.const 0x036d8448) "borderWidth")
+  (data (i32.const 0x036d8454) "borderStyle")
+  (data (i32.const 0x036d846c) "padding")
+  (data (i32.const 0x036d8474) "textAlign")
+  (data (i32.const 0x036d8480) "outset")
+  (data (i32.const 0x036d8488) "inset")
+  (data (i32.const 0x036d8498) "center")
+  (data (i32.const 0x036d84a0) "middle")
+  (data (i32.const 0x036d84a8) "absmiddle")
+  (data (i32.const 0x036d84b4) "left")
+  (data (i32.const 0x036d84b8) "right")
+  (data (i32.const 0x036d84c0) "1px")
+  (global $htmlHintOrder (mut f64) (f64.const 0))
+
+  ;; HTML 15.3.8 table hints beside cellspacing, cellpadding, border and
+  ;; the part align attributes: table align, caption align, valign,
+  ;; nowrap, background, and the rules and frame attributes.
+  (data (i32.const 0x036d8c00) "float")
+  (data (i32.const 0x036d8c08) "marginInline")
+  (data (i32.const 0x036d8c18) "auto")
+  (data (i32.const 0x036d8c20) "captionSide")
+  (data (i32.const 0x036d8c30) "bottom")
+  (data (i32.const 0x036d8c38) "valign")
+  (data (i32.const 0x036d8c40) "verticalAlign")
+  (data (i32.const 0x036d8c50) "\03top\06middle\06bottom\08baseline")
+  (data (i32.const 0x036d8c70) "nowrap")
+  (data (i32.const 0x036d8c78) "whiteSpace")
+  (data (i32.const 0x036d8c88) "normal")
+  (data (i32.const 0x036d8c90) "width")
+  (data (i32.const 0x036d8c98) "rules")
+  (data (i32.const 0x036d8ca0) "frame")
+  (data (i32.const 0x036d8ca8) "\04none\06groups\04rows\04cols\03all")
+  (data (i32.const 0x036d8cc8) "\04void\05above\05below\06hsides\03lhs\03rhs\06vsides\03box\06border")
+  ;; The border-style of each frame keyword, in the order above.
+  (data (i32.const 0x036d8d00)
+    "\06hidden\1boutset hidden hidden hidden\1bhidden hidden outset hidden"
+    "\1boutset hidden outset hidden\1bhidden hidden hidden outset\1bhidden outset hidden hidden"
+    "\0dhidden outset\06outset\06outset")
+  (data (i32.const 0x036d8dc0) "borderCollapse")
+  (data (i32.const 0x036d8dd0) "collapse")
+  (data (i32.const 0x036d8dd8) "solid")
+  (data (i32.const 0x036d8de0) "none")
+  (data (i32.const 0x036d8de8) "hidden")
+  (data (i32.const 0x036d8e40) "caption")
+
+  ;; The keyword of $node's attribute $name in the length-prefixed list
+  ;; $list of $count entries, ASCII case-insensitively: its index, or -1.
+  (func $htmlHintKeywordIndex (param $node i32) (param $name i32) (param $nameLength i32) (param $list i32) (param $count i32) (result i32)
+    (local $attribute i32) (local $keyword i32) (local $cursor i32) (local $index i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $name) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const -1))))
+    (local.set $keyword (call $fieldMatchList (local.get $list) (local.get $count)
+      (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 1)))
+    (if (i32.eqz (local.get $keyword)) (then (return (i32.const -1))))
+    (local.set $cursor (local.get $list))
+    (block $found (loop $entries
+      (br_if $found (i32.eq (local.get $cursor) (local.get $keyword)))
+      (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (i32.load8_u (local.get $cursor))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $index))
+
+  ;; The entry at $index of the length-prefixed list $list (its length byte).
+  (func $htmlHintListEntry (param $list i32) (param $index i32) (result i32)
+    (block $found (loop $entries
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $list (i32.add (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $list))
+
+  ;; The parent element of $node, or 0.
+  (func $htmlHintParentElement (param $node i32) (result i32)
+    (local $parent i32)
+    (if (i32.eqz (i32.load offset=16 (local.get $node))) (then (return (i32.const 0))))
+    (local.set $parent (call $scopeNode (i32.load offset=16 (local.get $node))))
+    (select (local.get $parent) (i32.const 0) (i32.eq (i32.load (local.get $parent)) (i32.const 1))))
+
+  ;; The table whose rules attribute selects $node in HTML 15.3.8's rules:
+  ;; $node's parent when it is a table, or with $groupLevel set its
+  ;; grandparent through a row group parent. Returns the table or 0.
+  (func $htmlHintRulesTable (param $node i32) (param $groupLevel i32) (result i32)
+    (local $parent i32)
+    (local.set $parent (call $htmlHintParentElement (local.get $node)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (call $sceneTagIs (local.get $parent) (i32.const 0x036d8400) (i32.const 5)) (then (return (local.get $parent))))
+    (if (i32.eqz (local.get $groupLevel)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or (call $sceneTagIs (local.get $parent) (i32.const 0x036d8414) (i32.const 5))
+          (i32.or (call $sceneTagIs (local.get $parent) (i32.const 0x036d841c) (i32.const 5))
+            (call $sceneTagIs (local.get $parent) (i32.const 0x036d8424) (i32.const 5)))))
+      (then (return (i32.const 0))))
+    (local.set $parent (call $htmlHintParentElement (local.get $parent)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (select (local.get $parent) (i32.const 0) (call $sceneTagIs (local.get $parent) (i32.const 0x036d8400) (i32.const 5))))
+
+  (func $cascadeOfferTableRuleHints (param $node i32)
+    (local $index i32) (local $table i32) (local $parent i32) (local $value i32)
+    (local $cell i32) (local $section i32) (local $width i32)
+    (if (i32.eqz (i32.load offset=84 (local.get $node))) (then (return)))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8400) (i32.const 5))
+      (then
+        (local.set $index (call $htmlHintKeywordIndex (local.get $node) (i32.const 0x036d8440) (i32.const 5)
+          (i32.const 0x036d8690) (i32.const 3)))
+        (if (i32.or (i32.eqz (local.get $index)) (i32.eq (local.get $index) (i32.const 1)))
+          (then (call $htmlHintOffer (i32.const 0x036d8c00) (i32.const 5)
+            (select (i32.const 0x036d84b4) (i32.const 0x036d84b8) (i32.eqz (local.get $index)))
+            (select (i32.const 4) (i32.const 5) (i32.eqz (local.get $index))))))
+        (if (i32.eq (local.get $index) (i32.const 2))
+          (then (call $htmlHintOffer (i32.const 0x036d8c08) (i32.const 12) (i32.const 0x036d8c18) (i32.const 4))))
+        (call $htmlHintBackgroundAttribute (local.get $node))
+        (return)))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8e40) (i32.const 7))
+      (then
+        (if (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8440) (i32.const 5) (i32.const 0x036d8c30) (i32.const 6))
+          (then (call $htmlHintOffer (i32.const 0x036d8c20) (i32.const 11) (i32.const 0x036d8c30) (i32.const 6))))
+        (return)))
+    (local.set $cell (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8408) (i32.const 2))
+      (call $sceneTagIs (local.get $node) (i32.const 0x036d840c) (i32.const 2))))
+    (local.set $section (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8414) (i32.const 5))
+      (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d841c) (i32.const 5))
+        (call $sceneTagIs (local.get $node) (i32.const 0x036d8424) (i32.const 5)))))
+    (if (i32.or (i32.or (local.get $cell) (local.get $section)) (call $sceneTagIs (local.get $node) (i32.const 0x036d8410) (i32.const 2)))
+      (then
+        (local.set $index (call $htmlHintKeywordIndex (local.get $node) (i32.const 0x036d8c38) (i32.const 6)
+          (i32.const 0x036d8c50) (i32.const 4)))
+        (if (i32.ge_s (local.get $index) (i32.const 0))
+          (then
+            (local.set $value (call $htmlHintListEntry (i32.const 0x036d8c50) (local.get $index)))
+            (call $htmlHintOffer (i32.const 0x036d8c40) (i32.const 13)
+              (i32.add (local.get $value) (i32.const 1)) (i32.load8_u (local.get $value)))))
+        (call $htmlHintBackgroundAttribute (local.get $node))
+        ;; table[rules=groups] > thead/tbody/tfoot and table[rules=rows] >
+        ;; tr (directly or through a row group): block borders of 1px solid.
+        (local.set $table (select
+          (call $htmlHintRulesTable (local.get $node) (i32.const 1))
+          (call $htmlHintRulesTable (local.get $node) (i32.const 0))
+          (call $sceneTagIs (local.get $node) (i32.const 0x036d8410) (i32.const 2))))
+        (if (i32.and (i32.eqz (local.get $cell)) (i32.ne (local.get $table) (i32.const 0)))
+          (then
+            (local.set $index (call $htmlHintKeywordIndex (local.get $table) (i32.const 0x036d8c98) (i32.const 5)
+              (i32.const 0x036d8ca8) (i32.const 5)))
+            (if (i32.eq (local.get $index) (select (i32.const 1) (i32.const 2) (local.get $section)))
+              (then
+                (call $htmlHintOffer (i32.const 0x036d8e18) (i32.const 16) (i32.const 0x036d84c0) (i32.const 3))
+                (call $htmlHintOffer (i32.const 0x036d8df0) (i32.const 16) (i32.const 0x036d8dd8) (i32.const 5))))))))
+    ;; table[rules=groups] > colgroup: inline borders of 1px solid.
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8e48) (i32.const 8))
+      (then
+        (local.set $table (call $htmlHintRulesTable (local.get $node) (i32.const 0)))
+        (if (i32.and (i32.ne (local.get $table) (i32.const 0))
+              (i32.eq (call $htmlHintKeywordIndex (local.get $table) (i32.const 0x036d8c98) (i32.const 5)
+                (i32.const 0x036d8ca8) (i32.const 5)) (i32.const 1)))
+          (then
+            (call $htmlHintOffer (i32.const 0x036d8e28) (i32.const 17) (i32.const 0x036d84c0) (i32.const 3))
+            (call $htmlHintOffer (i32.const 0x036d8e00) (i32.const 17) (i32.const 0x036d8dd8) (i32.const 5))))))
+    (if (local.get $cell)
+      (then
+        (if (call $findAttribute (local.get $node) (i32.const 0x036d8c70) (i32.const 6))
+          (then
+            ;; In quirks mode a length width keeps the cell wrapping.
+            (local.set $width (i32.and (call $cssNodeQuirks (local.get $node))
+              (i32.eq (call $htmlDimensionParse (local.get $node) (i32.const 0x036d8c90) (i32.const 5)) (i32.const 1))))
+            (if (local.get $width)
+              (then (local.set $width (i32.eqz (i32.and (i32.eq (global.get $htmlDimensionLength) (i32.const 1))
+                (i32.eq (i32.load8_u (global.get $htmlDimensionText)) (i32.const 48)))))))
+            (call $htmlHintOffer (i32.const 0x036d8c78) (i32.const 10)
+              (select (i32.const 0x036d8c88) (i32.const 0x036d8c70) (local.get $width)) (i32.const 6))))
+        ;; table[rules] > (tr | row group > tr) > td/th
+        (local.set $parent (call $htmlHintParentElement (local.get $node)))
+        (if (i32.and (i32.ne (local.get $parent) (i32.const 0))
+              (call $sceneTagIs (local.get $parent) (i32.const 0x036d8410) (i32.const 2)))
+          (then
+            (local.set $table (call $htmlHintRulesTable (local.get $parent) (i32.const 1)))
+            (if (local.get $table)
+              (then
+                (local.set $index (call $htmlHintKeywordIndex (local.get $table) (i32.const 0x036d8c98) (i32.const 5)
+                  (i32.const 0x036d8ca8) (i32.const 5)))
+                (if (i32.ge_s (local.get $index) (i32.const 0))
+                  (then
+                    (call $htmlHintOffer (i32.const 0x036d8448) (i32.const 11) (i32.const 0x036d84c0) (i32.const 3))
+                    ;; rules=cols: inline borders solid, block borders none.
+                    (if (i32.eq (local.get $index) (i32.const 3))
+                      (then
+                        (call $htmlHintOffer (i32.const 0x036d8df0) (i32.const 16) (i32.const 0x036d8de0) (i32.const 4))
+                        (call $htmlHintOffer (i32.const 0x036d8e00) (i32.const 17) (i32.const 0x036d8dd8) (i32.const 5))))
+                    (if (i32.lt_s (local.get $index) (i32.const 3))
+                      (then (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11) (i32.const 0x036d8de0) (i32.const 4))))
+                    (if (i32.eq (local.get $index) (i32.const 4))
+                      (then (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11) (i32.const 0x036d8dd8) (i32.const 5)))))))))))))
+
+  ;; The rules and frame border styles of a table (HTML 15.3.8): rules
+  ;; hides the border and collapses borders, before the border attribute's
+  ;; outset ($before 1); frame sets the styles after it ($before 0).
+  (data (i32.const 0x036d8df0) "borderBlockStyle")
+  (data (i32.const 0x036d8e00) "borderInlineStyle")
+  (data (i32.const 0x036d8e18) "borderBlockWidth")
+  (data (i32.const 0x036d8e28) "borderInlineWidth")
+  (data (i32.const 0x036d8e48) "colgroup")
+  (func $htmlHintTableFrame (param $node i32) (param $before i32)
+    (local $index i32) (local $value i32)
+    (if (local.get $before)
+      (then
+        (if (i32.ge_s (call $htmlHintKeywordIndex (local.get $node) (i32.const 0x036d8c98) (i32.const 5)
+              (i32.const 0x036d8ca8) (i32.const 5)) (i32.const 0))
+          (then
+            (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11) (i32.const 0x036d8de8) (i32.const 6))
+            (call $htmlHintOffer (i32.const 0x036d8dc0) (i32.const 14) (i32.const 0x036d8dd0) (i32.const 8))))
+        (return)))
+    (local.set $index (call $htmlHintKeywordIndex (local.get $node) (i32.const 0x036d8ca0) (i32.const 5)
+      (i32.const 0x036d8cc8) (i32.const 9)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return)))
+    (local.set $value (call $htmlHintListEntry (i32.const 0x036d8d00) (local.get $index)))
+    (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11)
+      (i32.add (local.get $value) (i32.const 1)) (i32.load8_u (local.get $value))))
+  (func $cascadeOfferTableHints (param $node i32)
+    (local $table i32) (local $parentIndex i32) (local $attribute i32) (local $width i32)
+    (local $pointer i32) (local $length i32)
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8400) (i32.const 5))
+      (then
+        (call $htmlHintTableFrame (local.get $node) (i32.const 1))
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d842c) (i32.const 6)))
+        (if (local.get $attribute)
+          (then
+            (if (call $htmlHintInteger (local.get $attribute))
+              (then
+                (local.set $width (i32.eqz (i32.and (i32.eq (global.get $htmlIntegerLength) (i32.const 1))
+                  (i32.eq (i32.load8_u (global.get $htmlIntegerDigits)) (i32.const 48)))))
+                (call $htmlHintPixelProperties (i32.const 0x036d8448) (i32.const 11) (i32.const 0) (i32.const 0)))
+              (else
+                (local.set $width (i32.const 1))
+                (call $htmlHintOffer (i32.const 0x036d8448) (i32.const 11) (i32.const 0x036d84c0) (i32.const 3))))
+            (if (local.get $width)
+              (then (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11) (i32.const 0x036d8480) (i32.const 6))))))
+        (call $htmlHintTableFrame (local.get $node) (i32.const 0))
+        (call $htmlHintIntegerProperties
+          (call $findAttribute (local.get $node) (i32.const 0x036d8900) (i32.const 11))
+          (i32.const 0x036d8910) (i32.const 13) (i32.const 0) (i32.const 0))
+        (return)))
+    (if (i32.eqz (i32.or
+          (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8408) (i32.const 2))
+            (call $sceneTagIs (local.get $node) (i32.const 0x036d840c) (i32.const 2)))
+          (i32.or (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8410) (i32.const 2))
+              (call $sceneTagIs (local.get $node) (i32.const 0x036d8414) (i32.const 5)))
+            (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d841c) (i32.const 5))
+              (call $sceneTagIs (local.get $node) (i32.const 0x036d8424) (i32.const 5))))))
+      (then (return)))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8440) (i32.const 5)))
+    (if (local.get $attribute)
+      (then
+        (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+        (local.set $length (i32.load offset=40 (local.get $attribute)))
+        ;; center, middle, left, right and justify also align descendants
+        ;; (HTML 15.3.8); absmiddle centers text only.
+        (if (i32.or (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036d84a0) (i32.const 6))
+              (call $fieldMatchList (i32.const 0x036d8690) (i32.const 4) (local.get $pointer) (local.get $length) (i32.const 1)))
+          (then (call $htmlHintLegacyAlign (i32.or (i32.load8_u (local.get $pointer)) (i32.const 32)))))
+        (if (i32.or (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036d84a0) (i32.const 6))
+              (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036d84a8) (i32.const 9)))
+          (then
+            (local.set $pointer (i32.const 0x036d8498))
+            (local.set $length (i32.const 6))))
+        (if (local.get $length)
+          (then (call $htmlHintOffer (i32.const 0x036d8474) (i32.const 9) (local.get $pointer) (local.get $length))))))
+    (if (i32.eqz (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8408) (i32.const 2))
+          (call $sceneTagIs (local.get $node) (i32.const 0x036d840c) (i32.const 2))))
+      (then (return)))
+    ;; The nearest table ancestor (HTMLTablePartElement::FindParentTable).
+    (local.set $table (local.get $node))
+    (block $found
+      (loop $ancestors
+        (local.set $parentIndex (i32.load offset=16 (local.get $table)))
+        (if (i32.eqz (local.get $parentIndex)) (then (return)))
+        (local.set $table (call $scopeNode (local.get $parentIndex)))
+        (if (i32.ne (i32.load (local.get $table)) (i32.const 1)) (then (return)))
+        (br_if $found (call $sceneTagIs (local.get $table) (i32.const 0x036d8400) (i32.const 5)))
+        (br $ancestors)))
+    (if (i32.gt_s (call $tableHintBorder (local.get $table)) (i32.const 0))
+      (then
+        (call $htmlHintOffer (i32.const 0x036d8448) (i32.const 11) (i32.const 0x036d84c0) (i32.const 3))
+        (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11) (i32.const 0x036d8488) (i32.const 5))))
+    ;; Invalid and absent cellpadding leave the UA's 1px padding. Zero is
+    ;; a valid hint and must override it.
+    (call $htmlHintIntegerProperties
+      (call $findAttribute (local.get $table) (i32.const 0x036d8434) (i32.const 11))
+      (i32.const 0x036d846c) (i32.const 7) (i32.const 0) (i32.const 0)))
+
+  ;; Whether a table border attribute is nonzero (invalid means 1),
+  ;; zero, or absent (-1). The width itself stays decimal CSS text.
+  (func $tableHintBorder (param $table i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (local.get $table) (i32.const 0x036d842c) (i32.const 6)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $htmlHintInteger (local.get $attribute))) (then (return (i32.const 1))))
+    (i32.eqz (i32.and (i32.eq (global.get $htmlIntegerLength) (i32.const 1))
+      (i32.eq (i32.load8_u (global.get $htmlIntegerDigits)) (i32.const 48)))))
+
+  ;; An HTML presentational hint: author origin, specificity zero, below
+  ;; every author sheet (layer -inf), in offer order.
+  (func $htmlHintOffer (param $property i32) (param $propertyLength i32) (param $value i32) (param $valueLength i32)
+    (call $cascadeOfferCandidate
+      (local.get $property) (local.get $propertyLength) (local.get $value) (local.get $valueLength)
+      (i32.const 0) (i32.const 1)
+      (i32.const 0) (i32.const 0) (i32.const 0)
+      (f64.const -inf) (global.get $htmlHintOrder))
+    (global.set $htmlHintOrder (f64.add (global.get $htmlHintOrder) (f64.const 1))))
+
+  ;; HTML Rendering 15.3.3, 15.3.4, 15.3.6 and 15.5.17: these attributes
+  ;; are presentational hints, not UA rules. A revert therefore removes
+  ;; them together with the rest of the author origin.
+  (data (i32.const 0x036d8600) "pre")
+  (data (i32.const 0x036d8608) "wrap")
+  (data (i32.const 0x036d8610) "whiteSpace")
+  (data (i32.const 0x036d8620) "pre-wrap")
+  (data (i32.const 0x036d8630) "textarea")
+  (data (i32.const 0x036d8640) "off")
+  (data (i32.const 0x036d8650) "br")
+  (data (i32.const 0x036d8658) "clear")
+  (data (i32.const 0x036d8660) "all")
+  (data (i32.const 0x036d8668) "both")
+  (data (i32.const 0x036d8670) "p h1 h2 h3 h4 h5 h6 div")
+  (data (i32.const 0x036d8690) "\04left\05right\06center\07justify")
+  (data (i32.const 0x036d86c0) "\04left\05right\04both")
+  (func $cascadeOfferTextHints (param $node i32)
+    (local $attribute i32) (local $keyword i32) (local $pointer i32) (local $length i32)
+    (if (i32.eqz (i32.load offset=84 (local.get $node))) (then (return)))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8600) (i32.const 3))
+      (then
+        (if (call $findAttribute (local.get $node) (i32.const 0x036d8608) (i32.const 4))
+          (then (call $htmlHintOffer (i32.const 0x036d8610) (i32.const 10) (i32.const 0x036d8620) (i32.const 8))))
+        (return)))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8630) (i32.const 8))
+      (then
+        (if (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8608) (i32.const 4) (i32.const 0x036d8640) (i32.const 3))
+          (then (call $htmlHintOffer (i32.const 0x036d8610) (i32.const 10) (i32.const 0x036d8600) (i32.const 3))))
+        (return)))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8650) (i32.const 2))
+      (then
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8658) (i32.const 5)))
+        (if (i32.eqz (local.get $attribute)) (then (return)))
+        (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+        (local.set $length (i32.load offset=40 (local.get $attribute)))
+        (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036d8660) (i32.const 3))
+          (then
+            (call $htmlHintOffer (i32.const 0x036d8658) (i32.const 5) (i32.const 0x036d8668) (i32.const 4))
+            (return)))
+        (local.set $keyword (call $fieldMatchList (i32.const 0x036d86c0) (i32.const 3) (local.get $pointer) (local.get $length) (i32.const 1)))
+        (if (local.get $keyword)
+          (then (call $htmlHintOffer (i32.const 0x036d8658) (i32.const 5)
+            (i32.add (local.get $keyword) (i32.const 1)) (i32.load8_u (local.get $keyword)))))
+        (return)))
+    (if (i32.eqz (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+          (i32.const 0x036d8670) (i32.const 23)))
+      (then (return)))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8440) (i32.const 5)))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $length (i32.load offset=40 (local.get $attribute)))
+    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036d84a0) (i32.const 6))
+      (then
+        (local.set $pointer (i32.const 0x036d8498))
+        (local.set $length (i32.const 6))))
+    (local.set $keyword (call $fieldMatchList (i32.const 0x036d8690) (i32.const 4) (local.get $pointer) (local.get $length) (i32.const 1)))
+    (if (local.get $keyword)
+      (then
+        (call $htmlHintOffer (i32.const 0x036d8474) (i32.const 9)
+          (i32.add (local.get $keyword) (i32.const 1)) (i32.load8_u (local.get $keyword)))
+        ;; A div also aligns its descendants (HTML 15.3.3).
+        (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8684) (i32.const 3))
+          (then (call $htmlHintLegacyAlign (i32.load8_u (i32.add (local.get $keyword) (i32.const 1)))))))))
+
+  ;; "Align descendants" of HTML's center element and align attributes:
+  ;; justify-items legacy left, right or center (CSS Align 3 §6.2), by
+  ;; the first byte of the alignment keyword; justify aligns them left.
+  (func $htmlHintLegacyAlign (param $first i32)
+    (if (i32.eq (local.get $first) (i32.const 114))
+      (then (call $htmlHintOffer (i32.const 0x03607190) (i32.const 12) (i32.const 0x036eab9d) (i32.const 12)) (return)))
+    (if (i32.or (i32.eq (local.get $first) (i32.const 99)) (i32.eq (local.get $first) (i32.const 109)))
+      (then (call $htmlHintOffer (i32.const 0x03607190) (i32.const 12) (i32.const 0x036eabaa) (i32.const 13)) (return)))
+    (call $htmlHintOffer (i32.const 0x03607190) (i32.const 12) (i32.const 0x036eab91) (i32.const 11)))
+
+  (data (i32.const 0x036d8700) "font")
+  (data (i32.const 0x036d8708) "face")
+  (data (i32.const 0x036d8710) "size")
+  (data (i32.const 0x036d8718) "fontFamily")
+  (data (i32.const 0x036d8728) "fontSize")
+
+  ;; HTML legacy font sizes are absolute keyword indexes, even when the
+  ;; attribute starts with a sign. Relative indexes use medium (3), not
+  ;; the inherited font size. Saturation avoids wrapping long digit runs.
+  (func $cascadeOfferFontHints (param $node i32)
+    (local $attribute i32) (local $pointer i32) (local $end i32)
+    (local $mode i32) (local $value i32) (local $keyword i32)
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036d8700) (i32.const 4)))
+      (then (return)))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8708) (i32.const 4)))
+    (if (local.get $attribute)
+      (then (call $htmlHintOffer (i32.const 0x036d8718) (i32.const 10)
+        (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8710) (i32.const 4)))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $pointer) (i32.load offset=40 (local.get $attribute))))
+    (block $trimmed (loop $spaces
+      (br_if $trimmed (i32.ge_u (local.get $pointer) (local.get $end)))
+      (br_if $trimmed (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $pointer)))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $spaces)))
+    (if (i32.ge_u (local.get $pointer) (local.get $end)) (then (return)))
+    (if (i32.or (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 43))
+          (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 45)))
+      (then
+        (local.set $mode (i32.load8_u (local.get $pointer)))
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))))
+    (if (i32.ge_u (local.get $pointer) (local.get $end)) (then (return)))
+    (if (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $pointer)))) (then (return)))
+    (block $parsed (loop $digits
+      (br_if $parsed (i32.ge_u (local.get $pointer) (local.get $end)))
+      (br_if $parsed (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $pointer)))))
+      (local.set $value (i32.add (i32.mul (local.get $value) (i32.const 10))
+        (i32.sub (i32.load8_u (local.get $pointer)) (i32.const 48))))
+      (if (i32.gt_u (local.get $value) (i32.const 7))
+        (then (local.set $value (i32.const 7)) (br $parsed)))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $digits)))
+    (if (i32.eq (local.get $mode) (i32.const 43))
+      (then (local.set $value (i32.add (local.get $value) (i32.const 3)))))
+    (if (i32.eq (local.get $mode) (i32.const 45))
+      (then (local.set $value (i32.sub (i32.const 3) (local.get $value)))))
+    (if (i32.lt_s (local.get $value) (i32.const 1)) (then (local.set $value (i32.const 1))))
+    (if (i32.gt_s (local.get $value) (i32.const 7)) (then (local.set $value (i32.const 7))))
+    (local.set $keyword (call $fontListEntry (i32.const 0x036eb220) (local.get $value)))
+    (call $htmlHintOffer (i32.const 0x036d8728) (i32.const 8)
+      (i32.add (local.get $keyword) (i32.const 1)) (i32.load8_u (local.get $keyword))))
+
+  (data (i32.const 0x036d8730) "body")
+  (data (i32.const 0x036d8740) "marginwidth")
+  (data (i32.const 0x036d8750) "marginheight")
+  (data (i32.const 0x036d8760) "leftmargin")
+  (data (i32.const 0x036d8770) "topmargin")
+  (data (i32.const 0x036d8780) "marginTop")
+  (data (i32.const 0x036d8790) "marginBottom")
+  (data (i32.const 0x036d87a0) "marginLeft")
+  (data (i32.const 0x036d87b0) "marginRight")
+
+  ;; A non-negative HTML integer as a digit span. Retaining its decimal
+  ;; text avoids machine-integer wrapping before CSS length resolution.
+  (global $htmlIntegerDigits (mut i32) (i32.const 0))
+  (global $htmlIntegerLength (mut i32) (i32.const 0))
+  (func $htmlHintInteger (param $attribute i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $negative i32)
+    (local $start i32) (local $nonzero i32)
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $cursor (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attribute))))
+    (block $trimmed (loop $spaces
+      (br_if $trimmed (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $trimmed (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $cursor)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $spaces)))
+    (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.or (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 43))
+          (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 45)))
+      (then
+        (local.set $negative (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 45)))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))
+    (local.set $start (local.get $cursor))
+    (block $parsed (loop $digits
+      (br_if $parsed (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $parsed (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $cursor)))))
+      (local.set $nonzero (i32.or (local.get $nonzero) (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 48))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $digits)))
+    (if (i32.or (i32.eq (local.get $cursor) (local.get $start))
+          (i32.and (local.get $negative) (local.get $nonzero)))
+      (then (return (i32.const 0))))
+    (block $trimmed (loop $zeros
+      (br_if $trimmed (i32.le_u (i32.sub (local.get $cursor) (local.get $start)) (i32.const 1)))
+      (br_if $trimmed (i32.ne (i32.load8_u (local.get $start)) (i32.const 48)))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $zeros)))
+    (global.set $htmlIntegerDigits (local.get $start))
+    (global.set $htmlIntegerLength (i32.sub (local.get $cursor) (local.get $start)))
+    (i32.const 1))
+
+  (func $htmlHintIntegerProperties (param $attribute i32) (param $first i32) (param $firstLength i32)
+      (param $second i32) (param $secondLength i32)
+    (if (i32.eqz (call $htmlHintInteger (local.get $attribute))) (then (return)))
+    (call $htmlHintPixelProperties (local.get $first) (local.get $firstLength) (local.get $second) (local.get $secondLength)))
+
+  (func $htmlHintPixelProperties (param $first i32) (param $firstLength i32)
+      (param $second i32) (param $secondLength i32)
+    (local $text i32) (local $length i32)
+    (local.set $length (i32.add (global.get $htmlIntegerLength) (i32.const 2)))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (global.get $htmlIntegerDigits) (global.get $htmlIntegerLength))
+    (i32.store16 (i32.add (local.get $text) (global.get $htmlIntegerLength)) (i32.const 0x7870))
+    (call $htmlHintOffer (local.get $first) (local.get $firstLength) (local.get $text) (local.get $length))
+    (if (local.get $secondLength)
+      (then (call $htmlHintOffer (local.get $second) (local.get $secondLength) (local.get $text) (local.get $length)))))
+
+  ;; HTML 15.4.3: align, hspace, vspace and border on embed, iframe, img,
+  ;; object and image buttons, and frameborder on iframe.
+  (data (i32.const 0x036d8e60)
+    "\04left\05right\03top\08baseline\07texttop\09absmiddle\09abscenter\06bottom\06center\06middle")
+  (data (i32.const 0x036d8eb0)
+    "\04left\05right\03top\08baseline\08text-top\06middle\06middle\06bottom\06middle\06middle")
+  (data (i32.const 0x036d8f00) "float")
+  (data (i32.const 0x036d8f08) "verticalAlign")
+  (data (i32.const 0x036d8f18) "hspace")
+  (data (i32.const 0x036d8f20) "vspace")
+  (data (i32.const 0x036d8f28) "frameborder")
+  (func $cascadeOfferEmbeddedHints (param $node i32)
+    (local $imageButton i32) (local $index i32) (local $value i32) (local $kind i32) (local $attribute i32)
+    (local.set $imageButton (i32.and (call $sceneTagIs (local.get $node) (i32.const 0x036d852c) (i32.const 5))
+      (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8534) (i32.const 4) (i32.const 0x036d8538) (i32.const 5))))
+    (if (i32.eqz (i32.or (i32.or (local.get $imageButton) (call $sceneTagIs (local.get $node) (i32.const 0x036d8500) (i32.const 3)))
+          (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8514) (i32.const 6))
+            (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d851c) (i32.const 5))
+              (call $sceneTagIs (local.get $node) (i32.const 0x036d8524) (i32.const 6))))))
+      (then (return)))
+    (local.set $index (call $htmlHintKeywordIndex (local.get $node) (i32.const 0x036d8440) (i32.const 5)
+      (i32.const 0x036d8e60) (i32.const 10)))
+    (if (i32.ge_s (local.get $index) (i32.const 0))
+      (then
+        (local.set $value (call $htmlHintListEntry (i32.const 0x036d8eb0) (local.get $index)))
+        (if (i32.lt_s (local.get $index) (i32.const 2))
+          (then (call $htmlHintOffer (i32.const 0x036d8f00) (i32.const 5)
+            (i32.add (local.get $value) (i32.const 1)) (i32.load8_u (local.get $value))))
+          (else (call $htmlHintOffer (i32.const 0x036d8f08) (i32.const 13)
+            (i32.add (local.get $value) (i32.const 1)) (i32.load8_u (local.get $value)))))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8514) (i32.const 6))
+      (then
+        ;; frameborder zero or an error: no border widths.
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8f28) (i32.const 11)))
+        (if (local.get $attribute)
+          (then
+            (if (if (result i32) (call $htmlHintSignedInteger (local.get $attribute))
+                  (then (i32.eqz (global.get $htmlSignedIntegerNonzero)))
+                  (else (i32.const 1)))
+              (then (call $htmlHintOffer (i32.const 0x036d8448) (i32.const 11) (i32.const 0x036d88e0) (i32.const 3))))))
+        (return)))
+    (local.set $kind (call $htmlDimensionParse (local.get $node) (i32.const 0x036d8f18) (i32.const 6)))
+    (if (local.get $kind)
+      (then
+        (call $htmlHintDimension (i32.const 0x036d87a0) (i32.const 10) (local.get $kind) (global.get $htmlDimensionText) (global.get $htmlDimensionLength))
+        (call $htmlHintDimension (i32.const 0x036d87b0) (i32.const 11) (local.get $kind) (global.get $htmlDimensionText) (global.get $htmlDimensionLength))))
+    (local.set $kind (call $htmlDimensionParse (local.get $node) (i32.const 0x036d8f20) (i32.const 6)))
+    (if (local.get $kind)
+      (then
+        (call $htmlHintDimension (i32.const 0x036d8780) (i32.const 9) (local.get $kind) (global.get $htmlDimensionText) (global.get $htmlDimensionLength))
+        (call $htmlHintDimension (i32.const 0x036d8790) (i32.const 12) (local.get $kind) (global.get $htmlDimensionText) (global.get $htmlDimensionLength))))
+    ;; border on img, object and image buttons: a positive integer sets
+    ;; the widths and solid styles.
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036d851c) (i32.const 5)))
+      (then
+        (if (call $htmlHintInteger (call $findAttribute (local.get $node) (i32.const 0x036d842c) (i32.const 6)))
+          (then
+            (if (i32.eqz (i32.and (i32.eq (global.get $htmlIntegerLength) (i32.const 1))
+                  (i32.eq (i32.load8_u (global.get $htmlIntegerDigits)) (i32.const 48))))
+              (then
+                (call $htmlHintPixelProperties (i32.const 0x036d8448) (i32.const 11) (i32.const 0) (i32.const 0))
+                (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11) (i32.const 0x036d8dd8) (i32.const 5)))))))))
+
+  ;; The rules for parsing integers: 1 for a number, its sign ignored for
+  ;; the zero test ($htmlSignedIntegerNonzero), else 0.
+  (global $htmlSignedIntegerNonzero (mut i32) (i32.const 0))
+  (func $htmlHintSignedInteger (param $attribute i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $start i32)
+    (local.set $cursor (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attribute))))
+    (block $trimmed (loop $spaces
+      (br_if $trimmed (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $trimmed (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $cursor)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $spaces)))
+    (if (i32.lt_u (local.get $cursor) (local.get $end))
+      (then (if (i32.or (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 43)) (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 45)))
+        (then (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))))
+    (local.set $start (local.get $cursor))
+    (global.set $htmlSignedIntegerNonzero (i32.const 0))
+    (block $parsed (loop $digits
+      (br_if $parsed (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $parsed (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $cursor)))))
+      (if (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 48)) (then (global.set $htmlSignedIntegerNonzero (i32.const 1))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $digits)))
+    (i32.gt_u (local.get $cursor) (local.get $start)))
+
+  (func $cascadeOfferBodyMargins (param $node i32)
+    (local $attribute i32)
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036d8730) (i32.const 4)))
+      (then (return)))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8740) (i32.const 11)))
+    (if (i32.eqz (local.get $attribute))
+      (then (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8760) (i32.const 10)))))
+    (call $htmlHintIntegerProperties (local.get $attribute) (i32.const 0x036d87a0) (i32.const 10) (i32.const 0x036d87b0) (i32.const 11))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8750) (i32.const 12)))
+    (if (i32.eqz (local.get $attribute))
+      (then (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8770) (i32.const 9)))))
+    (call $htmlHintIntegerProperties (local.get $attribute) (i32.const 0x036d8780) (i32.const 9) (i32.const 0x036d8790) (i32.const 12)))
+
+  (data (i32.const 0x036d8800) "font hr")
+  (data (i32.const 0x036d8810) "body table thead tbody tfoot tr td th marquee")
+  (data (i32.const 0x036d8840) "bgcolor")
+  (data (i32.const 0x036d8850) "backgroundColor")
+  (data (i32.const 0x036d8860) "color")
+  (data (i32.const 0x036d8868) "text")
+  (data (i32.const 0x036d8870) "bordercolor")
+  (data (i32.const 0x036d8880) "borderColor")
+
+  (func $htmlHintColor (param $node i32) (param $name i32) (param $nameLength i32)
+      (param $property i32) (param $propertyLength i32)
+    (local $attribute i32) (local $color i32) (local $text i32) (local $index i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $name) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (local.set $color (call $htmlLegacyColor (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+    (if (i32.lt_s (local.get $color) (i32.const 0)) (then (return)))
+    (local.set $text (call $allocateTransient (i32.const 7)))
+    (i32.store8 (local.get $text) (i32.const 35))
+    (loop $digits
+      (i32.store8 (i32.add (local.get $text) (i32.add (local.get $index) (i32.const 1)))
+        (call $cssEscapeHexDigit (i32.and (i32.shr_u (local.get $color)
+          (i32.sub (i32.const 20) (i32.mul (local.get $index) (i32.const 4)))) (i32.const 15))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $digits (i32.lt_u (local.get $index) (i32.const 6))))
+    (call $htmlHintOffer (local.get $property) (local.get $propertyLength) (local.get $text) (i32.const 7)))
+
+  (func $cascadeOfferColorHints (param $node i32)
+    (if (i32.eqz (i32.load offset=84 (local.get $node))) (then (return)))
+    (if (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+          (i32.const 0x036d8800) (i32.const 7))
+      (then (call $htmlHintColor (local.get $node) (i32.const 0x036d8860) (i32.const 5) (i32.const 0x036d8860) (i32.const 5))))
+    (if (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+          (i32.const 0x036d8810) (i32.const 45))
+      (then (call $htmlHintColor (local.get $node) (i32.const 0x036d8840) (i32.const 7) (i32.const 0x036d8850) (i32.const 15))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8730) (i32.const 4))
+      (then (call $htmlHintColor (local.get $node) (i32.const 0x036d8868) (i32.const 4) (i32.const 0x036d8860) (i32.const 5))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8400) (i32.const 5))
+      (then (call $htmlHintColor (local.get $node) (i32.const 0x036d8870) (i32.const 11) (i32.const 0x036d8880) (i32.const 11))))
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8730) (i32.const 4))
+      (then (call $htmlHintBackgroundAttribute (local.get $node))))
+    (if (call $selectorIsLink (local.get $node))
+      (then (call $cascadeOfferLinkHints (local.get $node)))))
+
+  (data (i32.const 0x036d88e4) "link")
+  (data (i32.const 0x036d88e8) "alink")
+  (data (i32.const 0x036d88f0) "backgroundImage")
+
+  ;; HTML 15.3.2: a link takes its color from the body element's link
+  ;; attribute, and an active link from its alink attribute. vlink names
+  ;; :visited, which no link matches.
+  (func $cascadeOfferLinkHints (param $node i32)
+    (local $document i32) (local $child i32) (local $root i32) (local $body i32)
+    (local.set $document (call $scopeNode (i32.load offset=12 (local.get $node))))
+    (local.set $child (i32.load offset=20 (local.get $document)))
+    (block $found (loop $children
+      (br_if $found (i32.eqz (local.get $child)))
+      (local.set $root (call $scopeNode (local.get $child)))
+      (br_if $found (i32.eq (i32.load (local.get $root)) (i32.const 1)))
+      (local.set $child (i32.load offset=32 (local.get $root)))
+      (br $children)))
+    (if (i32.eqz (local.get $child)) (then (return)))
+    (local.set $body (call $engineRootBody (local.get $root)))
+    (if (i32.eqz (local.get $body)) (then (return)))
+    (call $htmlHintColor (local.get $body) (i32.const 0x036d88e4) (i32.const 4) (i32.const 0x036d8860) (i32.const 5))
+    (if (i32.and (i32.load offset=4 (local.get $node)) (i32.const 4))
+      (then (call $htmlHintColor (local.get $body) (i32.const 0x036d88e8) (i32.const 5) (i32.const 0x036d8860) (i32.const 5)))))
+  ;; HTML 15.3.2 and 15.3.8: a non-empty background attribute of a body or
+  ;; table part sets background-image to the URL. The url() resolves
+  ;; against the document base as every author-origin hint does.
+  (func $htmlHintBackgroundAttribute (param $node i32)
+    (local $attribute i32) (local $source i32) (local $length i32) (local $text i32)
+    (local $index i32) (local $cursor i32) (local $byte i32)
+    (local.set $attribute (call $findAttributeByNamespace (local.get $node) (i32.const 0) (i32.const 0)
+      (i32.const 0x036d8850) (i32.const 10)))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (local.set $source (i32.load offset=36 (local.get $attribute)))
+    (local.set $length (i32.load offset=40 (local.get $attribute)))
+    (if (i32.eqz (local.get $length)) (then (return)))
+    ;; encoding-parse-and-serialize against the document base URL; a
+    ;; failure is no hint.
+    (call $urlDocumentBase (i32.load offset=12 (local.get $node)))
+    (if (i32.eqz (call $urlParse (local.get $source) (local.get $length)
+        (global.get $urlHref) (global.get $urlHrefLength)))
+      (then (return)))
+    (local.set $source (global.get $urlHref))
+    (local.set $length (global.get $urlHrefLength))
+    ;; url(" + each byte, with " \ and line breaks escaped + ")
+    (local.set $text (call $allocateTransient (i32.add (i32.mul (local.get $length) (i32.const 4)) (i32.const 7))))
+    (i32.store (local.get $text) (i32.const 0x286c7275))
+    (i32.store8 offset=4 (local.get $text) (i32.const 34))
+    (local.set $cursor (i32.add (local.get $text) (i32.const 5)))
+    (block $copied (loop $bytes
+      (br_if $copied (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $source) (local.get $index))))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 92)))
+        (then
+          (i32.store8 (local.get $cursor) (i32.const 92))
+          (i32.store8 offset=1 (local.get $cursor) (local.get $byte))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 2))))
+        (else
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13)))
+            (then
+              (i32.store8 (local.get $cursor) (i32.const 92))
+              (i32.store8 offset=1 (local.get $cursor) (call $cssEscapeHexDigit (i32.shr_u (local.get $byte) (i32.const 4))))
+              (i32.store8 offset=2 (local.get $cursor) (call $cssEscapeHexDigit (i32.and (local.get $byte) (i32.const 15))))
+              (i32.store8 offset=3 (local.get $cursor) (i32.const 32))
+              (local.set $cursor (i32.add (local.get $cursor) (i32.const 4))))
+            (else
+              (i32.store8 (local.get $cursor) (local.get $byte))
+              (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.store8 (local.get $cursor) (i32.const 34))
+    (i32.store8 offset=1 (local.get $cursor) (i32.const 41))
+    (call $htmlHintOffer (i32.const 0x036d88f0) (i32.const 15)
+      (local.get $text) (i32.sub (i32.add (local.get $cursor) (i32.const 2)) (local.get $text))))
+
+  (data (i32.const 0x036d8890) "hr")
+  (data (i32.const 0x036d8898) "noshade")
+  (data (i32.const 0x036d88a0) "borderBottomWidth")
+  (data (i32.const 0x036d88b8) "calc(")
+  (data (i32.const 0x036d88c0) "px / 2)")
+  (data (i32.const 0x036d88d0) "px - 2px)")
+  (data (i32.const 0x036d88e0) "0px")
+
+  (func $cascadeOfferRuleHints (param $node i32)
+    (local $attribute i32) (local $keyword i32) (local $solid i32)
+    (local $kind i32) (local $text i32) (local $length i32)
+    (if (i32.eqz (call $sceneTagIs (local.get $node) (i32.const 0x036d8890) (i32.const 2)))
+      (then (return)))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8440) (i32.const 5)))
+    (if (local.get $attribute)
+      (then
+        (local.set $keyword (call $fieldMatchList (i32.const 0x036d8690) (i32.const 3)
+          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 1)))
+        (if (local.get $keyword)
+          (then
+            (call $htmlHintOffer (i32.const 0x036d87a0) (i32.const 10)
+              (select (i32.const 0x036d88e0) (i32.const 0x036073b0) (i32.eq (i32.load8_u (local.get $keyword)) (i32.const 4)))
+              (select (i32.const 3) (i32.const 4) (i32.eq (i32.load8_u (local.get $keyword)) (i32.const 4))))
+            (call $htmlHintOffer (i32.const 0x036d87b0) (i32.const 11)
+              (select (i32.const 0x036d88e0) (i32.const 0x036073b0) (i32.eq (i32.load8_u (local.get $keyword)) (i32.const 5)))
+              (select (i32.const 3) (i32.const 4) (i32.eq (i32.load8_u (local.get $keyword)) (i32.const 5))))))))
+    (local.set $kind (call $htmlDimensionParse (local.get $node) (i32.const 0x036d8540) (i32.const 5)))
+    (if (local.get $kind)
+      (then (call $htmlHintDimension (i32.const 0x036d8540) (i32.const 5)
+        (local.get $kind) (global.get $htmlDimensionText) (global.get $htmlDimensionLength))))
+    (local.set $solid (i32.or
+      (call $findAttribute (local.get $node) (i32.const 0x036d8898) (i32.const 7))
+      (call $findAttribute (local.get $node) (i32.const 0x036d8860) (i32.const 5))))
+    (if (local.get $solid)
+      (then (call $htmlHintOffer (i32.const 0x036d8454) (i32.const 11) (i32.const 0x03602990) (i32.const 5))))
+    (if (i32.eqz (call $htmlHintInteger (call $findAttribute (local.get $node) (i32.const 0x036d8710) (i32.const 4))))
+      (then (return)))
+    (if (i32.eqz (local.get $solid))
+      (then
+        (if (i32.eq (global.get $htmlIntegerLength) (i32.const 1))
+          (then
+            (if (i32.eq (i32.load8_u (global.get $htmlIntegerDigits)) (i32.const 48)) (then (return)))
+            (if (i32.eq (i32.load8_u (global.get $htmlIntegerDigits)) (i32.const 49))
+              (then
+                (call $htmlHintOffer (i32.const 0x036d88a0) (i32.const 17) (i32.const 0x036d88e0) (i32.const 3))
+                (return)))))))
+    ;; Keep unbounded attribute digits in the CSS length path. CSS calc
+    ;; applies the required division or subtraction without i32 wrapping.
+    (local.set $length (i32.add (global.get $htmlIntegerLength) (select (i32.const 12) (i32.const 14) (local.get $solid))))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (i32.const 0x036d88b8) (i32.const 5))
+    (memory.copy (i32.add (local.get $text) (i32.const 5)) (global.get $htmlIntegerDigits) (global.get $htmlIntegerLength))
+    (memory.copy (i32.add (local.get $text) (i32.add (global.get $htmlIntegerLength) (i32.const 5)))
+      (select (i32.const 0x036d88c0) (i32.const 0x036d88d0) (local.get $solid))
+      (select (i32.const 7) (i32.const 9) (local.get $solid)))
+    (call $htmlHintOffer
+      (select (i32.const 0x036d8448) (i32.const 0x036d8548) (local.get $solid))
+      (select (i32.const 11) (i32.const 6) (local.get $solid))
+      (local.get $text) (local.get $length)))
+
+  ;; Writes the decimal digits of the non-negative $value at $text and
+  ;; returns their count.
+  (func $htmlHintDigits (param $text i32) (param $value i32) (result i32)
+    (local $length i32) (local $digits i32) (local $scan i32)
+    (local.set $scan (local.get $value))
+    (local.set $digits (i32.const 1))
+    (block $counted (loop $count
+      (br_if $counted (i32.lt_u (local.get $scan) (i32.const 10)))
+      (local.set $scan (i32.div_u (local.get $scan) (i32.const 10)))
+      (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+      (br $count)))
+    (local.set $length (local.get $digits))
+    (block $written (loop $write
+      (local.set $digits (i32.sub (local.get $digits) (i32.const 1)))
+      (i32.store8 (i32.add (local.get $text) (local.get $digits))
+        (i32.add (i32.const 48) (i32.rem_u (local.get $value) (i32.const 10))))
+      (local.set $value (i32.div_u (local.get $value) (i32.const 10)))
+      (br_if $written (i32.eqz (local.get $digits)))
+      (br $write)))
+    (local.get $length))
+
+  ;; HTML dimension attributes (HTML Standard, "Attributes for embedded
+  ;; content and images"; Blink's HTMLImageElement, HTMLVideoElement,
+  ;; HTMLInputElement for type=image, HTMLFrameElementBase for iframe,
+  ;; HTMLPlugInElement for embed and object, and HTMLCanvasElement). The
+  ;; width and height attributes of img, video, input type=image, iframe,
+  ;; embed and object map to the width and height properties; on img,
+  ;; video and input type=image, a width and height that are both lengths
+  ;; also map to aspect-ratio: auto <width> / <height>, so an auto axis
+  ;; keeps their ratio until the content has a natural one. A canvas maps
+  ;; only its aspect ratio, from the bitmap integers of both attributes.
+  (data (i32.const 0x036d8500) "img")
+  (data (i32.const 0x036d8504) "video")
+  (data (i32.const 0x036d850c) "canvas")
+  (data (i32.const 0x036d8514) "iframe")
+  (data (i32.const 0x036d851c) "embed")
+  (data (i32.const 0x036d8524) "object")
+  (data (i32.const 0x036d852c) "input")
+  (data (i32.const 0x036d8534) "type")
+  (data (i32.const 0x036d8538) "image")
+  (data (i32.const 0x036d8540) "width")
+  (data (i32.const 0x036d8548) "height")
+  (data (i32.const 0x036d8550) "aspectRatio")
+  (data (i32.const 0x036d8560) "auto ")
+  (data (i32.const 0x036d8568) " / ")
+  (data (i32.const 0x036d8900) "cellspacing")
+  (data (i32.const 0x036d8910) "borderSpacing")
+  (data (i32.const 0x036d8920) "col")
+  (data (i32.const 0x036d8928) "thead tbody tfoot tr")
+  (data (i32.const 0x036d8940) "td th")
+  (data (i32.const 0x036d8948) "marquee")
+
+  (func $htmlHintDimensionAttribute (param $node i32) (param $name i32) (param $length i32) (param $ignoreZero i32)
+    (local $kind i32)
+    (local.set $kind (call $htmlDimensionParse (local.get $node) (local.get $name) (local.get $length)))
+    (if (i32.eqz (local.get $kind)) (then (return)))
+    (if (i32.and (i32.ne (local.get $ignoreZero) (i32.const 0))
+          (i32.and (i32.eq (global.get $htmlDimensionLength) (i32.const 1))
+            (i32.eq (i32.load8_u (global.get $htmlDimensionText)) (i32.const 48))))
+      (then (return)))
+    (call $htmlHintDimension (local.get $name) (local.get $length)
+      (local.get $kind) (global.get $htmlDimensionText) (global.get $htmlDimensionLength)))
+
+  (func $cascadeOfferTableDimensions (param $node i32)
+    (local $flags i32)
+    (if (i32.eqz (i32.load offset=84 (local.get $node))) (then (return)))
+    ;; Bits 1/2 select width/height; bits 4/8 select their nonzero rules.
+    (block $classified
+      (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8400) (i32.const 5))
+        (then (local.set $flags (i32.const 7)) (br $classified)))
+      (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8920) (i32.const 3))
+        (then (local.set $flags (i32.const 1)) (br $classified)))
+      (if (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+            (i32.const 0x036d8928) (i32.const 20))
+        (then (local.set $flags (i32.const 2)) (br $classified)))
+      (if (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+            (i32.const 0x036d8940) (i32.const 5))
+        (then (local.set $flags (i32.const 15)) (br $classified)))
+      (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8948) (i32.const 7))
+        (then (local.set $flags (i32.const 3)))))
+    (if (i32.and (local.get $flags) (i32.const 1))
+      (then (call $htmlHintDimensionAttribute (local.get $node) (i32.const 0x036d8540) (i32.const 5)
+        (i32.and (local.get $flags) (i32.const 4)))))
+    (if (i32.and (local.get $flags) (i32.const 2))
+      (then (call $htmlHintDimensionAttribute (local.get $node) (i32.const 0x036d8548) (i32.const 6)
+        (i32.and (local.get $flags) (i32.const 8))))))
+  (func $cascadeOfferDimensionHints (param $node i32)
+    (local $ratio i32) (local $attribute i32)
+    (local $widthKind i32) (local $widthText i32) (local $widthLength i32)
+    (local $heightKind i32) (local $heightText i32) (local $heightLength i32)
+    (local $width i32) (local $height i32)
+    (if (call $sceneTagIs (local.get $node) (i32.const 0x036d850c) (i32.const 6))
+      (then
+        ;; The rules for parsing non-negative integers, as the bitmap size.
+        (local.set $width (call $engineAttributeCount (local.get $node) (i32.const 0x036d8540) (i32.const 5) (i32.const 0x7fffffff)))
+        (local.set $height (call $engineAttributeCount (local.get $node) (i32.const 0x036d8548) (i32.const 6) (i32.const 0x7fffffff)))
+        (if (i32.and (i32.ge_s (local.get $width) (i32.const 0)) (i32.ge_s (local.get $height) (i32.const 0)))
+          (then
+            (local.set $widthText (call $allocateTransient (i32.const 32)))
+            (local.set $widthLength (call $htmlHintDigits (local.get $widthText) (local.get $width)))
+            (local.set $heightText (call $allocateTransient (i32.const 16)))
+            (local.set $heightLength (call $htmlHintDigits (local.get $heightText) (local.get $height)))
+            (call $htmlHintAspectRatio (local.get $widthText) (local.get $widthLength) (local.get $heightText) (local.get $heightLength))))
+        (return)))
+    (local.set $ratio (i32.or
+      (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8500) (i32.const 3))
+        (call $sceneTagIs (local.get $node) (i32.const 0x036d8504) (i32.const 5)))
+      (i32.and (call $sceneTagIs (local.get $node) (i32.const 0x036d852c) (i32.const 5))
+        (call $htmlHintAttributeIs (local.get $node) (i32.const 0x036d8534) (i32.const 4) (i32.const 0x036d8538) (i32.const 5)))))
+    (if (i32.eqz (i32.or (local.get $ratio)
+          (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d8514) (i32.const 6))
+            (i32.or (call $sceneTagIs (local.get $node) (i32.const 0x036d851c) (i32.const 5))
+              (call $sceneTagIs (local.get $node) (i32.const 0x036d8524) (i32.const 6))))))
+      (then (return)))
+    (local.set $widthKind (call $htmlDimensionParse (local.get $node) (i32.const 0x036d8540) (i32.const 5)))
+    (local.set $widthText (global.get $htmlDimensionText))
+    (local.set $widthLength (global.get $htmlDimensionLength))
+    (local.set $heightKind (call $htmlDimensionParse (local.get $node) (i32.const 0x036d8548) (i32.const 6)))
+    (local.set $heightText (global.get $htmlDimensionText))
+    (local.set $heightLength (global.get $htmlDimensionLength))
+    (if (local.get $widthKind)
+      (then (call $htmlHintDimension (i32.const 0x036d8540) (i32.const 5) (local.get $widthKind) (local.get $widthText) (local.get $widthLength))))
+    (if (local.get $heightKind)
+      (then (call $htmlHintDimension (i32.const 0x036d8548) (i32.const 6) (local.get $heightKind) (local.get $heightText) (local.get $heightLength))))
+    (if (i32.and (local.get $ratio)
+          (i32.and (i32.eq (local.get $widthKind) (i32.const 1)) (i32.eq (local.get $heightKind) (i32.const 1))))
+      (then (call $htmlHintAspectRatio (local.get $widthText) (local.get $widthLength) (local.get $heightText) (local.get $heightLength)))))
+
+  ;; Whether the attribute's value is an ASCII case-insensitive match.
+  (func $htmlHintAttributeIs (param $node i32) (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $name) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (call $htmlEqualInsensitive (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+      (local.get $value) (local.get $valueLength)))
+
+  ;; Offers "<number>px" (kind 1) or "<number>%" (kind 2) for a property.
+  ;; The number text has room for the two-byte suffix.
+  (func $htmlHintDimension (param $property i32) (param $propertyLength i32) (param $kind i32) (param $text i32) (param $length i32)
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (i32.store16 (i32.add (local.get $text) (local.get $length)) (i32.const 0x7870))
+        (local.set $length (i32.add (local.get $length) (i32.const 2))))
+      (else
+        (i32.store8 (i32.add (local.get $text) (local.get $length)) (i32.const 37))
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))))
+    (call $htmlHintOffer (local.get $property) (local.get $propertyLength) (local.get $text) (local.get $length)))
+
+  ;; Offers aspect-ratio: auto <width> / <height>.
+  (func $htmlHintAspectRatio (param $width i32) (param $widthLength i32) (param $height i32) (param $heightLength i32)
+    (local $text i32) (local $length i32)
+    (local.set $text (call $allocateTransient (i32.add (i32.add (local.get $widthLength) (local.get $heightLength)) (i32.const 8))))
+    (memory.copy (local.get $text) (i32.const 0x036d8560) (i32.const 5))
+    (memory.copy (i32.add (local.get $text) (i32.const 5)) (local.get $width) (local.get $widthLength))
+    (local.set $length (i32.add (local.get $widthLength) (i32.const 5)))
+    (memory.copy (i32.add (local.get $text) (local.get $length)) (i32.const 0x036d8568) (i32.const 3))
+    (local.set $length (i32.add (local.get $length) (i32.const 3)))
+    (memory.copy (i32.add (local.get $text) (local.get $length)) (local.get $height) (local.get $heightLength))
+    (call $htmlHintOffer (i32.const 0x036d8550) (i32.const 11) (local.get $text) (i32.add (local.get $length) (local.get $heightLength))))
+
+  ;; The HTML rules for parsing dimension values: leading HTML whitespace,
+  ;; then at least one digit, an optional fraction, and "%" directly after
+  ;; the number for a percentage; any other trailing text is ignored, so
+  ;; "96px" and "96 %" are the length 96. Returns 0 (absent or failure), 1
+  ;; (a length) or 2 (a percentage), and leaves the number's canonical text
+  ;; (no leading or trailing zeros, no bare ".") in $htmlDimensionText and
+  ;; $htmlDimensionLength, in a transient buffer with room for a suffix.
+  (global $htmlDimensionText (mut i32) (i32.const 0))
+  (global $htmlDimensionLength (mut i32) (i32.const 0))
+  (func $htmlDimensionParse (param $node i32) (param $name i32) (param $nameLength i32) (result i32)
+    (local $attribute i32) (local $cursor i32) (local $end i32)
+    (local $integerStart i32) (local $integerEnd i32) (local $fractionStart i32) (local $fractionEnd i32)
+    (local $text i32) (local $length i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $name) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $cursor (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attribute))))
+    (block $lead (loop $spaces
+      (br_if $lead (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $lead (i32.eqz (call $computedIsSpace (i32.load8_u (local.get $cursor)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $spaces)))
+    (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $cursor)))) (then (return (i32.const 0))))
+    ;; Leading zeros, keeping the last digit of the integer part.
+    (block $zeros (loop $leading
+      (br_if $zeros (i32.ge_u (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))
+      (br_if $zeros (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 48)))
+      (br_if $zeros (i32.eqz (call $lengthIsDigit (i32.load8_u (i32.add (local.get $cursor) (i32.const 1))))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $leading)))
+    (local.set $integerStart (local.get $cursor))
+    (block $integer (loop $digits
+      (br_if $integer (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $integer (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $cursor)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $digits)))
+    (local.set $integerEnd (local.get $cursor))
+    (local.set $fractionStart (local.get $cursor))
+    (local.set $fractionEnd (local.get $cursor))
+    (if (if (result i32) (i32.lt_u (local.get $cursor) (local.get $end))
+          (then (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 46)))
+          (else (i32.const 0)))
+      (then
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (local.set $fractionStart (local.get $cursor))
+        (block $fraction (loop $fractionDigits
+          (br_if $fraction (i32.ge_u (local.get $cursor) (local.get $end)))
+          (br_if $fraction (i32.eqz (call $lengthIsDigit (i32.load8_u (local.get $cursor)))))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+          (br $fractionDigits)))
+        (local.set $fractionEnd (local.get $cursor))
+        (block $trailing (loop $zeros
+          (br_if $trailing (i32.le_u (local.get $fractionEnd) (local.get $fractionStart)))
+          (br_if $trailing (i32.ne (i32.load8_u (i32.sub (local.get $fractionEnd) (i32.const 1))) (i32.const 48)))
+          (local.set $fractionEnd (i32.sub (local.get $fractionEnd) (i32.const 1)))
+          (br $zeros)))))
+    (local.set $length (i32.sub (local.get $integerEnd) (local.get $integerStart)))
+    (local.set $text (call $allocateTransient
+      (i32.add (i32.add (local.get $length) (i32.sub (local.get $fractionEnd) (local.get $fractionStart))) (i32.const 3))))
+    (memory.copy (local.get $text) (local.get $integerStart) (local.get $length))
+    (if (i32.gt_u (local.get $fractionEnd) (local.get $fractionStart))
+      (then
+        (i32.store8 (i32.add (local.get $text) (local.get $length)) (i32.const 46))
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))
+        (memory.copy (i32.add (local.get $text) (local.get $length)) (local.get $fractionStart)
+          (i32.sub (local.get $fractionEnd) (local.get $fractionStart)))
+        (local.set $length (i32.add (local.get $length) (i32.sub (local.get $fractionEnd) (local.get $fractionStart))))))
+    (global.set $htmlDimensionText (local.get $text))
+    (global.set $htmlDimensionLength (local.get $length))
+    (select (i32.const 2) (i32.const 1)
+      (if (result i32) (i32.lt_u (local.get $cursor) (local.get $end))
+        (then (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 37)))
+        (else (i32.const 0)))))
+
+  ;; SVG presentation attributes cascade below every author sheet. The
+  ;; table's first five attributes take lengths: a unitless number takes px.
+  (func $cascadeOfferPresentationAttributes (param $node i32)
+    (local $cursor i32)
+    (local $length i32)
+    (local $property i32)
+    (local $index i32)
+    (local $attribute i32)
+    (local $valuePointer i32)
+    (local $valueLength i32)
+    (local $start i32)
+    (local $end i32)
+    (local $copy i32)
+    (local $order f64)
+    (local.set $cursor (i32.const 0x03601c00))
+    (block $done
+      (loop $names
+        (local.set $length (i32.load8_u (local.get $cursor)))
+        (br_if $done (i32.eqz (local.get $length)))
+        (local.set $property (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+        (if (local.get $attribute)
+          (then
+            (local.set $valuePointer (i32.load offset=36 (local.get $attribute)))
+            (local.set $valueLength (i32.load offset=40 (local.get $attribute)))
+            (if (i32.lt_u (local.get $index) (i32.const 6))
+              (then
+                (local.set $start (call $computedTrimStart (local.get $valuePointer) (i32.add (local.get $valuePointer) (local.get $valueLength))))
+                (local.set $end (call $computedTrimEnd (local.get $start) (i32.add (local.get $valuePointer) (local.get $valueLength))))
+                (if (if (result i32) (i32.lt_u (local.get $start) (local.get $end))
+                      (then (i32.eq (call $svgNumberEnd (local.get $start) (local.get $end)) (local.get $end)))
+                      (else (i32.const 0)))
+                  (then
+                    (local.set $copy (call $allocateTransient (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 2))))
+                    (memory.copy (local.get $copy) (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+                    (i32.store16 (i32.add (local.get $copy) (i32.sub (local.get $end) (local.get $start))) (i32.load16_u (i32.const 0x03607ef0)))
+                    (local.set $valuePointer (local.get $copy))
+                    (local.set $valueLength (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 2)))))))
+            (call $cascadeOfferCandidate
+              (i32.add (local.get $property) (i32.const 1)) (i32.load8_u (local.get $property))
+              (local.get $valuePointer) (local.get $valueLength)
+              (i32.const 0) (i32.const 1)
+              (i32.const 0) (i32.const 0) (i32.const 0)
+              (f64.const -inf) (local.get $order))
+            (local.set $order (f64.add (local.get $order) (f64.const 1)))))
+        (local.set $cursor (i32.add (i32.add (local.get $property) (i32.const 1)) (i32.load8_u (local.get $property))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $names)))
+    (call $cascadeOfferGeometryAttributes (local.get $node) (local.get $order)))
+
+  ;; The geometry presentation attributes of an SVG element, as SVG 2 §6.6
+  ;; and Chrome map them to the CSS properties of the same names: x, y, rx,
+  ;; ry, width and height of a rect; cx, cy and r of a circle; cx, cy, rx and
+  ;; ry of an ellipse; x, y, width and height of a use; width and height of
+  ;; an outermost svg ($engineSvgOutermost). They cascade below every author
+  ;; sheet, from order $order on; a unitless number takes px.
+  ;;
+  ;; The width or height of an outermost svg is a CSS length-percentage,
+  ;; with math functions. A value that does not parse (a keyword, an empty
+  ;; value, a syntax error) or that is negative without a math function is
+  ;; specified as the initial value (SVG 2 §4.2, §7.8 "handling of negative
+  ;; values"), auto, which an svg treats as 100%. Chrome gives a negative
+  ;; length 0px and ignores a negative percentage; Sandom follows the
+  ;; specification there.
+  (data (i32.const 0x036e5be0) "\01x\01y\02rx\02ry\05width\06height\00")
+  (data (i32.const 0x036e5a00) "\02cx\02cy\01r\00")
+  (data (i32.const 0x036e5a10) "\02cx\02cy\02rx\02ry\00")
+  (data (i32.const 0x036e5c00) "\01x\01y\05width\06height\00")
+  (data (i32.const 0x036e5c20) "\05width\06height\00")
+  (data (i32.const 0x036e5c30) "100%")
+  (func $cascadeOfferGeometryAttributes (param $node i32) (param $order f64)
+    (local $tag i32) (local $cursor i32) (local $length i32) (local $attribute i32) (local $kind i32)
+    (local $start i32) (local $end i32) (local $copy i32) (local $valuePointer i32) (local $valueLength i32)
+    (local.set $tag (call $sceneSvgTag (local.get $node)))
+    (local.set $cursor (i32.const 0))
+    (if (i32.eqz (local.get $tag))
+      (then (if (call $engineSvgOutermost (local.get $node)) (then (local.set $cursor (i32.const 0x036e5c20))))))
+    (if (i32.eq (local.get $tag) (i32.const 1)) (then (local.set $cursor (i32.const 0x036e5be0))))
+    (if (i32.eq (local.get $tag) (i32.const 2)) (then (local.set $cursor (i32.const 0x036e5a00))))
+    (if (i32.eq (local.get $tag) (i32.const 3)) (then (local.set $cursor (i32.const 0x036e5a10))))
+    (if (i32.or (i32.eq (local.get $tag) (i32.const 15)) (i32.eq (local.get $tag) (i32.const 19)))
+      (then (local.set $cursor (i32.const 0x036e5c00))))
+    (if (i32.eqz (local.get $cursor)) (then (return)))
+    (block $done (loop $names
+      (local.set $length (i32.load8_u (local.get $cursor)))
+      (br_if $done (i32.eqz (local.get $length)))
+      (local.set $attribute (call $findAttribute (local.get $node) (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+      (if (local.get $attribute)
+        (then
+          (local.set $valuePointer (i32.load offset=36 (local.get $attribute)))
+          (local.set $valueLength (i32.load offset=40 (local.get $attribute)))
+          (local.set $start (call $computedTrimStart (local.get $valuePointer) (i32.add (local.get $valuePointer) (local.get $valueLength))))
+          (local.set $end (call $computedTrimEnd (local.get $start) (i32.add (local.get $valuePointer) (local.get $valueLength))))
+          (if (i32.eqz (local.get $tag))
+            (then
+              (local.set $kind (call $lengthResolve (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+              ;; A negative literal: a minus sign before a nonzero digit.
+              (if (i32.and (i32.lt_u (i32.sub (local.get $kind) (i32.const 2)) (i32.const 2))
+                    (i32.and (i32.eqz (global.get $lengthCalculated))
+                      (i32.eq (i32.load8_u (local.get $start)) (i32.const 45))))
+                (then
+                  (local.set $copy (i32.add (local.get $start) (i32.const 1)))
+                  (block $digits (loop $mantissa
+                    (br_if $digits (i32.ge_u (local.get $copy) (local.get $end)))
+                    (br_if $digits (i32.eqz (i32.or
+                      (i32.lt_u (i32.sub (i32.load8_u (local.get $copy)) (i32.const 48)) (i32.const 10))
+                      (i32.eq (i32.load8_u (local.get $copy)) (i32.const 46)))))
+                    (if (i32.lt_u (i32.sub (i32.load8_u (local.get $copy)) (i32.const 49)) (i32.const 9))
+                      (then (local.set $kind (i32.const 0)) (br $digits)))
+                    (local.set $copy (i32.add (local.get $copy) (i32.const 1)))
+                    (br $mantissa)))))
+              (if (i32.or (i32.lt_u (local.get $kind) (i32.const 2))
+                    (i32.and (global.get $lengthUnitless) (global.get $lengthCalculated)))
+                (then
+                  (local.set $valuePointer (i32.const 0x036e5c30))
+                  (local.set $valueLength (i32.const 4))
+                  (local.set $end (local.get $start))))))
+          (if (i32.and (i32.lt_u (local.get $start) (local.get $end))
+                (i32.eq (call $svgNumberEnd (local.get $start) (local.get $end)) (local.get $end)))
+            (then
+              (local.set $copy (call $allocateTransient (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 2))))
+              (memory.copy (local.get $copy) (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+              (i32.store16 (i32.add (local.get $copy) (i32.sub (local.get $end) (local.get $start))) (i32.load16_u (i32.const 0x03607ef0)))
+              (local.set $valuePointer (local.get $copy))
+              (local.set $valueLength (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 2)))))
+          (call $cascadeOfferCandidate
+            (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)
+            (local.get $valuePointer) (local.get $valueLength)
+            (i32.const 0) (i32.const 1)
+            (i32.const 0) (i32.const 0) (i32.const 0)
+            (f64.const -inf) (local.get $order))
+          (local.set $order (f64.add (local.get $order) (f64.const 1)))))
+      (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+      (br $names))))
+
+  ;; Whether any item of the plan whose selector consults $state can change
+  ;; its match on the element; $hostContextOnly restricts to :host-context()
+  ;; items (used for the scopes below an ancestor).
+  (func $scopeProbePlan (param $plan i32) (param $table i32) (param $handle i64) (param $state i32) (param $hostContextOnly i32) (result i32)
+    (local $index i32)
+    (local $count i32)
+    (local $item i32)
+    (local $arena i32)
+    (local.set $arena (i32.load offset=12 (local.get $plan)))
+    (local.set $count (i32.load offset=4 (local.get $plan)))
+    (block $done
+      (loop $items
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $item (call $cascadePlanItemAt (local.get $plan) (local.get $index)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (block $skip
+          (br_if $skip (i32.eqz (i32.and (i32.load offset=68 (local.get $item)) (local.get $state))))
+          (if (local.get $hostContextOnly)
+            (then (br_if $skip (i32.ne (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)) (i32.const 2)))))
+          (br_if $skip (i32.load (i32.add (local.get $table) (i32.mul (i32.load offset=24 (local.get $item)) (i32.const 16)))))
+          ;; Item state flags are 1 hover, 2 active; the probe takes the
+          ;; host state bits (2 hovered, 4 active).
+          (if (call $selectorProgramProbe (local.get $handle)
+              (i32.add (local.get $arena) (i32.load offset=100 (local.get $item)))
+              (i32.shl (local.get $state) (i32.const 1))
+              (i32.add (local.get $arena) (i32.load offset=12 (local.get $item))) (i32.load offset=16 (local.get $item)))
+            (then (return (i32.const 1))))
+          (if (global.get $errorKind) (then (return (i32.const 0)))))
+        (br $items)))
+    (i32.const 0))
+
+  (global $CASCADE_STATE_HOVER i32 (i32.const 1))
+  (global $CASCADE_STATE_ACTIVE i32 (i32.const 2))
+  ;; Whether flipping the element's hover or active state can change
+  ;; any rule's match: its own entries hold every rule that can match it or
+  ;; consult it through a combinator, :has(), :host(), ::slotted(), or
+  ;; ::part(); :host-context() rules consult the ancestors of a shadow host
+  ;; from inside that host's scope, so the recorded scopes are checked for
+  ;; every ancestor of their host.
+  (func (export "cascade_state_affects") (param $handle i64) (param $state i32) (result i32)
+    (call $beginOperation)
+    (call $scopeStateAffects (local.get $handle) (local.get $state)))
+  (func $scopeStateAffects (param $handle i64) (param $state i32) (result i32)
+    (local $node i32)
+    (local $index i32)
+    (local $cache i32)
+    (local $plan i32)
+    (local $table i32)
+    (local $record i32)
+    (local $rootIndex i32)
+    (local $host i32)
+    (call $slotReconcilePending)
+    (local.set $node (call $scopeRequireElement (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (call $scopeEntriesForElement (local.get $index))
+    (local.set $cache (call $scopePlanForEntries))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (i32.and (i32.load offset=20 (local.get $cache)) (local.get $state))
+      (then
+        (local.set $plan (call $cascadePlanAt (i32.load offset=12 (local.get $cache))))
+        (local.set $table (call $scopeEntryTable))
+        (if (call $scopeProbePlan (local.get $plan) (local.get $table) (local.get $handle) (local.get $state) (i32.const 0))
+          (then (return (i32.const 1))))
+        (if (global.get $errorKind) (then (return (i32.const 0))))))
+    (local.set $record (global.get $scopeRootHead))
+    (block $done
+      (loop $records
+        (br_if $done (i32.eqz (local.get $record)))
+        (block $skip
+          (br_if $skip (i32.eqz (i32.and (i32.load offset=40 (local.get $record)) (local.get $state))))
+          (local.set $rootIndex (call $slotLiveIndexForHandle (i64.load offset=8 (local.get $record))))
+          (br_if $skip (i32.eqz (local.get $rootIndex)))
+          (local.set $host (i32.load offset=40 (call $scopeNode (local.get $rootIndex))))
+          (br_if $skip (i32.eqz (local.get $host)))
+          (br_if $skip (i32.eq (local.get $host) (local.get $index)))
+          (br_if $skip (i32.eqz (call $scopeConnected (local.get $host))))
+          (br_if $skip (i32.eqz (call $scopeContains (local.get $index) (local.get $host))))
+          (global.set $scopeEntryCount (i32.const 0))
+          (call $scopePushScope (local.get $rootIndex) (i64.const 0) (i32.const 0) (i32.const 0))
+          (local.set $cache (call $scopePlanForEntries))
+          (if (global.get $errorKind) (then (return (i32.const 0))))
+          (br_if $skip (i32.eqz (i32.and (i32.load offset=16 (local.get $cache)) (local.get $state))))
+          (local.set $plan (call $cascadePlanAt (i32.load offset=12 (local.get $cache))))
+          (local.set $table (call $scopeEntryTable))
+          (if (call $scopeProbePlan (local.get $plan) (local.get $table) (local.get $handle) (local.get $state) (i32.const 1))
+            (then (return (i32.const 1))))
+          (if (global.get $errorKind) (then (return (i32.const 0)))))
+        (local.set $record (i32.load (local.get $record)))
+        (br $records)))
+    (i32.const 0))
+
+  ;; Whether $container is an inclusive ancestor of $index in the light tree.
+  (func $scopeContains (param $container i32) (param $index i32) (result i32)
+    (block $done
+      (loop $ancestors
+        (br_if $done (i32.eqz (local.get $index)))
+        (if (i32.eq (local.get $index) (local.get $container)) (then (return (i32.const 1))))
+        (local.set $index (i32.load offset=16 (call $scopeNode (local.get $index))))
+        (br $ancestors)))
+    (i32.const 0))
+
+  (data (i32.const 0x03605b00) "style")
+  (data (i32.const 0x03605b08) "link")
+  (data (i32.const 0x03605b10) "type")
+  (data (i32.const 0x03605b18) "text/css")
+  (data (i32.const 0x03605b20) "media")
+  (data (i32.const 0x03605b28) "part")
+  (data (i32.const 0x03605b30) "exportparts")
+  (data (i32.const 0x03605b40) "Cascade scope root is not a document or shadow")
+  (data (i32.const 0x03605b70) "Cascade target is not an element")
+  (data (i32.const 0x03605b98) "Active stylesheet index is out of range")
+  (data (i32.const 0x03605bc0) "disabled")
+
+  (data (i32.const 0x036d8ae0) "\02ol\02ul\02li\00")
+  ;; The list-style-type of HTML's type attribute (HTML, "Rendering",
+  ;; 15.3.8): 1, a, A, i and I on ol and li; none, disc, circle and square
+  ;; on ul and li.
+  (data (i32.const 0x036d8a80) "\0blower-alpha\0bupper-alpha\0blower-roman\0bupper-roman")
+  (data (i32.const 0x036d8ab0) "decimal")
+  (data (i32.const 0x036d8ac0) "\04none\04disc\06circle\06square")
+  (func $cascadeOfferListHints (param $node i32)
+    (local $kind i32) (local $attribute i32) (local $pointer i32) (local $length i32)
+    (local $byte i32) (local $value i32) (local $valueLength i32) (local $keyword i32)
+    (if (i32.eqz (i32.load offset=84 (local.get $node))) (then (return)))
+    (local.set $kind (call $sceneTagIndex (local.get $node) (i32.const 0x036d8ae0)))
+    (if (i32.lt_s (local.get $kind) (i32.const 0)) (then (return)))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8534) (i32.const 4)))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $length (i32.load offset=40 (local.get $attribute)))
+    (if (i32.and (i32.ne (local.get $kind) (i32.const 1)) (i32.eq (local.get $length) (i32.const 1)))
+      (then
+        (local.set $byte (i32.load8_u (local.get $pointer)))
+        (local.set $valueLength (i32.const 11))
+        (if (i32.eq (local.get $byte) (i32.const 97)) (then (local.set $value (i32.const 0x036d8a81))))
+        (if (i32.eq (local.get $byte) (i32.const 65)) (then (local.set $value (i32.const 0x036d8a8d))))
+        (if (i32.eq (local.get $byte) (i32.const 105)) (then (local.set $value (i32.const 0x036d8a99))))
+        (if (i32.eq (local.get $byte) (i32.const 73)) (then (local.set $value (i32.const 0x036d8aa5))))
+        (if (i32.eq (local.get $byte) (i32.const 49))
+          (then (local.set $value (i32.const 0x036d8ab0)) (local.set $valueLength (i32.const 7))))))
+    (if (i32.and (i32.eqz (local.get $value)) (i32.ne (local.get $kind) (i32.const 0)))
+      (then
+        (local.set $keyword (call $fieldMatchList (i32.const 0x036d8ac0) (i32.const 4) (local.get $pointer) (local.get $length) (i32.const 1)))
+        (if (local.get $keyword)
+          (then
+            (local.set $value (i32.add (local.get $keyword) (i32.const 1)))
+            (local.set $valueLength (i32.load8_u (local.get $keyword)))))))
+    (if (local.get $value)
+      (then (call $htmlHintOffer (i32.const 0x036076b0) (i32.const 13) (local.get $value) (local.get $valueLength)))))

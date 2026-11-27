@@ -5,12 +5,17 @@ import { loadEngine } from "./loader.js";
 import { layoutConstant } from "./layout-table.js";
 
 // The generator output header and metrics block of glyph-atlas.watpart, and
-// the four f32 fill bounds that the generator measures for a path.
+// the four f32 bounds of a path (atlas_path_box), at which the generator
+// places the path's field.
 const MSDF_OUTPUT_WIDTH = layoutConstant("MSDF_OUTPUT_WIDTH");
 const MSDF_OUTPUT_HEIGHT = layoutConstant("MSDF_OUTPUT_HEIGHT");
 const MSDF_OUTPUT_TEXELS = layoutConstant("MSDF_OUTPUT_TEXELS");
 const MSDF_METRICS_SIZE = layoutConstant("MSDF_METRICS_SIZE");
-const PATH_FILL_BOUNDS_BYTES = 4 * Float32Array.BYTES_PER_ELEMENT;
+const PATH_BOUNDS_BYTES = 4 * Float32Array.BYTES_PER_ELEMENT;
+
+// The compiled package msdfgen module, once per realm: each driver
+// instantiates it with its own memory.
+let packageMsdfgenModule = null;
 
 // The two modules own separate memories. This binding transports bounded input
 // and output spans; keys, budgets, placements and publication belong to WAT.
@@ -18,10 +23,13 @@ export async function createAtlasDriver({ engine, msdfgenBytes } = {}) {
   // The engine's shaping and glyph bindings call native font operations
   // through the DOM core binding of its memory.
   engine ??= await loadEngine({ core: new DomCore() });
-  const wasmBinary = msdfgenBytes ?? await readPackageAsset(new URL("../../vendor/msdfgen.wasm", import.meta.url));
+  const module = msdfgenBytes
+    ? new WebAssembly.Module(msdfgenBytes)
+    : await (packageMsdfgenModule ??= readPackageAsset(new URL("../../vendor/msdfgen.wasm", import.meta.url))
+      .then((bytes) => WebAssembly.compile(bytes)));
   const generator = await createMsdfgenModule({
     instantiateWasm(imports, receiveInstance) {
-      receiveInstance(new WebAssembly.Instance(new WebAssembly.Module(wasmBinary), imports));
+      receiveInstance(new WebAssembly.Instance(module, imports));
     },
   });
   const native = engine.exports;
@@ -32,6 +40,8 @@ export async function createAtlasDriver({ engine, msdfgenBytes } = {}) {
   let nativeCapacity = 0;
   const generatorMetrics = generator._wasm_alloc(MSDF_METRICS_SIZE);
   const nativeMetrics = native.abi_malloc(MSDF_METRICS_SIZE);
+  const generatorBox = generator._wasm_alloc(PATH_BOUNDS_BYTES);
+  const nativeBox = native.abi_malloc(PATH_BOUNDS_BYTES);
   function output(width, height = width) {
     const bytes = native.atlas_msdf_output_bytes(width, height);
     if (bytes > generatorCapacity) {
@@ -119,13 +129,17 @@ export async function createAtlasDriver({ engine, msdfgenBytes } = {}) {
     try {
       const size = native.atlas_path_msdf_size(screenSize, coverage);
       const destination = output(size);
+      // A metric entry has no box: the generator places it at its outline.
+      const box = native.atlas_path_box(path, length, stroke, width, cap, join, miter, coverage, nativeBox) ? generatorBox : 0;
+      generator.HEAPU8.set(new Uint8Array(memory.buffer, nativeBox, PATH_BOUNDS_BYTES), generatorBox);
       let accepted;
       if (stroke) {
         const render = coverage ? generator._generate_path_stroke_coverage_var : generator._generate_path_stroke_msdf_var;
-        accepted = render(source, length, fill, width, cap, join, miter, dashSource, dashCount, phase, size, native.atlas_msdf_range(), destination, generatorMetrics);
+        accepted = render(source, length, fill, width, cap, join, miter, dashSource, dashCount, phase, box, size,
+          native.atlas_msdf_range(), destination, generatorMetrics);
       } else {
         const render = coverage ? generator._generate_path_coverage_var : generator._generate_path_msdf_var;
-        accepted = render(source, length, fill, size, native.atlas_msdf_range(), destination, generatorMetrics);
+        accepted = render(source, length, fill, box, size, native.atlas_msdf_range(), destination, generatorMetrics);
       }
       if (!accepted) throw new Error(`Path generator rejected ${length} bytes at ${size} texels; supply valid path geometry`);
       publish(atlas, slot);
@@ -240,15 +254,10 @@ export async function createAtlasDriver({ engine, msdfgenBytes } = {}) {
   function lookupPath(...arguments_) {
     return native.atlas_path_find(...arguments_, false);
   }
-  function measurePath(path, length, fill, destination) {
-    const source = input(path, length);
-    try {
-      generator._measure_path_fill_bounds(source, length, fill, generatorMetrics);
-      new Uint8Array(memory.buffer, destination, PATH_FILL_BOUNDS_BYTES)
-        .set(generator.HEAPU8.subarray(generatorMetrics, generatorMetrics + PATH_FILL_BOUNDS_BYTES));
-    } finally {
-      generator._wasm_dealloc(source, length || 1);
-    }
+  // The bounds of a fill of the path at `path` (atlas_path_box), four f32
+  // at `destination`.
+  function measurePath(path, length, destination) {
+    native.atlas_path_box(path, length, 0, 0, 0, 0, 4, 0, destination);
   }
   return Object.freeze({
     engine, exports: native, memory, generator, insertGlyph, insertPreparedGlyph, hydrateGlyph, prepareOutline, ensurePath,

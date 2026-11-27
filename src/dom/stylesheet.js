@@ -27,7 +27,6 @@ import { withLiveGeometry } from "./live-geometry.js";
 import { scheduleFocusFixup } from "./input-activation.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
-const COMPUTED_RESOLVE_PSEUDO = layoutConstant("COMPUTED_RESOLVE_PSEUDO");
 const COMPUTED_RESOLVE_TRANSIENT = layoutConstant("COMPUTED_RESOLVE_TRANSIENT");
 // The view key of keywordComputedValue's transient resolutions: no
 // pseudo-element, whose keys start with "::", has it.
@@ -187,7 +186,9 @@ const computedViewFinalizer = new FinalizationRegistry(({ coreReference, handle 
   core.status("computed_view_release", handle);
 });
 
-class ComputedStyleDeclaration extends SDStyleDeclaration {
+// getComputedStyle's declaration; the page of src/dom/page.js
+// serves it as a host resource.
+export class ComputedStyleDeclaration extends SDStyleDeclaration {
   constructor(element, handle, refresh) {
     super(
       (name) => this._readNormalized(name),
@@ -589,6 +590,10 @@ class CSSStyleSheetRuntime {
   ) {
     this.href = null;
     this.ownerNode = ownerNode;
+    // CSSOM's constructed flag: `new CSSStyleSheet()` makes the sheet, not
+    // a <style> or <link> element, and no core sheet stands behind it.
+    this._constructed = ownerNode === null && !coreHandle;
+    this._disallowModification = false;
     this._domCore = core;
     this._baseURL = baseURL;
     this._adopters = new Set();
@@ -604,6 +609,11 @@ class CSSStyleSheetRuntime {
       sheetFinalizer.register(this, { coreReference: new WeakRef(core), handle: this._coreSheetHandle });
       core.parseStylesheet(this._coreSheetHandle, "");
     }
+  }
+  // StyleSheet title (CSSOM): the owner element's title attribute when it
+  // is not empty, else null.
+  _getTitle() {
+    return this._domCore.string("stylesheet_title", this._coreSheetHandle, ...this._domCore.input("title"));
   }
   _getDisabled() {
     return this._domCore.stylesheetDisabled(this._coreSheetHandle);
@@ -684,13 +694,45 @@ class CSSStyleSheetRuntime {
     for (const document of this._adopters) document._invalidateStyles();
   }
   _replaceSyncTransport(source) {
+    this._requireReplaceable("replaceSync");
     this._setSource(source, true);
   }
+  // CSSOM replace(): the disallow-modification flag holds until the new
+  // source is in place.
   _replaceTransport(source) {
+    try {
+      this._requireReplaceable("replace");
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    this._disallowModification = true;
+    const text = String(source);
     return Promise.resolve().then(() => {
-      this.replaceSync(source);
+      this._disallowModification = false;
+      this._setSource(text, true);
       return this;
     });
+  }
+  // CSSOM replace() and replaceSync(): only a constructed sheet whose
+  // disallow-modification flag is unset takes a new source.
+  _requireReplaceable(method) {
+    if (!this._constructed) {
+      throw new DOMException(
+        `Failed to execute '${method}' on 'CSSStyleSheet': Can't call ${method} on non-constructed CSSStyleSheets.`,
+        "NotAllowedError",
+      );
+    }
+    this._requireModifiable(method);
+  }
+  // CSSOM insertRule(), deleteRule(), replace() and replaceSync() throw
+  // while a replace() of the sheet is pending.
+  _requireModifiable(method) {
+    if (this._disallowModification) {
+      throw new DOMException(
+        `Failed to execute '${method}' on 'CSSStyleSheet': a replace() of the sheet is pending.`,
+        "NotAllowedError",
+      );
+    }
   }
   _defaultInsertIndex(index) {
     this._requireOriginClean(STYLESHEET_ACCESS_INSERT);
@@ -715,6 +757,7 @@ class CSSStyleSheetRuntime {
     );
   }
   _insertRuleTransport(source, position) {
+    this._requireModifiable("insertRule");
     const result = this._domCore.status(
       "stylesheet_insert_rule",
       this._coreSheetHandle,
@@ -725,6 +768,7 @@ class CSSStyleSheetRuntime {
     return result;
   }
   _deleteRuleTransport(index) {
+    this._requireModifiable("deleteRule");
     this._domCore.status(
       "stylesheet_delete_rule",
       this._coreSheetHandle,
@@ -749,21 +793,13 @@ function cascadeFor(system, element, pseudoElement) {
   // the CSS-wide keywords against the flat-tree parent's stored record; the
   // environment gates @media in that plan.
   core.mediaEnvironmentSet(system.environment);
-  const resolve = () => {
-    if (!pseudoElement) {
-      return core.styleElementResolve(element._coreHandle);
-    }
-    // A pseudo-element inherits from its element and is not stored.
-    system.cascadedFor(element, null);
-    core.cascadeBegin();
-    core.cascadeElementCollect(element._coreHandle, pseudoElement);
-    core.status("cascade_finish");
-    return core.computedStyleResolve(
-      element._coreHandle,
-      element._coreHandle,
-      COMPUTED_RESOLVE_PSEUDO,
-    );
-  };
+  // A pseudo-element inherits from its element, whose record resolves
+  // first with its own font answers, and is not stored. The core resolves
+  // the element and the pseudo-element's cascade over it
+  // (computed_style_element_resolve).
+  if (pseudoElement) system.cascadedFor(element, null);
+  const resolve = () => core.computedDeclarations(
+    core.status("computed_style_element_resolve", element._coreHandle, ...core.input(pseudoElement ?? "")));
   // Font families are host state: the core lists the font-family values it
   // met without an answer, the registry keys them, and the element resolves
   // again with the answers in place. A math script size reads the MATH
@@ -1461,13 +1497,6 @@ export function createDocumentStyleSystem(document, environment = {}) {
       element._domCore.mediaEnvironmentSet(this.environment);
       return element._domCore.cascadeStateAffects(element._coreHandle, "active");
     },
-    // Whether a scope of `root`'s tree holds a @keyframes rule: the
-    // document's, or a shadow root's in its subtree, user-agent roots too
-    // (css_tree_declares_keyframes). Without one no element of the tree
-    // has an animation definition (animationDefinitions).
-    treeDeclaresKeyframes(root) {
-      return core.status("css_tree_declares_keyframes", document._coreHandle, root._coreHandle) === 1;
-    },
     // The document's @page rules in cascade order, each { prelude,
     // declarations, rules }, rules being its margin rules ({ name,
     // declarations }): rules of the active sheets in sheet order, inside
@@ -1617,7 +1646,7 @@ export function createDocumentStyleSystem(document, environment = {}) {
       // core gives an empty declaration when it parses as none
       // ($readbackPseudoArgumentInvalid).
       const argument = pseudoElement === null || pseudoElement === undefined ? "" : String(pseudoElement);
-      pseudoElement = argument.startsWith(":") ? argument : null;
+      pseudoElement = core.status("computed_pseudo_argument", ...core.input(argument)) > 0 ? argument : null;
       const handle = core.status(
         "computed_view_get", element._coreHandle,
         ...core.input(pseudoElement ?? ""), registry.fontCatalogHandle,
@@ -1634,7 +1663,7 @@ export function createDocumentStyleSystem(document, environment = {}) {
         // scene-field decode or JavaScript computed serialization is
         // involved in readback.
         const surface = element._renderSurface;
-        surface?._startStyleChangeAnimations();
+        surface?._applyStyleChange();
         // An animation of an element that no frame has rendered has no
         // computed sample until a layout writes the element's row: the
         // synchronous layout declares its provisional track and samples it.

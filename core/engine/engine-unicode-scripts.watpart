@@ -1,0 +1,235 @@
+  ;; The Unicode Script property (UAX #24) from the pinned Unicode source
+  ;; file core/data/unicode/17.0.0/Scripts.txt. The build places the file in the
+  ;; module as the passive data segment $unicodeScriptsText, byte for byte
+  ;; (engine.manifest.json `unicodeData`, $unicodeScriptsTextLength bytes).
+  ;; The first lookup copies the file to the heap, parses each data line
+  ;; "XXXX[..YYYY] ; Name # ..." into a range, numbers each script name by
+  ;; its first line in the file (from 1; 0 is Unknown, the value of each
+  ;; code point the file does not list) and sorts the ranges by their first
+  ;; code point.
+  ;;
+  ;; The range table: $unicodeScriptRangeCount entries of 12 B {first code
+  ;; point u32, last code point u32, script u32}.
+  (global $unicodeScriptRanges (mut i32) (i32.const 0))
+  (global $unicodeScriptRangeCount (mut i32) (i32.const 0))
+  ;; The script numbers of Common (Zyyy) and Inherited (Zinh), which take
+  ;; the script of the text around them.
+  (global $unicodeScriptCommon (mut i32) (i32.const 0))
+  (global $unicodeScriptInherited (mut i32) (i32.const 0))
+  ;; While parsing: the name of each script number, 8 B {address, length}
+  ;; in the copied file.
+  (global $UNICODE_SCRIPT_MAX_NAMES i32 (i32.const 512))
+
+  ;; The value of the hexadecimal digit $byte, or -1.
+  (func $unicodeHexDigit (param $byte i32) (result i32)
+    (if (i32.and (i32.ge_u (local.get $byte) (i32.const 0x30)) (i32.le_u (local.get $byte) (i32.const 0x39)))
+      (then (return (i32.sub (local.get $byte) (i32.const 0x30)))))
+    (if (i32.and (i32.ge_u (local.get $byte) (i32.const 0x41)) (i32.le_u (local.get $byte) (i32.const 0x46)))
+      (then (return (i32.sub (local.get $byte) (i32.const 0x37)))))
+    (i32.const -1))
+
+  (func $unicodeScriptsEnsure
+    (local $text i32) (local $end i32) (local $at i32) (local $names i32) (local $nameCount i32)
+    (local $capacity i32) (local $first i32) (local $last i32) (local $digit i32) (local $name i32) (local $nameLength i32)
+    (local $script i32) (local $index i32) (local $entry i32) (local $other i32) (local $hole i32)
+    (local $key i32) (local $keyLast i32) (local $keyScript i32)
+    (if (global.get $unicodeScriptRanges) (then (return)))
+    ;; Eight bytes more than the file: a name comparison reads eight bytes.
+    (local.set $text (call $hb_malloc (i32.add (global.get $unicodeScriptsTextLength) (i32.const 8))))
+    ;; The allocator reports exhaustion with a null pointer.
+    (if (i32.eqz (local.get $text)) (then (unreachable)))
+    (memory.init $unicodeScriptsText (local.get $text) (i32.const 0) (global.get $unicodeScriptsTextLength))
+    (i64.store (i32.add (local.get $text) (global.get $unicodeScriptsTextLength)) (i64.const 0))
+    (local.set $end (i32.add (local.get $text) (global.get $unicodeScriptsTextLength)))
+    ;; One range per line at most.
+    (local.set $at (local.get $text))
+    (block $counted (loop $lines
+      (br_if $counted (i32.ge_u (local.get $at) (local.get $end)))
+      (if (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x0A))
+        (then (local.set $capacity (i32.add (local.get $capacity) (i32.const 1)))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $lines)))
+    (global.set $unicodeScriptRanges (call $hb_malloc (i32.mul (i32.add (local.get $capacity) (i32.const 1)) (i32.const 12))))
+    (local.set $names (call $hb_malloc (i32.shl (global.get $UNICODE_SCRIPT_MAX_NAMES) (i32.const 3))))
+    (if (i32.or (i32.eqz (global.get $unicodeScriptRanges)) (i32.eqz (local.get $names))) (then (unreachable)))
+    (local.set $at (local.get $text))
+    (block $parsed (loop $line
+      (br_if $parsed (i32.ge_u (local.get $at) (local.get $end)))
+      (if (i32.ge_s (call $unicodeHexDigit (i32.load8_u (local.get $at))) (i32.const 0))
+        (then
+          (local.set $first (i32.const 0))
+          (block $firstDone (loop $firstDigits
+            (local.set $digit (call $unicodeHexDigit (i32.load8_u (local.get $at))))
+            (br_if $firstDone (i32.lt_s (local.get $digit) (i32.const 0)))
+            (local.set $first (i32.or (i32.shl (local.get $first) (i32.const 4)) (local.get $digit)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $firstDigits)))
+          (local.set $last (local.get $first))
+          (if (i32.eq (i32.load16_u (local.get $at)) (i32.const 0x2E2E))
+            (then
+              (local.set $at (i32.add (local.get $at) (i32.const 2)))
+              (local.set $last (i32.const 0))
+              (block $lastDone (loop $lastDigits
+                (local.set $digit (call $unicodeHexDigit (i32.load8_u (local.get $at))))
+                (br_if $lastDone (i32.lt_s (local.get $digit) (i32.const 0)))
+                (local.set $last (i32.or (i32.shl (local.get $last) (i32.const 4)) (local.get $digit)))
+                (local.set $at (i32.add (local.get $at) (i32.const 1)))
+                (br $lastDigits)))))
+          ;; Spaces, the ";" and spaces, then the name up to a space.
+          (block $skipped (loop $skip
+            (br_if $skipped (i32.eqz (i32.or (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x20))
+              (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x3B)))))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $skip)))
+          (local.set $name (local.get $at))
+          (block $nameDone (loop $nameBytes
+            (br_if $nameDone (i32.le_u (i32.load8_u (local.get $at)) (i32.const 0x20)))
+            (br_if $nameDone (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x23)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $nameBytes)))
+          (local.set $nameLength (i32.sub (local.get $at) (local.get $name)))
+          ;; A data line names a script and a range in order.
+          (if (i32.or (i32.eqz (local.get $nameLength)) (i32.gt_u (local.get $first) (local.get $last)))
+            (then (unreachable)))
+          (local.set $script (i32.const 0))
+          (local.set $index (i32.const 0))
+          (block $found (loop $known
+            (br_if $found (i32.ge_u (local.get $index) (local.get $nameCount)))
+            (local.set $entry (i32.add (local.get $names) (i32.shl (local.get $index) (i32.const 3))))
+            (if (i32.and (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $nameLength))
+                  (call $fontBytesEqual (i32.load (local.get $entry)) (local.get $name) (local.get $nameLength)))
+              (then (local.set $script (i32.add (local.get $index) (i32.const 1))) (br $found)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $known)))
+          (if (i32.eqz (local.get $script))
+            (then
+              (if (i32.ge_u (local.get $nameCount) (global.get $UNICODE_SCRIPT_MAX_NAMES)) (then (unreachable)))
+              (local.set $entry (i32.add (local.get $names) (i32.shl (local.get $nameCount) (i32.const 3))))
+              (i32.store (local.get $entry) (local.get $name))
+              (i32.store offset=4 (local.get $entry) (local.get $nameLength))
+              (local.set $nameCount (i32.add (local.get $nameCount) (i32.const 1)))
+              (local.set $script (local.get $nameCount))
+              ;; "Common" and "Inherited", little-endian.
+              (if (i32.and (i32.eq (local.get $nameLength) (i32.const 6))
+                    (i64.eq (i64.and (i64.load (local.get $name)) (i64.const 0xFFFFFFFFFFFF)) (i64.const 0x6E6F6D6D6F43)))
+                (then (global.set $unicodeScriptCommon (local.get $script))))
+              (if (i32.and (i32.eq (local.get $nameLength) (i32.const 9))
+                    (i32.and (i64.eq (i64.load (local.get $name)) (i64.const 0x6574697265686E49))
+                      (i32.eq (i32.load8_u offset=8 (local.get $name)) (i32.const 0x64))))
+                (then (global.set $unicodeScriptInherited (local.get $script))))))
+          (local.set $entry (i32.add (global.get $unicodeScriptRanges)
+            (i32.mul (global.get $unicodeScriptRangeCount) (i32.const 12))))
+          (i32.store (local.get $entry) (local.get $first))
+          (i32.store offset=4 (local.get $entry) (local.get $last))
+          (i32.store offset=8 (local.get $entry) (local.get $script))
+          (global.set $unicodeScriptRangeCount (i32.add (global.get $unicodeScriptRangeCount) (i32.const 1)))))
+      ;; The rest of the line.
+      (block $lineEnd (loop $rest
+        (br_if $lineEnd (i32.ge_u (local.get $at) (local.get $end)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br_if $lineEnd (i32.eq (i32.load8_u (i32.sub (local.get $at) (i32.const 1))) (i32.const 0x0A)))
+        (br $rest)))
+      (br $line)))
+    (if (i32.or (i32.eqz (global.get $unicodeScriptCommon)) (i32.eqz (global.get $unicodeScriptInherited)))
+      (then (unreachable)))
+    (call $hb_free (local.get $names))
+    (call $hb_free (local.get $text))
+    (data.drop $unicodeScriptsText)
+    ;; Insertion sort by first code point: the file lists the ranges by
+    ;; script.
+    (local.set $index (i32.const 1))
+    (block $sorted (loop $insert
+      (br_if $sorted (i32.ge_u (local.get $index) (global.get $unicodeScriptRangeCount)))
+      (local.set $entry (i32.add (global.get $unicodeScriptRanges) (i32.mul (local.get $index) (i32.const 12))))
+      (local.set $key (i32.load (local.get $entry)))
+      (local.set $keyLast (i32.load offset=4 (local.get $entry)))
+      (local.set $keyScript (i32.load offset=8 (local.get $entry)))
+      (local.set $hole (local.get $entry))
+      (block $placed (loop $shift
+        (br_if $placed (i32.eq (local.get $hole) (global.get $unicodeScriptRanges)))
+        (local.set $other (i32.sub (local.get $hole) (i32.const 12)))
+        (br_if $placed (i32.le_u (i32.load (local.get $other)) (local.get $key)))
+        (i64.store (local.get $hole) (i64.load (local.get $other)))
+        (i32.store offset=8 (local.get $hole) (i32.load offset=8 (local.get $other)))
+        (local.set $hole (local.get $other))
+        (br $shift)))
+      (i32.store (local.get $hole) (local.get $key))
+      (i32.store offset=4 (local.get $hole) (local.get $keyLast))
+      (i32.store offset=8 (local.get $hole) (local.get $keyScript))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $insert))))
+
+  ;; The script number of $codePoint: 0 for Unknown, else the number of its
+  ;; name ($unicodeScriptsEnsure).
+  (func $unicodeScript (param $codePoint i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32) (local $entry i32)
+    (call $unicodeScriptsEnsure)
+    (local.set $high (global.get $unicodeScriptRangeCount))
+    (block $missing (loop $search
+      (br_if $missing (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (global.get $unicodeScriptRanges) (i32.mul (local.get $middle) (i32.const 12))))
+      (if (i32.lt_u (local.get $codePoint) (i32.load (local.get $entry)))
+        (then (local.set $high (local.get $middle)) (br $search)))
+      (if (i32.gt_u (local.get $codePoint) (i32.load offset=4 (local.get $entry)))
+        (then (local.set $low (i32.add (local.get $middle) (i32.const 1))) (br $search)))
+      (return (i32.load offset=8 (local.get $entry)))))
+    (i32.const 0))
+
+  (func (export "unicode_script") (param $codePoint i32) (result i32)
+    (call $unicodeScript (local.get $codePoint)))
+
+  ;; The resolved script of each byte of the UTF-8 text [$text, $text +
+  ;; $length), as a new hb_malloc block of u16, or 0 for an empty text. A
+  ;; Common or Inherited character takes the script of the text before it,
+  ;; and one at the start the script of the first character after it with
+  ;; a script of its own, as Blink's ScriptRunIterator resolves them. An
+  ;; Unknown character (unassigned or private use) resolves the same way. A
+  ;; text without a character of a script is 0.
+  (func $unicodeScriptRuns (param $text i32) (param $length i32) (result i32)
+    (local $scripts i32) (local $at i32) (local $next i32) (local $script i32) (local $current i32) (local $byte i32)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (local.set $scripts (call $hb_malloc (i32.shl (local.get $length) (i32.const 1))))
+    ;; The allocator reports exhaustion with a null pointer.
+    (if (i32.eqz (local.get $scripts)) (then (unreachable)))
+    (call $unicodeScriptsEnsure)
+    (block $done (loop $characters
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $next (i32.add (local.get $at)
+        (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $at))))))
+      (if (i32.gt_u (local.get $next) (local.get $length)) (then (local.set $next (local.get $length))))
+      (local.set $script (call $unicodeScript (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $at)))))
+      (if (i32.or (i32.eqz (local.get $script))
+            (i32.or (i32.eq (local.get $script) (global.get $unicodeScriptCommon))
+              (i32.eq (local.get $script) (global.get $unicodeScriptInherited))))
+        (then (local.set $script (local.get $current)))
+        (else
+          ;; The first script of the text: the Common and Inherited
+          ;; characters before it take it.
+          (if (i32.eqz (local.get $current))
+            (then
+              (local.set $byte (i32.const 0))
+              (block $filled (loop $fill
+                (br_if $filled (i32.ge_u (local.get $byte) (local.get $at)))
+                (i32.store16 (i32.add (local.get $scripts) (i32.shl (local.get $byte) (i32.const 1))) (local.get $script))
+                (local.set $byte (i32.add (local.get $byte) (i32.const 1)))
+                (br $fill)))))
+          (local.set $current (local.get $script))))
+      (block $stored (loop $store
+        (br_if $stored (i32.ge_u (local.get $at) (local.get $next)))
+        (i32.store16 (i32.add (local.get $scripts) (i32.shl (local.get $at) (i32.const 1))) (local.get $script))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $store)))
+      (br $characters)))
+    (local.get $scripts))
+
+  ;; Whether a shaping segment of $shapeTextRunGlyphs starts at byte $at
+  ;; of the run's text: the level byte or the resolved script ($scripts, a
+  ;; $unicodeScriptRuns block) changes there.
+  (func $shapeSegmentStartsAt (param $scripts i32) (param $at i32) (result i32)
+    (if (i32.ne (call $bidiShapeLevelAt (local.get $at))
+          (call $bidiShapeLevelAt (i32.sub (local.get $at) (i32.const 1))))
+      (then (return (i32.const 1))))
+    (i32.ne
+      (i32.load16_u (i32.add (local.get $scripts) (i32.shl (local.get $at) (i32.const 1))))
+      (i32.load16_u (i32.add (local.get $scripts) (i32.shl (i32.sub (local.get $at) (i32.const 1)) (i32.const 1))))))

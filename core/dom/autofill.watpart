@@ -1,0 +1,1045 @@
+  ;; The autofill processing model of input, select and textarea (HTML
+  ;; §4.10.18.7.1): the IDL-exposed autofill value of the autocomplete
+  ;; attribute, which their autocomplete IDL attribute returns.
+
+  ;; The autofill field names with their categories: entries of category
+  ;; byte (1 Off, 2 Automatic, 3 Normal, 4 Contact, 5 Credential), length
+  ;; byte and name, ending with a 0 byte.
+  (data (i32.const 0x036bd300) "\01\03off\02\02on\03\04name\03\10honorific-prefix\03\0agiven-name\03\0fadditional-name\03\0bfamily-name\03\10honorific-suffix\03\08nickname\03\12organization-title\03\08username\03\0cnew-password\03\10current-password\03\0done-time-code\03\0corganization\03\0estreet-address\03\0daddress-line1\03\0daddress-line2\03\0daddress-line3\03\0eaddress-level4\03\0eaddress-level3\03\0eaddress-level2\03\0eaddress-level1\03\07country\03\0ccountry-name\03\0bpostal-code\03\07cc-name\03\0dcc-given-name\03\12cc-additional-name\03\0ecc-family-name\03\09cc-number\03\06cc-exp\03\0ccc-exp-month\03\0bcc-exp-year\03\06cc-csc\03\07cc-type\03\14transaction-currency\03\12transaction-amount\03\08language\03\04bday\03\08bday-day\03\0abday-month\03\09bday-year\03\03sex\03\03url\03\05photo\04\03tel\04\10tel-country-code\04\0ctel-national\04\0dtel-area-code\04\09tel-local\04\10tel-local-prefix\04\10tel-local-suffix\04\0dtel-extension\04\05email\04\04impp\05\08webauthn\00")
+  ;; The contact tokens and the mode tokens, in the same form (category 1).
+  (data (i32.const 0x036bd600) "\01\04home\01\04work\01\06mobile\01\03fax\01\05pager\00")
+  (data (i32.const 0x036bd630) "\01\08shipping\01\07billing\00")
+  (data (i32.const 0x036bd650) "autocomplete")
+  (data (i32.const 0x036bd660) "section-")
+
+  (global $AUTOFILL_OFF i32 (i32.const 1))
+  (global $AUTOFILL_AUTOMATIC i32 (i32.const 2))
+  (global $AUTOFILL_NORMAL i32 (i32.const 3))
+  (global $AUTOFILL_CONTACT i32 (i32.const 4))
+  (global $AUTOFILL_CREDENTIAL i32 (i32.const 5))
+
+  (func $autofillLower (param $byte i32) (result i32)
+    (select (i32.or (local.get $byte) (i32.const 32)) (local.get $byte)
+      (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 90)))))
+
+  ;; Whether [$pointer, +$length) matches the lowercase $expected of
+  ;; $expectedLength bytes, ASCII case-insensitively.
+  (func $autofillMatches (param $pointer i32) (param $length i32) (param $expected i32) (param $expectedLength i32) (result i32)
+    (local $index i32)
+    (if (i32.ne (local.get $length) (local.get $expectedLength)) (then (return (i32.const 0))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.ne (call $autofillLower (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (i32.load8_u (i32.add (local.get $expected) (local.get $index))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 1))
+
+  ;; The entry of the token in table $table, or 0 when the table does not
+  ;; have it.
+  (func $autofillEntry (param $table i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (local.get $table))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (i32.load8_u (local.get $entry))))
+      (if (call $autofillMatches (local.get $pointer) (local.get $length)
+            (i32.add (local.get $entry) (i32.const 2)) (i32.load8_u offset=1 (local.get $entry)))
+        (then (return (local.get $entry))))
+      (local.set $entry (i32.add (local.get $entry) (i32.add (i32.const 2) (i32.load8_u offset=1 (local.get $entry)))))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; The category of the token in table $table, or 0 when the table does
+  ;; not have it.
+  (func $autofillCategory (param $table i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $autofillEntry (local.get $table) (local.get $pointer) (local.get $length)))
+    (if (result i32) (local.get $entry) (then (i32.load8_u (local.get $entry))) (else (i32.const 0))))
+
+  ;; The tokens of the attribute value, as pointer and length pairs
+  ;; (transient); the count goes to $autofillTokenCount.
+  (global $autofillTokenCount (mut i32) (i32.const 0))
+  (func $autofillTokens (param $pointer i32) (param $length i32) (result i32)
+    (local $tokens i32) (local $index i32) (local $start i32) (local $byte i32) (local $space i32)
+    (local.set $tokens (call $allocateTransient (i32.add (i32.shl (local.get $length) (i32.const 3)) (i32.const 8))))
+    (global.set $autofillTokenCount (i32.const 0))
+    (local.set $start (i32.const -1))
+    (block $done (loop $bytes
+      (local.set $space (i32.const 1))
+      (if (i32.lt_u (local.get $index) (local.get $length)) (then
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (local.set $space (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 9)) (i32.eq (local.get $byte) (i32.const 10)))
+          (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 12)) (i32.eq (local.get $byte) (i32.const 13)))
+            (i32.eq (local.get $byte) (i32.const 32)))))))
+      (if (local.get $space)
+        (then
+          (if (i32.ge_s (local.get $start) (i32.const 0)) (then
+            (i32.store (i32.add (local.get $tokens) (i32.shl (global.get $autofillTokenCount) (i32.const 3)))
+              (i32.add (local.get $pointer) (local.get $start)))
+            (i32.store offset=4 (i32.add (local.get $tokens) (i32.shl (global.get $autofillTokenCount) (i32.const 3)))
+              (i32.sub (local.get $index) (local.get $start)))
+            (global.set $autofillTokenCount (i32.add (global.get $autofillTokenCount) (i32.const 1)))
+            (local.set $start (i32.const -1)))))
+        (else (if (i32.lt_s (local.get $start) (i32.const 0)) (then (local.set $start (local.get $index))))))
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (local.get $tokens))
+
+  (func $autofillTokenPointer (param $tokens i32) (param $index i32) (result i32)
+    (i32.load (i32.add (local.get $tokens) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $autofillTokenLength (param $tokens i32) (param $index i32) (result i32)
+    (i32.load offset=4 (i32.add (local.get $tokens) (i32.shl (local.get $index) (i32.const 3)))))
+
+  ;; The index of the first token of the IDL-exposed autofill value of the
+  ;; tokens, the last of which has category $category (Normal, Contact or
+  ;; Credential); -1 for the step labeled default.
+  (func $autofillFirstToken (param $tokens i32) (param $count i32) (param $category i32) (result i32)
+    (local $index i32)
+    (local.set $index (i32.sub (local.get $count) (i32.const 1)))
+    (if (i32.eq (local.get $category) (global.get $AUTOFILL_CREDENTIAL)) (then
+      (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $category (call $autofillCategory (i32.const 0x036bd300)
+        (call $autofillTokenPointer (local.get $tokens) (local.get $index)) (call $autofillTokenLength (local.get $tokens) (local.get $index))))
+      (if (i32.and (i32.ne (local.get $category) (global.get $AUTOFILL_NORMAL)) (i32.ne (local.get $category) (global.get $AUTOFILL_CONTACT)))
+        (then (return (i32.const -1))))))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+    (if (i32.and (i32.eq (local.get $category) (global.get $AUTOFILL_CONTACT))
+          (call $autofillCategory (i32.const 0x036bd600)
+            (call $autofillTokenPointer (local.get $tokens) (local.get $index)) (call $autofillTokenLength (local.get $tokens) (local.get $index))))
+      (then
+        (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))))
+    (if (call $autofillCategory (i32.const 0x036bd630)
+          (call $autofillTokenPointer (local.get $tokens) (local.get $index)) (call $autofillTokenLength (local.get $tokens) (local.get $index)))
+      (then
+        (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))))
+    (if (local.get $index) (then (return (i32.const -1))))
+    (if (i32.lt_u (call $autofillTokenLength (local.get $tokens) (i32.const 0)) (i32.const 8)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $autofillMatches (call $autofillTokenPointer (local.get $tokens) (i32.const 0)) (i32.const 8)
+          (i32.const 0x036bd660) (i32.const 8)))
+      (then (return (i32.const -1))))
+    (i32.const 0))
+
+  ;; The IDL-exposed autofill value of element $index as string output:
+  ;; the accepted tokens in ASCII lowercase, joined by spaces; empty for
+  ;; the step labeled default.
+  (func $autofillValue (param $index i32)
+    (local $attribute i32) (local $tokens i32) (local $count i32) (local $category i32) (local $first i32)
+    (local $output i32) (local $length i32) (local $token i32) (local $byte i32) (local $pointer i32) (local $tokenLength i32)
+    (call $setStringOutput (i32.const 0) (i32.const 0))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036bd650) (i32.const 12)))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (local.set $tokens (call $autofillTokens (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+    (local.set $count (global.get $autofillTokenCount))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $token (i32.sub (local.get $count) (i32.const 1)))
+    (local.set $category (call $autofillCategory (i32.const 0x036bd300)
+      (call $autofillTokenPointer (local.get $tokens) (local.get $token)) (call $autofillTokenLength (local.get $tokens) (local.get $token))))
+    (if (i32.eqz (local.get $category)) (then (return)))
+    (if (i32.le_u (local.get $category) (global.get $AUTOFILL_AUTOMATIC)) (then
+      ;; Off and Automatic stand alone, and not on a hidden input (the
+      ;; autofill anchor mantle).
+      (if (i32.gt_u (local.get $count) (i32.const 1)) (then (return)))
+      (if (i32.and (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))
+            (call $formInputType (local.get $index) (i32.const 0x036e58af) (i32.const 6)))
+        ;; Reading the type attribute replaced the string output.
+        (then (call $setStringOutput (i32.const 0) (i32.const 0)) (return)))
+      (local.set $first (local.get $token)))
+    (else
+      (local.set $first (call $autofillFirstToken (local.get $tokens) (local.get $count) (local.get $category)))
+      (if (i32.lt_s (local.get $first) (i32.const 0)) (then (return)))))
+    (local.set $output (call $allocateTransient (i32.add (i32.load offset=40 (local.get $attribute)) (i32.const 1))))
+    (local.set $token (local.get $first))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $token) (local.get $count)))
+      (if (local.get $length) (then
+        (i32.store8 (i32.add (local.get $output) (local.get $length)) (i32.const 32))
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))))
+      (local.set $pointer (call $autofillTokenPointer (local.get $tokens) (local.get $token)))
+      (local.set $tokenLength (call $autofillTokenLength (local.get $tokens) (local.get $token)))
+      (local.set $byte (i32.const 0))
+      (block $copied (loop $bytes
+        (br_if $copied (i32.ge_u (local.get $byte) (local.get $tokenLength)))
+        (i32.store8 (i32.add (local.get $output) (local.get $length))
+          (call $autofillLower (i32.load8_u (i32.add (local.get $pointer) (local.get $byte)))))
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))
+        (local.set $byte (i32.add (local.get $byte) (i32.const 1)))
+        (br $bytes)))
+      (local.set $token (i32.add (local.get $token) (i32.const 1)))
+      (br $each)))
+    (call $setStringOutput (local.get $output) (local.get $length)))
+
+  (func (export "element_autofill_value") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $autofillValue (i32.wrap_i64 (local.get $handle)))
+    (i32.const 1))
+
+  ;; The fill of form controls with the host's data (HTML §4.10.19.7,
+  ;; "When the user agent autofills form controls";
+  ;; design/autofill.md).
+  ;;
+  ;; The control group of each field name of the table at 0x036bd300, in
+  ;; table order: 0 none (off, on, webauthn), 1 Text, 2 Multiline, 3
+  ;; Password, 4 URL, 5 Username, 6 Tel, 7 Numeric, 8 Month, 9 Date.
+  (data (i32.const 0x036bdc00) "\00\00\01\01\01\01\01\01\01\01\05\03\03\03\01\02\01\01\01\01\01\01\01\01\01\01\01\01\01\01\01\08\07\07\01\01\01\07\01\09\07\07\07\01\04\04\06\01\01\01\01\01\01\01\05\04\00")
+  ;; The input types of each control group, as $selectorInputTypeBit
+  ;; masks (u32). Group 0 holds the input types that a fill changes, for
+  ;; the field name on: text, search, email, url, tel, password, date,
+  ;; month and number. Multiline holds no input type.
+  (data (i32.const 0x036bdc40) "\7e\84\01\00\06\00\00\00\00\00\00\00\46\00\00\00\16\00\00\00\0e\00\00\00\26\00\00\00\06\00\01\00\06\80\00\00\06\04\00\00")
+  ;; The legacy alias of :autofill (selector-compile.watpart).
+  (data (i32.const 0x036bdc70) "-webkit-autofill")
+  (global $AUTOFILL_ENTRY_OFF i32 (i32.const 0x036bd300))
+  (global $AUTOFILL_ENTRY_ON i32 (i32.const 0x036bd305))
+
+  ;; The control group of field name entry $entry.
+  (func $autofillGroup (param $entry i32) (result i32)
+    (local $cursor i32) (local $ordinal i32)
+    (local.set $cursor (i32.const 0x036bd300))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (i32.load8_u (local.get $cursor))))
+      (if (i32.eq (local.get $cursor) (local.get $entry))
+        (then (return (i32.load8_u (i32.add (i32.const 0x036bdc00) (local.get $ordinal))))))
+      (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.const 2) (i32.load8_u offset=1 (local.get $cursor)))))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; Whether the autocomplete attribute of $index wears the autofill anchor
+  ;; mantle: it is an input of the type hidden.
+  (func $autofillAnchor (param $index i32) (result i32)
+    (i32.eq (call $selectorInputTypeBit (local.get $index)) (i32.const 0x2000)))
+
+  ;; The fill facts of control $index, by the processing model of HTML
+  ;; §4.10.19.7.2: $autofillField, the entry of its field name (0 for the
+  ;; empty field name of an anchor without usable tokens), its section
+  ;; token [$autofillSection, +$autofillSectionLength) (empty for none),
+  ;; and the entries of its mode and contact tokens (0 for none). The
+  ;; field name of "X webauthn" is X, as its IDL-exposed value and Chrome
+  ;; give it; HTML's steps keep the field name webauthn, which names no
+  ;; data.
+  (global $autofillField (mut i32) (i32.const 0))
+  (global $autofillSection (mut i32) (i32.const 0))
+  (global $autofillSectionLength (mut i32) (i32.const 0))
+  (global $autofillMode (mut i32) (i32.const 0))
+  (global $autofillContact (mut i32) (i32.const 0))
+  (func $autofillResolve (param $index i32)
+    (local $attribute i32) (local $tokens i32) (local $count i32) (local $field i32) (local $entry i32)
+    (local $category i32) (local $first i32) (local $found i32) (local $form i64)
+    (global.set $autofillField (i32.const 0))
+    (global.set $autofillSection (i32.const 0))
+    (global.set $autofillSectionLength (i32.const 0))
+    (global.set $autofillMode (i32.const 0))
+    (global.set $autofillContact (i32.const 0))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036bd650) (i32.const 12)))
+    (block $default
+      (br_if $default (i32.eqz (local.get $attribute)))
+      (local.set $tokens (call $autofillTokens (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+      (local.set $count (global.get $autofillTokenCount))
+      (br_if $default (i32.eqz (local.get $count)))
+      (local.set $field (i32.sub (local.get $count) (i32.const 1)))
+      (local.set $entry (call $autofillEntry (i32.const 0x036bd300)
+        (call $autofillTokenPointer (local.get $tokens) (local.get $field)) (call $autofillTokenLength (local.get $tokens) (local.get $field))))
+      (br_if $default (i32.eqz (local.get $entry)))
+      (local.set $category (i32.load8_u (local.get $entry)))
+      (if (i32.le_u (local.get $category) (global.get $AUTOFILL_AUTOMATIC)) (then
+        (br_if $default (i32.or (i32.gt_u (local.get $count) (i32.const 1)) (call $autofillAnchor (local.get $index))))
+        (global.set $autofillField (local.get $entry))
+        (return)))
+      (local.set $first (call $autofillFirstToken (local.get $tokens) (local.get $count) (local.get $category)))
+      (br_if $default (i32.lt_s (local.get $first) (i32.const 0)))
+      (if (i32.and (i32.eq (local.get $category) (global.get $AUTOFILL_CREDENTIAL)) (i32.gt_u (local.get $count) (i32.const 1))) (then
+        (local.set $field (i32.sub (local.get $field) (i32.const 1)))
+        (local.set $entry (call $autofillEntry (i32.const 0x036bd300)
+          (call $autofillTokenPointer (local.get $tokens) (local.get $field)) (call $autofillTokenLength (local.get $tokens) (local.get $field))))))
+      ;; $autofillFirstToken checked the order before the field: a section,
+      ;; a mode, a contact, each optional.
+      (if (i32.lt_u (local.get $first) (local.get $field)) (then
+        (if (i32.ge_u (call $autofillTokenLength (local.get $tokens) (local.get $first)) (i32.const 8)) (then
+          (if (call $autofillMatches (call $autofillTokenPointer (local.get $tokens) (local.get $first)) (i32.const 8) (i32.const 0x036bd660) (i32.const 8)) (then
+            (global.set $autofillSection (call $autofillTokenPointer (local.get $tokens) (local.get $first)))
+            (global.set $autofillSectionLength (call $autofillTokenLength (local.get $tokens) (local.get $first)))
+            (local.set $first (i32.add (local.get $first) (i32.const 1)))))))))
+      (if (i32.lt_u (local.get $first) (local.get $field)) (then
+        (local.set $found (call $autofillEntry (i32.const 0x036bd630)
+          (call $autofillTokenPointer (local.get $tokens) (local.get $first)) (call $autofillTokenLength (local.get $tokens) (local.get $first))))
+        (if (local.get $found) (then
+          (global.set $autofillMode (local.get $found))
+          (local.set $first (i32.add (local.get $first) (i32.const 1)))))))
+      (if (i32.lt_u (local.get $first) (local.get $field)) (then
+        (global.set $autofillContact (call $autofillEntry (i32.const 0x036bd600)
+          (call $autofillTokenPointer (local.get $tokens) (local.get $first)) (call $autofillTokenLength (local.get $tokens) (local.get $first))))))
+      (global.set $autofillField (local.get $entry))
+      (return))
+    ;; The step labeled default.
+    (if (call $autofillAnchor (local.get $index)) (then (return)))
+    (global.set $autofillField (global.get $AUTOFILL_ENTRY_ON))
+    (local.set $form (call $inputControlSubmissionForm (local.get $index)))
+    (if (i64.eqz (local.get $form)) (then (return)))
+    (local.set $attribute (call $findAttribute (call $selectionNode (i32.wrap_i64 (local.get $form))) (i32.const 0x036bd650) (i32.const 12)))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (if (call $autofillMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 0x036bd302) (i32.const 3))
+      (then (global.set $autofillField (global.get $AUTOFILL_ENTRY_OFF)))))
+
+  ;; The kind of control $index for a fill: 1 a text control (a textarea,
+  ;; or an input of a type that group 0 holds), 2 a select, 0 another
+  ;; element.
+  (func $autofillControlKind (param $index i32) (result i32)
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8)) (then (return (i32.const 1))))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6)) (then (return (i32.const 2))))
+    (i32.ne (i32.and (call $selectorInputTypeBit (local.get $index)) (i32.load (i32.const 0x036bdc40))) (i32.const 0)))
+
+  ;; Whether a fill can change control $index now: it is connected, not
+  ;; disabled, without a readonly attribute that applies, not inert, and
+  ;; rendered. A select is exempt from the rendered test, as in Chrome:
+  ;; pages hide a select behind a custom widget.
+  (func $autofillMutable (param $index i32) (result i32)
+    (if (i64.eqz (call $inputActivationDocument (local.get $index))) (then (return (i32.const 0))))
+    (if (call $inputControlDisabled (local.get $index)) (then (return (i32.const 0))))
+    (if (call $validityReadOnly (local.get $index)) (then (return (i32.const 0))))
+    (if (call $inputFocusInert (local.get $index)) (then (return (i32.const 0))))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6)) (then (return (i32.const 1))))
+    (call $inputFocusRendered (local.get $index)))
+
+  ;; Whether control $index is fillable (design/autofill.md, "Fillable
+  ;; controls"). It leaves the facts of $autofillResolve.
+  (func $autofillFillable (param $index i32) (result i32)
+    (local $kind i32)
+    (local.set $kind (call $autofillControlKind (local.get $index)))
+    (if (i32.eqz (local.get $kind)) (then (return (i32.const 0))))
+    (call $autofillResolve (local.get $index))
+    (if (i32.or (i32.eqz (global.get $autofillField)) (i32.eq (global.get $autofillField) (global.get $AUTOFILL_ENTRY_OFF)))
+      (then (return (i32.const 0))))
+    ;; A lone webauthn token names a credential, not data.
+    (if (i32.eq (i32.load8_u (global.get $autofillField)) (global.get $AUTOFILL_CREDENTIAL)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $autofillMutable (local.get $index))) (then (return (i32.const 0))))
+    ;; A textarea and a select are in every control group.
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))) (then (return (i32.const 1))))
+    (i32.ne (i32.and (call $selectorInputTypeBit (local.get $index))
+      (i32.load (i32.add (i32.const 0x036bdc40) (i32.shl (call $autofillGroup (global.get $autofillField)) (i32.const 2)))))
+      (i32.const 0)))
+
+  ;; Whether $index is an anchor of the fill (HTML, the autofill anchor
+  ;; mantle): a connected hidden input with a field name. It leaves the
+  ;; facts of $autofillResolve.
+  (func $autofillAnchorField (param $index i32) (result i32)
+    (if (i32.eqz (call $autofillAnchor (local.get $index))) (then (return (i32.const 0))))
+    (if (i64.eqz (call $inputActivationDocument (local.get $index))) (then (return (i32.const 0))))
+    (call $autofillResolve (local.get $index))
+    (i32.ne (global.get $autofillField) (i32.const 0)))
+
+  ;; The node after $index in shadow-including tree order within the tree
+  ;; of $root: a shadow root comes before the children of its host.
+  (func $autofillNextNode (param $index i32) (param $root i32) (result i32)
+    (local $node i32) (local $next i32) (local $host i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then
+      (if (i32.load offset=36 (local.get $node)) (then (return (i32.load offset=36 (local.get $node)))))))
+    (if (i32.load offset=20 (local.get $node)) (then (return (i32.load offset=20 (local.get $node)))))
+    (block $done (loop $up
+      (br_if $done (i32.eq (local.get $index) (local.get $root)))
+      (local.set $node (call $selectionNode (local.get $index)))
+      (if (i32.load offset=32 (local.get $node)) (then (return (i32.load offset=32 (local.get $node)))))
+      (local.set $next (i32.load offset=16 (local.get $node)))
+      (if (i32.eqz (local.get $next)) (then
+        ;; The end of a shadow tree continues with the children of its host.
+        (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 11)))
+        (local.set $host (i32.load offset=40 (local.get $node)))
+        (br_if $done (i32.eqz (local.get $host)))
+        (if (i32.load offset=20 (call $selectionNode (local.get $host)))
+          (then (return (i32.load offset=20 (call $selectionNode (local.get $host))))))
+        (local.set $next (local.get $host))))
+      (local.set $index (local.get $next))
+      (br $up)))
+    (i32.const 0))
+
+  ;; Whether control $index is in the fill group of form owner $form and
+  ;; section [$section, +$sectionLength): the same form owner and a section
+  ;; token that is an ASCII case-insensitive match. It leaves the facts of
+  ;; $autofillResolve for $index.
+  (func $autofillInGroup (param $index i32) (param $form i64) (param $section i32) (param $sectionLength i32) (result i32)
+    (local $length i32) (local $byte i32)
+    (if (i64.ne (call $inputControlForm (local.get $index)) (local.get $form)) (then (return (i32.const 0))))
+    (if (i32.ne (global.get $autofillSectionLength) (local.get $sectionLength)) (then (return (i32.const 0))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $byte) (local.get $sectionLength)))
+      (if (i32.ne (call $autofillLower (i32.load8_u (i32.add (global.get $autofillSection) (local.get $byte))))
+            (call $autofillLower (i32.load8_u (i32.add (local.get $section) (local.get $byte)))))
+        (then (return (i32.const 0))))
+      (local.set $byte (i32.add (local.get $byte) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 1))
+
+  ;; The name of entry $entry (0: the empty string) as string output.
+  (func $autofillEntryName (param $entry i32)
+    (if (i32.eqz (local.get $entry)) (then (call $setStringOutput (i32.const 0) (i32.const 0)) (return)))
+    (call $setStringOutput (i32.add (local.get $entry) (i32.const 2)) (i32.load8_u offset=1 (local.get $entry))))
+
+  ;; The key of the facts of $autofillResolve as transient string output:
+  ;; the mode, the contact and the field name, joined by single spaces.
+  ;; The host gives one value for each key.
+  (func $autofillKey
+    (local $output i32) (local $length i32) (local $part i32) (local $entry i32)
+    (local.set $output (call $allocateTransient (i32.const 64)))
+    (block $done (loop $parts
+      (br_if $done (i32.eq (local.get $part) (i32.const 3)))
+      (local.set $entry (select (global.get $autofillMode)
+        (select (global.get $autofillContact) (global.get $autofillField) (i32.eq (local.get $part) (i32.const 1)))
+        (i32.eqz (local.get $part))))
+      (local.set $part (i32.add (local.get $part) (i32.const 1)))
+      (br_if $parts (i32.eqz (local.get $entry)))
+      (if (local.get $length) (then
+        (i32.store8 (i32.add (local.get $output) (local.get $length)) (i32.const 32))
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))))
+      (memory.copy (i32.add (local.get $output) (local.get $length)) (i32.add (local.get $entry) (i32.const 2))
+        (i32.load8_u offset=1 (local.get $entry)))
+      (local.set $length (i32.add (local.get $length) (i32.load8_u offset=1 (local.get $entry))))
+      (br $parts)))
+    (call $setStringOutput (local.get $output) (local.get $length)))
+
+  ;; The autofill state of a control (control record@176, 1 from a fill
+  ;; until the user or a script changes the value; @184 the option that
+  ;; the fill selected in a select, unretained) and the host's suggestion
+  ;; availability (@180). :autofill and :-webkit-autofill
+  ;; (selector-states.watpart) match while the state holds; a select
+  ;; matches only while the option that the fill selected is still its
+  ;; selected option.
+  (func $autofillStateMatches (param $index i32) (result i32)
+    (local $record i32) (local $option i32)
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=176 (local.get $record))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))) (then (return (i32.const 1))))
+    (if (i32.eqz (call $inputFocusLive (i64.load offset=184 (local.get $record)))) (then (return (i32.const 0))))
+    (local.set $option (i32.wrap_i64 (i64.load offset=184 (local.get $record))))
+    (i32.and (i32.eq (call $inputControlOwnerSelect (local.get $option)) (local.get $index))
+      (call $inputControlSelected (local.get $option))))
+
+  ;; The field list of the host (autofillFields): one record for each
+  ;; fillable control and each anchor of the document of $root, in
+  ;; shadow-including tree order; with a $control other than 0, only those
+  ;; of its fill group. Record (AUTOFILL_FIELD_*): the element and its form
+  ;; owner (u64 handles), then as pointer and byte length the field name,
+  ;; the section (ASCII lowercase), the mode, the contact and the key, then
+  ;; the flags (AUTOFILL_FIELD_FLAG_*). The records are the standard
+  ;; output; the result is their count.
+  (global $AUTOFILL_FIELD_SIZE i32 (i32.const 64))
+  (global $AUTOFILL_FIELD_ELEMENT i32 (i32.const 0))
+  (global $AUTOFILL_FIELD_FORM i32 (i32.const 8))
+  (global $AUTOFILL_FIELD_NAME i32 (i32.const 16))
+  (global $AUTOFILL_FIELD_SECTION i32 (i32.const 24))
+  (global $AUTOFILL_FIELD_MODE i32 (i32.const 32))
+  (global $AUTOFILL_FIELD_CONTACT i32 (i32.const 40))
+  (global $AUTOFILL_FIELD_KEY i32 (i32.const 48))
+  (global $AUTOFILL_FIELD_FLAGS i32 (i32.const 56))
+  (global $AUTOFILL_FIELD_FLAG_AUTOFILLED i32 (i32.const 1))
+  (global $AUTOFILL_FIELD_FLAG_ANCHOR i32 (i32.const 2))
+  (global $AUTOFILL_FIELD_FLAG_SUGGESTIONS i32 (i32.const 4))
+  (func (export "autofill_fields") (param $root i64) (param $control i64) (result i32)
+    (local $document i32) (local $index i32) (local $form i64) (local $section i32) (local $sectionLength i32)
+    (local $pass i32) (local $count i32) (local $records i32) (local $record i32) (local $anchor i32)
+    (local $copy i32) (local $byte i32) (local $entry i32) (local $flags i32)
+    (call $beginOperation)
+    (call $setStringOutput (i32.const 0) (i32.const 0))
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $control) (i64.const 0)) (then
+      (if (i32.eqz (call $requireNode (local.get $control))) (then (return (i32.const 0))))
+      (call $autofillResolve (i32.wrap_i64 (local.get $control)))
+      (local.set $form (call $inputControlForm (i32.wrap_i64 (local.get $control))))
+      (local.set $section (global.get $autofillSection))
+      (local.set $sectionLength (global.get $autofillSectionLength))))
+    (local.set $document (i32.wrap_i64 (call $inputActivationDocument (i32.wrap_i64 (local.get $root)))))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (loop $passes
+      (local.set $count (i32.const 0))
+      (local.set $index (local.get $document))
+      (block $done (loop $nodes
+        (local.set $index (call $autofillNextNode (local.get $index) (local.get $document)))
+        (br_if $done (i32.eqz (local.get $index)))
+        (local.set $anchor (i32.const 0))
+        (if (i32.eqz (call $autofillFillable (local.get $index)))
+          (then (local.set $anchor (call $autofillAnchorField (local.get $index)))
+            (br_if $nodes (i32.eqz (local.get $anchor)))))
+        (if (i64.ne (local.get $control) (i64.const 0)) (then
+          (br_if $nodes (i32.eqz (call $autofillInGroup (local.get $index) (local.get $form) (local.get $section) (local.get $sectionLength))))))
+        (if (local.get $pass) (then
+          (local.set $record (i32.add (local.get $records) (i32.mul (local.get $count) (global.get $AUTOFILL_FIELD_SIZE))))
+          (i64.store (local.get $record) (call $handleForIndex (local.get $index)))
+          (i64.store offset=8 (local.get $record) (call $inputControlForm (local.get $index)))
+          (call $autofillEntryName (global.get $autofillField))
+          (i32.store offset=16 (local.get $record) (global.get $outputPointer))
+          (i32.store offset=20 (local.get $record) (global.get $outputLength))
+          (local.set $copy (call $allocateTransient (i32.add (global.get $autofillSectionLength) (i32.const 1))))
+          (local.set $byte (i32.const 0))
+          (block $copied (loop $bytes
+            (br_if $copied (i32.ge_u (local.get $byte) (global.get $autofillSectionLength)))
+            (i32.store8 (i32.add (local.get $copy) (local.get $byte))
+              (call $autofillLower (i32.load8_u (i32.add (global.get $autofillSection) (local.get $byte)))))
+            (local.set $byte (i32.add (local.get $byte) (i32.const 1)))
+            (br $bytes)))
+          (i32.store offset=24 (local.get $record) (local.get $copy))
+          (i32.store offset=28 (local.get $record) (global.get $autofillSectionLength))
+          (call $autofillEntryName (global.get $autofillMode))
+          (i32.store offset=32 (local.get $record) (global.get $outputPointer))
+          (i32.store offset=36 (local.get $record) (global.get $outputLength))
+          (call $autofillEntryName (global.get $autofillContact))
+          (i32.store offset=40 (local.get $record) (global.get $outputPointer))
+          (i32.store offset=44 (local.get $record) (global.get $outputLength))
+          ;; A control with the field name on has no key: only an element
+          ;; key fills it.
+          (if (i32.eq (global.get $autofillField) (global.get $AUTOFILL_ENTRY_ON))
+            (then (call $setStringOutput (i32.const 0) (i32.const 0)))
+            (else (call $autofillKey)))
+          (i32.store offset=48 (local.get $record) (global.get $outputPointer))
+          (i32.store offset=52 (local.get $record) (global.get $outputLength))
+          (local.set $flags (select (global.get $AUTOFILL_FIELD_FLAG_ANCHOR) (i32.const 0) (local.get $anchor)))
+          (if (call $autofillStateMatches (local.get $index))
+            (then (local.set $flags (i32.or (local.get $flags) (global.get $AUTOFILL_FIELD_FLAG_AUTOFILLED)))))
+          (local.set $entry (call $inputControlRecord (local.get $index) (i32.const 0)))
+          (if (local.get $entry) (then (if (i32.load offset=180 (local.get $entry))
+            (then (local.set $flags (i32.or (local.get $flags) (global.get $AUTOFILL_FIELD_FLAG_SUGGESTIONS)))))))
+          (i32.store offset=56 (local.get $record) (local.get $flags))
+          (i32.store offset=60 (local.get $record) (i32.const 0))))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (br $nodes)))
+      (if (i32.eqz (local.get $pass)) (then
+        (local.set $records (call $allocateTransient (i32.add (i32.mul (local.get $count) (global.get $AUTOFILL_FIELD_SIZE)) (i32.const 8))))
+        (local.set $pass (i32.const 1))
+        (br $passes))))
+    (call $setStringOutput (local.get $records) (i32.mul (local.get $count) (global.get $AUTOFILL_FIELD_SIZE)))
+    (local.get $count))
+
+  ;; The host's data for the next fill (autofill_data_add): 24-byte entries
+  ;; of an element handle (0 for a key entry; unretained, as the fill reads
+  ;; the data at once), then the key and the value (owned UTF-8, pointer
+  ;; and byte length).
+  (global $autofillData (mut i32) (i32.const 0))
+  (global $autofillDataCount (mut i32) (i32.const 0))
+  (global $autofillDataCapacity (mut i32) (i32.const 0))
+  (func $autofillDataClear
+    (local $index i32) (local $item i32)
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $index) (global.get $autofillDataCount)))
+      (local.set $item (i32.add (global.get $autofillData) (i32.mul (local.get $index) (i32.const 24))))
+      (call $free (i32.load offset=8 (local.get $item)))
+      (call $free (i32.load offset=16 (local.get $item)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $items)))
+    (global.set $autofillDataCount (i32.const 0)))
+  (func (export "autofill_data_clear") (result i32)
+    (call $beginOperation)
+    (call $autofillDataClear)
+    (i32.const 1))
+  (func (export "autofill_data_add") (param $element i64) (param $key i32) (param $keyLength i32)
+    (param $value i32) (param $valueLength i32) (result i32)
+    (local $item i32) (local $grown i32)
+    (call $beginOperation)
+    (if (i32.eqz (i32.and (call $validByteRange (local.get $key) (local.get $keyLength))
+          (call $validByteRange (local.get $value) (local.get $valueLength))))
+      (then (call $continuationError) (return (i32.const 0))))
+    (if (i64.ne (local.get $element) (i64.const 0))
+      (then (if (i32.eqz (call $requireNode (local.get $element))) (then (return (i32.const 0))))))
+    (if (i32.eq (global.get $autofillDataCount) (global.get $autofillDataCapacity)) (then
+      (global.set $autofillDataCapacity (i32.add (i32.shl (global.get $autofillDataCapacity) (i32.const 1)) (i32.const 8)))
+      (local.set $grown (call $allocate (i32.mul (global.get $autofillDataCapacity) (i32.const 24))))
+      (memory.copy (local.get $grown) (global.get $autofillData) (i32.mul (global.get $autofillDataCount) (i32.const 24)))
+      (call $free (global.get $autofillData))
+      (global.set $autofillData (local.get $grown))))
+    (local.set $item (i32.add (global.get $autofillData) (i32.mul (global.get $autofillDataCount) (i32.const 24))))
+    (i64.store (local.get $item) (local.get $element))
+    (i32.store offset=8 (local.get $item) (call $copyString (local.get $key) (local.get $keyLength) (i32.const 0)))
+    (i32.store offset=12 (local.get $item) (local.get $keyLength))
+    (i32.store offset=16 (local.get $item) (call $copyString (local.get $value) (local.get $valueLength) (i32.const 0)))
+    (i32.store offset=20 (local.get $item) (local.get $valueLength))
+    (global.set $autofillDataCount (i32.add (global.get $autofillDataCount) (i32.const 1)))
+    (i32.const 1))
+
+  ;; The count of ASCII digits from $at in [$pointer, +$length).
+  (func $autofillDigits (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (local $end i32)
+    (local.set $end (local.get $at))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $end) (local.get $length)))
+      (br_if $done (i32.eqz (call $lengthIsDigit (i32.load8_u (i32.add (local.get $pointer) (local.get $end))))))
+      (local.set $end (i32.add (local.get $end) (i32.const 1)))
+      (br $bytes)))
+    (i32.sub (local.get $end) (local.get $at)))
+
+  ;; Whether byte $at of [$pointer, +$length) exists and is $byte.
+  (func $autofillByteIs (param $pointer i32) (param $at i32) (param $length i32) (param $byte i32) (result i32)
+    (if (i32.ge_u (local.get $at) (local.get $length)) (then (return (i32.const 0))))
+    (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (local.get $byte)))
+
+  ;; Whether [$pointer, +$length) is a valid floating-point number (HTML
+  ;; §2.3.4.3): an optional "-", digits, a "." with digits, or both, then
+  ;; an optional exponent.
+  (func $autofillValidFloat (param $pointer i32) (param $length i32) (result i32)
+    (local $at i32) (local $digits i32) (local $count i32)
+    (if (call $autofillByteIs (local.get $pointer) (i32.const 0) (local.get $length) (i32.const 45)) (then (local.set $at (i32.const 1))))
+    (local.set $digits (call $autofillDigits (local.get $pointer) (local.get $at) (local.get $length)))
+    (local.set $at (i32.add (local.get $at) (local.get $digits)))
+    (if (call $autofillByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 46)) (then
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (local.set $count (call $autofillDigits (local.get $pointer) (local.get $at) (local.get $length)))
+      (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+      (local.set $at (i32.add (local.get $at) (local.get $count)))
+      (local.set $digits (i32.add (local.get $digits) (local.get $count)))))
+    (if (i32.eqz (local.get $digits)) (then (return (i32.const 0))))
+    (if (i32.or (call $autofillByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 101))
+          (call $autofillByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 69))) (then
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (if (i32.or (call $autofillByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 45))
+            (call $autofillByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 43)))
+        (then (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+      (local.set $count (call $autofillDigits (local.get $pointer) (local.get $at) (local.get $length)))
+      (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+      (local.set $at (i32.add (local.get $at) (local.get $count)))))
+    (i32.eq (local.get $at) (local.get $length)))
+
+  ;; The days of each month of a common year.
+  (data (i32.const 0x036bdc80) "\1f\1c\1f\1e\1f\1e\1f\1f\1e\1f\1e\1f")
+  ;; The byte length of the valid month string (HTML §2.3.5.1) at the start
+  ;; of [$pointer, +$length): four or more digits of a year greater than 0,
+  ;; "-", and two digits of a month from 1 to 12; 0 when there is none. It
+  ;; sets $autofillMonthDays to the days of that month.
+  (global $autofillMonthDays (mut i32) (i32.const 0))
+  (func $autofillMonthPrefix (param $pointer i32) (param $length i32) (result i32)
+    (local $digits i32) (local $at i32) (local $mod i32) (local $nonzero i32) (local $month i32) (local $digit i32)
+    (local.set $digits (call $autofillDigits (local.get $pointer) (i32.const 0) (local.get $length)))
+    (if (i32.lt_u (local.get $digits) (i32.const 4)) (then (return (i32.const 0))))
+    ;; The year modulo 400 is enough for the leap year rule.
+    (block $done (loop $year
+      (br_if $done (i32.ge_u (local.get $at) (local.get $digits)))
+      (local.set $digit (i32.sub (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (i32.const 48)))
+      (local.set $nonzero (i32.or (local.get $nonzero) (local.get $digit)))
+      (local.set $mod (i32.rem_u (i32.add (i32.mul (local.get $mod) (i32.const 10)) (local.get $digit)) (i32.const 400)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $year)))
+    (if (i32.eqz (local.get $nonzero)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $autofillByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 45))) (then (return (i32.const 0))))
+    (if (i32.ne (call $autofillDigits (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length)) (i32.const 2))
+      (then (return (i32.const 0))))
+    (local.set $month (i32.add (i32.mul (i32.sub (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $at) (i32.const 1)))) (i32.const 48)) (i32.const 10))
+      (i32.sub (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $at) (i32.const 2)))) (i32.const 48))))
+    (if (i32.or (i32.eqz (local.get $month)) (i32.gt_u (local.get $month) (i32.const 12))) (then (return (i32.const 0))))
+    (global.set $autofillMonthDays (i32.load8_u (i32.add (i32.const 0x036bdc7f) (local.get $month))))
+    (if (i32.and (i32.eq (local.get $month) (i32.const 2))
+          (i32.or (i32.eqz (local.get $mod))
+            (i32.and (i32.eqz (i32.rem_u (local.get $mod) (i32.const 4))) (i32.ne (i32.rem_u (local.get $mod) (i32.const 100)) (i32.const 0)))))
+      (then (global.set $autofillMonthDays (i32.const 29))))
+    (i32.add (local.get $at) (i32.const 3)))
+
+  ;; Whether [$pointer, +$length) is a valid month string (HTML §2.3.5.1).
+  (func $autofillValidMonth (param $pointer i32) (param $length i32) (result i32)
+    (local $prefix i32)
+    (local.set $prefix (call $autofillMonthPrefix (local.get $pointer) (local.get $length)))
+    (i32.and (i32.ne (local.get $prefix) (i32.const 0)) (i32.eq (local.get $prefix) (local.get $length))))
+
+  ;; Whether [$pointer, +$length) is a valid date string (HTML §2.3.5.2): a
+  ;; valid month string, "-", and two digits of a day of that month.
+  (func $autofillValidDate (param $pointer i32) (param $length i32) (result i32)
+    (local $at i32) (local $day i32)
+    (local.set $at (call $autofillMonthPrefix (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $at)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.add (local.get $at) (i32.const 3)) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $autofillByteIs (local.get $pointer) (local.get $at) (local.get $length) (i32.const 45))) (then (return (i32.const 0))))
+    (if (i32.ne (call $autofillDigits (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length)) (i32.const 2))
+      (then (return (i32.const 0))))
+    (local.set $day (i32.add (i32.mul (i32.sub (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $at) (i32.const 1)))) (i32.const 48)) (i32.const 10))
+      (i32.sub (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $at) (i32.const 2)))) (i32.const 48))))
+    (i32.and (i32.ne (local.get $day) (i32.const 0)) (i32.le_u (local.get $day) (global.get $autofillMonthDays))))
+
+  ;; The value that a fill gives text control $index for the host's value
+  ;; [$pointer, +$length), as string output (design/autofill.md, "Value
+  ;; preparation"): the value sanitization of the control's type, the
+  ;; newline normalization of a textarea, then the maxlength limit, cut at
+  ;; a code point boundary. A number, date or month that its type does not
+  ;; accept gives the empty string, as its value sanitization does. The
+  ;; empty string fills nothing.
+  (func $autofillPrepare (param $index i32) (param $pointer i32) (param $length i32)
+    (local $bit i32) (local $limit i32)
+    (local.set $bit (call $selectorInputTypeBit (local.get $index)))
+    (if (i32.and (local.get $bit) (i32.const 0x10000))
+      (then (if (i32.eqz (call $autofillValidFloat (local.get $pointer) (local.get $length))) (then (local.set $length (i32.const 0))))))
+    (if (i32.and (local.get $bit) (i32.const 0x400))
+      (then (if (i32.eqz (call $autofillValidDate (local.get $pointer) (local.get $length))) (then (local.set $length (i32.const 0))))))
+    (if (i32.and (local.get $bit) (i32.const 0x8000))
+      (then (if (i32.eqz (call $autofillValidMonth (local.get $pointer) (local.get $length))) (then (local.set $length (i32.const 0))))))
+    (call $inputControlTextareaNewlines (local.get $index) (local.get $pointer) (local.get $length))
+    (call $inputControlSanitizeValue (local.get $index) (global.get $outputPointer) (global.get $outputLength))
+    (local.set $pointer (global.get $outputPointer))
+    (local.set $length (global.get $outputLength))
+    (if (call $validityLengthApplies (local.get $index)) (then
+      (local.set $limit (call $validityAttributeInteger (local.get $index) (i32.const 0x036bd000) (i32.const 9)))
+      (if (i32.ge_s (local.get $limit) (i32.const 0))
+        (then (local.set $length (call $inputUtf16Prefix (local.get $pointer) (local.get $length) (local.get $limit)))))))
+    (call $setStringOutput (local.get $pointer) (local.get $length)))
+
+  ;; The option of select $select that a fill selects for the value
+  ;; [$pointer, +$length) (design/autofill.md, "Option match"), or 0: the
+  ;; first option that is not disabled whose value is the value, else
+  ;; whose label is, else the same two tests ASCII case-insensitively. The
+  ;; value loses its leading and trailing ASCII white space first. The
+  ;; label is the label attribute when it is not empty, else the text.
+  (func $autofillOption (param $select i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $test i32) (local $option i32) (local $start i32) (local $attribute i32)
+    (local $text i32) (local $textLength i32)
+    (local.set $start (call $htmlSkipWhitespace (local.get $pointer) (i32.const 0) (local.get $length)))
+    (local.set $pointer (i32.add (local.get $pointer) (local.get $start)))
+    (local.set $length (i32.sub (local.get $length) (local.get $start)))
+    (block $trimmed (loop $trim
+      (br_if $trimmed (i32.eqz (local.get $length)))
+      (br_if $trimmed (i32.eqz (call $htmlWhitespace (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $length) (i32.const 1)))))))
+      (local.set $length (i32.sub (local.get $length) (i32.const 1)))
+      (br $trim)))
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (loop $tests
+      (local.set $option (local.get $select))
+      (block $done (loop $options
+        (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+        (br_if $done (i32.eqz (local.get $option)))
+        (br_if $options (call $inputControlDisabled (local.get $option)))
+        (if (i32.and (local.get $test) (i32.const 1))
+          (then
+            (local.set $attribute (call $findAttribute (call $selectionNode (local.get $option)) (i32.const 0x036e5b20) (i32.const 5)))
+            (if (i32.and (i32.ne (local.get $attribute) (i32.const 0)) (i32.ne (i32.load offset=40 (local.get $attribute)) (i32.const 0)))
+              (then
+                (local.set $text (i32.load offset=36 (local.get $attribute)))
+                (local.set $textLength (i32.load offset=40 (local.get $attribute))))
+              (else
+                (drop (call $inputControlOptionText (local.get $option)))
+                (local.set $text (global.get $outputPointer))
+                (local.set $textLength (global.get $outputLength)))))
+          (else
+            (drop (call $inputControlValue (local.get $option)))
+            (local.set $text (global.get $outputPointer))
+            (local.set $textLength (global.get $outputLength))))
+        (if (if (result i32) (i32.lt_u (local.get $test) (i32.const 2))
+              (then (call $stringsEqual (local.get $text) (local.get $textLength) (local.get $pointer) (local.get $length)))
+              (else (call $htmlEqualInsensitive (local.get $text) (local.get $textLength) (local.get $pointer) (local.get $length))))
+          (then (return (local.get $option))))
+        (br $options)))
+      (local.set $test (i32.add (local.get $test) (i32.const 1)))
+      (br_if $tests (i32.lt_u (local.get $test) (i32.const 4))))
+    (i32.const 0))
+
+  ;; The entry of the host's data for control $index: its element entry,
+  ;; else the entry of its key; 0 for none. A control with the field name
+  ;; on takes only an element entry. It reads the facts of
+  ;; $autofillResolve for $index.
+  (func $autofillDataFor (param $index i32) (result i32)
+    (local $handle i64) (local $at i32) (local $item i32) (local $key i32) (local $keyLength i32)
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $at) (global.get $autofillDataCount)))
+      (local.set $item (i32.add (global.get $autofillData) (i32.mul (local.get $at) (i32.const 24))))
+      (if (i64.eq (i64.load (local.get $item)) (local.get $handle)) (then (return (local.get $item))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $items)))
+    (if (i32.eq (global.get $autofillField) (global.get $AUTOFILL_ENTRY_ON)) (then (return (i32.const 0))))
+    (call $autofillKey)
+    (local.set $key (global.get $outputPointer))
+    (local.set $keyLength (global.get $outputLength))
+    (local.set $at (i32.const 0))
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $at) (global.get $autofillDataCount)))
+      (local.set $item (i32.add (global.get $autofillData) (i32.mul (local.get $at) (i32.const 24))))
+      (if (i32.and (i64.eqz (i64.load (local.get $item)))
+            (call $htmlEqualInsensitive (i32.load offset=8 (local.get $item)) (i32.load offset=12 (local.get $item))
+              (local.get $key) (local.get $keyLength)))
+        (then (return (local.get $item))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $items)))
+    (i32.const 0))
+
+  ;; Whether the user changed the value of control $index last and that
+  ;; value is not empty: a fill keeps it, as Chrome does.
+  (func $autofillUserValue (param $index i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=108 (local.get $record))) (then (return (i32.const 0))))
+    (i32.eqz (call $validityValueEmpty (local.get $index))))
+
+  ;; The fill (input activation 24, design/autofill.md): the activation's
+  ;; target is the control that the host fills from. Activation fields
+  ;; (kind 53): the controls to fill@296 (an allocated array of 24-byte
+  ;; items: the control (retained), its prepared value (owned UTF-8,
+  ;; pointer and byte length), and for a select the option to select
+  ;; (retained)), their count@300, the cursor@304, the step of the current
+  ;; control@308, the control that had focus when the fill started@312
+  ;; (retained; 0 when the fill does not fill it), 1 when the fill changed
+  ;; the current control's value@320, 1 when it changed the current
+  ;; control@324.
+  (global $INPUT_ACTIVATION_AUTOFILL i32 (i32.const 24))
+  (global $AUTOFILL_STAGE_FIELDS i32 (i32.const 37))
+  (global $AUTOFILL_ITEM_SIZE i32 (i32.const 24))
+
+  ;; Stage 0 of the fill: collects the controls of the target's fill group
+  ;; that the host's data fills, in tree order, the focused control first,
+  ;; and prepares their values. The host's data ends here.
+  (func $autofillStart (param $entry i32)
+    (local $target i64) (local $index i32) (local $form i64) (local $section i32) (local $sectionLength i32)
+    (local $document i64) (local $focused i64) (local $current i32) (local $pass i32) (local $count i32)
+    (local $list i32) (local $item i32) (local $data i32) (local $option i32) (local $position i32) (local $saved i32)
+    (i32.store offset=72 (local.get $entry) (i32.const 9))
+    (local.set $target (i64.load offset=40 (local.get $entry)))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (block $none
+      (br_if $none (i32.eqz (call $inputFocusLive (local.get $target))))
+      (br_if $none (i32.eqz (call $autofillFillable (local.get $index))))
+      (local.set $form (call $inputControlForm (local.get $index)))
+      (local.set $section (global.get $autofillSection))
+      (local.set $sectionLength (global.get $autofillSectionLength))
+      (local.set $document (call $inputActivationDocument (local.get $index)))
+      (local.set $focused (call $inputFocusGet (local.get $document) (i32.const 1)))
+      (loop $passes
+        (local.set $count (i32.const 0))
+        (local.set $current (i32.wrap_i64 (local.get $document)))
+        (block $done (loop $nodes
+          (local.set $current (call $autofillNextNode (local.get $current) (i32.wrap_i64 (local.get $document))))
+          (br_if $done (i32.eqz (local.get $current)))
+          (br_if $nodes (i32.eqz (call $autofillFillable (local.get $current))))
+          (br_if $nodes (i32.eqz (call $autofillInGroup (local.get $current) (local.get $form) (local.get $section) (local.get $sectionLength))))
+          (local.set $data (call $autofillDataFor (local.get $current)))
+          (br_if $nodes (i32.eqz (local.get $data)))
+          (br_if $nodes (i32.and (i32.ne (local.get $current) (local.get $index)) (call $autofillUserValue (local.get $current))))
+          (local.set $option (i32.const 0))
+          (if (i32.eq (call $autofillControlKind (local.get $current)) (i32.const 2))
+            (then
+              (local.set $option (call $autofillOption (local.get $current) (i32.load offset=16 (local.get $data)) (i32.load offset=20 (local.get $data))))
+              (br_if $nodes (i32.eqz (local.get $option))))
+            (else
+              (call $autofillPrepare (local.get $current) (i32.load offset=16 (local.get $data)) (i32.load offset=20 (local.get $data)))
+              (br_if $nodes (i32.eqz (global.get $outputLength)))))
+          (if (local.get $pass) (then
+            (local.set $item (i32.add (local.get $list) (i32.mul (local.get $count) (global.get $AUTOFILL_ITEM_SIZE))))
+            (i64.store (local.get $item) (call $handleForIndex (local.get $current)))
+            (call $selectionRetainNode (i64.load (local.get $item)) (i32.const 1))
+            (if (local.get $option)
+              (then
+                (i64.store offset=16 (local.get $item) (call $handleForIndex (local.get $option)))
+                (call $selectionRetainNode (i64.load offset=16 (local.get $item)) (i32.const 1)))
+              (else
+                (i32.store offset=12 (local.get $item) (global.get $outputLength))
+                (i32.store offset=8 (local.get $item) (call $copyString (global.get $outputPointer) (global.get $outputLength) (i32.const 0)))))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (br $nodes)))
+        (if (i32.eqz (local.get $pass)) (then
+          (br_if $none (i32.eqz (local.get $count)))
+          (local.set $list (call $allocate (i32.mul (local.get $count) (global.get $AUTOFILL_ITEM_SIZE))))
+          (memory.fill (local.get $list) (i32.const 0) (i32.mul (local.get $count) (global.get $AUTOFILL_ITEM_SIZE)))
+          (local.set $pass (i32.const 1))
+          (br $passes))))
+      ;; The focused control comes first (Chrome's ApplyFieldsAction).
+      (block $found (loop $items
+        (br_if $found (i32.ge_u (local.get $position) (local.get $count)))
+        (br_if $found (i64.eq (i64.load (i32.add (local.get $list) (i32.mul (local.get $position) (global.get $AUTOFILL_ITEM_SIZE))))
+          (local.get $focused)))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (br $items)))
+      (if (i32.lt_u (local.get $position) (local.get $count)) (then
+        (if (local.get $position) (then
+          (local.set $saved (call $allocateTransient (global.get $AUTOFILL_ITEM_SIZE)))
+          (memory.copy (local.get $saved) (i32.add (local.get $list) (i32.mul (local.get $position) (global.get $AUTOFILL_ITEM_SIZE)))
+            (global.get $AUTOFILL_ITEM_SIZE))
+          (memory.copy (i32.add (local.get $list) (global.get $AUTOFILL_ITEM_SIZE)) (local.get $list)
+            (i32.mul (local.get $position) (global.get $AUTOFILL_ITEM_SIZE)))
+          (memory.copy (local.get $list) (local.get $saved) (global.get $AUTOFILL_ITEM_SIZE))))
+        (call $inputActivationStore (local.get $entry) (i32.const 312) (local.get $focused))))
+      (i32.store offset=296 (local.get $entry) (local.get $list))
+      (i32.store offset=300 (local.get $entry) (local.get $count))
+      (i32.store offset=304 (local.get $entry) (i32.const 0))
+      (i32.store offset=308 (local.get $entry) (i32.const 0))
+      (i32.store offset=72 (local.get $entry) (global.get $AUTOFILL_STAGE_FIELDS)))
+    (call $autofillDataClear))
+
+  ;; Starts the autofill state of control $index; $option is the option
+  ;; that the fill selected in a select, else 0.
+  (func $autofillStateStart (param $index i32) (param $option i64)
+    (local $record i32)
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 1)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (i32.store offset=176 (local.get $record) (i32.const 1))
+    (i64.store offset=184 (local.get $record) (local.get $option))
+    (drop (call $elementStateInvalidate (call $handleForIndex (local.get $index)) (i32.const 0))))
+
+  ;; Ends the autofill state of control $index: the user or a script
+  ;; changed its value or its selection, or its reset algorithm ran
+  ;; (input-controls.watpart, constraint-validation.watpart).
+  (func $autofillStateEnd (param $index i32)
+    (local $record i32)
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (if (i32.eqz (i32.load offset=176 (local.get $record))) (then (return)))
+    (i32.store offset=176 (local.get $record) (i32.const 0))
+    (i64.store offset=184 (local.get $record) (i64.const 0))
+    (drop (call $elementStateInvalidate (call $handleForIndex (local.get $index)) (i32.const 0))))
+
+  ;; Changes control $index to the prepared value of fill item $item and
+  ;; starts its autofill state: -1 when the control is no longer mutable (a
+  ;; listener of an earlier event of the fill changed it), 0 when its
+  ;; value stayed, 1 when it changed. A change of the focused control's
+  ;; value commits the user's edits, so their user validity holds and its
+  ;; later blur fires no second change: the change event of Chrome's fill
+  ;; ends the edits too.
+  (func $autofillApply (param $index i32) (param $item i32) (result i32)
+    (local $option i32) (local $current i32) (local $changed i32)
+    (if (i32.eqz (call $autofillMutable (local.get $index))) (then (return (i32.const -1))))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))
+      (then
+        (if (i32.eqz (call $inputFocusLive (i64.load offset=16 (local.get $item)))) (then (return (i32.const -1))))
+        (local.set $option (i32.wrap_i64 (i64.load offset=16 (local.get $item))))
+        (if (i32.ne (call $inputControlOwnerSelect (local.get $option)) (local.get $index)) (then (return (i32.const -1))))
+        ;; The option becomes the only selected option of the select.
+        (local.set $current (local.get $index))
+        (block $done (loop $options
+          (local.set $current (call $inputControlNextOption (local.get $current) (local.get $index)))
+          (br_if $done (i32.eqz (local.get $current)))
+          (if (i32.ne (call $inputControlSelected (local.get $current)) (i32.eq (local.get $current) (local.get $option)))
+            (then (local.set $changed (i32.const 1))))
+          (br $options)))
+        (local.set $current (local.get $index))
+        (block $done (loop $options
+          (local.set $current (call $inputControlNextOption (local.get $current) (local.get $index)))
+          (br_if $done (i32.eqz (local.get $current)))
+          (if (call $inputControlSetSelected (local.get $current) (i32.eq (local.get $current) (local.get $option)))
+            (then (drop (call $elementStateInvalidate (call $handleForIndex (local.get $current)) (i32.const 0)))))
+          (br $options)))
+        (call $validityValueChangedBy (local.get $index) (i32.const 0))
+        (call $selectedContentMark (local.get $index)))
+      (else
+        (local.set $changed (i32.eq (call $inputControlValueSetSteps (local.get $index)
+          (i32.load offset=8 (local.get $item)) (i32.load offset=12 (local.get $item))) (i32.const 2)))
+        (if (local.get $changed) (then (drop (call $inputControlEditCommit (local.get $index)))))))
+    (call $autofillStateStart (local.get $index) (i64.load offset=16 (local.get $item)))
+    (local.get $changed))
+
+  ;; The next action of the fill: an action kind, or -1 to advance. For
+  ;; each control, as Chrome's ApplyFieldsAction and
+  ;; WebFormControlElement::SetAutofillValue fire them (design/autofill.md,
+  ;; "Events"): focus (3) when the control has no focus, keydown (33) for
+  ;; a text control, the value change (30, or 35 for an unchanged value),
+  ;; input (6) and change (7) when the value changed, the autofill state
+  ;; again (35) when a listener ended it, keyup (34) for a text control,
+  ;; and blur (1) when the control had no focus. The focused control comes
+  ;; first; when others follow, it gets blur (1) after its own steps and
+  ;; focus (3) after the last control. The events do not move the focus.
+  (func $autofillNext (param $entry i32) (result i32)
+    (local $cursor i32) (local $count i32) (local $step i32) (local $item i32) (local $target i64)
+    (local $index i32) (local $focused i32) (local $select i32) (local $result i32) (local $record i32)
+    (loop $steps
+      (local.set $cursor (i32.load offset=304 (local.get $entry)))
+      (local.set $count (i32.load offset=300 (local.get $entry)))
+      (local.set $step (i32.load offset=308 (local.get $entry)))
+      (if (i32.ge_u (local.get $cursor) (local.get $count)) (then
+        (i32.store offset=308 (local.get $entry) (i32.const 1))
+        (if (i32.and (i32.eqz (local.get $step)) (i32.gt_u (local.get $count) (i32.const 1))) (then
+          (if (call $inputFocusLive (i64.load offset=312 (local.get $entry)))
+            (then (return (call $inputActivationAction (local.get $entry) (i32.const 3) (i64.load offset=312 (local.get $entry)) (i64.const 0)))))))
+        (i32.store offset=72 (local.get $entry) (i32.const 9))
+        (return (i32.const -1))))
+      (local.set $item (i32.add (i32.load offset=296 (local.get $entry)) (i32.mul (local.get $cursor) (global.get $AUTOFILL_ITEM_SIZE))))
+      (local.set $target (i64.load (local.get $item)))
+      (local.set $index (i32.wrap_i64 (local.get $target)))
+      ;; A control that a listener disposed of is skipped.
+      (if (i32.eqz (call $inputFocusLive (local.get $target))) (then
+        (i32.store offset=304 (local.get $entry) (i32.add (local.get $cursor) (i32.const 1)))
+        (i32.store offset=308 (local.get $entry) (i32.const 0))
+        (br $steps)))
+      (local.set $focused (i64.eq (local.get $target) (i64.load offset=312 (local.get $entry))))
+      (local.set $select (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6)))
+      (i32.store offset=308 (local.get $entry) (i32.add (local.get $step) (i32.const 1)))
+      (if (i32.eqz (local.get $step)) (then
+        (br_if $steps (local.get $focused))
+        (return (call $inputActivationAction (local.get $entry) (i32.const 3) (local.get $target) (i64.const 0)))))
+      (if (i32.eq (local.get $step) (i32.const 1)) (then
+        (br_if $steps (local.get $select))
+        (return (call $inputActivationAction (local.get $entry) (global.get $INPUT_EVENT_AUTOFILL_KEYDOWN) (local.get $target) (i64.const 0)))))
+      (if (i32.eq (local.get $step) (i32.const 2)) (then
+        (local.set $result (call $autofillApply (local.get $index) (local.get $item)))
+        (i32.store offset=320 (local.get $entry) (i32.eq (local.get $result) (i32.const 1)))
+        (i32.store offset=324 (local.get $entry) (i32.ge_s (local.get $result) (i32.const 0)))
+        (if (i32.lt_s (local.get $result) (i32.const 0)) (then
+          (i32.store offset=308 (local.get $entry) (i32.const 6))
+          (br $steps)))
+        (return (call $inputActivationAction (local.get $entry) (select (i32.const 30) (i32.const 35) (local.get $result))
+          (local.get $target) (i64.const 0)))))
+      (if (i32.eq (local.get $step) (i32.const 3)) (then
+        (br_if $steps (i32.eqz (i32.load offset=320 (local.get $entry))))
+        (return (call $inputActivationAction (local.get $entry) (i32.const 6) (local.get $target) (i64.const 0)))))
+      (if (i32.eq (local.get $step) (i32.const 4)) (then
+        (br_if $steps (i32.eqz (i32.load offset=320 (local.get $entry))))
+        (return (call $inputActivationAction (local.get $entry) (i32.const 7) (local.get $target) (i64.const 0)))))
+      ;; A listener of the fill's events that changed the value ended the
+      ;; autofill state; it starts again, as in Chrome.
+      (if (i32.eq (local.get $step) (i32.const 5)) (then
+        (br_if $steps (i32.eqz (i32.load offset=324 (local.get $entry))))
+        (local.set $record (call $inputControlRecord (local.get $index) (i32.const 0)))
+        (br_if $steps (i32.eqz (local.get $record)))
+        (br_if $steps (i32.load offset=176 (local.get $record)))
+        (call $autofillStateStart (local.get $index) (i64.load offset=16 (local.get $item)))
+        (return (call $inputActivationAction (local.get $entry) (i32.const 35) (local.get $target) (i64.const 0)))))
+      (if (i32.eq (local.get $step) (i32.const 6)) (then
+        (br_if $steps (local.get $select))
+        (return (call $inputActivationAction (local.get $entry) (global.get $INPUT_EVENT_AUTOFILL_KEYUP) (local.get $target) (i64.const 0)))))
+      (if (i32.eq (local.get $step) (i32.const 7)) (then
+        (br_if $steps (local.get $focused))
+        (return (call $inputActivationAction (local.get $entry) (i32.const 1) (local.get $target) (i64.const 0)))))
+      (if (i32.eq (local.get $step) (i32.const 8)) (then
+        (br_if $steps (i32.eqz (i32.and (local.get $focused) (i32.gt_u (local.get $count) (i32.const 1)))))
+        (return (call $inputActivationAction (local.get $entry) (i32.const 1) (local.get $target) (i64.const 0)))))
+      (i32.store offset=304 (local.get $entry) (i32.add (local.get $cursor) (i32.const 1)))
+      (i32.store offset=308 (local.get $entry) (i32.const 0))
+      (br $steps))
+    (i32.const -1))
+
+  ;; Releases the fields of the fill when activation $entry is released.
+  (func $autofillRelease (param $entry i32)
+    (local $at i32) (local $item i32) (local $list i32)
+    (local.set $list (i32.load offset=296 (local.get $entry)))
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $at) (i32.load offset=300 (local.get $entry))))
+      (local.set $item (i32.add (local.get $list) (i32.mul (local.get $at) (global.get $AUTOFILL_ITEM_SIZE))))
+      (call $selectionRetainNode (i64.load (local.get $item)) (i32.const -1))
+      (call $selectionRetainNode (i64.load offset=16 (local.get $item)) (i32.const -1))
+      (call $free (i32.load offset=8 (local.get $item)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $items)))
+    (call $free (local.get $list))
+    (i32.store offset=296 (local.get $entry) (i32.const 0))
+    (i32.store offset=300 (local.get $entry) (i32.const 0))
+    (call $selectionRetainNode (i64.load offset=312 (local.get $entry)) (i32.const -1))
+    (i64.store offset=312 (local.get $entry) (i64.const 0)))
+
+  ;; Whether the host has autofill suggestions for control $index
+  ;; (control record@180, autofill_suggestions_set): the accessibility
+  ;; snapshot gives it the state autofill available, as Chrome does while
+  ;; the browser has suggestions for a field.
+  (func $autofillSuggestionsAvailable (param $index i32) (result i32)
+    (local $record i32)
+    (if (i32.eqz (call $autofillControlKind (local.get $index))) (then (return (i32.const 0))))
+    (local.set $record (call $inputControlRecord (local.get $index) (i32.const 0)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.ne (i32.load offset=180 (local.get $record)) (i32.const 0)))
+  ;; The host records whether it has suggestions for control $control:
+  ;; 1 when that changed, 0 when it stayed or with the error. Only an
+  ;; input, select or textarea that a fill can change takes the state.
+  (func (export "autofill_suggestions_set") (param $control i64) (param $available i32) (result i32)
+    (local $index i32) (local $record i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $control))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $control)))
+    (if (i32.eqz (call $autofillControlKind (local.get $index))) (then (return (i32.const 0))))
+    (local.set $available (i32.ne (local.get $available) (i32.const 0)))
+    (local.set $record (call $inputControlRecord (local.get $index) (local.get $available)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load offset=180 (local.get $record)) (local.get $available)) (then (return (i32.const 0))))
+    (i32.store offset=180 (local.get $record) (local.get $available))
+    (i32.const 1))

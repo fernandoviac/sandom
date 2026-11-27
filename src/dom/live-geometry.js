@@ -83,7 +83,7 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
   // and its style change event starts the CSS animations and transitions
   // of the change, whose effects the layout includes.
   scheduleFocusFixup(document);
-  surface?._startStyleChangeAnimations();
+  surface?._applyStyleChange();
   // Passes that a query container's changed size started: each settles
   // one level of nested containers (plans/css/PLAN-container-queries.md,
   // "The style and layout loop").
@@ -104,12 +104,17 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
     // surface's time, as the layout samples the tracks there. The
     // transition planning just above serialized the same tree; its
     // serialization serves while the revisions hold.
-    const serialized = (surfaceViewport !== undefined && page === null
-      ? surface._takePlannedSerialization?.(style, resource, viewport) : null) ?? serializeToScene(root, {
+    const planned = surfaceViewport !== undefined && page === null
+      ? surface._takePlannedSerialization?.(style, resource, viewport) ?? null
+      : null;
+    if (planned === null) surface?._writeAnimatedContent?.(surface.currentTime);
+    const serialized = planned ?? serializeToScene(root, {
       viewportWidth: viewport.width,
       viewportHeight: viewport.height,
-      viewport: surfaceViewport ? viewport : undefined,
-      generatedContent: surface?._animatedGeneratedContent(surface.currentTime) ?? null,
+      // The document's tree lays out in its viewport, as a surface lays it
+      // out, whether a surface presents it or not: a page reads the same
+      // layout presented or headless. A detached subtree has no viewport.
+      viewport: surfaceViewport || root === nodeMember(document, "documentElement") ? viewport : undefined,
     });
     const revisions = currentGeometryRevisions(document);
     // Resolving a previously unseen style or resource can invalidate records
@@ -137,7 +142,8 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
       : {
         engineWriteOwner,
         sampleTimeMilliseconds: surface.currentTime,
-        prepareEngine: () => surface._declareUnrenderedEffects(serialized.indexOf, serialized.pseudoIndexOf),
+        prepareEngine: () =>
+          surface._declareUnrenderedEffects(serialized.indexOf, serialized.pseudoIndexOf, serialized.publication),
       };
     let laidOut = runtimeLayout(scene, { ...layoutOptions, ...(page === null ? {} : { page }) });
     const paging = withText || page !== null ? laidOut.paging : null;

@@ -1,0 +1,268 @@
+  ;; The loads of the active @font-face rules of a document: whether a rule
+  ;; names a face (a font-family and a url() in src), when its descriptors
+  ;; or base URL change and its face loads again, whether it waits for a
+  ;; scalar of its unicode-range, its state, and the rules that leave the
+  ;; active sheets. The host resolves the URL, fetches, decodes and
+  ;; registers the face, and publishes its availability.
+  ;;
+  ;; Rule cell (48 bytes): next0, rule handle8 (i64), document16 (i64),
+  ;; state24 (FONT_FACE_*), generation28, reconcile epoch32, signature36/40
+  ;; (the base URL and the face descriptors' text).
+  (global $fontFaceRules (mut i32) (i32.const 0))
+  (global $fontFaceEpoch (mut i32) (i32.const 1))
+
+  (global $FONT_FACE_UNLOADED i32 (i32.const 0))
+  (global $FONT_FACE_PENDING i32 (i32.const 1))
+  (global $FONT_FACE_LOADED i32 (i32.const 2))
+  (global $FONT_FACE_FAILED i32 (i32.const 3))
+
+  ;; What the host does after font_face_update. RELEASE (a flag): release
+  ;; the face of the rule's previous load first. LOAD: resolve the src URL
+  ;; (font_face_settle with 0 when it does not resolve) and load the face.
+  ;; DECLARE: resolve the src URL and declare the face, which loads when a
+  ;; shaped text needs a scalar of its unicode-range (font_face_pending).
+  (global $FONT_FACE_ACTION_NONE i32 (i32.const 0))
+  (global $FONT_FACE_ACTION_LOAD i32 (i32.const 1))
+  (global $FONT_FACE_ACTION_DECLARE i32 (i32.const 2))
+  (global $FONT_FACE_ACTION_RELEASE i32 (i32.const 4))
+
+  ;; The descriptors that name a face and its signature, in signature order.
+  (data (i32.const 0x036efd80) "font-familysrcfont-weightfont-stretchfont-styleunicode-range")
+
+  ;; The declaration record of descriptor $name in rule $rule, or 0: the
+  ;; last one with the name, ASCII case-insensitively.
+  (func $fontFaceDescriptor (param $rule i32) (param $name i32) (param $length i32) (result i32)
+    (local $declaration i32) (local $found i32)
+    (local.set $declaration (i32.load offset=24 (local.get $rule)))
+    (block $done (loop $declarations
+      (br_if $done (i32.eqz (local.get $declaration)))
+      (if (call $htmlEqualInsensitive (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))
+            (local.get $name) (local.get $length))
+        (then (local.set $found (local.get $declaration))))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br $declarations)))
+    (local.get $found))
+
+  ;; Descriptor $index (0 font-family to 5 unicode-range) of $rule.
+  (func $fontFaceDescriptorAt (param $rule i32) (param $index i32) (result i32)
+    (call $fontFaceDescriptor (local.get $rule)
+      (i32.add (i32.const 0x036efd80) (i32.load8_u (i32.add (i32.const 0x036efdc0) (local.get $index))))
+      (i32.load8_u (i32.add (i32.const 0x036efdc6) (local.get $index)))))
+  (data (i32.const 0x036efdc0) "\00\0b\0e\19\25\2f" "\0b\03\0b\0c\0a\0d")
+
+  ;; Whether $rule names a face: its font-family normalizes to a name and
+  ;; its src holds a url().
+  (func $fontFaceNamesFace (param $rule i32) (result i32)
+    (local $declaration i32)
+    (local.set $declaration (call $fontFaceDescriptorAt (local.get $rule) (i32.const 0)))
+    (if (i32.eqz (local.get $declaration)) (then (return (i32.const 0))))
+    (drop (call $fontNormalize (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)) (i32.const 0)))
+    (if (i32.eqz (global.get $outputLength)) (then (return (i32.const 0))))
+    (local.set $declaration (call $fontFaceDescriptorAt (local.get $rule) (i32.const 1)))
+    (if (i32.eqz (local.get $declaration)) (then (return (i32.const 0))))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (i32.ne (call $cssUrlTokens (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)))
+      (i32.const 0)))
+
+  ;; Whether $rule has a unicode-range descriptor that parses: its face
+  ;; waits for a scalar of the range. Chrome ignores an invalid descriptor,
+  ;; and the face then loads at once.
+  (func $fontFaceWaitsForRange (param $rule i32) (result i32)
+    (local $declaration i32) (local $length i32)
+    (local.set $declaration (call $fontFaceDescriptorAt (local.get $rule) (i32.const 5)))
+    (if (i32.eqz (local.get $declaration)) (then (return (i32.const 0))))
+    (local.set $length (i32.load offset=16 (local.get $declaration)))
+    (i32.ge_s
+      (call $fontUnicodeRangeParse (i32.load offset=12 (local.get $declaration)) (local.get $length)
+        (call $allocateTransient (i32.mul (i32.add (local.get $length) (i32.const 1)) (global.get $UNICODE_RANGE_SIZE))))
+      (i32.const 0)))
+
+  ;; Emits the signature of $rule with base URL $base: each piece as a u32
+  ;; byte length (0xffffffff for an absent descriptor) and its bytes.
+  (func $fontFaceSignatureEmit (param $rule i32) (param $base i32) (param $baseLength i32)
+    (local $index i32) (local $declaration i32)
+    (call $cssUrlEmitNumber (local.get $baseLength))
+    (call $serializeEmit (local.get $base) (local.get $baseLength))
+    (block $done (loop $descriptors
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+      (local.set $declaration (call $fontFaceDescriptorAt (local.get $rule) (local.get $index)))
+      (if (local.get $declaration)
+        (then
+          (call $cssUrlEmitNumber (i32.load offset=16 (local.get $declaration)))
+          (call $serializeEmit (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration))))
+        (else (call $cssUrlEmitNumber (i32.const -1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $descriptors))))
+
+  ;; The cell of rule $handle, or 0.
+  (func $fontFaceCell (param $handle i64) (result i32)
+    (local $cell i32)
+    (local.set $cell (global.get $fontFaceRules))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle)) (then (return (local.get $cell))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (i32.const 0))
+
+  ;; Reconciles active @font-face rule $handle of document $document, whose
+  ;; sheet's base URL is $base. Returns FONT_FACE_ACTION_NONE (the rule
+  ;; names no face, or its descriptors and base URL are unchanged), or LOAD
+  ;; or DECLARE for a new generation, with RELEASE when an earlier load of
+  ;; the rule ends.
+  (func (export "font_face_update") (param $document i64) (param $handle i64)
+    (param $base i32) (param $baseLength i32) (result i32)
+    (local $rule i32) (local $cell i32) (local $signature i32) (local $length i32) (local $action i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (global.get $FONT_FACE_ACTION_NONE))))
+    (if (i32.eqz (call $validByteRange (local.get $base) (local.get $baseLength)))
+      (then (call $continuationError) (return (global.get $FONT_FACE_ACTION_NONE))))
+    (local.set $cell (call $fontFaceCell (local.get $handle)))
+    (if (local.get $cell) (then (i32.store offset=32 (local.get $cell) (global.get $fontFaceEpoch))))
+    (if (i32.eqz (call $fontFaceNamesFace (local.get $rule))) (then (return (global.get $FONT_FACE_ACTION_NONE))))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (call $fontFaceSignatureEmit (local.get $rule) (local.get $base) (local.get $baseLength))
+    (local.set $length (global.get $serializeCursor))
+    (local.set $signature (call $allocate (local.get $length)))
+    (global.set $serializeBuffer (local.get $signature))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (call $fontFaceSignatureEmit (local.get $rule) (local.get $base) (local.get $baseLength))
+    (if (local.get $cell)
+      (then
+        (if (call $stringsEqual (i32.load offset=36 (local.get $cell)) (i32.load offset=40 (local.get $cell))
+              (local.get $signature) (local.get $length))
+          (then
+            (call $free (local.get $signature))
+            (return (global.get $FONT_FACE_ACTION_NONE))))
+        (call $free (i32.load offset=36 (local.get $cell)))
+        (local.set $action (global.get $FONT_FACE_ACTION_RELEASE)))
+      (else
+        (local.set $cell (call $allocate (i32.const 48)))
+        (memory.fill (local.get $cell) (i32.const 0) (i32.const 48))
+        (i32.store (local.get $cell) (global.get $fontFaceRules))
+        (i64.store offset=8 (local.get $cell) (local.get $handle))
+        (i32.store offset=32 (local.get $cell) (global.get $fontFaceEpoch))
+        (global.set $fontFaceRules (local.get $cell))))
+    (i64.store offset=16 (local.get $cell) (local.get $document))
+    (i32.store offset=36 (local.get $cell) (local.get $signature))
+    (i32.store offset=40 (local.get $cell) (local.get $length))
+    (i32.store offset=28 (local.get $cell) (i32.add (i32.load offset=28 (local.get $cell)) (i32.const 1)))
+    (if (call $fontFaceWaitsForRange (local.get $rule))
+      (then
+        (i32.store offset=24 (local.get $cell) (global.get $FONT_FACE_UNLOADED))
+        (return (i32.or (local.get $action) (global.get $FONT_FACE_ACTION_DECLARE)))))
+    (i32.store offset=24 (local.get $cell) (global.get $FONT_FACE_PENDING))
+    (i32.or (local.get $action) (global.get $FONT_FACE_ACTION_LOAD)))
+
+  ;; The generation of rule $handle's load: each LOAD or DECLARE advances
+  ;; it.
+  (func (export "font_face_generation") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $fontFaceCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.load offset=28 (local.get $cell)))
+
+  ;; The cell of rule $handle when $generation is its generation, else 0.
+  (func $fontFaceCurrent (param $handle i64) (param $generation i32) (result i32)
+    (local $cell i32)
+    (local.set $cell (call $fontFaceCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=28 (local.get $cell)) (local.get $generation)) (then (return (i32.const 0))))
+    (local.get $cell))
+
+  ;; Whether generation $generation of rule $handle is its current load:
+  ;; a later load or the rule leaving the active sheets supersedes it.
+  (func (export "font_face_current") (param $handle i64) (param $generation i32) (result i32)
+    (call $beginOperation)
+    (i32.ne (call $fontFaceCurrent (local.get $handle) (local.get $generation)) (i32.const 0)))
+
+  ;; A declared face of generation $generation starts to load: 1 when it
+  ;; is current and becomes pending, else 0.
+  (func (export "font_face_pending") (param $handle i64) (param $generation i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $fontFaceCurrent (local.get $handle) (local.get $generation)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.store offset=24 (local.get $cell) (global.get $FONT_FACE_PENDING))
+    (i32.const 1))
+
+  ;; The load of generation $generation of rule $handle ends: loaded
+  ;; ($loaded 1) or failed. Returns 1 when it is the current load and its
+  ;; state changes, else 0 (the host ignores the result).
+  (func (export "font_face_settle") (param $handle i64) (param $generation i32) (param $loaded i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $fontFaceCurrent (local.get $handle) (local.get $generation)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load offset=24 (local.get $cell)) (global.get $FONT_FACE_LOADED)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load offset=24 (local.get $cell)) (global.get $FONT_FACE_FAILED)) (then (return (i32.const 0))))
+    (i32.store offset=24 (local.get $cell)
+      (select (global.get $FONT_FACE_LOADED) (global.get $FONT_FACE_FAILED) (local.get $loaded)))
+    (i32.const 1))
+
+  ;; The state of rule $handle's face (FONT_FACE_*); FONT_FACE_UNLOADED
+  ;; without a load.
+  (func (export "font_face_state") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $fontFaceCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $FONT_FACE_UNLOADED))))
+    (i32.load offset=24 (local.get $cell)))
+
+  ;; The number of faces of document $document in state $state: the
+  ;; pending ones make document.fonts loading; a failed one keeps the
+  ;; declared font families unanswered.
+  (func (export "font_faces_in_state") (param $document i64) (param $state i32) (result i32)
+    (local $cell i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $cell (global.get $fontFaceRules))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i32.and (i64.eq (i64.load offset=16 (local.get $cell)) (local.get $document))
+            (i32.eq (i32.load offset=24 (local.get $cell)) (local.get $state)))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (local.get $count))
+
+  ;; The rules of document $document that no font_face_update reached since
+  ;; the last prune ($all 0), or all its rules ($all 1, the document
+  ;; releases its fonts): their cells are dropped. A list of u64 rule
+  ;; handles as standard output; its length the result. The host releases
+  ;; each one's face.
+  (func (export "font_face_prune") (param $document i64) (param $all i32) (result i32)
+    (local $cell i32) (local $previous i32) (local $next i32) (local $count i32) (local $out i32)
+    (call $beginOperation)
+    (local.set $cell (global.get $fontFaceRules))
+    (block $counted (loop $cells
+      (br_if $counted (i32.eqz (local.get $cell)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (local.set $out (call $allocateTransient (i32.add (i32.shl (local.get $count) (i32.const 3)) (i32.const 8))))
+    (local.set $count (i32.const 0))
+    (local.set $cell (global.get $fontFaceRules))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $next (i32.load (local.get $cell)))
+      (if (i32.and (i64.eq (i64.load offset=16 (local.get $cell)) (local.get $document))
+            (i32.or (local.get $all) (i32.ne (i32.load offset=32 (local.get $cell)) (global.get $fontFaceEpoch))))
+        (then
+          (i64.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 3))) (i64.load offset=8 (local.get $cell)))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $fontFaceRules (local.get $next))))
+          (call $free (i32.load offset=36 (local.get $cell)))
+          (call $free (local.get $cell)))
+        (else (local.set $previous (local.get $cell))))
+      (local.set $cell (local.get $next))
+      (br $cells)))
+    (global.set $fontFaceEpoch (i32.add (global.get $fontFaceEpoch) (i32.const 1)))
+    (call $setStringOutput (local.get $out) (i32.shl (local.get $count) (i32.const 3)))
+    (local.get $count))

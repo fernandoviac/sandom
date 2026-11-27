@@ -1,0 +1,169 @@
+  ;; The projected input rules (binding: src/dom/projected-surface.js): the
+  ;; flat projection onto a host rectangle, the text controls that take a
+  ;; composition, the routing of a forwarded key and of a beforeinput event.
+  ;; The binding keeps the host events, the input sink and the targets.
+  (data (i32.const 0x036c9e00) "projectOntoRectangle: width and height must be positive; got \00")
+  (data (i32.const 0x036c9e40) " x \00")
+  (data (i32.const 0x036c9e48) "bindProjectedInput: the Sandom document has no action for beforeinput \22\00")
+  (data (i32.const 0x036c9e98) "\22\00")
+  ;; Keys of a composition or a virtual keyboard.
+  (data (i32.const 0x036c9ea0) "Process\00Unidentified\00Dead\00")
+  ;; Clipboard chords.
+  (data (i32.const 0x036c9ec0) "c\00x\00v\00")
+  ;; Command chords the document performs itself.
+  (data (i32.const 0x036c9ec8) "a\00z\00y\00ArrowLeft\00ArrowRight\00ArrowUp\00ArrowDown\00Home\00End\00Backspace\00Delete\00Enter\00Tab\00")
+  ;; beforeinput types: text insertions, key equivalents (Backspace,
+  ;; Delete, Enter, Enter), then the clipboard ones that already ran.
+  (data (i32.const 0x036c9f20) "insertText\00insertReplacementText\00deleteContentBackward\00deleteContentForward\00insertLineBreak\00insertParagraph\00insertFromPaste\00deleteByCut\00")
+  ;; Text input types (the empty type first).
+  (data (i32.const 0x036c9fc0) "\00text\00search\00url\00tel\00email\00password\00number\00")
+  (data (i32.const 0x036c9ff0) "textarea\00input\00")
+
+  ;; The index of host value $value's text among $count NUL-terminated
+  ;; keywords at $table, or -1; $fold compares ASCII letters without case.
+  (func $inputKeyword (param $value i32) (param $table i32) (param $count i32) (param $fold i32) (result i32)
+    (local $index i32) (local $text i32) (local $length i32) (local $offset i32) (local $byte i32) (local $other i32) (local $match i32)
+    (if (i32.ne (call $hostValueTag (local.get $value)) (i32.const 3)) (then (return (i32.const -1))))
+    (local.set $text (call $hostValueText (local.get $value)))
+    (local.set $length (call $hostValueTextLength (local.get $value)))
+    (block $none (loop $keywords
+      (br_if $none (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $offset (i32.const 0))
+      (local.set $match (i32.const 1))
+      (block $compared (loop $bytes
+        (local.set $byte (i32.load8_u (i32.add (local.get $table) (local.get $offset))))
+        (if (i32.ge_u (local.get $offset) (local.get $length))
+          (then
+            (local.set $match (i32.eqz (local.get $byte)))
+            (br $compared)))
+        (local.set $other (i32.load8_u (i32.add (local.get $text) (local.get $offset))))
+        (if (i32.and (local.get $fold) (i32.and (i32.ge_u (local.get $other) (i32.const 0x41)) (i32.le_u (local.get $other) (i32.const 0x5a))))
+          (then (local.set $other (i32.or (local.get $other) (i32.const 0x20)))))
+        (if (i32.or (i32.eqz (local.get $byte)) (i32.ne (local.get $byte) (local.get $other)))
+          (then
+            (local.set $match (i32.const 0))
+            (br $compared)))
+        (local.set $offset (i32.add (local.get $offset) (i32.const 1)))
+        (br $bytes)))
+      (if (local.get $match) (then (return (local.get $index))))
+      (block $skipped (loop $skip
+        (local.set $byte (i32.load8_u (local.get $table)))
+        (local.set $table (i32.add (local.get $table) (i32.const 1)))
+        (br_if $skipped (i32.eqz (local.get $byte)))
+        (br $skip)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $keywords)))
+    (i32.const -1))
+
+  (func $inputText (param $index i32)
+    (call $textAppend (call $hostValueText (call $hostValueAt (local.get $index)))
+      (call $hostValueTextLength (call $hostValueAt (local.get $index)))))
+
+  ;; Checks a flat projection's document size (host value list: width and
+  ;; height as numbers, then as texts): a TypeError unless both are above 0.
+  (func (export "input_projection_check") (param $values i32) (param $valuesLength i32) (result i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (if (i32.and (f64.gt (call $hostValueNumber (call $hostValueAt (i32.const 0))) (f64.const 0))
+          (f64.gt (call $hostValueNumber (call $hostValueAt (i32.const 1))) (f64.const 0)))
+      (then (return (i32.const 1))))
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036c9e00))
+    (call $inputText (i32.const 2))
+    (call $textAppendPiece (i32.const 0x036c9e40))
+    (call $inputText (i32.const 3))
+    (call $textFail (i32.const 2))
+    (i32.const 0))
+
+  ;; The flat projection between a host's client box ($left, $top, $boxWidth,
+  ;; $boxHeight) and a $width x $height document. $direction 0 projects a
+  ;; client point to a document point, 1 the inverse. Returns 0 for a miss
+  ;; (an empty box, or a document point outside the document), else 1;
+  ;; input_projected reads the point.
+  (global $inputProjectedX (mut f64) (f64.const 0))
+  (global $inputProjectedY (mut f64) (f64.const 0))
+  (func (export "input_project") (param $direction i32) (param $left f64) (param $top f64) (param $boxWidth f64) (param $boxHeight f64)
+      (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (i32.or (f64.eq (local.get $boxWidth) (f64.const 0)) (f64.eq (local.get $boxHeight) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (if (local.get $direction)
+      (then
+        (if (call $inputOutside (local.get $x) (local.get $y) (local.get $width) (local.get $height)) (then (return (i32.const 0))))
+        (global.set $inputProjectedX (f64.add (local.get $left) (f64.div (f64.mul (local.get $x) (local.get $boxWidth)) (local.get $width))))
+        (global.set $inputProjectedY (f64.add (local.get $top) (f64.div (f64.mul (local.get $y) (local.get $boxHeight)) (local.get $height))))
+        (return (i32.const 1))))
+    (global.set $inputProjectedX (f64.div (f64.mul (f64.sub (local.get $x) (local.get $left)) (local.get $width)) (local.get $boxWidth)))
+    (global.set $inputProjectedY (f64.div (f64.mul (f64.sub (local.get $y) (local.get $top)) (local.get $height)) (local.get $boxHeight)))
+    (i32.eqz (call $inputOutside (global.get $inputProjectedX) (global.get $inputProjectedY) (local.get $width) (local.get $height))))
+  (func $inputOutside (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (i32.or (i32.or (f64.lt (local.get $x) (f64.const 0)) (f64.lt (local.get $y) (f64.const 0)))
+      (i32.or (f64.gt (local.get $x) (local.get $width)) (f64.gt (local.get $y) (local.get $height)))))
+  (func (export "input_projected") (param $axis i32) (result f64)
+    (select (global.get $inputProjectedY) (global.get $inputProjectedX) (local.get $axis)))
+
+  ;; Whether an element takes a text composition (host value list: present,
+  ;; disabled, read only, local name, type text): an enabled, writable
+  ;; textarea, or an input of a text type (compared without ASCII case).
+  (func (export "input_text_control") (param $values i32) (param $valuesLength i32) (result i32)
+    (local $name i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (if (i32.or (f64.eq (call $hostValueNumber (call $hostValueAt (i32.const 0))) (f64.const 0))
+          (i32.or (f64.ne (call $hostValueNumber (call $hostValueAt (i32.const 1))) (f64.const 0))
+            (f64.ne (call $hostValueNumber (call $hostValueAt (i32.const 2))) (f64.const 0))))
+      (then (return (i32.const 0))))
+    (local.set $name (call $inputKeyword (call $hostValueAt (i32.const 3)) (i32.const 0x036c9ff0) (i32.const 2) (i32.const 0)))
+    (if (i32.eqz (local.get $name)) (then (return (i32.const 1))))
+    (i32.and (i32.eq (local.get $name) (i32.const 1))
+      (i32.ge_s (call $inputKeyword (call $hostValueAt (i32.const 4)) (i32.const 0x036c9fc0) (i32.const 8) (i32.const 1)) (i32.const 0))))
+
+  ;; The route of a forwarded key (host value list: the key, then whether a
+  ;; composition runs, meta, ctrl and alt). Returns 0 to drop it (a
+  ;; composition or virtual keyboard key), 1 to deliver it and keep the
+  ;; browser default (a clipboard chord), 2 to deliver it and prevent the
+  ;; default (no command modifier, or a command the document performs), 3
+  ;; to deliver it and keep the default. The command modifier is meta, or
+  ;; ctrl without alt (AltGr arrives as ctrl+alt and types characters).
+  (func (export "input_key_route") (param $values i32) (param $valuesLength i32) (result i32)
+    (local $key i32) (local $command i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (local.set $key (call $hostValueAt (i32.const 0)))
+    (if (i32.or (f64.ne (call $hostValueNumber (call $hostValueAt (i32.const 1))) (f64.const 0))
+          (i32.ge_s (call $inputKeyword (local.get $key) (i32.const 0x036c9ea0) (i32.const 3) (i32.const 0)) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (local.set $command
+      (i32.or (f64.ne (call $hostValueNumber (call $hostValueAt (i32.const 2))) (f64.const 0))
+        (i32.and (f64.ne (call $hostValueNumber (call $hostValueAt (i32.const 3))) (f64.const 0))
+          (f64.eq (call $hostValueNumber (call $hostValueAt (i32.const 4))) (f64.const 0)))))
+    (if (i32.and (local.get $command)
+          (i32.ge_s (call $inputKeyword (local.get $key) (i32.const 0x036c9ec0) (i32.const 3) (i32.const 1)) (i32.const 0)))
+      (then (return (i32.const 1))))
+    (if (i32.or (i32.eqz (local.get $command))
+          (i32.or (i32.ge_s (call $inputKeyword (local.get $key) (i32.const 0x036c9ec8) (i32.const 13) (i32.const 0)) (i32.const 0))
+            (i32.ge_s (call $inputKeyword (local.get $key) (i32.const 0x036c9ec8) (i32.const 13) (i32.const 1)) (i32.const 0))))
+      (then (return (i32.const 2))))
+    (i32.const 3))
+
+  ;; The action of a beforeinput event that no forwarded keydown preceded
+  ;; (host value list: its input type): 1 insert its text, 2 Backspace,
+  ;; 3 Delete, 4 Enter (a key pressed and released), 0 nothing (paste and
+  ;; cut arrive as clipboard events). An Error names any other type.
+  (func (export "input_before_input") (param $values i32) (param $valuesLength i32) (result i32)
+    (local $type i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (local.set $type (call $inputKeyword (call $hostValueAt (i32.const 0)) (i32.const 0x036c9f20) (i32.const 8) (i32.const 0)))
+    (if (i32.lt_s (local.get $type) (i32.const 0))
+      (then
+        (call $textBegin)
+        (call $textAppendPiece (i32.const 0x036c9e48))
+        (call $inputText (i32.const 1))
+        (call $textAppendPiece (i32.const 0x036c9e98))
+        (call $textFail (i32.const 18))
+        (return (i32.const -1))))
+    (if (i32.lt_u (local.get $type) (i32.const 2)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $type) (i32.const 2)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $type) (i32.const 3)) (then (return (i32.const 3))))
+    (if (i32.lt_u (local.get $type) (i32.const 6)) (then (return (i32.const 4))))
+    (i32.const 0))

@@ -30,6 +30,7 @@ import {
   isAnimationDependency,
 } from "./dom-wasm/animation.js";
 import { boxSnapshotFor } from "./dom-wasm/geometry-wire.js";
+import { sharedDomCore } from "./dom-wasm/core.js";
 import {
   ANIMATION_EVENT_ENTRY_SIZE,
   ANIMATION_EVENT_QUEUE_BASE,
@@ -45,7 +46,6 @@ import {
   SHADOW_OFFSET_SPREAD,
 } from "./wasm/layout.js";
 import { layoutConstant } from "./wasm/layout-table.js";
-import { isPseudoElementTarget } from "./dom/pseudo-element-target.js";
 
 // The animation codes of the engine and the DOM core, by the names of
 // their WAT globals.
@@ -120,34 +120,23 @@ export function createAnimationController(engine, options = {}) {
   // read from the engine when it is used.
   const trackAddress = (trackIndex) => engine.exports.animation_table_base() + trackIndex * ANIMATION_RECORD_SIZE;
   let sampleTime = null;
+  // The computed samples binding: { core, owner, publication }, the
+  // publication whose rows fill the engine's layout buffer. The core reads
+  // the engine's rows in place, so the engine is the core's.
   let computedSamples = null;
   function bindComputedSamples(binding) {
+    if (binding !== null && binding.core.memory !== engine.memory) {
+      throw new Error("Computed samples need the engine of the document's core: bind the samples of a document only " +
+        "to a renderer created over that document's core");
+    }
     computedSamples = binding;
   }
-  // The element handle and pseudo-element kind (0 the element, 1 ::before,
-  // 2 ::after) of animation target `target` (an element, or a
-  // pseudo-element-target.js identity) whose samples `core` keeps; null
-  // for another core's or no target.
-  function sampledTarget(target, core) {
-    if (!target) return null;
-    const pseudo = isPseudoElementTarget(target);
-    const element = pseudo ? target.element : target;
-    if (element._domCore !== core) return null;
-    return { handle: element._coreHandle, pseudo: pseudo ? target.kind : 0 };
-  }
+  // The computed samples of every track at the last tick, in one core call
+  // (computed_samples_capture_tracks).
   function captureComputedSamples() {
     if (!computedSamples || sampleTime === null) return;
-    const { core, owner, targets } = computedSamples;
-    for (const slot of animationTrackSlots(trackTable)) {
-      const identity = animationTrackIdentity(trackTable, slot);
-      const address = trackAddress(slot);
-      const index = view.getUint16(address + RECORD.NODE, true);
-      const target = sampledTarget(targets[index], core);
-      if (target === null) continue;
-      const property = propertyWithId(view.getUint16(address + RECORD.PROPERTY, true));
-      core.captureComputedSample(engine, owner, identity,
-        target.handle, target.pseudo, index, address, property, sampleTime);
-    }
+    const { core, owner, publication } = computedSamples;
+    core.status("computed_samples_capture_tracks", owner, trackTable, publication, sampleTime);
   }
   // `generatedRows`: the rows of the scene's ::before and ::after boxes,
   // or undefined for a scene that does not list them.
@@ -184,8 +173,12 @@ export function createAnimationController(engine, options = {}) {
     }
   });
   // The tracks this controller holds, their identities and the batches of
-  // their events being delivered (animation-track-table.watpart).
-  const trackTable = createAnimationTrackTable();
+  // their events being delivered (animation-track-table.watpart). A
+  // controller of a render surface uses the frame surface's core, table and
+  // owner (`options.frameAnimations`), under which the surface declares
+  // its CSS transitions (frame-transitions.watpart).
+  const trackCore = options.frameAnimations?.core ?? sharedDomCore;
+  const trackTable = options.frameAnimations?.tracks ?? createAnimationTrackTable(trackCore);
   // This controller's effect stack on a node's property, or null
   // (animation_owner_stack).
   function stackOf(nodeIndex, propertyId) {
@@ -217,7 +210,7 @@ export function createAnimationController(engine, options = {}) {
   let suppressEvents = false;
   // This controller's identity in the engine: its tracks and stacks carry
   // it, and the engine orders them by it.
-  const owner = engine.exports.animation_owner_create();
+  const owner = options.frameAnimations?.owner ?? engine.exports.animation_owner_create();
 
   // Every operation that publishes a track or ticks the table acquires the
   // table first, in the same synchronous turn: the engine publishes one
@@ -303,15 +296,15 @@ export function createAnimationController(engine, options = {}) {
   function cancelAll() {
     if (computedSamples) computedSamples.core.status("computed_samples_clear", computedSamples.owner);
     let writeCount = 0;
-    const slots = animationTrackSlots(trackTable);
-    const identities = slots.map((slot) => animationTrackIdentity(trackTable, slot));
+    const slots = animationTrackSlots(trackCore, trackTable);
+    const identities = slots.map((slot) => animationTrackIdentity(trackCore, trackTable, slot));
     slots.forEach((trackIndex, index) => {
-      if (animationTrackIdentity(trackTable, trackIndex) !== identities[index]) return;
+      if (animationTrackIdentity(trackCore, trackTable, trackIndex) !== identities[index]) return;
       acquire();
       writeCount += cancelTrack(trackIndex);
     });
     // A controller without tracks releases the table.
-    if (animationTrackCount(trackTable) === 0) engine.exports.animation_owner_release(owner);
+    if (animationTrackCount(trackCore, trackTable) === 0) engine.exports.animation_owner_release(owner);
     return writeCount;
   }
   // The node's value beneath every effect, as the engine reads it from the
@@ -334,6 +327,13 @@ export function createAnimationController(engine, options = {}) {
   // (animation_tracks_settle). `sampled`: the ended tracks were sampled by
   // a tick, whose computed samples stay readable.
   function settle(sampled) {
+    // A render surface's frame surface settles its owner's events: its
+    // transitions take theirs, and the host delivers the others
+    // (frame_animation_settle).
+    if (options.settleEvents) {
+      options.settleEvents(sampled, !suppressEvents, ownsLayoutRows());
+      return;
+    }
     const eventCount = view.getUint32(ANIMATION_RESULT_BASE + RESULT.EVENTS, true);
     const queued = [];
     for (let index = 0; index < eventCount; index++) {
@@ -348,7 +348,7 @@ export function createAnimationController(engine, options = {}) {
     for (let index = 0; index < endedCount; index++) ended.push(engine.exports.animation_ended_track(index));
     engine.exports.animation_ended_clear();
     const deliver = !suppressEvents;
-    const settled = settleAnimationTracks(trackTable, queued, ended, deliver);
+    const settled = settleAnimationTracks(trackCore, trackTable, queued, ended, deliver);
     if (!sampled) for (const identity of settled.ended) forgetComputedSample(identity);
     if (!deliver) return;
     try {
@@ -357,10 +357,10 @@ export function createAnimationController(engine, options = {}) {
         trackIndex: slot, type: animationEventName(type), ...settled.events[index],
       }));
       events.forEach((event, index) => {
-        if (animationTrackBatchLive(trackTable, index)) options.onEvent?.(event);
+        if (animationTrackBatchLive(trackCore, trackTable, index)) options.onEvent?.(event);
       });
     } finally {
-      endAnimationTrackBatch(trackTable);
+      endAnimationTrackBatch(trackCore, trackTable);
     }
   }
 
@@ -379,7 +379,8 @@ export function createAnimationController(engine, options = {}) {
     let cursor = 0;
     for (;;) {
       const candidates = stackTracks(nodeIndex, propertyId);
-      const trackIndex = nextAnimationReplacement(engine, trackTable, ANIMATION_RECORD_SIZE, candidates, nodeIndex, propertyId, cursor);
+      const trackIndex = nextAnimationReplacement(engine, trackCore, trackTable, ANIMATION_RECORD_SIZE, candidates,
+        nodeIndex, propertyId, cursor);
       if (trackIndex < 0) return;
       cursor = trackIndex + 1;
       cancelTrack(trackIndex);
@@ -495,7 +496,8 @@ export function createAnimationController(engine, options = {}) {
       }
       engine.exports.animation_transition_commit(trackIndex, writeBase(change.base));
     }
-    bindAnimationTrack(trackTable, trackIndex, declarationOptions.animationId, declarationOptions.trackGeneration);
+    bindAnimationTrack(trackCore, trackTable, trackIndex, declarationOptions.animationId,
+      declarationOptions.trackGeneration);
     return trackIndex;
   }
 
@@ -772,185 +774,16 @@ export function createAnimationController(engine, options = {}) {
       // or the value the engine took at the change's time.
       start: change.start ?? timing.startValue,
       // The identity the track's events carry.
-      animationId: animationTrackAnimationId(trackTable, trackIndex),
+      animationId: animationTrackAnimationId(trackCore, trackTable, trackIndex),
     });
   }
 
-
-  // The transitions a style change starts on one node
-  // (animation_transition_plan, engine-animation-transitions.watpart):
-  // the before-change and after-change records, the last layout's box, the
-  // CSS transform list both serializations carry, and the node's
-  // transition definitions. A name the core does not animate starts no
-  // transition, as in a browser, and is listed in `unanimated`. So is a
-  // property whose effect computed resolution applies (font-size) on a
-  // ::before or ::after (`change.pseudoElement`): that resolution applies
-  // effects to elements only. The transitions are declared in
-  // property-name order, their composite order, so their tracks and
-  // events follow it (animation_transition_name_order).
-  function planTransitions(change) {
-    const listed = [];
-    const unanimated = [];
-    for (const definition of change.definitions) {
-      const propertyNames = animationTransitionProperties(definition.propertyName);
-      if (propertyNames.length === 0) unanimated.push(definition.propertyName);
-      for (const propertyName of propertyNames) {
-        const property = propertyNamed(propertyName);
-        if (!property) {
-          throw new TypeError(`The core expands transition-property ${definition.propertyName} to ${propertyName}, which it does not know`);
-        }
-        if (change.pseudoElement && isAnimationDependency(property.id)) {
-          unanimated.push(propertyName);
-          continue;
-        }
-        listed.push({ property, propertyName, definition });
-      }
-    }
-    const definitions = animationTransitionNameOrder(listed.map((entry) => entry.propertyName))
-      .map((index) => listed[index]);
-    const carriesTransform = change.previousTransform !== undefined && change.nextTransform !== undefined;
-    const previousComponents = carriesTransform ? change.previousTransform.components : [];
-    const nextComponents = carriesTransform ? change.nextTransform.components : [];
-    for (const entry of definitions) {
-      entry.duration = animationNumber(entry.definition.duration, `The ${entry.propertyName} transition duration`);
-      entry.delay = animationNumber(entry.definition.delay, `The ${entry.propertyName} transition delay`);
-    }
-    const linear = normalizeEasing("linear");
-    const byteLength = PLAN.INPUT_SIZE + change.previousRecord.byteLength + change.nextRecord.byteLength +
-      (previousComponents.length + nextComponents.length) * COMPONENT.SIZE + definitions.length * PLAN_DEFINITION.SIZE;
-    const { pointer, input } = engineInput(byteLength);
-    const bytes = new Uint8Array(engine.memory.buffer, pointer, byteLength);
-    bytes.fill(0, 0, PLAN.INPUT_SIZE);
-    let cursor = PLAN.INPUT_SIZE;
-    const place = (source) => {
-      bytes.set(source, cursor);
-      const at = pointer + cursor;
-      cursor += source.byteLength;
-      return at;
-    };
-    input.setUint32(PLAN.PREVIOUS, place(change.previousRecord), true);
-    input.setUint32(PLAN.PREVIOUS_LENGTH, change.previousRecord.byteLength, true);
-    input.setUint32(PLAN.NEXT, place(change.nextRecord), true);
-    input.setUint32(PLAN.NEXT_LENGTH, change.nextRecord.byteLength, true);
-    input.setFloat32(PLAN.BOX_WIDTH, change.box?.w ?? 0, true);
-    input.setFloat32(PLAN.BOX_HEIGHT, change.box?.h ?? 0, true);
-    input.setUint32(PLAN.CARRIES_TRANSFORM, carriesTransform ? 1 : 0, true);
-    const placeComponents = (components) => {
-      const at = pointer + cursor;
-      for (const component of components) {
-        writeComponent(input, cursor, component);
-        cursor += COMPONENT.SIZE;
-      }
-      return at;
-    };
-    input.setUint32(PLAN.PREVIOUS_COMPONENT_COUNT, previousComponents.length, true);
-    input.setUint32(PLAN.PREVIOUS_COMPONENTS, placeComponents(previousComponents), true);
-    input.setUint32(PLAN.NEXT_COMPONENT_COUNT, nextComponents.length, true);
-    input.setUint32(PLAN.NEXT_COMPONENTS, placeComponents(nextComponents), true);
-    input.setUint32(PLAN.DEFINITION_COUNT, definitions.length, true);
-    input.setUint32(PLAN.DEFINITIONS, pointer + cursor, true);
-    for (const { property, duration, delay } of definitions) {
-      input.setUint32(cursor + PLAN_DEFINITION.PROPERTY, property.id, true);
-      input.setFloat64(cursor + PLAN_DEFINITION.DURATION, duration, true);
-      input.setFloat64(cursor + PLAN_DEFINITION.DELAY, delay, true);
-      cursor += PLAN_DEFINITION.SIZE;
-    }
-    const count = engine.exports.animation_transition_plan(pointer);
-    if (count === -1) {
-      throw new RangeError(`A style change starts more than 64 transitions on one element (${definitions.length} definitions)`);
-    }
-    const output = engine.exports.animation_transition_plan_output();
-    const plan = new DataView(engine.memory.buffer);
-    const frameAt = (at) => {
-      const values = Array.from({ length: 6 }, (_, index) => plan.getFloat64(at + PLAN_FRAME.VALUES + index * F64, true));
-      const componentCount = plan.getUint32(at + PLAN_FRAME.COMPONENT_COUNT, true);
-      const componentAt = plan.getUint32(at + PLAN_FRAME.COMPONENTS, true);
-      const components = Array.from({ length: componentCount }, (_, index) => ({
-        kind: plan.getUint32(componentAt + index * COMPONENT.SIZE + COMPONENT.KIND, true),
-        parameters: Array.from({ length: 6 }, (_, parameter) =>
-          plan.getFloat32(componentAt + index * COMPONENT.SIZE + COMPONENT.PARAMETERS + parameter * F32, true)),
-      }));
-      return { values, components };
-    };
-    // Every plan entry is read before the values are composed: the core
-    // calls may grow the engine's memory and detach `plan`.
-    const entries = [];
-    for (let index = 0; index < count; index++) {
-      const entry = output + index * PLAN_ENTRY.SIZE;
-      const planned = definitions[plan.getUint32(entry + PLAN_ENTRY.DEFINITION, true)];
-      entries.push({
-        ...planned,
-        start: frameAt(entry + PLAN_ENTRY.START),
-        end: frameAt(entry + PLAN_ENTRY.END),
-        tag: plan.getUint32(entry + PLAN_ENTRY.TAG, true),
-        baseValues: Array.from({ length: 6 }, (_, value) => plan.getFloat32(entry + PLAN_ENTRY.BASE + value * F32, true)),
-        reversalTarget: Array.from({ length: plan.getUint32(entry + PLAN_ENTRY.TARGET_COUNT, true) }, (_, value) =>
-          plan.getFloat64(entry + PLAN_ENTRY.TARGET + value * F64, true)),
-      });
-    }
-    const transitions = entries.map(({ property, propertyName, definition, start, end, tag, baseValues, reversalTarget }) => {
-      // A transform frame's functions take their names after the before- or
-      // after-change transform list.
-      const startValue = composeAnimationValue(property, { tag, ...start }, change.previousTransform ?? null);
-      const endValue = composeAnimationValue(property, { tag, ...end }, change.nextTransform ?? null);
-      return {
-        propertyName,
-        definition,
-        frames: [
-          { offset: 0, easing: linear, value: startValue },
-          { offset: 1, easing: linear, value: endValue },
-        ],
-        startValue,
-        endValue,
-        base: { tag, values: baseValues },
-        reversalTarget,
-      };
-    });
-    return { transitions, unanimated };
-  }
-
-  // Declares a transition planned by planTransitions. The change's time
-  // (`changeTime`, the track's start time when absent) is when the running
-  // effects the transition interrupts are sampled; `animationId` and
-  // `trackGeneration` give the track the identity of the object that holds
-  // it.
-  function startPlannedTransition(nodeIndex, planned, timing, { changeTime, animationId, trackGeneration } = {}) {
-    const change = {
-      time: finite(changeTime ?? timing.startTime ?? 0, "transition change time"),
-      callerValues: planned.frames[0].value.values,
-      reversalTarget: planned.reversalTarget,
-      base: planned.base,
-      start: null,
-    };
-    const trackIndex = declareTrack(nodeIndex, planned.propertyName, null, timing, true, {
-      change,
-      normalizedFrames: planned.frames,
-      animationId,
-      trackGeneration,
-    });
-    return Object.freeze({
-      ...animationHandle([trackIndex]),
-      duration: view.getFloat64(trackAddress(trackIndex) + ANIMATION_RECORD_DURATION, true),
-      start: change.start ?? planned.startValue,
-      animationId: animationTrackAnimationId(trackTable, trackIndex),
-    });
-  }
-
-  // A transition track declared again over its own endpoints (a
-  // CSSTransition whose time, rate or direction changed): the keyframes
-  // and the transition's events, with no reversing shortening and no new
-  // base, which the first declaration already wrote.
-  function declareTransitionTrack(nodeIndex, propertyName, keyframes, timing, declarationOptions = {}) {
-    return animationHandle([
-      declareTrack(nodeIndex, propertyName, keyframes, timing, true, declarationOptions),
-    ]);
-  }
 
   function animationHandle(trackIndices) {
-    const identities = new Map(trackIndices.map((slot) => [slot, animationTrackIdentity(trackTable, slot)]));
+    const identities = new Map(trackIndices.map((slot) => [slot, animationTrackIdentity(trackCore, trackTable, slot)]));
     // Whether this controller still holds the track this handle declared,
     // and not a later track in its reused slot.
-    const holds = (trackIndex) => animationTrackIdentity(trackTable, trackIndex) === identities.get(trackIndex);
+    const holds = (trackIndex) => animationTrackIdentity(trackCore, trackTable, trackIndex) === identities.get(trackIndex);
     return Object.freeze({
       trackIndices: [...trackIndices],
       cancel() {
@@ -1013,21 +846,8 @@ export function createAnimationController(engine, options = {}) {
       // between frames changes the computed style at once, as a frame
       // would. The table, the rows and the events stay as they are.
       captureSamples(time) {
-        if (!computedSamples) return;
-        const { core, owner, targets } = computedSamples;
-        const resolvedTime = finite(time, "animation sample time");
         for (const trackIndex of trackIndices) {
-          if (!holds(trackIndex)) continue;
-          const address = trackAddress(trackIndex);
-          const index = view.getUint16(address + RECORD.NODE, true);
-          const target = sampledTarget(targets[index], core);
-          if (target === null) continue;
-          const property = propertyWithId(view.getUint16(address + RECORD.PROPERTY, true));
-          acquire();
-          const row = engine.exports.animation_track_stack_row(trackIndex, resolvedTime, ownsRows() ? 1 : 0);
-          if (row === 0) continue;
-          core.captureComputedSample(engine, owner, identities.get(trackIndex),
-            target.handle, target.pseudo, index, trackAddress(trackIndex), property, resolvedTime, row);
+          if (holds(trackIndex)) captureTrackSamples(trackIndex, time);
         }
       },
     });
@@ -1039,7 +859,7 @@ export function createAnimationController(engine, options = {}) {
     }
     // Check every new index before any state changes. The next frame's
     // row write reserves the node tables for the remapped scene.
-    for (const trackIndex of animationTrackSlots(trackTable)) {
+    for (const trackIndex of animationTrackSlots(trackCore, trackTable)) {
       const nextNodeIndex = indexMap.get(view.getUint16(trackAddress(trackIndex) + RECORD.NODE, true));
       if (nextNodeIndex !== undefined) requireRecordNodeIndex(nextNodeIndex);
     }
@@ -1077,47 +897,28 @@ export function createAnimationController(engine, options = {}) {
   // are prepared even when there is nothing to sample.
   function resample(time = sampleTime) {
     prepareLayout();
-    if (time !== null && animationTrackCount(trackTable) !== 0) return tick(time);
+    if (time !== null && animationTrackCount(trackCore, trackTable) !== 0) return tick(time);
     return null;
   }
-
-  // Whether this controller runs an effect on the node's property: a
-  // transition declared there interrupts it.
-  function hasEffect(nodeIndex, propertyName) {
-    const property = propertyNamed(propertyName);
-    if (!property) {
-      throw new TypeError(`Property is not registered for animation: ${propertyName}`);
-    }
-    return stackOf(nodeIndex, property.id) !== null;
-  }
-
-  // Brings the running transitions to the time of a style change before it
-  // declares new ones (css-transitions-1 §3: the change sees them updated
-  // to its own time, not to the last frame). A transition whose end that
-  // time reaches has completed: it reports transitionend and leaves its
-  // effect stack, so the change starts a new transition from its end value
-  // instead of cancelling and reversing it. While this controller's rows
-  // fill the buffer, the tick also leaves each running track's value at
-  // that time in its node's row, where an interrupting transition reads
-  // its start and a reversal its progress. Another scene's rows take no
-  // sample; the value after this controller's last layout stands in for a
-  // running one, and a completed one is finished without touching them.
-  function advance(time) {
+  // The computed sample of track `trackIndex` at `time`, with the effects
+  // of its stack composed (computed_samples_capture_track): a control call
+  // that declared, paused, resumed or seeked the track between frames
+  // changes the computed style at once, as a frame would. The table, the
+  // rows and the events stay as they are.
+  function captureTrackSamples(trackIndex, time) {
+    if (!computedSamples) return;
+    const { core, owner, publication } = computedSamples;
+    const resolvedTime = finite(time, "animation sample time");
     acquire();
-    if (ownsRows()) return tick(time);
-    finite(time, "advance time");
-    // The engine ends the running transitions that time reaches, without
-    // sampling them; paused and filled tracks do not end.
-    engine.exports.animation_advance(time);
-    settle(false);
-    return null;
+    core.status("computed_samples_capture_track", owner, trackTable, trackIndex, publication, resolvedTime,
+      ownsRows() ? 1 : 0);
   }
 
   // The value that the effect stack of a track gives its property at
   // `time`, composed through that track (commitStyles(), Web Animations 1,
   // section 6.4): its property's canonical name and value object.
   function sampleThrough(trackIndex, time) {
-    if (animationTrackIdentity(trackTable, trackIndex) === 0n) {
+    if (animationTrackIdentity(trackCore, trackTable, trackIndex) === 0n) {
       throw new RangeError(`Track ${trackIndex} is not a track of this controller`);
     }
     acquire();
@@ -1133,35 +934,33 @@ export function createAnimationController(engine, options = {}) {
   }
 
   // Ends the controller: its view stops following the engine's memory, and
-  // its track table is released. The owner cancels the tracks it still
-  // holds first (cancelAll).
+  // its track table is released (a frame surface's too: the controller is
+  // the last to use it). The owner cancels the tracks it still holds first
+  // (cancelAll).
   function dispose() {
     removeViewRefresh();
-    releaseAnimationTrackTable(trackTable);
+    releaseAnimationTrackTable(trackCore, trackTable);
   }
 
   return Object.freeze({
     bindComputedSamples,
     captureComputedSamples,
+    captureTrackSamples,
     captureLiveValues,
     captureComputedGeometry,
     captureComputedPseudos,
     animate,
     transition,
-    planTransitions,
-    startPlannedTransition,
-    declareTransitionTrack,
     declareTrack,
     tick,
-    advance,
     sampleThrough,
-    hasEffect,
     resample,
     remapNodes,
     replaceBase,
     prepareLayout,
     cancelAll,
     dispose,
+    ownsRows: ownsLayoutRows,
     get revision() {
       return revision;
     },

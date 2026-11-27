@@ -1,0 +1,455 @@
+  ;; The color input type (HTML §4.10.5.1.14): its value is always the
+  ;; serialization of a CSS color. "Update a color well control color" is
+  ;; the value sanitization algorithm: the value parses as a CSS color, or
+  ;; is opaque black; in the Limited sRGB color space (the colorspace
+  ;; attribute's default) it converts to sRGB with 8-bit components,
+  ;; rounded towards +infinity and clamped, and serializes as #rrggbb when
+  ;; opaque without the alpha attribute and as color(srgb r g b / a)
+  ;; otherwise; in the Display P3 color space it converts to display-p3 and
+  ;; serializes as color(display-p3 r g b / a). The standard makes a colour
+  ;; without the alpha attribute opaque; Sandom keeps its alpha, and its
+  ;; picker always offers alpha. Every read sanitizes, so a change of alpha
+  ;; or colorspace applies at once, as the standard's attribute change
+  ;; steps require.
+  ;;
+  ;; A non-standard extension (design/interaction.md, "Colour input", C4):
+  ;; the colour picker picks in a space and a dynamic range that
+  ;; the user chooses there, and the element keeps that choice, its picked
+  ;; mode, until script sets its value or colorspace changes. A picked
+  ;; mode serializes as sRGB the standard's way, or as color(display-p3),
+  ;; color(rec2020), and with HDR in the linear form of the space:
+  ;; color(srgb-linear), color(display-p3-linear), color(rec2100-linear),
+  ;; where 1 is SDR white and HDR reaches 1000 cd/m² over SDR white's 203.
+  (global $INPUT_TYPE_COLOR_BIT i32 (i32.const 0x200))
+  ;; Modes: the space (1 sRGB, 2 Display P3, 3 Rec. 2020) and HDR (4).
+  (global $COLOR_WELL_MODE_SRGB i32 (i32.const 1))
+  (global $COLOR_WELL_MODE_DISPLAY_P3 i32 (i32.const 2))
+  (global $COLOR_WELL_MODE_REC2020 i32 (i32.const 3))
+  (global $COLOR_WELL_MODE_HDR i32 (i32.const 4))
+  (global $COLOR_WELL_HDR_PEAK f64 (f64.const 4.926108374384236))
+  (data (i32.const 0x036f9ba0) "color(rec2020 ")
+  (data (i32.const 0x036f9bb0) "color(srgb-linear ")
+  (data (i32.const 0x036f9bc8) "color(display-p3-linear ")
+  (data (i32.const 0x036f9be0) "color(rec2100-linear ")
+  (data (i32.const 0x036f97b0) "alpha")
+  (data (i32.const 0x036f97b8) "colorspace")
+  (data (i32.const 0x036f97c8) "display-p3")
+  (data (i32.const 0x036f97d8) "color(srgb ")
+  (data (i32.const 0x036f97e8) "color(display-p3 ")
+  (data (i32.const 0x036f97fc) " / ")
+  (data (i32.const 0x036f9800) ")")
+  (data (i32.const 0x036f9801) "0123456789abcdef")
+  (data (i32.const 0x036f9c88) "rgb(")
+  (data (i32.const 0x036f9c90) "oklch(")
+
+  (func $inputIsColor (param $index i32) (result i32)
+    (i32.eq (call $selectorInputTypeBit (local.get $index)) (global.get $INPUT_TYPE_COLOR_BIT)))
+
+  ;; Whether color input $index is in the Display P3 color space: its
+  ;; colorspace attribute is display-p3, ASCII case-insensitively.
+  (func $colorWellDisplayP3 (param $index i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036f97b8) (i32.const 10)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (call $attributeNameMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+      (i32.const 0x036f97c8) (i32.const 10) (i32.const 1)))
+
+  ;; The picked modes: per entry the element's handle (i64) and its mode
+  ;; (i32), 16 bytes, allocated.
+  (global $colorWellPicked (mut i32) (i32.const 0))
+  (global $colorWellPickedCount (mut i32) (i32.const 0))
+  (global $colorWellPickedCapacity (mut i32) (i32.const 0))
+
+  ;; The entry of color input $index's picked mode, or 0.
+  (func $colorWellPickedEntry (param $index i32) (result i32)
+    (local $handle i64) (local $i i32) (local $entry i32)
+    (if (i32.eqz (global.get $colorWellPickedCount)) (then (return (i32.const 0))))
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $i) (global.get $colorWellPickedCount)))
+      (local.set $entry (i32.add (global.get $colorWellPicked) (i32.shl (local.get $i) (i32.const 4))))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $handle)) (then (return (local.get $entry))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; The mode of color input $index: its picked mode, else sRGB or Display
+  ;; P3 SDR as colorspace says.
+  (func $colorWellMode (param $index i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $colorWellPickedEntry (local.get $index)))
+    (if (local.get $entry) (then (return (i32.load offset=8 (local.get $entry)))))
+    (select (global.get $COLOR_WELL_MODE_DISPLAY_P3) (global.get $COLOR_WELL_MODE_SRGB) (call $colorWellDisplayP3 (local.get $index))))
+
+  ;; Sets the picked mode of color input $index to $mode.
+  (func $colorWellPick (param $index i32) (param $mode i32)
+    (local $entry i32) (local $grown i32)
+    (local.set $entry (call $colorWellPickedEntry (local.get $index)))
+    (if (i32.eqz (local.get $entry))
+      (then
+        (if (i32.ge_u (global.get $colorWellPickedCount) (global.get $colorWellPickedCapacity))
+          (then
+            (global.set $colorWellPickedCapacity (select (i32.shl (global.get $colorWellPickedCapacity) (i32.const 1)) (i32.const 8)
+              (i32.ne (global.get $colorWellPickedCapacity) (i32.const 0))))
+            (local.set $grown (call $allocate (i32.shl (global.get $colorWellPickedCapacity) (i32.const 4))))
+            (memory.copy (local.get $grown) (global.get $colorWellPicked) (i32.shl (global.get $colorWellPickedCount) (i32.const 4)))
+            (call $free (global.get $colorWellPicked))
+            (global.set $colorWellPicked (local.get $grown))))
+        (local.set $entry (i32.add (global.get $colorWellPicked) (i32.shl (global.get $colorWellPickedCount) (i32.const 4))))
+        (i64.store (local.get $entry) (call $handleForIndex (local.get $index)))
+        (i32.store offset=12 (local.get $entry) (global.get $COLOR_WELL_FORMAT_STANDARD))
+        (global.set $colorWellPickedCount (i32.add (global.get $colorWellPickedCount) (i32.const 1)))))
+    (i32.store offset=8 (local.get $entry) (local.get $mode)))
+
+  ;; Representations of a picked value (the picker's choice, offset 12 of
+  ;; the picked entry): 0 the standard's serialization, 1 hex (#rrggbb, and
+  ;; #rrggbbaa with alpha below 1), 2 rgb(), 3 color() of the mode's space,
+  ;; 4 oklch(), 5 hsl(), 6 hwb(), 7 lab(), 8 lch(), and color() of a fixed
+  ;; space: 9 a98-rgb, 10 prophoto-rgb, 11 xyz-d65. Hex, rgb(), hsl() and
+  ;; hwb() hold sRGB SDR colours only; oklch(), lab() and lch() SDR modes
+  ;; only; a colour past them writes color(). The fixed spaces hold every
+  ;; colour, with channels past their gamut.
+  (global $COLOR_WELL_FORMAT_STANDARD i32 (i32.const 0))
+  (global $COLOR_WELL_FORMAT_HEX i32 (i32.const 1))
+  (global $COLOR_WELL_FORMAT_RGB i32 (i32.const 2))
+  (global $COLOR_WELL_FORMAT_COLOR i32 (i32.const 3))
+  (global $COLOR_WELL_FORMAT_OKLCH i32 (i32.const 4))
+  (global $COLOR_WELL_FORMAT_HSL i32 (i32.const 5))
+  (global $COLOR_WELL_FORMAT_HWB i32 (i32.const 6))
+  (global $COLOR_WELL_FORMAT_LAB i32 (i32.const 7))
+  (global $COLOR_WELL_FORMAT_LCH i32 (i32.const 8))
+  (global $COLOR_WELL_FORMAT_A98_RGB i32 (i32.const 9))
+  (global $COLOR_WELL_FORMAT_PROPHOTO_RGB i32 (i32.const 10))
+  (global $COLOR_WELL_FORMAT_XYZ i32 (i32.const 11))
+  (data (i32.const 0x036f9e40) "hsl(hwb(lab(lch(")
+
+  ;; Whether representation $representation is color() of a fixed space.
+  (func $colorWellFormatFixed (param $representation i32) (result i32)
+    (i32.ge_u (local.get $representation) (global.get $COLOR_WELL_FORMAT_A98_RGB)))
+
+  ;; The colour-mix space of a function representation (oklch() to lch()),
+  ;; or -1.
+  (func $colorWellFormatSpace (param $representation i32) (result i32)
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_OKLCH)) (then (return (global.get $COLOR_MIX_SPACE_OKLCH))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HSL)) (then (return (global.get $COLOR_MIX_SPACE_HSL))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HWB)) (then (return (global.get $COLOR_MIX_SPACE_HWB))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_LAB)) (then (return (global.get $COLOR_MIX_SPACE_LAB))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_LCH)) (then (return (global.get $COLOR_MIX_SPACE_LCH))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_A98_RGB)) (then (return (global.get $COLOR_MIX_SPACE_A98_RGB))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_PROPHOTO_RGB)) (then (return (global.get $COLOR_MIX_SPACE_PROPHOTO_RGB))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_XYZ)) (then (return (global.get $COLOR_MIX_SPACE_XYZ_D65))))
+    (i32.const -1))
+
+  ;; Whether representation $representation is held to sRGB SDR colours.
+  (func $colorWellFormatSrgb (param $representation i32) (result i32)
+    (i32.or
+      (i32.or (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HEX))
+        (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_RGB)))
+      (i32.or (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HSL))
+        (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HWB)))))
+
+  ;; The representation that color input $index chose, or 0.
+  (func $colorWellRepresentation (param $index i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $colorWellPickedEntry (local.get $index)))
+    (if (result i32) (local.get $entry)
+      (then (i32.load offset=12 (local.get $entry)))
+      (else (i32.const 0))))
+
+  ;; Sets the representation of color input $index, keeping its mode.
+  (func $colorWellRepresent (param $index i32) (param $representation i32)
+    (call $colorWellPick (local.get $index) (call $colorWellMode (local.get $index)))
+    (i32.store offset=12 (call $colorWellPickedEntry (local.get $index)) (local.get $representation)))
+
+  ;; Whether representation $representation holds colour operand $operand
+  ;; in mode $mode: hex, rgb(), hsl() and hwb() an sRGB SDR colour,
+  ;; oklch(), lab() and lch() an SDR mode.
+  (func $colorWellFormatHolds (param $representation i32) (param $operand i32) (param $mode i32) (result i32)
+    (local $converted i32) (local $component i32) (local $value f64)
+    (if (call $colorWellFormatFixed (local.get $representation)) (then (return (i32.const 1))))
+    (if (i32.and (i32.ge_s (call $colorWellFormatSpace (local.get $representation)) (i32.const 0))
+          (i32.eqz (call $colorWellFormatSrgb (local.get $representation))))
+      (then (return (i32.eqz (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR))))))
+    (if (i32.eqz (call $colorWellFormatSrgb (local.get $representation)))
+      (then (return (i32.const 1))))
+    (local.set $converted (call $colorWellConvert (local.get $operand) (global.get $COLOR_WELL_MODE_SRGB)))
+    (if (i32.eqz (local.get $converted)) (then (return (i32.const 0))))
+    (block $done (loop $components
+      (br_if $done (i32.ge_u (local.get $component) (i32.const 3)))
+      (local.set $value (f64.load (i32.add (i32.add (local.get $converted) (global.get $COLOR_MIX_OPERAND_COMPONENTS))
+        (i32.shl (local.get $component) (i32.const 3)))))
+      (if (i32.or (f64.lt (local.get $value) (f64.const -0.0005)) (f64.gt (local.get $value) (f64.const 1.0005)))
+        (then (return (i32.const 0))))
+      (local.set $component (i32.add (local.get $component) (i32.const 1)))
+      (br $components)))
+    (i32.const 1))
+
+  ;; The representation color input $index writes colour operand $operand
+  ;; in, in mode $mode: its choice, color() when the choice does not hold
+  ;; the colour, 0 for the standard's serialization.
+  (func $colorWellRepresentationFor (param $index i32) (param $operand i32) (param $mode i32) (result i32)
+    (local $representation i32)
+    (local.set $representation (call $colorWellRepresentation (local.get $index)))
+    (if (i32.eqz (local.get $representation)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $colorWellFormatHolds (local.get $representation) (local.get $operand) (local.get $mode)))
+      (then (return (global.get $COLOR_WELL_FORMAT_COLOR))))
+    (local.get $representation))
+
+  ;; Appends " / alpha" when $alpha is below 1.
+  (func $colorWellAlphaSuffix (param $alpha f64)
+    (if (f64.lt (local.get $alpha) (f64.const 1))
+      (then
+        (call $specifiedAppend (i32.const 0x036f97fc) (i32.const 3))
+        (call $colorWellNumber (local.get $alpha)))))
+
+  ;; Appends colour operand $operand, $converted in the space of mode $mode,
+  ;; with alpha $alpha, in representation $representation (1 to 8). hsl()
+  ;; and hwb() write their second and third channels as percentages.
+  (func $colorWellWrite (param $representation i32) (param $operand i32) (param $converted i32) (param $mode i32) (param $alpha f64)
+    (local $component i32) (local $value f64) (local $byte i32) (local $source i32) (local $space i32) (local $percent i32)
+    (local.set $source (local.get $converted))
+    (local.set $space (call $colorWellFormatSpace (local.get $representation)))
+    (local.set $percent (i32.or (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HSL))
+      (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HWB))))
+    (if (i32.or (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HEX))
+          (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_RGB)))
+      (then (local.set $source (call $colorWellConvert (local.get $operand) (global.get $COLOR_WELL_MODE_SRGB)))))
+    (if (i32.ge_s (local.get $space) (i32.const 0))
+      (then
+        (local.set $source (call $allocateTransient (global.get $COLOR_MIX_OPERAND_SIZE)))
+        (drop (call $color_mix_convert (local.get $operand) (local.get $space) (local.get $source)))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HEX)) (then (call $specifiedByte (i32.const 35))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_RGB)) (then (call $specifiedAppend (i32.const 0x036f9c88) (i32.const 4))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_OKLCH)) (then (call $specifiedAppend (i32.const 0x036f9c90) (i32.const 6))))
+    (if (i32.and (i32.ge_u (local.get $representation) (global.get $COLOR_WELL_FORMAT_HSL))
+          (i32.eqz (call $colorWellFormatFixed (local.get $representation))))
+      (then (call $specifiedAppend
+        (i32.add (i32.const 0x036f9e40) (i32.shl (i32.sub (local.get $representation) (global.get $COLOR_WELL_FORMAT_HSL)) (i32.const 2)))
+        (i32.const 4))))
+    (if (call $colorWellFormatFixed (local.get $representation))
+      (then
+        (call $specifiedAppend (i32.const 0x036f97d8) (i32.const 6))
+        (call $specifiedAppend (call $colorMixSpaceNamePointer (local.get $space)) (call $colorMixSpaceNameLength (local.get $space)))
+        (call $specifiedByte (i32.const 32))))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_COLOR))
+      (then
+        (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_SRGB)) (then (call $specifiedAppend (i32.const 0x036f97d8) (i32.const 11))))
+        (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_DISPLAY_P3)) (then (call $specifiedAppend (i32.const 0x036f97e8) (i32.const 17))))
+        (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_REC2020)) (then (call $specifiedAppend (i32.const 0x036f9ba0) (i32.const 14))))
+        (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_SRGB) (global.get $COLOR_WELL_MODE_HDR)))
+          (then (call $specifiedAppend (i32.const 0x036f9bb0) (i32.const 18))))
+        (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_DISPLAY_P3) (global.get $COLOR_WELL_MODE_HDR)))
+          (then (call $specifiedAppend (i32.const 0x036f9bc8) (i32.const 24))))
+        (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_REC2020) (global.get $COLOR_WELL_MODE_HDR)))
+          (then (call $specifiedAppend (i32.const 0x036f9be0) (i32.const 21))))))
+    (block $done (loop $components
+      (br_if $done (i32.ge_u (local.get $component) (i32.const 3)))
+      (local.set $value (f64.load (i32.add (i32.add (local.get $source) (global.get $COLOR_MIX_OPERAND_COMPONENTS))
+        (i32.shl (local.get $component) (i32.const 3)))))
+      (if (f64.ne (local.get $value) (local.get $value)) (then (local.set $value (f64.const 0))))
+      (local.set $byte (i32.trunc_sat_f64_s (f64.min (f64.const 255) (f64.max (f64.const 0)
+        (f64.floor (f64.add (f64.mul (local.get $value) (f64.const 255)) (f64.const 0.5)))))))
+      (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HEX))
+        (then (call $colorWellHex (local.get $byte)))
+        (else
+          (if (local.get $component) (then (call $specifiedByte (i32.const 32))))
+          (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_RGB))
+            (then (call $colorWellNumber (f64.convert_i32_u (local.get $byte))))
+            (else
+              (if (i32.and (local.get $percent) (i32.ne (local.get $component) (i32.const 0)))
+                (then
+                  (call $colorWellNumber (f64.mul (local.get $value) (f64.const 100)))
+                  (call $specifiedByte (i32.const 37)))
+                (else (call $colorWellNumber (local.get $value))))))))
+      (local.set $component (i32.add (local.get $component) (i32.const 1)))
+      (br $components)))
+    (if (i32.eq (local.get $representation) (global.get $COLOR_WELL_FORMAT_HEX))
+      (then
+        (if (f64.lt (local.get $alpha) (f64.const 1))
+          (then (call $colorWellHex (i32.trunc_sat_f64_s (f64.floor (f64.add (f64.mul (local.get $alpha) (f64.const 255)) (f64.const 0.5)))))))
+        (return)))
+    (call $colorWellAlphaSuffix (local.get $alpha))
+    (call $specifiedAppend (i32.const 0x036f9800) (i32.const 1)))
+
+  ;; Forgets the picked mode of color input $index: script set its value
+  ;; or colorspace.
+  (func $colorWellUnpick (param $index i32)
+    (local $entry i32) (local $last i32)
+    (local.set $entry (call $colorWellPickedEntry (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (global.set $colorWellPickedCount (i32.sub (global.get $colorWellPickedCount) (i32.const 1)))
+    (local.set $last (i32.add (global.get $colorWellPicked) (i32.shl (global.get $colorWellPickedCount) (i32.const 4))))
+    (memory.copy (local.get $entry) (local.get $last) (i32.const 16)))
+
+  ;; Converts colour operand $operand to the space of $mode into the
+  ;; transient operand it returns, 0 with the error: SDR into sRGB,
+  ;; display-p3 or rec2020, HDR into the linear form of the space.
+  (func $colorWellConvert (param $operand i32) (param $mode i32) (result i32)
+    (local $converted i32) (local $space i32) (local $x f64) (local $y f64) (local $z f64)
+    (local.set $converted (call $allocateTransient (global.get $COLOR_MIX_OPERAND_SIZE)))
+    (local.set $space (i32.and (local.get $mode) (i32.const 3)))
+    (if (i32.eqz (i32.and (local.get $mode) (global.get $COLOR_WELL_MODE_HDR)))
+      (then
+        (if (i32.eqz (call $color_mix_convert (local.get $operand)
+              (if (result i32) (i32.eq (local.get $space) (global.get $COLOR_WELL_MODE_REC2020))
+                (then (global.get $COLOR_MIX_SPACE_REC2020))
+                (else (select (global.get $COLOR_MIX_SPACE_DISPLAY_P3) (global.get $COLOR_MIX_SPACE_SRGB)
+                  (i32.eq (local.get $space) (global.get $COLOR_WELL_MODE_DISPLAY_P3)))))
+              (local.get $converted)))
+          (then (return (i32.const 0))))
+        (return (local.get $converted))))
+    (if (i32.ne (local.get $space) (global.get $COLOR_WELL_MODE_REC2020))
+      (then
+        (if (i32.eqz (call $color_mix_convert (local.get $operand)
+              (select (global.get $COLOR_MIX_SPACE_DISPLAY_P3_LINEAR) (global.get $COLOR_MIX_SPACE_SRGB_LINEAR)
+                (i32.eq (local.get $space) (global.get $COLOR_WELL_MODE_DISPLAY_P3)))
+              (local.get $converted)))
+          (then (return (i32.const 0))))
+        (return (local.get $converted))))
+    ;; Linear Rec. 2020 from XYZ D65 (ITU-R BT.2020 primaries).
+    (if (i32.eqz (call $color_mix_convert (local.get $operand) (global.get $COLOR_MIX_SPACE_XYZ_D65) (local.get $converted)))
+      (then (return (i32.const 0))))
+    (local.set $x (f64.load (local.get $converted)))
+    (local.set $y (f64.load offset=8 (local.get $converted)))
+    (local.set $z (f64.load offset=16 (local.get $converted)))
+    (f64.store (local.get $converted) (f64.add (f64.add (f64.mul (f64.const 1.7166511879712674) (local.get $x))
+      (f64.mul (f64.const -0.35567078377639233) (local.get $y))) (f64.mul (f64.const -0.25336628137365974) (local.get $z))))
+    (f64.store offset=8 (local.get $converted) (f64.add (f64.add (f64.mul (f64.const -0.6666843518324892) (local.get $x))
+      (f64.mul (f64.const 1.6164812366349395) (local.get $y))) (f64.mul (f64.const 0.01576854581391113) (local.get $z))))
+    (f64.store offset=16 (local.get $converted) (f64.add (f64.add (f64.mul (f64.const 0.017639857445310783) (local.get $x))
+      (f64.mul (f64.const -0.042770613257808524) (local.get $y))) (f64.mul (f64.const 0.9421031212354738) (local.get $z))))
+    (local.get $converted))
+
+  ;; Appends a component in [0, 255] as two lowercase hex digits.
+  (func $colorWellHex (param $value i32)
+    (call $specifiedAppend (i32.add (i32.const 0x036f9801) (i32.shr_u (local.get $value) (i32.const 4))) (i32.const 1))
+    (call $specifiedAppend (i32.add (i32.const 0x036f9801) (i32.and (local.get $value) (i32.const 15))) (i32.const 1)))
+
+  ;; Appends a number of a color() function, rounded to six decimals.
+  (func $colorWellNumber (param $value f64)
+    (call $specifiedAppend (call $cssNumberText (f64.add (call $numberRound (local.get $value) (i32.const 6)) (f64.const 0)))
+      (global.get $cssNumberTextLength)))
+
+  ;; The value sanitization of color input $index for the value
+  ;; [$pointer, +$length), as the output. The specified buffer, which a
+  ;; caller such as the entry list may be building, stays as it was.
+  (func $colorWellSanitize (param $index i32) (param $pointer i32) (param $length i32)
+    (local $prepared i32) (local $status i32) (local $savedScheme i32) (local $converted i32) (local $alpha f64)
+    (local $alphaGiven i32) (local $p3 i32) (local $component i32) (local $value f64) (local $byte i32) (local $mode i32)
+    (local $savedPointer i32) (local $savedLength i32) (local $savedCapacity i32) (local $copy i32) (local $representation i32)
+    (local.set $savedPointer (global.get $specifiedPointer))
+    (local.set $savedLength (global.get $specifiedLength))
+    (local.set $savedCapacity (global.get $specifiedCapacity))
+    (call $colorEnsureInit)
+    (local.set $status (i32.const 2))
+    (local.set $prepared (call $colorPrepare (local.get $pointer) (local.get $length)))
+    (local.set $savedScheme (global.get $colorSchemeDark))
+    (global.set $colorSchemeDark (i32.const 0))
+    ;; An empty value is no colour (the parser reads it as transparent).
+    (if (i32.and (i32.ge_s (local.get $prepared) (i32.const 0)) (i32.ne (local.get $length) (i32.const 0)))
+      (then (local.set $status (call $colorParseValue (local.get $prepared)))))
+    (global.set $colorSchemeDark (local.get $savedScheme))
+    ;; currentcolor, with no element to take its color from, and a value
+    ;; that does not parse are opaque black.
+    (if (local.get $status) (then (call $colorEmitSrgb (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 1))))
+    ;; Sandom keeps alpha without the alpha attribute (a non-standard
+    ;; choice): an opaque sRGB colour serializes as #rrggbb, and one with
+    ;; alpha below 1 or with the attribute as color(srgb r g b / a).
+    (local.set $alphaGiven (i32.ne (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036f97b0) (i32.const 5)) (i32.const 0)))
+    (local.set $mode (call $colorWellMode (local.get $index)))
+    ;; Every mode but sRGB SDR writes color() with six-decimal numbers.
+    (local.set $p3 (i32.ne (local.get $mode) (global.get $COLOR_WELL_MODE_SRGB)))
+    (local.set $converted (call $colorWellConvert (call $colorOperand) (local.get $mode)))
+    (if (i32.eqz (local.get $converted))
+      (then
+        (local.set $converted (call $allocateTransient (global.get $COLOR_MIX_OPERAND_SIZE)))
+        (drop (call $color_mix_operand_from_srgb (local.get $converted) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 1)))))
+    (local.set $alpha (f64.min (f64.const 1) (f64.max (f64.const 0)
+      (f64.load (i32.add (local.get $converted) (global.get $COLOR_MIX_OPERAND_ALPHA))))))
+    (if (f64.ne (local.get $alpha) (local.get $alpha)) (then (local.set $alpha (f64.const 1))))
+    (if (f64.lt (local.get $alpha) (f64.const 1)) (then (local.set $alphaGiven (i32.const 1))))
+    (call $specifiedStart (i32.const 48))
+    (block $written
+    ;; A representation the user chose in the picker writes the value its
+    ;; way ($colorWellWrite); the standard's serialization follows.
+    (local.set $representation (call $colorWellRepresentationFor (local.get $index) (call $colorOperand) (local.get $mode)))
+    (if (local.get $representation)
+      (then
+        (call $colorWellWrite (local.get $representation) (call $colorOperand) (local.get $converted) (local.get $mode)
+          (local.get $alpha))
+        (br $written)))
+    (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_DISPLAY_P3)) (then (call $specifiedAppend (i32.const 0x036f97e8) (i32.const 17))))
+    (if (i32.eq (local.get $mode) (global.get $COLOR_WELL_MODE_REC2020)) (then (call $specifiedAppend (i32.const 0x036f9ba0) (i32.const 14))))
+    (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_SRGB) (global.get $COLOR_WELL_MODE_HDR)))
+      (then (call $specifiedAppend (i32.const 0x036f9bb0) (i32.const 18))))
+    (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_DISPLAY_P3) (global.get $COLOR_WELL_MODE_HDR)))
+      (then (call $specifiedAppend (i32.const 0x036f9bc8) (i32.const 24))))
+    (if (i32.eq (local.get $mode) (i32.or (global.get $COLOR_WELL_MODE_REC2020) (global.get $COLOR_WELL_MODE_HDR)))
+      (then (call $specifiedAppend (i32.const 0x036f9be0) (i32.const 21))))
+    (if (i32.eqz (local.get $p3))
+      (then
+        (if (local.get $alphaGiven)
+          (then (call $specifiedAppend (i32.const 0x036f97d8) (i32.const 11)))
+          (else (call $specifiedByte (i32.const 35))))))
+    (block $done (loop $components
+      (br_if $done (i32.ge_u (local.get $component) (i32.const 3)))
+      (local.set $value (f64.load (i32.add (i32.add (local.get $converted) (global.get $COLOR_MIX_OPERAND_COMPONENTS))
+        (i32.shl (local.get $component) (i32.const 3)))))
+      (if (f64.ne (local.get $value) (local.get $value)) (then (local.set $value (f64.const 0))))
+      (if (local.get $p3)
+        (then
+          (if (local.get $component) (then (call $specifiedByte (i32.const 32))))
+          (call $colorWellNumber (local.get $value)))
+        (else
+          ;; 8-bit components, rounded towards +infinity and clamped.
+          (local.set $byte (i32.trunc_sat_f64_s (f64.min (f64.const 255) (f64.max (f64.const 0)
+            (f64.floor (f64.add (f64.mul (local.get $value) (f64.const 255)) (f64.const 0.5)))))))
+          (if (local.get $alphaGiven)
+            (then
+              (if (local.get $component) (then (call $specifiedByte (i32.const 32))))
+              (call $colorWellNumber (f64.div (f64.convert_i32_u (local.get $byte)) (f64.const 255))))
+            (else (call $colorWellHex (local.get $byte))))))
+      (local.set $component (i32.add (local.get $component) (i32.const 1)))
+      (br $components)))
+    (if (i32.or (local.get $p3) (local.get $alphaGiven))
+      (then
+        (if (f64.lt (local.get $alpha) (f64.const 1))
+          (then
+            (call $specifiedAppend (i32.const 0x036f97fc) (i32.const 3))
+            (call $colorWellNumber (local.get $alpha))))
+        (call $specifiedAppend (i32.const 0x036f9800) (i32.const 1)))))
+    (local.set $copy (call $allocateTransient (global.get $specifiedLength)))
+    (memory.copy (local.get $copy) (global.get $specifiedPointer) (global.get $specifiedLength))
+    (local.set $length (global.get $specifiedLength))
+    (global.set $specifiedPointer (local.get $savedPointer))
+    (global.set $specifiedLength (local.get $savedLength))
+    (global.set $specifiedCapacity (local.get $savedCapacity))
+    (call $setStringOutput (local.get $copy) (local.get $length)))
+
+  ;; The type attribute of input $index changes from color while its dirty
+  ;; value flag is set: its value becomes the color value that the getter
+  ;; gave, so the new type sanitizes that value (HTML §4.10.5, "type
+  ;; attribute changes state"). A value whose flag is false follows the
+  ;; value content attribute.
+  (func $colorWellKeepValue (param $index i32)
+    (if (i32.eqz (i32.and (i32.load offset=4 (call $selectionNode (local.get $index))) (i32.const 8))) (then (return)))
+    (call $inputControlValueAs (local.get $index) (i32.const 0) (i32.const 0))
+    (call $colorWellSanitize (local.get $index) (global.get $outputPointer) (global.get $outputLength))
+    (drop (call $inputControlSetValue (local.get $index) (global.get $outputPointer) (global.get $outputLength))))
+
+  ;; Writes the value of color input $index as --c in the style of its
+  ;; well, the first element of its user-agent root, which the sheet paints
+  ;; over a checkerboard (datalist-popup.watpart).
+  (data (i32.const 0x036f9814) "--c: ")
+  (func $colorWellSync (param $index i32)
+    (local $button i32) (local $pointer i32) (local $length i32)
+    (local.set $button (call $inputEndButton (local.get $index)))
+    (if (i32.eqz (local.get $button)) (then (return)))
+    (drop (call $inputControlApiValue (local.get $index)))
+    (local.set $length (global.get $outputLength))
+    (local.set $pointer (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $pointer) (global.get $outputPointer) (local.get $length))
+    (call $specifiedStart (i32.const 48))
+    (call $specifiedAppend (i32.const 0x036f9814) (i32.const 5))
+    (call $specifiedAppend (local.get $pointer) (local.get $length))
+    (call $rangeStyleSet (local.get $button)))

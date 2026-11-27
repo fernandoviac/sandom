@@ -1,0 +1,531 @@
+  ;; The date and time input types (HTML §4.10.5.1.7 to §4.10.5.1.11):
+  ;; date, month, week, time and datetime-local. Their values use the date
+  ;; and time microsyntaxes of HTML §2.3.5 with the proleptic Gregorian
+  ;; calendar; this file parses and serializes them, gives each type its
+  ;; value sanitization, its conversions between strings, numbers and
+  ;; dates, and its step, step scale factor and default step base. The
+  ;; number and range machinery (input-number.watpart) runs the minimum,
+  ;; the maximum, the step, stepUp() and stepDown(), valueAsNumber and the
+  ;; validity flags through these conversions.
+  ;;
+  ;; The number of a value: for date, the milliseconds from 1970-01-01
+  ;; 00:00 UTC to the date's midnight; for month, the months since
+  ;; January 1970; for week, the milliseconds to the week's Monday; for
+  ;; time, the milliseconds since midnight; for datetime-local, the
+  ;; milliseconds to the date and time as if in UTC.
+
+  (global $INPUT_TYPE_DATE_BIT i32 (i32.const 0x400))
+  (global $INPUT_TYPE_DATETIME_LOCAL_BIT i32 (i32.const 0x800))
+  (global $INPUT_TYPE_MONTH_BIT i32 (i32.const 0x8000))
+  (global $INPUT_TYPE_TIME_BIT i32 (i32.const 0x100000))
+  (global $INPUT_TYPE_WEEK_BIT i32 (i32.const 0x200000))
+  (global $INPUT_TYPES_DATE i32 (i32.const 0x308c00))
+  ;; The sanitization codes of the date and time types: this base plus the
+  ;; index of the type's bit ($inputControlSanitizeAs).
+  (global $INPUT_SANITIZE_DATE_BASE i32 (i32.const 32))
+  (global $DATE_DAY_MS f64 (f64.const 86400000))
+  ;; The milliseconds from the epoch to the start of 1970-W01, Monday
+  ;; 1969-12-29: the default step base of the week type.
+  (global $DATE_WEEK_BASE f64 (f64.const -259200000))
+  ;; The day number of 0001-01-01: no earlier date has a valid string.
+  (global $DATE_FIRST_DAY i64 (i64.const -719162))
+  ;; The largest time value of an ECMAScript Date.
+  (global $DATE_LIMIT_MS f64 (f64.const 8.64e15))
+
+  ;; The serialized value ($dateSerialize), and the wording of the range
+  ;; messages.
+  (data (i32.const 0x036d7c00) "                                                ")
+  (data (i32.const 0x036d7c40) "Value must be ")
+  (data (i32.const 0x036d7c50) " or later.")
+  (data (i32.const 0x036d7c60) " or earlier.")
+
+  ;; The parts the last parse or $dateCivil read.
+  (global $dateYear (mut i32) (i32.const 0))
+  (global $dateMonth (mut i32) (i32.const 0))
+  (global $dateDay (mut i32) (i32.const 0))
+  (global $dateDays (mut i64) (i64.const 0))
+  (global $dateTimeMs (mut f64) (f64.const 0))
+
+  ;; The date or time type bit of input $index, else 0.
+  (func $inputDateBit (param $index i32) (result i32)
+    (i32.and (call $selectorInputTypeBit (local.get $index)) (global.get $INPUT_TYPES_DATE)))
+
+  ;; A number, a range, or a date or time input: the types with a minimum,
+  ;; a maximum, a step and valueAsNumber.
+  (func $inputIsStepped (param $index i32) (result i32)
+    (i32.or (call $inputIsNumeric (local.get $index)) (i32.ne (call $inputDateBit (local.get $index)) (i32.const 0))))
+
+  ;; The two ASCII digits at $at as a number, or -1.
+  (func $dateTwoDigits (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (if (i32.eqz (i32.and (call $numberDigit (local.get $pointer) (local.get $at) (local.get $length))
+          (call $numberDigit (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length))))
+      (then (return (i32.const -1))))
+    (i32.add (i32.mul (i32.sub (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (i32.const 0x30)) (i32.const 10))
+      (i32.sub (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $at) (i32.const 1)))) (i32.const 0x30))))
+
+  (func $dateByteAt (param $pointer i32) (param $at i32) (param $length i32) (param $byte i32) (result i32)
+    (i32.and (i32.lt_u (local.get $at) (local.get $length))
+      (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (local.get $byte))))
+
+  ;; A year at $at: four or more ASCII digits (at most nine) of a number
+  ;; above zero, into $dateYear. The position after it, or -1.
+  (func $dateYearAt (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (local $end i32) (local $year i32)
+    (local.set $end (call $numberDigitsEnd (local.get $pointer) (local.get $at) (local.get $length)))
+    (if (i32.or (i32.lt_u (i32.sub (local.get $end) (local.get $at)) (i32.const 4))
+          (i32.gt_u (i32.sub (local.get $end) (local.get $at)) (i32.const 9)))
+      (then (return (i32.const -1))))
+    (block $done (loop $digits
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $year (i32.add (i32.mul (local.get $year) (i32.const 10))
+        (i32.sub (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (i32.const 0x30))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $digits)))
+    (if (i32.eqz (local.get $year)) (then (return (i32.const -1))))
+    (global.set $dateYear (local.get $year))
+    (local.get $end))
+
+  (func $dateLeap (param $year i32) (result i32)
+    (i32.and (i32.eqz (i32.rem_u (local.get $year) (i32.const 4)))
+      (i32.or (i32.ne (i32.rem_u (local.get $year) (i32.const 100)) (i32.const 0))
+        (i32.eqz (i32.rem_u (local.get $year) (i32.const 400))))))
+
+  (func $dateMonthDays (param $year i32) (param $month i32) (result i32)
+    (if (i32.eq (local.get $month) (i32.const 2))
+      (then (return (select (i32.const 29) (i32.const 28) (call $dateLeap (local.get $year))))))
+    (if (i32.or (i32.or (i32.eq (local.get $month) (i32.const 4)) (i32.eq (local.get $month) (i32.const 6)))
+          (i32.or (i32.eq (local.get $month) (i32.const 9)) (i32.eq (local.get $month) (i32.const 11))))
+      (then (return (i32.const 30))))
+    (i32.const 31))
+
+  ;; The days from 1970-01-01 to $year-$month-$day, for a year of 1 or more.
+  (func $dateDaysFromCivil (param $year i32) (param $month i32) (param $day i32) (result i64)
+    (local $y i64) (local $era i64) (local $yearOfEra i64) (local $dayOfYear i64) (local $shifted i64)
+    (local.set $y (i64.sub (i64.extend_i32_u (local.get $year)) (i64.extend_i32_u (i32.le_u (local.get $month) (i32.const 2)))))
+    (local.set $era (i64.div_u (local.get $y) (i64.const 400)))
+    (local.set $yearOfEra (i64.sub (local.get $y) (i64.mul (local.get $era) (i64.const 400))))
+    (local.set $shifted (i64.extend_i32_u (select (i32.sub (local.get $month) (i32.const 3)) (i32.add (local.get $month) (i32.const 9))
+      (i32.gt_u (local.get $month) (i32.const 2)))))
+    (local.set $dayOfYear (i64.add (i64.div_u (i64.add (i64.mul (local.get $shifted) (i64.const 153)) (i64.const 2)) (i64.const 5))
+      (i64.extend_i32_u (i32.sub (local.get $day) (i32.const 1)))))
+    (i64.sub
+      (i64.add (i64.mul (local.get $era) (i64.const 146097))
+        (i64.add (i64.add (i64.mul (local.get $yearOfEra) (i64.const 365)) (i64.div_u (local.get $yearOfEra) (i64.const 4)))
+          (i64.sub (local.get $dayOfYear) (i64.div_u (local.get $yearOfEra) (i64.const 100)))))
+      (i64.const 719468)))
+
+  ;; The year, month and day of day number $days (at or after 0001-01-01)
+  ;; into $dateYear, $dateMonth and $dateDay.
+  (func $dateCivil (param $days i64)
+    (local $z i64) (local $era i64) (local $dayOfEra i64) (local $yearOfEra i64) (local $dayOfYear i64)
+    (local $shifted i64) (local $month i64)
+    (local.set $z (i64.add (local.get $days) (i64.const 719468)))
+    (local.set $era (i64.div_u (local.get $z) (i64.const 146097)))
+    (local.set $dayOfEra (i64.sub (local.get $z) (i64.mul (local.get $era) (i64.const 146097))))
+    (local.set $yearOfEra (i64.div_u
+      (i64.sub (i64.add (i64.sub (local.get $dayOfEra) (i64.div_u (local.get $dayOfEra) (i64.const 1460)))
+          (i64.div_u (local.get $dayOfEra) (i64.const 36524)))
+        (i64.div_u (local.get $dayOfEra) (i64.const 146096)))
+      (i64.const 365)))
+    (local.set $dayOfYear (i64.sub (local.get $dayOfEra)
+      (i64.sub (i64.add (i64.mul (local.get $yearOfEra) (i64.const 365)) (i64.div_u (local.get $yearOfEra) (i64.const 4)))
+        (i64.div_u (local.get $yearOfEra) (i64.const 100)))))
+    (local.set $shifted (i64.div_u (i64.add (i64.mul (local.get $dayOfYear) (i64.const 5)) (i64.const 2)) (i64.const 153)))
+    (global.set $dateDay (i32.wrap_i64 (i64.add (i64.sub (local.get $dayOfYear)
+      (i64.div_u (i64.add (i64.mul (local.get $shifted) (i64.const 153)) (i64.const 2)) (i64.const 5))) (i64.const 1))))
+    (local.set $month (select (i64.add (local.get $shifted) (i64.const 3)) (i64.sub (local.get $shifted) (i64.const 9))
+      (i64.lt_u (local.get $shifted) (i64.const 10))))
+    (global.set $dateMonth (i32.wrap_i64 (local.get $month)))
+    (global.set $dateYear (i32.wrap_i64 (i64.add (i64.add (local.get $yearOfEra) (i64.mul (local.get $era) (i64.const 400)))
+      (i64.extend_i32_u (i64.le_u (local.get $month) (i64.const 2)))))))
+
+  ;; The ISO weekday of day number $days: 0 for Monday to 6 for Sunday.
+  (func $dateWeekday (param $days i64) (result i32)
+    (i32.wrap_i64 (i64.rem_s (i64.add (i64.rem_s (local.get $days) (i64.const 7)) (i64.const 10)) (i64.const 7))))
+
+  ;; The day number of the Monday of week 1 of $year: the week with the
+  ;; year's first Thursday.
+  (func $dateWeekOneMonday (param $year i32) (result i64)
+    (local $first i64) (local $weekday i32)
+    (local.set $first (call $dateDaysFromCivil (local.get $year) (i32.const 1) (i32.const 1)))
+    (local.set $weekday (call $dateWeekday (local.get $first)))
+    (i64.add (i64.sub (local.get $first) (i64.extend_i32_u (local.get $weekday)))
+      (select (i64.const 7) (i64.const 0) (i32.gt_u (local.get $weekday) (i32.const 3)))))
+
+  ;; The weeks of week-year $year: 53 when it starts on a Thursday, or on
+  ;; a Wednesday in a leap year; else 52 (HTML §2.3.5.8).
+  (func $dateWeeksIn (param $year i32) (result i32)
+    (local $weekday i32)
+    (local.set $weekday (call $dateWeekday (call $dateDaysFromCivil (local.get $year) (i32.const 1) (i32.const 1))))
+    (select (i32.const 53) (i32.const 52)
+      (i32.or (i32.eq (local.get $weekday) (i32.const 3))
+        (i32.and (i32.eq (local.get $weekday) (i32.const 2)) (call $dateLeap (local.get $year))))))
+
+  ;; A valid month string at $at (year "-" month) into $dateYear and
+  ;; $dateMonth; the position after it, or -1.
+  (func $dateMonthAt (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (local $month i32)
+    (local.set $at (call $dateYearAt (local.get $pointer) (local.get $at) (local.get $length)))
+    (if (i32.lt_s (local.get $at) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $dateByteAt (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2d))) (then (return (i32.const -1))))
+    (local.set $month (call $dateTwoDigits (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length)))
+    (if (i32.or (i32.lt_s (local.get $month) (i32.const 1)) (i32.gt_s (local.get $month) (i32.const 12))) (then (return (i32.const -1))))
+    (global.set $dateMonth (local.get $month))
+    (i32.add (local.get $at) (i32.const 3)))
+
+  ;; A valid date string at $at (a month string, "-", day) into $dateDays;
+  ;; the position after it, or -1.
+  (func $dateDateAt (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (local $day i32)
+    (local.set $at (call $dateMonthAt (local.get $pointer) (local.get $at) (local.get $length)))
+    (if (i32.lt_s (local.get $at) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $dateByteAt (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2d))) (then (return (i32.const -1))))
+    (local.set $day (call $dateTwoDigits (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length)))
+    (if (i32.or (i32.lt_s (local.get $day) (i32.const 1))
+          (i32.gt_s (local.get $day) (call $dateMonthDays (global.get $dateYear) (global.get $dateMonth))))
+      (then (return (i32.const -1))))
+    (global.set $dateDay (local.get $day))
+    (global.set $dateDays (call $dateDaysFromCivil (global.get $dateYear) (global.get $dateMonth) (local.get $day)))
+    (i32.add (local.get $at) (i32.const 3)))
+
+  ;; A valid time string at $at (hours ":" minutes, optionally ":" seconds
+  ;; with an optional "." and one to three digits) into $dateTimeMs; the
+  ;; position after it, or -1.
+  (func $dateTimeAt (param $pointer i32) (param $at i32) (param $length i32) (result i32)
+    (local $hours i32) (local $minutes i32) (local $seconds i32) (local $fraction i32) (local $digits i32)
+    (local.set $hours (call $dateTwoDigits (local.get $pointer) (local.get $at) (local.get $length)))
+    (if (i32.or (i32.lt_s (local.get $hours) (i32.const 0)) (i32.gt_s (local.get $hours) (i32.const 23))) (then (return (i32.const -1))))
+    (if (i32.eqz (call $dateByteAt (local.get $pointer) (i32.add (local.get $at) (i32.const 2)) (local.get $length) (i32.const 0x3a))) (then (return (i32.const -1))))
+    (local.set $minutes (call $dateTwoDigits (local.get $pointer) (i32.add (local.get $at) (i32.const 3)) (local.get $length)))
+    (if (i32.or (i32.lt_s (local.get $minutes) (i32.const 0)) (i32.gt_s (local.get $minutes) (i32.const 59))) (then (return (i32.const -1))))
+    (local.set $at (i32.add (local.get $at) (i32.const 5)))
+    (if (call $dateByteAt (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x3a)) (then
+      (local.set $seconds (call $dateTwoDigits (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length)))
+      (if (i32.or (i32.lt_s (local.get $seconds) (i32.const 0)) (i32.gt_s (local.get $seconds) (i32.const 59))) (then (return (i32.const -1))))
+      (local.set $at (i32.add (local.get $at) (i32.const 3)))
+      (if (call $dateByteAt (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2e)) (then
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (block $done (loop $fraction
+          (br_if $done (i32.eqz (call $numberDigit (local.get $pointer) (local.get $at) (local.get $length))))
+          (if (i32.eq (local.get $digits) (i32.const 3)) (then (return (i32.const -1))))
+          (local.set $fraction (i32.add (i32.mul (local.get $fraction) (i32.const 10))
+            (i32.sub (i32.load8_u (i32.add (local.get $pointer) (local.get $at))) (i32.const 0x30))))
+          (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br $fraction)))
+        (if (i32.eqz (local.get $digits)) (then (return (i32.const -1))))
+        (block $scaled (loop $scale
+          (br_if $scaled (i32.eq (local.get $digits) (i32.const 3)))
+          (local.set $fraction (i32.mul (local.get $fraction) (i32.const 10)))
+          (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+          (br $scale)))))))
+    (global.set $dateTimeMs (f64.convert_i32_u (i32.add
+      (i32.mul (i32.add (i32.mul (i32.add (i32.mul (local.get $hours) (i32.const 60)) (local.get $minutes)) (i32.const 60)) (local.get $seconds))
+        (i32.const 1000))
+      (local.get $fraction))))
+    (local.get $at))
+
+  ;; The number of $text as a value of the date or time type $bit, or NaN
+  ;; when it is not a valid string of that type (the algorithm to convert
+  ;; a string to a number).
+  (func $dateParse (param $bit i32) (param $pointer i32) (param $length i32) (result f64)
+    (local $at i32) (local $week i32)
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_TIME_BIT)) (then
+      (if (i32.ne (call $dateTimeAt (local.get $pointer) (i32.const 0) (local.get $length)) (local.get $length)) (then (return (f64.const nan))))
+      (return (global.get $dateTimeMs))))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_MONTH_BIT)) (then
+      (if (i32.ne (call $dateMonthAt (local.get $pointer) (i32.const 0) (local.get $length)) (local.get $length)) (then (return (f64.const nan))))
+      (return (f64.convert_i32_s (i32.add (i32.mul (i32.sub (global.get $dateYear) (i32.const 1970)) (i32.const 12))
+        (i32.sub (global.get $dateMonth) (i32.const 1)))))))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_WEEK_BIT)) (then
+      ;; year "-W" week, the week from 1 to the year's last.
+      (local.set $at (call $dateYearAt (local.get $pointer) (i32.const 0) (local.get $length)))
+      (if (i32.lt_s (local.get $at) (i32.const 0)) (then (return (f64.const nan))))
+      (if (i32.eqz (i32.and (call $dateByteAt (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x2d))
+            (call $dateByteAt (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length) (i32.const 0x57))))
+        (then (return (f64.const nan))))
+      (local.set $week (call $dateTwoDigits (local.get $pointer) (i32.add (local.get $at) (i32.const 2)) (local.get $length)))
+      (if (i32.ne (i32.add (local.get $at) (i32.const 4)) (local.get $length)) (then (return (f64.const nan))))
+      (if (i32.or (i32.lt_s (local.get $week) (i32.const 1)) (i32.gt_s (local.get $week) (call $dateWeeksIn (global.get $dateYear))))
+        (then (return (f64.const nan))))
+      (return (f64.mul (f64.convert_i64_s (i64.add (call $dateWeekOneMonday (global.get $dateYear))
+        (i64.extend_i32_u (i32.mul (i32.sub (local.get $week) (i32.const 1)) (i32.const 7))))) (global.get $DATE_DAY_MS)))))
+    (local.set $at (call $dateDateAt (local.get $pointer) (i32.const 0) (local.get $length)))
+    (if (i32.lt_s (local.get $at) (i32.const 0)) (then (return (f64.const nan))))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_DATE_BIT)) (then
+      (if (i32.ne (local.get $at) (local.get $length)) (then (return (f64.const nan))))
+      (return (f64.mul (f64.convert_i64_s (global.get $dateDays)) (global.get $DATE_DAY_MS)))))
+    ;; datetime-local: a date, "T" or a space, and a time.
+    (if (i32.eqz (i32.or (call $dateByteAt (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x54))
+          (call $dateByteAt (local.get $pointer) (local.get $at) (local.get $length) (i32.const 0x20))))
+      (then (return (f64.const nan))))
+    (if (i32.ne (call $dateTimeAt (local.get $pointer) (i32.add (local.get $at) (i32.const 1)) (local.get $length)) (local.get $length))
+      (then (return (f64.const nan))))
+    (f64.add (f64.mul (f64.convert_i64_s (global.get $dateDays)) (global.get $DATE_DAY_MS)) (global.get $dateTimeMs)))
+
+  ;; Writes $value in decimal at $at, zero-padded to $width digits; the
+  ;; position after it.
+  (func $dateWriteNumber (param $at i32) (param $value i32) (param $width i32) (result i32)
+    (local $digits i32) (local $rest i32) (local $end i32)
+    (local.set $rest (local.get $value))
+    (local.set $digits (i32.const 1))
+    (block $counted (loop $count
+      (local.set $rest (i32.div_u (local.get $rest) (i32.const 10)))
+      (br_if $counted (i32.eqz (local.get $rest)))
+      (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+      (br $count)))
+    (if (i32.lt_u (local.get $digits) (local.get $width)) (then (local.set $digits (local.get $width))))
+    (local.set $end (i32.add (local.get $at) (local.get $digits)))
+    (block $written (loop $write
+      (br_if $written (i32.eqz (local.get $digits)))
+      (local.set $digits (i32.sub (local.get $digits) (i32.const 1)))
+      (i32.store8 (i32.add (local.get $at) (local.get $digits)) (i32.add (i32.const 0x30) (i32.rem_u (local.get $value) (i32.const 10))))
+      (local.set $value (i32.div_u (local.get $value) (i32.const 10)))
+      (br $write)))
+    (local.get $end))
+
+  (func $dateWriteByte (param $at i32) (param $byte i32) (result i32)
+    (i32.store8 (local.get $at) (local.get $byte))
+    (i32.add (local.get $at) (i32.const 1)))
+
+  ;; Writes the date of day number $days at $at; the position after it.
+  (func $dateWriteDate (param $at i32) (param $days i64) (result i32)
+    (call $dateCivil (local.get $days))
+    (local.set $at (call $dateWriteNumber (local.get $at) (global.get $dateYear) (i32.const 4)))
+    (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x2d)))
+    (local.set $at (call $dateWriteNumber (local.get $at) (global.get $dateMonth) (i32.const 2)))
+    (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x2d)))
+    (call $dateWriteNumber (local.get $at) (global.get $dateDay) (i32.const 2)))
+
+  ;; Writes the time $ms milliseconds after midnight at $at, in the
+  ;; shortest valid time string: no seconds when they and the milliseconds
+  ;; are zero, and no trailing zeros in the fraction. The position after it.
+  (func $dateWriteTime (param $at i32) (param $ms i32) (result i32)
+    (local $fraction i32) (local $seconds i32) (local $width i32)
+    (local.set $fraction (i32.rem_u (local.get $ms) (i32.const 1000)))
+    (local.set $seconds (i32.rem_u (i32.div_u (local.get $ms) (i32.const 1000)) (i32.const 60)))
+    (local.set $at (call $dateWriteNumber (local.get $at) (i32.div_u (local.get $ms) (i32.const 3600000)) (i32.const 2)))
+    (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x3a)))
+    (local.set $at (call $dateWriteNumber (local.get $at) (i32.rem_u (i32.div_u (local.get $ms) (i32.const 60000)) (i32.const 60)) (i32.const 2)))
+    (if (i32.eqz (i32.or (local.get $seconds) (local.get $fraction))) (then (return (local.get $at))))
+    (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x3a)))
+    (local.set $at (call $dateWriteNumber (local.get $at) (local.get $seconds) (i32.const 2)))
+    (if (i32.eqz (local.get $fraction)) (then (return (local.get $at))))
+    (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x2e)))
+    (local.set $width (i32.const 3))
+    (block $trimmed (loop $trim
+      (br_if $trimmed (i32.rem_u (local.get $fraction) (i32.const 10)))
+      (local.set $fraction (i32.div_u (local.get $fraction) (i32.const 10)))
+      (local.set $width (i32.sub (local.get $width) (i32.const 1)))
+      (br $trim)))
+    (call $dateWriteNumber (local.get $at) (local.get $fraction) (local.get $width)))
+
+  ;; Gives the buffer's string up to $end as the output, in a transient
+  ;; copy: a sanitization of the old value that a value change reads
+  ;; writes the buffer again before the change copies the new value.
+  (func $dateOutput (param $end i32)
+    (local $length i32) (local $copy i32)
+    (local.set $length (i32.sub (local.get $end) (i32.const 0x036d7c00)))
+    (local.set $copy (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $copy) (i32.const 0x036d7c00) (local.get $length))
+    (call $setStringOutput (local.get $copy) (local.get $length)))
+
+  ;; $value modulo a day, exactly, as ECMAScript's % gives it, at or above
+  ;; zero: each subtraction takes the largest power-of-two multiple of a
+  ;; day not above the rest, which leaves no rounding error.
+  (func $dateTimeOfDay (param $value f64) (result f64)
+    (local $rest f64) (local $part f64)
+    (local.set $rest (f64.abs (local.get $value)))
+    (block $done (loop $reduce
+      (br_if $done (f64.lt (local.get $rest) (global.get $DATE_DAY_MS)))
+      (local.set $part (global.get $DATE_DAY_MS))
+      (block $largest (loop $double
+        (br_if $largest (f64.gt (f64.mul (local.get $part) (f64.const 2)) (local.get $rest)))
+        (local.set $part (f64.mul (local.get $part) (f64.const 2)))
+        (br $double)))
+      (local.set $rest (f64.sub (local.get $rest) (local.get $part)))
+      (br $reduce)))
+    (if (i32.and (f64.lt (local.get $value) (f64.const 0)) (f64.gt (local.get $rest) (f64.const 0)))
+      (then (local.set $rest (f64.sub (global.get $DATE_DAY_MS) (local.get $rest)))))
+    (local.get $rest))
+
+  ;; The value string of number $value for the date or time type $bit (the
+  ;; algorithm to convert a number to a string), as the output: 1, or 0
+  ;; when no valid string represents it (not finite, before 0001-01-01, or
+  ;; past the range of an ECMAScript Date). A time takes any finite $value
+  ;; modulo a day; each type drops the parts it does not hold.
+  (func $dateSerialize (param $bit i32) (param $value f64) (result i32)
+    (local $at i32) (local $days i64) (local $ms i32) (local $months i64) (local $thursday i64) (local $first i64)
+    (if (i32.or (f64.ne (local.get $value) (local.get $value)) (f64.eq (f64.abs (local.get $value)) (f64.const inf)))
+      (then (return (i32.const 0))))
+    (local.set $at (i32.const 0x036d7c00))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_TIME_BIT)) (then
+      (local.set $at (call $dateWriteTime (local.get $at) (i32.trunc_f64_u (f64.floor (call $dateTimeOfDay (local.get $value))))))
+      (call $dateOutput (local.get $at))
+      (return (i32.const 1))))
+    (if (f64.gt (f64.abs (local.get $value)) (global.get $DATE_LIMIT_MS)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_MONTH_BIT)) (then
+      (local.set $months (i64.trunc_f64_s (f64.floor (local.get $value))))
+      ;; The months from 0001-01, which must not be negative.
+      (local.set $months (i64.add (local.get $months) (i64.const 23628)))
+      (if (i64.lt_s (local.get $months) (i64.const 0)) (then (return (i32.const 0))))
+      (if (i64.gt_s (local.get $months) (i64.const 3309120)) (then (return (i32.const 0))))
+      (local.set $at (call $dateWriteNumber (local.get $at) (i32.wrap_i64 (i64.add (i64.div_u (local.get $months) (i64.const 12)) (i64.const 1))) (i32.const 4)))
+      (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x2d)))
+      (local.set $at (call $dateWriteNumber (local.get $at) (i32.wrap_i64 (i64.add (i64.rem_u (local.get $months) (i64.const 12)) (i64.const 1))) (i32.const 2)))
+      (call $dateOutput (local.get $at))
+      (return (i32.const 1))))
+    (local.set $days (i64.trunc_f64_s (f64.floor (f64.div (local.get $value) (global.get $DATE_DAY_MS)))))
+    (if (i64.lt_s (local.get $days) (global.get $DATE_FIRST_DAY)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_WEEK_BIT)) (then
+      ;; The week-year is the year of the week's Thursday.
+      (local.set $thursday (i64.add (i64.sub (local.get $days) (i64.extend_i32_u (call $dateWeekday (local.get $days)))) (i64.const 3)))
+      (if (i64.lt_s (local.get $thursday) (global.get $DATE_FIRST_DAY)) (then (return (i32.const 0))))
+      (call $dateCivil (local.get $thursday))
+      (local.set $first (call $dateWeekOneMonday (global.get $dateYear)))
+      (local.set $at (call $dateWriteNumber (local.get $at) (global.get $dateYear) (i32.const 4)))
+      (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x2d)))
+      (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x57)))
+      (local.set $at (call $dateWriteNumber (local.get $at)
+        (i32.wrap_i64 (i64.add (i64.div_s (i64.sub (local.get $thursday) (i64.add (local.get $first) (i64.const 3))) (i64.const 7)) (i64.const 1)))
+        (i32.const 2)))
+      (call $dateOutput (local.get $at))
+      (return (i32.const 1))))
+    (local.set $at (call $dateWriteDate (local.get $at) (local.get $days)))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_DATETIME_LOCAL_BIT)) (then
+      ;; A valid normalized local date and time string: "T" and the
+      ;; shortest time.
+      (local.set $ms (i32.trunc_f64_u (f64.floor (f64.sub (local.get $value)
+        (f64.mul (f64.convert_i64_s (local.get $days)) (global.get $DATE_DAY_MS))))))
+      (local.set $at (call $dateWriteByte (local.get $at) (i32.const 0x54)))
+      (local.set $at (call $dateWriteTime (local.get $at) (local.get $ms)))))
+    (call $dateOutput (local.get $at))
+    (i32.const 1))
+
+  ;; The value sanitization algorithm of the date or time type $bit, as
+  ;; the output: a valid string stays (a datetime-local value becomes its
+  ;; valid normalized local date and time string); any other value becomes
+  ;; the empty string.
+  (func $dateSanitize (param $bit i32) (param $pointer i32) (param $length i32)
+    (local $value f64)
+    (local.set $value (call $dateParse (local.get $bit) (local.get $pointer) (local.get $length)))
+    (if (f64.ne (local.get $value) (local.get $value)) (then (call $setStringOutput (i32.const 0) (i32.const 0)) (return)))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_DATETIME_LOCAL_BIT))
+      (then (if (call $dateSerialize (local.get $bit) (local.get $value)) (then (return)))
+        (call $setStringOutput (i32.const 0) (i32.const 0)) (return)))
+    (call $setStringOutput (local.get $pointer) (local.get $length)))
+
+  ;; The number of attribute $name of date or time input $index, NaN when
+  ;; it is absent or not a valid string of the type.
+  (func $dateAttribute (param $index i32) (param $bit i32) (param $name i32) (param $nameLength i32) (result f64)
+    (local $attribute i32)
+    (global.set $numberDecimals (i32.const 0))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (local.get $name) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (f64.const nan))))
+    (call $dateParse (local.get $bit) (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+
+  ;; The step scale factor of type $bit: a day for date, a week for week,
+  ;; a second for time and datetime-local, and 1 for month.
+  (func $dateStepScale (param $bit i32) (result f64)
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_DATE_BIT)) (then (return (global.get $DATE_DAY_MS))))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_WEEK_BIT)) (then (return (f64.mul (global.get $DATE_DAY_MS) (f64.const 7)))))
+    (if (i32.eq (local.get $bit) (global.get $INPUT_TYPE_MONTH_BIT)) (then (return (f64.const 1))))
+    (f64.const 1000))
+
+  ;; The allowed value step of date or time input $index in the units of
+  ;; its numbers: the step attribute times the step scale factor, else
+  ;; the default step (1 day, 1 month, 1 week, 60 seconds); NaN for
+  ;; "any". Pinned: date, month and week round a step to a whole number of
+  ;; days, months or weeks, at least 1, as Chrome does (HTML leaves a
+  ;; fractional day undefined).
+  (func $dateStep (param $index i32) (param $bit i32) (result f64)
+    (local $attribute i32) (local $step f64) (local $whole i32)
+    (local.set $whole (i32.ne (i32.and (local.get $bit) (i32.or (global.get $INPUT_TYPE_DATE_BIT)
+      (i32.or (global.get $INPUT_TYPE_MONTH_BIT) (global.get $INPUT_TYPE_WEEK_BIT)))) (i32.const 0)))
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036f9408) (i32.const 4)))
+    (local.set $step (f64.const nan))
+    (if (local.get $attribute) (then
+      (if (call $attributeNameMatches (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+            (i32.const 0x036f940d) (i32.const 3) (i32.const 1))
+        (then (global.set $numberDecimals (i32.const 0)) (return (f64.const nan))))
+      (local.set $step (call $numberParse (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))))
+    (global.set $numberDecimals (i32.const 0))
+    (if (i32.eqz (f64.gt (local.get $step) (f64.const 0)))
+      (then (local.set $step (select (f64.const 1) (f64.const 60) (local.get $whole)))))
+    (if (local.get $whole) (then (local.set $step (f64.max (f64.const 1) (f64.nearest (local.get $step))))))
+    (f64.mul (local.get $step) (call $dateStepScale (local.get $bit))))
+
+  ;; The step base of date or time input $index: its minimum, else the
+  ;; number of its value content attribute, else the type's default step
+  ;; base (1970-W01 for week, 0 for the others).
+  (func $dateStepBase (param $index i32) (param $bit i32) (result f64)
+    (local $base f64)
+    (local.set $base (call $dateAttribute (local.get $index) (local.get $bit) (i32.const 0x036f9400) (i32.const 3)))
+    (if (f64.eq (local.get $base) (local.get $base)) (then (return (local.get $base))))
+    (local.set $base (call $dateAttribute (local.get $index) (local.get $bit) (i32.const 0x036e5830) (i32.const 5)))
+    (if (f64.eq (local.get $base) (local.get $base)) (then (return (local.get $base))))
+    (select (global.get $DATE_WEEK_BASE) (f64.const 0) (i32.eq (local.get $bit) (global.get $INPUT_TYPE_WEEK_BIT))))
+
+  ;; Whether valueAsDate applies to input $index: date, month, week and time.
+  (func $dateAsDateApplies (param $index i32) (result i32)
+    (i32.ne (i32.and (call $selectorInputTypeBit (local.get $index))
+      (i32.xor (global.get $INPUT_TYPES_DATE) (global.get $INPUT_TYPE_DATETIME_LOCAL_BIT))) (i32.const 0)))
+
+  ;; Whether valueAsDate applies to the element: the setter throws an
+  ;; InvalidStateError before it checks its value when it does not.
+  (func (export "input_control_value_as_date_applies") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $dateAsDateApplies (i32.wrap_i64 (local.get $handle))))
+
+  ;; valueAsDate: the time value of the Date of the value of a date, month,
+  ;; week or time input (a month's first day at midnight UTC), NaN for an
+  ;; empty value or another element; the binding gives null for NaN.
+  (func (export "input_control_value_as_date") (param $handle i64) (result f64)
+    (local $index i32) (local $value f64) (local $months i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (f64.const nan))))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.eqz (call $dateAsDateApplies (local.get $index))) (then (return (f64.const nan))))
+    (local.set $value (call $numberValue (local.get $index)))
+    (if (i32.or (f64.ne (local.get $value) (local.get $value))
+          (i32.ne (call $inputDateBit (local.get $index)) (global.get $INPUT_TYPE_MONTH_BIT)))
+      (then (return (local.get $value))))
+    (local.set $months (i64.add (i64.trunc_f64_s (local.get $value)) (i64.const 23628)))
+    (f64.mul (f64.convert_i64_s (call $dateDaysFromCivil
+        (i32.wrap_i64 (i64.add (i64.div_u (local.get $months) (i64.const 12)) (i64.const 1)))
+        (i32.wrap_i64 (i64.add (i64.rem_u (local.get $months) (i64.const 12)) (i64.const 1))) (i32.const 1)))
+      (global.get $DATE_DAY_MS)))
+
+  ;; The valueAsDate setter with the time value $time of a Date, or NaN for
+  ;; null or an invalid Date (the binding throws a TypeError for anything
+  ;; else): NaN sets the empty value; a time value sets the value that
+  ;; represents it (for month, its UTC year and month). NUMBER_STEP_*, and
+  ;; NUMBER_STEP_NOT_APPLICABLE for an element that valueAsDate does not
+  ;; apply to.
+  (func (export "input_control_value_as_date_set") (param $handle i64) (param $time f64) (result i32)
+    (local $index i32) (local $value f64)
+    (call $beginOperation)
+    ;; The document log has no operation for this change
+    ;; (document-log.watpart): a recording or gated document refuses it.
+    (if (call $logRefusesUnlogged (local.get $handle)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.eqz (call $dateAsDateApplies (local.get $index))) (then (return (global.get $NUMBER_STEP_NOT_APPLICABLE))))
+    (local.set $value (local.get $time))
+    (if (i32.and (f64.eq (local.get $time) (local.get $time))
+          (i32.eq (call $inputDateBit (local.get $index)) (global.get $INPUT_TYPE_MONTH_BIT)))
+      (then
+        (if (i32.or (f64.gt (f64.abs (local.get $time)) (global.get $DATE_LIMIT_MS))
+              (f64.lt (f64.floor (f64.div (local.get $time) (global.get $DATE_DAY_MS))) (f64.convert_i64_s (global.get $DATE_FIRST_DAY))))
+          (then (local.set $value (f64.const nan)))
+          (else
+            (call $dateCivil (i64.trunc_f64_s (f64.floor (f64.div (local.get $time) (global.get $DATE_DAY_MS)))))
+            (local.set $value (f64.convert_i32_s (i32.add (i32.mul (i32.sub (global.get $dateYear) (i32.const 1970)) (i32.const 12))
+              (i32.sub (global.get $dateMonth) (i32.const 1)))))))))
+    (if (f64.ne (local.get $value) (local.get $value))
+      (then
+        (if (i32.eq (call $inputControlValueSetSteps (local.get $index) (i32.const 0) (i32.const 0)) (i32.const 2))
+          (then (return (global.get $NUMBER_STEP_CHANGED))))
+        (return (global.get $NUMBER_STEP_UNCHANGED))))
+    (call $numberValueWrite (local.get $index) (local.get $value)))

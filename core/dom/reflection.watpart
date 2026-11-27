@@ -1,0 +1,451 @@
+  ;; Reflected IDL attributes (HTML "Reflecting content attributes in IDL
+  ;; attributes"): strings, booleans, enumerated attributes limited to
+  ;; known values, nullable enumerated attributes, the integer reflections,
+  ;; and the boolean states of translate, draggable, spellcheck and
+  ;; writingSuggestions. A URL reflection resolves in url.watpart.
+  ;;
+  ;; The table at $reflectionTable comes from the "reflections" binding of
+  ;; dom-interfaces.json (core/tools/generate-dom-interfaces.js). The id of a
+  ;; reflection is its 0-based position. An entry is u8 kind, then the
+  ;; content attribute as a length-prefixed (u8) string, then:
+  ;;
+  ;; - Kinds 1 (enumerated) and 2 (nullable enumerated): u8 flags (1: an
+  ;;   empty value counts as a missing attribute; 2: a missing attribute of
+  ;;   an autocapitalize-and-autocorrect inheriting element takes the value
+  ;;   of its form owner), u8 keyword count, for each keyword the attribute
+  ;;   value and the value that the getter returns, then the missing-value
+  ;;   default and the invalid-value default. A nullable reflection without
+  ;;   its attribute is null.
+  ;; - Kinds 3 (unsigned long), 4 (unsigned long limited to values above
+  ;;   zero with fallback), 5 (unsigned long limited to values above zero),
+  ;;   6 (long) and 7 (long limited to non-negative values): i32 default.
+  ;; - Kind 8 (unsigned long clamped to a range): i32 minimum, i32 maximum,
+  ;;   i32 default.
+  ;; - Kind 9 (boolean state): u8 count and the values of the true state,
+  ;;   u8 count and the values of the false state, u8 state of an invalid
+  ;;   value (0 the default state, 1 true, 2 false), u8 rule of the default
+  ;;   state (0 the state of the parent element, true without one; 1 true
+  ;;   for an img element and an a element with an href attribute).
+  ;; - Kinds 10 (string: the attribute value or the empty string), 11
+  ;;   (boolean: the attribute's presence), 12 (URL: the attribute parsed
+  ;;   against the document base URL, url.watpart) and 13 (as 12, with the
+  ;;   document URL for a missing or empty attribute): no data.
+  ;;
+  ;; Kind 0 ends the table.
+  (data (i32.const 0x036cd420) "img")
+  (data (i32.const 0x036cd424) "a")
+  (data (i32.const 0x036cd428) "href")
+  (data (i32.const 0x036cd430) "object")
+  (data (i32.const 0x036cd900) "reflection: no reflected attribute \00")
+  (data (i32.const 0x036cd930) " is in the table\00")
+  (data (i32.const 0x036cd460) ": the value \00")
+  (data (i32.const 0x036cd470) " is outside the reflected range\00")
+
+  (func $reflectString (param $pointer i32) (result i32)
+    (i32.add (local.get $pointer) (i32.add (i32.const 1) (i32.load8_u (local.get $pointer)))))
+
+  ;; The pointer past $count length-prefixed strings at $pointer.
+  (func $reflectStrings (param $pointer i32) (param $count i32) (result i32)
+    (block $done (loop $strings
+      (br_if $done (i32.eqz (local.get $count)))
+      (local.set $pointer (call $reflectString (local.get $pointer)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $strings)))
+    (local.get $pointer))
+
+  ;; The pointer past the content attribute of the entry at $entry.
+  (func $reflectData (param $entry i32) (result i32)
+    (call $reflectString (i32.add (local.get $entry) (i32.const 1))))
+
+  ;; The pointer past the entry at $entry.
+  (func $reflectEntryEnd (param $entry i32) (result i32)
+    (local $kind i32) (local $pointer i32)
+    (local.set $kind (i32.load8_u (local.get $entry)))
+    (local.set $pointer (call $reflectData (local.get $entry)))
+    (if (i32.ge_u (local.get $kind) (i32.const 10)) (then (return (local.get $pointer))))
+    (if (i32.le_u (local.get $kind) (i32.const 2))
+      (then
+        (return (call $reflectStrings (i32.add (local.get $pointer) (i32.const 2))
+          (i32.add (i32.shl (i32.load8_u offset=1 (local.get $pointer)) (i32.const 1)) (i32.const 2))))))
+    (if (i32.le_u (local.get $kind) (i32.const 7)) (then (return (i32.add (local.get $pointer) (i32.const 4)))))
+    (if (i32.eq (local.get $kind) (i32.const 8)) (then (return (i32.add (local.get $pointer) (i32.const 12)))))
+    (local.set $pointer (call $reflectStrings (i32.add (local.get $pointer) (i32.const 1)) (i32.load8_u (local.get $pointer))))
+    (local.set $pointer (call $reflectStrings (i32.add (local.get $pointer) (i32.const 1)) (i32.load8_u (local.get $pointer))))
+    (i32.add (local.get $pointer) (i32.const 2)))
+
+  ;; The entry of reflection $id, or 0.
+  (func $reflectEntry (param $id i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (global.get $reflectionTable))
+    (block $done (loop $entries
+      (if (i32.eqz (i32.load8_u (local.get $entry))) (then (return (i32.const 0))))
+      (br_if $done (i32.eqz (local.get $id)))
+      (local.set $entry (call $reflectEntryEnd (local.get $entry)))
+      (local.set $id (i32.sub (local.get $id) (i32.const 1)))
+      (br $entries)))
+    (local.get $entry))
+
+  (func $reflectFail (param $id i32)
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036cd900))
+    (call $textAppendNumber (f64.convert_i32_u (local.get $id)))
+    (call $textAppendPiece (i32.const 0x036cd930))
+    (call $textFail (i32.const 14)))
+
+  ;; The entry of reflection $id when its kind is from $low to $high;
+  ;; otherwise 0 with a RangeError.
+  (func $reflectEntryOfKind (param $id i32) (param $low i32) (param $high i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $reflectEntry (local.get $id)))
+    (if (i32.or (i32.eqz (local.get $entry))
+          (i32.or (i32.lt_u (i32.load8_u (local.get $entry)) (local.get $low))
+            (i32.gt_u (i32.load8_u (local.get $entry)) (local.get $high))))
+      (then (call $reflectFail (local.get $id)) (return (i32.const 0))))
+    (local.get $entry))
+
+  ;; Whether the $length bytes at $value, ASCII lowercased, are the keyword
+  ;; at $keyword (u8 length, bytes).
+  (func $reflectKeywordIs (param $value i32) (param $length i32) (param $keyword i32) (result i32)
+    (local $index i32) (local $byte i32)
+    (if (i32.ne (local.get $length) (i32.load8_u (local.get $keyword))) (then (return (i32.const 0))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $value) (local.get $index))))
+      (if (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 90)))
+        (then (local.set $byte (i32.add (local.get $byte) (i32.const 32)))))
+      (if (i32.ne (local.get $byte) (i32.load8_u (i32.add (i32.add (local.get $keyword) (i32.const 1)) (local.get $index))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 1))
+
+  ;; Whether the attribute value of $attribute is one of the $count
+  ;; strings at $pointer.
+  (func $reflectValueIn (param $attribute i32) (param $pointer i32) (param $count i32) (result i32)
+    (block $done (loop $values
+      (br_if $done (i32.eqz (local.get $count)))
+      (if (call $reflectKeywordIs (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+            (local.get $pointer))
+        (then (return (i32.const 1))))
+      (local.set $pointer (call $reflectString (local.get $pointer)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $values)))
+    (i32.const 0))
+
+  ;; The attribute record of the content attribute of $entry on $node, or 0.
+  (func $reflectAttribute (param $node i32) (param $entry i32) (result i32)
+    (call $findAttributeLowercase (local.get $node)
+      (i32.add (local.get $entry) (i32.const 2)) (i32.load8_u offset=1 (local.get $entry))))
+
+  (func $reflectOutput (param $string i32) (result i32)
+    (call $setStringOutput (i32.add (local.get $string) (i32.const 1)) (i32.load8_u (local.get $string)))
+    (i32.const 1))
+
+  ;; Whether element $index is an HTML element with local name $pointer.
+  (func $reflectHtmlIs (param $index i32) (param $pointer i32) (param $length i32) (result i32)
+    (call $formHtmlTag (local.get $index) (local.get $pointer) (local.get $length)))
+
+  ;; The enumerated value of $entry on element $index: 1 with the value as
+  ;; standard UTF-8 output, or 0 for null.
+  (func $reflectKeywordOf (param $index i32) (param $entry i32) (result i32)
+    (local $attribute i32) (local $pointer i32) (local $flags i32) (local $count i32) (local $owner i64)
+    (local.set $attribute (call $reflectAttribute (call $selectionNode (local.get $index)) (local.get $entry)))
+    (local.set $pointer (call $reflectData (local.get $entry)))
+    (local.set $flags (i32.load8_u (local.get $pointer)))
+    (local.set $count (i32.load8_u offset=1 (local.get $pointer)))
+    (local.set $pointer (i32.add (local.get $pointer) (i32.const 2)))
+    (if (i32.and (i32.and (local.get $flags) (i32.const 1)) (i32.ne (local.get $attribute) (i32.const 0)))
+      (then
+        (if (i32.eqz (i32.load offset=40 (local.get $attribute))) (then (local.set $attribute (i32.const 0))))))
+    (if (local.get $attribute)
+      (then
+        (block $done (loop $keywords
+          (br_if $done (i32.eqz (local.get $count)))
+          (if (call $reflectValueIn (local.get $attribute) (local.get $pointer) (i32.const 1))
+            (then (return (call $reflectOutput (call $reflectString (local.get $pointer))))))
+          (local.set $pointer (call $reflectStrings (local.get $pointer) (i32.const 2)))
+          (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+          (br $keywords)))
+        (return (call $reflectOutput (call $reflectString (local.get $pointer))))))
+    ;; An autocapitalize-and-autocorrect inheriting element: a listed
+    ;; element other than object.
+    (if (i32.and (i32.ne (i32.and (local.get $flags) (i32.const 2)) (i32.const 0))
+          (i32.and (call $inputControlListed (local.get $index))
+            (i32.eqz (call $reflectHtmlIs (local.get $index) (i32.const 0x036cd430) (i32.const 6)))))
+      (then
+        (local.set $owner (call $inputControlForm (local.get $index)))
+        (if (i64.ne (local.get $owner) (i64.const 0))
+          (then (return (call $reflectKeywordOf (i32.wrap_i64 (local.get $owner)) (local.get $entry)))))))
+    (if (i32.eq (i32.load8_u (local.get $entry)) (i32.const 2)) (then (return (i32.const 0))))
+    (call $reflectOutput (call $reflectStrings (local.get $pointer) (i32.shl (local.get $count) (i32.const 1)))))
+
+  ;; The value of enumerated reflection $id on element $handle: the value of
+  ;; the keyword that the attribute matches ASCII case-insensitively, else
+  ;; the invalid-value default, else (no attribute) the missing-value
+  ;; default. A nullable reflection without its attribute returns 0
+  ;; without an error (null). Standard UTF-8 output.
+  (func (export "element_reflect_keyword") (param $handle i64) (param $id i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $entry (call $reflectEntryOfKind (local.get $id) (i32.const 1) (i32.const 2)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $reflectKeywordOf (i32.wrap_i64 (local.get $handle)) (local.get $entry)))
+
+  ;; A string reflection (kind 10): the attribute value, or the empty
+  ;; string without the attribute. Standard UTF-8 output.
+  (func (export "element_reflect_string") (param $handle i64) (param $id i32) (result i32)
+    (local $entry i32) (local $attribute i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $entry (call $reflectEntryOfKind (local.get $id) (i32.const 10) (i32.const 10)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $attribute (call $reflectAttribute (call $selectionNode (i32.wrap_i64 (local.get $handle))) (local.get $entry)))
+    (if (local.get $attribute)
+      (then (call $setStringOutput (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+      (else (call $setStringOutput (i32.const 0) (i32.const 0))))
+    (i32.const 1))
+
+  ;; A boolean reflection (kind 11): whether the attribute is present.
+  (func (export "element_reflect_boolean") (param $handle i64) (param $id i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $entry (call $reflectEntryOfKind (local.get $id) (i32.const 11) (i32.const 11)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (i32.ne (call $reflectAttribute (call $selectionNode (i32.wrap_i64 (local.get $handle))) (local.get $entry)) (i32.const 0)))
+
+  (func $reflectIsSpace (param $byte i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+      (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 12)))
+        (i32.eq (local.get $byte) (i32.const 13)))))
+
+  ;; HTML's rules for parsing integers on the $length bytes at $value: the
+  ;; integer, or NaN for an error. The caller checks the range.
+  (func $reflectInteger (param $value i32) (param $length i32) (result f64)
+    (local $index i32) (local $byte i32) (local $negative i32) (local $number f64) (local $digits i32)
+    (block $skipped (loop $spaces
+      (br_if $skipped (i32.ge_u (local.get $index) (local.get $length)))
+      (br_if $skipped (i32.eqz (call $reflectIsSpace (i32.load8_u (i32.add (local.get $value) (local.get $index))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $spaces)))
+    (if (i32.lt_u (local.get $index) (local.get $length))
+      (then
+        (local.set $byte (i32.load8_u (i32.add (local.get $value) (local.get $index))))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+          (then
+            (local.set $negative (i32.eq (local.get $byte) (i32.const 45)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))))))
+    (block $done (loop $numbers
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $value) (local.get $index))))
+      (br_if $done (i32.or (i32.lt_u (local.get $byte) (i32.const 48)) (i32.gt_u (local.get $byte) (i32.const 57))))
+      (local.set $number (f64.add (f64.mul (local.get $number) (f64.const 10)) (f64.convert_i32_u (i32.sub (local.get $byte) (i32.const 48)))))
+      (local.set $digits (i32.const 1))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $numbers)))
+    (if (i32.eqz (local.get $digits)) (then (return (f64.const nan))))
+    (if (local.get $negative) (then (return (f64.add (f64.neg (local.get $number)) (f64.const 0)))))
+    (local.get $number))
+
+  ;; The i32 default of integer entry $entry.
+  (func $reflectNumberDefault (param $entry i32) (result f64)
+    (local $data i32)
+    (local.set $data (call $reflectData (local.get $entry)))
+    (f64.convert_i32_s (i32.load (select (i32.add (local.get $data) (i32.const 8)) (local.get $data)
+      (i32.eq (i32.load8_u (local.get $entry)) (i32.const 8))))))
+
+  ;; The smallest value of unsigned long entry $entry: 1 for a reflection
+  ;; limited to values above zero, else 0.
+  (func $reflectNumberMinimum (param $kind i32) (result f64)
+    (select (f64.const 1) (f64.const 0)
+      (i32.or (i32.eq (local.get $kind) (i32.const 4)) (i32.eq (local.get $kind) (i32.const 5)))))
+
+  ;; The value of integer reflection $id (kinds 3 to 8) on element $handle
+  ;; (HTML, "reflect", the getter steps of long and unsigned long): the
+  ;; parsed attribute in range, else (missing, an error or out of range) the
+  ;; default. A clamped reflection clamps a parsed value to its range.
+  (func (export "element_reflect_number") (param $handle i64) (param $id i32) (result f64)
+    (local $node i32) (local $entry i32) (local $kind i32) (local $data i32) (local $attribute i32)
+    (local $number f64) (local $minimum f64) (local $maximum f64)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (f64.const 0))))
+    (local.set $entry (call $reflectEntryOfKind (local.get $id) (i32.const 3) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (f64.const 0))))
+    (local.set $kind (i32.load8_u (local.get $entry)))
+    (local.set $data (call $reflectData (local.get $entry)))
+    (local.set $attribute (call $reflectAttribute (local.get $node) (local.get $entry)))
+    (if (i32.eqz (local.get $attribute)) (then (return (call $reflectNumberDefault (local.get $entry)))))
+    (local.set $number (call $reflectInteger (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+    (if (f64.ne (local.get $number) (local.get $number)) (then (return (call $reflectNumberDefault (local.get $entry)))))
+    (local.set $minimum (call $reflectNumberMinimum (local.get $kind)))
+    (local.set $maximum (f64.const 2147483647))
+    (if (i32.eq (local.get $kind) (i32.const 6)) (then (local.set $minimum (f64.const -2147483648))))
+    (if (i32.eq (local.get $kind) (i32.const 8))
+      (then
+        (if (f64.lt (local.get $number) (f64.const 0)) (then (return (call $reflectNumberDefault (local.get $entry)))))
+        (local.set $minimum (f64.convert_i32_s (i32.load (local.get $data))))
+        (local.set $maximum (f64.convert_i32_s (i32.load offset=4 (local.get $data))))
+        (return (f64.min (f64.max (local.get $number) (local.get $minimum)) (local.get $maximum)))))
+    (if (i32.and (f64.ge (local.get $number) (local.get $minimum)) (f64.le (local.get $number) (local.get $maximum)))
+      (then (return (local.get $number))))
+    (call $reflectNumberDefault (local.get $entry)))
+
+  ;; The attribute value that setting the integer reflection of $entry
+  ;; (kinds 3 to 8) to $number (a
+  ;; number from ToNumber) writes (HTML, "reflect", the setter steps).
+  ;; Unsigned kinds: the value converted to unsigned long when it is from
+  ;; the smallest value to 2147483647, else the default. Long kinds: the
+  ;; value converted to long. NaN when the setter throws an IndexSizeError:
+  ;; zero for a reflection limited to values above zero without fallback,
+  ;; or a negative value for a reflection limited to non-negative values.
+  (func $reflectNumberSetterValue (param $entry i32) (param $number f64) (result f64)
+    (local $kind i32) (local $value f64)
+    (local.set $kind (i32.load8_u (local.get $entry)))
+    (if (f64.eq (f64.sub (local.get $number) (local.get $number)) (f64.const 0))
+      (then
+        (local.set $value (f64.trunc (local.get $number)))
+        (local.set $value (f64.sub (local.get $value)
+          (f64.mul (f64.floor (f64.div (local.get $value) (f64.const 4294967296))) (f64.const 4294967296))))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 6)) (i32.eq (local.get $kind) (i32.const 7)))
+      (then
+        (if (f64.gt (local.get $value) (f64.const 2147483647))
+          (then (local.set $value (f64.sub (local.get $value) (f64.const 4294967296)))))
+        (if (i32.and (i32.eq (local.get $kind) (i32.const 7)) (f64.lt (local.get $value) (f64.const 0)))
+          (then (return (f64.const nan))))
+        (return (f64.add (local.get $value) (f64.const 0)))))
+    (if (i32.and (i32.eq (local.get $kind) (i32.const 5)) (f64.eq (local.get $value) (f64.const 0)))
+      (then (return (f64.const nan))))
+    (if (i32.and (f64.ge (local.get $value) (call $reflectNumberMinimum (local.get $kind)))
+          (f64.le (local.get $value) (f64.const 2147483647)))
+      (then (return (local.get $value))))
+    (call $reflectNumberDefault (local.get $entry)))
+
+  ;; The boolean state of $entry (kind 9) on element $index.
+  (func $reflectStateOf (param $index i32) (param $entry i32) (result i32)
+    (local $data i32) (local $falseValues i32) (local $tail i32) (local $attribute i32) (local $node i32)
+    (local.set $data (call $reflectData (local.get $entry)))
+    (local.set $falseValues (call $reflectStrings (i32.add (local.get $data) (i32.const 1)) (i32.load8_u (local.get $data))))
+    (local.set $tail (call $reflectStrings (i32.add (local.get $falseValues) (i32.const 1)) (i32.load8_u (local.get $falseValues))))
+    (loop $elements
+      (local.set $node (call $selectionNode (local.get $index)))
+      (local.set $attribute (call $reflectAttribute (local.get $node) (local.get $entry)))
+      (if (local.get $attribute)
+        (then
+          (if (call $reflectValueIn (local.get $attribute) (i32.add (local.get $data) (i32.const 1)) (i32.load8_u (local.get $data)))
+            (then (return (i32.const 1))))
+          (if (call $reflectValueIn (local.get $attribute) (i32.add (local.get $falseValues) (i32.const 1)) (i32.load8_u (local.get $falseValues)))
+            (then (return (i32.const 0))))
+          (if (i32.eq (i32.load8_u (local.get $tail)) (i32.const 1)) (then (return (i32.const 1))))
+          (if (i32.eq (i32.load8_u (local.get $tail)) (i32.const 2)) (then (return (i32.const 0))))))
+      ;; The default state.
+      (if (i32.eq (i32.load8_u offset=1 (local.get $tail)) (i32.const 1))
+        (then
+          (if (call $reflectHtmlIs (local.get $index) (i32.const 0x036cd420) (i32.const 3)) (then (return (i32.const 1))))
+          (return (i32.and (call $reflectHtmlIs (local.get $index) (i32.const 0x036cd424) (i32.const 1))
+            (i32.ne (call $findAttributeLowercase (local.get $node) (i32.const 0x036cd428) (i32.const 4)) (i32.const 0))))))
+      (local.set $index (call $lookupParentElement (local.get $index)))
+      (br_if $elements (local.get $index)))
+    (i32.const 1))
+
+  ;; The boolean state of reflection $id (kind 9) on element $handle: the
+  ;; state of the attribute value, else (missing or invalid) the state that
+  ;; the entry gives.
+  (func (export "element_reflect_state") (param $handle i64) (param $id i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $entry (call $reflectEntryOfKind (local.get $id) (i32.const 9) (i32.const 9)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $reflectStateOf (i32.wrap_i64 (local.get $handle)) (local.get $entry)))
+
+  ;; The attribute value that setting the boolean state reflection of
+  ;; $entry to $value writes: the first value of the true state or of the
+  ;; false state, as a length-prefixed (u8) string.
+  (func $reflectStateSetterValue (param $entry i32) (param $value i32) (result i32)
+    (local $data i32)
+    (local.set $data (call $reflectData (local.get $entry)))
+    (if (local.get $value) (then (return (i32.add (local.get $data) (i32.const 1)))))
+    (local.set $data (call $reflectStrings (i32.add (local.get $data) (i32.const 1)) (i32.load8_u (local.get $data))))
+    (i32.add (local.get $data) (i32.const 1)))
+
+  ;; The setter of reflection $id on element $handle (HTML, "reflect", the
+  ;; setter steps) for the kinds whose setter does more than set the value
+  ;; it gets: a boolean (11) sets the empty value when $number is not 0,
+  ;; else removes the attribute; a nullable enumerated attribute (2)
+  ;; removes it for a null value ($valuePointer 0), else sets the value; an
+  ;; integer (3 to 8) sets the value of $reflectNumberSetterValue, or fails
+  ;; with an IndexSizeError; a boolean state (9) sets the value of the true
+  ;; state when $number is not 0, else of the false state. The change runs
+  ;; and enters the document log as setAttribute or removeAttribute of the
+  ;; content attribute. 1, or 0 with the error.
+  (func (export "element_reflect_set") (param $handle i64) (param $id i32) (param $number f64)
+    (param $valuePointer i32) (param $valueLength i32) (result i32)
+    (local $log i32) (local $entry i32) (local $kind i32) (local $value f64) (local $string i32)
+    (local $name i32) (local $nameLength i32) (local $remove i32) (local $result i32) (local $ok i32)
+    (local.set $log (call $logEnter (local.get $handle)))
+    (if (i32.lt_s (local.get $log) (i32.const 0)) (then (call $logLeave (i32.const 0)) (return (i32.const 0))))
+    (call $beginOperation)
+    (call $startRecords)
+    (local.set $entry (call $reflectEntry (local.get $id)))
+    (if (local.get $entry) (then (local.set $kind (i32.load8_u (local.get $entry)))))
+    (if (i32.eqz (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (local.get $kind) (i32.const 11)))
+          (i32.and (i32.ge_u (local.get $kind) (i32.const 3)) (i32.le_u (local.get $kind) (i32.const 9)))))
+      (then (call $reflectFail (local.get $id)) (call $logLeave (i32.const 0)) (return (i32.const 0))))
+    (local.set $name (i32.add (local.get $entry) (i32.const 2)))
+    (local.set $nameLength (i32.load8_u offset=1 (local.get $entry)))
+    (if (i32.eq (local.get $kind) (i32.const 11))
+      (then
+        (local.set $remove (f64.eq (local.get $number) (f64.const 0)))
+        (local.set $valueLength (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then (local.set $remove (i32.eqz (local.get $valuePointer)))))
+    (if (i32.eq (local.get $kind) (i32.const 9))
+      (then
+        (local.set $string (call $reflectStateSetterValue (local.get $entry) (f64.ne (local.get $number) (f64.const 0))))
+        (local.set $valuePointer (i32.add (local.get $string) (i32.const 1)))
+        (local.set $valueLength (i32.load8_u (local.get $string)))))
+    (if (i32.and (i32.ge_u (local.get $kind) (i32.const 3)) (i32.le_u (local.get $kind) (i32.const 8)))
+      (then
+        (local.set $value (call $reflectNumberSetterValue (local.get $entry) (local.get $number)))
+        (if (f64.ne (local.get $value) (local.get $value))
+          (then
+            (call $textBegin)
+            (call $textAppend (local.get $name) (local.get $nameLength))
+            (call $textAppendPiece (i32.const 0x036cd460))
+            (call $textAppendNumber (local.get $number))
+            (call $textAppendPiece (i32.const 0x036cd470))
+            (call $textFail (i32.const 8))
+            (call $logLeave (i32.const 0))
+            (return (i32.const 0))))
+        (local.set $valuePointer (call $cssNumberText (local.get $value)))
+        (local.set $valueLength (global.get $cssNumberTextLength))))
+    (if (local.get $remove)
+      (then
+        ;; Removing a missing attribute is no change: it answers 0 without
+        ;; an error, and the log does not record it.
+        (local.set $result (call $removeElementAttribute (local.get $handle) (local.get $name) (local.get $nameLength)))
+        (local.set $ok (i32.and (i32.ne (local.get $result) (i32.const 0)) (i32.eqz (global.get $errorKind))))
+        (if (i32.and (local.get $log) (local.get $ok))
+          (then
+            (call $logOpcode (global.get $DOM_BATCH_REMOVE_ATTRIBUTE))
+            (call $logNode (local.get $handle))
+            (call $logString (local.get $name) (local.get $nameLength))
+            (call $logOpcodeEnd)))
+        (call $logLeave (local.get $ok))
+        (return (i32.eqz (global.get $errorKind)))))
+    (if (i32.eqz (local.get $valuePointer)) (then (local.set $valuePointer (local.get $name))))
+    (local.set $result (call $setElementAttribute (local.get $handle) (i32.const 0) (i32.const 0)
+      (local.get $name) (local.get $nameLength) (local.get $valuePointer) (local.get $valueLength) (i32.const 0)))
+    (local.set $ok (i32.and (i32.ne (local.get $result) (i32.const 0)) (i32.eqz (global.get $errorKind))))
+    (if (i32.and (local.get $log) (local.get $ok))
+      (then
+        (call $logOpcode (global.get $DOM_BATCH_SET_ATTRIBUTE))
+        (call $logNode (local.get $handle))
+        (call $logString (i32.const 0) (i32.const 0))
+        (call $logString (local.get $name) (local.get $nameLength))
+        (call $logString (local.get $valuePointer) (local.get $valueLength))
+        (call $logOpcodeEnd)))
+    (call $logLeave (local.get $ok))
+    (local.get $ok))

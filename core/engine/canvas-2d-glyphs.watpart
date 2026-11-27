@@ -1,0 +1,436 @@
+  ;; ============================================================ glyph runs
+  ;;
+  ;; fillText and strokeText (plans/dom/PLAN-canvas-2d.md, slice 5). The facade
+  ;; shapes the text (src/dom/canvas-2d-text.js) and passes the glyphs of
+  ;; each font through the import buffer; this component places them as
+  ;; Chrome does and records the draw.
+  ;;
+  ;; Placement (Blink BaseRenderingContext2D::DrawTextInternal): the text
+  ;; draws at location = (x - alignFactor * w, y + baselineY), where
+  ;; alignFactor (0, 0.5 or 1) applies textAlign with the direction,
+  ;; baselineY applies textBaseline, and w is the smaller of the text's
+  ;; width and maxWidth. A maxWidth below the width draws under
+  ;; translate(location) and scale(maxWidth / width, 1). An x or y that is
+  ;; not finite, and a maxWidth that is not finite or not positive, draw
+  ;; nothing. text_draw_begin keeps the location and the scale for the
+  ;; draw of one call. Text space is the current transform times that
+  ;; translation and scale: px from the left end of the alphabetic
+  ;; baseline, y down.
+  ;;
+  ;; A text draw is a draw of the fill or stroke style (canvas-2d-layer.
+  ;; watpart): its paint, composite operation, shadow and filter apply as
+  ;; to a path. Chrome draws the text inside the draw; a maxWidth below
+  ;; the width scales the canvas there by maxWidth / width in x (single
+  ;; precision) and divides the location's x by the same factor. Skia
+  ;; evaluates a gradient or pattern in the local space of the draw, so
+  ;; the paint lies in the user space of the call, scaled by that factor
+  ;; (measured on the pinned Chrome: under a maxWidth scale a gradient
+  ;; scales with the text and does not move with its location). Paint
+  ;; blocks take that space through the paint adjustment of
+  ;; canvas-2d-paint.watpart. The bounds of the alpha reset are Blink's
+  ;; text bounds (text_draw_begin); a shadow's content bounds are the ink
+  ;; bounds in text space.
+  ;;
+  ;; Glyph run command (kind 12), one for each font of a fillText call:
+  ;;   4 index: the first glyph's vec2 in GEOMETRY; 8 color, 12 alpha as a
+  ;;   fill; 32 to 52 the run's transform: the text transform times the
+  ;;   font's skew; 56 its largest scale factor; 60 the clip entry; 64 the
+  ;;   glyph count (u32); 68 the font (u32, an index into the flush's font
+  ;;   list that the facade keeps); 72 the font size (f32 px); 80 and after
+  ;;   as any draw record (canvas-2d-core.watpart).
+  ;; Each glyph is two vec2 in GEOMETRY: the glyph origin x, y in the run's
+  ;; space, then the glyph identifier (f32) and 0. The rasterizer
+  ;; (src/dom/canvas-2d-raster.js) looks the glyphs up in the MSDF atlas of
+  ;; the font at the font size times the largest scale, in device pixels.
+  ;;
+  ;; A font that Chrome slants synthetically (Skia's fake italic) skews each
+  ;; glyph about its origin: x' = x + skew * y in text space, skew
+  ;; SYNTHETIC_OBLIQUE_SKEW. A run's transform carries the skew, and each
+  ;; glyph origin is stored unskewed so that the transform maps it back to
+  ;; its place.
+  ;;
+  ;; strokeText strokes the glyph outlines as a path in text space through
+  ;; the stroke of stroke() (canvas-2d-draw.watpart), so the line width,
+  ;; joins, caps and dashes apply in text space as in Chrome. The outlines
+  ;; go to path slot 1, the Path2D import slot; the facade forgets which
+  ;; Path2D that slot held.
+  ;;
+  ;; Import buffer: fill_text reads runs of a header (TEXT_RUN_*), the font
+  ;; (u32), the glyph count (u32), the font size in px (f32) and 1 for a
+  ;; synthetic oblique (u32), followed by 12 bytes for each glyph: x, y
+  ;; (f32, text space) and the glyph identifier (u32). stroke_text reads
+  ;; glyphs of a header (OUTLINE_*), x, y (f32), 1 for a synthetic oblique
+  ;; and the byte length of the outline (u32), the font size in px and the
+  ;; face's units per em (f64), followed by the outline's verb stream
+  ;; (core/engine/glyph-outlines.watpart: a verb byte, 0 move x, y; 1 line x,
+  ;; y; 2 quadratic cx, cy, x, y; 3 cubic six values; 4 close; values f32 in
+  ;; font units, y up).
+
+  (global $GLYPH_RUN_KIND i32 (i32.const 12))
+  ;; The glyph run command fields (above), and the import buffer layouts:
+  ;; a fill_text run header (TEXT_RUN_*) with its glyphs (TEXT_GLYPH_*),
+  ;; and a stroke_text outline header (OUTLINE_*).
+  (global $GLYPH_RUN_FIRST i32 (i32.const 4))
+  (global $GLYPH_RUN_COLOR i32 (i32.const 8))
+  (global $GLYPH_RUN_ALPHA i32 (i32.const 12))
+  (global $GLYPH_RUN_TRANSFORM i32 (i32.const 32))
+  (global $GLYPH_RUN_MAXIMUM_SCALE i32 (i32.const 56))
+  (global $GLYPH_RUN_CLIP i32 (i32.const 60))
+  (global $GLYPH_RUN_COUNT i32 (i32.const 64))
+  (global $GLYPH_RUN_FONT i32 (i32.const 68))
+  (global $GLYPH_RUN_FONT_SIZE i32 (i32.const 72))
+  (global $TEXT_RUN_HEADER_SIZE i32 (i32.const 16))
+  (global $TEXT_RUN_FONT i32 (i32.const 0))
+  (global $TEXT_RUN_COUNT i32 (i32.const 4))
+  (global $TEXT_RUN_FONT_SIZE i32 (i32.const 8))
+  (global $TEXT_RUN_OBLIQUE i32 (i32.const 12))
+  (global $TEXT_GLYPH_SIZE i32 (i32.const 12))
+  (global $TEXT_GLYPH_X i32 (i32.const 0))
+  (global $TEXT_GLYPH_Y i32 (i32.const 4))
+  (global $TEXT_GLYPH_ID i32 (i32.const 8))
+  (global $OUTLINE_HEADER_SIZE i32 (i32.const 32))
+  (global $OUTLINE_X i32 (i32.const 0))
+  (global $OUTLINE_Y i32 (i32.const 4))
+  (global $OUTLINE_OBLIQUE i32 (i32.const 8))
+  (global $OUTLINE_LENGTH i32 (i32.const 12))
+  (global $OUTLINE_FONT_SIZE i32 (i32.const 16))
+  (global $OUTLINE_UPEM i32 (i32.const 24))
+  (global $SYNTHETIC_OBLIQUE_SKEW f64 (f64.const -0.25))
+  (global $GLYPH_SLOT i32 (i32.const 1))
+  ;; The location and the maxWidth scale of the text draw; $textScaled is
+  ;; 1 when maxWidth scales the text.
+  (global $textX (mut f64) (f64.const 0)) (global $textY (mut f64) (f64.const 0))
+  (global $textScale (mut f64) (f64.const 1)) (global $textScaled (mut i32) (i32.const 0))
+  ;; The transform that text space replaced ($textOpen).
+  (global $textA (mut f64) (f64.const 1)) (global $textB (mut f64) (f64.const 0))
+  (global $textC (mut f64) (f64.const 0)) (global $textD (mut f64) (f64.const 1))
+  (global $textE (mut f64) (f64.const 0)) (global $textF (mut f64) (f64.const 0))
+  ;; Blink's text bounds of the draw in user space (text_draw_begin).
+  (global $textBoundsX (mut f64) (f64.const 0)) (global $textBoundsY (mut f64) (f64.const 0))
+  (global $textBoundsWidth (mut f64) (f64.const 0)) (global $textBoundsHeight (mut f64) (f64.const 0))
+
+  ;; Validates a fillText or strokeText call and keeps its location, its
+  ;; scale and its bounds. $hasMaxWidth is 1 when the call passed maxWidth;
+  ;; $ascent, $descent and $lineGap are the primary font's metrics of the
+  ;; layout. Returns 1 when the call draws, 0 when it draws nothing.
+  ;;
+  ;; The bounds (BaseRenderingContext2D::DrawTextInternal): from the
+  ;; location of the left end of the alphabetic baseline (single precision,
+  ;; as gfx::PointF holds it) and the drawn width, the line box around the
+  ;; text, a half font height wider on each side. The alpha reset of an
+  ;; opaque canvas covers them.
+  (func (export "text_draw_begin") (param $x f64) (param $y f64) (param $alignFactor f64) (param $baselineY f64)
+    (param $width f64) (param $maxWidth f64) (param $hasMaxWidth i32)
+    (param $ascent f64) (param $descent f64) (param $lineGap f64) (result i32)
+    (local $scale f64) (local $aligned f64) (local $locationX f64) (local $locationY f64) (local $height f64)
+    (if (i32.eqz (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))) (then (return (i32.const 0))))
+    (local.set $scale (f64.const 1))
+    (local.set $aligned (local.get $width))
+    (global.set $textScaled (i32.const 0))
+    (if (local.get $hasMaxWidth)
+      (then
+        (if (i32.eqz (i32.and (call $finite (local.get $maxWidth)) (f64.gt (local.get $maxWidth) (f64.const 0))))
+          (then (return (i32.const 0))))
+        (if (f64.lt (local.get $maxWidth) (local.get $width))
+          (then
+            (local.set $scale (f64.div (local.get $maxWidth) (local.get $width)))
+            (local.set $aligned (local.get $maxWidth))
+            (global.set $textScaled (i32.const 1))))))
+    (if (i32.eqz (call $invertible)) (then (return (i32.const 0))))
+    (global.set $textX (f64.sub (local.get $x) (f64.mul (local.get $alignFactor) (local.get $aligned))))
+    (global.set $textY (f64.add (local.get $y) (local.get $baselineY)))
+    (global.set $textScale (local.get $scale))
+    (local.set $locationX (call $single (f64.sub (call $single (local.get $x)) (f64.mul (local.get $alignFactor) (local.get $aligned)))))
+    (local.set $locationY (call $single (f64.add (local.get $y) (local.get $baselineY))))
+    (local.set $height (f64.add (local.get $ascent) (local.get $descent)))
+    (global.set $textBoundsX (call $single (f64.sub (local.get $locationX) (f64.div (local.get $height) (f64.const 2)))))
+    (global.set $textBoundsY (call $single (f64.sub (f64.sub (local.get $locationY) (local.get $ascent)) (local.get $lineGap))))
+    (global.set $textBoundsWidth (call $single (f64.add (local.get $aligned) (local.get $height))))
+    (global.set $textBoundsHeight (f64.add (f64.add (local.get $ascent) (local.get $descent)) (local.get $lineGap)))
+    (i32.const 1))
+
+  ;; Makes text space the current transform until $textClose: the current
+  ;; transform times translate(location) and the maxWidth scale. Paint
+  ;; blocks stay in the paint space of the draw ($textPaintSpace).
+  (func $textOpen
+    (global.set $textA (f64.load offset=0 (global.get $CURRENT)))
+    (global.set $textB (f64.load offset=8 (global.get $CURRENT)))
+    (global.set $textC (f64.load offset=16 (global.get $CURRENT)))
+    (global.set $textD (f64.load offset=24 (global.get $CURRENT)))
+    (global.set $textE (f64.load offset=32 (global.get $CURRENT)))
+    (global.set $textF (f64.load offset=40 (global.get $CURRENT)))
+    (call $transform (global.get $textScale) (f64.const 0) (f64.const 0) (f64.const 1)
+      (global.get $textX) (global.get $textY))
+    ;; Paint blocks keep the paint space: text space before the location,
+    ;; translate(-x / scale, -y).
+    (call $setPaintAdjust (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+      (f64.neg (f64.div (global.get $textX) (call $textPaintScale))) (f64.neg (global.get $textY))))
+
+  (func $textClose
+    (call $setTransform (global.get $textA) (global.get $textB) (global.get $textC) (global.get $textD)
+      (global.get $textE) (global.get $textF))
+    (call $textPaintSpace))
+
+  ;; The paint space of the draw outside text space: the current transform,
+  ;; scaled by the maxWidth factor.
+  (func $textPaintSpace
+    (if (global.get $textScaled)
+      (then (call $setPaintAdjust (call $textPaintScale) (f64.const 0) (f64.const 0) (f64.const 1)
+        (f64.const 0) (f64.const 0)))
+      (else (call $clearPaintAdjust))))
+
+  ;; Blink's maxWidth scale, in single precision (ClampTo<float>).
+  (func $textPaintScale (result f64)
+    (f64.promote_f32 (f32.demote_f64 (global.get $textScale))))
+
+  ;; The device bounds of the text-space rectangle $left, $top, $right,
+  ;; $bottom (the ink bounds, slanted by $textSkewedInk), outset by a pixel
+  ;; for the coverage's antialiasing, as a shadow's content bounds.
+  (func $shadowBoundsText (param $left f64) (param $top f64) (param $right f64) (param $bottom f64)
+    (call $shadowBoundsRect (local.get $left) (local.get $top)
+      (f64.sub (local.get $right) (local.get $left)) (f64.sub (local.get $bottom) (local.get $top)))
+    (global.set $shadowLeft (f64.sub (global.get $shadowLeft) (f64.const 1)))
+    (global.set $shadowTop (f64.sub (global.get $shadowTop) (f64.const 1)))
+    (global.set $shadowRight (f64.add (global.get $shadowRight) (f64.const 1)))
+    (global.set $shadowBottom (f64.add (global.get $shadowBottom) (f64.const 1))))
+
+  ;; Records the glyph runs of the import buffer ($length bytes) under
+  ;; the current transform (text space). Returns 1 when a run recorded, 0
+  ;; when nothing draws, or -1.
+  (func $fillGlyphRuns (param $length i32) (result i32)
+    (local $at i32) (local $end i32) (local $count i32) (local $result i32) (local $recorded i32)
+    (local.set $at (call $arrayBase (global.get $IMPORT)))
+    (local.set $end (i32.add (local.get $at) (local.get $length)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $count (i32.load offset=$TEXT_RUN_COUNT (local.get $at)))
+      (local.set $result (call $fillGlyphRun (i32.load offset=$TEXT_RUN_FONT (local.get $at)) (local.get $count)
+        (f64.promote_f32 (f32.load offset=$TEXT_RUN_FONT_SIZE (local.get $at)))
+        (select (global.get $SYNTHETIC_OBLIQUE_SKEW) (f64.const 0) (i32.load offset=$TEXT_RUN_OBLIQUE (local.get $at)))
+        (i32.add (local.get $at) (global.get $TEXT_RUN_HEADER_SIZE))))
+      (if (i32.lt_s (local.get $result) (i32.const 0)) (then (return (i32.const -1))))
+      (if (i32.eq (local.get $result) (i32.const 1)) (then (local.set $recorded (i32.const 1))))
+      (local.set $at (i32.add (local.get $at)
+        (i32.add (global.get $TEXT_RUN_HEADER_SIZE) (i32.mul (local.get $count) (global.get $TEXT_GLYPH_SIZE)))))
+      (br $each)))
+    (local.get $recorded))
+
+  ;; The ink bounds in text space of the runs of the import buffer ($length
+  ;; bytes), $inkX to $inkHeight, widened by a synthetic oblique's slant
+  ;; (x' = x + skew * y, skew below 0) when a run is slanted, into
+  ;; $inkLeft, $inkTop, $inkRight and $inkBottom.
+  (global $inkLeft (mut f64) (f64.const 0)) (global $inkTop (mut f64) (f64.const 0))
+  (global $inkRight (mut f64) (f64.const 0)) (global $inkBottom (mut f64) (f64.const 0))
+  (func $textSkewedInk (param $length i32) (param $inkX f64) (param $inkY f64) (param $inkWidth f64) (param $inkHeight f64)
+    (local $at i32) (local $end i32) (local $skew f64)
+    (local.set $at (call $arrayBase (global.get $IMPORT)))
+    (local.set $end (i32.add (local.get $at) (local.get $length)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (if (i32.load offset=$TEXT_RUN_OBLIQUE (local.get $at)) (then (local.set $skew (global.get $SYNTHETIC_OBLIQUE_SKEW))))
+      (local.set $at (i32.add (local.get $at)
+        (i32.add (global.get $TEXT_RUN_HEADER_SIZE)
+          (i32.mul (i32.load offset=$TEXT_RUN_COUNT (local.get $at)) (global.get $TEXT_GLYPH_SIZE)))))
+      (br $each)))
+    (global.set $inkLeft (f64.add (local.get $inkX)
+      (f64.mul (local.get $skew) (f64.max (f64.add (local.get $inkY) (local.get $inkHeight)) (f64.const 0)))))
+    (global.set $inkTop (local.get $inkY))
+    (global.set $inkRight (f64.sub (f64.add (local.get $inkX) (local.get $inkWidth))
+      (f64.mul (local.get $skew) (f64.max (f64.neg (local.get $inkY)) (f64.const 0)))))
+    (global.set $inkBottom (f64.add (local.get $inkY) (local.get $inkHeight))))
+
+  ;; Records the fill of $count glyphs at $source of font $font at
+  ;; $fontSize px, slanted by $skew (0, or -0.25 for a synthetic oblique).
+  ;; Returns 1, 0 when nothing draws, or -1.
+  (func $fillGlyphRun (param $font i32) (param $count i32) (param $fontSize f64) (param $skew f64) (param $source i32)
+    (result i32)
+    (local $first i32) (local $block i32) (local $record i32) (local $index i32)
+    (local $color i32) (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $y f32)
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $first (call $arrayCount (global.get $GEOMETRY)))
+    (local.set $block (call $reserve (global.get $GEOMETRY) (i32.const 8) (i32.shl (local.get $count) (i32.const 1))))
+    (if (i32.eqz (local.get $block)) (then (return (i32.const -1))))
+    (local.set $record (call $reserveDraw))
+    (if (i32.le_s (local.get $record) (i32.const 0))
+      (then
+        (call $arraySetCount (global.get $GEOMETRY) (local.get $first))
+        (return (local.get $record))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      ;; The run's transform maps (x - skew * y, y) to (x, y).
+      (local.set $y (f32.load offset=$TEXT_GLYPH_Y (local.get $source)))
+      (f32.store offset=0 (local.get $block)
+        (f32.demote_f64 (f64.sub (f64.promote_f32 (f32.load offset=$TEXT_GLYPH_X (local.get $source)))
+          (f64.mul (local.get $skew) (f64.promote_f32 (local.get $y))))))
+      (f32.store offset=4 (local.get $block) (local.get $y))
+      (f32.store offset=8 (local.get $block) (f32.convert_i32_u (i32.load offset=$TEXT_GLYPH_ID (local.get $source))))
+      (f32.store offset=12 (local.get $block) (f32.const 0))
+      (local.set $block (i32.add (local.get $block) (i32.const 16)))
+      (local.set $source (i32.add (local.get $source) (global.get $TEXT_GLYPH_SIZE)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.set $color (i32.load offset=64 (global.get $CURRENT)))
+    ;; The text transform times [1 skew; 0 1].
+    (local.set $a (f64.load offset=0 (global.get $CURRENT)))
+    (local.set $b (f64.load offset=8 (global.get $CURRENT)))
+    (local.set $c (f64.add (f64.load offset=16 (global.get $CURRENT)) (f64.mul (local.get $a) (local.get $skew))))
+    (local.set $d (f64.add (f64.load offset=24 (global.get $CURRENT)) (f64.mul (local.get $b) (local.get $skew))))
+    (i32.store offset=0 (local.get $record) (global.get $GLYPH_RUN_KIND))
+    (i32.store offset=$GLYPH_RUN_FIRST (local.get $record) (local.get $first))
+    (i32.store offset=$GLYPH_RUN_COLOR (local.get $record) (local.get $color))
+    (f32.store offset=$GLYPH_RUN_ALPHA (local.get $record) (call $paintAlpha))
+    ;; The transform: a, b, c, d, e, f (f32).
+    (f32.store offset=$GLYPH_RUN_TRANSFORM (local.get $record) (f32.demote_f64 (local.get $a)))
+    (f32.store offset=36 (local.get $record) (f32.demote_f64 (local.get $b)))
+    (f32.store offset=40 (local.get $record) (f32.demote_f64 (local.get $c)))
+    (f32.store offset=44 (local.get $record) (f32.demote_f64 (local.get $d)))
+    (f32.store offset=48 (local.get $record) (f32.demote_f64 (f64.load offset=32 (global.get $CURRENT))))
+    (f32.store offset=52 (local.get $record) (f32.demote_f64 (f64.load offset=40 (global.get $CURRENT))))
+    (f32.store offset=$GLYPH_RUN_MAXIMUM_SCALE (local.get $record)
+      (call $maximumScale (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+    (i32.store offset=$GLYPH_RUN_COUNT (local.get $record) (local.get $count))
+    (i32.store offset=$GLYPH_RUN_FONT (local.get $record) (local.get $font))
+    (f32.store offset=$GLYPH_RUN_FONT_SIZE (local.get $record) (f32.demote_f64 (local.get $fontSize)))
+    (i32.const 1))
+
+  ;; fillText: the glyph runs of the import buffer ($length bytes), with
+  ;; the shadow pass first. $inkX to $inkHeight: the layout's ink bounds in
+  ;; text space. The bounds of the draw are those of text_draw_begin.
+  (func (export "fill_text") (param $length i32)
+    (param $inkX f64) (param $inkY f64) (param $inkWidth f64) (param $inkHeight f64) (result i32)
+    (local $shadow i32) (local $result i32)
+    (call $textPaintSpace)
+    (local.set $shadow (call $shadowOpen (i32.const 0) (i32.const 0)))
+    (if (i32.gt_s (local.get $shadow) (i32.const 0))
+      (then
+        (call $textOpen)
+        (call $textSkewedInk (local.get $length) (local.get $inkX) (local.get $inkY) (local.get $inkWidth) (local.get $inkHeight))
+        (call $shadowBoundsText (global.get $inkLeft) (global.get $inkTop) (global.get $inkRight) (global.get $inkBottom))
+        (local.set $result (call $fillGlyphRuns (local.get $length)))
+        (call $textClose)
+        (local.set $shadow (call $shadowClose (local.get $result)))))
+    (if (i32.lt_s (local.get $shadow) (i32.const 0)) (then (return (call $textEnd (i32.const -1)))))
+    (if (i32.lt_s (call $drawOpen (i32.const 0)) (i32.const 0)) (then (return (call $textEnd (i32.const -1)))))
+    (call $compositeBounds (global.get $textBoundsX) (global.get $textBoundsY) (global.get $textBoundsWidth)
+      (global.get $textBoundsHeight) (f64.const 0))
+    (call $textOpen)
+    (local.set $result (call $textResult (call $fillGlyphRuns (local.get $length))))
+    (call $textClose)
+    (call $textEnd (call $drawClose (local.get $result))))
+
+  ;; Ends a text draw: paint blocks take the current transform again.
+  ;; Returns $result.
+  (func $textEnd (param $result i32) (result i32)
+    (call $clearPaintAdjust)
+    (local.get $result))
+
+  ;; The result of a text draw's own pass. Chrome draws text that draws no
+  ;; glyph too ("so compositing operations (eg, a "copy" op) still work"):
+  ;; measured on the pinned Chrome, fillText("") and strokeText("") under
+  ;; copy or source-in clear the clipping region. So the pass counts as
+  ;; drawn unless the clipping region is empty.
+  (func $textResult (param $result i32) (result i32)
+    (if (i32.ne (local.get $result) (i32.const 0)) (then (return (local.get $result))))
+    (i32.ne (call $clipEntry) (i32.const -2)))
+
+  ;; The glyph outlines of the import buffer ($length bytes) as path slot 1
+  ;; in text space. Returns 1 or -1.
+  (func $glyphOutlinePath (param $length i32) (result i32)
+    (local $at i32) (local $end i32) (local $outlineEnd i32) (local $verb i32) (local $result i32)
+    (local $x f64) (local $y f64) (local $scale f64)
+    (call $pathClear (global.get $GLYPH_SLOT))
+    (local.set $at (call $arrayBase (global.get $IMPORT)))
+    (local.set $end (i32.add (local.get $at) (local.get $length)))
+    (block $glyphs (loop $glyph
+      (br_if $glyphs (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $x (f64.promote_f32 (f32.load offset=$OUTLINE_X (local.get $at))))
+      (local.set $y (f64.promote_f32 (f32.load offset=$OUTLINE_Y (local.get $at))))
+      ;; The scale from font units to px, in single precision.
+      (local.set $scale (f64.promote_f32 (f32.demote_f64
+        (f64.div (f64.load offset=$OUTLINE_FONT_SIZE (local.get $at)) (f64.load offset=$OUTLINE_UPEM (local.get $at))))))
+      (global.set $outlineSkew
+        (select (global.get $SYNTHETIC_OBLIQUE_SKEW) (f64.const 0) (i32.load offset=$OUTLINE_OBLIQUE (local.get $at))))
+      (local.set $outlineEnd (i32.add (i32.add (local.get $at) (global.get $OUTLINE_HEADER_SIZE))
+        (i32.load offset=$OUTLINE_LENGTH (local.get $at))))
+      (local.set $at (i32.add (local.get $at) (global.get $OUTLINE_HEADER_SIZE)))
+      (block $verbs (loop $each
+        (br_if $verbs (i32.ge_u (local.get $at) (local.get $outlineEnd)))
+        (local.set $verb (i32.load8_u (local.get $at)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (local.set $result (i32.const 1))
+        (if (i32.eqz (local.get $verb))
+          (then
+            (local.set $result (call $pathMove (global.get $GLYPH_SLOT)
+              (call $glyphX (local.get $at) (local.get $x) (local.get $scale))
+              (call $glyphY (local.get $at) (local.get $y) (local.get $scale))))
+            (local.set $at (i32.add (local.get $at) (i32.const 8)))))
+        (if (i32.eq (local.get $verb) (i32.const 1))
+          (then
+            (local.set $result (call $pathLine (global.get $GLYPH_SLOT)
+              (call $glyphX (local.get $at) (local.get $x) (local.get $scale))
+              (call $glyphY (local.get $at) (local.get $y) (local.get $scale))))
+            (local.set $at (i32.add (local.get $at) (i32.const 8)))))
+        (if (i32.eq (local.get $verb) (i32.const 2))
+          (then
+            (local.set $result (call $pathQuad (global.get $GLYPH_SLOT)
+              (call $glyphX (local.get $at) (local.get $x) (local.get $scale))
+              (call $glyphY (local.get $at) (local.get $y) (local.get $scale))
+              (call $glyphX (i32.add (local.get $at) (i32.const 8)) (local.get $x) (local.get $scale))
+              (call $glyphY (i32.add (local.get $at) (i32.const 8)) (local.get $y) (local.get $scale))))
+            (local.set $at (i32.add (local.get $at) (i32.const 16)))))
+        (if (i32.eq (local.get $verb) (i32.const 3))
+          (then
+            (local.set $result (call $pathCubic (global.get $GLYPH_SLOT)
+              (call $glyphX (local.get $at) (local.get $x) (local.get $scale))
+              (call $glyphY (local.get $at) (local.get $y) (local.get $scale))
+              (call $glyphX (i32.add (local.get $at) (i32.const 8)) (local.get $x) (local.get $scale))
+              (call $glyphY (i32.add (local.get $at) (i32.const 8)) (local.get $y) (local.get $scale))
+              (call $glyphX (i32.add (local.get $at) (i32.const 16)) (local.get $x) (local.get $scale))
+              (call $glyphY (i32.add (local.get $at) (i32.const 16)) (local.get $y) (local.get $scale))))
+            (local.set $at (i32.add (local.get $at) (i32.const 24)))))
+        (if (i32.eq (local.get $verb) (i32.const 4))
+          (then (local.set $result (call $pathClose (global.get $GLYPH_SLOT)))))
+        (if (i32.lt_s (local.get $result) (i32.const 0)) (then (return (i32.const -1))))
+        (br $each)))
+      (local.set $at (local.get $outlineEnd))
+      (br $glyph)))
+    (i32.const 1))
+
+  ;; The point of a glyph outline at $at (font units, y up) in text space,
+  ;; slanted about the glyph origin by $outlineSkew.
+  (global $outlineSkew (mut f64) (f64.const 0))
+  (func $glyphX (param $at i32) (param $x f64) (param $scale f64) (result f64)
+    (f64.add (local.get $x)
+      (f64.mul (local.get $scale)
+        (f64.sub (f64.promote_f32 (f32.load offset=0 align=1 (local.get $at)))
+          (f64.mul (global.get $outlineSkew) (f64.promote_f32 (f32.load offset=4 align=1 (local.get $at))))))))
+  (func $glyphY (param $at i32) (param $y f64) (param $scale f64) (result f64)
+    (f64.sub (local.get $y) (f64.mul (f64.promote_f32 (f32.load offset=4 align=1 (local.get $at))) (local.get $scale))))
+
+  ;; strokeText: strokes the glyph outlines of the import buffer ($length
+  ;; bytes) in text space, with the shadow pass first. The bounds of the
+  ;; draw are those of text_draw_begin, which the stroke inflates. The
+  ;; current path does not change. Returns 1, 0 when nothing draws, or -1.
+  (func (export "stroke_text") (param $length i32) (result i32)
+    (local $shadow i32) (local $result i32)
+    (if (i32.eq (call $clipEntry) (i32.const -2)) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $glyphOutlinePath (local.get $length)) (i32.const 0)) (then (return (i32.const -1))))
+    ;; An empty outline path still draws (its shadow pass records nothing).
+    (call $textPaintSpace)
+    (local.set $shadow (call $shadowOpen (i32.const 1) (i32.const 0)))
+    (if (i32.gt_s (local.get $shadow) (i32.const 0))
+      (then
+        (call $textOpen)
+        (call $shadowBoundsPath (global.get $GLYPH_SLOT))
+        (call $shadowBoundsStroke)
+        (local.set $result (call $strokePath (global.get $GLYPH_SLOT)))
+        (call $textClose)
+        (local.set $shadow (call $shadowClose (local.get $result)))))
+    (if (i32.lt_s (local.get $shadow) (i32.const 0)) (then (return (call $textEnd (i32.const -1)))))
+    (if (i32.lt_s (call $drawOpen (i32.const 1)) (i32.const 0)) (then (return (call $textEnd (i32.const -1)))))
+    (call $compositeBounds (global.get $textBoundsX) (global.get $textBoundsY) (global.get $textBoundsWidth)
+      (global.get $textBoundsHeight) (call $strokeOutset))
+    (call $textOpen)
+    (local.set $result (call $textResult (call $strokePath (global.get $GLYPH_SLOT))))
+    (call $textClose)
+    (call $textEnd (call $drawClose (local.get $result))))

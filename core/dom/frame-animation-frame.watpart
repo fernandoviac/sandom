@@ -1,0 +1,359 @@
+  ;; ==========================================================================
+  ;; The animation work of a native host's frame
+  ;;
+  ;; A host without page script renders the document of a frame surface in
+  ;; one fixed sequence, and the frame surface runs the CSS transitions and
+  ;; the CSS animations of its document at each step (frame-transitions,
+  ;; frame-css-animations and frame-css-content-animations.watpart). The
+  ;; host calls the steps in this order, with the frame's time, and orders
+  ;; nothing else:
+  ;;
+  ;; 1. frame_animations_begin, before the scene build: the finished state
+  ;;    of each animation follows the time, the style change since the last
+  ;;    frame starts, updates and cancels the CSS animations, and the
+  ;;    animated content of ::before and ::after goes to the scene build.
+  ;; 2. frame_animations_publish, with the publication of the scene build
+  ;;    (engine_record_publish), while the engine's rows are still the last
+  ;;    frame's: the tracks move to the rows of the publication, the style
+  ;;    change starts and cancels the transitions, and the new tracks are
+  ;;    declared.
+  ;; 3. frame_animations_sample, after engine_record_finish wrote the rows
+  ;;    and before the emission lays them out: the scroll-driven
+  ;;    animations take the progress of their timelines at the scroll that
+  ;;    the frame presents, in the layout of the last presented geometry,
+  ;;    and the tick samples the tracks onto the rows and settles their
+  ;;    events. The frame that presents a scroll paints the timelines'
+  ;;    progress at that scroll, as the update of the rendering runs the
+  ;;    scroll steps, then the animations, then the paint (HTML 8.1.7.3).
+  ;; 4. frame_animations_end, after document_frame_present: the surface
+  ;;    keeps the laid-out values and boxes for the next style change, the
+  ;;    scroll-driven animations take the progress of their timelines in
+  ;;    the presented geometry (a layout that changed a timeline's range
+  ;;    owes the next frame), and the iterations of the frame's time are
+  ;;    noted.
+  ;; 5. frame_animations_due, at each tick of the host: whether a frame is
+  ;;    owed for a running transition or animation.
+  ;;
+  ;; frame_animations_events gives the host the events of the steps, which
+  ;; it notifies as frame events (INPUT_SOURCE_FRAME). The JavaScript render
+  ;; surface makes the same calls interleaved with page script.
+  ;; ==========================================================================
+
+  (data (i32.const 0x036d3db0) "The frame surface holds an animation that a native frame does not run")
+
+  ;; Whether the error is set: the steps below are operations of their own,
+  ;; each of which starts with the error clear.
+  (func $frameStepFailed (result i32)
+    (i32.ne (global.get $errorKind) (i32.const 0)))
+
+  ;; Step 1 at time $time, for root $root whose fonts font catalog $catalog
+  ;; binds. Returns 0 with the error set, else 1.
+  (func (export "frame_animations_begin") (param $handle i64) (param $root i64) (param $catalog i64) (param $time f64) (result i32)
+    (drop (call $frameCssAnimationsFinished (local.get $handle) (local.get $time) (i32.const 1)))
+    (if (call $frameStepFailed) (then (return (i32.const 0))))
+    (drop (call $frameTransitionsFinished (local.get $handle) (local.get $time)))
+    (if (call $frameStepFailed) (then (return (i32.const 0))))
+    (drop (call $frameContentStart (local.get $handle) (local.get $time)))
+    (if (call $frameStepFailed) (then (return (i32.const 0))))
+    (drop (call $frameCssAnimationsUpdate (local.get $handle) (local.get $root) (local.get $catalog) (i32.const 0)
+      (global.get $FRAME_TRANSITIONS_FRAME) (local.get $time) (i32.const 1)))
+    (if (call $frameStepFailed) (then (return (i32.const 0))))
+    (drop (call $frameContentWrite (local.get $handle) (local.get $time)))
+    (i32.eqz (call $frameStepFailed)))
+
+  ;; Step 2 at time $time with publication $publication of root $root.
+  ;; Returns the count of the transitions that the style change started,
+  ;; -1 with the error set.
+  (func (export "frame_animations_publish") (param $handle i64) (param $root i64) (param $catalog i64) (param $publication i32)
+    (param $time f64) (result i32)
+    (local $started i32)
+    (if (i32.eqz (call $frameAnimationsRemap (local.get $handle) (local.get $publication) (local.get $time)))
+      (then (return (i32.const -1))))
+    (drop (call $frameCssAnimationsUpdate (local.get $handle) (local.get $root) (local.get $catalog) (local.get $publication)
+      (global.get $FRAME_TRANSITIONS_FRAME) (local.get $time) (i32.const 1)))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (local.set $started (call $frameTransitionsUpdateOperation (local.get $handle) (local.get $publication)
+      (global.get $FRAME_TRANSITIONS_FRAME) (local.get $time) (local.get $time) (i32.const 1)))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (local.get $started))
+
+  ;; Moves the tracks of the surface's owner from the rows of the last
+  ;; frame's publication to the rows of publication $publication with the
+  ;; same box (kind and element): a track whose box the publication does
+  ;; not hold is cancelled (animation_owner_remap), and the events settle at
+  ;; time $time. Returns 0 with the error set, else 1.
+  (func $frameAnimationsRemap (param $handle i64) (param $publication i32) (param $time f64) (result i32)
+    (local $state i32) (local $previous i32) (local $published i32) (local $count i32) (local $row i32)
+    (local $identity i32) (local $before i32) (local $pairs i32) (local $pairCount i32) (local $result i32)
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (block $done
+      (br_if $done (i32.eqz (local.get $state)))
+      (local.set $published (call $publicationFind (local.get $publication)))
+      (if (i32.eqz (local.get $published))
+        (then (call $frameTransitionsError (i32.const 0x036d3b40) (i32.const 63)) (br $done)))
+      (local.set $result (i32.const 1))
+      (local.set $previous (i32.load offset=88 (local.get $state)))
+      (br_if $done (i32.or (i32.eqz (local.get $previous)) (i32.eq (local.get $previous) (local.get $published))))
+      (local.set $count (i32.load offset=4 (local.get $published)))
+      (local.set $pairs (call $allocateTransient (i32.add (i32.shl (local.get $count) (i32.const 3)) (i32.const 8))))
+      (block $paired (loop $rows
+        (br_if $paired (i32.ge_u (local.get $row) (local.get $count)))
+        (local.set $identity (call $publicationIdentity (local.get $published) (local.get $row)))
+        (if (call $frameRowAnimates (i32.load8_u (local.get $identity)))
+          (then
+            (local.set $before (call $framePreviousRow (local.get $previous) (local.get $identity) (local.get $row)))
+            (if (i32.ge_s (local.get $before) (i32.const 0))
+              (then
+                (i32.store (i32.add (local.get $pairs) (i32.shl (local.get $pairCount) (i32.const 3))) (local.get $before))
+                (i32.store offset=4 (i32.add (local.get $pairs) (i32.shl (local.get $pairCount) (i32.const 3))) (local.get $row))
+                (local.set $pairCount (i32.add (local.get $pairCount) (i32.const 1)))))))
+        (local.set $row (i32.add (local.get $row) (i32.const 1)))
+        (br $rows)))
+      (call $renderer_engine_animationAcquire (i32.load (local.get $state)))
+      (call $renderer_engine_animationOwnerReadBases (i32.load (local.get $state)))
+      (drop (call $renderer_engine_animationOwnerRemap (i32.load (local.get $state)) (local.get $pairs) (local.get $pairCount)
+        (i32.const 1)))
+      (local.set $result (call $frameSettle (local.get $state) (i32.const 0) (i32.const 1) (local.get $time))))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $result))
+
+  ;; Step 3 at time $time for root $root whose scrolls scroll owner
+  ;; $scrollOwner holds: the scroll-driven animations take the progress of
+  ;; their timelines in the owner's presented geometry at the scroll
+  ;; positions it requests for this frame ($scrollTimelineOwner), then
+  ;; the tick. Returns 0 with the error set, else 1.
+  (func (export "frame_animations_sample") (param $handle i64) (param $root i64) (param $scrollOwner i64) (param $time f64)
+    (result i32)
+    (local $owner i32) (local $presented i64) (local $state i32) (local $result i32)
+    (call $beginOperation)
+    (local.set $owner (call $scrollOwnerRequire (local.get $scrollOwner)))
+    (if (i32.eqz (local.get $owner)) (then (return (i32.const 0))))
+    (local.set $presented (i64.load offset=88 (local.get $owner)))
+    (if (i64.ne (local.get $presented) (i64.const 0))
+      (then
+        (global.set $scrollTimelineOwner (local.get $owner))
+        (drop (call $frameCssAnimationsScroll (local.get $handle) (local.get $presented) (local.get $root) (local.get $time)
+          (i32.const 1)))
+        (global.set $scrollTimelineOwner (i32.const 0))
+        (if (call $frameStepFailed) (then (return (i32.const 0))))))
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (local.get $state)
+      (then
+        (global.set $frameRowsOwned (i32.const 1))
+        (local.set $result (call $frameTransitionsAdvance (local.get $state) (local.get $time) (i32.const 1)))))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $result))
+
+  ;; Step 4 at time $time with publication $publication and its presented
+  ;; geometry $geometry of root $root. Returns 1 when the timeline of a
+  ;; scroll-driven animation moved in the presented layout, whose new time
+  ;; the next frame paints, else 0; -1 with the error set. A running
+  ;; animation's frames are frame_animations_due's.
+  (func (export "frame_animations_end") (param $handle i64) (param $publication i32) (param $geometry i64) (param $root i64)
+    (param $time f64) (result i32)
+    (local $state i32) (local $moved i32)
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (local.get $state) (then (call $renderer_engine_animationOwnerCapture (i32.load (local.get $state)))))
+    (call $frameOperationEnd (local.get $state))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const -1))))
+    (drop (call $frameTransitionsLayout (local.get $handle) (local.get $publication)))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (local.set $moved (call $frameCssAnimationsScroll (local.get $handle) (local.get $geometry) (local.get $root) (local.get $time)
+      (i32.const 1)))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (drop (call $frameCssAnimationsFrame (local.get $handle) (local.get $time)))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (i32.gt_s (local.get $moved) (i32.const 0)))
+
+  ;; Step 5: whether a running transition, CSS animation or content
+  ;; animation owes a frame at time $time. Returns 1 or 0, -1 with the
+  ;; error set.
+  (func (export "frame_animations_due") (param $handle i64) (param $time f64) (result i32)
+    (local $owed i32)
+    (local.set $owed (call $frameAnimationsOwed (local.get $handle) (local.get $time)))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (local.get $owed))
+
+  (func $frameAnimationsOwed (param $handle i64) (param $time f64) (result i32)
+    (if (call $frameTransitionsActive (local.get $handle) (local.get $time) (i32.const 0)) (then (return (i32.const 1))))
+    (if (call $frameStepFailed) (then (return (i32.const 0))))
+    (if (call $frameContentActive (local.get $handle) (local.get $time)) (then (return (i32.const 1))))
+    (if (call $frameStepFailed) (then (return (i32.const 0))))
+    (call $frameCssOwed (local.get $handle) (local.get $time)))
+
+  ;; Whether a live CSS animation of the surface needs a frame at time
+  ;; $time (ANIMATION_VALUE_NEEDS_FRAME), as frame_css_animations_frame
+  ;; counts them, without its notes.
+  (func $frameCssOwed (param $handle i64) (param $time f64) (result i32)
+    (local $state i32) (local $index i32) (local $entry i32) (local $owed i32)
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (local.get $state)
+      (then
+        (block $done (loop $entries
+          (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
+          (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
+          (if (i32.load offset=16 (local.get $entry))
+            (then
+              (if (f64.ne (call $animationValueOperation (i64.load (local.get $entry)) (global.get $ANIMATION_VALUE_NEEDS_FRAME)
+                    (local.get $time)) (f64.const 0))
+                (then (local.set $owed (i32.const 1)) (br $done)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $entries)))))
+    (call $frameOperationEnd (local.get $state))
+    (local.get $owed))
+
+  ;; The events of the surface's notes since the last call, in the order
+  ;; they happened, as FRAME_EVENT rows of standard output: the event code
+  ;; u32 @0 (INPUT_FRAME_EVENT_TRANSITIONRUN to _ANIMATIONCANCEL, named by
+  ;; input_event_type for INPUT_SOURCE_FRAME), the pseudo-element u32 @4
+  ;; (0 the element, 1 ::before, 2 ::after), the element i64 @8, the
+  ;; event's elapsedTime in seconds f64 @16, and the offset u32 @24 and
+  ;; byte length u32 @28 of the event's name in the output: the
+  ;; propertyName of a transition event (CSS Transitions 1, 6.1), the
+  ;; animationName of a CSS animation event (CSS Animations 1, 4.1). The
+  ;; names follow the rows. A note for a host object or a diagnostic
+  ;; (FRAME_NOTE_HOST_ACTIONS, _UNANIMATED, _TRANSITION_LEFT,
+  ;; FRAME_NOTE_ANIMATION_LEFT, _UNANIMATED) is no event; the surface keeps
+  ;; no note. Returns the count of the rows, -1 with the error set for the
+  ;; event of a track that is neither a transition nor a CSS animation of
+  ;; the surface (a native frame runs no other), or for an event without
+  ;; its name.
+  (global $FRAME_EVENT_SIZE i32 (i32.const 32))
+  (func (export "frame_animations_events") (param $handle i64) (result i32)
+    (local $state i32) (local $count i32) (local $index i32) (local $note i32) (local $code i32) (local $out i32)
+    (local $events i32) (local $row i32) (local $names i32) (local $name i32) (local $at i32)
+    (call $beginOperation)
+    (local.set $state (call $frameAnimationsRequire (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const -1))))
+    (local.set $count (i32.load offset=44 (local.get $state)))
+    ;; The count of the events and the bytes of their names.
+    (block $counted (loop $counting
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $note (i32.add (i32.load offset=40 (local.get $state)) (i32.mul (local.get $index) (global.get $FRAME_NOTE_SIZE))))
+      (local.set $code (call $frameEventCode (i32.load offset=$FRAME_NOTE_TYPE (local.get $note))))
+      (if (i32.lt_s (local.get $code) (i32.const 0))
+        (then
+          (call $frameNotesClear (local.get $state))
+          (call $frameTransitionsError (i32.const 0x036d3db0) (i32.const 69))
+          (return (i32.const -1))))
+      (if (local.get $code)
+        (then
+          (if (i32.eqz (call $frameEventName (local.get $state) (local.get $note) (local.get $code)))
+            (then (call $frameNotesClear (local.get $state)) (return (i32.const -1))))
+          (local.set $events (i32.add (local.get $events) (i32.const 1)))
+          (local.set $names (i32.add (local.get $names) (global.get $frameEventNameLength)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $counting)))
+    (local.set $out (call $allocateTransient (i32.add (i32.add (i32.mul (local.get $events) (global.get $FRAME_EVENT_SIZE))
+      (local.get $names)) (i32.const 8))))
+    (local.set $at (i32.mul (local.get $events) (global.get $FRAME_EVENT_SIZE)))
+    (local.set $events (i32.const 0))
+    (local.set $index (i32.const 0))
+    (block $done (loop $notes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $note (i32.add (i32.load offset=40 (local.get $state)) (i32.mul (local.get $index) (global.get $FRAME_NOTE_SIZE))))
+      (local.set $code (call $frameEventCode (i32.load offset=$FRAME_NOTE_TYPE (local.get $note))))
+      (if (local.get $code)
+        (then
+          (local.set $name (call $frameEventName (local.get $state) (local.get $note) (local.get $code)))
+          (local.set $row (i32.add (local.get $out) (i32.mul (local.get $events) (global.get $FRAME_EVENT_SIZE))))
+          (i32.store (local.get $row) (local.get $code))
+          (i32.store offset=4 (local.get $row) (i32.load offset=$FRAME_NOTE_PSEUDO (local.get $note)))
+          (i64.store offset=8 (local.get $row) (i64.load offset=$FRAME_NOTE_ELEMENT (local.get $note)))
+          (f64.store offset=16 (local.get $row) (f64.load offset=$FRAME_NOTE_ELAPSED (local.get $note)))
+          (i32.store offset=24 (local.get $row) (local.get $at))
+          (i32.store offset=28 (local.get $row) (global.get $frameEventNameLength))
+          (memory.copy (i32.add (local.get $out) (local.get $at)) (local.get $name) (global.get $frameEventNameLength))
+          (local.set $at (i32.add (local.get $at) (global.get $frameEventNameLength)))
+          (local.set $events (i32.add (local.get $events) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $notes)))
+    (call $frameNotesClear (local.get $state))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (local.get $at))
+    (local.get $events))
+
+  (data (i32.const 0x036d3a40) "The transition's note names no animation property")
+  ;; The name of the event of $note with frame event code $code, borrowed
+  ;; until the surface takes its notes; its length in
+  ;; $frameEventNameLength. A transition event's is the name of its
+  ;; property; a CSS animation event's the name that its note copied.
+  ;; Returns 0 with the error set for a transition of no animation property
+  ;; or a CSS animation event without its name.
+  (global $frameEventNameLength (mut i32) (i32.const 0))
+  (func $frameEventName (param $state i32) (param $note i32) (param $code i32) (result i32)
+    (local $property i32) (local $word i32)
+    (if (i32.le_u (local.get $code) (global.get $INPUT_FRAME_EVENT_TRANSITIONCANCEL))
+      (then
+        (local.set $property (i32.load offset=$FRAME_NOTE_PROPERTY (local.get $note)))
+        (if (i32.or (i32.eqz (local.get $property)) (i32.gt_u (local.get $property) (global.get $animationPropertyCount)))
+          (then (call $frameTransitionsError (i32.const 0x036d3a40) (i32.const 49)) (return (i32.const 0))))
+        (local.set $word (call $animationPropertyEntry (local.get $property)))
+        (global.set $frameEventNameLength (i32.load8_u (local.get $word)))
+        (return (i32.add (local.get $word) (i32.const 1)))))
+    (if (i32.eqz (call $frameNoteNamed (local.get $note))) (then (return (i32.const 0))))
+    (global.set $frameEventNameLength (i32.load offset=$FRAME_NOTE_NAME_LENGTH (local.get $note)))
+    (i32.add (i32.load offset=128 (local.get $state)) (i32.load offset=$FRAME_NOTE_NAME (local.get $note))))
+
+  ;; The frame event code of note type $type, 0 for a note that is no
+  ;; event, -1 for an engine event of another track or an unknown type.
+  (func $frameEventCode (param $type i32) (result i32)
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_TRANSITION_RUN)) (then (return (global.get $INPUT_FRAME_EVENT_TRANSITIONRUN))))
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_TRANSITION_START)) (then (return (global.get $INPUT_FRAME_EVENT_TRANSITIONSTART))))
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_TRANSITION_END)) (then (return (global.get $INPUT_FRAME_EVENT_TRANSITIONEND))))
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_TRANSITION_CANCEL)) (then (return (global.get $INPUT_FRAME_EVENT_TRANSITIONCANCEL))))
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_START)) (then (return (global.get $INPUT_FRAME_EVENT_ANIMATIONSTART))))
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_ITERATION))
+      (then (return (global.get $INPUT_FRAME_EVENT_ANIMATIONITERATION))))
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_END)) (then (return (global.get $INPUT_FRAME_EVENT_ANIMATIONEND))))
+    (if (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_CANCEL)) (then (return (global.get $INPUT_FRAME_EVENT_ANIMATIONCANCEL))))
+    (if (i32.or (i32.or (i32.eq (local.get $type) (global.get $FRAME_NOTE_UNANIMATED))
+            (i32.eq (local.get $type) (global.get $FRAME_NOTE_HOST_ACTIONS)))
+          (i32.or (i32.or (i32.eq (local.get $type) (global.get $FRAME_NOTE_TRANSITION_LEFT))
+              (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_LEFT)))
+            (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_UNANIMATED))))
+      (then (return (i32.const 0))))
+    (i32.const -1))
+
+  ;; The frame flags (frame_loop_flags) of a native host's frame of the
+  ;; surface $handle at time $time, rendering $root at ($width, $height,
+  ;; $scale): it holds a scene ($prepared) and has presented a frame
+  ;; ($presented), which it rasterizes. A scroll since the scene build
+  ;; (document_frame_scene_built) is a pending scroll; a running
+  ;; transition or animation is an animation, and a running content
+  ;; animation one that the retained scene cannot carry. The style and
+  ;; viewport hold when the document's style generation, the fonts, the
+  ;; resources and the viewport are those of the scene build. A native
+  ;; host has no rendering observers and no scroll anchors of its own.
+  ;; Returns -1 with the error set.
+  (func (export "document_frame_flags") (param $handle i64) (param $root i64) (param $time f64)
+    (param $prepared i32) (param $presented i32) (param $width f64) (param $height f64) (param $scale f64) (result i32)
+    (local $flags i32) (local $inputs i32) (local $document i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const -1))))
+    (local.set $inputs (call $frameSceneInputsAt))
+    (local.set $document (call $frameSceneDocument (local.get $root)))
+    (local.set $flags (i32.or (i32.const 1) (i32.const 256)))
+    (if (i32.and (local.get $prepared) (local.get $presented))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 2)))))
+    (if (local.get $presented) (then (local.set $flags (i32.or (local.get $flags) (i32.const 16384)))))
+    (if (i32.ne (i32.load offset=28 (local.get $inputs)) (global.get $scrollRevision))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 4)))))
+    (if (call $frameAnimationsOwed (local.get $handle) (local.get $time))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 8)))))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (if (call $frameContentActive (local.get $handle) (local.get $time))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 131072)))))
+    (if (call $frameStepFailed) (then (return (i32.const -1))))
+    (if (i32.and
+          (i32.and
+            (i32.and (i64.eq (i64.load (local.get $inputs)) (local.get $root))
+              (i32.eq (i32.load offset=12 (local.get $inputs)) (i32.load offset=188 (local.get $document))))
+            (i32.and (i32.eq (i32.load offset=16 (local.get $inputs)) (global.get $fontTableGeneration))
+              (i32.and (i32.eq (i32.load offset=20 (local.get $inputs)) (global.get $fontFaceGeneration))
+                (i32.eq (i32.load offset=24 (local.get $inputs)) (global.get $resourceRevision)))))
+          (i32.and (f64.eq (f64.load offset=32 (local.get $inputs)) (local.get $width))
+            (i32.and (f64.eq (f64.load offset=40 (local.get $inputs)) (local.get $height))
+              (f64.eq (f64.load offset=48 (local.get $inputs)) (local.get $scale)))))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 128)))))
+    (local.get $flags))

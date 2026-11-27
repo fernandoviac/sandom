@@ -1,4 +1,4 @@
-import { prepareImageSceneInput } from "./dom-wasm/direct-scene-input.js";
+import { domPublicationOf, prepareImageSceneInput } from "./dom-wasm/direct-scene-input.js";
 import {
   ImageJoinInfoSize,
   ImageRequestSize,
@@ -49,9 +49,18 @@ export function createImageResourceBinding({ core, ensureScope, pixels, decode, 
     if (available < ImageJoinInfoSize) throw new Error(`Image request has ${available} bytes; requires ${ImageJoinInfoSize}`);
     return withSource(checkImageRecord(readImageJoinInfo(output, 0), false), output);
   }
+  // The image requests of `nodes`. The core lists those of a DOM
+  // publication's rows itself (engine_record_image_requests), with the
+  // publication row as each request's node, and resolves their indices
+  // when it publishes the rows; authored rows name their images in their
+  // fields.
   function requests(nodes) {
-    const count = prepareImageSceneInput(core, nodes, ensureScope());
-    const table = core.output("image_requests_prepare");
+    const publication = domPublicationOf(nodes);
+    const exportName = publication === null ? "image_requests_prepare" : "engine_record_image_requests";
+    const count = publication === null
+      ? prepareImageSceneInput(core, nodes, ensureScope())
+      : core.status("engine_record_image_requests", ensureScope(), publication.handle);
+    const table = core.output(exportName);
     const end = table.byteLength;
     const output = new Array(count);
     let offset = 0;
@@ -157,14 +166,21 @@ export function createImageResourceBinding({ core, ensureScope, pixels, decode, 
       failure: broken.failure, error: broken.error });
     return undefined;
   }
+  // Supplies the images of `nodes`: loads and decodes each encoded image,
+  // joins canvas bitmaps and the broken image icon, and reports failures.
+  // Authored rows take copies with their image indices; the rows of a DOM
+  // publication (all of its rows: a request names its publication row)
+  // stay as they are, since the core resolves their indices.
   async function prepareImages(nodes, resolveResource, sources = new Map(), onError = null) {
     const rows = requests(nodes);
     if (!rows.length) return nodes;
+    const resolving = domPublicationOf(nodes) === null;
     for (const request of rows) start(request, resolveResource);
     const output = nodes.slice();
     for (const request of rows) {
       if (request.requiredDecode === IMAGE_KIND_CANVAS) {
-        copyResolution(output, nodes, request, canvas(request, sources));
+        const index = canvas(request, sources);
+        if (resolving) copyResolution(output, nodes, request, index);
         continue;
       }
       if (request.requiredDecode === IMAGE_KIND_ICON) {
@@ -191,9 +207,10 @@ export function createImageResourceBinding({ core, ensureScope, pixels, decode, 
       } else if (request.requiredDecode !== 0) {
         throw new Error(`Unknown native image decode operation ${request.requiredDecode}`);
       }
-      copyResolution(output, nodes, request, report(request, nodes, onError));
+      const index = report(request, nodes, onError);
+      if (resolving) copyResolution(output, nodes, request, index);
     }
-    return output;
+    return resolving ? output : nodes;
   }
   // A synchronous layout takes each image as decoded so far: an image the
   // host has not decoded yet, the broken image icon included, has no index
@@ -203,6 +220,10 @@ export function createImageResourceBinding({ core, ensureScope, pixels, decode, 
   function prepareImagesSync(nodes, sources = new Map()) {
     const rows = requests(nodes);
     if (!rows.length) return nodes;
+    if (domPublicationOf(nodes) !== null) {
+      for (const request of rows) if (request.requiredDecode === IMAGE_KIND_CANVAS) canvas(request, sources);
+      return nodes;
+    }
     const output = nodes.slice();
     for (const request of rows) {
       const index = request.requiredDecode === IMAGE_KIND_CANVAS ? canvas(request, sources)
@@ -210,6 +231,15 @@ export function createImageResourceBinding({ core, ensureScope, pixels, decode, 
       copyResolution(output, nodes, request, index);
     }
     return output;
+  }
+  // The rows of `nodes` with an image the host has not supplied: its load
+  // or decode is owed.
+  function unresolvedRows(nodes) {
+    const rows = new Set();
+    for (const request of requests(nodes)) {
+      if (request.requiredDecode === IMAGE_KIND_ENCODED || request.requiredDecode === IMAGE_KIND_ICON) rows.add(request.node);
+    }
+    return rows;
   }
   function registerDecodedImage(resourceHandle, resource) {
     const source = resource.cacheKey ?? resource.finalURL;
@@ -233,5 +263,5 @@ export function createImageResourceBinding({ core, ensureScope, pixels, decode, 
     }
     return decodedEntry(resource, source).then(entry => entry.failure === undefined ? entry : null);
   }
-  return { prepareImages, prepareImagesSync, registerDecodedImage, canvasImageEntry, releasePixels };
+  return { prepareImages, prepareImagesSync, unresolvedRows, registerDecodedImage, canvasImageEntry, releasePixels };
 }

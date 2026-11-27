@@ -9,11 +9,23 @@ import {
   openRasterPlan,
   rasterPlanAtlasResources,
 } from "./raster-plan.js";
-import {
-  createRenderContextWebgl2,
-  releaseSharedWebgl2State,
-  renderWebgl2,
-} from "./rasterize-webgl2.js";
+// The WebGL 2 backend (rasterize-webgl2.js) loads with the first WebGL 2
+// render context: a WebGPU or plan renderer never loads it.
+let webgl2Backend = null;
+async function createRenderContextWebgl2(options) {
+  webgl2Backend ??= await import("./rasterize-webgl2.js");
+  return await webgl2Backend.createRenderContextWebgl2(options);
+}
+// No WebGL 2 render context made shared WebGL 2 state before the backend
+// loaded, so an unloaded backend has nothing to release.
+export async function releaseSharedWebgl2State(owner) {
+  if (webgl2Backend !== null) await webgl2Backend.releaseSharedWebgl2State(owner);
+}
+// A colour-glyph cache page of a WebGL 2 render context, whose creation
+// loaded the backend.
+export function createWebgl2ColorGlyphCachePage(context, width, height) {
+  return webgl2Backend.createWebgl2ColorGlyphCachePage(context, width, height);
+}
 import { getDefaultGpu } from "./gpu-thread.js";
 // WebGPU's constants, which a server runtime without WebGPU lacks as globals.
 import { GPUTextureUsage } from "./dom/webgpu-facade.js";
@@ -23,7 +35,6 @@ const hostNavigator = globalThis.navigator ?? null;
 // The GPU-thread capability where this realm can host one; a browser main
 // thread renders with its own native capability.
 const defaultGpu = () => getDefaultGpu() ?? hostNavigator?.gpu ?? null;
-export { releaseSharedWebgl2State };
 import {
   DEFAULT_RENDER_MODE,
   DEFAULT_RENDER_PRECISION,
@@ -222,8 +233,24 @@ export function renderContextRequestCount() {
   return renderContextRequests;
 }
 
+// A render context without a GPU, for a host that sends the plan inputs of
+// each frame to another renderer: the renderer prepares each frame's raster
+// plan and draws nothing; a renderer with a GPU draws the frame from the
+// plan's inputs. Its frames have no pixels and no texture.
+function createRenderContextPlan({ width, height, renderMode = "standard" }) {
+  return Object.freeze({
+    kind: "plan",
+    width,
+    height,
+    renderMode,
+    device: null,
+    backendInfo: Object.freeze({ host: "none", implementation: "raster plan only" }),
+    async destroy() {},
+  });
+}
+
 // Backend selection (PLAN-webgl-2-degraded-backend.md): `graphicsBackend`
-// is a closed option — "webgpu", "webgl2", or "auto" (the default).
+// is a closed option — "webgpu", "webgl2", "plan" (no GPU), or "auto" (the default).
 // `auto` requests WebGPU first. When the host has no WebGPU (no GPU object,
 // or no adapter), it probes WebGL 2; when both are unavailable, it throws
 // one error carrying both reasons. Any other WebGPU failure, such as a
@@ -237,9 +264,10 @@ export async function createRenderContext(options) {
   const graphicsBackend = options.graphicsBackend ?? "auto";
   if (graphicsBackend === "webgpu") return createRenderContextWebgpu(options);
   if (graphicsBackend === "webgl2") return createRenderContextWebgl2(options);
+  if (graphicsBackend === "plan") return createRenderContextPlan(options);
   if (graphicsBackend !== "auto") {
     throw new Error(
-      `createRenderContext: unknown graphicsBackend "${graphicsBackend}" (expected "webgpu", "webgl2", or "auto")`,
+      `createRenderContext: unknown graphicsBackend "${graphicsBackend}" (expected "webgpu", "webgl2", "plan", or "auto")`,
     );
   }
   let webgpuAbsence;
@@ -309,7 +337,12 @@ async function createSharedWebgpuState(
       }
     });
   }
-  const library = await createGpuPipelineLibrary(device, colorFormat);
+  // A device that Sandom requested ends with this state, and its library
+  // with it; a host's device keeps one library for each color format, which
+  // every runtime on it shares (hostDeviceLibrary).
+  const library = ownsDevice
+    ? await createGpuPipelineLibrary(device, colorFormat)
+    : await hostDeviceLibrary(device, colorFormat);
   // fragmentContentsOpaque's unpremultiply table: r8uint, 256 values by
   // 256 alphas (src/canvas-unpremultiply.js).
   let unpremultiplyTable = null;
@@ -343,10 +376,43 @@ async function createSharedWebgpuState(
     dispose() {
       if (disposed) return;
       disposed = true;
-      library.destroy();
+      if (ownsDevice) library.destroy();
       unpremultiplyTable?.destroy();
     },
   };
+}
+
+// The compiled pipeline library of a host's device for `colorFormat`. Each
+// runtime on the device shares it, so a runtime made for one frame, such as
+// a clip player's for a still, compiles no shader: a WebGPU without a shader
+// cache (wgpu, in Firefox and Deno) would compile them all for each runtime.
+// It lives as long as the device; the device's loss destroys it. A library
+// whose compilation failed is not kept, so the next runtime compiles again
+// and observes its own error.
+const hostDeviceLibraries = new WeakMap();
+
+function hostDeviceLibrary(device, colorFormat) {
+  let libraries = hostDeviceLibraries.get(device);
+  if (libraries === undefined) {
+    libraries = new Map();
+    hostDeviceLibraries.set(device, libraries);
+  }
+  let library = libraries.get(colorFormat);
+  if (library === undefined) {
+    library = createGpuPipelineLibrary(device, colorFormat);
+    libraries.set(colorFormat, library);
+    library.then(
+      // The device's loss ends each library that compiled on it.
+      (compiled) => device.lost.then(() => {
+        if (libraries.get(colorFormat) === library) libraries.delete(colorFormat);
+        compiled.destroy();
+      }),
+      () => {
+        if (libraries.get(colorFormat) === library) libraries.delete(colorFormat);
+      },
+    );
+  }
+  return library;
 }
 
 // Deliberate device release for a long-lived embedder: destroys the shared
@@ -722,7 +788,7 @@ async function renderFrame(context, options = {}) {
       }
     }
     // WebGL 2 draws and reads back in one synchronous call.
-    const result = renderWebgl2(context, {
+    const result = webgl2Backend.renderWebgl2(context, {
       ...options,
       images: resolvedImages,
     });

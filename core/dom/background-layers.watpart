@@ -1,0 +1,1037 @@
+  ;; Background layer longhands and the background shorthand
+  ;; (css-backgrounds-3 §3): background-size, background-repeat,
+  ;; background-origin, background-clip, background-attachment and
+  ;; background-blend-mode (Compositing 2 §3.4.3) as
+  ;; comma-separated layer lists, the position axes that background-position
+  ;; sets (background-position-x and -y, image-properties.watpart), their
+  ;; writer into the engine record's BG_LAYER entries, and their computed
+  ;; serialization.
+  ;;
+  ;; Each longhand is a store list (kind 3) whose item index is the CSS layer
+  ;; index. An item's base slot has value kind 4: its string is the computed
+  ;; text of the layer value, and its numbers carry the value for the engine
+  ;; record:
+  ;;   side 0 backgroundSize        a width, b height, c width tag, d height
+  ;;                                tag (SIZE_TAG_AUTO, LENGTH, PERCENT,
+  ;;                                COVER, CONTAIN)
+  ;;   side 1 backgroundPosition    the two axis longhands, each a value, a
+  ;;                                tag (SIZE_TAG_LENGTH, PERCENT or
+  ;;                                CALC_PAIR) and, for CALC_PAIR, the
+  ;;                                percentage that adds to the length
+  ;;   side 2 backgroundRepeat      a x, b y (BG_REPEAT_*)
+  ;;   side 3 backgroundOrigin      a (0 padding-box, 1 border-box, 2 content-box)
+  ;;   side 4 backgroundClip        a (0 border-box, 1 padding-box, 2 content-box)
+  ;;   side 5 backgroundAttachment  a (BG_ATTACHMENT_*)
+  ;;   side 6 backgroundBlendMode   a (BLEND_*; the background shorthand
+  ;;                                does not set it)
+  ;; The background-image list sets the number of layers (a `none` value is
+  ;; one layer); the other lists repeat or truncate to that number. The
+  ;; implicit initial item ($backgroundIsInitialItem), which the background
+  ;; shorthand stores for a layer that omits the longhand, is the
+  ;; longhand's initial value; an `initial` item drops the declaration.
+  ;;
+  ;; Values the engine record cannot hold drop their declaration: a calc()
+  ;; size other than a length or a percentage, and background-clip: text.
+
+  ;; Field names in 32-byte cells by side, then their lengths.
+  (data (i32.const 0x036e7400) "backgroundSize")
+  (data (i32.const 0x036e7420) "backgroundPosition")
+  (data (i32.const 0x036e7440) "backgroundRepeat")
+  (data (i32.const 0x036e7460) "backgroundOrigin")
+  (data (i32.const 0x036e7480) "backgroundClip")
+  (data (i32.const 0x036e74a0) "backgroundAttachment")
+  (data (i32.const 0x036e74c0) "\0e\12\10\10\0e\14\13")
+  ;; Side 6's name, whose 32-byte cell would overlap the tables above, and
+  ;; the <blend-mode> keywords in BLEND_* order.
+  (data (i32.const 0x036e7650) "backgroundBlendMode")
+  (data (i32.const 0x036e7670)
+    "\06normal\08multiply\06screen\07overlay\06darken\07lighten\0bcolor-dodge"
+    "\0acolor-burn\0ahard-light\0asoft-light\0adifference\09exclusion\03hue"
+    "\0asaturation\05color\0aluminosity")
+  ;; Length-prefixed keyword tables: sizes; repeats in BG_REPEAT_* order;
+  ;; the one-token repeat forms; boxes in background-origin order;
+  ;; attachments in BG_ATTACHMENT_* order. The position keywords are those
+  ;; of position-grammar.watpart.
+  (data (i32.const 0x036e74d0) "\04auto\05cover\07contain")
+  (data (i32.const 0x036e7510) "\06repeat\09no-repeat\05space\05round")
+  (data (i32.const 0x036e7530) "\08repeat-x\08repeat-y")
+  (data (i32.const 0x036e7550) "\0bpadding-box\0aborder-box\0bcontent-box")
+  (data (i32.const 0x036e7580) "\06scroll\05local\05fixed")
+  ;; Computed-text fragments.
+  (data (i32.const 0x036e75a0) "calc(")
+  (data (i32.const 0x036e75b0) "% + % - ")
+  (data (i32.const 0x036e75c0) "px)% ")
+  (data (i32.const 0x036e75d0) "0% 0%")
+
+  (func $backgroundFieldName (param $side i32) (result i32)
+    (if (i32.eq (local.get $side) (i32.const 6)) (then (return (i32.const 0x036e7650))))
+    (i32.add (i32.const 0x036e7400) (i32.shl (local.get $side) (i32.const 5))))
+  (func $backgroundFieldLength (param $side i32) (result i32)
+    (i32.load8_u (i32.add (i32.const 0x036e74c0) (local.get $side))))
+
+  ;; The bytes of entry $index of a length-prefixed keyword table; the
+  ;; length byte precedes them.
+  (func $backgroundKeyword (param $table i32) (param $index i32) (result i32)
+    (block $found
+      (loop $entries
+        (br_if $found (i32.eqz (local.get $index)))
+        (local.set $table (i32.add (i32.add (local.get $table) (i32.const 1)) (i32.load8_u (local.get $table))))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.add (local.get $table) (i32.const 1)))
+  (func $backgroundKeywordLength (param $keyword i32) (result i32)
+    (i32.load8_u (i32.sub (local.get $keyword) (i32.const 1))))
+
+  ;; ---- Computed text -------------------------------------------------------
+
+  ;; One layer value's text, built in a transient buffer that lives until
+  ;; the field store copies it. The longest value is two far-edge lengths:
+  ;; 2 x (12 + 24 + 3) + 1 bytes.
+  (global $backgroundText (mut i32) (i32.const 0))
+  (global $backgroundTextLength (mut i32) (i32.const 0))
+  (func $backgroundTextBegin
+    (global.set $backgroundText (call $allocateTransient (i32.const 128)))
+    (global.set $backgroundTextLength (i32.const 0)))
+  (func $backgroundTextAppend (param $pointer i32) (param $length i32)
+    (if (i32.gt_u (i32.add (global.get $backgroundTextLength) (local.get $length)) (i32.const 128))
+      (then (unreachable)))
+    (memory.copy (i32.add (global.get $backgroundText) (global.get $backgroundTextLength))
+      (local.get $pointer) (local.get $length))
+    (global.set $backgroundTextLength (i32.add (global.get $backgroundTextLength) (local.get $length))))
+  (func $backgroundTextNumber (param $value f64)
+    (local $pointer i32)
+    ;; Adding zero turns -0 into 0.
+    (local.set $pointer (call $cssNumberText (f64.add (local.get $value) (f64.const 0))))
+    (call $backgroundTextAppend (local.get $pointer) (global.get $cssNumberTextLength)))
+  ;; A size or position component: auto, a percentage, a length, or a
+  ;; percentage and a length as calc(<percentage> +- <length>).
+  (func $backgroundTextComponent (param $value f64) (param $tag i32) (param $percent f64)
+    (local $keyword i32)
+    (if (i32.eq (local.get $tag) (global.get $ENGINE_SIZE_TAG_AUTO))
+      (then
+        (local.set $keyword (call $backgroundKeyword (i32.const 0x036e74d0) (i32.const 0)))
+        (call $backgroundTextAppend (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)))
+        (return)))
+    (if (i32.eq (local.get $tag) (global.get $ENGINE_SIZE_TAG_PERCENT))
+      (then
+        (call $backgroundTextNumber (local.get $value))
+        (call $backgroundTextAppend (i32.const 0x036e75c3) (i32.const 1))
+        (return)))
+    (if (i32.eq (local.get $tag) (global.get $ENGINE_SIZE_TAG_CALC_PAIR))
+      (then
+        (call $backgroundTextAppend (i32.const 0x036e75a0) (i32.const 5))
+        (call $backgroundTextNumber (local.get $percent))
+        (if (f64.lt (local.get $value) (f64.const 0))
+          (then
+            (call $backgroundTextAppend (i32.const 0x036e75b4) (i32.const 4))
+            (call $backgroundTextNumber (f64.neg (local.get $value))))
+          (else
+            (call $backgroundTextAppend (i32.const 0x036e75b0) (i32.const 4))
+            (call $backgroundTextNumber (local.get $value))))
+        (call $backgroundTextAppend (i32.const 0x036e75c0) (i32.const 3))
+        (return)))
+    (call $backgroundTextNumber (local.get $value))
+    (call $backgroundTextAppend (i32.const 0x036e75c0) (i32.const 2)))
+
+  ;; ---- Tokens --------------------------------------------------------------
+
+  ;; The tokens of one layer: whitespace-separated runs outside parentheses,
+  ;; with `/` a token of its own. Pointer and length pairs.
+  (global $backgroundTokens (mut i32) (i32.const 0))
+  (global $backgroundTokenCapacity i32 (i32.const 16))
+
+  ;; The end of the token at $pointer, or 0 for unbalanced parentheses. A
+  ;; string or an escaped byte is not syntax: a url() string holds spaces,
+  ;; slashes and parentheses.
+  (func $backgroundTokenEnd (param $pointer i32) (param $end i32) (result i32)
+    (local $depth i32)
+    (local $byte i32)
+    (if (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 47))
+      (then (return (i32.add (local.get $pointer) (i32.const 1)))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $pointer)))
+        (if (i32.eqz (local.get $depth))
+          (then
+            (br_if $done (i32.or (call $computedIsSpace (local.get $byte)) (i32.eq (local.get $byte) (i32.const 47))))))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+          (then
+            (local.set $pointer (call $cssSkipString (i32.const 0) (local.get $pointer) (local.get $end)))
+            (br $bytes)))
+        (if (i32.eq (local.get $byte) (i32.const 92))
+          (then
+            (local.set $pointer (i32.add (local.get $pointer) (i32.const 2)))
+            (br $bytes)))
+        (if (i32.eq (local.get $byte) (i32.const 40))
+          (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+        (if (i32.eq (local.get $byte) (i32.const 41))
+          (then
+            (if (i32.eqz (local.get $depth)) (then (return (i32.const 0))))
+            (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+        (br $bytes)))
+    (if (local.get $depth) (then (return (i32.const 0))))
+    (select (local.get $end) (local.get $pointer) (i32.gt_u (local.get $pointer) (local.get $end))))
+
+  ;; Tokenizes [$pointer, $end). Returns the token count, or 0 for an empty
+  ;; or malformed layer.
+  (func $backgroundTokenize (param $pointer i32) (param $end i32) (result i32)
+    (local $tokenEnd i32)
+    (local $count i32)
+    (if (i32.eqz (global.get $backgroundTokens))
+      (then (global.set $backgroundTokens (call $allocate (i32.mul (global.get $backgroundTokenCapacity) (i32.const 8))))))
+    (block $done
+      (loop $tokens
+        (local.set $pointer (call $computedTrimStart (local.get $pointer) (local.get $end)))
+        (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+        (local.set $tokenEnd (call $backgroundTokenEnd (local.get $pointer) (local.get $end)))
+        (if (i32.eqz (local.get $tokenEnd)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $count) (global.get $backgroundTokenCapacity)) (then (return (i32.const 0))))
+        (i32.store (i32.add (global.get $backgroundTokens) (i32.shl (local.get $count) (i32.const 3))) (local.get $pointer))
+        (i32.store offset=4 (i32.add (global.get $backgroundTokens) (i32.shl (local.get $count) (i32.const 3)))
+          (i32.sub (local.get $tokenEnd) (local.get $pointer)))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (local.set $pointer (local.get $tokenEnd))
+        (br $tokens)))
+    (local.get $count))
+
+  (func $backgroundToken (param $index i32) (result i32)
+    (i32.load (i32.add (global.get $backgroundTokens) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $backgroundTokenLength (param $index i32) (result i32)
+    (i32.load offset=4 (i32.add (global.get $backgroundTokens) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $backgroundTokenMatch (param $index i32) (param $table i32) (param $count i32) (result i32)
+    (call $fieldMatchIndex (local.get $table) (local.get $count)
+      (call $backgroundToken (local.get $index)) (call $backgroundTokenLength (local.get $index)) (i32.const 1)))
+  (func $backgroundTokenIsSlash (param $index i32) (result i32)
+    (i32.and (i32.eq (call $backgroundTokenLength (local.get $index)) (i32.const 1))
+      (i32.eq (i32.load8_u (call $backgroundToken (local.get $index))) (i32.const 47))))
+  (func $backgroundTokenIsNone (param $index i32) (result i32)
+    (call $selectorStringEqual (call $backgroundToken (local.get $index)) (call $backgroundTokenLength (local.get $index))
+      (i32.const 0x03602920) (i32.const 4) (i32.const 1)))
+  ;; `none`, a url(), a gradient function, an image(<color>) or a
+  ;; light-dark() image ($fieldIsImageText).
+  (func $backgroundTokenIsImage (param $index i32) (result i32)
+    (call $fieldIsImageText (call $backgroundToken (local.get $index))
+      (i32.add (call $backgroundToken (local.get $index)) (call $backgroundTokenLength (local.get $index)))))
+
+  ;; ---- Values --------------------------------------------------------------
+
+  ;; A <length-percentage> token into $backgroundValue and $backgroundTag:
+  ;; SIZE_TAG_LENGTH in pixels or SIZE_TAG_PERCENT in percent. A position
+  ;; also takes a math function that mixes the two: SIZE_TAG_CALC_PAIR, its
+  ;; length in $backgroundValue and its percentage in $backgroundPercent.
+  ;; Returns 0 when the token is not a representable <length-percentage>.
+  (global $backgroundValue (mut f64) (f64.const 0))
+  (global $backgroundTag (mut i32) (i32.const 0))
+  (global $backgroundPercent (mut f64) (f64.const 0))
+  (func $backgroundLengthPercentage (param $index i32) (param $position i32) (result i32)
+    (local $kind i32)
+    (global.set $backgroundPercent (f64.const 0))
+    (local.set $kind (call $lengthResolve (call $backgroundToken (local.get $index)) (call $backgroundTokenLength (local.get $index))))
+    ;; 0% stays a percentage.
+    (if (i32.and (i32.eq (local.get $kind) (i32.const 2))
+          (i32.eq (i32.load8_u (i32.add (call $backgroundToken (local.get $index))
+            (i32.sub (call $backgroundTokenLength (local.get $index)) (i32.const 1)))) (i32.const 37)))
+      (then (local.set $kind (i32.const 3))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (if (i32.and (global.get $lengthUnitless) (f64.ne (global.get $lengthPixels) (f64.const 0)))
+          (then (return (i32.const 0))))
+        (global.set $backgroundValue (global.get $lengthPixels))
+        (global.set $backgroundTag (global.get $ENGINE_SIZE_TAG_LENGTH))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then
+        (global.set $backgroundValue (global.get $lengthPercentage))
+        (global.set $backgroundTag (global.get $ENGINE_SIZE_TAG_PERCENT))
+        (return (i32.const 1))))
+    (if (i32.and (i32.eq (local.get $kind) (i32.const 4)) (local.get $position))
+      (then
+        (global.set $backgroundValue (global.get $lengthPixels))
+        (global.set $backgroundPercent (global.get $lengthPercentage))
+        (global.set $backgroundTag (global.get $ENGINE_SIZE_TAG_CALC_PAIR))
+        (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; The <position> keyword code of token $index (position-grammar.watpart),
+  ;; or -1.
+  (func $backgroundPositionKeyword (param $index i32) (result i32)
+    (call $positionKeywordCode (call $backgroundToken (local.get $index)) (call $backgroundTokenLength (local.get $index))))
+  (func $backgroundTokenIsPositional (param $index i32) (result i32)
+    (i32.or (i32.ge_s (call $backgroundPositionKeyword (local.get $index)) (i32.const 0))
+      (call $backgroundLengthPercentage (local.get $index) (i32.const 1))))
+  (func $backgroundTokenIsSize (param $index i32) (result i32)
+    (i32.or (i32.ge_s (call $backgroundTokenMatch (local.get $index) (i32.const 0x036e74d0) (i32.const 3)) (i32.const 0))
+      (call $backgroundLengthPercentage (local.get $index) (i32.const 0))))
+
+  ;; The parsed position: x and y values, tags and the percentages of
+  ;; CALC_PAIR values.
+  (global $backgroundPositionX (mut f64) (f64.const 0))
+  (global $backgroundPositionXTag (mut i32) (i32.const 0))
+  (global $backgroundPositionXPercent (mut f64) (f64.const 0))
+  (global $backgroundPositionY (mut f64) (f64.const 0))
+  (global $backgroundPositionYTag (mut i32) (i32.const 0))
+  (global $backgroundPositionYPercent (mut f64) (f64.const 0))
+  ;; A CALC_PAIR without a percentage is a length, and one without a
+  ;; length a percentage.
+  (func $backgroundPositionStore (param $vertical i32) (param $value f64) (param $tag i32) (param $percent f64)
+    (if (i32.eq (local.get $tag) (global.get $ENGINE_SIZE_TAG_CALC_PAIR))
+      (then
+        (if (f64.eq (local.get $percent) (f64.const 0))
+          (then (local.set $tag (global.get $ENGINE_SIZE_TAG_LENGTH)))
+          (else (if (f64.eq (local.get $value) (f64.const 0))
+            (then
+              (local.set $value (local.get $percent))
+              (local.set $tag (global.get $ENGINE_SIZE_TAG_PERCENT))))))))
+    (if (i32.ne (local.get $tag) (global.get $ENGINE_SIZE_TAG_CALC_PAIR)) (then (local.set $percent (f64.const 0))))
+    (if (local.get $vertical)
+      (then
+        (global.set $backgroundPositionY (local.get $value))
+        (global.set $backgroundPositionYTag (local.get $tag))
+        (global.set $backgroundPositionYPercent (local.get $percent)))
+      (else
+        (global.set $backgroundPositionX (local.get $value))
+        (global.set $backgroundPositionXTag (local.get $tag))
+        (global.set $backgroundPositionXPercent (local.get $percent)))))
+  ;; One axis from a position keyword and, when $hasOffset, the offset in
+  ;; $backgroundValue, $backgroundTag and $backgroundPercent. An offset
+  ;; from the right or bottom edge measures from the far edge: right 10% is
+  ;; 90%, right 10px calc(100% - 10px) and right calc(10% + 4px)
+  ;; calc(90% - 4px).
+  (func $backgroundPositionKeywordAxis (param $vertical i32) (param $keyword i32) (param $hasOffset i32)
+    (local $farEdge i32)
+    (if (i32.eq (local.get $keyword) (i32.const 4))
+      (then
+        (call $backgroundPositionStore (local.get $vertical) (f64.const 50) (global.get $ENGINE_SIZE_TAG_PERCENT) (f64.const 0))
+        (return)))
+    (local.set $farEdge (i32.and (local.get $keyword) (i32.const 1)))
+    (if (i32.eqz (local.get $hasOffset))
+      (then
+        (call $backgroundPositionStore (local.get $vertical)
+          (select (f64.const 100) (f64.const 0) (local.get $farEdge)) (global.get $ENGINE_SIZE_TAG_PERCENT) (f64.const 0))
+        (return)))
+    (if (i32.eqz (local.get $farEdge))
+      (then
+        (call $backgroundPositionStore (local.get $vertical) (global.get $backgroundValue) (global.get $backgroundTag) (global.get $backgroundPercent))
+        (return)))
+    (if (i32.eq (global.get $backgroundTag) (global.get $ENGINE_SIZE_TAG_PERCENT))
+      (then
+        (call $backgroundPositionStore (local.get $vertical)
+          (f64.sub (f64.const 100) (global.get $backgroundValue)) (global.get $ENGINE_SIZE_TAG_PERCENT) (f64.const 0))
+        (return)))
+    (if (i32.and (i32.eq (global.get $backgroundTag) (global.get $ENGINE_SIZE_TAG_LENGTH))
+          (f64.eq (global.get $backgroundValue) (f64.const 0)))
+      (then
+        (call $backgroundPositionStore (local.get $vertical) (f64.const 100) (global.get $ENGINE_SIZE_TAG_PERCENT) (f64.const 0))
+        (return)))
+    (call $backgroundPositionStore (local.get $vertical) (f64.neg (global.get $backgroundValue))
+      (global.get $ENGINE_SIZE_TAG_CALC_PAIR) (f64.sub (f64.const 100) (global.get $backgroundPercent))))
+
+  ;; <bg-position> from $count tokens at $first into the position globals
+  ;; and the position-grammar.watpart globals.
+  (func $backgroundParsePosition (param $first i32) (param $count i32) (result i32)
+    (if (i32.or (i32.eqz (local.get $count)) (i32.gt_u (local.get $count) (i32.const 4))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $positionGrammar (local.get $count)
+          (call $backgroundPositionCode (local.get $first) (local.get $count) (i32.const 0))
+          (call $backgroundPositionCode (local.get $first) (local.get $count) (i32.const 1))
+          (call $backgroundPositionCode (local.get $first) (local.get $count) (i32.const 2))
+          (call $backgroundPositionCode (local.get $first) (local.get $count) (i32.const 3))
+          (i32.const 1)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $backgroundPositionAxis (i32.const 0) (global.get $positionEdgeX) (global.get $positionOffsetX) (local.get $first)))
+      (then (return (i32.const 0))))
+    (call $backgroundPositionAxis (i32.const 1) (global.get $positionEdgeY) (global.get $positionOffsetY) (local.get $first)))
+  ;; The keyword code of token $first + $index of a position of $count
+  ;; tokens, or -1 past its end.
+  (func $backgroundPositionCode (param $first i32) (param $count i32) (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (local.get $count)) (then (return (i32.const -1))))
+    (call $positionTokenCode (call $backgroundToken (i32.add (local.get $first) (local.get $index)))
+      (call $backgroundTokenLength (i32.add (local.get $first) (local.get $index)))))
+  ;; One axis from its physical keyword $edge (-1 for a bare
+  ;; <length-percentage>) and its offset token $offset (from $first), or -1.
+  (func $backgroundPositionAxis (param $vertical i32) (param $edge i32) (param $offset i32) (param $first i32) (result i32)
+    (if (i32.ge_s (local.get $offset) (i32.const 0))
+      (then
+        (if (i32.eqz (call $backgroundLengthPercentage (i32.add (local.get $first) (local.get $offset)) (i32.const 1)))
+          (then (return (i32.const 0))))))
+    (if (i32.lt_s (local.get $edge) (i32.const 0))
+      (then
+        (call $backgroundPositionStore (local.get $vertical) (global.get $backgroundValue) (global.get $backgroundTag) (global.get $backgroundPercent))
+        (return (i32.const 1))))
+    (call $backgroundPositionKeywordAxis (local.get $vertical) (local.get $edge) (i32.ge_s (local.get $offset) (i32.const 0)))
+    (i32.const 1))
+
+  ;; The parsed size: width and height values and tags.
+  (global $backgroundSizeWidth (mut f64) (f64.const 0))
+  (global $backgroundSizeWidthTag (mut i32) (i32.const 0))
+  (global $backgroundSizeHeight (mut f64) (f64.const 0))
+  (global $backgroundSizeHeightTag (mut i32) (i32.const 0))
+  ;; One `auto` or non-negative <length-percentage> size component into
+  ;; $backgroundValue/$backgroundTag. A math function that gives a
+  ;; negative size clamps to zero (CSS Values 4, 10.12).
+  (func $backgroundSizeComponent (param $index i32) (result i32)
+    (if (i32.eqz (call $backgroundTokenMatch (local.get $index) (i32.const 0x036e74d0) (i32.const 1)))
+      (then
+        (global.set $backgroundValue (f64.const 0))
+        (global.set $backgroundTag (global.get $ENGINE_SIZE_TAG_AUTO))
+        (return (i32.const 1))))
+    (if (i32.eqz (call $backgroundLengthPercentage (local.get $index) (i32.const 0))) (then (return (i32.const 0))))
+    (if (f64.ge (global.get $backgroundValue) (f64.const 0)) (then (return (i32.const 1))))
+    (if (i32.eqz (global.get $lengthCalculated)) (then (return (i32.const 0))))
+    (global.set $backgroundValue (f64.const 0))
+    (i32.const 1))
+  ;; <bg-size> from $count tokens at $first into the size globals.
+  (func $backgroundParseSize (param $first i32) (param $count i32) (result i32)
+    (local $keyword i32)
+    (if (i32.eq (local.get $count) (i32.const 1))
+      (then
+        (local.set $keyword (call $backgroundTokenMatch (local.get $first) (i32.const 0x036e74d0) (i32.const 3)))
+        (if (i32.gt_s (local.get $keyword) (i32.const 0))
+          (then
+            (global.set $backgroundSizeWidthTag
+              (select (global.get $ENGINE_SIZE_TAG_COVER) (global.get $ENGINE_SIZE_TAG_CONTAIN) (i32.eq (local.get $keyword) (i32.const 1))))
+            (global.set $backgroundSizeHeightTag (global.get $backgroundSizeWidthTag))
+            (global.set $backgroundSizeWidth (f64.const 0))
+            (global.set $backgroundSizeHeight (f64.const 0))
+            (return (i32.const 1))))
+        (if (i32.eqz (call $backgroundSizeComponent (local.get $first))) (then (return (i32.const 0))))
+        (global.set $backgroundSizeWidth (global.get $backgroundValue))
+        (global.set $backgroundSizeWidthTag (global.get $backgroundTag))
+        (global.set $backgroundSizeHeight (f64.const 0))
+        (global.set $backgroundSizeHeightTag (global.get $ENGINE_SIZE_TAG_AUTO))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $count) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $backgroundSizeComponent (local.get $first))) (then (return (i32.const 0))))
+    (global.set $backgroundSizeWidth (global.get $backgroundValue))
+    (global.set $backgroundSizeWidthTag (global.get $backgroundTag))
+    (if (i32.eqz (call $backgroundSizeComponent (i32.add (local.get $first) (i32.const 1)))) (then (return (i32.const 0))))
+    (global.set $backgroundSizeHeight (global.get $backgroundValue))
+    (global.set $backgroundSizeHeightTag (global.get $backgroundTag))
+    (i32.const 1))
+
+  ;; ---- Slots ---------------------------------------------------------------
+
+  (global $backgroundOutputName (mut i32) (i32.const 0))
+  (global $backgroundOutputNameLength (mut i32) (i32.const 0))
+  (func $backgroundEmit
+    (param $side i32) (param $layer i32) (param $a f64) (param $b f64) (param $c f64) (param $d f64)
+    (param $text i32) (param $textLength i32) (param $declaration i32)
+    (global.set $fieldValueC (local.get $c))
+    (global.set $fieldValueD (local.get $d))
+    (call $fieldEmit (i32.const 7) (i32.const 4) (local.get $a) (local.get $b)
+      (select (global.get $backgroundOutputName) (call $backgroundFieldName (local.get $side)) (global.get $backgroundOutputName))
+      (select (global.get $backgroundOutputNameLength) (call $backgroundFieldLength (local.get $side)) (global.get $backgroundOutputName))
+      (local.get $layer) (local.get $text) (local.get $textLength) (local.get $declaration)))
+
+  ;; background-origin (side 3) or background-clip (side 4) from a box
+  ;; keyword index in background-origin order.
+  (func $backgroundEmitBox (param $side i32) (param $layer i32) (param $box i32) (param $declaration i32)
+    (local $keyword i32)
+    (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7550) (local.get $box)))
+    ;; background-clip swaps padding-box and border-box.
+    (if (i32.eq (local.get $side) (i32.const 4))
+      (then (local.set $box (i32.xor (local.get $box) (i32.lt_u (local.get $box) (i32.const 2))))))
+    (call $backgroundEmit (local.get $side) (local.get $layer)
+      (f64.convert_i32_u (local.get $box)) (f64.const 0) (f64.const 0) (f64.const 0)
+      (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)) (local.get $declaration)))
+
+  ;; The initial value of longhand $side for one layer.
+  (func $backgroundEmitInitial (param $side i32) (param $layer i32) (param $declaration i32)
+    (local $keyword i32)
+    (if (i32.eqz (local.get $side))
+      (then
+        (local.set $keyword (call $backgroundKeyword (i32.const 0x036e74d0) (i32.const 0)))
+        (call $backgroundEmit (i32.const 0) (local.get $layer) (f64.const 0) (f64.const 0)
+          (f64.convert_i32_u (global.get $ENGINE_SIZE_TAG_AUTO)) (f64.convert_i32_u (global.get $ENGINE_SIZE_TAG_AUTO))
+          (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)) (local.get $declaration))
+        (return)))
+    (if (i32.eq (local.get $side) (i32.const 1))
+      (then
+        (call $backgroundPositionStore (i32.const 0) (f64.const 0) (global.get $ENGINE_SIZE_TAG_PERCENT) (f64.const 0))
+        (call $backgroundPositionStore (i32.const 1) (f64.const 0) (global.get $ENGINE_SIZE_TAG_PERCENT) (f64.const 0))
+        (call $backgroundEmitAxes (local.get $layer) (local.get $declaration))
+        (return)))
+    (if (i32.eq (local.get $side) (i32.const 2))
+      (then
+        (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7510) (global.get $ENGINE_BG_REPEAT_REPEAT)))
+        (call $backgroundEmit (i32.const 2) (local.get $layer)
+          (f64.convert_i32_u (global.get $ENGINE_BG_REPEAT_REPEAT)) (f64.convert_i32_u (global.get $ENGINE_BG_REPEAT_REPEAT))
+          (f64.const 0) (f64.const 0)
+          (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)) (local.get $declaration))
+        (return)))
+    (if (i32.eq (local.get $side) (i32.const 3))
+      (then (call $backgroundEmitBox (i32.const 3) (local.get $layer) (i32.const 0) (local.get $declaration)) (return)))
+    (if (i32.eq (local.get $side) (i32.const 4))
+      (then (call $backgroundEmitBox (i32.const 4) (local.get $layer) (i32.const 1) (local.get $declaration)) (return)))
+    (if (i32.eq (local.get $side) (i32.const 6))
+      (then
+        (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7670) (i32.const 0)))
+        (call $backgroundEmit (i32.const 6) (local.get $layer) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)
+          (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)) (local.get $declaration))
+        (return)))
+    (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7580) (global.get $ENGINE_BG_ATTACHMENT_SCROLL)))
+    (call $backgroundEmit (i32.const 5) (local.get $layer)
+      (f64.convert_i32_u (global.get $ENGINE_BG_ATTACHMENT_SCROLL)) (f64.const 0) (f64.const 0) (f64.const 0)
+      (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)) (local.get $declaration)))
+
+  ;; The parsed position as items of background-position-x and -y for
+  ;; layer $layer.
+  (func $backgroundEmitAxes (param $layer i32) (param $declaration i32)
+    (local $axis i32) (local $value f64) (local $tag i32) (local $percent f64)
+    (loop $axes
+      (local.set $value (select (global.get $backgroundPositionY) (global.get $backgroundPositionX) (local.get $axis)))
+      (local.set $tag (select (global.get $backgroundPositionYTag) (global.get $backgroundPositionXTag) (local.get $axis)))
+      (local.set $percent (select (global.get $backgroundPositionYPercent) (global.get $backgroundPositionXPercent) (local.get $axis)))
+      (call $backgroundTextBegin)
+      (call $backgroundTextComponent (local.get $value) (local.get $tag) (local.get $percent))
+      (global.set $fieldValueC (local.get $percent))
+      (global.set $fieldValueD (f64.const 0))
+      (call $fieldEmit (i32.const 7) (i32.const 4) (local.get $value) (f64.convert_i32_u (local.get $tag))
+        (call $imagePropertyName (i32.add (call $imagePositionAxes (i32.const 1)) (local.get $axis))) (i32.const 19)
+        (local.get $layer) (global.get $backgroundText) (global.get $backgroundTextLength) (local.get $declaration))
+      (local.set $axis (i32.add (local.get $axis) (i32.const 1)))
+      (br_if $axes (i32.lt_u (local.get $axis) (i32.const 2)))))
+
+  ;; One layer value of longhand $side from $count tokens at $first, as a
+  ;; list slot for layer $layer. Returns 0 when the value is invalid.
+  (func $backgroundResolveValue (param $side i32) (param $first i32) (param $count i32) (param $layer i32) (param $declaration i32) (result i32)
+    (local $keyword i32)
+    (local $x i32)
+    (local $y i32)
+    (if (i32.eqz (local.get $side))
+      (then
+        (if (i32.eqz (call $backgroundParseSize (local.get $first) (local.get $count))) (then (return (i32.const 0))))
+        (call $backgroundTextBegin)
+        (if (i32.or (i32.eq (global.get $backgroundSizeWidthTag) (global.get $ENGINE_SIZE_TAG_COVER))
+            (i32.eq (global.get $backgroundSizeWidthTag) (global.get $ENGINE_SIZE_TAG_CONTAIN)))
+          (then
+            (local.set $keyword (call $backgroundKeyword (i32.const 0x036e74d0)
+              (select (i32.const 1) (i32.const 2) (i32.eq (global.get $backgroundSizeWidthTag) (global.get $ENGINE_SIZE_TAG_COVER)))))
+            (call $backgroundTextAppend (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword))))
+          (else
+            ;; An auto height is omitted: `16px auto` computes to `16px`.
+            (call $backgroundTextComponent (global.get $backgroundSizeWidth) (global.get $backgroundSizeWidthTag) (f64.const 0))
+            (if (i32.ne (global.get $backgroundSizeHeightTag) (global.get $ENGINE_SIZE_TAG_AUTO))
+              (then
+                (call $backgroundTextAppend (i32.const 0x036e75c4) (i32.const 1))
+                (call $backgroundTextComponent (global.get $backgroundSizeHeight) (global.get $backgroundSizeHeightTag) (f64.const 0))))))
+        (call $backgroundEmit (i32.const 0) (local.get $layer)
+          (global.get $backgroundSizeWidth) (global.get $backgroundSizeHeight)
+          (f64.convert_i32_u (global.get $backgroundSizeWidthTag)) (f64.convert_i32_u (global.get $backgroundSizeHeightTag))
+          (global.get $backgroundText) (global.get $backgroundTextLength) (local.get $declaration))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $side) (i32.const 1))
+      (then
+        (if (i32.eqz (call $backgroundParsePosition (local.get $first) (local.get $count))) (then (return (i32.const 0))))
+        (call $backgroundEmitAxes (local.get $layer) (local.get $declaration))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $side) (i32.const 2))
+      (then
+        (local.set $x (i32.const -1))
+        (if (i32.eq (local.get $count) (i32.const 1))
+          (then
+            (local.set $keyword (call $backgroundTokenMatch (local.get $first) (i32.const 0x036e7530) (i32.const 2)))
+            (if (i32.ge_s (local.get $keyword) (i32.const 0))
+              (then
+                ;; repeat-x = repeat no-repeat, repeat-y = no-repeat repeat.
+                (local.set $x (select (global.get $ENGINE_BG_REPEAT_REPEAT) (global.get $ENGINE_BG_REPEAT_NO_REPEAT) (i32.eqz (local.get $keyword))))
+                (local.set $y (select (global.get $ENGINE_BG_REPEAT_NO_REPEAT) (global.get $ENGINE_BG_REPEAT_REPEAT) (i32.eqz (local.get $keyword)))))
+              (else
+                (local.set $x (call $backgroundTokenMatch (local.get $first) (i32.const 0x036e7510) (i32.const 4)))
+                (local.set $y (local.get $x))))))
+        (if (i32.eq (local.get $count) (i32.const 2))
+          (then
+            (local.set $x (call $backgroundTokenMatch (local.get $first) (i32.const 0x036e7510) (i32.const 4)))
+            (local.set $y (call $backgroundTokenMatch (i32.add (local.get $first) (i32.const 1)) (i32.const 0x036e7510) (i32.const 4)))))
+        (if (i32.or (i32.lt_s (local.get $x) (i32.const 0)) (i32.lt_s (local.get $y) (i32.const 0))) (then (return (i32.const 0))))
+        (call $backgroundTextBegin)
+        (block $text
+          (if (i32.eq (local.get $x) (local.get $y))
+            (then
+              (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7510) (local.get $x)))
+              (call $backgroundTextAppend (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)))
+              (br $text)))
+          (if (i32.and (i32.eq (local.get $x) (global.get $ENGINE_BG_REPEAT_REPEAT)) (i32.eq (local.get $y) (global.get $ENGINE_BG_REPEAT_NO_REPEAT)))
+            (then (call $backgroundTextAppend (i32.const 0x036e7531) (i32.const 8)) (br $text)))
+          (if (i32.and (i32.eq (local.get $x) (global.get $ENGINE_BG_REPEAT_NO_REPEAT)) (i32.eq (local.get $y) (global.get $ENGINE_BG_REPEAT_REPEAT)))
+            (then (call $backgroundTextAppend (i32.const 0x036e753a) (i32.const 8)) (br $text)))
+          (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7510) (local.get $x)))
+          (call $backgroundTextAppend (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)))
+          (call $backgroundTextAppend (i32.const 0x036e75c4) (i32.const 1))
+          (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7510) (local.get $y)))
+          (call $backgroundTextAppend (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword))))
+        (call $backgroundEmit (i32.const 2) (local.get $layer)
+          (f64.convert_i32_u (local.get $x)) (f64.convert_i32_u (local.get $y)) (f64.const 0) (f64.const 0)
+          (global.get $backgroundText) (global.get $backgroundTextLength) (local.get $declaration))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $count) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $side) (i32.const 6))
+      (then
+        (local.set $x (call $backgroundTokenMatch (local.get $first) (i32.const 0x036e7670) (i32.const 16)))
+        (if (i32.lt_s (local.get $x) (i32.const 0)) (then (return (i32.const 0))))
+        (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7670) (local.get $x)))
+        (call $backgroundEmit (i32.const 6) (local.get $layer)
+          (f64.convert_i32_u (local.get $x)) (f64.const 0) (f64.const 0) (f64.const 0)
+          (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)) (local.get $declaration))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $side) (i32.const 5))
+      (then
+        (local.set $x (call $backgroundTokenMatch (local.get $first) (i32.const 0x036e7580) (i32.const 3)))
+        (if (i32.lt_s (local.get $x) (i32.const 0)) (then (return (i32.const 0))))
+        (local.set $keyword (call $backgroundKeyword (i32.const 0x036e7580) (local.get $x)))
+        (call $backgroundEmit (i32.const 5) (local.get $layer)
+          (f64.convert_i32_u (local.get $x)) (f64.const 0) (f64.const 0) (f64.const 0)
+          (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)) (local.get $declaration))
+        (return (i32.const 1))))
+    (local.set $x (call $backgroundTokenMatch (local.get $first) (i32.const 0x036e7550) (i32.const 3)))
+    (if (i32.lt_s (local.get $x) (i32.const 0)) (then (return (i32.const 0))))
+    (call $backgroundEmitBox (local.get $side) (local.get $layer) (local.get $x) (local.get $declaration))
+    (i32.const 1))
+
+  ;; A background layer longhand (field kind 64, $side as above): one value
+  ;; per comma-separated layer. An invalid layer drops the declaration.
+  (func $backgroundResolveLonghand (param $index i32) (param $side i32) (param $pointer i32) (param $end i32)
+    (param $name i32) (param $nameLength i32)
+    (local $first i32)
+    (local $cursor i32)
+    (local $itemEnd i32)
+    (local $count i32)
+    (local $layer i32)
+    (global.set $backgroundOutputName (local.get $name))
+    (global.set $backgroundOutputNameLength (local.get $nameLength))
+    (local.set $first (global.get $fieldSlotCount))
+    (local.set $cursor (local.get $pointer))
+    (block $invalid
+      (loop $items
+        (local.set $itemEnd (call $fieldNextComma (local.get $cursor) (local.get $end)))
+        (local.set $count (call $backgroundTokenize (local.get $cursor) (local.get $itemEnd)))
+        (br_if $invalid (i32.eqz (local.get $count)))
+        (if (i32.and (i32.eq (local.get $count) (i32.const 1))
+              (call $backgroundIsInitialItem (call $backgroundToken (i32.const 0)) (call $backgroundTokenLength (i32.const 0))))
+          (then (call $backgroundEmitInitial (local.get $side) (local.get $layer) (local.get $index)))
+          (else
+            (br_if $invalid (i32.eqz (call $backgroundResolveValue (local.get $side) (i32.const 0) (local.get $count)
+              (local.get $layer) (local.get $index))))))
+        (local.set $layer (i32.add (local.get $layer) (i32.const 1)))
+        (if (i32.lt_u (local.get $itemEnd) (local.get $end))
+          (then
+            (local.set $cursor (i32.add (local.get $itemEnd) (i32.const 1)))
+            (br $items))))
+      (return))
+    (global.set $fieldSlotCount (local.get $first))
+    (call $fieldEmitSimple (i32.const 1) (local.get $index)))
+
+  ;; One layer of the background shorthand ($mask 0):
+  ;; <bg-image> || <bg-position> [ / <bg-size> ]? || <repeat-style> ||
+  ;; <attachment> || <box> || <box>, the final layer also || <color>; or
+  ;; of the mask shorthand ($mask 1, CSS Masking 1, 7.7): <mask-reference>
+  ;; || <position> [ / <bg-size> ]? || <repeat-style> || <geometry-box> ||
+  ;; [ <geometry-box> | no-clip ] || <compositing-operator> ||
+  ;; <masking-mode>. One box sets both origin and clip, two set origin then
+  ;; clip. Classifies the $count tokens of the token list into the globals
+  ;; below: a token index, or -1 for an omitted part; a first token and a
+  ;; count for a position, a size and a repeat. Returns 0 when the layer is
+  ;; invalid.
+  (global $layerImage (mut i32) (i32.const -1))
+  (global $layerPositionFirst (mut i32) (i32.const 0))
+  (global $layerPositionCount (mut i32) (i32.const 0))
+  (global $layerSizeFirst (mut i32) (i32.const 0))
+  (global $layerSizeCount (mut i32) (i32.const 0))
+  (global $layerRepeatFirst (mut i32) (i32.const 0))
+  (global $layerRepeatCount (mut i32) (i32.const 0))
+  (global $layerAttachment (mut i32) (i32.const -1))
+  (global $layerOrigin (mut i32) (i32.const -1))
+  (global $layerClip (mut i32) (i32.const -1))
+  (global $layerComposite (mut i32) (i32.const -1))
+  (global $layerMode (mut i32) (i32.const -1))
+  (global $layerColor (mut i32) (i32.const -1))
+  (func $backgroundClassifyLayer (param $count i32) (param $final i32) (param $mask i32) (result i32)
+    (local $token i32) (local $keyword i32)
+    (global.set $layerImage (i32.const -1))
+    (global.set $layerPositionCount (i32.const 0))
+    (global.set $layerSizeCount (i32.const 0))
+    (global.set $layerRepeatCount (i32.const 0))
+    (global.set $layerAttachment (i32.const -1))
+    (global.set $layerOrigin (i32.const -1))
+    (global.set $layerClip (i32.const -1))
+    (global.set $layerComposite (i32.const -1))
+    (global.set $layerMode (i32.const -1))
+    (global.set $layerColor (i32.const -1))
+    (if (local.get $mask) (then (call $imagePropertyRequire)))
+    (block $classified
+      (loop $tokens
+        (br_if $classified (i32.ge_u (local.get $token) (local.get $count)))
+        (if (call $backgroundTokenIsImage (local.get $token))
+          (then
+            (if (i32.ge_s (global.get $layerImage) (i32.const 0)) (then (return (i32.const 0))))
+            (global.set $layerImage (local.get $token))
+            (local.set $token (i32.add (local.get $token) (i32.const 1)))
+            (br $tokens)))
+        (if (call $backgroundTokenIsPositional (local.get $token))
+          (then
+            (if (global.get $layerPositionCount) (then (return (i32.const 0))))
+            (global.set $layerPositionFirst (local.get $token))
+            (block $run
+              (loop $positions
+                (br_if $run (i32.ge_u (local.get $token) (local.get $count)))
+                (br_if $run (i32.eqz (call $backgroundTokenIsPositional (local.get $token))))
+                (global.set $layerPositionCount (i32.add (global.get $layerPositionCount) (i32.const 1)))
+                (local.set $token (i32.add (local.get $token) (i32.const 1)))
+                (br $positions)))
+            (if (i32.gt_u (global.get $layerPositionCount) (i32.const 4)) (then (return (i32.const 0))))
+            (if (if (result i32) (i32.lt_u (local.get $token) (local.get $count))
+                  (then (call $backgroundTokenIsSlash (local.get $token)))
+                  (else (i32.const 0)))
+              (then
+                (local.set $token (i32.add (local.get $token) (i32.const 1)))
+                (global.set $layerSizeFirst (local.get $token))
+                (block $sized
+                  (loop $sizes
+                    (br_if $sized (i32.ge_u (local.get $token) (local.get $count)))
+                    (br_if $sized (i32.ge_u (global.get $layerSizeCount) (i32.const 2)))
+                    (br_if $sized (i32.eqz (call $backgroundTokenIsSize (local.get $token))))
+                    (global.set $layerSizeCount (i32.add (global.get $layerSizeCount) (i32.const 1)))
+                    (local.set $token (i32.add (local.get $token) (i32.const 1)))
+                    (br $sizes)))
+                (if (i32.eqz (global.get $layerSizeCount)) (then (return (i32.const 0))))))
+            (br $tokens)))
+        (if (call $backgroundTokenIsSlash (local.get $token)) (then (return (i32.const 0))))
+        (if (i32.ge_s (call $backgroundTokenMatch (local.get $token) (i32.const 0x036e7530) (i32.const 2)) (i32.const 0))
+          (then
+            (if (global.get $layerRepeatCount) (then (return (i32.const 0))))
+            (global.set $layerRepeatFirst (local.get $token))
+            (global.set $layerRepeatCount (i32.const 1))
+            (local.set $token (i32.add (local.get $token) (i32.const 1)))
+            (br $tokens)))
+        (if (i32.ge_s (call $backgroundTokenMatch (local.get $token) (i32.const 0x036e7510) (i32.const 4)) (i32.const 0))
+          (then
+            (if (global.get $layerRepeatCount) (then (return (i32.const 0))))
+            (global.set $layerRepeatFirst (local.get $token))
+            (global.set $layerRepeatCount (i32.const 1))
+            (local.set $token (i32.add (local.get $token) (i32.const 1)))
+            (if (if (result i32) (i32.lt_u (local.get $token) (local.get $count))
+                  (then (i32.ge_s (call $backgroundTokenMatch (local.get $token) (i32.const 0x036e7510) (i32.const 4)) (i32.const 0)))
+                  (else (i32.const 0)))
+              (then
+                (global.set $layerRepeatCount (i32.const 2))
+                (local.set $token (i32.add (local.get $token) (i32.const 1)))))
+            (br $tokens)))
+        (if (i32.eqz (local.get $mask))
+          (then
+            (if (i32.ge_s (call $backgroundTokenMatch (local.get $token) (i32.const 0x036e7580) (i32.const 3)) (i32.const 0))
+              (then
+                (if (i32.ge_s (global.get $layerAttachment) (i32.const 0)) (then (return (i32.const 0))))
+                (global.set $layerAttachment (local.get $token))
+                (local.set $token (i32.add (local.get $token) (i32.const 1)))
+                (br $tokens)))))
+        (local.set $keyword (if (result i32) (local.get $mask)
+          (then (call $backgroundTokenMatch (local.get $token) (i32.add (global.get $imagePropertyStorage) (i32.const 56)) (i32.const 7)))
+          (else (call $backgroundTokenMatch (local.get $token) (i32.const 0x036e7550) (i32.const 3)))))
+        (if (i32.ge_s (local.get $keyword) (i32.const 0))
+          (then
+            (block $placed
+              ;; no-clip is a clip only.
+              (if (i32.eq (local.get $keyword) (i32.const 6))
+                (then
+                  (if (i32.ge_s (global.get $layerClip) (i32.const 0)) (then (return (i32.const 0))))
+                  (global.set $layerClip (local.get $token))
+                  (br $placed)))
+              (if (i32.lt_s (global.get $layerOrigin) (i32.const 0))
+                (then (global.set $layerOrigin (local.get $token)) (br $placed)))
+              (if (i32.ge_s (global.get $layerClip) (i32.const 0)) (then (return (i32.const 0))))
+              (global.set $layerClip (local.get $token)))
+            (local.set $token (i32.add (local.get $token) (i32.const 1)))
+            (br $tokens)))
+        (if (local.get $mask)
+          (then
+            (if (i32.ge_s (call $backgroundTokenMatch (local.get $token) (i32.add (global.get $imagePropertyStorage) (i32.const 128)) (i32.const 4)) (i32.const 0))
+              (then
+                (if (i32.ge_s (global.get $layerComposite) (i32.const 0)) (then (return (i32.const 0))))
+                (global.set $layerComposite (local.get $token))
+                (local.set $token (i32.add (local.get $token) (i32.const 1)))
+                (br $tokens)))
+            (if (i32.ge_s (call $backgroundTokenMatch (local.get $token) (i32.add (global.get $imagePropertyStorage) (i32.const 27)) (i32.const 3)) (i32.const 0))
+              (then
+                (if (i32.ge_s (global.get $layerMode) (i32.const 0)) (then (return (i32.const 0))))
+                (global.set $layerMode (local.get $token))
+                (local.set $token (i32.add (local.get $token) (i32.const 1)))
+                (br $tokens)))
+            (return (i32.const 0))))
+        ;; Anything else is the color, which only the final layer has.
+        (if (i32.eqz (local.get $final)) (then (return (i32.const 0))))
+        (if (i32.ge_s (global.get $layerColor) (i32.const 0)) (then (return (i32.const 0))))
+        (global.set $layerColor (local.get $token))
+        (local.set $token (i32.add (local.get $token) (i32.const 1)))
+        (br $tokens)))
+    (if (i32.and (i32.ge_s (global.get $layerOrigin) (i32.const 0)) (i32.lt_s (global.get $layerClip) (i32.const 0)))
+      (then (global.set $layerClip (global.get $layerOrigin))))
+    (i32.const 1))
+
+  ;; The background field (kind 49): every layer sets all six longhands
+  ;; and the position axes (an omitted part is its initial value) and its
+  ;; image. The color defaults to transparent. A single layer without an
+  ;; image is an empty image list, as `background-image: none`.
+  (func $backgroundResolveShorthand (param $index i32) (param $pointer i32) (param $end i32)
+    (local $first i32) (local $cursor i32) (local $layerEnd i32) (local $layers i32) (local $layer i32)
+    (local $final i32) (local $count i32) (local $image i32) (local $color i32) (local $colorLength i32)
+    (global.set $backgroundOutputName (i32.const 0))
+    (local.set $first (global.get $fieldSlotCount))
+    (local.set $cursor (local.get $pointer))
+    (loop $counting
+      (local.set $layers (i32.add (local.get $layers) (i32.const 1)))
+      (local.set $layerEnd (call $fieldNextComma (local.get $cursor) (local.get $end)))
+      (if (i32.lt_u (local.get $layerEnd) (local.get $end))
+        (then
+          (local.set $cursor (i32.add (local.get $layerEnd) (i32.const 1)))
+          (br $counting))))
+    (local.set $cursor (local.get $pointer))
+    (local.set $image (i32.const -1))
+    (block $invalid
+      (loop $layerLoop
+        (local.set $layerEnd (call $fieldNextComma (local.get $cursor) (local.get $end)))
+        (local.set $final (i32.ge_u (local.get $layerEnd) (local.get $end)))
+        (local.set $count (call $backgroundTokenize (local.get $cursor) (local.get $layerEnd)))
+        (br_if $invalid (i32.eqz (local.get $count)))
+        (br_if $invalid (i32.eqz (call $backgroundClassifyLayer (local.get $count) (local.get $final) (i32.const 0))))
+        (local.set $image (global.get $layerImage))
+        (if (i32.ge_s (local.get $image) (i32.const 0))
+          (then (if (call $backgroundTokenIsNone (local.get $image)) (then (local.set $image (i32.const -1))))))
+        (if (i32.ge_s (global.get $layerColor) (i32.const 0))
+          (then
+            (local.set $color (call $backgroundToken (global.get $layerColor)))
+            (local.set $colorLength (call $backgroundTokenLength (global.get $layerColor)))))
+        ;; The image slot, then the six longhands (their parsers reuse the
+        ;; token list, which the image parsers leave intact).
+        (global.set $fieldGradientLayer (local.get $layer))
+        (global.set $fieldGradientIndex (local.get $index))
+        (global.set $fieldImageName (i32.const 0x03602da0))
+        (global.set $fieldImageNameLength (i32.const 16))
+        (if (i32.ge_s (local.get $image) (i32.const 0))
+          (then
+            (br_if $invalid (i32.eqz (call $fieldResolveImageItem (call $backgroundToken (local.get $image))
+              (i32.add (call $backgroundToken (local.get $image)) (call $backgroundTokenLength (local.get $image)))))))
+          (else
+            (if (i32.gt_u (local.get $layers) (i32.const 1))
+              (then (call $fieldEmitGradientSlot (i32.const 21) (f64.const 0) (f64.const 0) (i32.const 0) (i32.const 0))))))
+        (if (global.get $layerSizeCount)
+          (then (br_if $invalid (i32.eqz (call $backgroundResolveValue (i32.const 0) (global.get $layerSizeFirst) (global.get $layerSizeCount) (local.get $layer) (local.get $index)))))
+          (else (call $backgroundEmitInitial (i32.const 0) (local.get $layer) (local.get $index))))
+        (if (global.get $layerPositionCount)
+          (then (br_if $invalid (i32.eqz (call $backgroundResolveValue (i32.const 1) (global.get $layerPositionFirst) (global.get $layerPositionCount) (local.get $layer) (local.get $index)))))
+          (else (call $backgroundEmitInitial (i32.const 1) (local.get $layer) (local.get $index))))
+        (if (global.get $layerRepeatCount)
+          (then (br_if $invalid (i32.eqz (call $backgroundResolveValue (i32.const 2) (global.get $layerRepeatFirst) (global.get $layerRepeatCount) (local.get $layer) (local.get $index)))))
+          (else (call $backgroundEmitInitial (i32.const 2) (local.get $layer) (local.get $index))))
+        (if (i32.ge_s (global.get $layerOrigin) (i32.const 0))
+          (then
+            (call $backgroundEmitBox (i32.const 3) (local.get $layer)
+              (call $backgroundTokenMatch (global.get $layerOrigin) (i32.const 0x036e7550) (i32.const 3)) (local.get $index))
+            (call $backgroundEmitBox (i32.const 4) (local.get $layer)
+              (call $backgroundTokenMatch (global.get $layerClip) (i32.const 0x036e7550) (i32.const 3)) (local.get $index)))
+          (else
+            (call $backgroundEmitInitial (i32.const 3) (local.get $layer) (local.get $index))
+            (call $backgroundEmitInitial (i32.const 4) (local.get $layer) (local.get $index))))
+        (if (i32.ge_s (global.get $layerAttachment) (i32.const 0))
+          (then (br_if $invalid (i32.eqz (call $backgroundResolveValue (i32.const 5) (global.get $layerAttachment) (i32.const 1) (local.get $layer) (local.get $index)))))
+          (else (call $backgroundEmitInitial (i32.const 5) (local.get $layer) (local.get $index))))
+        (local.set $layer (i32.add (local.get $layer) (i32.const 1)))
+        (if (i32.eqz (local.get $final))
+          (then
+            (local.set $cursor (i32.add (local.get $layerEnd) (i32.const 1)))
+            (br $layerLoop))))
+      (if (i32.and (i32.eq (local.get $layers) (i32.const 1)) (i32.lt_s (local.get $image) (i32.const 0)))
+        (then (call $fieldEmitString (i32.const 9) (i32.const 0) (i32.const 0x03602da0) (i32.const 16) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $index))))
+      (if (local.get $colorLength)
+        (then (call $fieldEmitString (i32.const 2) (i32.const 6) (i32.const 0x03605171) (i32.const 2) (i32.const 0) (local.get $color) (local.get $colorLength) (local.get $index)))
+        (else (call $fieldEmitString (i32.const 2) (i32.const 6) (i32.const 0x03605171) (i32.const 2) (i32.const 0) (i32.const 0x03606790) (i32.const 11) (local.get $index))))
+      (return))
+    (global.set $fieldSlotCount (local.get $first))
+    (call $fieldEmitSimple (i32.const 1) (local.get $index)))
+
+  ;; ---- Engine record -------------------------------------------------------
+
+  ;; The number of background layers: the background-image item count, or
+  ;; one for none.
+  (func $backgroundLayerCount (param $store i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x03602da0) (i32.const 16)))
+    (if (i32.and (i32.ne (local.get $entry) (i32.const 0)) (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 3)))
+      (then
+        (if (i32.load offset=28 (local.get $entry))
+          (then (return (i32.load offset=28 (local.get $entry)))))))
+    (i32.const 1))
+
+  ;; The base slot (absolute) of longhand $side for layer $layer, repeating
+  ;; the declared list; 0 when the longhand has its initial value.
+  (func $backgroundLayerSlot (param $store i32) (param $side i32) (param $layer i32) (result i32)
+    (local $entry i32)
+    (local $count i32)
+    (local.set $entry (call $storeFind (local.get $store)
+      (call $backgroundFieldName (local.get $side)) (call $backgroundFieldLength (local.get $side))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (then (return (i32.const 0))))
+    (local.set $count (i32.load offset=28 (local.get $entry)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (i32.add (call $storeArena (local.get $store))
+      (i32.add (i32.load offset=12 (local.get $entry))
+        (i32.add (i32.mul (i32.rem_u (local.get $layer) (local.get $count)) (global.get $storeItemSize)) (i32.const 4)))))
+
+  ;; Writes layer $layer's size, position, repeat, attachment, origin,
+  ;; clip and blend mode into the BG_LAYER entry at $entry. A gradient has
+  ;; no intrinsic size, so its auto sides are 100% of the positioning area.
+  (func $backgroundWriteLayerGeometry (param $store i32) (param $entry i32) (param $layer i32) (param $gradient i32) (param $mask i32)
+    (local $slot i32)
+    (local $widthTag i32) (local $heightTag i32)
+    (local $width f32) (local $height f32)
+    (local.set $widthTag (global.get $ENGINE_SIZE_TAG_AUTO))
+    (local.set $heightTag (global.get $ENGINE_SIZE_TAG_AUTO))
+    (local.set $slot (if (result i32) (local.get $mask)
+      (then (call $imageLayerSlot (local.get $store) (i32.const 8) (local.get $layer)))
+      (else (call $backgroundLayerSlot (local.get $store) (i32.const 0) (local.get $layer)))))
+    (if (local.get $slot)
+      (then
+        (local.set $width (f32.demote_f64 (f64.load offset=8 (local.get $slot))))
+        (local.set $height (f32.demote_f64 (f64.load offset=16 (local.get $slot))))
+        (local.set $widthTag (i32.trunc_f64_u (f64.load offset=24 (local.get $slot))))
+        (local.set $heightTag (i32.trunc_f64_u (f64.load offset=32 (local.get $slot))))))
+    (if (local.get $gradient)
+      (then
+        (if (i32.eq (local.get $widthTag) (global.get $ENGINE_SIZE_TAG_AUTO))
+          (then (local.set $widthTag (global.get $ENGINE_SIZE_TAG_PERCENT)) (local.set $width (f32.const 100))))
+        (if (i32.eq (local.get $heightTag) (global.get $ENGINE_SIZE_TAG_AUTO))
+          (then (local.set $heightTag (global.get $ENGINE_SIZE_TAG_PERCENT)) (local.set $height (f32.const 100))))))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_SIZE_W_TAG)) (local.get $widthTag))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_SIZE_H_TAG)) (local.get $heightTag))
+    (f32.store (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_SIZE_W))
+      (call $backgroundZoomed (local.get $width) (local.get $widthTag)))
+    (f32.store (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_SIZE_H))
+      (call $backgroundZoomed (local.get $height) (local.get $heightTag)))
+    (if (local.get $mask)
+      (then (call $imageMaskGeometry (local.get $store) (local.get $entry) (local.get $layer)))
+      (else (call $imagePositionGeometry (local.get $store) (local.get $entry) (local.get $layer) (call $imagePositionAxes (i32.const 1)))))
+    (local.set $slot (if (result i32) (local.get $mask)
+      (then (call $imageLayerSlot (local.get $store) (i32.const 9) (local.get $layer)))
+      (else (call $backgroundLayerSlot (local.get $store) (i32.const 2) (local.get $layer)))))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_REPEAT_X))
+      (if (result i32) (local.get $slot) (then (i32.trunc_f64_u (f64.load offset=8 (local.get $slot)))) (else (global.get $ENGINE_BG_REPEAT_REPEAT))))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_REPEAT_Y))
+      (if (result i32) (local.get $slot) (then (i32.trunc_f64_u (f64.load offset=16 (local.get $slot)))) (else (global.get $ENGINE_BG_REPEAT_REPEAT))))
+    (if (local.get $mask) (then (return)))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_ORIGIN))
+      (call $backgroundLayerKeyword (local.get $store) (i32.const 3) (local.get $layer)))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_CLIP))
+      (call $backgroundLayerKeyword (local.get $store) (i32.const 4) (local.get $layer)))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_ATTACHMENT))
+      (call $backgroundLayerKeyword (local.get $store) (i32.const 5) (local.get $layer)))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_BG_LAYER_OFFSET_BLEND_MODE))
+      (call $backgroundLayerKeyword (local.get $store) (i32.const 6) (local.get $layer))))
+
+  ;; A layer size or position $value of tag $tag at the zoom of the record:
+  ;; a length and the length of a CALC_PAIR are zoomed, a percentage and a
+  ;; keyword are not.
+  (func $backgroundZoomed (param $value f32) (param $tag i32) (result f32)
+    (if (i32.and (i32.ne (local.get $tag) (global.get $ENGINE_SIZE_TAG_LENGTH))
+          (i32.ne (local.get $tag) (global.get $ENGINE_SIZE_TAG_CALC_PAIR)))
+      (then (return (local.get $value))))
+    (f32.demote_f64 (call $engineZoomed (f64.promote_f32 (local.get $value)))))
+
+  ;; The enum of a one-keyword longhand (origin, clip, attachment, blend
+  ;; mode) for a layer; each initial value is 0.
+  (func $backgroundLayerKeyword (param $store i32) (param $side i32) (param $layer i32) (result i32)
+    (local $slot i32)
+    (local.set $slot (call $backgroundLayerSlot (local.get $store) (local.get $side) (local.get $layer)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (i32.trunc_f64_u (f64.load offset=8 (local.get $slot))))
+
+  ;; The node's background-clip and background-origin: the bottom layer's,
+  ;; which also govern the background color.
+  (func $backgroundWriteNodeBoxes (param $store i32)
+    (local $bottom i32)
+    (local.set $bottom (i32.sub (call $backgroundLayerCount (local.get $store)) (i32.const 1)))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BACKGROUND_CLIP)
+      (call $backgroundLayerKeyword (local.get $store) (i32.const 4) (local.get $bottom)))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BACKGROUND_ORIGIN)
+      (call $backgroundLayerKeyword (local.get $store) (i32.const 3) (local.get $bottom))))
+
+  ;; ---- Computed serialization ----------------------------------------------
+
+  ;; Six readback descriptors (computed-readback.watpart), serializer mode
+  ;; 24 (background-position: mode 42, its axes joined), follow the
+  ;; readback table's fixed part, then their names and initial values.
+  (global $backgroundReadbackDescriptors i32 (i32.const 8259))
+  (global $backgroundReadbackText i32 (i32.const 8475))
+  (data $backgroundReadbackNames
+    "backgroundSizebackgroundPositionbackgroundRepeatbackgroundOriginbackgroundClipbackgroundAttachment"
+    "auto0% 0%repeatpadding-boxborder-boxscroll")
+  (func $backgroundReadbackInit (param $table i32)
+    (local $side i32)
+    (local $name i32)
+    (local $initial i32)
+    (local $initialLength i32)
+    (memory.fill (i32.add (local.get $table) (global.get $backgroundReadbackDescriptors)) (i32.const 0) (i32.const 216))
+    (memory.init $backgroundReadbackNames (i32.add (local.get $table) (global.get $backgroundReadbackText)) (i32.const 0) (i32.const 140))
+    (local.set $name (global.get $backgroundReadbackText))
+    (local.set $initial (i32.add (global.get $backgroundReadbackText) (i32.const 98)))
+    (block $done
+      (loop $descriptors
+        (br_if $done (i32.ge_u (local.get $side) (i32.const 6)))
+        (local.set $initialLength (i32.load8_u (i32.add (i32.const 0x036e75e0) (local.get $side))))
+        (call $readbackShorthandDescriptor
+          (i32.add (local.get $table) (i32.add (global.get $backgroundReadbackDescriptors) (i32.mul (local.get $side) (i32.const 36))))
+          (local.get $name) (call $backgroundFieldLength (local.get $side))
+          (select (i32.const 42) (i32.const 24) (i32.eq (local.get $side) (i32.const 1))) (i32.const 0) (local.get $initial) (local.get $initialLength))
+        (local.set $name (i32.add (local.get $name) (call $backgroundFieldLength (local.get $side))))
+        (local.set $initial (i32.add (local.get $initial) (local.get $initialLength)))
+        (local.set $side (i32.add (local.get $side) (i32.const 1)))
+        (br $descriptors))))
+  ;; Initial-value text lengths by side.
+  (data (i32.const 0x036e75e0) "\04\05\06\0b\0a\06\06")
+
+  ;; The readback descriptor of background-blend-mode, serializer mode 24,
+  ;; at $base of the readback table, then its name and its initial value
+  ;; normal ($backgroundBlendReadbackSize bytes; computed-readback.watpart
+  ;; places it after the descriptors of the other longhands).
+  (global $backgroundBlendReadbackSize i32 (i32.const 61))
+  (func $backgroundBlendReadbackInit (param $table i32) (param $base i32)
+    (memory.fill (i32.add (local.get $table) (local.get $base)) (i32.const 0) (i32.const 36))
+    (memory.copy (i32.add (local.get $table) (i32.add (local.get $base) (i32.const 36)))
+      (call $backgroundFieldName (i32.const 6)) (i32.const 19))
+    (memory.copy (i32.add (local.get $table) (i32.add (local.get $base) (i32.const 55)))
+      (call $backgroundKeyword (i32.const 0x036e7670) (i32.const 0)) (i32.const 6))
+    (call $readbackShorthandDescriptor (i32.add (local.get $table) (local.get $base))
+      (i32.add (local.get $base) (i32.const 36)) (i32.const 19) (i32.const 24) (i32.const 0)
+      (i32.add (local.get $base) (i32.const 55)) (i32.const 6)))
+
+  ;; Serializer mode 24: the declared list, one value per item, or the
+  ;; initial value of an undeclared longhand. The computed value of a
+  ;; coordinating list property is not affected by its repetition or
+  ;; truncation to the number of layers (CSS Values 4 §4.5); the engine
+  ;; record takes the used value ($backgroundLayerKeyword).
+  (func $backgroundReadbackList (param $store i32) (param $descriptor i32)
+    (local $arena i32)
+    (local $entry i32)
+    (local $items i32)
+    (local $layer i32)
+    (local $slot i32)
+    (local.set $arena (call $storeArena (local.get $store)))
+    (local.set $entry (call $storeFind (local.get $store)
+      (i32.add (global.get $readbackTable) (i32.load offset=8 (local.get $descriptor))) (i32.load offset=12 (local.get $descriptor))))
+    (if (i32.and (i32.ne (local.get $entry) (i32.const 0)) (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 3)))
+      (then (local.set $items (i32.load offset=28 (local.get $entry)))))
+    (block $done
+      (loop $layerLoop
+        (br_if $done (i32.ge_u (local.get $layer) (select (local.get $items) (i32.const 1) (local.get $items))))
+        (if (local.get $layer)
+          (then (call $serializeEmit (i32.add (global.get $readbackTable) (i32.const 7697)) (i32.const 2))))
+        (if (local.get $items)
+          (then
+            (local.set $slot (i32.add (local.get $arena)
+              (i32.add (i32.load offset=12 (local.get $entry))
+                (i32.add (i32.mul (i32.rem_u (local.get $layer) (local.get $items)) (global.get $storeItemSize)) (i32.const 4)))))
+            (call $serializeEmit (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))) (i32.load offset=56 (local.get $slot))))
+          (else
+            (call $serializeEmit (i32.add (global.get $readbackTable) (i32.load offset=24 (local.get $descriptor)))
+              (i32.load offset=28 (local.get $descriptor)))))
+        (local.set $layer (i32.add (local.get $layer) (i32.const 1)))
+        (br $layerLoop))))

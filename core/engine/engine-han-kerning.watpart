@@ -1,0 +1,731 @@
+  ;; ---- text-spacing-trim: fullwidth punctuation collapsing ----
+  ;; (design/inline-layout.md, "text-spacing-trim"; Blink's HanKerning, han_kerning.cc,
+  ;; and ShapingLineBreaker::ShapeLine, shaping_line_breaker.cc)
+  ;;
+  ;; Character classes (Blink's HanKerningCharType): the generated table
+  ;; (engine-han-kerning-data.watpart) gives each UTF-16 code unit one of
+  ;; them. DOT, COLON, SEMICOLON, OPEN_QUOTE and CLOSE_QUOTE take their
+  ;; final class from the glyphs of the font.
+  (global $HK_OTHER i32 (i32.const 0))
+  (global $HK_OPEN i32 (i32.const 1))
+  (global $HK_CLOSE i32 (i32.const 2))
+  (global $HK_MIDDLE i32 (i32.const 3))
+  (global $HK_OPEN_NARROW i32 (i32.const 4))
+  (global $HK_CLOSE_NARROW i32 (i32.const 5))
+  (global $HK_DOT i32 (i32.const 6))
+  (global $HK_COLON i32 (i32.const 7))
+  (global $HK_SEMICOLON i32 (i32.const 8))
+  (global $HK_OPEN_QUOTE i32 (i32.const 9))
+  (global $HK_CLOSE_QUOTE i32 (i32.const 10))
+
+  ;; OpenType tags, HB_TAG order.
+  (global $TAG_GPOS i32 (i32.const 0x47504F53))
+  (global $TAG_HALT i32 (i32.const 0x68616C74))
+  (global $TAG_CHWS i32 (i32.const 0x63687773))
+  (global $HB_SCRIPT_HAN i32 (i32.const 0x48616E69))
+
+  ;; Font data (Blink's HanKerning::FontData), one 8-byte entry for each
+  ;; engine font and content language: font u16, language u8, flags u8
+  ;; (HK_DATA_*), then the classes of the dots, the colon and the
+  ;; semicolon. Fonts and languages are never removed, so an entry stays
+  ;; valid.
+  (global $HK_DATA_HALT i32 (i32.const 1))
+  (global $HK_DATA_CHWS i32 (i32.const 2))
+  (global $HK_DATA_QUOTE_FULLWIDTH i32 (i32.const 4))
+  (global $hanKerningFonts (mut i32) (i32.const 0))
+  (global $hanKerningFontCount (mut i32) (i32.const 0))
+  (global $hanKerningFontCapacity (mut i32) (i32.const 0))
+  ;; The number of characters the last $hanKerningMarks call marked.
+  (global $hanKerningMarkCount (mut i32) (i32.const 0))
+
+  ;; The table class of $scalar. Blink looks up a UTF-16 code unit, so a
+  ;; scalar above U+FFFF (a surrogate pair in Blink) is OTHER.
+  (func $hanKerningTableClass (param $scalar i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32)
+    (if (i32.gt_u (local.get $scalar) (i32.const 0xFFFF)) (then (return (global.get $HK_OTHER))))
+    (call $hanKerningDataEnsure)
+    ;; The last run whose start is at or before $scalar; run 0 starts at 0.
+    (local.set $high (i32.sub (global.get $HAN_KERNING_RUN_COUNT) (i32.const 1)))
+    (block $found (loop $search
+      (br_if $found (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (i32.add (local.get $low) (local.get $high)) (i32.const 1)) (i32.const 1)))
+      (if (i32.le_u
+            (i32.shr_u (i32.load (i32.add (global.get $hanKerningDataBase) (i32.shl (local.get $middle) (i32.const 2))))
+              (i32.const 4))
+            (local.get $scalar))
+        (then (local.set $low (local.get $middle)))
+        (else (local.set $high (i32.sub (local.get $middle) (i32.const 1)))))
+      (br $search)))
+    (i32.and
+      (i32.load (i32.add (global.get $hanKerningDataBase) (i32.shl (local.get $low) (i32.const 2))))
+      (i32.const 0x0F)))
+
+  ;; Blink's HanKerning::GetCharType: the class of $scalar with the font
+  ;; data $data.
+  (func $hanKerningCharType (param $scalar i32) (param $data i32) (result i32)
+    (local $class i32)
+    (local.set $class (call $hanKerningTableClass (local.get $scalar)))
+    (if (i32.eq (local.get $class) (global.get $HK_DOT)) (then (return (i32.load8_u offset=4 (local.get $data)))))
+    (if (i32.eq (local.get $class) (global.get $HK_COLON)) (then (return (i32.load8_u offset=5 (local.get $data)))))
+    (if (i32.eq (local.get $class) (global.get $HK_SEMICOLON)) (then (return (i32.load8_u offset=6 (local.get $data)))))
+    (if (i32.eq (local.get $class) (global.get $HK_OPEN_QUOTE))
+      (then (return (select (global.get $HK_OPEN) (global.get $HK_OPEN_NARROW)
+        (i32.and (i32.load8_u offset=3 (local.get $data)) (global.get $HK_DATA_QUOTE_FULLWIDTH))))))
+    (if (i32.eq (local.get $class) (global.get $HK_CLOSE_QUOTE))
+      (then (return (select (global.get $HK_CLOSE) (global.get $HK_CLOSE_NARROW)
+        (i32.and (i32.load8_u offset=3 (local.get $data)) (global.get $HK_DATA_QUOTE_FULLWIDTH))))))
+    (local.get $class))
+
+  ;; Blink's ShouldKern: an opening punctuation after an opening, middle or
+  ;; closing one, or after a narrow opening one, takes 'halt'.
+  (func $hanKerningShouldKern (param $type i32) (param $last i32) (result i32)
+    (i32.and (i32.eq (local.get $type) (global.get $HK_OPEN))
+      (i32.or
+        (i32.or (i32.eq (local.get $last) (global.get $HK_OPEN)) (i32.eq (local.get $last) (global.get $HK_MIDDLE)))
+        (i32.or (i32.eq (local.get $last) (global.get $HK_CLOSE)) (i32.eq (local.get $last) (global.get $HK_OPEN_NARROW))))))
+
+  ;; Blink's ShouldKernLast: a closing punctuation before a closing, middle
+  ;; or narrow closing one takes 'halt'.
+  (func $hanKerningShouldKernLast (param $type i32) (param $last i32) (result i32)
+    (i32.and (i32.eq (local.get $last) (global.get $HK_CLOSE))
+      (i32.or
+        (i32.or (i32.eq (local.get $type) (global.get $HK_CLOSE)) (i32.eq (local.get $type) (global.get $HK_MIDDLE)))
+        (i32.eq (local.get $type) (global.get $HK_CLOSE_NARROW)))))
+
+  ;; Blink's HanKerning::MayApply: a scalar of [$start, $end) of $text is
+  ;; in U+2018..U+301F or U+FF08..U+FF60.
+  (func $hanKerningMayApply (param $text i32) (param $start i32) (param $end i32) (result i32)
+    (local $scalar i32)
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (local.set $scalar (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $start))))
+      (if (i32.or
+            (i32.and (i32.ge_u (local.get $scalar) (i32.const 0x2018)) (i32.le_u (local.get $scalar) (i32.const 0x301F)))
+            (i32.and (i32.ge_u (local.get $scalar) (i32.const 0xFF08)) (i32.le_u (local.get $scalar) (i32.const 0xFF60))))
+        (then (return (i32.const 1))))
+      (local.set $start (i32.add (local.get $start)
+        (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $start))))))
+      (br $scalars)))
+    (i32.const 0))
+
+  ;; The font data of $font for the bytes [$start, $end) of the text of
+  ;; $nodePtr, or 0 when text-spacing-trim does not apply to them: the node
+  ;; has space-all, no scalar may be fullwidth punctuation, or the face has
+  ;; no 'halt' feature.
+  (func $hanKerningRangeFontData
+    (param $nodePtr i32) (param $text i32) (param $start i32) (param $end i32) (param $font i32) (result i32)
+    (local $data i32)
+    (if (i32.eq
+          (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LINE_BREAK))) (global.get $TEXT_SPACING_TRIM_MASK))
+          (global.get $TEXT_SPACING_TRIM_SPACE_ALL))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $hanKerningMayApply (local.get $text) (local.get $start) (local.get $end)))
+      (then (return (i32.const 0))))
+    (local.set $data (call $hanKerningFontData (local.get $font)
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE)))))
+    (select (local.get $data) (i32.const 0)
+      (i32.and (i32.load8_u offset=3 (local.get $data)) (global.get $HK_DATA_HALT))))
+
+  ;; The cached font data entry of $font and the LANGUAGE_TABLE language
+  ;; $language, computed on first use.
+  (func $hanKerningFontData (param $font i32) (param $language i32) (result i32)
+    (local $index i32) (local $entry i32) (local $grown i32)
+    (block $missing (loop $entries
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $hanKerningFontCount)))
+      (local.set $entry (i32.add (global.get $hanKerningFonts) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.and (i32.eq (i32.load16_u (local.get $entry)) (local.get $font))
+            (i32.eq (i32.load8_u offset=2 (local.get $entry)) (local.get $language)))
+        (then (return (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.eq (global.get $hanKerningFontCount) (global.get $hanKerningFontCapacity))
+      (then
+        (global.set $hanKerningFontCapacity (i32.add (i32.shl (global.get $hanKerningFontCapacity) (i32.const 1)) (i32.const 8)))
+        (local.set $grown (call $hb_malloc (i32.shl (global.get $hanKerningFontCapacity) (i32.const 3))))
+        ;; The allocator reports exhaustion with a null pointer.
+        (if (i32.eqz (local.get $grown)) (then (unreachable)))
+        (if (global.get $hanKerningFonts)
+          (then
+            (memory.copy (local.get $grown) (global.get $hanKerningFonts) (i32.shl (global.get $hanKerningFontCount) (i32.const 3)))
+            (call $hb_free (global.get $hanKerningFonts))))
+        (global.set $hanKerningFonts (local.get $grown))))
+    (local.set $entry (i32.add (global.get $hanKerningFonts) (i32.shl (global.get $hanKerningFontCount) (i32.const 3))))
+    (i64.store (local.get $entry) (i64.const 0))
+    (i32.store16 (local.get $entry) (local.get $font))
+    (i32.store8 offset=2 (local.get $entry) (local.get $language))
+    (call $hanKerningComputeFontData (local.get $entry) (local.get $font) (local.get $language))
+    (global.set $hanKerningFontCount (i32.add (global.get $hanKerningFontCount) (i32.const 1)))
+    (local.get $entry))
+
+  ;; Writes the 3-byte UTF-8 form of $scalar (U+0800..U+FFFF) at $pointer.
+  (func $hanKerningPutUtf8 (param $pointer i32) (param $scalar i32)
+    (i32.store8 (local.get $pointer) (i32.or (i32.const 0xE0) (i32.shr_u (local.get $scalar) (i32.const 12))))
+    (i32.store8 offset=1 (local.get $pointer)
+      (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $scalar) (i32.const 6)) (i32.const 0x3F))))
+    (i32.store8 offset=2 (local.get $pointer) (i32.or (i32.const 0x80) (i32.and (local.get $scalar) (i32.const 0x3F)))))
+
+  ;; Blink's CharTypeFromBounds for one glyph of the probe ($glyphs: 16-byte
+  ;; rows {glyph, advance, left, width} in subdivided font units), with the
+  ;; half advance $advance / 2: the ink in the left half is CLOSE, in the
+  ;; right half OPEN, at most half wide from a quarter on MIDDLE.
+  (func $hanKerningBoundsType (param $row i32) (param $advance i32) (result i32)
+    (local $left i32) (local $width i32)
+    (local.set $left (i32.load offset=8 (local.get $row)))
+    (local.set $width (i32.load offset=12 (local.get $row)))
+    (if (i32.le_s (i32.shl (i32.add (local.get $left) (local.get $width)) (i32.const 1)) (local.get $advance))
+      (then (return (global.get $HK_CLOSE))))
+    (if (i32.ge_s (i32.shl (local.get $left) (i32.const 1)) (local.get $advance))
+      (then (return (global.get $HK_OPEN))))
+    (if (i32.and (i32.le_s (i32.shl (local.get $width) (i32.const 1)) (local.get $advance))
+          (i32.ge_s (i32.shl (local.get $left) (i32.const 2)) (local.get $advance)))
+      (then (return (global.get $HK_MIDDLE))))
+    (global.get $HK_OTHER))
+
+  ;; Blink's CharTypeFromBounds for the $count probe glyphs from $first: the
+  ;; type of the first glyph, or OTHER when another glyph has a different
+  ;; advance or type. A glyph ID of 0 does not count.
+  (func $hanKerningGroupType (param $glyphs i32) (param $first i32) (param $count i32) (result i32)
+    (local $row i32) (local $end i32) (local $advance i32) (local $type i32) (local $seen i32)
+    (local.set $end (i32.add (local.get $first) (local.get $count)))
+    (local.set $type (global.get $HK_OTHER))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $first) (local.get $end)))
+      (local.set $row (i32.add (local.get $glyphs) (i32.shl (local.get $first) (i32.const 4))))
+      (local.set $first (i32.add (local.get $first) (i32.const 1)))
+      (br_if $rows (i32.eqz (i32.load (local.get $row))))
+      (if (i32.eqz (local.get $seen))
+        (then
+          (local.set $seen (i32.const 1))
+          (local.set $advance (i32.load offset=4 (local.get $row)))
+          (local.set $type (call $hanKerningBoundsType (local.get $row) (local.get $advance)))
+          (br $rows)))
+      (if (i32.ne (i32.load offset=4 (local.get $row)) (local.get $advance)) (then (return (global.get $HK_OTHER))))
+      (if (i32.ne (call $hanKerningBoundsType (local.get $row) (local.get $advance)) (local.get $type))
+        (then (return (global.get $HK_OTHER))))
+      (br $rows)))
+    (local.get $type))
+
+  ;; Blink's HanKerning::FontData: the face must have the GPOS feature
+  ;; 'halt'; 'chws' makes the face trim adjacent punctuation itself. The
+  ;; dots, the colon, the semicolon and the quotes take their classes from
+  ;; the glyph bounds after shaping "、。，．：；“‘”’" with the language and
+  ;; the Han script.
+  (func $hanKerningComputeFontData (param $entry i32) (param $font i32) (param $language i32)
+    (local $hbFont i32) (local $face i32) (local $countPointer i32) (local $total i32) (local $tags i32)
+    (local $index i32) (local $tag i32) (local $flags i32) (local $text i32) (local $buffer i32)
+    (local $infos i32) (local $positions i32) (local $glyphs i32) (local $row i32) (local $extents i32)
+    (local $languageEntry i32)
+    (local.set $hbFont (i32.load (i32.add (call $fontTableEntry (local.get $font)) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))))
+    (local.set $face (call $hb_font_get_face (local.get $hbFont)))
+    (local.set $countPointer (call $hb_malloc (i32.const 4)))
+    (if (i32.eqz (local.get $countPointer)) (then (unreachable)))
+    (i32.store (local.get $countPointer) (i32.const 0))
+    (local.set $total (call $hb_ot_layout_table_get_feature_tags (local.get $face) (global.get $TAG_GPOS)
+      (i32.const 0) (local.get $countPointer) (i32.const 0)))
+    (local.set $tags (call $hb_malloc (i32.add (i32.shl (local.get $total) (i32.const 2)) (i32.const 4))))
+    (if (i32.eqz (local.get $tags)) (then (unreachable)))
+    (i32.store (local.get $countPointer) (local.get $total))
+    (drop (call $hb_ot_layout_table_get_feature_tags (local.get $face) (global.get $TAG_GPOS)
+      (i32.const 0) (local.get $countPointer) (local.get $tags)))
+    (block $scanned (loop $scan
+      (br_if $scanned (i32.ge_u (local.get $index) (i32.load (local.get $countPointer))))
+      (local.set $tag (i32.load (i32.add (local.get $tags) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (i32.eq (local.get $tag) (global.get $TAG_HALT))
+        (then (local.set $flags (i32.or (local.get $flags) (global.get $HK_DATA_HALT)))))
+      (if (i32.eq (local.get $tag) (global.get $TAG_CHWS))
+        (then (local.set $flags (i32.or (local.get $flags) (global.get $HK_DATA_CHWS)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (call $hb_free (local.get $tags))
+    (call $hb_free (local.get $countPointer))
+    (if (i32.eqz (i32.and (local.get $flags) (global.get $HK_DATA_HALT))) (then (return)))
+
+    ;; The probe: dots, colon, semicolon, then the quotes “‘”’.
+    (local.set $text (call $hb_malloc (i32.const 30)))
+    (if (i32.eqz (local.get $text)) (then (unreachable)))
+    (call $hanKerningPutUtf8 (local.get $text) (i32.const 0x3001))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 3)) (i32.const 0x3002))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 6)) (i32.const 0xFF0C))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 9)) (i32.const 0xFF0E))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 12)) (i32.const 0xFF1A))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 15)) (i32.const 0xFF1B))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 18)) (i32.const 0x201C))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 21)) (i32.const 0x2018))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 24)) (i32.const 0x201D))
+    (call $hanKerningPutUtf8 (i32.add (local.get $text) (i32.const 27)) (i32.const 0x2019))
+    (local.set $buffer (call $hb_buffer_create))
+    (call $hb_buffer_add_utf8 (local.get $buffer) (local.get $text) (i32.const 30) (i32.const 0) (i32.const 30))
+    (call $hb_buffer_set_direction (local.get $buffer) (i32.const 4))
+    (call $hb_buffer_set_script (local.get $buffer) (global.get $HB_SCRIPT_HAN))
+    (if (local.get $language)
+      (then
+        (local.set $languageEntry (i32.add (global.get $LANGUAGE_TABLE_BASE)
+          (i32.mul (local.get $language) (global.get $LANGUAGE_TABLE_ENTRY_SIZE))))
+        (call $hb_buffer_set_language (local.get $buffer)
+          (call $hb_language_from_string
+            (i32.add (local.get $languageEntry) (i32.const 1)) (i32.load8_u (local.get $languageEntry))))))
+    (call $hb_buffer_guess_segment_properties (local.get $buffer))
+    (call $hb_shape (local.get $hbFont) (local.get $buffer) (i32.const 0) (i32.const 0))
+    (local.set $countPointer (call $hb_malloc (i32.const 4)))
+    (if (i32.eqz (local.get $countPointer)) (then (unreachable)))
+    (local.set $infos (call $hb_buffer_get_glyph_infos (local.get $buffer) (local.get $countPointer)))
+    (local.set $positions (call $hb_buffer_get_glyph_positions (local.get $buffer) (local.get $countPointer)))
+    ;; A face without these glyphs, or with several glyphs for one of
+    ;; them, is not applicable (Blink clears has_alternate_spacing).
+    (if (i32.ne (i32.load (local.get $countPointer)) (i32.const 10))
+      (then (local.set $flags (i32.const 0))))
+    (local.set $glyphs (call $hb_malloc (i32.const 160)))
+    (local.set $extents (call $hb_malloc (i32.const 16)))
+    (if (i32.or (i32.eqz (local.get $glyphs)) (i32.eqz (local.get $extents))) (then (unreachable)))
+    (local.set $index (i32.const 0))
+    (block $measured (loop $measure
+      (br_if $measured (i32.eqz (local.get $flags)))
+      (br_if $measured (i32.ge_u (local.get $index) (i32.const 10)))
+      (if (i32.ne (i32.load offset=8 (i32.add (local.get $infos) (i32.mul (local.get $index) (i32.const 20))))
+            (i32.mul (local.get $index) (i32.const 3)))
+        (then (local.set $flags (i32.const 0)) (br $measured)))
+      (local.set $row (i32.add (local.get $glyphs) (i32.shl (local.get $index) (i32.const 4))))
+      (i32.store (local.get $row) (i32.load (i32.add (local.get $infos) (i32.mul (local.get $index) (i32.const 20)))))
+      (i32.store offset=4 (local.get $row) (i32.load (i32.add (local.get $positions) (i32.mul (local.get $index) (i32.const 20)))))
+      (i64.store (local.get $extents) (i64.const 0))
+      (i64.store offset=8 (local.get $extents) (i64.const 0))
+      (drop (call $hb_font_get_glyph_extents (local.get $hbFont) (i32.load (local.get $row)) (local.get $extents)))
+      ;; Bounds relative to the paint origin: the glyph offset moves them.
+      (i32.store offset=8 (local.get $row) (i32.add (i32.load (local.get $extents))
+        (i32.load offset=8 (i32.add (local.get $positions) (i32.mul (local.get $index) (i32.const 20))))))
+      (i32.store offset=12 (local.get $row) (i32.load offset=8 (local.get $extents)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $measure)))
+    (if (local.get $flags)
+      (then
+        (i32.store8 offset=4 (local.get $entry) (call $hanKerningGroupType (local.get $glyphs) (i32.const 0) (i32.const 4)))
+        (i32.store8 offset=5 (local.get $entry) (call $hanKerningGroupType (local.get $glyphs) (i32.const 4) (i32.const 1)))
+        (i32.store8 offset=6 (local.get $entry) (call $hanKerningGroupType (local.get $glyphs) (i32.const 5) (i32.const 1)))
+        (if (i32.and
+              (i32.eq (call $hanKerningGroupType (local.get $glyphs) (i32.const 6) (i32.const 2)) (global.get $HK_OPEN))
+              (i32.eq (call $hanKerningGroupType (local.get $glyphs) (i32.const 8) (i32.const 2)) (global.get $HK_CLOSE)))
+          (then (local.set $flags (i32.or (local.get $flags) (global.get $HK_DATA_QUOTE_FULLWIDTH)))))))
+    (i32.store8 offset=3 (local.get $entry) (local.get $flags))
+    (call $hb_free (local.get $extents))
+    (call $hb_free (local.get $glyphs))
+    (call $hb_free (local.get $countPointer))
+    (call $hb_buffer_destroy (local.get $buffer))
+    (call $hb_free (local.get $text)))
+
+  ;; The scalar of $text that ends before byte $position.
+  (func $hanKerningScalarBefore (param $text i32) (param $position i32) (result i32)
+    (local.set $position (i32.sub (local.get $position) (i32.const 1)))
+    (block $lead (loop $back
+      (br_if $lead (i32.eqz (local.get $position)))
+      (br_if $lead (i32.ne (i32.and (i32.load8_u (i32.add (local.get $text) (local.get $position))) (i32.const 0xC0))
+        (i32.const 0x80)))
+      (local.set $position (i32.sub (local.get $position) (i32.const 1)))
+      (br $back)))
+    (local.get $position))
+
+  ;; Blink's HanKerning::AppendFontFeatures for the bytes [$start, $end) of
+  ;; $text ($textLength bytes): a byte array of $end - $start entries, 1 at
+  ;; the first byte of each character that takes 'halt'. The character
+  ;; before $start and the one at $end are context. With 'chws' the face
+  ;; trims inside the range, so only its two edges count.
+  ;; $hanKerningMarkCount is the number of marked characters.
+  (func $hanKerningMarks
+    (param $text i32) (param $textLength i32) (param $start i32) (param $end i32) (param $data i32) (result i32)
+    (local $marks i32) (local $last i32) (local $type i32) (local $previous i32) (local $next i32) (local $lastLead i32)
+    (local.set $marks (call $hb_malloc (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 1))))
+    (if (i32.eqz (local.get $marks)) (then (unreachable)))
+    (memory.fill (local.get $marks) (i32.const 0) (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 1)))
+    (global.set $hanKerningMarkCount (i32.const 0))
+    (local.set $last (call $hanKerningCharType
+      (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $start))) (local.get $data)))
+    (if (local.get $start)
+      (then
+        (local.set $type (local.get $last))
+        (local.set $last (call $hanKerningCharType
+          (call $bidiUtf8CodePoint (i32.add (local.get $text) (call $hanKerningScalarBefore (local.get $text) (local.get $start))))
+          (local.get $data)))
+        (if (call $hanKerningShouldKern (local.get $type) (local.get $last))
+          (then (call $hanKerningMark (local.get $marks) (i32.const 0))))
+        (local.set $last (local.get $type))))
+    (if (i32.and (i32.load8_u offset=3 (local.get $data)) (global.get $HK_DATA_CHWS))
+      (then
+        (if (i32.lt_u (local.get $end) (local.get $textLength))
+          (then
+            (local.set $lastLead (call $hanKerningScalarBefore (local.get $text) (local.get $end)))
+            (if (i32.gt_u (local.get $lastLead) (local.get $start))
+              (then (local.set $last (call $hanKerningCharType
+                (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $lastLead))) (local.get $data)))))
+            (local.set $type (call $hanKerningCharType
+              (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $end))) (local.get $data)))
+            (if (call $hanKerningShouldKernLast (local.get $type) (local.get $last))
+              (then (call $hanKerningMark (local.get $marks) (i32.sub (local.get $lastLead) (local.get $start)))))))
+        (return (local.get $marks))))
+    (local.set $previous (local.get $start))
+    (local.set $next (i32.add (local.get $start)
+      (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $start))))))
+    (block $done (loop $characters
+      (br_if $done (i32.ge_u (local.get $next) (local.get $end)))
+      (local.set $type (call $hanKerningCharType
+        (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $next))) (local.get $data)))
+      (if (call $hanKerningShouldKernLast (local.get $type) (local.get $last))
+        (then (call $hanKerningMark (local.get $marks) (i32.sub (local.get $previous) (local.get $start))))
+        (else
+          (if (call $hanKerningShouldKern (local.get $type) (local.get $last))
+            (then (call $hanKerningMark (local.get $marks) (i32.sub (local.get $next) (local.get $start)))))))
+      (local.set $last (local.get $type))
+      (local.set $previous (local.get $next))
+      (local.set $next (i32.add (local.get $next)
+        (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $next))))))
+      (br $characters)))
+    (if (i32.lt_u (local.get $end) (local.get $textLength))
+      (then
+        (local.set $type (call $hanKerningCharType
+          (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $end))) (local.get $data)))
+        (if (call $hanKerningShouldKernLast (local.get $type) (local.get $last))
+          (then (call $hanKerningMark (local.get $marks) (i32.sub (local.get $previous) (local.get $start)))))))
+    (local.get $marks))
+
+  (func $hanKerningMark (param $marks i32) (param $offset i32)
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $marks) (local.get $offset))))
+      (then
+        (i32.store8 (i32.add (local.get $marks) (local.get $offset)) (i32.const 1))
+        (global.set $hanKerningMarkCount (i32.add (global.get $hanKerningMarkCount) (i32.const 1))))))
+
+  ;; Gives the glyphs that $shapeRange appended to $list from $first (the
+  ;; range [$start, $end) of $text, shaped without 'halt' with the
+  ;; $baseCount features at $baseFeatures) their Han kerning fields. A
+  ;; second shape with 'halt' over the whole range gives each glyph the
+  ;; advance 'halt' removes and the x offset it adds; 'halt' is a single
+  ;; adjustment, so the glyph sequence is the same. The marked characters
+  ;; ($hanKerningMarks) take the 'halt' advance. A face with 'chws' shapes
+  ;; a third time with 'chws' and the 'halt' of the marked edges, as Blink
+  ;; does, and each glyph takes that advance.
+  ;;
+  ;; A glyph whose 'halt' moves it by an amount other than 0 or minus the
+  ;; removed advance cannot be represented by the glyph pool
+  ;; (SHAPED_GLYPH_OFFSET_HAN_KERNING): it keeps its advance.
+  (func $hanKerningApply
+    (param $list i32) (param $first i32) (param $nodePtr i32) (param $text i32) (param $textLength i32)
+    (param $start i32) (param $end i32) (param $levelByte i32) (param $font i32) (param $data i32)
+    (param $baseFeatures i32) (param $baseCount i32)
+    (local $marks i32) (local $chws i32) (local $features i32) (local $count i32) (local $halted i32) (local $actual i32)
+    (local $i i32) (local $entry i32) (local $haltEntry i32) (local $delta i32) (local $shift i32) (local $mark i32)
+    (local $position i32)
+    (local.set $marks (call $hanKerningMarks (local.get $text) (local.get $textLength)
+      (local.get $start) (local.get $end) (local.get $data)))
+    (local.set $chws (i32.ne (i32.and (i32.load8_u offset=3 (local.get $data)) (global.get $HK_DATA_CHWS)) (i32.const 0)))
+    (local.set $count (i32.sub (i32.load (local.get $list)) (local.get $first)))
+    (local.set $features (call $hb_malloc (i32.shl
+      (i32.add (i32.add (local.get $baseCount) (i32.const 2)) (global.get $hanKerningMarkCount)) (i32.const 4))))
+    (if (i32.eqz (local.get $features)) (then (unreachable)))
+    (memory.copy (local.get $features) (local.get $baseFeatures) (i32.shl (local.get $baseCount) (i32.const 4)))
+    (call $shapeFeatureSet (i32.add (local.get $features) (i32.shl (local.get $baseCount) (i32.const 4)))
+      (global.get $TAG_HALT) (local.get $start) (local.get $end))
+    (local.set $halted (call $shapeRangeGlyphs (call $shapeListNew (local.get $count)) (local.get $nodePtr)
+      (local.get $text) (local.get $textLength) (local.get $start) (local.get $end) (local.get $levelByte) (local.get $font)
+      (local.get $features) (i32.add (local.get $baseCount) (i32.const 1))))
+    (if (local.get $chws)
+      (then
+        (call $shapeFeatureSet (i32.add (local.get $features) (i32.shl (local.get $baseCount) (i32.const 4)))
+          (global.get $TAG_CHWS) (local.get $start) (local.get $end))
+        (local.set $mark (i32.add (local.get $baseCount) (i32.const 1)))
+        (local.set $position (local.get $start))
+        (block $edges (loop $edge
+          (br_if $edges (i32.ge_u (local.get $position) (local.get $end)))
+          (if (i32.load8_u (i32.add (local.get $marks) (i32.sub (local.get $position) (local.get $start))))
+            (then
+              (call $shapeFeatureSet (i32.add (local.get $features) (i32.shl (local.get $mark) (i32.const 4)))
+                (global.get $TAG_HALT) (local.get $position)
+                (i32.add (local.get $position)
+                  (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $position))))))
+              (local.set $mark (i32.add (local.get $mark) (i32.const 1)))))
+          (local.set $position (i32.add (local.get $position)
+            (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $position))))))
+          (br $edge)))
+        (local.set $actual (call $shapeRangeGlyphs (call $shapeListNew (local.get $count)) (local.get $nodePtr)
+          (local.get $text) (local.get $textLength) (local.get $start) (local.get $end) (local.get $levelByte) (local.get $font)
+          (local.get $features) (local.get $mark)))
+        (if (i32.ne (i32.load (local.get $actual)) (local.get $count)) (then (unreachable)))))
+    ;; GPOS never changes the glyphs: the three shapes have one sequence.
+    (if (i32.ne (i32.load (local.get $halted)) (local.get $count)) (then (unreachable)))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $entry (call $shapeListEntry (local.get $list) (i32.add (local.get $first) (local.get $i))))
+      (local.set $haltEntry (call $shapeListEntry (local.get $halted) (local.get $i)))
+      (if (i32.or
+            (i32.ne (i32.load (local.get $entry)) (i32.load (local.get $haltEntry)))
+            (i32.ne (i32.load offset=4 (local.get $entry)) (i32.load offset=4 (local.get $haltEntry))))
+        (then (unreachable)))
+      (local.set $delta (i32.sub (i32.load offset=8 (local.get $entry)) (i32.load offset=8 (local.get $haltEntry))))
+      (local.set $shift (i32.sub (i32.load offset=20 (local.get $haltEntry)) (i32.load offset=20 (local.get $entry))))
+      (if (i32.and (i32.ne (local.get $delta) (i32.const 0))
+            (i32.or (i32.eqz (local.get $shift)) (i32.eq (local.get $shift) (i32.sub (i32.const 0) (local.get $delta)))))
+        (then
+          (i32.store offset=16 (local.get $entry)
+            (select (i32.sub (i32.const 0) (local.get $delta)) (local.get $delta) (local.get $shift)))
+          (if (local.get $chws)
+            (then
+              (if (i32.ne (i32.load offset=8 (call $shapeListEntry (local.get $actual) (local.get $i)))
+                    (i32.load offset=8 (local.get $entry)))
+                (then
+                  (i32.store8 offset=24 (local.get $entry) (i32.const 1))
+                  (i32.store offset=8 (local.get $entry) (i32.load offset=8 (local.get $haltEntry))))))
+            (else
+              (if (i32.load8_u (i32.add (local.get $marks)
+                    (i32.sub (i32.load offset=4 (local.get $entry)) (local.get $start))))
+                (then
+                  (i32.store8 offset=24 (local.get $entry) (i32.const 1))
+                  (i32.store offset=8 (local.get $entry) (i32.load offset=8 (local.get $haltEntry)))))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $glyphs)))
+    (if (local.get $chws) (then (call $hb_free (local.get $actual))))
+    (call $hb_free (local.get $halted))
+    (call $hb_free (local.get $features))
+    (call $hb_free (local.get $marks)))
+
+  ;; The SHAPED_GLYPH_OFFSET_HAN_KERNING value of shape list entry $entry:
+  ;; its 'halt' delta rescaled to the primary face ($upem, subdivided) and
+  ;; rounded to font units in bits 1-15, its halted state in bit 0.
+  (func $hanKerningPack (param $entry i32) (param $upem i32) (param $sizeRatio f64) (result i32)
+    (local $delta i32) (local $units i32)
+    (local.set $delta (i32.load offset=16 (local.get $entry)))
+    (if (i32.eqz (local.get $delta)) (then (return (i32.const 0))))
+    (local.set $units (i32.trunc_f64_s (f64.nearest (f64.div
+      (f64.mul (f64.mul (f64.convert_i32_s (local.get $delta)) (local.get $sizeRatio))
+        (f64.convert_i32_u (local.get $upem)))
+      (f64.mul
+        (f64.convert_i32_u (i32.load (i32.add (call $fontTableEntry (i32.load16_u offset=12 (local.get $entry)))
+          (global.get $FONT_TABLE_OFFSET_UPEM))))
+        (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION)))))))
+    ;; Bits 1-15 hold -16384..16383 font units; a 'halt' delta is at most
+    ;; one em, and an em is at most 16384 units (OpenType head.unitsPerEm).
+    (if (i32.or (i32.gt_s (local.get $units) (i32.const 16383)) (i32.lt_s (local.get $units) (i32.const -16384)))
+      (then (unreachable)))
+    (i32.or (i32.shl (local.get $units) (i32.const 1)) (i32.load8_u offset=24 (local.get $entry))))
+
+  ;; Sets whether the advance of the pool glyph $glyph has its 'halt'
+  ;; delta removed. Returns 1 when that changed.
+  (func $hanKerningSetHalted (param $glyph i32) (param $halted i32) (result i32)
+    (local $flags i32) (local $delta i32)
+    (local.set $flags (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS))))
+    (if (i32.eq (i32.ne (i32.and (local.get $flags) (global.get $SHAPED_GLYPH_FLAG_HALT)) (i32.const 0))
+          (i32.ne (local.get $halted) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (local.set $delta (i32.shr_s (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING)))
+      (i32.const 1)))
+    (if (i32.lt_s (local.get $delta) (i32.const 0)) (then (local.set $delta (i32.sub (i32.const 0) (local.get $delta)))))
+    (local.set $delta (i32.mul (local.get $delta) (global.get $FONT_UNIT_SUBDIVISION)))
+    (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE))
+      (i32.add (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)))
+        (select (i32.sub (i32.const 0) (local.get $delta)) (local.get $delta) (local.get $halted))))
+    (i32.store16 (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS))
+      (i32.xor (local.get $flags) (global.get $SHAPED_GLYPH_FLAG_HALT)))
+    (i32.const 1))
+
+  ;; Returns the pool glyph $glyph to its shaped 'halt' state.
+  (func $hanKerningGlyphReset (param $glyph i32)
+    (local $packed i32)
+    (local.set $packed (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING))))
+    (if (local.get $packed)
+      (then (drop (call $hanKerningSetHalted (local.get $glyph) (i32.and (local.get $packed) (i32.const 1)))))))
+
+  ;; Whether a line edge has changed the 'halt' state of the pool glyph
+  ;; $glyph from its shaped state.
+  (func $hanKerningEdgeChanged (param $glyph i32) (result i32)
+    (i32.ne
+      (i32.ne (i32.and (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+        (global.get $SHAPED_GLYPH_FLAG_HALT)) (i32.const 0))
+      (i32.and (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING))) (i32.const 1))))
+
+  ;; The x offset in font units of the primary face that 'halt' gives the
+  ;; pool glyph $glyph now: minus its delta for an opening punctuation.
+  (func $hanKerningPlacement (param $glyph i32) (result f32)
+    (local $delta i32)
+    (if (i32.eqz (i32.and (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+          (global.get $SHAPED_GLYPH_FLAG_HALT)))
+      (then (return (f32.const 0))))
+    (local.set $delta (i32.shr_s (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING)))
+      (i32.const 1)))
+    (if (result f32) (i32.lt_s (local.get $delta) (i32.const 0))
+      (then (f32.convert_i32_s (local.get $delta)))
+      (else (f32.const 0))))
+
+  ;; The table class of the first character of the cluster of the pool
+  ;; glyph $glyph of the text node $nodePtr.
+  (func $hanKerningGlyphClass (param $nodePtr i32) (param $glyph i32) (result i32)
+    (call $hanKerningTableClass (call $bidiUtf8CodePoint (i32.add
+      (i32.load (i32.add
+        (call $textRunPtrOf (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE)))
+        (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET)))
+      (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START)))))))
+
+  ;; The line start (Blink's ShapingLineBreaker::FirstSafeOffset and the
+  ;; reshape of the line start): sets the 'halt' state of $glyph, the first
+  ;; glyph of a line of the text node $nodePtr. $paragraphStart is 1 for
+  ;; the first line of a paragraph (the text start or after a forced
+  ;; break), else the line is a wrapped line. An opening punctuation takes
+  ;; 'halt' with trim-start, and on a wrapped line with space-first; on a
+  ;; wrapped line it otherwise loses the 'halt' that the character before
+  ;; it gave it, as Blink shapes the line start without that character.
+  (func $hanKerningLineStart (param $nodePtr i32) (param $glyph i32) (param $paragraphStart i32)
+    (local $packed i32) (local $mode i32) (local $class i32)
+    (local.set $packed (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING))))
+    (if (i32.eqz (local.get $packed)) (then (return)))
+    (local.set $mode (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LINE_BREAK)))
+      (global.get $TEXT_SPACING_TRIM_MASK)))
+    (local.set $class (call $hanKerningGlyphClass (local.get $nodePtr) (local.get $glyph)))
+    (if (i32.and
+          (i32.or (i32.eq (local.get $class) (global.get $HK_OPEN)) (i32.eq (local.get $class) (global.get $HK_OPEN_QUOTE)))
+          (i32.or (i32.eq (local.get $mode) (global.get $TEXT_SPACING_TRIM_TRIM_START))
+            (i32.and (i32.eqz (local.get $paragraphStart))
+              (i32.eq (local.get $mode) (global.get $TEXT_SPACING_TRIM_SPACE_FIRST)))))
+      (then
+        (drop (call $hanKerningSetHalted (local.get $glyph) (i32.const 1)))
+        (return)))
+    (if (i32.and (i32.eqz (local.get $paragraphStart))
+          (i32.and (i32.and (local.get $packed) (i32.const 1)) (i32.lt_s (local.get $packed) (i32.const 0))))
+      (then (drop (call $hanKerningSetHalted (local.get $glyph) (i32.const 0))))))
+
+  ;; The line end (Blink's ShapingLineBreaker::ShapeLine, "Extend the
+  ;; candidate_break if the next character can fit by applying the
+  ;; HanKerning at the line end"): whether $glyph, the glyph of the text
+  ;; node $nodePtr that does not fit, is a closing punctuation without
+  ;; 'halt' that 'halt' makes narrower. The caller checks the fit and the
+  ;; break opportunity after it.
+  (func $hanKerningLineEndCandidate (param $nodePtr i32) (param $glyph i32) (result i32)
+    (local $class i32)
+    (if (i32.eqz (i32.shr_s (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING)))
+          (i32.const 1)))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+          (global.get $SHAPED_GLYPH_FLAG_HALT))
+      (then (return (i32.const 0))))
+    (local.set $class (call $hanKerningGlyphClass (local.get $nodePtr) (local.get $glyph)))
+    (i32.or (i32.eq (local.get $class) (global.get $HK_CLOSE)) (i32.eq (local.get $class) (global.get $HK_CLOSE_QUOTE))))
+
+  ;; The advance of $glyph (subdivided units) with its 'halt' delta removed.
+  (func $hanKerningHaltedAdvance (param $glyph i32) (result i32)
+    (local $delta i32)
+    (local.set $delta (i32.shr_s (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING)))
+      (i32.const 1)))
+    (if (i32.lt_s (local.get $delta) (i32.const 0)) (then (local.set $delta (i32.sub (i32.const 0) (local.get $delta)))))
+    (i32.sub (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)))
+      (i32.mul (local.get $delta) (global.get $FONT_UNIT_SUBDIVISION))))
+
+  ;; The layout advance in px ($layoutAdvancePx) of the pool glyph $glyph
+  ;; of the text node $nodePtr with its 'halt' delta removed.
+  (func $hanKerningHaltedAdvancePx (param $nodePtr i32) (param $glyph i32) (result f32)
+    (call $layoutAdvancePx (call $hanKerningHaltedAdvance (local.get $glyph))
+      (f32.div (call $usedFontSize (local.get $nodePtr))
+        (f32.convert_i32_u (i32.load (i32.add (call $fontTablePtrFor (local.get $nodePtr)) (global.get $FONT_TABLE_OFFSET_UPEM)))))))
+
+  ;; The text node of virtual glyph $virtualIdx of an IFC, or 0 for an
+  ;; atomic inline or a collapsed glyph.
+  (func $vGlyphTextNodePtr (param $mapBase i32) (param $virtualIdx i32) (result i32)
+    (local $itemPtr i32)
+    (local.set $itemPtr (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+      (i32.mul (call $vGlyphItemIndex (local.get $mapBase) (local.get $virtualIdx)) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_KIND))) (global.get $INLINE_ITEM_KIND_TEXT))
+      (then (return (i32.const 0))))
+    (if (i32.and (i32.load16_u (i32.add (call $vGlyphPtr (local.get $mapBase) (local.get $virtualIdx)) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+          (global.get $SHAPED_GLYPH_FLAG_COLLAPSED))
+      (then (return (i32.const 0))))
+    (call $nodePtrOf (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+
+  ;; Blink shapes the text of an inline formatting context as one string,
+  ;; so the character before a text node and the one after it are context
+  ;; of its first and last characters. $shapeTextRun shapes each node
+  ;; alone; in an IFC ($lineBreakInlineContent, with the node at
+  ;; $lineBreakShapePosition) this sets the shaped 'halt' state of the
+  ;; node's first and last characters again from the content around them.
+  ;; A face with 'chws' trims inside a range itself; its nodes keep their
+  ;; shaped state.
+  (func $hanKerningInlineContext (param $nodePtr i32) (param $runPtr i32) (param $glyphOffset i32) (param $glyphCount i32)
+    (local $text i32) (local $length i32) (local $position i32) (local $last i32) (local $glyph i32)
+    (local $type i32) (local $other i32) (local $halted i32)
+    (if (i32.eqz (local.get $glyphCount)) (then (return)))
+    (local.set $text (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (local.set $length (call $bidiTextLength (local.get $runPtr)))
+    (if (i32.eqz (local.get $length)) (then (return)))
+    (local.set $position (global.get $lineBreakShapePosition))
+    ;; The first character: 'halt' after the character before the node,
+    ;; or before the next character (in the node, or after it).
+    (local.set $glyph (local.get $glyphOffset))
+    (if (call $hanKerningContextData (local.get $nodePtr) (local.get $glyph))
+      (then
+        (local.set $type (call $hanKerningCharType (call $bidiUtf8CodePoint (local.get $text)) (global.get $hanKerningContextFont)))
+        (local.set $halted (i32.const 0))
+        (if (local.get $position)
+          (then
+            (local.set $other (i32.sub (local.get $position) (i32.const 1)))
+            (block $lead (loop $back
+              (br_if $lead (i32.eqz (local.get $other)))
+              (br_if $lead (i32.ne (call $lbRaw (local.get $other)) (global.get $LB_CONTINUATION)))
+              (local.set $other (i32.sub (local.get $other) (i32.const 1)))
+              (br $back)))
+            (local.set $halted (call $hanKerningShouldKern (local.get $type)
+              (call $hanKerningCharType (call $lbCodePoint (local.get $other)) (global.get $hanKerningContextFont))))))
+        (local.set $other (call $utf8SequenceLength (i32.load8_u (local.get $text))))
+        (if (i32.lt_u (local.get $other) (local.get $length))
+          (then (local.set $other (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $other)))))
+          (else (local.set $other (call $hanKerningContentAfter (i32.add (local.get $position) (local.get $length))))))
+        (if (i32.ge_s (local.get $other) (i32.const 0))
+          (then (local.set $halted (i32.or (local.get $halted) (call $hanKerningShouldKernLast
+            (call $hanKerningCharType (local.get $other) (global.get $hanKerningContextFont)) (local.get $type))))))
+        (call $hanKerningSetShaped (local.get $glyph) (local.get $halted))))
+    ;; The last character, when it is not the first: 'halt' after the
+    ;; character before it in the node, or before the character after the
+    ;; node.
+    (local.set $last (call $hanKerningScalarBefore (local.get $text) (local.get $length)))
+    (if (i32.eqz (local.get $last)) (then (return)))
+    (local.set $glyph (i32.add (local.get $glyphOffset)
+      (i32.mul (i32.sub (local.get $glyphCount) (i32.const 1)) (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
+    ;; The glyph of the last character's cluster: an ellipsis or a later
+    ;; glyph of another cluster is not it.
+    (block $found (loop $find
+      (br_if $found (i32.eq (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))) (local.get $last)))
+      (br_if $found (i32.le_u (local.get $glyph) (local.get $glyphOffset)))
+      (local.set $glyph (i32.sub (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+      (br $find)))
+    (if (i32.ne (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))) (local.get $last))
+      (then (return)))
+    (if (i32.eqz (call $hanKerningContextData (local.get $nodePtr) (local.get $glyph))) (then (return)))
+    (local.set $type (call $hanKerningCharType (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $last)))
+      (global.get $hanKerningContextFont)))
+    (local.set $halted (call $hanKerningShouldKern (local.get $type)
+      (call $hanKerningCharType
+        (call $bidiUtf8CodePoint (i32.add (local.get $text) (call $hanKerningScalarBefore (local.get $text) (local.get $last))))
+        (global.get $hanKerningContextFont))))
+    (local.set $other (call $hanKerningContentAfter (i32.add (local.get $position) (local.get $length))))
+    (if (i32.ge_s (local.get $other) (i32.const 0))
+      (then (local.set $halted (i32.or (local.get $halted) (call $hanKerningShouldKernLast
+        (call $hanKerningCharType (local.get $other) (global.get $hanKerningContextFont)) (local.get $type))))))
+    (call $hanKerningSetShaped (local.get $glyph) (local.get $halted)))
+
+  ;; The font data $hanKerningInlineContext reads.
+  (global $hanKerningContextFont (mut i32) (i32.const 0))
+
+  ;; Whether the pool glyph $glyph of the text node $nodePtr can take
+  ;; 'halt' from its context: it has a 'halt' delta and its face has no
+  ;; 'chws'. Sets $hanKerningContextFont to the font data of its face.
+  (func $hanKerningContextData (param $nodePtr i32) (param $glyph i32) (result i32)
+    (if (i32.eqz (i32.shr_s (i32.load16_s (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING)))
+          (i32.const 1)))
+      (then (return (i32.const 0))))
+    (global.set $hanKerningContextFont (call $hanKerningFontData
+      (i32.and (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FONT))) (global.get $SHAPED_GLYPH_FONT_INDEX))
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE)))))
+    (i32.eqz (i32.and (i32.load8_u offset=3 (global.get $hanKerningContextFont)) (global.get $HK_DATA_CHWS))))
+
+  ;; The code point at IFC content position $position, or -1 past the end.
+  (func $hanKerningContentAfter (param $position i32) (result i32)
+    (if (i32.ge_u (local.get $position) (global.get $lineBreakLength)) (then (return (i32.const -1))))
+    (call $lbCodePoint (local.get $position)))
+
+  ;; Sets the shaped 'halt' state (bit 0 of SHAPED_GLYPH_OFFSET_HAN_KERNING)
+  ;; of the pool glyph $glyph.
+  (func $hanKerningSetShaped (param $glyph i32) (param $halted i32)
+    (i32.store16 (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING))
+      (i32.or
+        (i32.and (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_HAN_KERNING))) (i32.const 0xFFFE))
+        (local.get $halted))))

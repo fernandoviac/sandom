@@ -1,0 +1,503 @@
+  ;; ==========================================================================
+  ;; Animation pool occupancy
+  ;;
+  ;; The engine owns which entries of its animation pools are taken, for
+  ;; every controller that shares it. One byte per entry, 1 when taken:
+  ;;   pool 0  KEYFRAME_POOL entries          ($animationKeyframeCapacity)
+  ;;   pool 1  TRANSFORM_COMPONENT_POOL       ($animationComponentCapacity)
+  ;;   pool 2  LINEAR_EASING_POOL             ($animationEasingCapacity)
+  ;;   pool 3  EFFECT_STACK_TABLE entries     ($animationStackCapacity)
+  ;;   pool 4  ANIMATION_TABLE track slots    ($animationTrackCapacity)
+  ;; A span is a run of contiguous free entries, the first that fits. A
+  ;; track slot is free when it is not taken and its record is not
+  ;; published (state 0): a published record belongs to the table.
+  ;;
+  ;; The keyframe, component and easing pools hold 4096 entries at first,
+  ;; the track and stack tables 256, and each doubles when a reservation
+  ;; finds no span that fits, as Chrome runs any number of animations.
+  ;; Records name keyframe, component and easing entries by byte offset
+  ;; from their pool's base, which a reader adds at each use, so a grown
+  ;; pool moves to a new allocation. Records name tracks and stacks by u16
+  ;; index (0xFFFF: none), so those tables hold at most 32768 entries. A
+  ;; grown table and the blocks indexed by track or stack move to new
+  ;; allocations; the box-shadow spans of the tracks past the first 256 are
+  ;; blocks of their own that never move, as layout rows point into them.
+  ;; ==========================================================================
+
+  (global $animationOccupancy (mut i32) (i32.const 0))
+  (global $animationKeyframeCapacity (mut i32) (i32.const 4096))
+  (global $animationComponentCapacity (mut i32) (i32.const 4096))
+  (global $animationEasingCapacity (mut i32) (i32.const 4096))
+  (global $animationTrackCapacity (mut i32) (i32.const 256))
+  (global $animationStackCapacity (mut i32) (i32.const 256))
+  (global $animationKeyframeOccupancy (mut i32) (i32.const 0))
+  (global $animationComponentOccupancy (mut i32) (i32.const 0))
+  (global $animationEasingOccupancy (mut i32) (i32.const 0))
+  (global $animationTrackOccupancy (mut i32) (i32.const 0))
+  (global $animationStackOccupancy (mut i32) (i32.const 0))
+  ;; The entry pools reach at most 1 << 24 entries (a keyframe pool of
+  ;; 896 MiB), past any page's animations.
+  (global $ANIMATION_ENTRY_POOL_LIMIT i32 (i32.const 0x01000000))
+  ;; The shadow span blocks of tracks 256 and up: block k holds the spans
+  ;; of tracks 256 << k to (512 << k) - 1. Eight pointers.
+  (global $animationShadowBlocks (mut i32) (i32.const 0))
+
+  ;; A key index: nonzero i64 keys to nonzero i32 values. capacity@0 (a
+  ;; power of two), count@4, slots@8, each slot a key@0 (0 when empty) and
+  ;; a value@8 in 16 bytes. Linear probing; a removal shifts the following
+  ;; run back, so no slot holds a tombstone. The effect stacks of an owner
+  ;; by element and property, and the DOM core's animation samples
+  ;; (computed-readback.watpart), find their entries here.
+  (func $keyIndexCreate (result i32)
+    (local $index i32)
+    (local.set $index (call $hb_malloc (i32.const 12)))
+    (if (i32.eqz (local.get $index)) (then (unreachable)))
+    (i32.store (local.get $index) (i32.const 16))
+    (i32.store offset=4 (local.get $index) (i32.const 0))
+    (i32.store offset=8 (local.get $index) (call $hb_malloc (i32.const 256)))
+    (if (i32.eqz (i32.load offset=8 (local.get $index))) (then (unreachable)))
+    (memory.fill (i32.load offset=8 (local.get $index)) (i32.const 0) (i32.const 256))
+    (local.get $index))
+  (func $keyIndexFree (param $index i32)
+    (if (i32.eqz (local.get $index)) (then (return)))
+    (call $hb_free (i32.load offset=8 (local.get $index)))
+    (call $hb_free (local.get $index)))
+  (func $keyIndexHome (param $index i32) (param $key i64) (result i32)
+    (i32.and
+      (i32.wrap_i64 (i64.shr_u (i64.mul (local.get $key) (i64.const 0x9E3779B97F4A7C15)) (i64.const 32)))
+      (i32.sub (i32.load (local.get $index)) (i32.const 1))))
+  (func $keyIndexSlot (param $index i32) (param $position i32) (result i32)
+    (i32.add (i32.load offset=8 (local.get $index)) (i32.shl (local.get $position) (i32.const 4))))
+  ;; The slot that holds $key, or the empty slot where it would go.
+  (func $keyIndexProbe (param $index i32) (param $key i64) (result i32)
+    (local $position i32) (local $slot i32)
+    (local.set $position (call $keyIndexHome (local.get $index) (local.get $key)))
+    (loop $probe
+      (local.set $slot (call $keyIndexSlot (local.get $index) (local.get $position)))
+      (if (i32.or (i64.eqz (i64.load (local.get $slot))) (i64.eq (i64.load (local.get $slot)) (local.get $key)))
+        (then (return (local.get $slot))))
+      (local.set $position (i32.and (i32.add (local.get $position) (i32.const 1))
+        (i32.sub (i32.load (local.get $index)) (i32.const 1))))
+      (br $probe))
+    (unreachable))
+  (func $keyIndexGet (param $index i32) (param $key i64) (result i32)
+    (local $slot i32)
+    (local.set $slot (call $keyIndexProbe (local.get $index) (local.get $key)))
+    (select (i32.load offset=8 (local.get $slot)) (i32.const 0) (i64.ne (i64.load (local.get $slot)) (i64.const 0))))
+  (func $keyIndexSet (param $index i32) (param $key i64) (param $value i32)
+    (local $slot i32) (local $old i32) (local $oldCapacity i32) (local $position i32) (local $moved i32)
+    (local.set $slot (call $keyIndexProbe (local.get $index) (local.get $key)))
+    (if (i64.ne (i64.load (local.get $slot)) (i64.const 0))
+      (then (i32.store offset=8 (local.get $slot) (local.get $value)) (return)))
+    (i64.store (local.get $slot) (local.get $key))
+    (i32.store offset=8 (local.get $slot) (local.get $value))
+    (i32.store offset=4 (local.get $index) (i32.add (i32.load offset=4 (local.get $index)) (i32.const 1)))
+    ;; Past half full, the slots double and every key moves to its new home.
+    (if (i32.le_u (i32.shl (i32.load offset=4 (local.get $index)) (i32.const 1)) (i32.load (local.get $index))) (then (return)))
+    (local.set $old (i32.load offset=8 (local.get $index)))
+    (local.set $oldCapacity (i32.load (local.get $index)))
+    (i32.store (local.get $index) (i32.shl (local.get $oldCapacity) (i32.const 1)))
+    (i32.store offset=8 (local.get $index) (call $hb_malloc (i32.shl (local.get $oldCapacity) (i32.const 5))))
+    (if (i32.eqz (i32.load offset=8 (local.get $index))) (then (unreachable)))
+    (memory.fill (i32.load offset=8 (local.get $index)) (i32.const 0) (i32.shl (local.get $oldCapacity) (i32.const 5)))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $position) (local.get $oldCapacity)))
+      (local.set $slot (i32.add (local.get $old) (i32.shl (local.get $position) (i32.const 4))))
+      (if (i64.ne (i64.load (local.get $slot)) (i64.const 0))
+        (then
+          (local.set $moved (call $keyIndexProbe (local.get $index) (i64.load (local.get $slot))))
+          (i64.store (local.get $moved) (i64.load (local.get $slot)))
+          (i32.store offset=8 (local.get $moved) (i32.load offset=8 (local.get $slot)))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $slots)))
+    (call $hb_free (local.get $old)))
+  (func $keyIndexRemove (param $index i32) (param $key i64)
+    (local $slot i32) (local $mask i32) (local $hole i32) (local $position i32) (local $home i32)
+    (local.set $slot (call $keyIndexProbe (local.get $index) (local.get $key)))
+    (if (i64.eqz (i64.load (local.get $slot))) (then (return)))
+    (local.set $mask (i32.sub (i32.load (local.get $index)) (i32.const 1)))
+    (local.set $hole (i32.shr_u (i32.sub (local.get $slot) (i32.load offset=8 (local.get $index))) (i32.const 4)))
+    (local.set $position (local.get $hole))
+    (block $done (loop $run
+      (local.set $position (i32.and (i32.add (local.get $position) (i32.const 1)) (local.get $mask)))
+      (local.set $slot (call $keyIndexSlot (local.get $index) (local.get $position)))
+      (br_if $done (i64.eqz (i64.load (local.get $slot))))
+      (local.set $home (call $keyIndexHome (local.get $index) (i64.load (local.get $slot))))
+      ;; The key moves into the hole unless its home lies cyclically in
+      ;; (hole, position].
+      (if (i32.ge_u (i32.and (i32.sub (local.get $position) (local.get $home)) (local.get $mask))
+            (i32.and (i32.sub (local.get $position) (local.get $hole)) (local.get $mask)))
+        (then
+          (i64.store (call $keyIndexSlot (local.get $index) (local.get $hole)) (i64.load (local.get $slot)))
+          (i32.store offset=8 (call $keyIndexSlot (local.get $index) (local.get $hole)) (i32.load offset=8 (local.get $slot)))
+          (local.set $hole (local.get $position))))
+      (br $run)))
+    (i64.store (call $keyIndexSlot (local.get $index) (local.get $hole)) (i64.const 0))
+    (i32.store offset=8 (call $keyIndexSlot (local.get $index) (local.get $hole)) (i32.const 0))
+    (i32.store offset=4 (local.get $index) (i32.sub (i32.load offset=4 (local.get $index)) (i32.const 1))))
+
+  ;; The tick's order of tracks: one u64 key per track slot, and a spare of
+  ;; the same size for the sort ($animationSortKeys). They grow with the
+  ;; track table.
+  (global $animationTickOrder (mut i32) (i32.const 0))
+  (global $animationTickOrderSpare (mut i32) (i32.const 0))
+  (global $animationTickOrderCapacity (mut i32) (i32.const 0))
+  (func $animationTickOrderReserve
+    (if (i32.ge_u (global.get $animationTickOrderCapacity) (global.get $animationTrackCapacity)) (then (return)))
+    (if (global.get $animationTickOrder)
+      (then
+        (call $hb_free (global.get $animationTickOrder))
+        (call $hb_free (global.get $animationTickOrderSpare))))
+    (global.set $animationTickOrder (call $hb_malloc (i32.shl (global.get $animationTrackCapacity) (i32.const 3))))
+    (global.set $animationTickOrderSpare (call $hb_malloc (i32.shl (global.get $animationTrackCapacity) (i32.const 3))))
+    (if (i32.or (i32.eqz (global.get $animationTickOrder)) (i32.eqz (global.get $animationTickOrderSpare)))
+      (then (unreachable)))
+    (global.set $animationTickOrderCapacity (global.get $animationTrackCapacity)))
+
+  ;; Sorts the $count u64 keys at $keys ascending, by merges of doubling
+  ;; runs through the $count-key buffer $spare.
+  (func $animationSortKeys (param $keys i32) (param $spare i32) (param $count i32)
+    (local $width i32) (local $start i32) (local $middle i32) (local $end i32)
+    (local $left i32) (local $right i32) (local $out i32) (local $from i32) (local $to i32) (local $swap i32)
+    (local.set $from (local.get $keys))
+    (local.set $to (local.get $spare))
+    (local.set $width (i32.const 1))
+    (block $sorted (loop $passes
+      (br_if $sorted (i32.ge_u (local.get $width) (local.get $count)))
+      (local.set $start (i32.const 0))
+      (block $merged (loop $runs
+        (br_if $merged (i32.ge_u (local.get $start) (local.get $count)))
+        (local.set $middle (select (local.get $count) (i32.add (local.get $start) (local.get $width))
+          (i32.gt_u (i32.add (local.get $start) (local.get $width)) (local.get $count))))
+        (local.set $end (select (local.get $count) (i32.add (local.get $middle) (local.get $width))
+          (i32.gt_u (i32.add (local.get $middle) (local.get $width)) (local.get $count))))
+        (local.set $left (local.get $start))
+        (local.set $right (local.get $middle))
+        (local.set $out (local.get $start))
+        (block $runDone (loop $take
+          (br_if $runDone (i32.ge_u (local.get $out) (local.get $end)))
+          (if (if (result i32) (i32.lt_u (local.get $left) (local.get $middle))
+                (then
+                  (if (result i32) (i32.ge_u (local.get $right) (local.get $end))
+                    (then (i32.const 1))
+                    (else (i64.le_u (i64.load (i32.add (local.get $from) (i32.shl (local.get $left) (i32.const 3))))
+                      (i64.load (i32.add (local.get $from) (i32.shl (local.get $right) (i32.const 3))))))))
+                (else (i32.const 0)))
+            (then
+              (i64.store (i32.add (local.get $to) (i32.shl (local.get $out) (i32.const 3)))
+                (i64.load (i32.add (local.get $from) (i32.shl (local.get $left) (i32.const 3)))))
+              (local.set $left (i32.add (local.get $left) (i32.const 1))))
+            (else
+              (i64.store (i32.add (local.get $to) (i32.shl (local.get $out) (i32.const 3)))
+                (i64.load (i32.add (local.get $from) (i32.shl (local.get $right) (i32.const 3)))))
+              (local.set $right (i32.add (local.get $right) (i32.const 1)))))
+          (local.set $out (i32.add (local.get $out) (i32.const 1)))
+          (br $take)))
+        (local.set $start (local.get $end))
+        (br $runs)))
+      (local.set $swap (local.get $from))
+      (local.set $from (local.get $to))
+      (local.set $to (local.get $swap))
+      (local.set $width (i32.shl (local.get $width) (i32.const 1)))
+      (br $passes)))
+    (if (i32.ne (local.get $from) (local.get $keys))
+      (then (memory.copy (local.get $keys) (local.get $from) (i32.shl (local.get $count) (i32.const 3))))))
+
+  (func $animationPoolStart (param $pool i32) (result i32)
+    (if (i32.eqz (global.get $animationOccupancy))
+      (then
+        (global.set $animationOccupancy (call $hb_malloc (i32.const 12800)))
+        (if (i32.eqz (global.get $animationOccupancy)) (then (unreachable)))
+        (memory.fill (global.get $animationOccupancy) (i32.const 0) (i32.const 12800))
+        (global.set $animationKeyframeOccupancy (global.get $animationOccupancy))
+        (global.set $animationComponentOccupancy (i32.add (global.get $animationOccupancy) (i32.const 4096)))
+        (global.set $animationEasingOccupancy (i32.add (global.get $animationOccupancy) (i32.const 8192)))
+        (global.set $animationStackOccupancy (i32.add (global.get $animationOccupancy) (i32.const 12288)))
+        (global.set $animationTrackOccupancy (i32.add (global.get $animationOccupancy) (i32.const 12544)))))
+    (if (i32.eqz (local.get $pool)) (then (return (global.get $animationKeyframeOccupancy))))
+    (if (i32.eq (local.get $pool) (i32.const 1)) (then (return (global.get $animationComponentOccupancy))))
+    (if (i32.eq (local.get $pool) (i32.const 2)) (then (return (global.get $animationEasingOccupancy))))
+    (if (i32.eq (local.get $pool) (i32.const 3)) (then (return (global.get $animationStackOccupancy))))
+    (global.get $animationTrackOccupancy))
+
+  (func $animationPoolCapacity (param $pool i32) (result i32)
+    (if (i32.gt_u (local.get $pool) (i32.const 4)) (then (unreachable)))
+    (if (i32.eqz (local.get $pool)) (then (return (global.get $animationKeyframeCapacity))))
+    (if (i32.eq (local.get $pool) (i32.const 1)) (then (return (global.get $animationComponentCapacity))))
+    (if (i32.eq (local.get $pool) (i32.const 2)) (then (return (global.get $animationEasingCapacity))))
+    (if (i32.eq (local.get $pool) (i32.const 3)) (then (return (global.get $animationStackCapacity))))
+    (global.get $animationTrackCapacity))
+
+  ;; Takes the first run of $count free entries of $pool and returns its
+  ;; first index, or -1 when no run fits. A count of 0 takes nothing and
+  ;; returns 0. A pool or table grows until a run fits or it reaches its
+  ;; limit.
+  (func $animationSpanReserve (param $pool i32) (param $count i32) (result i32)
+    (local $first i32)
+    (loop $attempts
+      (local.set $first (call $animationSpanFind (local.get $pool) (local.get $count)))
+      (if (i32.ge_s (local.get $first) (i32.const 0)) (then (return (local.get $first))))
+      (if (i32.eq (local.get $pool) (i32.const 4))
+        (then (br_if $attempts (call $animationGrowTracks))))
+      (if (i32.eq (local.get $pool) (i32.const 3))
+        (then (br_if $attempts (call $animationGrowStacks))))
+      (if (i32.lt_u (local.get $pool) (i32.const 3))
+        (then (br_if $attempts (call $animationGrowEntryPool (local.get $pool))))))
+    (i32.const -1))
+
+  ;; Each pool's hint: every entry below it is taken, so a search for the
+  ;; first run that fits starts there. A reservation that starts at the
+  ;; hint moves it past the run; a release below it moves it down. Five
+  ;; u32, pool order, in $animationSpanHints.
+  (global $animationSpanHints (mut i32) (i32.const 0))
+  (func $animationSpanHint (param $pool i32) (result i32)
+    (if (i32.eqz (global.get $animationSpanHints))
+      (then
+        (global.set $animationSpanHints (call $hb_malloc (i32.const 20)))
+        (if (i32.eqz (global.get $animationSpanHints)) (then (unreachable)))
+        (memory.fill (global.get $animationSpanHints) (i32.const 0) (i32.const 20))))
+    (i32.add (global.get $animationSpanHints) (i32.shl (local.get $pool) (i32.const 2))))
+
+  (func $animationSpanFind (param $pool i32) (param $count i32) (result i32)
+    (local $start i32) (local $capacity i32) (local $index i32) (local $run i32) (local $first i32) (local $taken i32)
+    (local $hint i32)
+    (local.set $capacity (call $animationPoolCapacity (local.get $pool)))
+    (local.set $start (call $animationPoolStart (local.get $pool)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $hint (call $animationSpanHint (local.get $pool)))
+    (local.set $index (i32.load (local.get $hint)))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $index) (local.get $capacity)))
+      (local.set $taken (i32.load8_u (i32.add (local.get $start) (local.get $index))))
+      (if (i32.eq (local.get $pool) (i32.const 4))
+        (then (if (i32.load8_u offset=4 (call $animationTrackRecord (local.get $index)))
+          (then (local.set $taken (i32.const 1))))))
+      (if (local.get $taken)
+        (then (local.set $run (i32.const 0)))
+        (else
+          (local.set $run (i32.add (local.get $run) (i32.const 1)))
+          (if (i32.eq (local.get $run) (local.get $count))
+            (then
+              (local.set $first (i32.add (i32.sub (local.get $index) (local.get $count)) (i32.const 1)))
+              (memory.fill (i32.add (local.get $start) (local.get $first)) (i32.const 1) (local.get $count))
+              (if (i32.eq (local.get $first) (i32.load (local.get $hint)))
+                (then (i32.store (local.get $hint) (i32.add (local.get $first) (local.get $count)))))
+              (return (local.get $first))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (i32.const -1))
+
+  ;; Gives back the $count entries of $pool from $first.
+  (func $animationSpanRelease (param $pool i32) (param $first i32) (param $count i32)
+    (local $hint i32)
+    (if (i32.gt_u (i32.add (local.get $first) (local.get $count)) (call $animationPoolCapacity (local.get $pool)))
+      (then (unreachable)))
+    (memory.fill (i32.add (call $animationPoolStart (local.get $pool)) (local.get $first)) (i32.const 0) (local.get $count))
+    (local.set $hint (call $animationSpanHint (local.get $pool)))
+    (if (i32.lt_u (local.get $first) (i32.load (local.get $hint)))
+      (then (i32.store (local.get $hint) (local.get $first)))))
+
+  ;; A copy of the $used bytes at $old in a new zeroed block of $bytes, or
+  ;; 0 when memory is out. $old stays.
+  (func $animationGrownBlock (param $old i32) (param $used i32) (param $bytes i32) (result i32)
+    (local $block i32)
+    (local.set $block (call $hb_malloc (local.get $bytes)))
+    (if (i32.eqz (local.get $block)) (then (return (i32.const 0))))
+    (memory.fill (local.get $block) (i32.const 0) (local.get $bytes))
+    (if (local.get $old) (then (memory.copy (local.get $block) (local.get $old) (local.get $used))))
+    (local.get $block))
+
+  ;; Frees $block unless it lies in the fixed map or in the first
+  ;; occupancy block.
+  (func $animationFreeGrown (param $block i32) (param $fixed i32)
+    (if (i32.eqz (local.get $block)) (then (return)))
+    (if (i32.eq (local.get $block) (local.get $fixed)) (then (return)))
+    (call $hb_free (local.get $block)))
+
+  ;; Doubles entry pool $pool (0 keyframes, 1 transform components, 2
+  ;; linear easing points) and its occupancy. 0 at the limit or when
+  ;; memory is out, with nothing changed.
+  (func $animationGrowEntryPool (param $pool i32) (result i32)
+    (local $old i32) (local $capacity i32) (local $entry i32) (local $base i32) (local $fixedBase i32)
+    (local $occupancy i32) (local $entries i32) (local $map i32)
+    (local.set $old (call $animationPoolCapacity (local.get $pool)))
+    (if (i32.ge_u (local.get $old) (global.get $ANIMATION_ENTRY_POOL_LIMIT)) (then (return (i32.const 0))))
+    (local.set $capacity (i32.shl (local.get $old) (i32.const 1)))
+    (local.set $occupancy (call $animationPoolStart (local.get $pool)))
+    (if (i32.eqz (local.get $pool))
+      (then
+        (local.set $entry (global.get $KEYFRAME_ENTRY_SIZE))
+        (local.set $base (global.get $KEYFRAME_POOL_BASE))
+        (local.set $fixedBase (i32.const 0x004F2B60))))
+    (if (i32.eq (local.get $pool) (i32.const 1))
+      (then
+        (local.set $entry (global.get $TRANSFORM_COMPONENT_ENTRY_SIZE))
+        (local.set $base (global.get $TRANSFORM_COMPONENT_POOL_BASE))
+        (local.set $fixedBase (i32.const 0x0052AB60))))
+    (if (i32.eq (local.get $pool) (i32.const 2))
+      (then
+        (local.set $entry (global.get $LINEAR_EASING_ENTRY_SIZE))
+        (local.set $base (global.get $LINEAR_EASING_POOL_BASE))
+        (local.set $fixedBase (i32.const 0x0054EEF8))))
+    (local.set $entries (call $animationGrownBlock (local.get $base)
+      (i32.mul (local.get $old) (local.get $entry)) (i32.mul (local.get $capacity) (local.get $entry))))
+    (local.set $map (call $animationGrownBlock (local.get $occupancy) (local.get $old) (local.get $capacity)))
+    (if (i32.eqz (i32.and (i32.ne (local.get $entries) (i32.const 0)) (i32.ne (local.get $map) (i32.const 0))))
+      (then
+        (call $animationFreeGrown (local.get $entries) (i32.const 0))
+        (call $animationFreeGrown (local.get $map) (i32.const 0))
+        (return (i32.const 0))))
+    (call $animationFreeGrown (local.get $base) (local.get $fixedBase))
+    (call $animationFreeGrown (local.get $occupancy)
+      (i32.add (global.get $animationOccupancy) (i32.shl (local.get $pool) (i32.const 12))))
+    (if (i32.eqz (local.get $pool))
+      (then
+        (global.set $KEYFRAME_POOL_BASE (local.get $entries))
+        (global.set $KEYFRAME_POOL_SIZE (i32.mul (local.get $capacity) (local.get $entry)))
+        (global.set $animationKeyframeOccupancy (local.get $map))
+        (global.set $animationKeyframeCapacity (local.get $capacity))))
+    (if (i32.eq (local.get $pool) (i32.const 1))
+      (then
+        (global.set $TRANSFORM_COMPONENT_POOL_BASE (local.get $entries))
+        (global.set $TRANSFORM_COMPONENT_POOL_SIZE (i32.mul (local.get $capacity) (local.get $entry)))
+        (global.set $animationComponentOccupancy (local.get $map))
+        (global.set $animationComponentCapacity (local.get $capacity))))
+    (if (i32.eq (local.get $pool) (i32.const 2))
+      (then
+        (global.set $LINEAR_EASING_POOL_BASE (local.get $entries))
+        (global.set $LINEAR_EASING_POOL_SIZE (i32.mul (local.get $capacity) (local.get $entry)))
+        (global.set $animationEasingOccupancy (local.get $map))
+        (global.set $animationEasingCapacity (local.get $capacity))))
+    (i32.const 1))
+
+  ;; Doubles the track table and the blocks indexed by track: occupancy,
+  ;; ended tracks and box-shadow spans. 0 at the limit or when memory is
+  ;; out, with nothing changed.
+  (func $animationGrowTracks (result i32)
+    (local $old i32) (local $capacity i32) (local $table i32) (local $occupancy i32)
+    (local $ended i32) (local $shadows i32) (local $level i32)
+    (local.set $old (global.get $animationTrackCapacity))
+    (if (i32.ge_u (local.get $old) (i32.const 32768)) (then (return (i32.const 0))))
+    (local.set $capacity (i32.shl (local.get $old) (i32.const 1)))
+    (drop (call $animationPoolStart (i32.const 4)))
+    (if (i32.eqz (global.get $animationShadowBlocks))
+      (then
+        (global.set $animationShadowBlocks (call $hb_malloc (i32.const 32)))
+        (if (i32.eqz (global.get $animationShadowBlocks)) (then (return (i32.const 0))))
+        (memory.fill (global.get $animationShadowBlocks) (i32.const 0) (i32.const 32))))
+    (local.set $table (call $animationGrownBlock (global.get $ANIMATION_TABLE_BASE)
+      (i32.mul (local.get $old) (global.get $ANIMATION_RECORD_SIZE))
+      (i32.mul (local.get $capacity) (global.get $ANIMATION_RECORD_SIZE))))
+    (local.set $occupancy (call $animationGrownBlock (global.get $animationTrackOccupancy) (local.get $old) (local.get $capacity)))
+    (local.set $ended (call $animationGrownBlock (global.get $animationEndedTracks)
+      (i32.shl (global.get $animationEndedCount) (i32.const 1)) (i32.shl (local.get $capacity) (i32.const 1))))
+    (local.set $shadows (call $animationGrownBlock (i32.const 0) (i32.const 0)
+      (i32.mul (local.get $old) (global.get $ANIMATED_SHADOW_SPAN_SIZE))))
+    (if (i32.eqz (i32.and (i32.and (i32.ne (local.get $table) (i32.const 0)) (i32.ne (local.get $occupancy) (i32.const 0)))
+          (i32.and (i32.ne (local.get $ended) (i32.const 0)) (i32.ne (local.get $shadows) (i32.const 0)))))
+      (then
+        (call $animationFreeGrown (local.get $table) (i32.const 0))
+        (call $animationFreeGrown (local.get $occupancy) (i32.const 0))
+        (call $animationFreeGrown (local.get $ended) (i32.const 0))
+        (call $animationFreeGrown (local.get $shadows) (i32.const 0))
+        (return (i32.const 0))))
+    ;; Block k of the spans holds tracks 256 << k up: the new tracks are
+    ;; $old up, so k is log2($old / 256).
+    (local.set $level (i32.sub (i32.const 23) (i32.clz (local.get $old))))
+    (i32.store (i32.add (global.get $animationShadowBlocks) (i32.shl (local.get $level) (i32.const 2))) (local.get $shadows))
+    (call $animationFreeGrown (global.get $ANIMATION_TABLE_BASE) (i32.const 0x004EBB60))
+    (call $animationFreeGrown (global.get $animationTrackOccupancy) (i32.add (global.get $animationOccupancy) (i32.const 12544)))
+    (call $animationFreeGrown (global.get $animationEndedTracks) (i32.const 0))
+    (global.set $ANIMATION_TABLE_BASE (local.get $table))
+    (global.set $ANIMATION_TABLE_SIZE (i32.mul (local.get $capacity) (global.get $ANIMATION_RECORD_SIZE)))
+    (global.set $animationTrackOccupancy (local.get $occupancy))
+    (global.set $animationEndedTracks (local.get $ended))
+    (global.set $animationTrackCapacity (local.get $capacity))
+    (i32.const 1))
+
+  ;; Doubles the effect stack table and the blocks indexed by stack:
+  ;; occupancy, captures and reversal states. 0 at the limit or when
+  ;; memory is out, with nothing changed.
+  (func $animationGrowStacks (result i32)
+    (local $old i32) (local $capacity i32) (local $table i32) (local $occupancy i32)
+    (local $captures i32) (local $reversals i32)
+    (local.set $old (global.get $animationStackCapacity))
+    (if (i32.ge_u (local.get $old) (i32.const 32768)) (then (return (i32.const 0))))
+    (local.set $capacity (i32.shl (local.get $old) (i32.const 1)))
+    (drop (call $animationPoolStart (i32.const 3)))
+    (drop (call $animationCapture (i32.const 0)))
+    (drop (call $animationReversalState (i32.const 0)))
+    (local.set $table (call $animationGrownBlock (global.get $EFFECT_STACK_TABLE_BASE)
+      (i32.mul (local.get $old) (global.get $EFFECT_STACK_ENTRY_SIZE))
+      (i32.mul (local.get $capacity) (global.get $EFFECT_STACK_ENTRY_SIZE))))
+    (local.set $occupancy (call $animationGrownBlock (global.get $animationStackOccupancy) (local.get $old) (local.get $capacity)))
+    (local.set $captures (call $animationGrownBlock (global.get $animationCaptures)
+      (i32.mul (local.get $old) (i32.add (global.get $NODE_SIZE) (i32.const 16)))
+      (i32.mul (local.get $capacity) (i32.add (global.get $NODE_SIZE) (i32.const 16)))))
+    (local.set $reversals (call $animationGrownBlock (global.get $animationReversalStates)
+      (i32.mul (local.get $old) (i32.const 112)) (i32.mul (local.get $capacity) (i32.const 112))))
+    (if (i32.eqz (i32.and (i32.and (i32.ne (local.get $table) (i32.const 0)) (i32.ne (local.get $occupancy) (i32.const 0)))
+          (i32.and (i32.ne (local.get $captures) (i32.const 0)) (i32.ne (local.get $reversals) (i32.const 0)))))
+      (then
+        (call $animationFreeGrown (local.get $table) (i32.const 0))
+        (call $animationFreeGrown (local.get $occupancy) (i32.const 0))
+        (call $animationFreeGrown (local.get $captures) (i32.const 0))
+        (call $animationFreeGrown (local.get $reversals) (i32.const 0))
+        (return (i32.const 0))))
+    (call $animationFreeGrown (global.get $EFFECT_STACK_TABLE_BASE) (i32.const 0x0054C6F8))
+    (call $animationFreeGrown (global.get $animationStackOccupancy) (i32.add (global.get $animationOccupancy) (i32.const 12288)))
+    (call $animationFreeGrown (global.get $animationCaptures) (i32.const 0))
+    (call $animationFreeGrown (global.get $animationReversalStates) (i32.const 0))
+    (global.set $EFFECT_STACK_TABLE_BASE (local.get $table))
+    (global.set $EFFECT_STACK_TABLE_SIZE (i32.mul (local.get $capacity) (global.get $EFFECT_STACK_ENTRY_SIZE)))
+    (global.set $animationStackOccupancy (local.get $occupancy))
+    (global.set $animationCaptures (local.get $captures))
+    (global.set $animationReversalStates (local.get $reversals))
+    (global.set $animationStackCapacity (local.get $capacity))
+    (i32.const 1))
+
+  ;; The box-shadow span of track $track: the fixed pool for the first
+  ;; 256 tracks, then block log2($track / 256) of $animationShadowBlocks.
+  (func $animationTrackShadowSpanAt (param $track i32) (result i32)
+    (local $level i32)
+    (if (i32.lt_u (local.get $track) (i32.const 256))
+      (then (return (i32.add (global.get $ANIMATED_SHADOW_POOL_BASE)
+        (i32.mul (local.get $track) (global.get $ANIMATED_SHADOW_SPAN_SIZE))))))
+    (local.set $level (i32.sub (i32.const 23) (i32.clz (local.get $track))))
+    (i32.add (i32.load (i32.add (global.get $animationShadowBlocks) (i32.shl (local.get $level) (i32.const 2))))
+      (i32.mul (i32.sub (local.get $track) (i32.shl (i32.const 256) (local.get $level))) (global.get $ANIMATED_SHADOW_SPAN_SIZE))))
+
+  ;; Whether $address lies in a track's box-shadow span.
+  (func $animationShadowSpanHolds (param $address i32) (result i32)
+    (local $level i32) (local $block i32)
+    (if (i32.ge_u (local.get $address) (global.get $ANIMATED_SHADOW_POOL_BASE))
+      (then (if (i32.lt_u (local.get $address) (i32.add (global.get $ANIMATED_SHADOW_POOL_BASE) (global.get $ANIMATED_SHADOW_POOL_SIZE)))
+        (then (return (i32.const 1))))))
+    (if (i32.eqz (global.get $animationShadowBlocks)) (then (return (i32.const 0))))
+    (block $done (loop $blocks
+      (br_if $done (i32.ge_u (local.get $level) (i32.const 8)))
+      (local.set $block (i32.load (i32.add (global.get $animationShadowBlocks) (i32.shl (local.get $level) (i32.const 2)))))
+      (br_if $done (i32.eqz (local.get $block)))
+      (if (i32.ge_u (local.get $address) (local.get $block))
+        (then (if (i32.lt_u (local.get $address)
+              (i32.add (local.get $block) (i32.mul (i32.shl (i32.const 256) (local.get $level)) (global.get $ANIMATED_SHADOW_SPAN_SIZE))))
+          (then (return (i32.const 1))))))
+      (local.set $level (i32.add (local.get $level) (i32.const 1)))
+      (br $blocks)))
+    (i32.const 0))
+
+  ;; Makes room for one more event in the event queue, which holds
+  ;; $count events. 0 when memory is out.
+  (func $animationEventRoom (param $count i32) (result i32)
+    (local $queue i32)
+    (if (i32.le_u (i32.mul (i32.add (local.get $count) (i32.const 1)) (global.get $ANIMATION_EVENT_ENTRY_SIZE))
+          (global.get $ANIMATION_EVENT_QUEUE_SIZE))
+      (then (return (i32.const 1))))
+    (local.set $queue (call $animationGrownBlock (global.get $ANIMATION_EVENT_QUEUE_BASE)
+      (i32.mul (local.get $count) (global.get $ANIMATION_EVENT_ENTRY_SIZE))
+      (i32.shl (global.get $ANIMATION_EVENT_QUEUE_SIZE) (i32.const 1))))
+    (if (i32.eqz (local.get $queue)) (then (return (i32.const 0))))
+    (call $animationFreeGrown (global.get $ANIMATION_EVENT_QUEUE_BASE) (i32.const 0x00556EF8))
+    (global.set $ANIMATION_EVENT_QUEUE_BASE (local.get $queue))
+    (global.set $ANIMATION_EVENT_QUEUE_SIZE (i32.shl (global.get $ANIMATION_EVENT_QUEUE_SIZE) (i32.const 1)))
+    (i32.const 1))

@@ -1,0 +1,1598 @@
+  ;; Editing of the content of editing hosts (HTML "editing host"; the
+  ;; Editing API, https://w3c.github.io/editing/docs/execCommand/;
+  ;; design/interaction.md, "Editing commands"). An edit changes the DOM
+  ;; at the document Selection inside an editing host as Chrome does: it
+  ;; inserts text into Text nodes, deletes across node boundaries and merges
+  ;; blocks, and inserts line breaks (br) and paragraphs. A position is a
+  ;; node index and an offset: code units in character data, children in
+  ;; other nodes. The input run executes an edit as input action 22
+  ;; ($editRunContent); the batch phases 40 and 41 fire beforeinput before
+  ;; it and input after it ($editPhase).
+  (data (i32.const 0x036be300) "br")
+  (data (i32.const 0x036be308) "div")
+  (data (i32.const 0x036be310) "p")
+  (data (i32.const 0x036be318) "li")
+  (data (i32.const 0x036be320) "pre")
+  (data (i32.const 0x036be328) "\c2\a0")
+  (data (i32.const 0x036be330) "\n")
+  ;; Whether an edit changed the DOM: each mutation below sets it.
+  (global $editChanged (mut i32) (i32.const 0))
+
+  (func $editIsText (param $index i32) (result i32)
+    (i32.eq (i32.load (call $slotNode (local.get $index))) (i32.const 3)))
+  (func $editIsElement (param $index i32) (result i32)
+    (i32.eq (i32.load (call $slotNode (local.get $index))) (i32.const 1)))
+  (func $editParent (param $index i32) (result i32)
+    (i32.load offset=16 (call $slotNode (local.get $index))))
+  (func $editFirstChild (param $index i32) (result i32)
+    (i32.load offset=20 (call $slotNode (local.get $index))))
+  (func $editLastChild (param $index i32) (result i32)
+    (i32.load offset=24 (call $slotNode (local.get $index))))
+  (func $editPreviousSibling (param $index i32) (result i32)
+    (i32.load offset=28 (call $slotNode (local.get $index))))
+  (func $editNextSibling (param $index i32) (result i32)
+    (i32.load offset=32 (call $slotNode (local.get $index))))
+  (func $editLength (param $index i32) (result i32)
+    (call $selectionLength (call $slotNode (local.get $index))))
+  (func $editIsBr (param $index i32) (result i32)
+    (call $inputControlTag (local.get $index) (i32.const 0x036be300) (i32.const 2)))
+  ;; h1 to h6.
+  (func $editIsHeading (param $index i32) (result i32)
+    (local $node i32) (local $name i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (if (i32.or (i32.ne (i32.load (local.get $node)) (i32.const 1)) (i32.ne (i32.load offset=56 (local.get $node)) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (local.set $name (i32.load offset=52 (local.get $node)))
+    (i32.and (i32.eq (i32.load8_u (local.get $name)) (i32.const 0x68))
+      (i32.and (i32.ge_u (i32.load8_u offset=1 (local.get $name)) (i32.const 0x31)) (i32.le_u (i32.load8_u offset=1 (local.get $name)) (i32.const 0x36)))))
+
+  ;; The element that holds node $index: the node itself when it is an
+  ;; element, else its parent.
+  (func $editElementOf (param $index i32) (result i32)
+    (if (result i32) (call $editIsElement (local.get $index))
+      (then (local.get $index))
+      (else (call $editParent (local.get $index)))))
+  ;; Whether node $index is in editable content: its element is editable
+  ;; (isContentEditable). Sandom has no design mode
+  ;; (plans/dom/BUG-design-mode-missing.md).
+  (func $editInside (param $index i32) (result i32)
+    (local $element i32)
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (local.set $element (call $editElementOf (local.get $index)))
+    (if (i32.eqz (local.get $element)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $editIsElement (local.get $element))) (then (return (i32.const 0))))
+    (call $elementIsContentEditable (local.get $element) (i32.const 0)))
+  ;; The editing host of node $index (HTML): its outermost editable
+  ;; inclusive ancestor element whose parent is not editable; 0 when the
+  ;; node is not in editable content.
+  (func $editHostOf (param $index i32) (result i32)
+    (local $host i32) (local $parent i32)
+    (if (i32.eqz (call $editInside (local.get $index))) (then (return (i32.const 0))))
+    (local.set $host (call $editElementOf (local.get $index)))
+    (block $done (loop $up
+      (local.set $parent (call $editParent (local.get $host)))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (br_if $done (i32.eqz (call $editIsElement (local.get $parent))))
+      (br_if $done (i32.eqz (call $elementIsContentEditable (local.get $parent) (i32.const 0))))
+      (local.set $host (local.get $parent))
+      (br $up)))
+    (local.get $host))
+
+  ;; Whether element $index is a block (the Editing API's "block node"): its
+  ;; display is not inline-level, contents or none. $sceneDisplay codes:
+  ;; 0 none, 2 inline, 3 inline-block, 5 inline-flex, 7 inline-grid, 8
+  ;; contents, 16 inline-table, 24 inline math.
+  (func $editIsBlock (param $index i32) (result i32)
+    (local $display i32)
+    (if (i32.eqz (call $editIsElement (local.get $index))) (then (return (i32.const 0))))
+    (local.set $display (call $sceneDisplay (call $slotNode (local.get $index))))
+    (i32.eqz (i32.or
+      (i32.or (i32.or (i32.eqz (local.get $display)) (i32.eq (local.get $display) (i32.const 2)))
+        (i32.or (i32.eq (local.get $display) (i32.const 3)) (i32.eq (local.get $display) (i32.const 5))))
+      (i32.or (i32.or (i32.eq (local.get $display) (i32.const 7)) (i32.eq (local.get $display) (i32.const 8)))
+        (i32.or (i32.eq (local.get $display) (i32.const 16)) (i32.eq (local.get $display) (i32.const 24)))))))
+  ;; The block that holds node $index inside $host: its nearest inclusive
+  ;; ancestor block below $host, else $host.
+  (func $editBlockOf (param $index i32) (param $host i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $editElementOf (local.get $index)))
+    (block $done (loop $up
+      (br_if $done (i32.or (i32.eqz (local.get $node)) (i32.eq (local.get $node) (local.get $host))))
+      (if (call $editIsBlock (local.get $node)) (then (return (local.get $node))))
+      (local.set $node (call $editParent (local.get $node)))
+      (br $up)))
+    (local.get $host))
+  ;; Whether element $index renders no box.
+  (func $editHidden (param $index i32) (result i32)
+    (i32.ne (i32.and (call $elementRenderedState (local.get $index))
+      (i32.or (global.get $RENDERED_STATE_NO_BOX) (global.get $RENDERED_STATE_ANCESTOR_SKIPS))) (i32.const 0)))
+  ;; The white space handling of the text of node $index (its element's
+  ;; white-space): 0 every white space collapses, 1 line feeds stay
+  ;; (pre-line), 2 white space stays (pre, pre-wrap, break-spaces).
+  (func $editWhiteSpace (param $index i32) (result i32)
+    (local $element i32) (local $mode i32)
+    (local.set $element (call $editElementOf (local.get $index)))
+    (if (i32.eqz (local.get $element)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $editIsElement (local.get $element))) (then (return (i32.const 0))))
+    (call $renderedTextStyle (call $slotNode (local.get $element)))
+    (drop) (local.set $mode)
+    (if (i32.or (i32.or (i32.eq (local.get $mode) (i32.const 2)) (i32.eq (local.get $mode) (i32.const 3)))
+        (i32.eq (local.get $mode) (i32.const 5)))
+      (then (return (i32.const 2))))
+    (i32.eq (local.get $mode) (i32.const 4)))
+  ;; Whether byte $byte is collapsible white space in mode $mode
+  ;; ($editWhiteSpace).
+  (func $editCollapsible (param $byte i32) (param $mode i32) (result i32)
+    (i32.and (call $renderedSpace (local.get $byte))
+      (i32.or (i32.eqz (local.get $mode)) (i32.ne (local.get $byte) (i32.const 10)))))
+  ;; Whether Text node $index renders: it has a character that does not
+  ;; collapse, or it is collapsible white space between two inline
+  ;; siblings, where it renders as a space.
+  (func $editTextVisible (param $index i32) (result i32)
+    (local $node i32) (local $data i32) (local $length i32) (local $at i32) (local $mode i32)
+    (local $parent i32) (local $sibling i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (local.set $length (i32.load offset=80 (local.get $node)))
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (local.set $parent (call $editParent (local.get $index)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (call $editIsElement (local.get $parent))
+      (then (if (call $editHidden (local.get $parent)) (then (return (i32.const 0)))))
+      (else (return (i32.const 0))))
+    (local.set $mode (call $editWhiteSpace (local.get $index)))
+    (if (i32.eq (local.get $mode) (i32.const 2)) (then (return (i32.const 1))))
+    (local.set $data (i32.load offset=76 (local.get $node)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (if (i32.eqz (call $editCollapsible (i32.load8_u (i32.add (local.get $data) (local.get $at))) (local.get $mode)))
+        (then (return (i32.const 1))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $bytes)))
+    (local.set $sibling (call $editPreviousSibling (local.get $index)))
+    (if (i32.or (i32.eqz (local.get $sibling)) (i32.or (call $editIsBlock (local.get $sibling)) (call $editIsBr (local.get $sibling))))
+      (then (return (i32.const 0))))
+    (local.set $sibling (call $editNextSibling (local.get $index)))
+    (i32.and (i32.ne (local.get $sibling) (i32.const 0)) (i32.eqz (call $editIsBlock (local.get $sibling)))))
+
+  ;; Whether node $index is a visible leaf of editable content: a Text node
+  ;; that renders, or an element that a caret stands beside without
+  ;; entering it ($selectionCaretAtom: br, img, hr, form controls,
+  ;; content that is not editable) and that has a box.
+  (func $editIsLeaf (param $index i32) (result i32)
+    (if (call $editIsText (local.get $index)) (then (return (call $editTextVisible (local.get $index)))))
+    (if (i32.eqz (call $editIsElement (local.get $index))) (then (return (i32.const 0))))
+    (i32.and (call $selectionCaretAtom (local.get $index)) (i32.eqz (call $editHidden (local.get $index)))))
+  ;; The visible leaf before position ($container, $offset) inside $host,
+  ;; or 0. Text nodes count as wholes: the caller handles an offset inside
+  ;; its container's text.
+  (func $editLeafBefore (param $host i32) (param $container i32) (param $offset i32) (result i32)
+    (local $node i32) (local $leaving i32) (local $previous i32)
+    (if (i32.or (call $rangeCharacterData (local.get $container)) (i32.eqz (local.get $offset)))
+      (then (local.set $node (local.get $container)) (local.set $leaving (i32.const 1)))
+      (else (local.set $node (call $rangeChildAt (local.get $container) (i32.sub (local.get $offset) (i32.const 1))))))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (loop $walk
+      (if (local.get $leaving)
+        (then
+          (if (i32.eq (local.get $node) (local.get $host)) (then (return (i32.const 0))))
+          (local.set $previous (call $editPreviousSibling (local.get $node)))
+          (if (local.get $previous)
+            (then (local.set $node (local.get $previous)) (local.set $leaving (i32.const 0)))
+            (else
+              (local.set $node (call $editParent (local.get $node)))
+              (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))))
+          (br $walk)))
+      (if (call $editIsLeaf (local.get $node)) (then (return (local.get $node))))
+      (if (i32.and (call $editIsElement (local.get $node)) (i32.ne (call $editLastChild (local.get $node)) (i32.const 0)))
+        (then
+          (if (i32.eqz (i32.or (call $editHidden (local.get $node)) (call $selectionCaretAtom (local.get $node))))
+            (then (local.set $node (call $editLastChild (local.get $node))) (br $walk)))))
+      (local.set $leaving (i32.const 1))
+      (br $walk))
+    (i32.const 0))
+  ;; The visible leaf after position ($container, $offset) inside $host, or
+  ;; 0.
+  (func $editLeafAfter (param $host i32) (param $container i32) (param $offset i32) (result i32)
+    (local $node i32) (local $leaving i32) (local $next i32)
+    (if (call $rangeCharacterData (local.get $container))
+      (then (local.set $node (local.get $container)) (local.set $leaving (i32.const 1)))
+      (else
+        (local.set $node (call $rangeChildAt (local.get $container) (local.get $offset)))
+        (if (i32.eqz (local.get $node)) (then (local.set $node (local.get $container)) (local.set $leaving (i32.const 1))))))
+    (loop $walk
+      (if (local.get $leaving)
+        (then
+          (if (i32.eq (local.get $node) (local.get $host)) (then (return (i32.const 0))))
+          (local.set $next (call $editNextSibling (local.get $node)))
+          (if (local.get $next)
+            (then (local.set $node (local.get $next)) (local.set $leaving (i32.const 0)))
+            (else
+              (local.set $node (call $editParent (local.get $node)))
+              (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))))
+          (br $walk)))
+      (if (call $editIsLeaf (local.get $node)) (then (return (local.get $node))))
+      (if (i32.and (call $editIsElement (local.get $node)) (i32.ne (call $editFirstChild (local.get $node)) (i32.const 0)))
+        (then
+          (if (i32.eqz (i32.or (call $editHidden (local.get $node)) (call $selectionCaretAtom (local.get $node))))
+            (then (local.set $node (call $editFirstChild (local.get $node))) (br $walk)))))
+      (local.set $leaving (i32.const 1))
+      (br $walk))
+    (i32.const 0))
+  ;; Whether leaf $leaf is in block $block of $host.
+  (func $editLeafIn (param $leaf i32) (param $block i32) (param $host i32) (result i32)
+    (i32.and (i32.ne (local.get $leaf) (i32.const 0)) (i32.eq (call $editBlockOf (local.get $leaf) (local.get $host)) (local.get $block))))
+  ;; Whether the children [$from, $to) of $parent hold content: a visible
+  ;; leaf other than one line break (a br alone only holds an empty line
+  ;; open).
+  (func $editContentIn (param $parent i32) (param $from i32) (param $to i32) (result i32)
+    (local $child i32) (local $node i32) (local $breaks i32) (local $index i32)
+    (local.set $child (call $rangeChildAt (local.get $parent) (local.get $from)))
+    (local.set $index (local.get $from))
+    (block $done (loop $children
+      (br_if $done (i32.or (i32.eqz (local.get $child)) (i32.ge_u (local.get $index) (local.get $to))))
+      (local.set $node (local.get $child))
+      (block $subtree (loop $nodes
+        (if (call $editIsLeaf (local.get $node))
+          (then
+            (if (i32.eqz (call $editIsBr (local.get $node))) (then (return (i32.const 1))))
+            (local.set $breaks (i32.add (local.get $breaks) (i32.const 1)))
+            (if (i32.ge_u (local.get $breaks) (i32.const 2)) (then (return (i32.const 1))))))
+        (if (i32.or (call $editIsLeaf (local.get $node))
+            (i32.and (call $editIsElement (local.get $node)) (call $editHidden (local.get $node))))
+          (then (local.set $node (call $selectionNextSkipping (local.get $node) (local.get $child))))
+          (else (local.set $node (call $selectionNextNode (local.get $node) (local.get $child)))))
+        (br_if $nodes (local.get $node))))
+      (local.set $child (call $editNextSibling (local.get $child)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $children)))
+    (i32.const 0))
+  (func $editHasContent (param $element i32) (result i32)
+    (call $editContentIn (local.get $element) (i32.const 0) (call $editLength (local.get $element))))
+  ;; Whether element $index holds nothing that renders: no element child and
+  ;; no Text child that renders.
+  (func $editEmpty (param $index i32) (result i32)
+    (local $child i32)
+    (local.set $child (call $editFirstChild (local.get $index)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $editIsElement (local.get $child)) (then (return (i32.const 0))))
+      (if (i32.and (call $editIsText (local.get $child)) (call $editTextVisible (local.get $child))) (then (return (i32.const 0))))
+      (local.set $child (call $editNextSibling (local.get $child)))
+      (br $children)))
+    (i32.const 1))
+
+  ;; The mutations of an edit. Each sets $editChanged ($editMutated), and
+  ;; logs itself in the step that the edit records (editing-history.watpart).
+  (func $editInsertBefore (param $parent i32) (param $node i32) (param $reference i32) (result i32)
+    (local $children i32) (local $old i32) (local $result i32) (local $index i32)
+    (call $editMutated)
+    (if (global.get $editStep)
+      (then
+        (if (i32.eq (call $editNodeType (local.get $node)) (i32.const 11))
+          (then (local.set $children (call $editChildren (local.get $node))))
+          (else
+            (local.set $old (call $editParent (local.get $node)))
+            (if (local.get $old) (then (call $editLogRemove (local.get $old) (local.get $node) (call $editNextSibling (local.get $node)))))))))
+    (local.set $result (call $insertBeforeNode (call $handleForIndex (local.get $parent)) (call $handleForIndex (local.get $node))
+      (call $handleForIndex (local.get $reference))))
+    (if (global.get $editStep)
+      (then
+        (if (local.get $children)
+          (then
+            (block $done (loop $each
+              (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $children))))
+              (call $editLogInsert (local.get $parent) (call $editListGet (local.get $children) (local.get $index)) (local.get $reference))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))
+              (br $each))))
+          (else (call $editLogInsert (local.get $parent) (local.get $node) (local.get $reference))))))
+    (local.get $result))
+  (func $editRemove (param $node i32) (result i32)
+    (call $editMutated)
+    (call $editLogRemove (call $editParent (local.get $node)) (local.get $node) (call $editNextSibling (local.get $node)))
+    (call $removeChildNode (call $handleForIndex (call $editParent (local.get $node))) (call $handleForIndex (local.get $node))))
+  (func $editReplaceData (param $index i32) (param $offset i32) (param $count i32) (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.and (i32.eqz (local.get $count)) (i32.eqz (local.get $length))) (then (return (i32.const 1))))
+    (call $editMutated)
+    (call $editLogData (local.get $index) (local.get $offset) (local.get $count) (local.get $pointer) (local.get $length))
+    (call $replaceCharacterData (local.get $index) (f64.convert_i32_u (local.get $offset)) (f64.convert_i32_u (local.get $count))
+      (local.get $pointer) (local.get $length)))
+  ;; A new HTML element named by the $length bytes at $pointer in the
+  ;; document of node $of. The caller inserts it in this operation; it has
+  ;; no host reference.
+  (func $editCreateElement (param $of i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $handle i64)
+    (local.set $handle (call $createLocalElementNode (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $of))))
+      (i32.const 0x03600400) (i32.const 28) (local.get $pointer) (local.get $length)))
+    (call $eventReleaseNode (local.get $handle))
+    (i32.wrap_i64 (local.get $handle)))
+  (func $editCreateText (param $of i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $handle i64)
+    (local.set $handle (call $createCharacterNode (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $of))))
+      (i32.const 3) (i32.const 0x03600510) (i32.const 5) (local.get $pointer) (local.get $length)))
+    (call $eventReleaseNode (local.get $handle))
+    (i32.wrap_i64 (local.get $handle)))
+  (func $editCreateBreak (param $of i32) (result i32)
+    (call $editCreateElement (local.get $of) (i32.const 0x036be300) (i32.const 2)))
+  ;; A new paragraph element: the document's default paragraph separator,
+  ;; div or p (document offset 276 bit 1, $editSeparatorP).
+  (func $editCreateParagraph (param $of i32) (result i32)
+    (if (result i32) (call $editSeparatorP (local.get $of))
+      (then (call $editCreateElement (local.get $of) (i32.const 0x036be310) (i32.const 1)))
+      (else (call $editCreateElement (local.get $of) (i32.const 0x036be308) (i32.const 3)))))
+  (func $editSeparatorP (param $of i32) (result i32)
+    (i32.and (i32.load offset=276 (call $slotNode (i32.load offset=12 (call $slotNode (local.get $of))))) (i32.const 1)))
+  ;; Splits Text node $index at code unit $offset; returns the new node.
+  (func $editSplitText (param $index i32) (param $offset i32) (result i32)
+    (local $handle i64)
+    (call $editMutated)
+    (local.set $handle (call $splitTextNode (local.get $index) (f64.convert_i32_u (local.get $offset))))
+    (call $eventReleaseNode (local.get $handle))
+    (call $editLogSplit (local.get $index) (local.get $offset) (i32.wrap_i64 (local.get $handle)))
+    (i32.wrap_i64 (local.get $handle)))
+  ;; Moves the children [$from, $to) of $parent into $target before
+  ;; $reference (0 to append).
+  (func $editMoveChildren (param $parent i32) (param $from i32) (param $to i32) (param $target i32) (param $reference i32)
+    (local $child i32) (local $next i32)
+    (local.set $child (call $rangeChildAt (local.get $parent) (local.get $from)))
+    (block $done (loop $children
+      (br_if $done (i32.or (i32.eqz (local.get $child)) (i32.ge_u (local.get $from) (local.get $to))))
+      (local.set $next (call $editNextSibling (local.get $child)))
+      (drop (call $editInsertBefore (local.get $target) (local.get $child) (local.get $reference)))
+      (local.set $child (local.get $next))
+      (local.set $from (i32.add (local.get $from) (i32.const 1)))
+      (br $children))))
+  ;; Splits the tree at ($container, $offset) up to element $ancestor, as
+  ;; Chrome's paragraph split does: a Text node splits at the offset, and
+  ;; each element between the position and $ancestor splits into itself
+  ;; and a shallow clone after it that takes the children after the
+  ;; position (a clone without children when the position ends the
+  ;; element). Returns the offset in $ancestor of the split.
+  (func $editSplitTo (param $container i32) (param $offset i32) (param $ancestor i32) (result i32)
+    (local $parent i32) (local $clone i32) (local $index i32)
+    (if (call $rangeCharacterData (local.get $container))
+      (then
+        (local.set $parent (call $editParent (local.get $container)))
+        (local.set $index (call $selectionChildIndex (local.get $container)))
+        (if (i32.eqz (local.get $offset))
+          (then (local.set $offset (local.get $index)))
+          (else
+            (if (i32.lt_u (local.get $offset) (call $editLength (local.get $container)))
+              (then (drop (call $editSplitText (local.get $container) (local.get $offset)))))
+            (local.set $offset (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $container (local.get $parent))))
+    (block $done (loop $up
+      (br_if $done (i32.or (i32.eq (local.get $container) (local.get $ancestor)) (i32.eqz (local.get $container))))
+      (local.set $parent (call $editParent (local.get $container)))
+      (local.set $index (call $selectionChildIndex (local.get $container)))
+      (local.set $clone (call $rangeClone (local.get $container) (i32.const 0)))
+      (call $editMoveChildren (local.get $container) (local.get $offset) (call $editLength (local.get $container)) (local.get $clone) (i32.const 0))
+      (drop (call $editInsertBefore (local.get $parent) (local.get $clone) (call $editNextSibling (local.get $container))))
+      (local.set $offset (i32.add (local.get $index) (i32.const 1)))
+      (local.set $container (local.get $parent))
+      (br $up)))
+    (local.get $offset))
+
+  ;; Blink's white space rebalancing (RebalanceWhitespaceOnTextSubstring,
+  ;; StringWithRebalancedWhitespace): in Text node $index, the run of
+  ;; spaces, no-break spaces, tabs and line feeds that touches code unit
+  ;; $offset takes no-break spaces so that each of its characters renders.
+  ;; A run that starts the node or ends it has a no-break space there,
+  ;; spaces and no-break spaces alternate, and a run of two or more starts
+  ;; with a no-break space. Text whose white space does not collapse does
+  ;; not change.
+  (func $editRebalance (param $index i32) (param $offset i32)
+    (local $node i32) (local $data i32) (local $length i32) (local $mode i32) (local $at i32)
+    (local $start i32) (local $end i32) (local $before i32) (local $count i32) (local $buffer i32)
+    (local $write i32) (local $k i32) (local $previous i32) (local $char i32) (local $byte i32)
+    (if (i32.eqz (call $editIsText (local.get $index))) (then (return)))
+    (local.set $mode (call $editWhiteSpace (local.get $index)))
+    (if (i32.eq (local.get $mode) (i32.const 2)) (then (return)))
+    (local.set $node (call $slotNode (local.get $index)))
+    (local.set $data (i32.load offset=76 (local.get $node)))
+    (local.set $length (i32.load offset=80 (local.get $node)))
+    (local.set $at (call $inputUtf16ByteOffset (local.get $data) (local.get $length) (local.get $offset)))
+    (if (i32.lt_s (local.get $at) (i32.const 0)) (then (return)))
+    (local.set $start (local.get $at))
+    (block $done (loop $back
+      (br_if $done (i32.eqz (local.get $start)))
+      (local.set $byte (i32.load8_u (i32.sub (i32.add (local.get $data) (local.get $start)) (i32.const 1))))
+      (if (call $editRebalanceSpace (local.get $byte) (local.get $mode))
+        (then (local.set $start (i32.sub (local.get $start) (i32.const 1))) (local.set $before (i32.add (local.get $before) (i32.const 1))) (br $back)))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 0xa0)) (i32.ge_u (local.get $start) (i32.const 2)))
+        (then (if (i32.eq (i32.load8_u (i32.sub (i32.add (local.get $data) (local.get $start)) (i32.const 2))) (i32.const 0xc2))
+          (then (local.set $start (i32.sub (local.get $start) (i32.const 2))) (local.set $before (i32.add (local.get $before) (i32.const 1))) (br $back)))))))
+    (local.set $end (local.get $at))
+    (local.set $count (local.get $before))
+    (block $done (loop $forward
+      (br_if $done (i32.ge_u (local.get $end) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $data) (local.get $end))))
+      (if (call $editRebalanceSpace (local.get $byte) (local.get $mode))
+        (then (local.set $end (i32.add (local.get $end) (i32.const 1))) (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $forward)))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 0xc2)) (i32.lt_u (i32.add (local.get $end) (i32.const 1)) (local.get $length)))
+        (then (if (i32.eq (i32.load8_u (i32.add (i32.add (local.get $data) (local.get $end)) (i32.const 1))) (i32.const 0xa0))
+          (then (local.set $end (i32.add (local.get $end) (i32.const 2))) (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $forward)))))))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $buffer (call $allocateTransient (i32.mul (local.get $count) (i32.const 2))))
+    (block $done (loop $chars
+      (br_if $done (i32.ge_u (local.get $k) (local.get $count)))
+      (local.set $char
+        (if (result i32) (i32.and (i32.eqz (local.get $k)) (i32.eqz (local.get $start)))
+          (then (i32.const 0xa0))
+          (else (if (result i32) (i32.and (i32.eq (i32.add (local.get $k) (i32.const 1)) (local.get $count)) (i32.eq (local.get $end) (local.get $length)))
+            (then (i32.const 0xa0))
+            (else (if (result i32) (i32.eq (local.get $previous) (i32.const 0x20))
+              (then (i32.const 0xa0))
+              (else (if (result i32) (i32.eq (local.get $previous) (i32.const 0xa0))
+                (then (i32.const 0x20))
+                (else (select (i32.const 0xa0) (i32.const 0x20) (i32.lt_u (i32.add (local.get $k) (i32.const 1)) (local.get $count))))))))))))
+      (if (i32.eq (local.get $char) (i32.const 0xa0))
+        (then
+          (i32.store8 (i32.add (local.get $buffer) (local.get $write)) (i32.const 0xc2))
+          (i32.store8 offset=1 (i32.add (local.get $buffer) (local.get $write)) (i32.const 0xa0))
+          (local.set $write (i32.add (local.get $write) (i32.const 2))))
+        (else
+          (i32.store8 (i32.add (local.get $buffer) (local.get $write)) (i32.const 0x20))
+          (local.set $write (i32.add (local.get $write) (i32.const 1)))))
+      (local.set $previous (local.get $char))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $chars)))
+    (if (call $stringsEqual (local.get $buffer) (local.get $write) (i32.add (local.get $data) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+      (then (return)))
+    (drop (call $editReplaceData (local.get $index) (i32.sub (local.get $offset) (local.get $before)) (local.get $count)
+      (local.get $buffer) (local.get $write))))
+  ;; A one-byte white space character of a rebalanced run: space, tab, and
+  ;; line feed where line feeds collapse.
+  (func $editRebalanceSpace (param $byte i32) (param $mode i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 0x20)) (i32.eq (local.get $byte) (i32.const 9)))
+      (i32.and (i32.eq (local.get $byte) (i32.const 10)) (i32.eqz (local.get $mode)))))
+  ;; Rebalances the Text nodes at position ($container, $offset): the node
+  ;; itself, else the Text leaves before and after it in its block.
+  (func $editRebalanceAt (param $host i32) (param $container i32) (param $offset i32)
+    (local $leaf i32) (local $block i32)
+    (if (call $editIsText (local.get $container))
+      (then (call $editRebalance (local.get $container) (local.get $offset)) (return)))
+    (local.set $block (call $editBlockOf (local.get $container) (local.get $host)))
+    (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $container) (local.get $offset)))
+    (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsText (local.get $leaf)))
+      (then (call $editRebalance (local.get $leaf) (call $editLength (local.get $leaf)))))
+    (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)))
+    (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsText (local.get $leaf)))
+      (then (call $editRebalance (local.get $leaf) (i32.const 0)))))
+
+  ;; The caret position Chrome gives ($container, $offset): in a Text node
+  ;; when a Text leaf of the same block touches it, the one before first.
+  (func $editCanonical (param $host i32) (param $container i32) (param $offset i32) (result i32 i32)
+    (local $leaf i32) (local $block i32)
+    (if (call $rangeCharacterData (local.get $container)) (then (return (local.get $container) (local.get $offset))))
+    (local.set $block (call $editBlockOf (local.get $container) (local.get $host)))
+    (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $container) (local.get $offset)))
+    (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsText (local.get $leaf)))
+      (then (return (local.get $leaf) (call $editLength (local.get $leaf)))))
+    (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)))
+    (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsText (local.get $leaf)))
+      (then (return (local.get $leaf) (i32.const 0))))
+    (local.get $container) (local.get $offset))
+  ;; The first caret position in element $element: before its first leaf,
+  ;; inside it when it is a Text node.
+  (func $editStartOf (param $host i32) (param $element i32) (result i32 i32)
+    (local $leaf i32)
+    (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $element) (i32.const 0)))
+    (if (i32.and (i32.ne (local.get $leaf) (i32.const 0)) (call $liveInclusiveAncestor (local.get $element) (local.get $leaf)))
+      (then
+        (if (call $editIsText (local.get $leaf)) (then (return (local.get $leaf) (i32.const 0))))
+        (return (call $editParent (local.get $leaf)) (call $selectionChildIndex (local.get $leaf)))))
+    (local.get $element) (i32.const 0))
+  ;; Gives element $element, which holds no content, one br that holds its
+  ;; empty line open, inside its innermost inline first descendants (Chrome
+  ;; keeps the inline elements of the split position around the new
+  ;; line's caret). A br it held goes.
+  (func $editPlaceholderIn (param $element i32)
+    (local $node i32) (local $child i32) (local $next i32)
+    (local.set $node (call $editFirstChild (local.get $element)))
+    (block $done (loop $breaks
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (call $editIsBr (local.get $node))
+        (then
+          (local.set $next (call $selectionNextSkipping (local.get $node) (local.get $element)))
+          (drop (call $editRemove (local.get $node)))
+          (local.set $node (local.get $next)))
+        (else (local.set $node (call $selectionNextNode (local.get $node) (local.get $element)))))
+      (br $breaks)))
+    (local.set $node (local.get $element))
+    (block $done (loop $down
+      (local.set $child (call $editFirstChild (local.get $node)))
+      (block $texts (loop $empty
+        (br_if $texts (i32.eqz (local.get $child)))
+        (br_if $texts (i32.eqz (call $editIsText (local.get $child))))
+        (br_if $texts (call $editTextVisible (local.get $child)))
+        (local.set $next (call $editNextSibling (local.get $child)))
+        (drop (call $editRemove (local.get $child)))
+        (local.set $child (local.get $next))
+        (br $empty)))
+      (br_if $done (i32.eqz (local.get $child)))
+      (br_if $done (i32.eqz (call $editIsElement (local.get $child))))
+      (br_if $done (i32.or (call $editIsBlock (local.get $child)) (call $selectionCaretAtom (local.get $child))))
+      (local.set $node (local.get $child))
+      (br $down)))
+    (drop (call $editInsertBefore (local.get $node) (call $editCreateBreak (local.get $element)) (call $editFirstChild (local.get $node)))))
+  ;; Removes the children [$from, $to) of $parent.
+  (func $editRemoveChildren (param $parent i32) (param $from i32) (param $to i32)
+    (local $child i32) (local $next i32)
+    (local.set $child (call $rangeChildAt (local.get $parent) (local.get $from)))
+    (block $done (loop $children
+      (br_if $done (i32.or (i32.eqz (local.get $child)) (i32.ge_u (local.get $from) (local.get $to))))
+      (local.set $next (call $editNextSibling (local.get $child)))
+      (drop (call $editRemove (local.get $child)))
+      (local.set $child (local.get $next))
+      (local.set $from (i32.add (local.get $from) (i32.const 1)))
+      (br $children))))
+  ;; A line that ends with a br after content loses its last line, as the br
+  ;; at the end of a block does not render one: a second br keeps it. $leaf
+  ;; is the last leaf of the line in $block.
+  (func $editKeepLastLine (param $host i32) (param $block i32) (param $leaf i32)
+    (if (i32.eqz (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host))) (then (return)))
+    (if (i32.eqz (call $editIsBr (local.get $leaf))) (then (return)))
+    (drop (call $editInsertBefore (call $editParent (local.get $leaf)) (call $editCreateBreak (local.get $host))
+      (call $editNextSibling (local.get $leaf)))))
+
+  ;; Deletes the contents of the range ($sc, $so) to ($ec, $eo) inside
+  ;; $host, then merges the block of its end into the block of its start as
+  ;; Chrome does ($editMerge). Nodes in content that is not editable stay.
+  ;; Returns the start position.
+  (func $editDeleteRange (param $host i32) (param $sc i32) (param $so i32) (param $ec i32) (param $eo i32) (result i32 i32)
+    (local $startBlock i32) (local $endBlock i32) (local $node i32) (local $next i32)
+    (call $editLogDeletion (local.get $sc) (local.get $so) (local.get $ec) (local.get $eo))
+    (if (i32.and (i32.eq (local.get $sc) (local.get $ec)) (call $rangeCharacterData (local.get $sc)))
+      (then
+        (drop (call $editReplaceData (local.get $sc) (local.get $so) (i32.sub (local.get $eo) (local.get $so)) (i32.const 0) (i32.const 0)))
+        (return (local.get $sc) (local.get $so))))
+    (local.set $startBlock (call $editBlockOf (local.get $sc) (local.get $host)))
+    (local.set $endBlock (call $editBlockOf (local.get $ec) (local.get $host)))
+    (if (call $rangeCharacterData (local.get $sc))
+      (then (local.set $node (call $selectionNextSkipping (local.get $sc) (local.get $host))))
+      (else
+        (local.set $node (call $rangeChildAt (local.get $sc) (local.get $so)))
+        (if (i32.eqz (local.get $node)) (then (local.set $node (call $selectionNextSkipping (local.get $sc) (local.get $host)))))))
+    ;; The nodes that the range contains leave; a node that holds the end
+    ;; is partly contained, and the walk enters it.
+    (block $done (loop $nodes
+      (br_if $done (i32.or (i32.eqz (local.get $node)) (i32.eq (local.get $node) (local.get $ec))))
+      (if (call $liveInclusiveAncestor (local.get $node) (local.get $ec))
+        (then (local.set $node (call $editFirstChild (local.get $node))) (br $nodes)))
+      (br_if $done (i32.gt_s (call $selectionCompare (call $editParent (local.get $node))
+        (f64.convert_i32_u (i32.add (call $selectionChildIndex (local.get $node)) (i32.const 1)))
+        (local.get $ec) (f64.convert_i32_u (local.get $eo))) (i32.const 0)))
+      (local.set $next (call $selectionNextSkipping (local.get $node) (local.get $host)))
+      (if (call $editInside (call $editParent (local.get $node)))
+        (then
+          (if (i32.eq (call $editParent (local.get $node)) (local.get $ec))
+            (then (local.set $eo (i32.sub (local.get $eo) (i32.const 1)))))
+          (drop (call $editRemove (local.get $node)))))
+      (local.set $node (local.get $next))
+      (br $nodes)))
+    (if (i32.and (i32.ne (local.get $ec) (local.get $sc)) (call $rangeCharacterData (local.get $ec)))
+      (then
+        (drop (call $editReplaceData (local.get $ec) (i32.const 0) (local.get $eo) (i32.const 0) (i32.const 0)))
+        (local.set $eo (i32.const 0))))
+    (if (call $rangeCharacterData (local.get $sc))
+      (then (drop (call $editReplaceData (local.get $sc) (local.get $so) (i32.sub (call $editLength (local.get $sc)) (local.get $so))
+        (i32.const 0) (i32.const 0)))))
+    (if (i32.and (i32.ne (local.get $startBlock) (local.get $endBlock)) (i32.ne (call $editParent (local.get $endBlock)) (i32.const 0)))
+      (then (call $editMerge (local.get $host) (local.get $startBlock) (local.get $endBlock)
+        (local.get $sc) (local.get $so) (local.get $ec) (local.get $eo))))
+    (local.get $sc) (local.get $so))
+  ;; Merges block $endBlock into block $startBlock at position ($container,
+  ;; $offset), as Chrome's deletion does: the first paragraph of the end
+  ;; block (from the end position ($ec, $eo) when the end block holds the
+  ;; start block) moves to the position, up to a block child or a br, which
+  ;; leaves; the end block and its ancestors leave when they empty. The
+  ;; position leaves the inline elements that it ends first.
+  (func $editMerge (param $host i32) (param $startBlock i32) (param $endBlock i32) (param $container i32) (param $offset i32)
+    (param $ec i32) (param $eo i32)
+    (local $parent i32) (local $reference i32) (local $node i32) (local $next i32) (local $inside i32)
+    (local.set $inside (call $liveInclusiveAncestor (local.get $endBlock) (local.get $startBlock)))
+    (if (local.get $inside)
+      (then
+        (if (i32.eq (local.get $ec) (local.get $endBlock))
+          (then (local.set $node (call $rangeChildAt (local.get $endBlock) (local.get $eo))))
+          (else
+            (local.set $node (local.get $ec))
+            (block $found (loop $up
+              (br_if $found (i32.eqz (local.get $node)))
+              (br_if $found (i32.eq (call $editParent (local.get $node)) (local.get $endBlock)))
+              (local.set $node (call $editParent (local.get $node)))
+              (br $up))))))
+      (else (local.set $node (call $editFirstChild (local.get $endBlock)))))
+    (if (call $rangeCharacterData (local.get $container))
+      (then
+        (local.set $parent (call $editParent (local.get $container)))
+        (local.set $reference (select (local.get $container) (call $editNextSibling (local.get $container)) (i32.eqz (local.get $offset)))))
+      (else
+        (local.set $parent (local.get $container))
+        (local.set $reference (call $rangeChildAt (local.get $container) (local.get $offset)))))
+    (block $lifted (loop $lift
+      (br_if $lifted (i32.ne (local.get $reference) (i32.const 0)))
+      (br_if $lifted (i32.or (i32.eq (local.get $parent) (local.get $startBlock)) (i32.eq (local.get $parent) (local.get $host))))
+      (local.set $reference (call $editNextSibling (local.get $parent)))
+      (local.set $parent (call $editParent (local.get $parent)))
+      (br $lift)))
+    (block $moved (loop $run
+      (br_if $moved (i32.eqz (local.get $node)))
+      (br_if $moved (call $editIsBlock (local.get $node)))
+      (local.set $next (call $editNextSibling (local.get $node)))
+      (if (call $editIsBr (local.get $node)) (then (drop (call $editRemove (local.get $node))) (br $moved)))
+      (drop (call $editInsertBefore (local.get $parent) (local.get $node) (local.get $reference)))
+      (local.set $node (local.get $next))
+      (br $run)))
+    (if (local.get $inside) (then (return)))
+    (local.set $node (local.get $endBlock))
+    (block $done (loop $empties
+      (br_if $done (i32.or (i32.eq (local.get $node) (local.get $host)) (i32.eqz (local.get $node))))
+      (br_if $done (i32.eqz (call $editEmpty (local.get $node))))
+      (br_if $done (i32.eqz (call $editInside (call $editParent (local.get $node)))))
+      (local.set $next (call $editParent (local.get $node)))
+      (drop (call $editRemove (local.get $node)))
+      (local.set $node (local.get $next))
+      (br $empties))))
+  ;; After a deletion that left the caret at ($container, $offset): an
+  ;; emptied Text node and the inline elements it emptied leave; a caret
+  ;; deletion ($collapsed) that empties the host leaves one br in it, as
+  ;; Chrome does when only inline elements and div elements without
+  ;; attributes are between the caret and the host; a line that emptied
+  ;; keeps a br; the white space at the caret rebalances. Returns the
+  ;; caret.
+  (func $editAfterDelete (param $host i32) (param $container i32) (param $offset i32) (param $collapsed i32) (result i32 i32)
+    (local $parent i32) (local $block i32) (local $before i32) (local $after i32) (local $node i32) (local $plain i32)
+    (if (i32.and (call $editIsText (local.get $container)) (i32.eqz (call $editLength (local.get $container))))
+      (then
+        (local.set $parent (call $editParent (local.get $container)))
+        (local.set $offset (call $selectionChildIndex (local.get $container)))
+        (drop (call $editRemove (local.get $container)))
+        (local.set $container (local.get $parent))))
+    (block $done (loop $inline
+      (br_if $done (i32.eq (local.get $container) (local.get $host)))
+      (br_if $done (i32.eqz (call $editIsElement (local.get $container))))
+      (br_if $done (i32.or (call $editIsBlock (local.get $container)) (i32.ne (call $editFirstChild (local.get $container)) (i32.const 0))))
+      (br_if $done (i32.eqz (call $editInside (call $editParent (local.get $container)))))
+      (local.set $parent (call $editParent (local.get $container)))
+      (local.set $offset (call $selectionChildIndex (local.get $container)))
+      (drop (call $editRemove (local.get $container)))
+      (local.set $container (local.get $parent))
+      (br $inline)))
+    (if (i32.and (local.get $collapsed) (i32.eqz (call $editHasContent (local.get $host))))
+      (then
+        (local.set $plain (i32.const 1))
+        (local.set $node (call $editElementOf (local.get $container)))
+        (block $done (loop $up
+          (br_if $done (i32.or (i32.eq (local.get $node) (local.get $host)) (i32.eqz (local.get $node))))
+          (if (call $editIsBlock (local.get $node))
+            (then (if (i32.or (i32.eqz (call $inputControlTag (local.get $node) (i32.const 0x036be308) (i32.const 3)))
+                  (i32.ne (i32.load offset=92 (call $slotNode (local.get $node))) (i32.const 0)))
+              (then (local.set $plain (i32.const 0))))))
+          (local.set $node (call $editParent (local.get $node)))
+          (br $up)))
+        (if (local.get $plain)
+          (then
+            (block $cleared (loop $children
+              (local.set $node (call $editFirstChild (local.get $host)))
+              (br_if $cleared (i32.eqz (local.get $node)))
+              (drop (call $editRemove (local.get $node)))
+              (br $children)))
+            (drop (call $editInsertBefore (local.get $host) (call $editCreateBreak (local.get $host)) (i32.const 0)))
+            (return (local.get $host) (i32.const 0))))))
+    (local.set $block (call $editBlockOf (local.get $container) (local.get $host)))
+    (local.set $before (local.get $container))
+    (if (i32.eqz (i32.and (call $editIsText (local.get $container)) (i32.gt_u (local.get $offset) (i32.const 0))))
+      (then (local.set $before (call $editLeafBefore (local.get $host) (local.get $container) (local.get $offset)))))
+    (if (i32.eqz (call $editLeafIn (local.get $before) (local.get $block) (local.get $host))) (then (local.set $before (i32.const 0))))
+    (local.set $after (local.get $container))
+    (if (i32.eqz (i32.and (call $editIsText (local.get $container)) (i32.lt_u (local.get $offset) (call $editLength (local.get $container)))))
+      (then (local.set $after (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)))))
+    (if (i32.eqz (call $editLeafIn (local.get $after) (local.get $block) (local.get $host))) (then (local.set $after (i32.const 0))))
+    (if (i32.and (i32.eqz (local.get $after)) (i32.or (i32.eqz (local.get $before)) (call $editIsBr (local.get $before))))
+      (then
+        (if (call $rangeCharacterData (local.get $container))
+          (then (drop (call $editInsertBefore (call $editParent (local.get $container)) (call $editCreateBreak (local.get $host))
+            (call $editNextSibling (local.get $container)))))
+          (else (drop (call $editInsertBefore (local.get $container) (call $editCreateBreak (local.get $host))
+            (call $rangeChildAt (local.get $container) (local.get $offset))))))
+        (return (local.get $container) (local.get $offset))))
+    (call $editRebalanceAt (local.get $host) (local.get $container) (local.get $offset))
+    (call $editCanonical (local.get $host) (local.get $container) (local.get $offset)))
+  ;; The start of the unit that Backspace deletes before code unit $offset
+  ;; of Text node $index, as in a text control: a word with $word, else a
+  ;; grapheme cluster narrowed as Blink's BackspaceStateMachine narrows it.
+  (func $editPreviousUnit (param $index i32) (param $offset i32) (param $word i32) (result i32)
+    (local $node i32) (local $start i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (if (local.get $word)
+      (then
+        (local.set $start (call $inputWordPrevious (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (local.get $offset)))
+        (if (i32.lt_s (local.get $start) (local.get $offset)) (then (return (local.get $start))))))
+    (local.set $start (call $inputGraphemePrevious (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (local.get $offset)))
+    (if (i32.gt_s (i32.sub (local.get $offset) (local.get $start)) (i32.const 1))
+      (then (local.set $start (call $inputBackspacePrevious (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (local.get $offset)))))
+    (local.get $start))
+  ;; The end of the unit that Delete deletes after code unit $offset of Text
+  ;; node $index: a word with $word, else a grapheme cluster.
+  (func $editNextUnit (param $index i32) (param $offset i32) (param $word i32) (result i32)
+    (local $node i32) (local $end i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (if (local.get $word)
+      (then
+        (local.set $end (call $inputWordNext (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (local.get $offset) (i32.const 0)))
+        (if (i32.gt_s (local.get $end) (local.get $offset)) (then (return (local.get $end))))))
+    (call $inputGraphemeNext (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (local.get $offset)))
+  ;; Backspace at caret ($container, $offset): the unit before the caret
+  ;; in its Text node, else the leaf before it in its block, else the
+  ;; blocks merge. At the start of the host an empty list item leaves its
+  ;; list.
+  (func $editDeleteBackward (param $host i32) (param $container i32) (param $offset i32) (param $word i32) (result i32 i32)
+    (local $leaf i32) (local $block i32) (local $leafBlock i32) (local $c i32) (local $o i32) (local $index i32)
+    (if (i32.and (call $editIsText (local.get $container)) (i32.gt_u (local.get $offset) (i32.const 0)))
+      (then
+        (call $editDeleteRange (local.get $host) (local.get $container)
+          (call $editPreviousUnit (local.get $container) (local.get $offset) (local.get $word)) (local.get $container) (local.get $offset))
+        (local.set $o) (local.set $c)
+        (return (call $editAfterDelete (local.get $host) (local.get $c) (local.get $o) (i32.const 1)))))
+    (local.set $block (call $editBlockOf (local.get $container) (local.get $host)))
+    (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $container) (local.get $offset)))
+    ;; A caret after the last br of its block stands where it stands before
+    ;; that br, as Chrome's visible positions are: Backspace deletes the
+    ;; line break before it.
+    (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsBr (local.get $leaf)))
+      (then (if (i32.eqz (i32.or (i32.and (call $editIsText (local.get $container)) (i32.ne (call $editLength (local.get $container)) (i32.const 0)))
+            (call $editLeafIn (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)) (local.get $block) (local.get $host))))
+        (then
+          (local.set $container (call $editParent (local.get $leaf)))
+          (local.set $offset (call $selectionChildIndex (local.get $leaf)))
+          (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $container) (local.get $offset)))
+          (if (i32.and (call $editIsText (local.get $leaf)) (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)))
+            (then
+              (local.set $container (local.get $leaf))
+              (local.set $offset (call $editLength (local.get $leaf)))
+              (return (call $editDeleteBackward (local.get $host) (local.get $container) (local.get $offset) (local.get $word)))))))))
+    (if (i32.eqz (local.get $leaf))
+      (then
+        (if (i32.and (call $inputControlTag (local.get $block) (i32.const 0x036be318) (i32.const 2)) (i32.eqz (call $editHasContent (local.get $block))))
+          (then (return (call $editOutdentItem (local.get $host) (local.get $block)))))
+        (return (local.get $container) (local.get $offset))))
+    (local.set $leafBlock (call $editBlockOf (local.get $leaf) (local.get $host)))
+    (local.set $index (call $selectionChildIndex (local.get $leaf)))
+    (if (i32.eq (local.get $leafBlock) (local.get $block))
+      (then
+        (if (result i32 i32) (call $editIsText (local.get $leaf))
+          (then (call $editDeleteRange (local.get $host) (local.get $leaf)
+            (call $editPreviousUnit (local.get $leaf) (call $editLength (local.get $leaf)) (local.get $word)) (local.get $container) (local.get $offset)))
+          (else (call $editDeleteRange (local.get $host) (call $editParent (local.get $leaf)) (local.get $index) (local.get $container) (local.get $offset))))
+        (local.set $o) (local.set $c)
+        (return (call $editAfterDelete (local.get $host) (local.get $c) (local.get $o) (i32.const 1)))))
+    ;; A block boundary: the blocks merge. A br that ends its block goes.
+    (if (result i32 i32) (call $editIsText (local.get $leaf))
+      (then (call $editDeleteRange (local.get $host) (local.get $leaf) (call $editLength (local.get $leaf)) (local.get $container) (local.get $offset)))
+      (else
+        (call $editDeleteRange (local.get $host) (call $editParent (local.get $leaf))
+          (i32.add (local.get $index)
+            (i32.eqz (i32.and (call $editIsBr (local.get $leaf))
+              (i32.eqz (call $editLeafIn (call $editLeafAfter (local.get $host) (call $editParent (local.get $leaf)) (i32.add (local.get $index) (i32.const 1)))
+                (local.get $leafBlock) (local.get $host))))))
+          (local.get $container) (local.get $offset))))
+    (local.set $o) (local.set $c)
+    (call $editAfterDelete (local.get $host) (local.get $c) (local.get $o) (i32.const 1)))
+  ;; Delete at caret ($container, $offset): the unit after the caret in its
+  ;; Text node, else the leaf after it in its block, else the next block
+  ;; merges into this one.
+  (func $editDeleteForward (param $host i32) (param $container i32) (param $offset i32) (param $word i32) (result i32 i32)
+    (local $leaf i32) (local $index i32) (local $c i32) (local $o i32)
+    (if (i32.and (call $editIsText (local.get $container)) (i32.lt_u (local.get $offset) (call $editLength (local.get $container))))
+      (then
+        (call $editDeleteRange (local.get $host) (local.get $container) (local.get $offset)
+          (local.get $container) (call $editNextUnit (local.get $container) (local.get $offset) (local.get $word)))
+        (local.set $o) (local.set $c)
+        (return (call $editAfterDelete (local.get $host) (local.get $c) (local.get $o) (i32.const 1)))))
+    (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)))
+    (if (i32.eqz (local.get $leaf)) (then (return (local.get $container) (local.get $offset))))
+    (local.set $index (call $selectionChildIndex (local.get $leaf)))
+    (if (result i32 i32) (call $editLeafIn (local.get $leaf) (call $editBlockOf (local.get $container) (local.get $host)) (local.get $host))
+      (then
+        (if (result i32 i32) (call $editIsText (local.get $leaf))
+          (then (call $editDeleteRange (local.get $host) (local.get $container) (local.get $offset)
+            (local.get $leaf) (call $editNextUnit (local.get $leaf) (i32.const 0) (local.get $word))))
+          (else (call $editDeleteRange (local.get $host) (local.get $container) (local.get $offset)
+            (call $editParent (local.get $leaf)) (i32.add (local.get $index) (i32.const 1))))))
+      (else
+        (if (result i32 i32) (call $editIsText (local.get $leaf))
+          (then (call $editDeleteRange (local.get $host) (local.get $container) (local.get $offset) (local.get $leaf) (i32.const 0)))
+          (else (call $editDeleteRange (local.get $host) (local.get $container) (local.get $offset)
+            (call $editParent (local.get $leaf)) (local.get $index))))))
+    (local.set $o) (local.set $c)
+    (call $editAfterDelete (local.get $host) (local.get $c) (local.get $o) (i32.const 1)))
+
+  ;; Whether the $length bytes at $pointer are white space only.
+  (func $editAllSpaces (param $pointer i32) (param $length i32) (result i32)
+    (local $at i32) (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $at))))
+      (if (i32.eqz (i32.or (call $renderedSpace (local.get $byte)) (i32.or (i32.eq (local.get $byte) (i32.const 0xc2)) (i32.eq (local.get $byte) (i32.const 0xa0)))))
+        (then (return (i32.const 0))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 1))
+  ;; Inserts the text of one line at ($container, $offset), into the Text
+  ;; leaf that the position touches in its block (the one before it first,
+  ;; as Chrome continues the style of the text before the caret), else
+  ;; into a new Text node. A br after it that only held the line open
+  ;; goes, and the white space at both ends rebalances. Returns the caret
+  ;; after the text.
+  (func $editInsertLine (param $host i32) (param $container i32) (param $offset i32) (param $pointer i32) (param $length i32) (result i32 i32)
+    (local $text i32) (local $at i32) (local $block i32) (local $leaf i32) (local $after i32) (local $index i32)
+    (local.set $block (call $editBlockOf (local.get $container) (local.get $host)))
+    (if (call $editIsText (local.get $container))
+      (then
+        (local.set $text (local.get $container)) (local.set $at (local.get $offset))
+        (if (i32.eqz (local.get $offset))
+          (then
+            (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $container) (i32.const 0)))
+            (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsText (local.get $leaf)))
+              (then (local.set $text (local.get $leaf)) (local.set $at (call $editLength (local.get $leaf))))))))
+      (else
+        (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $container) (local.get $offset)))
+        (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsText (local.get $leaf)))
+          (then (local.set $text (local.get $leaf)) (local.set $at (call $editLength (local.get $leaf))))
+          (else
+            (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)))
+            (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsText (local.get $leaf)))
+              (then (local.set $text (local.get $leaf)) (local.set $at (i32.const 0))))))))
+    (if (local.get $text)
+      (then (drop (call $editReplaceData (local.get $text) (local.get $at) (i32.const 0) (local.get $pointer) (local.get $length))))
+      (else
+        (local.set $text (call $editCreateText (local.get $host) (local.get $pointer) (local.get $length)))
+        (drop (call $editInsertBefore (local.get $container) (local.get $text) (call $rangeChildAt (local.get $container) (local.get $offset))))
+        (local.set $at (i32.const 0))))
+    (local.set $after (i32.add (local.get $at) (call $inputUtf16Length (local.get $pointer) (local.get $length))))
+    (if (i32.eq (local.get $after) (call $editLength (local.get $text)))
+      (then
+        (local.set $block (call $editBlockOf (local.get $text) (local.get $host)))
+        (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $text) (local.get $after)))
+        (if (i32.and (call $editLeafIn (local.get $leaf) (local.get $block) (local.get $host)) (call $editIsBr (local.get $leaf)))
+          (then
+            (local.set $index (call $selectionChildIndex (local.get $leaf)))
+            (if (i32.eqz (call $editLeafIn (call $editLeafAfter (local.get $host) (call $editParent (local.get $leaf)) (i32.add (local.get $index) (i32.const 1)))
+                (local.get $block) (local.get $host)))
+              (then (drop (call $editRemove (local.get $leaf)))))))))
+    (call $editRebalance (local.get $text) (local.get $after))
+    (if (i32.eqz (call $editAllSpaces (local.get $pointer) (local.get $length)))
+      (then (call $editRebalance (local.get $text) (local.get $at))))
+    (if (global.get $editPasting) (then (call $editRebalanceWithin (local.get $text) (local.get $at) (local.get $after))))
+    (local.get $text) (local.get $after))
+  ;; Whether the edit is a paste or a drop: Chrome's ReplaceSelectionCommand
+  ;; rebalances every white space run of the text it inserts.
+  (global $editPasting (mut i32) (i32.const 0))
+  ;; Rebalances each white space run that starts in code units [$from,
+  ;; $to) of Text node $index ($editRebalance).
+  (func $editRebalanceWithin (param $index i32) (param $from i32) (param $to i32)
+    (local $node i32) (local $at i32) (local $byte i32) (local $space i32) (local $previous i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (block $done (loop $units
+      (br_if $done (i32.ge_u (local.get $from) (local.get $to)))
+      (local.set $at (call $inputUtf16ByteOffset (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (local.get $from)))
+      (br_if $done (i32.lt_s (local.get $at) (i32.const 0)))
+      (local.set $byte (i32.load8_u (i32.add (i32.load offset=76 (local.get $node)) (local.get $at))))
+      (local.set $space (i32.or (call $editRebalanceSpace (local.get $byte) (i32.const 0))
+        (i32.and (i32.eq (local.get $byte) (i32.const 0xc2))
+          (i32.eq (i32.load8_u offset=1 (i32.add (i32.load offset=76 (local.get $node)) (local.get $at))) (i32.const 0xa0)))))
+      (if (i32.and (local.get $space) (i32.eqz (local.get $previous)))
+        (then (call $editRebalance (local.get $index) (local.get $from))))
+      (local.set $previous (local.get $space))
+      (local.set $from (i32.add (local.get $from) (i32.const 1)))
+      (br $units))))
+  ;; insertText: each line of the text inserts at the caret
+  ;; ($editInsertLine), and each line break between lines (LF, CR LF or CR)
+  ;; inserts a paragraph, as Chrome's InsertText does.
+  (func $editInsertText (param $host i32) (param $container i32) (param $offset i32) (param $pointer i32) (param $length i32) (result i32 i32)
+    (local $at i32) (local $byte i32) (local $skip i32)
+    (block $last (loop $lines
+      (local.set $at (i32.const 0))
+      (block $found (loop $scan
+        (br_if $found (i32.ge_u (local.get $at) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $at))))
+        (br_if $found (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $scan)))
+      (br_if $last (i32.ge_u (local.get $at) (local.get $length)))
+      (if (local.get $at)
+        (then
+          (call $editInsertLine (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $at))
+          (local.set $offset) (local.set $container)))
+      (call $editInsertParagraph (local.get $host) (local.get $container) (local.get $offset))
+      (local.set $offset) (local.set $container)
+      (local.set $skip (select (i32.const 2) (i32.const 1)
+        (i32.and (i32.eq (local.get $byte) (i32.const 13))
+          (if (result i32) (i32.lt_u (i32.add (local.get $at) (i32.const 1)) (local.get $length))
+            (then (i32.eq (i32.load8_u (i32.add (i32.add (local.get $pointer) (local.get $at)) (i32.const 1))) (i32.const 10)))
+            (else (i32.const 0))))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.add (local.get $at) (local.get $skip))))
+      (local.set $length (i32.sub (local.get $length) (i32.add (local.get $at) (local.get $skip))))
+      (br $lines)))
+    (if (i32.eqz (local.get $length)) (then (return (local.get $container) (local.get $offset))))
+    (call $editInsertLine (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $length)))
+  ;; The byte length of the first line of the $length bytes at $pointer:
+  ;; up to its first LF or CR.
+  (func $editLineLength (param $pointer i32) (param $length i32) (result i32)
+    (local $at i32) (local $byte i32)
+    (block $found (loop $scan
+      (br_if $found (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $at))))
+      (br_if $found (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $scan)))
+    (local.get $at))
+  ;; A paragraph element with the line of $length bytes at $pointer (a br
+  ;; when it is empty) at ($container, $offset) in $host, whose inline
+  ;; content splits there. Returns the position after it, or with $inside
+  ;; the end of its text.
+  (func $editInsertLineParagraph (param $host i32) (param $container i32) (param $offset i32)
+    (param $pointer i32) (param $length i32) (param $inside i32) (result i32 i32)
+    (local $k i32) (local $element i32) (local $text i32) (local $units i32)
+    (local.set $k (call $editSplitTo (local.get $container) (local.get $offset) (local.get $host)))
+    (local.set $element (call $editCreateParagraph (local.get $host)))
+    (drop (call $editInsertBefore (local.get $host) (local.get $element) (call $rangeChildAt (local.get $host) (local.get $k))))
+    (if (i32.eqz (local.get $length))
+      (then
+        (drop (call $editInsertBefore (local.get $element) (call $editCreateBreak (local.get $host)) (i32.const 0)))
+        (return (local.get $host) (i32.add (local.get $k) (i32.const 1)))))
+    (local.set $text (call $editCreateText (local.get $host) (local.get $pointer) (local.get $length)))
+    (drop (call $editInsertBefore (local.get $element) (local.get $text) (i32.const 0)))
+    (local.set $units (call $editLength (local.get $text)))
+    (call $editRebalanceWithin (local.get $text) (i32.const 0) (local.get $units))
+    (if (local.get $inside) (then (return (local.get $text) (local.get $units))))
+    (local.get $host) (i32.add (local.get $k) (i32.const 1)))
+  ;; A paste (or a drop) of text, as Chrome's ReplaceSelectionCommand
+  ;; inserts the fragment of paragraphs that it makes of the text. One line,
+  ;; or text where line feeds stay, inserts as it is. In a paragraph block
+  ;; each line break splits the block ($editInsertText). In the host's own
+  ;; content the first line joins the content before the caret (when there
+  ;; is some and the line is not empty), the last line joins the content
+  ;; after it (a br separates the two when nothing else does), and each
+  ;; other line becomes a paragraph element; an empty last line is a br
+  ;; before the content after the caret, else a new paragraph.
+  (func $editPasteText (param $host i32) (param $container i32) (param $offset i32) (param $pointer i32) (param $length i32) (result i32 i32)
+    (local $line i32) (local $skip i32) (local $before i32) (local $after i32) (local $merged i32) (local $index i32)
+    (local $block i32) (local $leaf i32)
+    (local.set $line (call $editLineLength (local.get $pointer) (local.get $length)))
+    (if (i32.or (i32.ge_u (local.get $line) (local.get $length))
+        (i32.or (i32.eq (call $contentEditableState (local.get $host)) (i32.const 3))
+          (i32.ne (call $editWhiteSpace (local.get $container)) (i32.const 0))))
+      (then (return (call $editInsertLine (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $length)))))
+    (local.set $block (call $editBlockOf (local.get $container) (local.get $host)))
+    (if (i32.ne (local.get $block) (local.get $host))
+      (then (return (call $editInsertText (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $length)))))
+    (local.set $before (i32.and (call $editIsText (local.get $container)) (i32.gt_u (local.get $offset) (i32.const 0))))
+    (if (i32.eqz (local.get $before))
+      (then
+        (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $container) (local.get $offset)))
+        (local.set $before (i32.and (call $editLeafIn (local.get $leaf) (local.get $host) (local.get $host)) (i32.eqz (call $editIsBr (local.get $leaf)))))))
+    (local.set $after (i32.and (call $editIsText (local.get $container)) (i32.lt_u (local.get $offset) (call $editLength (local.get $container)))))
+    (if (i32.eqz (local.get $after))
+      (then
+        (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)))
+        (local.set $after (i32.and (call $editLeafIn (local.get $leaf) (local.get $host) (local.get $host)) (i32.eqz (call $editIsBr (local.get $leaf)))))))
+    (block $last (loop $lines
+      (local.set $line (call $editLineLength (local.get $pointer) (local.get $length)))
+      (br_if $last (i32.ge_u (local.get $line) (local.get $length)))
+      (if (i32.and (i32.eqz (local.get $index)) (i32.and (local.get $before) (i32.ne (local.get $line) (i32.const 0))))
+        (then
+          (call $editInsertLine (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $line))
+          (local.set $offset) (local.set $container)
+          (local.set $merged (i32.const 1)))
+        (else
+          (call $editInsertLineParagraph (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $line) (i32.const 0))
+          (local.set $offset) (local.set $container)))
+      (local.set $skip (select (i32.const 2) (i32.const 1)
+        (i32.and (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $line))) (i32.const 13))
+          (if (result i32) (i32.lt_u (i32.add (local.get $line) (i32.const 1)) (local.get $length))
+            (then (i32.eq (i32.load8_u (i32.add (i32.add (local.get $pointer) (local.get $line)) (i32.const 1))) (i32.const 10)))
+            (else (i32.const 0))))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.add (local.get $line) (local.get $skip))))
+      (local.set $length (i32.sub (local.get $length) (i32.add (local.get $line) (local.get $skip))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $lines)))
+    (if (i32.eqz (local.get $length))
+      (then
+        (if (local.get $after)
+          (then (return (call $editInsertLineBreak (local.get $host) (local.get $container) (local.get $offset) (i32.const 1)))))
+        (return (call $editInsertParagraph (local.get $host) (local.get $container) (local.get $offset)))))
+    (if (i32.eqz (local.get $after))
+      (then (return (call $editInsertLineParagraph (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $length) (i32.const 1)))))
+    (if (i32.and (local.get $merged) (i32.eq (local.get $index) (i32.const 1)))
+      (then
+        (call $editInsertLineBreak (local.get $host) (local.get $container) (local.get $offset) (i32.const 1))
+        (local.set $offset) (local.set $container)))
+    (call $editInsertLine (local.get $host) (local.get $container) (local.get $offset) (local.get $pointer) (local.get $length)))
+  ;; insertLineBreak at ($container, $offset): a line feed where the text
+  ;; keeps line feeds (a plaintext-only host, pre and pre-line text) unless
+  ;; $forceBreak, else a br; a br that ends its block gets a second br that
+  ;; holds the new line open, and the caret goes between them.
+  (func $editInsertLineBreak (param $host i32) (param $container i32) (param $offset i32) (param $forceBreak i32) (result i32 i32)
+    (local $parent i32) (local $reference i32) (local $break i32) (local $index i32) (local $next i32)
+    (if (i32.eqz (local.get $forceBreak))
+      (then (if (i32.or (i32.eq (call $contentEditableState (local.get $host)) (i32.const 3))
+            (i32.ne (call $editWhiteSpace (local.get $container)) (i32.const 0)))
+        (then (return (call $editInsertLine (local.get $host) (local.get $container) (local.get $offset) (i32.const 0x036be330) (i32.const 1)))))))
+    (if (call $rangeCharacterData (local.get $container))
+      (then
+        (local.set $parent (call $editParent (local.get $container)))
+        (if (i32.eqz (local.get $offset))
+          (then (local.set $reference (local.get $container)))
+          (else (if (i32.ge_u (local.get $offset) (call $editLength (local.get $container)))
+            (then (local.set $reference (call $editNextSibling (local.get $container))))
+            (else (local.set $reference (call $editSplitText (local.get $container) (local.get $offset))))))))
+      (else
+        (local.set $parent (local.get $container))
+        (local.set $reference (call $rangeChildAt (local.get $container) (local.get $offset)))))
+    (local.set $break (call $editCreateBreak (local.get $host)))
+    (drop (call $editInsertBefore (local.get $parent) (local.get $break) (local.get $reference)))
+    (local.set $index (call $selectionChildIndex (local.get $break)))
+    (if (i32.eqz (call $editLeafIn (call $editLeafAfter (local.get $host) (local.get $parent) (i32.add (local.get $index) (i32.const 1)))
+        (call $editBlockOf (local.get $break) (local.get $host)) (local.get $host)))
+      (then
+        (drop (call $editInsertBefore (local.get $parent) (call $editCreateBreak (local.get $host)) (call $editNextSibling (local.get $break))))
+        (call $editRebalanceAt (local.get $host) (local.get $parent) (local.get $index))
+        (return (local.get $parent) (i32.add (local.get $index) (i32.const 1)))))
+    (call $editRebalanceAt (local.get $host) (local.get $parent) (local.get $index))
+    (call $editRebalanceAt (local.get $host) (local.get $parent) (i32.add (local.get $index) (i32.const 1)))
+    (local.set $next (call $editNextSibling (local.get $break)))
+    (if (i32.and (i32.ne (local.get $next) (i32.const 0)) (call $editIsText (local.get $next)))
+      (then (return (local.get $next) (i32.const 0))))
+    (local.get $parent) (i32.add (local.get $index) (i32.const 1)))
+  ;; An empty list item leaves its list, as Enter in it does in Chrome: a
+  ;; paragraph element takes its place after the list, whose items after it
+  ;; move to a new list after the paragraph. Returns the caret.
+  (func $editOutdentItem (param $host i32) (param $item i32) (result i32 i32)
+    (local $list i32) (local $outer i32) (local $clone i32) (local $element i32)
+    (local.set $list (call $editParent (local.get $item)))
+    (local.set $outer (call $editParent (local.get $list)))
+    (if (i32.or (i32.eq (local.get $list) (local.get $host)) (i32.eqz (call $editInside (local.get $outer))))
+      (then (return (local.get $item) (i32.const 0))))
+    (if (call $editNextSibling (local.get $item))
+      (then
+        (local.set $clone (call $rangeClone (local.get $list) (i32.const 0)))
+        (call $editMoveChildren (local.get $list) (i32.add (call $selectionChildIndex (local.get $item)) (i32.const 1))
+          (call $editLength (local.get $list)) (local.get $clone) (i32.const 0))
+        (drop (call $editInsertBefore (local.get $outer) (local.get $clone) (call $editNextSibling (local.get $list))))))
+    (local.set $element (call $editCreateParagraph (local.get $host)))
+    (drop (call $editInsertBefore (local.get $outer) (local.get $element) (call $editNextSibling (local.get $list))))
+    (call $editPlaceholderIn (local.get $element))
+    (drop (call $editRemove (local.get $item)))
+    (if (call $editEmpty (local.get $list)) (then (drop (call $editRemove (local.get $list)))))
+    (local.get $element) (i32.const 0))
+  ;; insertParagraph at ($container, $offset), as Chrome's
+  ;; InsertParagraphSeparator does. The tree splits at the caret up to its
+  ;; block. A block that holds only this paragraph splits in two: its clone
+  ;; (a paragraph element after a heading that the caret ends) takes the
+  ;; part after the caret. In the host or among block children, a new
+  ;; paragraph element (the default paragraph separator) takes the part
+  ;; after the caret, or holds an empty line before the paragraph when the
+  ;; caret starts it. An emptied part keeps a br. In a plaintext-only host
+  ;; Enter inserts a line feed, and in an inline host or a pre a br. An
+  ;; empty list item leaves its list. Returns the caret: the start of the
+  ;; new part.
+  (func $editInsertParagraph (param $host i32) (param $container i32) (param $offset i32) (result i32 i32)
+    (local $block i32) (local $k i32) (local $end i32) (local $start i32) (local $child i32)
+    (local $first i32) (local $second i32) (local $element i32)
+    (if (i32.eq (call $contentEditableState (local.get $host)) (i32.const 3))
+      (then (return (call $editInsertLineBreak (local.get $host) (local.get $container) (local.get $offset) (i32.const 0)))))
+    (local.set $block (call $editBlockOf (local.get $container) (local.get $host)))
+    (if (i32.or (i32.eqz (call $editIsBlock (local.get $host))) (call $inputControlTag (local.get $block) (i32.const 0x036be320) (i32.const 3)))
+      (then (return (call $editInsertLineBreak (local.get $host) (local.get $container) (local.get $offset) (i32.const 1)))))
+    (if (i32.and (call $inputControlTag (local.get $block) (i32.const 0x036be318) (i32.const 2)) (i32.eqz (call $editHasContent (local.get $block))))
+      (then (return (call $editOutdentItem (local.get $host) (local.get $block)))))
+    (local.set $k (call $editSplitTo (local.get $container) (local.get $offset) (local.get $block)))
+    (local.set $end (local.get $k))
+    (local.set $child (call $rangeChildAt (local.get $block) (local.get $k)))
+    (block $done (loop $after
+      (br_if $done (i32.eqz (local.get $child)))
+      (br_if $done (call $editIsBlock (local.get $child)))
+      (local.set $end (i32.add (local.get $end) (i32.const 1)))
+      (local.set $child (call $editNextSibling (local.get $child)))
+      (br $after)))
+    (local.set $start (local.get $k))
+    (block $done (loop $before
+      (br_if $done (i32.eqz (local.get $start)))
+      (br_if $done (call $editIsBlock (call $rangeChildAt (local.get $block) (i32.sub (local.get $start) (i32.const 1)))))
+      (local.set $start (i32.sub (local.get $start) (i32.const 1)))
+      (br $before)))
+    (local.set $first (call $editContentIn (local.get $block) (local.get $start) (local.get $k)))
+    (local.set $second (call $editContentIn (local.get $block) (local.get $k) (local.get $end)))
+    (if (i32.and (i32.ne (local.get $block) (local.get $host))
+        (i32.and (i32.eqz (local.get $start)) (i32.eq (local.get $end) (call $editLength (local.get $block)))))
+      (then
+        (local.set $element
+          (if (result i32) (i32.and (call $editIsHeading (local.get $block)) (i32.eqz (local.get $second)))
+            (then (call $editCreateParagraph (local.get $host)))
+            (else (call $rangeClone (local.get $block) (i32.const 0)))))
+        (call $editMoveChildren (local.get $block) (local.get $k) (local.get $end) (local.get $element) (i32.const 0))
+        (drop (call $editInsertBefore (call $editParent (local.get $block)) (local.get $element) (call $editNextSibling (local.get $block))))
+        (if (local.get $first)
+          (then (call $editKeepLastLine (local.get $host) (local.get $block)
+            (call $editLeafBefore (local.get $host) (local.get $block) (call $editLength (local.get $block)))))
+          (else (call $editPlaceholderIn (local.get $block))))
+        (if (i32.eqz (local.get $second)) (then (call $editPlaceholderIn (local.get $element))))
+        (return (call $editStartOf (local.get $host) (local.get $element)))))
+    (local.set $element (call $editCreateParagraph (local.get $host)))
+    (if (i32.and (i32.eqz (local.get $first)) (local.get $second))
+      (then
+        (call $editRemoveChildren (local.get $block) (local.get $start) (local.get $k))
+        (drop (call $editInsertBefore (local.get $block) (local.get $element) (call $rangeChildAt (local.get $block) (local.get $start))))
+        (call $editPlaceholderIn (local.get $element))
+        (return (call $editCanonical (local.get $host) (local.get $block) (i32.add (local.get $start) (i32.const 1))))))
+    (call $editMoveChildren (local.get $block) (local.get $k) (local.get $end) (local.get $element) (i32.const 0))
+    (drop (call $editInsertBefore (local.get $block) (local.get $element) (call $rangeChildAt (local.get $block) (local.get $k))))
+    (if (i32.eqz (local.get $second)) (then (call $editPlaceholderIn (local.get $element))))
+    (if (local.get $first)
+      (then (call $editKeepLastLine (local.get $host) (local.get $block) (call $editLeafBefore (local.get $host) (local.get $block) (local.get $k))))
+      (else
+        (call $editRemoveChildren (local.get $block) (local.get $start) (local.get $k))
+        (local.set $child (call $editCreateParagraph (local.get $host)))
+        (drop (call $editInsertBefore (local.get $block) (local.get $child) (local.get $element)))
+        (call $editPlaceholderIn (local.get $child))))
+    (call $editStartOf (local.get $host) (local.get $element)))
+
+  ;; selectAll in editing host $host, as Chrome selects it: from the first
+  ;; caret position of the host to its last one (input action 6, collapse
+  ;; then extend).
+  (func $editSelectAllHost (param $batch i32) (param $host i32)
+    (local $node i32) (local $offset i32) (local $leaf i32)
+    (call $editStartOf (local.get $host) (local.get $host))
+    (local.set $offset) (local.set $node)
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_DOCUMENT_SELECTION) (i32.const 0) (i32.const 0) (i32.const 0)
+      (call $handleForIndex (local.get $node)) (i64.const 0) (f64.convert_i32_u (local.get $offset)) (f64.const 0) (f64.const 0) (f64.const 0))
+    (local.set $leaf (call $editLeafBefore (local.get $host) (local.get $host) (call $editLength (local.get $host))))
+    (local.set $node (local.get $host))
+    (local.set $offset (call $editLength (local.get $host)))
+    (if (local.get $leaf)
+      (then
+        (if (call $editIsText (local.get $leaf))
+          (then (local.set $node (local.get $leaf)) (local.set $offset (call $editLength (local.get $leaf))))
+          (else
+            (local.set $node (call $editParent (local.get $leaf)))
+            (local.set $offset (i32.add (call $selectionChildIndex (local.get $leaf)) (i32.const 1)))))))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_DOCUMENT_SELECTION) (i32.const 0) (i32.const 0) (i32.const 1)
+      (call $handleForIndex (local.get $node)) (i64.const 0) (f64.convert_i32_u (local.get $offset)) (f64.const 0) (f64.const 0) (f64.const 0)))
+  ;; The editing host that holds the boundaries of Selection record $entry,
+  ;; or 0 when they are not both in one editing host.
+  (func $editEntryHost (param $entry i32) (result i32)
+    (local $anchor i64) (local $host i32)
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $anchor (i64.load offset=40 (local.get $entry)))
+    (if (i64.eqz (local.get $anchor)) (then (return (i32.const 0))))
+    (local.set $host (call $editHostOf (i32.wrap_i64 (local.get $anchor))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.ne (call $editHostOf (i32.wrap_i64 (i64.load offset=56 (local.get $entry)))) (local.get $host)) (then (return (i32.const 0))))
+    (local.get $host))
+  ;; The editing host of the document Selection that input state $state
+  ;; binds, or 0.
+  (func $editSelectionHost (param $state i32) (result i32)
+    (local $selection i64)
+    (local.set $selection (i64.load offset=192 (local.get $state)))
+    (if (i64.eqz (local.get $selection)) (then (return (i32.const 0))))
+    (call $editEntryHost (call $continuationFind (local.get $selection) (i32.const 49))))
+
+  ;; A content edit of input type $type in editing host $host, a phase of
+  ;; an input batch (input-keyboard.watpart). Batch fields: the inputType
+  ;; at 224, the phase after the edit at 248, the host at 264 (retained,
+  ;; released with the record), whether the edit changed the DOM at 276,
+  ;; the command of execCommand at 280 (0 for none; $editCommandPrepare).
+  ;; Phase 40 follows beforeinput, which a command of execCommand ($quiet)
+  ;; does not fire, as in Chrome; a canceled beforeinput ends the edit.
+  ;; Phase 41 follows the edit and fires input when it changed the DOM.
+  (func $editBegin (param $batch i32) (param $type i32) (param $host i32) (param $quiet i32) (param $returnPhase i32)
+    (local $handle i64)
+    (local.set $handle (call $handleForIndex (local.get $host)))
+    (call $selectionRetainNode (local.get $handle) (i32.const 1))
+    (call $selectionRetainNode (i64.load offset=264 (local.get $batch)) (i32.const -1))
+    (i64.store offset=264 (local.get $batch) (local.get $handle))
+    (i32.store offset=224 (local.get $batch) (local.get $type))
+    (i32.store offset=228 (local.get $batch) (i32.const 0))
+    (i32.store offset=248 (local.get $batch) (local.get $returnPhase))
+    (i32.store offset=276 (local.get $batch) (i32.const 0))
+    (i32.store offset=280 (local.get $batch) (i32.const 0))
+    (i32.store offset=144 (local.get $batch) (i32.const 0))
+    (i32.store offset=100 (local.get $batch) (i32.const 40))
+    (if (i32.eqz (local.get $quiet))
+      (then (call $inputQueueEvent (local.get $batch) (i32.const 24) (i32.const 7)
+        (i32.or (local.get $type) (global.get $INPUT_AUX_CONTENT)) (local.get $handle)))))
+  (func $editPhase (param $batch i32) (result i32)
+    (local $phase i32) (local $type i32) (local $host i64)
+    (local.set $phase (i32.load offset=100 (local.get $batch)))
+    (local.set $type (i32.load offset=224 (local.get $batch)))
+    (local.set $host (i64.load offset=264 (local.get $batch)))
+    (if (i32.eq (local.get $phase) (i32.const 40))
+      (then
+        (if (i32.load offset=144 (local.get $batch))
+          (then (i32.store offset=100 (local.get $batch) (i32.load offset=248 (local.get $batch))) (return (i32.const 1))))
+        (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_CONTENT_EDIT) (i32.const 0) (i32.const 0) (local.get $type)
+          (local.get $host) (i64.const 0) (f64.convert_i32_u (i32.load offset=280 (local.get $batch))) (f64.const 0) (f64.const 0) (f64.const 0))
+        (i32.store offset=100 (local.get $batch) (i32.const 41))
+        (return (i32.const 1))))
+    (if (i32.load offset=276 (local.get $batch))
+      (then (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5)
+        (i32.or (local.get $type) (global.get $INPUT_AUX_CONTENT)) (local.get $host))))
+    (i32.store offset=100 (local.get $batch) (i32.load offset=248 (local.get $batch)))
+    (i32.const 1))
+
+  ;; Input action 22: the content edit of the batch's inputType (aux) in
+  ;; the editing host (target) at the bound document Selection. A command
+  ;; of execCommand with a code of $CMD_BOLD or more, or insertHTML (action
+  ;; a), runs its action on the Selection's range ($editRunCommand), which
+  ;; keeps the range. Else a selected range is deleted first; then 1 and
+  ;; 10 delete backward, 2 and 11 forward (10 and 11 by a word in a Text
+  ;; node), 3 inserts a line break, 12 a paragraph, and 4, 6, 7 and 8 the
+  ;; record's text, and the Selection collapses at the caret. The edit's
+  ;; callback records go to the host with state notification 14
+  ;; (INPUT_STATE_CONTENT_EDITED). Records the change for phase 41. 0 with
+  ;; the error.
+  (func $editRunContent (param $run i32) (param $batch i32) (param $action i32) (param $record i32) (result i32)
+    (local $entry i32) (local $ordered i32) (local $host i32) (local $type i32)
+    (local $sc i32) (local $so i32) (local $ec i32) (local $eo i32) (local $c i32) (local $o i32)
+    (local $source i32) (local $text i32) (local $length i32) (local $changed i32) (local $handle i64)
+    (local $command i32) (local $anchorOffset f64) (local $focus i64) (local $focusOffset f64) (local $overrides i32) (local $kind i32)
+    (local.set $command (i32.trunc_f64_u (f64.load offset=32 (local.get $action))))
+    (if (i32.or (i32.eq (local.get $command) (global.get $CMD_UNDO)) (i32.eq (local.get $command) (global.get $CMD_REDO)))
+      (then (return (call $editRunHistory (local.get $run) (local.get $batch) (local.get $action) (local.get $record)
+        (i32.eq (local.get $command) (global.get $CMD_REDO))))))
+    (local.set $entry (call $inputRunSelectionEntry (local.get $run)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (i64.load offset=16 (local.get $action)))) (then (return (i32.const 0))))
+    (local.set $host (i32.wrap_i64 (i64.load offset=16 (local.get $action))))
+    (local.set $type (i32.and (i32.load offset=12 (local.get $action)) (global.get $INPUT_AUX_INPUT_TYPE_MASK)))
+    (local.set $ordered (call $selectionOrdered (local.get $entry)))
+    (if (i32.eqz (local.get $ordered)) (then (return (call $inputRunSourceResume (local.get $run) (i32.const 0)))))
+    (local.set $sc (i32.wrap_i64 (i64.load (local.get $ordered))))
+    (local.set $so (i32.trunc_f64_u (f64.load offset=8 (local.get $ordered))))
+    (local.set $ec (i32.wrap_i64 (i64.load offset=16 (local.get $ordered))))
+    (local.set $eo (i32.trunc_f64_u (f64.load offset=24 (local.get $ordered))))
+    ;; A listener can have moved the Selection out of the host.
+    (if (i32.or (i32.ne (call $editHostOf (local.get $sc)) (local.get $host)) (i32.ne (call $editHostOf (local.get $ec)) (local.get $host)))
+      (then (return (call $inputRunSourceResume (local.get $run) (i32.const 0)))))
+    (call $startRecords)
+    (global.set $editChanged (i32.const 0))
+    (local.set $source (i32.add (i32.load offset=56 (local.get $batch)) (i32.mul (local.get $record) (global.get $INPUT_RECORD_SIZE))))
+    (local.set $text (i32.add (i32.load offset=56 (local.get $batch)) (i32.load offset=$INPUT_RECORD_TEXT_OFFSET (local.get $source))))
+    (local.set $length (i32.load offset=$INPUT_RECORD_TEXT_LENGTH (local.get $source)))
+    (local.set $kind (call $editTypingKind (local.get $type)))
+    (call $editStepBegin (local.get $host) (i64.load offset=40 (local.get $entry)) (f64.load offset=48 (local.get $entry))
+      (i64.load offset=56 (local.get $entry)) (f64.load offset=64 (local.get $entry)) (local.get $kind))
+    (if (i32.or (i32.ge_u (local.get $command) (global.get $CMD_BOLD)) (i32.eq (local.get $command) (global.get $CMD_INSERTHTML)))
+      (then
+        (drop (call $editUseSelection (local.get $entry) (i32.const 1)))
+        (call $editRunCommand (local.get $command) (local.get $text) (local.get $length))
+        (global.set $editLive (i32.const 0))
+        (global.set $editRange (i32.const 0))
+        (local.set $handle (i64.load offset=40 (local.get $entry)))
+        (local.set $anchorOffset (f64.load offset=48 (local.get $entry)))
+        (local.set $focus (i64.load offset=56 (local.get $entry)))
+        (local.set $focusOffset (f64.load offset=64 (local.get $entry))))
+      (else
+        ;; Text inserted at a caret takes the state and value overrides of
+        ;; the bold, italic and other inline commands (the API's insertText
+        ;; "record current overrides" and "restore states and values").
+        (local.set $overrides (i32.const 0))
+        (if (i32.and (i32.or (i32.eq (local.get $type) (i32.const 4)) (i32.eq (local.get $type) (i32.const 6)))
+            (i32.and (i32.eq (local.get $sc) (local.get $ec)) (i32.eq (local.get $so) (local.get $eo))))
+          (then
+            (if (call $editUseSelection (local.get $entry) (i32.const 0))
+              (then (local.set $overrides (call $editRecordOverrides))))
+            (global.set $editRange (i32.const 0))))
+        ;; On macOS the undo of a deletion at a caret selects what it
+        ;; deleted ($editLogDeletion; Blink's ShouldUndoOfDeleteSelectText).
+        (if (i32.and (i32.ge_u (local.get $kind) (i32.const 2))
+            (i32.and (i32.eq (local.get $sc) (local.get $ec)) (i32.eq (local.get $so) (local.get $eo))))
+          (then (if (i32.eqz (i32.load offset=176 (call $continuationFind (i64.load offset=40 (local.get $batch)) (i32.const 50))))
+            (then (global.set $editDeletion (local.get $kind))))))
+        (call $editRunText (local.get $host) (local.get $type) (local.get $sc) (local.get $so) (local.get $ec) (local.get $eo)
+          (local.get $text) (local.get $length))
+        (global.set $editDeletion (i32.const 0))
+        (local.set $o) (local.set $c)
+        (local.set $handle (call $handleForIndex (local.get $c)))
+        (local.set $anchorOffset (f64.convert_i32_u (local.get $o)))
+        (local.set $focus (local.get $handle))
+        (local.set $focusOffset (local.get $anchorOffset))
+        (if (i32.and (i32.ne (local.get $overrides) (i32.const 0)) (call $editIsText (local.get $c)))
+          (then (if (i32.and (call $editListCount (local.get $overrides))
+              (i32.ge_u (local.get $o) (call $inputUtf16Length (local.get $text) (local.get $length))))
+            (then
+              (drop (call $selectionReplace (local.get $entry) (local.get $handle)
+                (f64.convert_i32_u (i32.sub (local.get $o) (call $inputUtf16Length (local.get $text) (local.get $length))))
+                (local.get $handle) (local.get $anchorOffset)))
+              (drop (call $editUseSelection (local.get $entry) (i32.const 1)))
+              (call $editRestoreOverrides (local.get $overrides))
+              (local.set $handle (i64.load offset=56 (local.get $entry)))
+              (local.set $anchorOffset (f64.load offset=64 (local.get $entry)))
+              (local.set $focus (local.get $handle))
+              (local.set $focusOffset (local.get $anchorOffset))
+              (global.set $editLive (i32.const 0))
+              (global.set $editRange (i32.const 0))))))))
+    (if (global.get $errorKind) (then (call $editStepEnd (i32.const 0) (i64.const 0) (f64.const 0) (i64.const 0) (f64.const 0)) (return (i32.const 0))))
+    (local.set $changed (global.get $editChanged))
+    (call $editStepEnd (local.get $changed) (local.get $handle) (local.get $anchorOffset) (local.get $focus) (local.get $focusOffset))
+    (i32.store offset=276 (local.get $batch) (local.get $changed))
+    (if (local.get $changed)
+      (then (call $inputRunAppend (local.get $run) (global.get $INPUT_NOTIFY_STATE) (global.get $INPUT_STATE_CONTENT_EDITED) (i32.const 0) (i32.const 0)
+        (i64.load offset=16 (local.get $action)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)
+        (local.get $record) (i32.const 0) (i32.const 0))))
+    (local.set $length (call $inputRunSelection (local.get $run) (local.get $handle) (local.get $anchorOffset)
+      (local.get $focus) (local.get $focusOffset) (local.get $record)))
+    (if (i32.lt_s (local.get $length) (i32.const 0)) (then (return (i32.const 0))))
+    (if (local.get $length) (then (return (i32.const 1))))
+    ;; The edit moved the Selection with the live range steps: it changed.
+    (if (local.get $changed)
+      (then
+        (call $inputRunState (local.get $run) (global.get $INPUT_STATE_DOCUMENT_SELECTION) (i32.const 0) (local.get $handle) (i64.load offset=16 (local.get $entry))
+          (f64.const 0) (f64.const 0) (f64.const 0) (local.get $record))
+        (return (i32.const 1))))
+    (call $inputRunSourceResume (local.get $run) (i32.const 0)))
+  ;; The text edit of inputType $type at the ordered Selection ($sc, $so)
+  ;; to ($ec, $eo) in editing host $host: returns the caret.
+  (func $editRunText (param $host i32) (param $type i32) (param $sc i32) (param $so i32) (param $ec i32) (param $eo i32)
+    (param $text i32) (param $length i32) (result i32 i32)
+    (local $c i32) (local $o i32)
+    (local.set $c (local.get $sc)) (local.set $o (local.get $so))
+    (if (i32.or (i32.ne (local.get $sc) (local.get $ec)) (i32.ne (local.get $so) (local.get $eo)))
+      (then
+        (call $editDeleteRange (local.get $host) (local.get $sc) (local.get $so) (local.get $ec) (local.get $eo))
+        (local.set $o) (local.set $c)
+        (call $editAfterDelete (local.get $host) (local.get $c) (local.get $o) (i32.const 0))
+        (local.set $o) (local.set $c))
+      (else
+        (if (i32.or (i32.eq (local.get $type) (i32.const 1)) (i32.eq (local.get $type) (i32.const 10)))
+          (then
+            (call $editDeleteBackward (local.get $host) (local.get $c) (local.get $o) (i32.eq (local.get $type) (i32.const 10)))
+            (local.set $o) (local.set $c)))
+        (if (i32.or (i32.eq (local.get $type) (i32.const 2)) (i32.eq (local.get $type) (i32.const 11)))
+          (then
+            (call $editDeleteForward (local.get $host) (local.get $c) (local.get $o) (i32.eq (local.get $type) (i32.const 11)))
+            (local.set $o) (local.set $c)))))
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then
+        (call $editInsertLineBreak (local.get $host) (local.get $c) (local.get $o) (i32.const 0))
+        (local.set $o) (local.set $c)))
+    (if (i32.eq (local.get $type) (i32.const 12))
+      (then
+        (call $editInsertParagraph (local.get $host) (local.get $c) (local.get $o))
+        (local.set $o) (local.set $c)))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 4)) (i32.eq (local.get $type) (i32.const 6)))
+      (then
+        (call $editInsertText (local.get $host) (local.get $c) (local.get $o) (local.get $text) (local.get $length))
+        (local.set $o) (local.set $c)))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 7)) (i32.eq (local.get $type) (i32.const 8)))
+      (then
+        (global.set $editPasting (i32.const 1))
+        (call $editPasteText (local.get $host) (local.get $c) (local.get $o) (local.get $text) (local.get $length))
+        (local.set $o) (local.set $c)
+        (global.set $editPasting (i32.const 0))))
+    (local.get $c) (local.get $o))
+
+  ;; The commands of Document.execCommand (the Editing API) by code, their
+  ;; names ASCII case-insensitively (lowercase here): 1 insertText, 2
+  ;; insertHTML, 3 delete, 4 forwardDelete, 5 insertLineBreak, 6
+  ;; insertParagraph, 7 selectAll; the inline formatting commands
+  ;; (editing-inline.watpart) 8 bold, 9 italic, 10 underline, 11
+  ;; strikethrough, 12 subscript, 13 superscript, 14 foreColor, 15
+  ;; backColor, 16 hiliteColor, 17 fontName, 18 fontSize, 19 createLink, 20
+  ;; unlink, 21 removeFormat, 22 styleWithCSS, 23 useCSS; the block
+  ;; formatting commands (editing-block.watpart) 24 formatBlock, 25 indent,
+  ;; 26 outdent, 27 insertOrderedList, 28 insertUnorderedList, 29
+  ;; justifyLeft, 30 justifyCenter, 31 justifyRight, 32 justifyFull, 33
+  ;; insertHorizontalRule, 34 insertImage, 35 defaultParagraphSeparator;
+  ;; the history and clipboard commands (editing-history.watpart) 36 undo,
+  ;; 37 redo, 38 copy, 39 cut. paste is not a command for a script, as
+  ;; Chrome supports it only where a page may read the clipboard.
+  (data (i32.const 0x036be800)
+    "\0ainserttext\0ainserthtml\06delete\0dforwarddelete\0finsertlinebreak\0finsertparagraph\09selectall"
+    "\04bold\06italic\09underline\0dstrikethrough\09subscript\0bsuperscript\09forecolor\09backcolor\0bhilitecolor"
+    "\08fontname\08fontsize\0acreatelink\06unlink\0cremoveformat\0cstylewithcss\06usecss"
+    "\0bformatblock\06indent\07outdent\11insertorderedlist\13insertunorderedlist\0bjustifyleft\0djustifycenter"
+    "\0cjustifyright\0bjustifyfull\14inserthorizontalrule\0binsertimage\19defaultparagraphseparator"
+    "\04undo\04redo\04copy\03cut")
+  (global $EDITING_COMMAND_COUNT i32 (i32.const 39))
+  (global $EDITING_COMMAND_SELECT_ALL i32 (i32.const 7))
+  (func $editCommandCode (param $pointer i32) (param $length i32) (result i32)
+    (local $entry i32) (local $code i32)
+    (local.set $entry (i32.const 0x036be800))
+    (local.set $code (i32.const 1))
+    (block $done (loop $names
+      (br_if $done (i32.gt_u (local.get $code) (global.get $EDITING_COMMAND_COUNT)))
+      (if (call $attributeNameMatches (local.get $pointer) (local.get $length)
+          (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry)) (i32.const 1))
+        (then (return (local.get $code))))
+      (local.set $entry (i32.add (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry))))
+      (local.set $code (i32.add (local.get $code) (i32.const 1)))
+      (br $names)))
+    (i32.const 0))
+  ;; The inputType of a command: insertText, insertHTML (inputType code 35,
+  ;; whose name is empty, as in Chrome), delete, forwardDelete,
+  ;; insertLineBreak and insertParagraph; the format inputTypes of the
+  ;; inline commands (fontSize, unlink, styleWithCSS and useCSS have none)
+  ;; and of the block commands (formatBlock, insertImage and
+  ;; defaultParagraphSeparator have none).
+  (func $editCommandInputType (param $command i32) (result i32)
+    (if (i32.eq (local.get $command) (i32.const 1)) (then (return (i32.const 4))))
+    (if (i32.eq (local.get $command) (i32.const 2)) (then (return (i32.const 35))))
+    (if (i32.eq (local.get $command) (i32.const 3)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $command) (i32.const 4)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $command) (i32.const 5)) (then (return (i32.const 3))))
+    (if (i32.eq (local.get $command) (i32.const 6)) (then (return (i32.const 12))))
+    (if (i32.and (i32.ge_u (local.get $command) (global.get $CMD_BOLD)) (i32.le_u (local.get $command) (global.get $CMD_FORECOLOR)))
+      (then (return (i32.add (local.get $command) (i32.const 7)))))
+    (if (call $editIsBackground (local.get $command)) (then (return (i32.const 22))))
+    (if (i32.eq (local.get $command) (global.get $CMD_FONTNAME)) (then (return (i32.const 23))))
+    (if (i32.eq (local.get $command) (global.get $CMD_CREATELINK)) (then (return (i32.const 25))))
+    (if (i32.eq (local.get $command) (global.get $CMD_REMOVEFORMAT)) (then (return (i32.const 24))))
+    (if (call $editIsJustify (local.get $command)) (then (return (i32.sub (local.get $command) (i32.const 3)))))
+    (if (i32.and (i32.ge_u (local.get $command) (global.get $CMD_INDENT)) (i32.le_u (local.get $command) (global.get $CMD_INSERTUNORDEREDLIST)))
+      (then (return (i32.add (local.get $command) (i32.const 5)))))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTHORIZONTALRULE)) (then (return (i32.const 34))))
+    (i32.const 0))
+  ;; The action of a command of the Editing API on the active range (code
+  ;; $CMD_BOLD or more, and insertHTML in an editing host), with
+  ;; execCommand's value argument.
+  (func $editRunCommand (param $command i32) (param $value i32) (param $length i32)
+    (if (i32.and (i32.ge_u (local.get $command) (global.get $CMD_BOLD)) (i32.le_u (local.get $command) (global.get $CMD_REMOVEFORMAT)))
+      (then (call $editInlineAction (local.get $command) (local.get $value) (local.get $length)) (return)))
+    (call $editBlockAction (local.get $command) (local.get $value) (local.get $length)))
+  (func (export "editing_command_code") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (call $editCommandCode (local.get $pointer) (local.get $length)))
+  ;; Whether command $command is enabled for document $document whose
+  ;; focused element (or document element) is $target: as Chrome answers,
+  ;; selectAll always and a text command in an editable focused text
+  ;; control, else when the document Selection is in an editing host;
+  ;; styleWithCSS, useCSS and defaultParagraphSeparator always; undo and
+  ;; redo when the document has a step to undo or redo; copy and cut when
+  ;; the window has transient activation, and paste never (a script has no
+  ;; clipboard read permission); the other commands when the Selection's
+  ;; range is in editable content ($editRangeEnabled).
+  (func $editCommandEnabled (param $document i64) (param $target i32) (param $command i32) (result i32)
+    (if (i32.eq (local.get $command) (global.get $EDITING_COMMAND_SELECT_ALL)) (then (return (i32.const 1))))
+    (if (i32.or (i32.or (i32.eq (local.get $command) (global.get $CMD_STYLEWITHCSS)) (i32.eq (local.get $command) (global.get $CMD_USECSS)))
+        (i32.eq (local.get $command) (global.get $CMD_DEFAULTPARAGRAPHSEPARATOR)))
+      (then (return (i32.const 1))))
+    (if (i32.eq (local.get $command) (global.get $CMD_FORMATBLOCK))
+      (then (if (i32.eqz (call $editFormatBlockEnabled (call $selectionOfDocument (local.get $document)))) (then (return (i32.const 0))))))
+    (if (i32.or (i32.eq (local.get $command) (global.get $CMD_UNDO)) (i32.eq (local.get $command) (global.get $CMD_REDO)))
+      (then (return (call $editHistoryHas (i32.wrap_i64 (local.get $document)) (i32.eq (local.get $command) (global.get $CMD_REDO))))))
+    (if (i32.or (i32.eq (local.get $command) (global.get $CMD_COPY)) (i32.eq (local.get $command) (global.get $CMD_CUT)))
+      (then (return (call $inputUserActivation))))
+    (if (i32.ge_u (local.get $command) (global.get $CMD_BOLD))
+      (then (return (call $editRangeEnabled (call $selectionOfDocument (local.get $document))))))
+    (if (i32.eqz (call $editCommandInputType (local.get $command))) (then (return (i32.const 0))))
+    (if (call $inputTextControl (local.get $target)) (then (return (call $inputEditable (local.get $target)))))
+    (i32.ne (call $editEntryHost (call $selectionOfDocument (local.get $document))) (i32.const 0)))
+  ;; The API's enabled state of an editing command: the range of Selection
+  ;; $entry has an editable (or editing host) start and end node and an
+  ;; editing host that is an inclusive ancestor of its common ancestor.
+  (func $editRangeEnabled (param $entry i32) (result i32)
+    (local $start i32) (local $end i32) (local $common i32)
+    (if (i32.eqz (call $editUseSelection (local.get $entry) (i32.const 0))) (then (return (i32.const 0))))
+    (local.set $start (call $editStartNode))
+    (local.set $end (call $editEndNode))
+    (global.set $editRange (i32.const 0))
+    (if (i32.eqz (i32.or (call $editIsEditable (local.get $start)) (call $editIsEditingHost (local.get $start)))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or (call $editIsEditable (local.get $end)) (call $editIsEditingHost (local.get $end)))) (then (return (i32.const 0))))
+    (local.set $common (local.get $start))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $common)))
+      (br_if $done (call $editIsInclusiveAncestor (local.get $common) (local.get $end)))
+      (local.set $common (call $editParent (local.get $common)))
+      (br $up)))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $common)))
+      (if (call $editIsEditingHost (local.get $common)) (then (return (i32.const 1))))
+      (local.set $common (call $editParent (local.get $common)))
+      (br $up)))
+    (i32.const 0))
+  (func (export "editing_command_enabled") (param $document i64) (param $target i64) (param $command i32) (param $now f64) (result i32)
+    (call $beginOperation)
+    (call $inputActivationClockSet (local.get $document) (local.get $now))
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $target))) (then (return (i32.const 0))))
+    (call $editCommandEnabled (local.get $document) (i32.wrap_i64 (local.get $target)) (local.get $command)))
+  ;; Batch side of an execCommand command (input record kind 19, aux the
+  ;; command; $record the record, whose text is the value): selectAll;
+  ;; styleWithCSS and useCSS set the document's CSS styling flag, and
+  ;; defaultParagraphSeparator its default single-line container name;
+  ;; undo and redo apply the document's last step without beforeinput; a
+  ;; text command edits the focused text control without beforeinput (a
+  ;; line break and a paragraph only in a textarea; insertHTML inserts the
+  ;; text of its markup, as Chrome does), else the editing host of the
+  ;; document Selection, as another command does. copy and cut fire their
+  ;; clipboard event and then run as a clipboard edit
+  ;; ($inputClipboardDefault), whose cut fires no beforeinput.
+  (func $editCommandPrepare (param $batch i32) (param $state i32) (param $record i32) (param $command i32) (param $index i32) (param $target i64) (result i32)
+    (local $type i32) (local $host i32) (local $length f64) (local $start f64) (local $end f64) (local $text i32) (local $false i32)
+    (i32.store offset=100 (local.get $batch) (i32.const 99))
+    (if (i32.eq (local.get $command) (global.get $EDITING_COMMAND_SELECT_ALL))
+      (then (call $inputSelectAll (local.get $batch) (local.get $state) (local.get $index) (local.get $target)) (return (i32.const 1))))
+    (local.set $text (i32.add (i32.load offset=56 (local.get $batch)) (i32.load offset=$INPUT_RECORD_TEXT_OFFSET (local.get $record))))
+    (if (i32.eq (local.get $command) (global.get $CMD_DEFAULTPARAGRAPHSEPARATOR))
+      (then
+        (call $editSetSeparator (i32.wrap_i64 (i64.load offset=16 (local.get $state))) (local.get $text)
+          (i32.load offset=$INPUT_RECORD_TEXT_LENGTH (local.get $record)))
+        (return (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $command) (global.get $CMD_STYLEWITHCSS)) (i32.eq (local.get $command) (global.get $CMD_USECSS)))
+      (then
+        (local.set $false (call $htmlEqualInsensitive (local.get $text) (i32.load offset=$INPUT_RECORD_TEXT_LENGTH (local.get $record))
+          (i32.const 0x036bf680) (i32.const 5)))
+        (call $editSetCssStyling (i32.wrap_i64 (i64.load offset=16 (local.get $state)))
+          (i32.xor (local.get $false) (i32.eq (local.get $command) (global.get $CMD_STYLEWITHCSS))))
+        (return (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $command) (global.get $CMD_UNDO)) (i32.eq (local.get $command) (global.get $CMD_REDO)))
+      (then
+        (drop (call $editHistoryBegin (local.get $batch) (i32.wrap_i64 (i64.load offset=16 (local.get $state)))
+          (i32.eq (local.get $command) (global.get $CMD_REDO)) (i32.const 1)))
+        (return (i32.const 1))))
+    (if (i32.ge_u (local.get $command) (global.get $CMD_COPY))
+      (then
+        (call $inputQueueEvent (local.get $batch)
+          (i32.add (i32.const 26) (select (global.get $INPUT_EDIT_COPY) (global.get $INPUT_EDIT_CUT) (i32.eq (local.get $command) (global.get $CMD_COPY))))
+          (i32.const 7) (i32.const 0) (local.get $target))
+        (i32.store offset=100 (local.get $batch) (i32.const 1))
+        (return (i32.const 1))))
+    (if (i32.ge_u (local.get $command) (global.get $CMD_BOLD))
+      (then
+        (local.set $host (call $editSelectionHost (local.get $state)))
+        (if (i32.eqz (local.get $host)) (then (return (i32.const 1))))
+        (call $editBegin (local.get $batch) (call $editCommandInputType (local.get $command)) (local.get $host) (i32.const 1) (i32.const 99))
+        (i32.store offset=280 (local.get $batch) (local.get $command))
+        (return (i32.const 1))))
+    (local.set $type (call $editCommandInputType (local.get $command)))
+    (if (i32.eqz (local.get $type)) (then (return (i32.const 1))))
+    (if (call $inputTextControl (local.get $index))
+      (then
+        (if (i32.eqz (call $inputEditable (local.get $index))) (then (return (i32.const 1))))
+        (if (i32.eq (local.get $command) (global.get $CMD_INSERTHTML))
+          (then (i32.store offset=$INPUT_RECORD_TEXT_LENGTH (local.get $record)
+            (call $editMarkupText (local.get $text) (i32.load offset=$INPUT_RECORD_TEXT_LENGTH (local.get $record))))))
+        (if (i32.and (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 12)))
+            (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5500) (i32.const 8))))
+          (then (return (i32.const 1))))
+        (local.set $length (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+        (local.set $start (call $inputSelectionOffset (local.get $index) (i32.const 0) (local.get $length)))
+        (local.set $end (call $inputSelectionOffset (local.get $index) (i32.const 1) (local.get $start)))
+        (call $inputBeginCommandText (local.get $batch) (local.get $type) (local.get $start) (local.get $end))
+        (return (i32.const 1))))
+    (local.set $host (call $editSelectionHost (local.get $state)))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 1))))
+    (call $editBegin (local.get $batch) (local.get $type) (local.get $host) (i32.const 1) (i32.const 99))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTHTML))
+      (then (i32.store offset=280 (local.get $batch) (local.get $command))))
+    (i32.const 1))
+  ;; The default action of a keydown (record $record) in editable content:
+  ;; Backspace and Delete delete (a word with the platform's word
+  ;; modifier), Enter inserts a paragraph (Shift+Enter, and Enter in a
+  ;; plaintext-only host, a line break), and a key with one code unit of
+  ;; text inserts it unless meta or ctrl keeps it out. It edits the editing
+  ;; host of the document Selection when the focused element $index is in
+  ;; that host. 1 when an edit began.
+  (func $editKeyDown (param $batch i32) (param $state i32) (param $record i32) (param $index i32) (param $key i32) (param $flags i32) (result i32)
+    (local $host i32) (local $type i32)
+    (local.set $host (call $editSelectionHost (local.get $state)))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.ne (call $editHostOf (local.get $index)) (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $key) (i32.const 12))
+      (then (local.set $type (select (i32.const 10) (i32.const 1) (call $inputWordModifier (local.get $state) (local.get $flags))))))
+    (if (i32.eq (local.get $key) (i32.const 13))
+      (then (local.set $type (select (i32.const 11) (i32.const 2) (call $inputWordModifier (local.get $state) (local.get $flags))))))
+    (if (i32.eq (local.get $key) (i32.const 11))
+      (then (local.set $type (select (i32.const 3) (i32.const 12)
+        (i32.or (i32.ne (i32.and (local.get $flags) (i32.const 2)) (i32.const 0))
+          (i32.eq (call $contentEditableState (local.get $host)) (i32.const 3)))))))
+    (if (i32.and (i32.eq (i32.load offset=128 (local.get $record)) (i32.const 1)) (i32.eqz (call $inputSuppressesText (local.get $flags))))
+      (then (local.set $type (i32.const 4))))
+    (if (i32.eqz (local.get $type)) (then (return (i32.const 0))))
+    (call $editBegin (local.get $batch) (local.get $type) (local.get $host) (i32.const 0) (i32.const 99))
+    (i32.const 1))

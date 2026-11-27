@@ -1,0 +1,232 @@
+  ;; IEEE binary32 to binary16, round-to-nearest with ties to even.
+  (func $gpuCanvasHalf (param $value f32) (result i32)
+    (local $bits i32) (local $sign i32) (local $shift i32) (local $mantissa i32)
+    (local $half i32) (local $remainder i32) (local $midpoint i32)
+    (local.set $bits (i32.reinterpret_f32 (local.get $value)))
+    (local.set $sign (i32.and (i32.shr_u (local.get $bits) (i32.const 16)) (i32.const 0x8000)))
+    (local.set $bits (i32.and (local.get $bits) (i32.const 0x7fffffff)))
+    (if (i32.ge_u (local.get $bits) (i32.const 0x7f800000)) (then
+      (return (i32.or (local.get $sign) (i32.or (i32.const 0x7c00)
+        (select (i32.const 0x200) (i32.const 0) (i32.gt_u (local.get $bits) (i32.const 0x7f800000))))))))
+    (if (i32.ge_u (local.get $bits) (i32.const 0x477ff000)) (then (return (i32.or (local.get $sign) (i32.const 0x7c00)))))
+    (if (i32.lt_u (local.get $bits) (i32.const 0x33000000)) (then (return (local.get $sign))))
+    (if (i32.lt_u (local.get $bits) (i32.const 0x38800000)) (then
+      (local.set $shift (i32.sub (i32.const 126) (i32.shr_u (local.get $bits) (i32.const 23))))
+      (local.set $mantissa (i32.or (i32.and (local.get $bits) (i32.const 0x7fffff)) (i32.const 0x800000)))
+      (local.set $half (i32.shr_u (local.get $mantissa) (local.get $shift)))
+      (local.set $remainder (i32.and (local.get $mantissa) (i32.sub (i32.shl (i32.const 1) (local.get $shift)) (i32.const 1))))
+      (local.set $midpoint (i32.shl (i32.const 1) (i32.sub (local.get $shift) (i32.const 1))))
+      (if (i32.or (i32.gt_u (local.get $remainder) (local.get $midpoint))
+        (i32.and (i32.eq (local.get $remainder) (local.get $midpoint)) (i32.and (local.get $half) (i32.const 1))))
+        (then (local.set $half (i32.add (local.get $half) (i32.const 1)))))
+      (return (i32.or (local.get $sign) (local.get $half)))))
+    (local.set $bits (i32.add (local.get $bits)
+      (i32.add (i32.const 0xfff) (i32.and (i32.shr_u (local.get $bits) (i32.const 13)) (i32.const 1)))))
+    (i32.or (local.get $sign) (i32.sub (i32.shr_u (local.get $bits) (i32.const 13)) (i32.const 0x1c000))))
+  (func $gpuCanvasReadSample (param $pointer i32) (param $format i32) (result f32)
+    (if (result f32) (local.get $format)
+      (then (call $gpuReadbackSample (local.get $pointer) (i32.const 1)))
+      (else (f32.mul (f32.convert_i32_u (i32.load8_u (local.get $pointer))) (f32.const 0.00392156862745098)))))
+  (func $gpuCanvasWriteSample (param $pointer i32) (param $format i32) (param $value f32)
+    (if (local.get $format)
+      (then (i32.store16 (local.get $pointer) (call $gpuCanvasHalf (local.get $value))))
+      (else (i32.store8 (local.get $pointer)
+        (i32.trunc_sat_f32_u (f32.nearest (f32.mul (f32.min (f32.const 1) (f32.max (f32.const 0) (local.get $value))) (f32.const 255))))))))
+  ;; The single-precision pixel the readback converts between sRGB and
+  ;; display-p3, as Skia converts a canvas readback.
+  (global $gpuCanvasPixel0 (mut f32) (f32.const 0))
+  (global $gpuCanvasPixel1 (mut f32) (f32.const 0))
+  (global $gpuCanvasPixel2 (mut f32) (f32.const 0))
+  (func $gpuCanvasPixelSet (param $c0 f32) (param $c1 f32) (param $c2 f32)
+    (global.set $gpuCanvasPixel0 (local.get $c0))
+    (global.set $gpuCanvasPixel1 (local.get $c1))
+    (global.set $gpuCanvasPixel2 (local.get $c2)))
+  (func $gpuCanvasPow (param $x f32) (param $y f32) (result f32)
+    (f32.demote_f64 (call $pow (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y)))))
+  ;; skcms's sRGB transfer function (g 2.4f, a 1/1.055, b 0.055/1.055,
+  ;; c 1/12.92, d 0.04045f), sign-mirrored.
+  (func $gpuCanvasSrgbDecode (param $x f32) (result f32)
+    (local $magnitude f32)
+    (local.set $magnitude (f32.abs (local.get $x)))
+    (if (f32.le (local.get $magnitude) (f32.const 0x1.4b5dccp-5))
+      (then (local.set $magnitude (f32.mul (f32.const 0x1.3d0722p-4) (local.get $magnitude))))
+      (else
+        (local.set $magnitude
+          (call $gpuCanvasPow
+            (f32.max (f32.add (f32.mul (f32.const 0x1.e54edcp-1) (local.get $magnitude)) (f32.const 0x1.ab1232p-5))
+              (f32.const 0))
+            (f32.const 0x1.333334p1)))))
+    (select (f32.neg (local.get $magnitude)) (local.get $magnitude) (f32.lt (local.get $x) (f32.const 0))))
+  ;; Its inverse as skcms_TransferFunction_invert computes it: d
+  ;; 0x1.9a5c62p-9, c 12.92f, a 0x1.231a3cp0, g 1/2.4f, e -0x1.c28f8p-5.
+  (func $gpuCanvasSrgbEncode (param $x f32) (result f32)
+    (local $magnitude f32)
+    (local.set $magnitude (f32.abs (local.get $x)))
+    (if (f32.le (local.get $magnitude) (f32.const 0x1.9a5c62p-9))
+      (then (local.set $magnitude (f32.mul (f32.const 0x1.9d70a4p3) (local.get $magnitude))))
+      (else
+        (local.set $magnitude
+          (f32.add
+            (call $gpuCanvasPow (f32.mul (f32.const 0x1.231a3cp0) (local.get $magnitude)) (f32.const 0x1.aaaaaap-2))
+            (f32.const -0x1.c28f8p-5)))))
+    (select (f32.neg (local.get $magnitude)) (local.get $magnitude) (f32.lt (local.get $x) (f32.const 0))))
+  ;; A row-major matrix times the pixel, each row ((m0 v0 + m1 v1) + m2 v2).
+  (func $gpuCanvasPixelMatrix
+    (param $m00 f32) (param $m01 f32) (param $m02 f32)
+    (param $m10 f32) (param $m11 f32) (param $m12 f32)
+    (param $m20 f32) (param $m21 f32) (param $m22 f32)
+    (local $v0 f32) (local $v1 f32) (local $v2 f32)
+    (local.set $v0 (global.get $gpuCanvasPixel0))
+    (local.set $v1 (global.get $gpuCanvasPixel1))
+    (local.set $v2 (global.get $gpuCanvasPixel2))
+    (call $gpuCanvasPixelSet
+      (f32.add
+        (f32.add (f32.mul (local.get $m00) (local.get $v0)) (f32.mul (local.get $m01) (local.get $v1)))
+        (f32.mul (local.get $m02) (local.get $v2)))
+      (f32.add
+        (f32.add (f32.mul (local.get $m10) (local.get $v0)) (f32.mul (local.get $m11) (local.get $v1)))
+        (f32.mul (local.get $m12) (local.get $v2)))
+      (f32.add
+        (f32.add (f32.mul (local.get $m20) (local.get $v0)) (f32.mul (local.get $m21) (local.get $v1)))
+        (f32.mul (local.get $m22) (local.get $v2)))))
+  ;; Skia's D50 gamut matrices, composed once and rounded to f32.
+  (func $gpuCanvasConvertPixel (param $from i32) (param $to i32)
+    (if (i32.eq (local.get $from) (local.get $to)) (then (return)))
+    (call $gpuCanvasPixelSet (call $gpuCanvasSrgbDecode (global.get $gpuCanvasPixel0))
+      (call $gpuCanvasSrgbDecode (global.get $gpuCanvasPixel1)) (call $gpuCanvasSrgbDecode (global.get $gpuCanvasPixel2)))
+    (if (local.get $from) (then
+      (call $gpuCanvasPixelMatrix
+        (f32.const 1.2248163647793426) (f32.const -0.22511484254967298) (f32.const 0.000004016024995612266)
+        (f32.const -0.04203825737967747) (f32.const 1.0421472265146752) (f32.const 0.000011317757177765203)
+        (f32.const -0.01962348117620927) (f32.const -0.07863566035626239) (f32.const 1.098419217632786)))
+      (else (call $gpuCanvasPixelMatrix
+        (f32.const 0.822547142507788) (f32.const 0.17767853266301917) (f32.const -0.000004838127636019873)
+        (f32.const 0.03317981798185349) (f32.const 0.9667237517446564) (f32.const -0.00001008212118001374)
+        (f32.const 0.017070308825676787) (f32.const 0.07238186538013885) (f32.const 0.910398412729836))))
+    (call $gpuCanvasPixelSet (call $gpuCanvasSrgbEncode (global.get $gpuCanvasPixel0))
+      (call $gpuCanvasSrgbEncode (global.get $gpuCanvasPixel1)) (call $gpuCanvasSrgbEncode (global.get $gpuCanvasPixel2))))
+  ;; Convert the packed readback in place. The output descriptors contain
+  ;; destination byte offset, source pointer, byte length for each copied row.
+  (func (export "gpu_canvas_pixels") (param $state i32) (param $destinationWidth i32)
+    (param $destinationX i32) (param $destinationY i32) (param $format i32)
+    (param $sourceSpace i32) (param $targetSpace i32) (param $opaque i32) (result i32)
+    (local $sourceFormat i32) (local $sourceStep i32) (local $targetStep i32)
+    (local $count i32) (local $index i32) (local $step i32) (local $remaining i32)
+    (local $bytes i32) (local $source i32) (local $target i32) (local $alpha f32) (local $inverse f32)
+    (local $spans i32) (local $row i32) (local $widthBytes i32) (local $span i32)
+    (if (i32.ne (i32.load offset=36 (local.get $state)) (i32.const 2)) (then (unreachable)))
+    (local.set $sourceFormat (i32.load offset=28 (local.get $state)))
+    (local.set $sourceStep (select (i32.const 2) (i32.const 1) (local.get $sourceFormat)))
+    (local.set $targetStep (select (i32.const 2) (i32.const 1) (local.get $format)))
+    (local.set $count (i32.mul (i32.load offset=20 (local.get $state)) (i32.load offset=24 (local.get $state))))
+    (local.set $remaining (local.get $count))
+    (local.set $index (select (i32.sub (local.get $count) (i32.const 1)) (i32.const 0)
+      (i32.gt_u (local.get $targetStep) (local.get $sourceStep))))
+    (local.set $step (select (i32.const -1) (i32.const 1) (i32.gt_u (local.get $targetStep) (local.get $sourceStep))))
+    (local.set $bytes (i32.load offset=12 (local.get $state)))
+    (loop $pixels
+      (local.set $source (i32.add (local.get $bytes) (i32.mul (i32.shl (local.get $index) (i32.const 2)) (local.get $sourceStep))))
+      (local.set $target (i32.add (local.get $bytes) (i32.mul (i32.shl (local.get $index) (i32.const 2)) (local.get $targetStep))))
+      (call $gpuCanvasPixelSet (call $gpuCanvasReadSample (local.get $source) (local.get $sourceFormat))
+        (call $gpuCanvasReadSample (i32.add (local.get $source) (local.get $sourceStep)) (local.get $sourceFormat))
+        (call $gpuCanvasReadSample (i32.add (local.get $source) (i32.mul (local.get $sourceStep) (i32.const 2))) (local.get $sourceFormat)))
+      (local.set $alpha (call $gpuCanvasReadSample (i32.add (local.get $source) (i32.mul (local.get $sourceStep) (i32.const 3))) (local.get $sourceFormat)))
+      (if (i32.eqz (local.get $opaque)) (then
+        (if (f32.eq (local.get $alpha) (f32.const 0))
+          (then (call $gpuCanvasPixelSet (f32.const 0) (f32.const 0) (f32.const 0)))
+          (else
+            (local.set $inverse (f32.div (f32.const 1) (local.get $alpha)))
+            (call $gpuCanvasPixelSet (f32.mul (global.get $gpuCanvasPixel0) (local.get $inverse))
+              (f32.mul (global.get $gpuCanvasPixel1) (local.get $inverse)) (f32.mul (global.get $gpuCanvasPixel2) (local.get $inverse)))))))
+      (call $gpuCanvasConvertPixel (local.get $sourceSpace) (local.get $targetSpace))
+      (call $gpuCanvasWriteSample (local.get $target) (local.get $format) (global.get $gpuCanvasPixel0))
+      (call $gpuCanvasWriteSample (i32.add (local.get $target) (local.get $targetStep)) (local.get $format) (global.get $gpuCanvasPixel1))
+      (call $gpuCanvasWriteSample (i32.add (local.get $target) (i32.mul (local.get $targetStep) (i32.const 2))) (local.get $format) (global.get $gpuCanvasPixel2))
+      (call $gpuCanvasWriteSample (i32.add (local.get $target) (i32.mul (local.get $targetStep) (i32.const 3))) (local.get $format) (local.get $alpha))
+      (local.set $index (i32.add (local.get $index) (local.get $step)))
+      (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1))) (br_if $pixels (local.get $remaining)))
+    (local.set $spans (call $gpuCanvasStorage (i32.add (local.get $state) (i32.const 40))
+      (i32.mul (i32.load offset=24 (local.get $state)) (i32.const 12))))
+    (local.set $widthBytes (i32.mul (i32.shl (i32.load offset=20 (local.get $state)) (i32.const 2)) (local.get $targetStep)))
+    (loop $rows
+      (local.set $span (i32.add (local.get $spans) (i32.mul (local.get $row) (i32.const 12))))
+      (i32.store (local.get $span) (i32.mul (i32.shl
+        (i32.add (i32.mul (i32.add (local.get $destinationY) (local.get $row)) (local.get $destinationWidth)) (local.get $destinationX))
+        (i32.const 2)) (local.get $targetStep)))
+      (i32.store offset=4 (local.get $span) (i32.add (local.get $bytes) (i32.mul (local.get $row) (local.get $widthBytes))))
+      (i32.store offset=8 (local.get $span) (local.get $widthBytes))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br_if $rows (i32.lt_u (local.get $row) (i32.load offset=24 (local.get $state)))))
+    (i32.store offset=36 (local.get $state) (i32.const 4))
+    (local.get $spans))
+
+  ;; Packed codec input: PNG keeps straight alpha (or stored RGB for an
+  ;; opaque bitmap); JPEG composites stored premultiplied color onto black.
+  ;; Float16 PNG samples use double-precision division and integer rounding.
+  ;; Returns the descriptor (CANVAS_ENCODE_*): pixel pointer, byte length,
+  ;; bit depth, channel count.
+  (global $CANVAS_ENCODE_SIZE i32 (i32.const 16))
+  (global $CANVAS_ENCODE_PIXELS i32 (i32.const 0))
+  (global $CANVAS_ENCODE_LENGTH i32 (i32.const 4))
+  (global $CANVAS_ENCODE_BIT_DEPTH i32 (i32.const 8))
+  (global $CANVAS_ENCODE_CHANNELS i32 (i32.const 12))
+  (func (export "gpu_canvas_encode_pixels") (param $state i32) (param $jpeg i32)
+    (param $opaque i32) (result i32)
+    (local $sourceFormat i32) (local $sourceStep i32) (local $targetStep i32) (local $straight i32)
+    (local $channels i32) (local $remaining i32) (local $length i32)
+    (local $source i32) (local $target i32) (local $channel i32) (local $descriptor i32)
+    (local $alpha f32) (local $inverse f32) (local $sample f32) (local $value f64) (local $integer i32)
+    (if (i32.ne (i32.load offset=36 (local.get $state)) (i32.const 2)) (then (unreachable)))
+    (local.set $sourceFormat (i32.load offset=28 (local.get $state)))
+    (local.set $sourceStep (i32.add (local.get $sourceFormat) (i32.const 1)))
+    (local.set $targetStep (select (i32.const 1) (local.get $sourceStep) (local.get $jpeg)))
+    (local.set $channels (select (i32.const 3) (i32.const 4)
+      (i32.and (local.get $opaque) (i32.eqz (local.get $jpeg)))))
+    (local.set $remaining (i32.mul (i32.load offset=20 (local.get $state)) (i32.load offset=24 (local.get $state))))
+    (local.set $straight (i32.eqz (i32.or (local.get $opaque) (local.get $jpeg))))
+    (local.set $length (i32.mul (local.get $remaining) (i32.mul (local.get $channels) (local.get $targetStep))))
+    (local.set $source (i32.load offset=12 (local.get $state)))
+    (local.set $target (local.get $source))
+    (loop $pixels
+      (local.set $alpha (if (result f32) (local.get $straight)
+        (then (call $gpuCanvasReadSample
+          (i32.add (local.get $source) (i32.mul (local.get $sourceStep) (i32.const 3))) (local.get $sourceFormat)))
+        (else (f32.const 1))))
+      (local.set $inverse (f32.const 0))
+      (if (i32.and (i32.and (local.get $straight) (i32.eqz (local.get $sourceFormat)))
+        (f32.ne (local.get $alpha) (f32.const 0)))
+        (then (local.set $inverse (f32.div (f32.const 1) (local.get $alpha)))))
+      (local.set $channel (i32.const 0))
+      (loop $channels
+        (if (i32.eq (local.get $channel) (i32.const 3))
+          (then (local.set $sample (select (f32.const 1) (local.get $alpha) (local.get $jpeg))))
+          (else (local.set $sample (call $gpuCanvasReadSample
+            (i32.add (local.get $source) (i32.mul (local.get $channel) (local.get $sourceStep))) (local.get $sourceFormat)))))
+        (local.set $value (f64.promote_f32 (local.get $sample)))
+        (if (i32.and (i32.lt_u (local.get $channel) (i32.const 3))
+          (local.get $straight)) (then
+          (if (local.get $sourceFormat)
+            (then (local.set $value (if (result f64) (f32.le (local.get $alpha) (f32.const 0))
+              (then (f64.const 0)) (else (f64.div (local.get $value) (f64.promote_f32 (local.get $alpha)))))))
+            (else (local.set $value (f64.promote_f32 (f32.mul (local.get $sample) (local.get $inverse))))))))
+        (if (local.get $sourceFormat) (then
+          (local.set $integer (i32.trunc_sat_f64_u (f64.floor (f64.add
+            (f64.mul (f64.min (f64.const 1) (f64.max (f64.const 0) (local.get $value)))
+              (select (f64.const 255) (f64.const 65535) (local.get $jpeg))) (f64.const 0.5)))))
+          (if (local.get $jpeg)
+            (then (i32.store8 (local.get $target) (local.get $integer)))
+            (else (i32.store16 (local.get $target) (local.get $integer)))))
+          (else (call $gpuCanvasWriteSample (local.get $target) (i32.const 0) (f32.demote_f64 (local.get $value)))))
+        (local.set $target (i32.add (local.get $target) (local.get $targetStep)))
+        (local.set $channel (i32.add (local.get $channel) (i32.const 1)))
+        (br_if $channels (i32.lt_u (local.get $channel) (local.get $channels))))
+      (local.set $source (i32.add (local.get $source) (i32.shl (local.get $sourceStep) (i32.const 2))))
+      (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+      (br_if $pixels (local.get $remaining)))
+    (local.set $descriptor (call $gpuCanvasStorage (i32.add (local.get $state) (i32.const 40)) (global.get $CANVAS_ENCODE_SIZE)))
+    (i32.store offset=$CANVAS_ENCODE_PIXELS (local.get $descriptor) (i32.load offset=12 (local.get $state)))
+    (i32.store offset=$CANVAS_ENCODE_LENGTH (local.get $descriptor) (local.get $length))
+    (i32.store offset=$CANVAS_ENCODE_BIT_DEPTH (local.get $descriptor) (i32.shl (local.get $targetStep) (i32.const 3)))
+    (i32.store offset=$CANVAS_ENCODE_CHANNELS (local.get $descriptor) (local.get $channels))
+    (i32.store offset=36 (local.get $state) (i32.const 4))
+    (local.get $descriptor))

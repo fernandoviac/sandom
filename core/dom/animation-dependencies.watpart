@@ -1,0 +1,694 @@
+  ;; Animated values that other values depend on (CSS Cascade 5, the
+  ;; animation origin). The effects of an animation on font-size and on
+  ;; custom properties apply in computed resolution: font-size in
+  ;; $contextCompute, before the element's lengths resolve against it;
+  ;; custom properties in the element's own custom property list, before
+  ;; var() substitution. Children inherit the results. The engine declares
+  ;; no track for them.
+  ;;
+  ;; Entry (ANIMATION_DEPENDENCY_ENTRY_SIZE bytes): next@0, property@4 (the
+  ;; animation property id, or ANIMATION_DEPENDENCY_CUSTOM), element
+  ;; handle@8, animation handle@16, composite order@24, iteration start@32,
+  ;; direction@40, fill@44 (the indices of $animationDirectionIndex and
+  ;; $animationFillIndex), effect easing record@48, frames@52, frame
+  ;; count@56, effect composite@60 (ANIMATION_COMPOSITE_*), last transformed
+  ;; progress@64, the cascaded value of the element's last resolution@72
+  ;; (NaN before it), the custom property name pointer@80 and length@84, 1
+  ;; for a CSS transition's effect@88 (the transition origin, above
+  ;; important declarations; other effects are in the animation origin,
+  ;; below them), the animation time of its document f64@96.
+  ;; Frame (ANIMATION_DEPENDENCY_STORED_SIZE bytes): offset f64@0, the value
+  ;; at 8 (f64; for a custom property the text pointer@8 and length@12, with
+  ;; length -1 for the underlying value), composite@16
+  ;; (ANIMATION_COMPOSITE_*, AUTO takes the effect's), easing record@20.
+  (global $ANIMATION_DEPENDENCY_ENTRY_SIZE i32 (i32.const 104))
+  (global $ANIMATION_DEPENDENCY_STORED_SIZE i32 (i32.const 24))
+  ;; The frame rows of animation_dependency_set: offset f64, the value (the
+  ;; computed value in its canonical unit as f64, pixels for font-size; for
+  ;; a custom property the specified text as pointer and length, length -1
+  ;; for the underlying value of an implicit keyframe), the easing in the
+  ;; animation_easing_normalize input language (kind, pointer, count) and
+  ;; the composite keyword text (pointer, length).
+  (global $ANIMATION_DEPENDENCY_FRAME_SIZE i32 (i32.const 40))
+  (global $ANIMATION_DEPENDENCY_FRAME_OFFSET i32 (i32.const 0))
+  (global $ANIMATION_DEPENDENCY_FRAME_VALUE i32 (i32.const 8))
+  (global $ANIMATION_DEPENDENCY_FRAME_TEXT_POINTER i32 (i32.const 8))
+  (global $ANIMATION_DEPENDENCY_FRAME_TEXT_LENGTH i32 (i32.const 12))
+  (global $ANIMATION_DEPENDENCY_FRAME_EASING_KIND i32 (i32.const 16))
+  (global $ANIMATION_DEPENDENCY_FRAME_EASING_POINTER i32 (i32.const 20))
+  (global $ANIMATION_DEPENDENCY_FRAME_EASING_COUNT i32 (i32.const 24))
+  (global $ANIMATION_DEPENDENCY_FRAME_COMPOSITE_POINTER i32 (i32.const 28))
+  (global $ANIMATION_DEPENDENCY_FRAME_COMPOSITE_LENGTH i32 (i32.const 32))
+  (global $ANIMATION_COMPOSITE_AUTO i32 (i32.const 0))
+  (global $ANIMATION_COMPOSITE_REPLACE i32 (i32.const 1))
+  (global $ANIMATION_COMPOSITE_ADD i32 (i32.const 2))
+  (global $ANIMATION_COMPOSITE_ACCUMULATE i32 (i32.const 3))
+  ;; The animation properties that take this path are the engine's
+  ;; $animationPropertyComputed ones (font-size); a custom property (no
+  ;; animation property id) takes ANIMATION_DEPENDENCY_CUSTOM with its name.
+  (global $ANIMATION_DEPENDENCY_CUSTOM i32 (i32.const 0))
+  (data (i32.const 0x036e5e21) "\04auto\07replace\03add\0aaccumulate")
+  (global $animationDependencies (mut i32) (i32.const 0))
+
+  ;; Whether animation property $property takes this path.
+  (func (export "animation_dependency_property") (param $property i32) (result i32)
+    (call $beginOperation)
+    (call $renderer_engine_animationPropertyComputed (local.get $property)))
+
+  ;; ANIMATION_COMPOSITE_* of the keyword text, or -1.
+  (func $animationCompositeIndex (param $p i32) (param $length i32) (result i32)
+    (call $animationKeywordIndex (i32.const 0x036e5e21) (i32.const 4) (local.get $p) (local.get $length)))
+
+  ;; A persistent copy of the transient easing record $easing.
+  (func $animationDependencyEasingCopy (param $easing i32) (result i32)
+    (local $size i32) (local $copy i32)
+    (local.set $size (i32.add (global.get $EASING_RECORD_HEADER_SIZE)
+      (select (i32.mul (i32.load offset=$EASING_RECORD_POINT_COUNT (local.get $easing)) (global.get $EASING_POINT_SIZE))
+        (i32.const 0)
+        (i32.eq (i32.load offset=$EASING_RECORD_KIND (local.get $easing)) (global.get $EASING_KIND_LINEAR)))))
+    (local.set $copy (call $allocate (local.get $size)))
+    (memory.copy (local.get $copy) (local.get $easing) (local.get $size))
+    (local.get $copy))
+
+  (func $animationDependencyFree (param $entry i32)
+    (local $index i32) (local $frames i32) (local $frame i32)
+    (local.set $frames (i32.load offset=52 (local.get $entry)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=56 (local.get $entry))))
+      (local.set $frame (i32.add (local.get $frames) (i32.mul (local.get $index) (global.get $ANIMATION_DEPENDENCY_STORED_SIZE))))
+      (call $free (i32.load offset=20 (local.get $frame)))
+      (if (i32.eq (i32.load offset=4 (local.get $entry)) (global.get $ANIMATION_DEPENDENCY_CUSTOM))
+        (then (call $free (i32.load offset=8 (local.get $frame)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (call $free (local.get $frames))
+    (call $free (i32.load offset=48 (local.get $entry)))
+    (call $free (i32.load offset=80 (local.get $entry)))
+    (call $free (local.get $entry)))
+
+  ;; Whether $entry is the effect on $property, of the custom property
+  ;; named ($name, $length) for ANIMATION_DEPENDENCY_CUSTOM.
+  (func $animationDependencyIs (param $entry i32) (param $property i32) (param $name i32) (param $length i32) (result i32)
+    (if (i32.ne (i32.load offset=4 (local.get $entry)) (local.get $property)) (then (return (i32.const 0))))
+    (if (i32.ne (local.get $property) (global.get $ANIMATION_DEPENDENCY_CUSTOM)) (then (return (i32.const 1))))
+    (call $stringsEqual (i32.load offset=80 (local.get $entry)) (i32.load offset=84 (local.get $entry))
+      (local.get $name) (local.get $length)))
+
+  ;; Marks the element of $entry for a new computed resolution.
+  (func $animationDependencyInvalidate (param $entry i32)
+    (local $handle i64)
+    (local.set $handle (i64.load offset=8 (local.get $entry)))
+    (if (i32.eqz (call $animationDependencyNodeLive (local.get $handle))) (then (return)))
+    (call $appendInvalidationRecordRaw (local.get $handle) (i32.const 2))
+    (call $computedMarkStale (local.get $handle)))
+
+  ;; Whether $handle still names a node (the checks of $requireNode,
+  ;; without its error: the element of an entry can go away first).
+  (func $animationDependencyNodeLive (param $handle i64) (result i32)
+    (local $index i32) (local $slot i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.or (i32.or (i32.eqz (local.get $index)) (i32.shr_u (local.get $index) (i32.const 30)))
+          (i32.ge_u (local.get $index) (global.get $nextNodeIndex)))
+      (then (return (i32.const 0))))
+    (local.set $slot (call $slotPointer (local.get $index)))
+    (i32.and
+      (i32.eq (i32.wrap_i64 (i64.shr_u (local.get $handle) (i64.const 32))) (i32.load offset=4 (local.get $slot)))
+      (i32.ge_u (i32.load (local.get $slot)) (global.get $heapBase))))
+
+  ;; Removes the entries of animation $animation; with $invalidate, their
+  ;; elements resolve again.
+  (func $animationDependencyClear (param $animation i64) (param $invalidate i32)
+    (local $link i32) (local $entry i32)
+    (local.set $link (i32.const 0))
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i64.eq (i64.load offset=16 (local.get $entry)) (local.get $animation))
+        (then
+          (if (local.get $link)
+            (then (i32.store (local.get $link) (i32.load (local.get $entry))))
+            (else (global.set $animationDependencies (i32.load (local.get $entry)))))
+          (if (local.get $invalidate) (then (call $animationDependencyInvalidate (local.get $entry))))
+          (call $animationDependencyFree (local.get $entry))
+          (local.set $entry (if (result i32) (local.get $link)
+            (then (i32.load (local.get $link))) (else (global.get $animationDependencies))))
+          (br $entries)))
+      (local.set $link (local.get $entry))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries))))
+  (func (export "animation_dependency_clear") (param $animation i64)
+    (call $beginOperation)
+    (call $animationDependencyClear (local.get $animation) (i32.const 1)))
+
+  ;; Registers the effect of animation $animation on property $property of
+  ;; $element (for ANIMATION_DEPENDENCY_CUSTOM, the custom property named
+  ;; ($name, $nameLength)): $count ANIMATION_DEPENDENCY_FRAME rows at
+  ;; $frames, in offset order and with offsets 0 and 1. Replaces the
+  ;; animation's entry for the property. $transition is 1 for the effect of
+  ;; a CSS transition, whose origin lies above important declarations.
+  ;; Result 1, or 0 with the error set.
+  (data (i32.const 0x036efed0) "The composite keyword is unknown")
+  (func $animationDependencySetOperation (export "animation_dependency_set") (param $animation i64) (param $element i64) (param $property i32)
+    (param $name i32) (param $nameLength i32) (param $transition i32)
+    (param $order f64) (param $iterationStart f64) (param $now f64)
+    (param $directionText i32) (param $directionLength i32) (param $fillText i32) (param $fillLength i32)
+    (param $easingKind i32) (param $easingPointer i32) (param $easingCount i32)
+    (param $compositeText i32) (param $compositeLength i32)
+    (param $frames i32) (param $count i32) (result i32)
+    (local $entry i32) (local $easing i32) (local $composite i32) (local $stored i32) (local $index i32)
+    (local $row i32) (local $frame i32) (local $link i32) (local $other i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $continuationRequire (local.get $animation) (i32.const 28))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $element))) (then (return (i32.const 0))))
+    (local.set $composite (call $animationCompositeIndex (local.get $compositeText) (local.get $compositeLength)))
+    (if (i32.le_s (local.get $composite) (global.get $ANIMATION_COMPOSITE_AUTO))
+      (then (call $animationFail (i32.const 2) (i32.const 0x036efed0) (i32.const 32)) (return (i32.const 0))))
+    (local.set $easing (call $animationEasingNormalize (local.get $easingKind) (local.get $easingPointer) (local.get $easingCount)))
+    (if (i32.eqz (local.get $easing)) (then (return (i32.const 0))))
+    (local.set $stored (call $allocate (i32.mul (local.get $count) (global.get $ANIMATION_DEPENDENCY_STORED_SIZE))))
+    (memory.fill (local.get $stored) (i32.const 0) (i32.mul (local.get $count) (global.get $ANIMATION_DEPENDENCY_STORED_SIZE)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $row (i32.add (local.get $frames) (i32.mul (local.get $index) (global.get $ANIMATION_DEPENDENCY_FRAME_SIZE))))
+      (local.set $frame (i32.add (local.get $stored) (i32.mul (local.get $index) (global.get $ANIMATION_DEPENDENCY_STORED_SIZE))))
+      (f64.store (local.get $frame) (f64.load offset=$ANIMATION_DEPENDENCY_FRAME_OFFSET (local.get $row)))
+      (if (i32.eq (local.get $property) (global.get $ANIMATION_DEPENDENCY_CUSTOM))
+        (then
+          (i32.store offset=12 (local.get $frame) (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_TEXT_LENGTH (local.get $row)))
+          (i32.store offset=8 (local.get $frame)
+            (if (result i32) (i32.eq (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_TEXT_LENGTH (local.get $row)) (i32.const -1))
+              (then (i32.const 0))
+              (else (call $copyString (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_TEXT_POINTER (local.get $row))
+                (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_TEXT_LENGTH (local.get $row)) (i32.const 0))))))
+        (else (f64.store offset=8 (local.get $frame) (f64.load offset=$ANIMATION_DEPENDENCY_FRAME_VALUE (local.get $row)))))
+      (i32.store offset=16 (local.get $frame) (call $animationCompositeIndex
+        (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_COMPOSITE_POINTER (local.get $row))
+        (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_COMPOSITE_LENGTH (local.get $row))))
+      (if (i32.lt_s (i32.load offset=16 (local.get $frame)) (i32.const 0))
+        (then
+          (call $animationFail (i32.const 2) (i32.const 0x036efed0) (i32.const 32))
+          (local.set $count (local.get $index))
+          (br $done)))
+      (local.set $easing (call $animationEasingNormalize
+        (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_EASING_KIND (local.get $row))
+        (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_EASING_POINTER (local.get $row))
+        (i32.load offset=$ANIMATION_DEPENDENCY_FRAME_EASING_COUNT (local.get $row))))
+      (if (i32.eqz (local.get $easing))
+        (then (local.set $count (local.get $index)) (br $done)))
+      (i32.store offset=20 (local.get $frame) (call $animationDependencyEasingCopy (local.get $easing)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.set $entry (call $allocate (global.get $ANIMATION_DEPENDENCY_ENTRY_SIZE)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $ANIMATION_DEPENDENCY_ENTRY_SIZE))
+    (i32.store offset=4 (local.get $entry) (local.get $property))
+    (i32.store offset=52 (local.get $entry) (local.get $stored))
+    (i32.store offset=56 (local.get $entry) (local.get $count))
+    (if (global.get $errorKind)
+      (then (call $animationDependencyFree (local.get $entry)) (return (i32.const 0))))
+    ;; The effect easing: normalized again, since the frame loop reused the
+    ;; transient record.
+    (i32.store offset=48 (local.get $entry) (call $animationDependencyEasingCopy
+      (call $animationEasingNormalize (local.get $easingKind) (local.get $easingPointer) (local.get $easingCount))))
+    (i64.store offset=8 (local.get $entry) (local.get $element))
+    (i64.store offset=16 (local.get $entry) (local.get $animation))
+    (f64.store offset=24 (local.get $entry) (local.get $order))
+    (i32.store offset=88 (local.get $entry) (local.get $transition))
+    (f64.store offset=32 (local.get $entry) (local.get $iterationStart))
+    (i32.store offset=40 (local.get $entry) (call $animationDirectionIndex (local.get $directionText) (local.get $directionLength)))
+    (i32.store offset=44 (local.get $entry) (call $animationFillIndex (local.get $fillText) (local.get $fillLength)))
+    (i32.store offset=60 (local.get $entry) (local.get $composite))
+    (f64.store offset=64 (local.get $entry) (f64.const nan))
+    (f64.store offset=72 (local.get $entry) (f64.const nan))
+    (if (i32.eq (local.get $property) (global.get $ANIMATION_DEPENDENCY_CUSTOM))
+      (then
+        (i32.store offset=80 (local.get $entry) (call $copyString (local.get $name) (local.get $nameLength) (i32.const 0)))
+        (i32.store offset=84 (local.get $entry) (local.get $nameLength))))
+    ;; Replace the animation's entry for the property.
+    (local.set $other (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $other)))
+      (if (i32.and (i64.eq (i64.load offset=16 (local.get $other)) (local.get $animation))
+            (call $animationDependencyIs (local.get $other) (local.get $property) (local.get $name) (local.get $nameLength)))
+        (then
+          (if (local.get $link)
+            (then (i32.store (local.get $link) (i32.load (local.get $other))))
+            (else (global.set $animationDependencies (i32.load (local.get $other)))))
+          (call $animationDependencyFree (local.get $other))
+          (br $done)))
+      (local.set $link (local.get $other))
+      (local.set $other (i32.load (local.get $other)))
+      (br $entries)))
+    (i32.store (local.get $entry) (global.get $animationDependencies))
+    (global.set $animationDependencies (local.get $entry))
+    (f64.store offset=96 (local.get $entry) (local.get $now))
+    (call $animationDependencyInvalidate (local.get $entry))
+    (i32.const 1))
+
+  ;; The transformed progress of $entry at its animation time, or
+  ;; NaN when its animation applies no effect (Web Animations 1, 4.6 to
+  ;; 4.10): idle, before or after its active interval without the fill of
+  ;; that side, or removed by a replacing animation.
+  (func $animationDependencyProgress (param $entry i32) (result f64)
+    (local $a i32)
+    (local.set $a (call $continuationRequire (i64.load offset=16 (local.get $entry)) (i32.const 28)))
+    (if (i32.eqz (local.get $a)) (then (return (f64.const nan))))
+    (if (i32.eq (i32.load offset=144 (local.get $a)) (global.get $ANIMATION_REPLACE_STATE_REMOVED))
+      (then (return (f64.const nan))))
+    (f64.load offset=$COMPUTED_TIMING_PROGRESS
+      (call $animationComputedTimingAt (local.get $a) (f64.load offset=96 (local.get $entry))
+        (f64.load offset=160 (local.get $a)) (f64.load offset=32 (local.get $entry))
+        (i32.load offset=40 (local.get $entry)) (i32.load offset=44 (local.get $entry))
+        (i32.load offset=48 (local.get $entry)))))
+
+  ;; The value of frame $frame of $entry over the underlying value.
+  (func $animationDependencyFrameValue (param $entry i32) (param $frame i32) (param $underlying f64) (result f64)
+    (local $composite i32)
+    (local.set $composite (i32.load offset=16 (local.get $frame)))
+    (if (i32.eq (local.get $composite) (global.get $ANIMATION_COMPOSITE_AUTO))
+      (then (local.set $composite (i32.load offset=60 (local.get $entry)))))
+    (if (result f64) (i32.eq (local.get $composite) (global.get $ANIMATION_COMPOSITE_REPLACE))
+      (then (f64.load offset=8 (local.get $frame)))
+      (else (f64.add (local.get $underlying) (f64.load offset=8 (local.get $frame))))))
+
+  ;; The interval of keyframes that holds progress $progress (Web
+  ;; Animations 1, "The effect value of a keyframe effect"), among the
+  ;; $count property-specific keyframes at $frames, $stride bytes apart, in
+  ;; offset order, each with its offset f64 at 0, and with offsets 0 and 1:
+  ;; its start and end keyframes ($animationIntervalFrom,
+  ;; $animationIntervalTo) and the distance of $progress through it
+  ;; ($animationIntervalDistance), which the start keyframe's easing
+  ;; transforms. Outside [0, 1] with more than one keyframe at that end,
+  ;; the first keyframe at 0 or the last at 1 is both endpoints, at
+  ;; distance 0.
+  (global $animationIntervalFrom (mut i32) (i32.const 0))
+  (global $animationIntervalTo (mut i32) (i32.const 0))
+  (global $animationIntervalDistance (mut f64) (f64.const 0))
+  (func $animationKeyframeInterval (param $frames i32) (param $count i32) (param $stride i32) (param $progress f64)
+    (local $index i32) (local $start i32) (local $frame i32) (local $offset f64)
+    (local $atZero i32) (local $atOne i32)
+    (local.set $start (i32.const -1))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $offset (f64.load (i32.add (local.get $frames) (i32.mul (local.get $index) (local.get $stride)))))
+      (if (f64.eq (local.get $offset) (f64.const 0)) (then (local.set $atZero (i32.add (local.get $atZero) (i32.const 1)))))
+      (if (f64.eq (local.get $offset) (f64.const 1)) (then (local.set $atOne (i32.add (local.get $atOne) (i32.const 1)))))
+      (if (i32.and (f64.le (local.get $offset) (local.get $progress)) (f64.lt (local.get $offset) (f64.const 1)))
+        (then (local.set $start (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $animationIntervalDistance (f64.const 0))
+    (if (i32.and (f64.lt (local.get $progress) (f64.const 0)) (i32.gt_u (local.get $atZero) (i32.const 1)))
+      (then
+        (global.set $animationIntervalFrom (local.get $frames))
+        (global.set $animationIntervalTo (local.get $frames))
+        (return)))
+    (if (i32.and (f64.ge (local.get $progress) (f64.const 1)) (i32.gt_u (local.get $atOne) (i32.const 1)))
+      (then
+        (global.set $animationIntervalFrom (i32.add (local.get $frames)
+          (i32.mul (i32.sub (local.get $count) (i32.const 1)) (local.get $stride))))
+        (global.set $animationIntervalTo (global.get $animationIntervalFrom))
+        (return)))
+    ;; A negative progress starts at the last keyframe at offset 0.
+    (if (i32.lt_s (local.get $start) (i32.const 0))
+      (then (local.set $start (i32.sub (local.get $atZero) (i32.const 1)))))
+    (local.set $frame (i32.add (local.get $frames) (i32.mul (local.get $start) (local.get $stride))))
+    (global.set $animationIntervalFrom (local.get $frame))
+    (global.set $animationIntervalTo (i32.add (local.get $frame) (local.get $stride)))
+    (global.set $animationIntervalDistance
+      (f64.div (f64.sub (local.get $progress) (f64.load (local.get $frame)))
+        (f64.sub (f64.load (global.get $animationIntervalTo)) (f64.load (local.get $frame))))))
+
+  ;; The interval of the keyframes of $entry that holds transformed
+  ;; progress $progress ($animationKeyframeInterval) and its progress
+  ;; through the start keyframe's easing ($animationDependencyLocal).
+  (global $animationDependencyLocal (mut f64) (f64.const 0))
+  (func $animationDependencyInterval (param $entry i32) (param $progress f64)
+    (call $animationKeyframeInterval (i32.load offset=52 (local.get $entry)) (i32.load offset=56 (local.get $entry))
+      (global.get $ANIMATION_DEPENDENCY_STORED_SIZE) (local.get $progress))
+    (global.set $animationDependencyLocal
+      (if (result f64) (i32.eq (global.get $animationIntervalFrom) (global.get $animationIntervalTo))
+        (then (f64.const 0))
+        (else (call $animationEasedProgress (global.get $animationIntervalDistance)
+          (i32.load offset=20 (global.get $animationIntervalFrom)))))))
+
+  ;; The numeric effect value of $entry at transformed progress $progress
+  ;; over the underlying value: the interpolation of its interval's
+  ;; endpoint values.
+  (func $animationDependencyValue (param $entry i32) (param $progress f64) (param $underlying f64) (result f64)
+    (local $from f64) (local $to f64)
+    (call $animationDependencyInterval (local.get $entry) (local.get $progress))
+    (local.set $from (call $animationDependencyFrameValue (local.get $entry) (global.get $animationIntervalFrom) (local.get $underlying)))
+    (local.set $to (call $animationDependencyFrameValue (local.get $entry) (global.get $animationIntervalTo) (local.get $underlying)))
+    (f64.add (local.get $from) (f64.mul (f64.sub (local.get $to) (local.get $from)) (global.get $animationDependencyLocal))))
+
+  ;; The frame whose value a discrete effect of $entry takes at transformed
+  ;; progress $progress (Web Animations 1, "Discrete animation type"): the
+  ;; interval's start below a local progress of 0.5, else its end.
+  (func $animationDependencyDiscreteFrame (param $entry i32) (param $progress f64) (result i32)
+    (call $animationDependencyInterval (local.get $entry) (local.get $progress))
+    (select (global.get $animationIntervalFrom) (global.get $animationIntervalTo)
+      (f64.lt (global.get $animationDependencyLocal) (f64.const 0.5))))
+
+  ;; Whether $entry applies: an animation's effect unless an important
+  ;; declaration won ($important), a transition's effect unless the
+  ;; after-change style of a style change is resolving
+  ;; ($publicationAfterChangeCapture).
+  (global $animationDependencyAfterChange (mut i32) (i32.const 0))
+  (func $animationDependencyApplies (param $entry i32) (param $important i32) (result i32)
+    (if (result i32) (i32.load offset=88 (local.get $entry))
+      (then (i32.eqz (global.get $animationDependencyAfterChange)))
+      (else (i32.eqz (local.get $important)))))
+
+  ;; The value of property $property of $node over its cascaded value
+  ;; $underlying: the effects of its animations in composite order, each
+  ;; over the result of the ones before it; with $important (an important
+  ;; declaration won the cascade), only the transitions' effects. Each entry
+  ;; keeps the cascaded value for animation_dependency_commit.
+  (global $animationDependencyImportantNow (mut i32) (i32.const 0))
+  (func $animationDependencyApply (param $node i32) (param $property i32) (param $underlying f64) (param $important i32)
+    (result f64)
+    (local $handle i64) (local $entry i32)
+    (if (i32.eqz (global.get $animationDependencies)) (then (return (local.get $underlying))))
+    (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $node))))
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.and (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $handle))
+            (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $property)))
+        (then (f64.store offset=72 (local.get $entry) (local.get $underlying))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (global.set $animationDependencyImportantNow (local.get $important))
+    (call $animationDependencyCompose (local.get $handle) (local.get $property) (local.get $underlying) (f64.const inf)))
+
+  ;; The effects on $property of element $handle with a composite order up
+  ;; to $through, in that order, over $underlying.
+  (func $animationDependencyCompose (param $handle i64) (param $property i32) (param $underlying f64) (param $through f64)
+    (result f64)
+    (local $entry i32) (local $best i32) (local $after f64) (local $progress f64)
+    (local.set $after (f64.const -inf))
+    (block $applied (loop $next
+      ;; The entry of the smallest composite order after $after.
+      (local.set $best (i32.const 0))
+      (local.set $entry (global.get $animationDependencies))
+      (block $scanned (loop $entries
+        (br_if $scanned (i32.eqz (local.get $entry)))
+        (if (i32.and
+              (i32.and (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $handle))
+                (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $property)))
+              (i32.and
+                (i32.and (f64.gt (f64.load offset=24 (local.get $entry)) (local.get $after))
+                  (f64.le (f64.load offset=24 (local.get $entry)) (local.get $through)))
+                (i32.or (i32.eqz (local.get $best))
+                  (f64.lt (f64.load offset=24 (local.get $entry)) (f64.load offset=24 (local.get $best))))))
+          (then (local.set $best (local.get $entry))))
+        (local.set $entry (i32.load (local.get $entry)))
+        (br $entries)))
+      (br_if $applied (i32.eqz (local.get $best)))
+      (local.set $after (f64.load offset=24 (local.get $best)))
+      (local.set $progress (call $animationDependencyProgress (local.get $best)))
+      (if (i32.and (f64.eq (local.get $progress) (local.get $progress))
+            (call $animationDependencyApplies (local.get $best) (global.get $animationDependencyImportantNow)))
+        (then (local.set $underlying
+          (call $animationDependencyValue (local.get $best) (local.get $progress) (local.get $underlying)))))
+      (br $next)))
+    (local.get $underlying))
+
+  ;; The value of $property that animation $animation commits
+  ;; (commitStyles(), Web Animations 1, 6.4): its element's effects on the
+  ;; property composed through the animation's, over the cascaded value of
+  ;; the element's last resolution. NaN when the animation holds no effect
+  ;; on the property or its element never resolved with it.
+  (func (export "animation_dependency_commit") (param $animation i64) (param $property i32) (result f64)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.and (i64.eq (i64.load offset=16 (local.get $entry)) (local.get $animation))
+            (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $property)))
+        (then
+          (global.set $animationDependencyImportantNow (i32.const 0))
+          (return (call $animationDependencyCompose (i64.load offset=8 (local.get $entry)) (local.get $property)
+            (f64.load offset=72 (local.get $entry)) (f64.load offset=24 (local.get $entry))))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (f64.const nan))
+
+  ;; Sets the animation time of the entries of document $document to $now.
+  ;; Each element whose animation's progress changed resolves again.
+  (func (export "animation_dependency_time") (param $document i64) (param $now f64)
+    (local $node i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $document)))
+    (if (i32.eqz (local.get $node)) (then (return)))
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.and (call $animationDependencyNodeLive (i64.load offset=8 (local.get $entry)))
+            (i32.eq (call $computedOwnerDocument (i32.wrap_i64 (i64.load offset=8 (local.get $entry)))) (local.get $node)))
+        (then (call $animationDependencySample (local.get $entry) (local.get $now))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries))))
+  ;; Sets the time of $entry to $now; when its progress changed, its
+  ;; element resolves again.
+  (func $animationDependencySample (param $entry i32) (param $now f64)
+    (local $progress f64) (local $last f64)
+    (f64.store offset=96 (local.get $entry) (local.get $now))
+    (local.set $progress (call $animationDependencyProgress (local.get $entry)))
+    (local.set $last (f64.load offset=64 (local.get $entry)))
+    (if (i32.eqz (i32.or (f64.eq (local.get $progress) (local.get $last))
+          (i32.and (f64.ne (local.get $progress) (local.get $progress)) (f64.ne (local.get $last) (local.get $last)))))
+      (then
+        (f64.store offset=64 (local.get $entry) (local.get $progress))
+        (call $animationDependencyInvalidate (local.get $entry)))))
+  ;; Sets the time of the entries of animation $animation to $now.
+  (func $animationDependencySampleAnimation (param $animation i64) (param $now f64)
+    (local $entry i32)
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i64.eq (i64.load offset=16 (local.get $entry)) (local.get $animation))
+        (then (call $animationDependencySample (local.get $entry) (local.get $now))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries))))
+
+  ;; The count of custom property effects of $node: the own custom property
+  ;; entries that $animationDependencyCustomApply can add.
+  (func $animationDependencyCustomCount (param $node i32) (result i32)
+    (local $handle i64) (local $entry i32) (local $count i32)
+    (if (i32.eqz (global.get $animationDependencies)) (then (return (i32.const 0))))
+    (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $node))))
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.and (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $handle))
+            (i32.eq (i32.load offset=4 (local.get $entry)) (global.get $ANIMATION_DEPENDENCY_CUSTOM)))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (local.get $count))
+
+  ;; Applies the custom property effects of $node to the own custom
+  ;; property list of computed resolution ($computedOwn), before var()
+  ;; substitution: for each animated name, the effects in composite order,
+  ;; each a discrete one (Web Animations 1; an unregistered custom property
+  ;; animates discretely) whose frame of the underlying value keeps the
+  ;; value below it. The value an effect gives becomes an own declared
+  ;; entry after the cascaded ones, so it wins; an important declaration of
+  ;; the name keeps the cascaded value.
+  (func $animationDependencyCustomApply (param $node i32)
+    (local $handle i64) (local $entry i32) (local $prior i32) (local $seen i32)
+    (local $best i32) (local $after f64) (local $other i32) (local $progress f64) (local $frame i32)
+    (local $value i32) (local $length i32) (local $own i32) (local $important i32)
+    (if (i32.eqz (global.get $animationDependencies)) (then (return)))
+    (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $node))))
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (block $next
+        (br_if $next (i32.or (i64.ne (i64.load offset=8 (local.get $entry)) (local.get $handle))
+          (i32.ne (i32.load offset=4 (local.get $entry)) (global.get $ANIMATION_DEPENDENCY_CUSTOM))))
+        ;; Each name once: at its first entry in the list.
+        (local.set $seen (i32.const 0))
+        (local.set $prior (global.get $animationDependencies))
+        (block $scanned (loop $priors
+          (br_if $scanned (i32.eq (local.get $prior) (local.get $entry)))
+          (if (i32.and (i64.eq (i64.load offset=8 (local.get $prior)) (local.get $handle))
+                (call $animationDependencyIs (local.get $prior) (global.get $ANIMATION_DEPENDENCY_CUSTOM)
+                  (i32.load offset=80 (local.get $entry)) (i32.load offset=84 (local.get $entry))))
+            (then (local.set $seen (i32.const 1))))
+          (local.set $prior (i32.load (local.get $prior)))
+          (br $priors)))
+        (br_if $next (local.get $seen))
+        (local.set $important (call $animationDependencyImportant
+          (i32.load offset=80 (local.get $entry)) (i32.load offset=84 (local.get $entry))))
+        ;; The effects on the name in composite order.
+        (local.set $value (i32.const 0))
+        (local.set $length (i32.const -1))
+        (local.set $after (f64.const -inf))
+        (block $composed (loop $ordered
+          (local.set $best (i32.const 0))
+          (local.set $other (global.get $animationDependencies))
+          (block $found (loop $others
+            (br_if $found (i32.eqz (local.get $other)))
+            (if (i32.and
+                  (i32.and (i64.eq (i64.load offset=8 (local.get $other)) (local.get $handle))
+                    (call $animationDependencyIs (local.get $other) (global.get $ANIMATION_DEPENDENCY_CUSTOM)
+                      (i32.load offset=80 (local.get $entry)) (i32.load offset=84 (local.get $entry))))
+                  (i32.and (f64.gt (f64.load offset=24 (local.get $other)) (local.get $after))
+                    (i32.or (i32.eqz (local.get $best))
+                      (f64.lt (f64.load offset=24 (local.get $other)) (f64.load offset=24 (local.get $best))))))
+              (then (local.set $best (local.get $other))))
+            (local.set $other (i32.load (local.get $other)))
+            (br $others)))
+          (br_if $composed (i32.eqz (local.get $best)))
+          (local.set $after (f64.load offset=24 (local.get $best)))
+          (local.set $progress (call $animationDependencyProgress (local.get $best)))
+          (if (i32.and (f64.eq (local.get $progress) (local.get $progress))
+                (call $animationDependencyApplies (local.get $best) (local.get $important)))
+            (then
+              (local.set $frame (call $animationDependencyDiscreteFrame (local.get $best) (local.get $progress)))
+              (if (i32.ne (i32.load offset=12 (local.get $frame)) (i32.const -1))
+                (then
+                  (local.set $value (i32.load offset=8 (local.get $frame)))
+                  (local.set $length (i32.load offset=12 (local.get $frame)))))))
+          (br $ordered)))
+        (br_if $next (i32.eq (local.get $length) (i32.const -1)))
+        (local.set $own (call $computedOwnEntry (global.get $computedOwnCount)))
+        (i32.store (local.get $own) (i32.load offset=80 (local.get $entry)))
+        (i32.store offset=4 (local.get $own) (i32.load offset=84 (local.get $entry)))
+        (i32.store offset=8 (local.get $own) (local.get $value))
+        (i32.store offset=12 (local.get $own) (local.get $length))
+        (i32.store offset=16 (local.get $own) (i32.const 0))
+        (i32.store offset=20 (local.get $own) (call $cascadeRegistrationFind
+          (i32.load offset=80 (local.get $entry)) (i32.load offset=84 (local.get $entry))))
+        (global.set $computedOwnCount (i32.add (global.get $computedOwnCount) (i32.const 1))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries))))
+
+  ;; Whether an animation of $node holds an entry for $property.
+  (func $animationDependencyTargets (param $node i32) (param $property i32) (result i32)
+    (local $handle i64) (local $entry i32)
+    (if (i32.eqz (global.get $animationDependencies)) (then (return (i32.const 0))))
+    (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $node))))
+    (local.set $entry (global.get $animationDependencies))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.and (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $handle))
+            (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $property)))
+        (then (return (i32.const 1))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; Whether the finished cascade's declaration of the property named
+  ;; ($name, $length) is important: an important declaration wins over the
+  ;; animation origin (CSS Cascade 5, 6.1).
+  (func $animationDependencyImportant (param $name i32) (param $length i32) (result i32)
+    (local $index i32) (local $candidate i32)
+    (block $done (loop $results
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cascadeResultCount)))
+      (local.set $candidate (i32.load (i32.add (global.get $cascadeResultPointer) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (call $stringsEqual (i32.load offset=4 (local.get $candidate)) (i32.load offset=8 (local.get $candidate))
+            (local.get $name) (local.get $length))
+        (then (return (i32.ne (i32.load offset=20 (local.get $candidate)) (i32.const 0)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $results)))
+    (i32.const 0))
+
+  ;; The entry named ($name, $length) among $count declaration entries at
+  ;; $entries (16 bytes each: name, name length, value, value length), or 0.
+  (func $computedEntriesFind (param $entries i32) (param $count i32) (param $name i32) (param $length i32) (result i32)
+    (local $index i32) (local $entry i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (i32.add (local.get $entries) (i32.shl (local.get $index) (i32.const 4))))
+      (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $name) (local.get $length))
+        (then (return (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (i32.const 0))
+
+  ;; The after-change engine records of publication $publication, for the
+  ;; transitions a style change starts (CSS Transitions 1, 3: the
+  ;; after-change style excludes the effects of transitions). Each row of
+  ;; an element box (no pseudo-element) that declares transitions and whose
+  ;; element holds a transition effect of computed resolution (font-size)
+  ;; lowers again without the transitions' effects, then its element
+  ;; resolves with them again. Publication @152: 8 bytes per row (owned
+  ;; bytes in the form of engine_record_published_row: pointer, length),
+  ;; pointer 0 for a row whose published row is its after-change record;
+  ;; 0 when no row has one. Runs on the scene build that the publication
+  ;; lowered ($sceneOutput), when the publication is made or restyled, so
+  ;; the frame surface reads the records whatever scene build follows. 1
+  ;; done, 0 with the error set.
+  (func $publicationAfterChangeCapture (param $publication i32) (result i32)
+    (local $count i32) (local $row i32) (local $identity i32) (local $source i32) (local $kind i32)
+    (local $handle i64) (local $table i32) (local $length i32) (local $copy i32)
+    (call $publicationAfterChangeFree (local.get $publication))
+    (if (i32.eqz (global.get $animationDependencies)) (then (return (i32.const 1))))
+    (local.set $count (i32.load offset=4 (local.get $publication)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $row) (local.get $count)))
+      (block $next
+        (local.set $identity (call $publicationIdentity (local.get $publication) (local.get $row)))
+        (br_if $next (i32.eqz (i32.and (i32.load16_u offset=2 (local.get $identity)) (global.get $SCENE_BOX_FLAG_TRANSITIONS))))
+        (br_if $next (call $scenePseudoKind (i32.load8_u (local.get $identity))))
+        (br_if $next (i32.eqz (call $frameHoldsDependencyTransition (i64.load offset=8 (local.get $identity)))))
+        (local.set $source (i32.add (global.get $sceneOutput) (i32.mul (local.get $row) (global.get $SceneBuildBox_SIZE))))
+        (local.set $kind (i32.load8_u (i32.add (local.get $source) (global.get $SceneBuildBox_kind))))
+        (local.set $handle (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_context))))
+        (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 11)))
+          (then (local.set $handle (i64.load (i32.add (local.get $source) (global.get $SceneBuildBox_handle))))))
+        (br_if $next (i32.eqz (call $frameHoldsDependencyTransition (local.get $handle))))
+        (if (i32.eqz (local.get $table))
+          (then
+            (local.set $table (call $tryAllocate (i32.shl (local.get $count) (i32.const 3))))
+            (if (i32.eqz (local.get $table))
+              (then (call $coreTransportAllocationError (i32.shl (local.get $count) (i32.const 3))) (return (i32.const 0))))
+            (memory.fill (local.get $table) (i32.const 0) (i32.shl (local.get $count) (i32.const 3)))
+            (i32.store offset=152 (local.get $publication) (local.get $table))))
+        ;; The element resolves again in this operation: its record of the
+        ;; publication's lowering holds for the operation ($computedPass).
+        (call $rotateTransient)
+        (global.set $animationDependencyAfterChange (i32.const 1))
+        (call $computedMarkStale (local.get $handle))
+        (call $nodeMemoInvalidate)
+        (local.set $length (call $coreTransportPublishSceneBox (local.get $source)))
+        (global.set $animationDependencyAfterChange (i32.const 0))
+        (call $computedMarkStale (local.get $handle))
+        (call $nodeMemoInvalidate)
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (br_if $next (i32.eqz (local.get $length)))
+        (local.set $length (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord)))
+        (local.set $copy (call $tryAllocate (local.get $length)))
+        (if (i32.eqz (local.get $copy))
+          (then (call $coreTransportAllocationError (local.get $length)) (return (i32.const 0))))
+        (memory.copy (local.get $copy) (global.get $engineRecord) (local.get $length))
+        (i32.store (i32.add (local.get $table) (i32.shl (local.get $row) (i32.const 3))) (local.get $copy))
+        (i32.store offset=4 (i32.add (local.get $table) (i32.shl (local.get $row) (i32.const 3))) (local.get $length)))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rows)))
+    (i32.const 1))
+
+  ;; The after-change record of row $row of publication $publication (its
+  ;; pointer and length at the result), or 0 when its published row is
+  ;; its after-change record.
+  (func $publicationAfterChange (param $publication i32) (param $row i32) (result i32)
+    (local $entry i32)
+    (if (i32.eqz (i32.load offset=152 (local.get $publication))) (then (return (i32.const 0))))
+    (local.set $entry (i32.add (i32.load offset=152 (local.get $publication)) (i32.shl (local.get $row) (i32.const 3))))
+    (select (local.get $entry) (i32.const 0) (i32.ne (i32.load (local.get $entry)) (i32.const 0))))
+
+  (func $publicationAfterChangeFree (param $publication i32)
+    (local $table i32) (local $row i32)
+    (local.set $table (i32.load offset=152 (local.get $publication)))
+    (if (i32.eqz (local.get $table)) (then (return)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $row) (i32.load offset=4 (local.get $publication))))
+      (call $free (i32.load (i32.add (local.get $table) (i32.shl (local.get $row) (i32.const 3)))))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rows)))
+    (call $free (local.get $table))
+    (i32.store offset=152 (local.get $publication) (i32.const 0)))

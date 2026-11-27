@@ -109,40 +109,6 @@ function createTokenListObject(binding) {
   return list;
 }
 
-const utf16Apply = Reflect.apply;
-const utf16CharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-const utf16FromCharCode = String.fromCharCode;
-
-// UTF16LE is deliberately not TextEncoder/TextDecoder: dataset property
-// transport must distinguish every lone surrogate from U+FFFD.
-function tokenInput(core, value) {
-  const bytes = new Uint8Array(value.length * 2);
-  for (let index = 0; index < value.length; index += 1) {
-    const unit = utf16CharCodeAt(value, index);
-    bytes[index * 2] = unit;
-    bytes[index * 2 + 1] = unit >>> 8;
-  }
-  return core.byteInput(bytes);
-}
-
-function tokenOutput(core, operation) {
-  const bytes = core.outputBytes(operation);
-  const length = bytes.length;
-  let text = "";
-  for (let offset = 0; offset < length; offset += 8192) {
-    const count = Math.min(4096, (length - offset) / 2);
-    const units = new Uint16Array(count);
-    for (let index = 0; index < count; index += 1) {
-      const at = offset + index * 2;
-      units[index] = bytes[at] | bytes[at + 1] << 8;
-    }
-    // Reflect.apply reads array-like indices without an iterator or spread.
-    // Primitive concatenation avoids any authored Array.prototype.join hook.
-    text += utf16Apply(utf16FromCharCode, undefined, units);
-  }
-  return text;
-}
-
 // A DOMTokenList over the attribute `attributeName` (DOM). The core owns
 // the token set (token_list_*): the ordered set parse, validation and the
 // operations. The update steps set the attribute through the element's
@@ -171,22 +137,29 @@ export function createTokenList(element, attributeName) {
 
 export function createDataset(element) {
   const core = element._domCore;
-  const name = (property) => {
-    const input = tokenInput(core, String(property));
-    core.status("dataset_binding_name", input[0], input[1]);
-    return tokenOutput(core, "dataset_binding_name");
-  };
-  // The baseline has no ownKeys/has/getOwnPropertyDescriptor trap. Enumeration
-  // therefore concerns only the ordinary target, never the data-* attributes.
+  // A string property is a name of the map (HTML DOMStringMap, the core's
+  // dataset_*); a symbol is a property of the ordinary target.
+  const value = (property) => core.string("dataset_get", element._coreHandle, ...core.input(property)) ?? undefined;
+  const names = () => (core.string("dataset_names", element._coreHandle) ?? "").split(" ").slice(0, -1);
   return new Proxy({}, createDatasetTrapsBinding({
-    get: (_, property) => element.getAttribute(name(property)) ?? undefined,
-    set(_, property, value) {
-      element.setAttribute(name(property), value);
+    get: (target, property) => typeof property === "string" ? value(property) : Reflect.get(target, property),
+    set(target, property, newValue) {
+      if (typeof property !== "string") return Reflect.set(target, property, newValue);
+      core.status("dataset_set", element._coreHandle, ...core.input(property), ...core.input(String(newValue)));
       return true;
     },
-    deleteProperty(_, property) {
-      element.removeAttribute(name(property));
+    has: (target, property) => typeof property === "string" ? value(property) !== undefined : Reflect.has(target, property),
+    deleteProperty(target, property) {
+      if (typeof property !== "string") return Reflect.deleteProperty(target, property);
+      core.status("dataset_delete", element._coreHandle, ...core.input(property));
       return true;
+    },
+    ownKeys: (target) => [...names(), ...Reflect.ownKeys(target)],
+    getOwnPropertyDescriptor(target, property) {
+      const found = typeof property === "string" ? value(property) : undefined;
+      return found === undefined
+        ? Reflect.getOwnPropertyDescriptor(target, property)
+        : { value: found, writable: true, enumerable: true, configurable: true };
     },
   }));
 }

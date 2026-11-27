@@ -1,0 +1,561 @@
+  ;; The image loading of img elements (HTML Standard 4.8.4.3.5 "update the
+  ;; image data", for an img without srcset or picture): the state of each
+  ;; element's current request, the generation that each update advances,
+  ;; the delay of its document's load event, the list of available images of
+  ;; each document, and the values of the HTMLImageElement members. The
+  ;; host fetches and decodes, resolves URLs, runs tasks and fires events;
+  ;; each export returns the IMAGE_ACTION that the host performs next. The
+  ;; order of events and the member values follow Chrome.
+  ;;
+  ;; Request cell (72 bytes): next0, generation4, node handle8 (i64), the
+  ;; document whose load event the request delays16 (i64, 0 for none),
+  ;; state24 (IMAGE_STATE_*), pending28 (an update waits for its request),
+  ;; current URL32/36, requested URL40/44, natural width48 (f64), natural
+  ;; height56 (f64), host image entry64 (0 for none).
+  ;;
+  ;; Available image (48 bytes): next0, document8 (i64), URL16/20, natural
+  ;; width24 (f64), natural height32 (f64), host image entry40.
+  (global $imageRequests (mut i32) (i32.const 0))
+  (global $imageAvailable (mut i32) (i32.const 0))
+  ;; The document that the last release left without a delaying request.
+  (global $imageReleasedDocument (mut i64) (i64.const 0))
+
+  (global $IMAGE_STATE_UNAVAILABLE i32 (i32.const 0))
+  (global $IMAGE_STATE_COMPLETE i32 (i32.const 1))
+  (global $IMAGE_STATE_BROKEN i32 (i32.const 2))
+
+  ;; What the host does after an image export.
+  ;; - NONE: nothing.
+  ;; - AVAILABLE: the request completed from the list of available images:
+  ;;   reject the waiting decode() requests, register the image entry
+  ;;   (image_entry) for the element's resource record, and queue the load
+  ;;   event task.
+  ;; - AWAIT_STABLE: reject the waiting decode() requests and call
+  ;;   image_continue in a microtask.
+  ;; - FETCH: fetch and decode the requested URL, then call
+  ;;   image_fetch_complete or image_fetch_failed.
+  ;; - ERROR_EVENT: reject the waiting decode() requests and queue the error
+  ;;   event task.
+  ;; - FAIL_SILENT: reject the waiting decode() requests.
+  ;; - LOAD_EVENT: queue the load event task, then a task that resolves the
+  ;;   waiting decode() requests.
+  (global $IMAGE_ACTION_NONE i32 (i32.const 0))
+  (global $IMAGE_ACTION_AVAILABLE i32 (i32.const 1))
+  (global $IMAGE_ACTION_AWAIT_STABLE i32 (i32.const 2))
+  (global $IMAGE_ACTION_FETCH i32 (i32.const 3))
+  (global $IMAGE_ACTION_ERROR_EVENT i32 (i32.const 4))
+  (global $IMAGE_ACTION_FAIL_SILENT i32 (i32.const 5))
+  (global $IMAGE_ACTION_LOAD_EVENT i32 (i32.const 6))
+
+  ;; The relevant mutations of an img (HTML Standard 4.8.4.3.6) that the host
+  ;; reports to image_mutation_updates.
+  (global $IMAGE_MUTATION_ATTRIBUTE i32 (i32.const 0))
+  (global $IMAGE_MUTATION_ADOPTED i32 (i32.const 1))
+  (global $IMAGE_MUTATION_CLONED i32 (i32.const 2))
+
+  ;; The answer of image_decode.
+  (global $IMAGE_DECODE_REJECT i32 (i32.const 0))
+  (global $IMAGE_DECODE_WAIT i32 (i32.const 1))
+  (global $IMAGE_DECODE_SETTLE i32 (i32.const 2))
+
+  ;; Whether $node (index $index) is an HTML img element.
+  (func $imageElementIs (param $node i32) (param $index i32) (result i32)
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (call $formHtmlTag (local.get $index) (i32.const 0x036cdb90) (i32.const 3)))
+
+  ;; The src attribute record of $node, or 0.
+  (func $imageSource (param $node i32) (result i32)
+    (call $findAttribute (local.get $node) (i32.const 0x036e7080) (i32.const 3)))
+
+  ;; Whether $node has a src attribute with a value other than the empty
+  ;; string.
+  (func $imageSourceSelected (param $node i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $imageSource (local.get $node)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (i32.ne (i32.load offset=40 (local.get $attribute)) (i32.const 0)))
+
+  ;; The request cell of $handle, or 0; with $create, a new cell.
+  (func $imageCell (param $handle i64) (param $create i32) (result i32)
+    (local $cell i32)
+    (local.set $cell (global.get $imageRequests))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle)) (then (return (local.get $cell))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (if (i32.eqz (local.get $create)) (then (return (i32.const 0))))
+    (local.set $cell (call $allocate (i32.const 72)))
+    (memory.fill (local.get $cell) (i32.const 0) (i32.const 72))
+    (i32.store (local.get $cell) (global.get $imageRequests))
+    (i64.store offset=8 (local.get $cell) (local.get $handle))
+    (global.set $imageRequests (local.get $cell))
+    (local.get $cell))
+
+  ;; Replaces the string at $offset of $record with a copy of $pointer and
+  ;; $length.
+  (func $imageSetString (param $record i32) (param $offset i32) (param $pointer i32) (param $length i32)
+    (local $field i32) (local $copy i32)
+    (local.set $field (i32.add (local.get $record) (local.get $offset)))
+    (if (local.get $length)
+      (then (local.set $copy (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))))
+    (if (i32.load (local.get $field)) (then (call $free (i32.load (local.get $field)))))
+    (i32.store (local.get $field) (local.get $copy))
+    (i32.store offset=4 (local.get $field) (select (local.get $length) (i32.const 0) (local.get $copy))))
+
+  ;; Whether a request cell delays the load event of document $document.
+  (func $imageDelays (param $document i64) (result i32)
+    (local $cell i32)
+    (local.set $cell (global.get $imageRequests))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i64.eq (i64.load offset=16 (local.get $cell)) (local.get $document)) (then (return (i32.const 1))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (i32.const 0))
+
+  ;; Ends the load event delay of $cell. When its document has no other
+  ;; delaying request, that document becomes image_released_document.
+  (func $imageRelease (param $cell i32)
+    (local $document i64)
+    (local.set $document (i64.load offset=16 (local.get $cell)))
+    (if (i64.eqz (local.get $document)) (then (return)))
+    (i64.store offset=16 (local.get $cell) (i64.const 0))
+    (if (i32.eqz (call $imageDelays (local.get $document)))
+      (then (global.set $imageReleasedDocument (local.get $document)))))
+
+  ;; Sets the state, current URL and natural size of $cell, and drops its
+  ;; image entry.
+  (func $imageSetState (param $cell i32) (param $state i32) (param $pointer i32) (param $length i32)
+    (i32.store offset=24 (local.get $cell) (local.get $state))
+    (call $imageSetString (local.get $cell) (i32.const 32) (local.get $pointer) (local.get $length))
+    (f64.store offset=48 (local.get $cell) (f64.const 0))
+    (f64.store offset=56 (local.get $cell) (f64.const 0))
+    (i32.store offset=64 (local.get $cell) (i32.const 0)))
+
+  ;; The available image of $url in document $document, or 0.
+  (func $imageAvailableFind (param $document i64) (param $url i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (global.get $imageAvailable))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.and (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $document))
+            (call $stringsEqual (i32.load offset=16 (local.get $entry)) (i32.load offset=20 (local.get $entry))
+              (local.get $url) (local.get $length)))
+        (then (return (local.get $entry))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; The request cell of live element $handle for an export: 0 without an
+  ;; error when the element has none.
+  (func $imageRequireCell (param $handle i64) (result i32)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (call $imageCell (local.get $handle) (i32.const 0)))
+
+  ;; Whether a mutation of element $handle restarts its image data update:
+  ;; a change of the src attribute ($name) of an HTML img, an HTML img
+  ;; adopted into another document, or a cloned HTML img with a src
+  ;; attribute.
+  (func (export "image_mutation_updates") (param $handle i64) (param $mutation i32)
+    (param $name i32) (param $nameLength i32) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $imageElementIs (local.get $node) (i32.wrap_i64 (local.get $handle)))) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $mutation) (global.get $IMAGE_MUTATION_ATTRIBUTE))
+      (then (return (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036e7080) (i32.const 3)))))
+    (if (i32.eq (local.get $mutation) (global.get $IMAGE_MUTATION_CLONED))
+      (then (return (i32.ne (call $imageSource (local.get $node)) (i32.const 0)))))
+    (i32.const 1))
+
+  ;; The HTML img elements under $root (a document or a fragment), in tree
+  ;; order, that have a src attribute and no request yet: the images that
+  ;; the parser or fragment parsing made. A list of u64 node handles as
+  ;; standard output; its length the result.
+  (func (export "image_parsed_elements") (param $root i64) (result i32)
+    (local $rootIndex i32) (local $index i32) (local $node i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (global.set $formListCount (i32.const 0))
+    (local.set $rootIndex (i32.wrap_i64 (local.get $root)))
+    (local.set $index (i32.load offset=20 (call $selectionNode (local.get $rootIndex))))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $node (call $selectionNode (local.get $index)))
+      (if (i32.and (call $imageElementIs (local.get $node) (local.get $index))
+            (i32.and (i32.ne (call $imageSource (local.get $node)) (i32.const 0))
+              (i32.eqz (call $imageCell (call $handleForIndex (local.get $index)) (i32.const 0)))))
+        (then (call $formListPush (local.get $index))))
+      (local.set $index (call $formNext (local.get $index) (local.get $rootIndex)))
+      (br $nodes)))
+    (call $formListOutput))
+
+  ;; Starts "update the image data" for element $handle. $active: the
+  ;; element's document has a browsing context (a window). $url: the src
+  ;; attribute resolved against the document base URL, empty when it does
+  ;; not parse. Returns NONE (no browsing context), AVAILABLE or
+  ;; AWAIT_STABLE.
+  (func (export "image_update") (param $handle i64) (param $active i32)
+    (param $url i32) (param $urlLength i32) (result i32)
+    (local $node i32) (local $cell i32) (local $document i64) (local $available i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (global.get $IMAGE_ACTION_NONE))))
+    (if (i32.eqz (local.get $active)) (then (return (global.get $IMAGE_ACTION_NONE))))
+    (local.set $cell (call $imageCell (local.get $handle) (i32.const 1)))
+    (i32.store offset=4 (local.get $cell) (i32.add (i32.load offset=4 (local.get $cell)) (i32.const 1)))
+    (i32.store offset=28 (local.get $cell) (i32.const 0))
+    (call $imageRelease (local.get $cell))
+    (local.set $document (call $nodeDocumentHandle (local.get $node) (i32.wrap_i64 (local.get $handle))))
+    (if (i32.and (call $imageSourceSelected (local.get $node)) (i32.ne (local.get $urlLength) (i32.const 0)))
+      (then (local.set $available (call $imageAvailableFind (local.get $document) (local.get $url) (local.get $urlLength)))))
+    (i64.store offset=16 (local.get $cell) (local.get $document))
+    (if (i64.eq (global.get $imageReleasedDocument) (local.get $document))
+      (then (global.set $imageReleasedDocument (i64.const 0))))
+    (if (local.get $available)
+      (then
+        ;; The list of available images has the URL: the image is complete
+        ;; at once, and its load event is a task, which the window load
+        ;; event waits for, as in Chrome.
+        (call $imageSetState (local.get $cell) (global.get $IMAGE_STATE_COMPLETE) (local.get $url) (local.get $urlLength))
+        (f64.store offset=48 (local.get $cell) (f64.load offset=24 (local.get $available)))
+        (f64.store offset=56 (local.get $cell) (f64.load offset=32 (local.get $available)))
+        (i32.store offset=64 (local.get $cell) (i32.load offset=40 (local.get $available)))
+        (return (global.get $IMAGE_ACTION_AVAILABLE))))
+    (i32.store offset=28 (local.get $cell) (i32.const 1))
+    (global.get $IMAGE_ACTION_AWAIT_STABLE))
+
+  ;; The generation of element $handle's request: each image_update
+  ;; advances it.
+  (func (export "image_generation") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.load offset=4 (local.get $cell)))
+
+  ;; The request cell of element $handle when $generation is its
+  ;; generation, else 0: the result of an older update is ignored. A freed
+  ;; node has dropped its cell, so a step that outlives its element finds
+  ;; none.
+  (func $imageCurrent (param $handle i64) (param $generation i32) (result i32)
+    (local $cell i32)
+    (local.set $cell (call $imageCell (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $cell)) (local.get $generation)) (then (return (i32.const 0))))
+    (local.get $cell))
+
+  (func (export "image_current") (param $handle i64) (param $generation i32) (result i32)
+    (call $beginOperation)
+    (i32.ne (call $imageCurrent (local.get $handle) (local.get $generation)) (i32.const 0)))
+
+  ;; The request of $cell fails: broken with the current URL $pointer and
+  ;; $length; with $fire, an error event, else the delay ends.
+  (func $imageFail (param $cell i32) (param $pointer i32) (param $length i32) (param $fire i32) (result i32)
+    (call $imageSetState (local.get $cell) (global.get $IMAGE_STATE_BROKEN) (local.get $pointer) (local.get $length))
+    (i32.store offset=28 (local.get $cell) (i32.const 0))
+    (if (local.get $fire) (then (return (global.get $IMAGE_ACTION_ERROR_EVENT))))
+    (call $imageRelease (local.get $cell))
+    (global.get $IMAGE_ACTION_FAIL_SILENT))
+
+  ;; The steps of "update the image data" after "await a stable state", for
+  ;; generation $generation. $url as for image_update. Returns NONE (a later
+  ;; update replaced the request), ERROR_EVENT, FAIL_SILENT or FETCH.
+  (func (export "image_continue") (param $handle i64) (param $generation i32)
+    (param $url i32) (param $urlLength i32) (result i32)
+    (local $cell i32) (local $node i32) (local $attribute i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageCurrent (local.get $handle) (local.get $generation)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $IMAGE_ACTION_NONE))))
+    (local.set $node (call $requireNode (local.get $handle)))
+    (local.set $attribute (call $imageSource (local.get $node)))
+    ;; No selected source: an empty src fires error, a missing one nothing.
+    (if (i32.eqz (local.get $attribute))
+      (then (return (call $imageFail (local.get $cell) (i32.const 0) (i32.const 0) (i32.const 0)))))
+    (if (i32.eqz (i32.load offset=40 (local.get $attribute)))
+      (then (return (call $imageFail (local.get $cell) (i32.const 0) (i32.const 0) (i32.const 1)))))
+    (if (i32.eqz (local.get $urlLength))
+      (then (return (call $imageFail (local.get $cell)
+        (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 1)))))
+    ;; The request of the new URL replaces the current request at once, as
+    ;; in Chrome: until it completes, the image has no natural size and no
+    ;; current URL.
+    (call $imageSetState (local.get $cell) (global.get $IMAGE_STATE_UNAVAILABLE) (i32.const 0) (i32.const 0))
+    (call $imageSetString (local.get $cell) (i32.const 40) (local.get $url) (local.get $urlLength))
+    (global.get $IMAGE_ACTION_FETCH))
+
+  ;; The fetch or decode of generation $generation failed: the element's
+  ;; resource record fails, and the request is broken. Returns NONE (a
+  ;; later update replaced the request) or ERROR_EVENT.
+  (func (export "image_fetch_failed") (param $handle i64) (param $generation i32) (result i32)
+    (local $cell i32) (local $resource i64) (local $entry i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageCurrent (local.get $handle) (local.get $generation)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $IMAGE_ACTION_NONE))))
+    (local.set $resource (call $sceneResourceNode (local.get $handle)))
+    (if (i64.ne (local.get $resource) (i64.const 0))
+      (then
+        (local.set $entry (call $continuationRequire (local.get $resource) (i32.const 64)))
+        (if (local.get $entry)
+          (then (drop (call $resourceUpdate (local.get $entry) (global.get $RESOURCE_FAILED)
+            (f64.const 0) (f64.const 0) (i32.const 0) (i32.const 1) (i32.const 0)))))))
+    (if (global.get $errorKind) (then (return (global.get $IMAGE_ACTION_NONE))))
+    (call $imageFail (local.get $cell) (i32.load offset=40 (local.get $cell)) (i32.load offset=44 (local.get $cell)) (i32.const 1)))
+
+  ;; The request of generation $generation completed with the decoded
+  ;; natural size and the host's image entry $entry: the image is complete
+  ;; with its natural size rounded, and the document's list of available
+  ;; images gets its URL. Returns NONE (a later update replaced the
+  ;; request) or LOAD_EVENT.
+  (func (export "image_fetch_complete") (param $handle i64) (param $generation i32)
+    (param $width f64) (param $height f64) (param $entry i32) (result i32)
+    (local $cell i32) (local $available i32) (local $document i64)
+    (call $beginOperation)
+    (local.set $cell (call $imageCurrent (local.get $handle) (local.get $generation)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $IMAGE_ACTION_NONE))))
+    (call $imageSetState (local.get $cell) (global.get $IMAGE_STATE_COMPLETE)
+      (i32.load offset=40 (local.get $cell)) (i32.load offset=44 (local.get $cell)))
+    (f64.store offset=48 (local.get $cell) (f64.floor (f64.add (local.get $width) (f64.const 0.5))))
+    (f64.store offset=56 (local.get $cell) (f64.floor (f64.add (local.get $height) (f64.const 0.5))))
+    (i32.store offset=64 (local.get $cell) (local.get $entry))
+    (i32.store offset=28 (local.get $cell) (i32.const 0))
+    (local.set $document (call $nodeDocumentHandle (call $requireNode (local.get $handle)) (i32.wrap_i64 (local.get $handle))))
+    (local.set $available (call $imageAvailableFind (local.get $document)
+      (i32.load offset=32 (local.get $cell)) (i32.load offset=36 (local.get $cell))))
+    (if (i32.eqz (local.get $available))
+      (then
+        (local.set $available (call $allocate (i32.const 48)))
+        (memory.fill (local.get $available) (i32.const 0) (i32.const 48))
+        (i32.store (local.get $available) (global.get $imageAvailable))
+        (i64.store offset=8 (local.get $available) (local.get $document))
+        (call $imageSetString (local.get $available) (i32.const 16)
+          (i32.load offset=32 (local.get $cell)) (i32.load offset=36 (local.get $cell)))
+        (global.set $imageAvailable (local.get $available))))
+    (f64.store offset=24 (local.get $available) (f64.load offset=48 (local.get $cell)))
+    (f64.store offset=32 (local.get $available) (f64.load offset=56 (local.get $cell)))
+    (i32.store offset=40 (local.get $available) (local.get $entry))
+    (global.get $IMAGE_ACTION_LOAD_EVENT))
+
+  ;; The load or error event task of generation $generation: 1 when the
+  ;; request is current, and the event fires and its delay ends; 0 when a
+  ;; later update replaced it.
+  (func (export "image_event_task") (param $handle i64) (param $generation i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageCurrent (local.get $handle) (local.get $generation)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (call $imageRelease (local.get $cell))
+    (i32.const 1))
+
+  ;; The document that the last image export left without a request that
+  ;; delays its load event, or 0; reading it clears it. The host wakes that
+  ;; document's script processing.
+  (func (export "image_released_document") (result i64)
+    (local $document i64)
+    (local.set $document (global.get $imageReleasedDocument))
+    (global.set $imageReleasedDocument (i64.const 0))
+    (local.get $document))
+
+  ;; Whether an image request delays the load event of document $document.
+  (func (export "image_delays_load") (param $document i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $document))) (then (return (i32.const 0))))
+    (call $imageDelays (local.get $document)))
+
+  ;; HTMLImageElement complete: true without a selected source (a missing or
+  ;; empty src), else when the request does not wait and is complete or
+  ;; broken.
+  (func (export "image_complete") (param $handle i64) (result i32)
+    (local $node i32) (local $cell i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $imageSourceSelected (local.get $node))) (then (return (i32.const 1))))
+    (local.set $cell (call $imageCell (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.and (i32.eqz (i32.load offset=28 (local.get $cell)))
+      (i32.ne (i32.load offset=24 (local.get $cell)) (global.get $IMAGE_STATE_UNAVAILABLE))))
+
+  ;; The natural width (IMAGE_AXIS_WIDTH) or height (IMAGE_AXIS_HEIGHT) of
+  ;; element $handle's request; 0 without one.
+  (global $IMAGE_AXIS_WIDTH i32 (i32.const 0))
+  (global $IMAGE_AXIS_HEIGHT i32 (i32.const 1))
+  (func $imageNatural (param $handle i64) (param $axis i32) (result f64)
+    (local $cell i32)
+    (local.set $cell (call $imageCell (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (f64.const 0))))
+    (f64.load (i32.add (local.get $cell) (select (i32.const 56) (i32.const 48) (local.get $axis)))))
+
+  (func (export "image_natural_size") (param $handle i64) (param $axis i32) (result f64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (f64.const 0))))
+    (call $imageNatural (local.get $handle) (local.get $axis)))
+
+  ;; HTMLImageElement currentSrc: the URL of the current request; the empty
+  ;; string without one. Standard UTF-8 output.
+  (func (export "image_current_src") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $cell (call $imageCell (local.get $handle) (i32.const 0)))
+    (if (local.get $cell)
+      (then (call $setStringOutput (i32.load offset=32 (local.get $cell)) (i32.load offset=36 (local.get $cell))))
+      (else (call $setStringOutput (i32.const 0) (i32.const 0))))
+    (i32.const 1))
+
+  ;; The host image entry of element $handle's complete request, or 0.
+  (func (export "image_entry") (param $handle i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.load offset=64 (local.get $cell)))
+
+  ;; The image of an img as a canvas image source (HTML "check the
+  ;; usability of the image argument"): IMAGE_STATE_BROKEN when a request
+  ;; for a URL failed (the state in which Chrome throws; an img without
+  ;; src, or with an empty src, is not broken there), IMAGE_STATE_COMPLETE
+  ;; with an image entry, else IMAGE_STATE_UNAVAILABLE (a canvas draws
+  ;; nothing).
+  (func (export "image_canvas_state") (param $handle i64) (result i32)
+    (local $cell i32) (local $state i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageRequireCell (local.get $handle)))
+    (if (i32.eqz (local.get $cell)) (then (return (global.get $IMAGE_STATE_UNAVAILABLE))))
+    (local.set $state (i32.load offset=24 (local.get $cell)))
+    (if (i32.eq (local.get $state) (global.get $IMAGE_STATE_BROKEN))
+      (then
+        (return (select (global.get $IMAGE_STATE_BROKEN) (global.get $IMAGE_STATE_UNAVAILABLE)
+          (i32.load offset=36 (local.get $cell))))))
+    (if (i32.and (i32.eq (local.get $state) (global.get $IMAGE_STATE_COMPLETE))
+          (i32.ne (i32.load offset=64 (local.get $cell)) (i32.const 0)))
+      (then (return (global.get $IMAGE_STATE_COMPLETE))))
+    (global.get $IMAGE_STATE_UNAVAILABLE))
+
+  ;; HTMLImageElement decode(): REJECT (no browsing context, no request, or
+  ;; a request that is not complete), WAIT (the request is pending: the
+  ;; host keeps the promise until the request settles), or SETTLE (a
+  ;; complete image: the host settles in a task queued after a microtask
+  ;; through image_decode_settles).
+  (func (export "image_decode") (param $handle i64) (param $active i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageRequireCell (local.get $handle)))
+    (if (i32.or (i32.eqz (local.get $active)) (i32.eqz (local.get $cell))) (then (return (global.get $IMAGE_DECODE_REJECT))))
+    (if (i32.load offset=28 (local.get $cell)) (then (return (global.get $IMAGE_DECODE_WAIT))))
+    (if (i32.ne (i32.load offset=24 (local.get $cell)) (global.get $IMAGE_STATE_COMPLETE))
+      (then (return (global.get $IMAGE_DECODE_REJECT))))
+    (global.get $IMAGE_DECODE_SETTLE))
+
+  ;; Whether a decode() that image_decode settled at generation $generation
+  ;; resolves: the request is the same and complete. Else it rejects.
+  (func (export "image_decode_settles") (param $handle i64) (param $generation i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $imageCurrent (local.get $handle) (local.get $generation)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (i32.eq (i32.load offset=24 (local.get $cell)) (global.get $IMAGE_STATE_COMPLETE)))
+
+  ;; Whether the width and height of element $handle come from its layout:
+  ;; it is connected and its display is not none. The host then passes a
+  ;; live geometry snapshot to image_dimension.
+  (func (export "image_dimension_rendered") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $customConnected (local.get $node))) (then (return (i32.const 0))))
+    (i32.ne (call $sceneDisplay (local.get $node)) (i32.const 0)))
+
+  ;; The width (axis 0) or height (axis 1) IDL attribute of img $handle:
+  ;; with a geometry snapshot $geometry (0 for none) in which the element
+  ;; has a box, its content box size rounded; else the dimension attribute
+  ;; when it parses as a non-negative integer; else the natural size of the
+  ;; request; else 0 (Chrome's order).
+  (func (export "image_dimension") (param $geometry i64) (param $handle i64) (param $axis i32) (result f64)
+    (local $node i32) (local $attribute i32) (local $value f64)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (f64.const 0))))
+    (if (i64.ne (local.get $geometry) (i64.const 0))
+      (then
+        (if (f64.ne (call $geometry_value (local.get $geometry) (local.get $handle) (i32.const 45)) (f64.const 0))
+          (then
+            (local.set $value
+              (if (result f64) (local.get $axis)
+                (then
+                  (f64.sub (f64.sub (call $geometry_value (local.get $geometry) (local.get $handle) (i32.const 15))
+                    (call $geometry_value (local.get $geometry) (local.get $handle) (i32.const 40)))
+                    (call $geometry_value (local.get $geometry) (local.get $handle) (i32.const 42))))
+                (else
+                  (f64.sub (f64.sub (call $geometry_value (local.get $geometry) (local.get $handle) (i32.const 14))
+                    (call $geometry_value (local.get $geometry) (local.get $handle) (i32.const 43)))
+                    (call $geometry_value (local.get $geometry) (local.get $handle) (i32.const 41))))))
+            (return (f64.floor (f64.add (local.get $value) (f64.const 0.5))))))
+        (if (global.get $errorKind) (then (return (f64.const 0))))))
+    (local.set $attribute
+      (if (result i32) (local.get $axis)
+        (then (call $findAttribute (local.get $node) (i32.const 0x036e7045) (i32.const 6)))
+        (else (call $findAttribute (local.get $node) (i32.const 0x036e7040) (i32.const 5)))))
+    (if (local.get $attribute)
+      (then
+        (local.set $value (call $reflectInteger (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+        (if (f64.ge (local.get $value) (f64.const 0)) (then (return (local.get $value))))))
+    (call $imageNatural (local.get $handle) (local.get $axis)))
+
+  ;; The content attribute value that setting the width or height of an img
+  ;; (an unsigned long) to $number (a number from ToNumber) writes: the
+  ;; value converted to unsigned long, or 0 when it is above 2147483647.
+  (func (export "image_dimension_value") (param $number f64) (result f64)
+    (local $value f64)
+    (call $beginOperation)
+    (if (f64.eq (f64.sub (local.get $number) (local.get $number)) (f64.const 0))
+      (then
+        (local.set $value (f64.trunc (local.get $number)))
+        (local.set $value (f64.sub (local.get $value)
+          (f64.mul (f64.floor (f64.div (local.get $value) (f64.const 4294967296))) (f64.const 4294967296))))))
+    (if (f64.gt (local.get $value) (f64.const 2147483647)) (then (return (f64.const 0))))
+    (f64.add (local.get $value) (f64.const 0)))
+
+  ;; A freed node drops its request cell; a freed document drops its
+  ;; available images, the delays of its requests, and its place as
+  ;; image_released_document.
+  (func $imageDisposeNode (param $handle i64)
+    (local $cell i32) (local $previous i32) (local $next i32)
+    (if (i64.eq (global.get $imageReleasedDocument) (local.get $handle))
+      (then (global.set $imageReleasedDocument (i64.const 0))))
+    (local.set $cell (global.get $imageRequests))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $next (i32.load (local.get $cell)))
+      (if (i64.eq (i64.load offset=16 (local.get $cell)) (local.get $handle))
+        (then (i64.store offset=16 (local.get $cell) (i64.const 0))))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle))
+        (then
+          (call $imageRelease (local.get $cell))
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $imageRequests (local.get $next))))
+          (if (i32.load offset=32 (local.get $cell)) (then (call $free (i32.load offset=32 (local.get $cell)))))
+          (if (i32.load offset=40 (local.get $cell)) (then (call $free (i32.load offset=40 (local.get $cell)))))
+          (call $free (local.get $cell)))
+        (else (local.set $previous (local.get $cell))))
+      (local.set $cell (local.get $next))
+      (br $cells)))
+    (local.set $previous (i32.const 0))
+    (local.set $cell (global.get $imageAvailable))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $next (i32.load (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $imageAvailable (local.get $next))))
+          (if (i32.load offset=16 (local.get $cell)) (then (call $free (i32.load offset=16 (local.get $cell)))))
+          (call $free (local.get $cell)))
+        (else (local.set $previous (local.get $cell))))
+      (local.set $cell (local.get $next))
+      (br $entries))))

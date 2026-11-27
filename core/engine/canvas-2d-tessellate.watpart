@@ -1,0 +1,1255 @@
+  ;; ======================================================= stroke patches
+  ;;
+  ;; Chrome's GPU canvas draws a stroked path with Graphite's
+  ;; TessellateStrokesRenderStep: on the CPU, its PatchWriter turns the path
+  ;; into patches, one cubic or conic each, with the control point that
+  ;; precedes the patch for the join; the vertex shader (tessellate_stroked
+  ;; _curve, src/dom/canvas-2d-raster.js) places the stroke and join edges.
+  ;; This component ports the CPU side: TessellateStrokesRenderStep::
+  ;; writeVertices (the verbs, cusp handling, FindCubicConvex180Chops) and
+  ;; PatchWriter with its traits ReplicateLineEndPoints and
+  ;; TrackJoinControlPoints (the deferred first patch of a contour, caps as
+  ;; circles and squares, chopping curves that need more than 32 parametric
+  ;; segments). The arithmetic is single precision, as Skia's.
+  ;;
+  ;; A patch is eight vec2 (f32) of GEOMETRY: p0, p1, p2, p3 (a conic keeps
+  ;; its weight in p3.x and infinity in p3.y), the join control point, the
+  ;; curve type (0 cubic, 1 conic) and the join type (negative round, zero
+  ;; bevel, positive the miter limit), the command index (i32) and padding.
+  ;; The patches of one draw start at a multiple of eight vec2, so the
+  ;; instance index of a patch is its vec2 index divided by eight.
+  ;;
+  ;; Points are in the stroke's local space (the path mapped by the target
+  ;; transform, $ta to $tf); the stroke transform ($sa to $sf) maps them to
+  ;; device space in the shader.
+  ;;
+  ;; isPointInStroke evaluates the same patches with the same vertex
+  ;; arithmetic ($strokeVertex) and tests the point against the triangle
+  ;; strips that the GPU rasterizes.
+
+  ;; The stroke of the current state ($strokeSetup, canvas-2d-draw.watpart):
+  ;; its transform, half width, cap and join.
+  (global $sa (mut f64) (f64.const 1)) (global $sb (mut f64) (f64.const 0))
+  (global $sc (mut f64) (f64.const 0)) (global $sd (mut f64) (f64.const 1))
+  (global $se (mut f64) (f64.const 0)) (global $sf (mut f64) (f64.const 0))
+  (global $strokeHalf (mut f64) (f64.const 0.5))
+  (global $strokeCap (mut i32) (i32.const 0))
+  (global $strokeJoin (mut i32) (i32.const 0))
+  (global $PATCH_VEC2S i32 (i32.const 8))
+  (global $MAX_PARAMETRIC_SEGMENTS_P4 f32 (f32.const 1048576))       ;; 32^4
+  (global $MAX_SEGMENTS_PER_CURVE_P4 f32 (f32.const 1099511627776))  ;; 1024^4
+  (global $patchFailed (mut i32) (i32.const 0))
+  (global $patchJoin (mut f32) (f32.const 0))
+  (global $patchCap (mut i32) (i32.const 0))
+  ;; LinearTolerances: the parametric segments (^4) of the current patch
+  ;; and the largest of the draw.
+  (global $patchN4 (mut f32) (f32.const 1))
+  (global $patchMaxN4 (mut f32) (f32.const 1))
+  ;; The vector transform for Wang's formula: columns (a, b) and (c, d).
+  (global $vxA (mut f32) (f32.const 1)) (global $vxB (mut f32) (f32.const 0))
+  (global $vxC (mut f32) (f32.const 0)) (global $vxD (mut f32) (f32.const 1))
+  ;; fJoin, and PatchStorage: the contour's first and last control points,
+  ;; the curve type of the last written patch, the deferred patch's
+  ;; parametric segments (negative: nothing deferred yet).
+  (global $joinX (mut f32) (f32.const 0)) (global $joinY (mut f32) (f32.const 0))
+  (global $firstX (mut f32) (f32.const 0)) (global $firstY (mut f32) (f32.const 0))
+  (global $lastX (mut f32) (f32.const 0)) (global $lastY (mut f32) (f32.const 0))
+  (global $deferType (mut f32) (f32.const -1))
+  (global $deferN4 (mut f32) (f32.const -1))
+  ;; The deferred patch.
+  (global $d0x (mut f32) (f32.const 0)) (global $d0y (mut f32) (f32.const 0))
+  (global $d1x (mut f32) (f32.const 0)) (global $d1y (mut f32) (f32.const 0))
+  (global $d2x (mut f32) (f32.const 0)) (global $d2y (mut f32) (f32.const 0))
+  (global $d3x (mut f32) (f32.const 0)) (global $d3y (mut f32) (f32.const 0))
+  (global $dType (mut f32) (f32.const 0)) (global $dJoin (mut f32) (f32.const 0))
+  ;; The result of $tangentPoint.
+  (global $tpX (mut f32) (f32.const 0)) (global $tpY (mut f32) (f32.const 0))
+
+  (func $patchAppend (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32) (param $jx f32) (param $jy f32) (param $type f32) (param $join f32)
+    (local $p i32)
+    (local.set $p (call $reserve (global.get $GEOMETRY) (i32.const 8) (global.get $PATCH_VEC2S)))
+    (if (i32.eqz (local.get $p)) (then (global.set $patchFailed (i32.const 1)) (return)))
+    (f32.store offset=0 (local.get $p) (local.get $x0))
+    (f32.store offset=4 (local.get $p) (local.get $y0))
+    (f32.store offset=8 (local.get $p) (local.get $x1))
+    (f32.store offset=12 (local.get $p) (local.get $y1))
+    (f32.store offset=16 (local.get $p) (local.get $x2))
+    (f32.store offset=20 (local.get $p) (local.get $y2))
+    (f32.store offset=24 (local.get $p) (local.get $x3))
+    (f32.store offset=28 (local.get $p) (local.get $y3))
+    (f32.store offset=32 (local.get $p) (local.get $jx))
+    (f32.store offset=36 (local.get $p) (local.get $jy))
+    (f32.store offset=40 (local.get $p) (local.get $type))
+    (f32.store offset=44 (local.get $p) (local.get $join))
+    (i64.store offset=48 (local.get $p) (i64.const 0))
+    (i64.store offset=56 (local.get $p) (i64.const 0))
+    (global.set $patchMaxN4 (f32.max (global.get $patchMaxN4) (global.get $patchN4))))
+
+  ;; PatchWriter::TangentPoint: p1 unless it equals p0, else p2 unless it
+  ;; equals p1, else p3.
+  (func $tangentPoint (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32)
+    (if (i32.or (f32.ne (local.get $x0) (local.get $x1)) (f32.ne (local.get $y0) (local.get $y1)))
+      (then (global.set $tpX (local.get $x1)) (global.set $tpY (local.get $y1)) (return)))
+    (if (i32.or (f32.ne (local.get $x2) (local.get $x1)) (f32.ne (local.get $y2) (local.get $y1)))
+      (then (global.set $tpX (local.get $x2)) (global.set $tpY (local.get $y2)) (return)))
+    (global.set $tpX (local.get $x3))
+    (global.set $tpY (local.get $y3)))
+
+  ;; PatchWriter::writePatch with TrackJoinControlPoints.
+  (func $writePatch (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32) (param $type f32)
+    (local $lx f32) (local $ly f32)
+    (global.set $deferType (local.get $type))
+    (if (f32.eq (local.get $type) (f32.const 0))
+      (then (local.set $lx (local.get $x3)) (local.set $ly (local.get $y3)))
+      (else (local.set $lx (local.get $x2)) (local.set $ly (local.get $y2))))
+    ;; A degenerate patch is not written; a close may still add caps.
+    (if (i32.and
+          (i32.and (i32.and (f32.eq (local.get $x0) (local.get $x1)) (f32.eq (local.get $y0) (local.get $y1)))
+            (i32.and (f32.eq (local.get $x1) (local.get $x2)) (f32.eq (local.get $y1) (local.get $y2))))
+          (i32.and (f32.eq (local.get $x2) (local.get $lx)) (f32.eq (local.get $y2) (local.get $ly))))
+      (then (return)))
+    ;; A filled wedge carries its contour's fan point in place of the join
+    ;; and is never deferred (canvas-2d-wedges.watpart).
+    (if (global.get $wedgeMode)
+      (then
+        (call $patchAppend (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+          (local.get $x3) (local.get $y3) (global.get $fanX) (global.get $fanY) (local.get $type) (f32.const 0))
+        (return)))
+    (if (f32.lt (global.get $deferN4) (f32.const 0))
+      (then
+        ;; The contour's first patch waits for its join control point.
+        (global.set $d0x (local.get $x0)) (global.set $d0y (local.get $y0))
+        (global.set $d1x (local.get $x1)) (global.set $d1y (local.get $y1))
+        (global.set $d2x (local.get $x2)) (global.set $d2y (local.get $y2))
+        (global.set $d3x (local.get $x3)) (global.set $d3y (local.get $y3))
+        (global.set $dType (local.get $type))
+        (global.set $dJoin (global.get $patchJoin))
+        (global.set $deferN4 (global.get $patchN4)))
+      (else
+        (call $patchAppend (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+          (local.get $x3) (local.get $y3) (global.get $joinX) (global.get $joinY) (local.get $type) (global.get $patchJoin))))
+    (global.set $lastX (local.get $lx))
+    (global.set $lastY (local.get $ly))
+    ;; The outgoing tangent's control point, points in reverse order.
+    (call $tangentPoint (local.get $lx) (local.get $ly) (local.get $x2) (local.get $y2) (local.get $x1) (local.get $y1)
+      (local.get $x0) (local.get $y0))
+    (global.set $joinX (global.get $tpX))
+    (global.set $joinY (global.get $tpY)))
+
+  ;; A round cap or join: a cubic with four equal points, its own join.
+  (func $writeCircle (param $x f32) (param $y f32)
+    (global.set $patchN4 (f32.const 1))
+    (call $patchAppend (local.get $x) (local.get $y) (local.get $x) (local.get $y) (local.get $x) (local.get $y)
+      (local.get $x) (local.get $y) (local.get $x) (local.get $y) (f32.const 0) (global.get $patchJoin)))
+
+  ;; A square, or the half square of a cap pointing away from (jx, jy): a
+  ;; conic of weight one with three equal points.
+  (func $writeSquare (param $x f32) (param $y f32) (param $jx f32) (param $jy f32)
+    (global.set $patchN4 (f32.const 1))
+    (call $patchAppend (local.get $x) (local.get $y) (local.get $x) (local.get $y) (local.get $x) (local.get $y)
+      (f32.const 1) (f32.const inf) (local.get $jx) (local.get $jy) (f32.const 1) (global.get $patchJoin)))
+
+  ;; PatchWriter::writeDeferredStrokePatch: ends the contour (with caps
+  ;; $cap 0 butt, 1 round, 2 square, or joined to its start when $cap is
+  ;; -1) and begins the next one at (mx, my).
+  (func $writeDeferred (param $mx f32) (param $my f32) (param $cap i32)
+    (local $jx f32) (local $jy f32) (local $lx f32) (local $ly f32)
+    (if (f32.gt (global.get $deferN4) (f32.const 0))
+      (then
+        (if (i32.lt_s (local.get $cap) (i32.const 0))
+          (then (local.set $jx (global.get $joinX)) (local.set $jy (global.get $joinY)))
+          (else
+            (local.set $jx (global.get $firstX))
+            (local.set $jy (global.get $firstY))
+            (if (i32.eq (local.get $cap) (i32.const 1))
+              (then
+                (call $writeCircle (global.get $lastX) (global.get $lastY))
+                (call $writeCircle (global.get $firstX) (global.get $firstY))))
+            (if (i32.eq (local.get $cap) (i32.const 2))
+              (then
+                (call $writeSquare (global.get $lastX) (global.get $lastY) (global.get $joinX) (global.get $joinY))
+                ;; Skia reads the curve type of the last written patch here.
+                (if (f32.eq (global.get $deferType) (f32.const 0))
+                  (then (local.set $lx (global.get $d3x)) (local.set $ly (global.get $d3y)))
+                  (else (local.set $lx (global.get $d2x)) (local.set $ly (global.get $d2y))))
+                (call $tangentPoint (global.get $d0x) (global.get $d0y) (global.get $d1x) (global.get $d1y)
+                  (global.get $d2x) (global.get $d2y) (local.get $lx) (local.get $ly))
+                (call $writeSquare (global.get $d0x) (global.get $d0y) (global.get $tpX) (global.get $tpY))))))
+        (global.set $patchN4 (global.get $deferN4))
+        (call $patchAppend (global.get $d0x) (global.get $d0y) (global.get $d1x) (global.get $d1y)
+          (global.get $d2x) (global.get $d2y) (global.get $d3x) (global.get $d3y)
+          (local.get $jx) (local.get $jy) (global.get $dType) (global.get $dJoin)))
+      (else
+        ;; Only degenerate verbs: a dot of the cap's shape.
+        (if (i32.and (i32.ge_s (local.get $cap) (i32.const 0)) (f32.ge (global.get $deferType) (f32.const 0)))
+          (then
+            (if (i32.eq (local.get $cap) (i32.const 1))
+              (then (call $writeCircle (global.get $firstX) (global.get $firstY))))
+            (if (i32.eq (local.get $cap) (i32.const 2))
+              (then (call $writeSquare (global.get $firstX) (global.get $firstY) (global.get $firstX) (global.get $firstY))))))))
+    (global.set $deferType (f32.const -1))
+    (global.set $deferN4 (f32.const -1))
+    (global.set $firstX (local.get $mx)) (global.set $firstY (local.get $my))
+    (global.set $lastX (local.get $mx)) (global.set $lastY (local.get $my)))
+
+  ;; PatchWriter::closeDeferredStrokePatch.
+  (func $closeDeferred
+    (call $writeLine (global.get $lastX) (global.get $lastY) (global.get $firstX) (global.get $firstY))
+    (if (f32.gt (global.get $deferN4) (f32.const 0))
+      (then (call $writeDeferred (global.get $firstX) (global.get $firstY) (i32.const -1)))
+      (else (call $writeDeferred (global.get $firstX) (global.get $firstY) (global.get $patchCap)))))
+
+  ;; A line as the cubic (p0, p0, p1, p1).
+  (func $writeLine (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32)
+    (global.set $patchN4 (f32.const 1))
+    (call $writePatch (local.get $x0) (local.get $y0) (local.get $x0) (local.get $y0)
+      (local.get $x1) (local.get $y1) (local.get $x1) (local.get $y1) (f32.const 0)))
+
+  ;; PatchWriter::accountForCurve: 0, or the number of patches to chop into.
+  (func $accountForCurve (param $n4 f32) (result i32)
+    (if (f32.le (local.get $n4) (global.get $MAX_PARAMETRIC_SEGMENTS_P4))
+      (then
+        (global.set $patchN4 (f32.max (f32.const 1) (local.get $n4)))
+        (return (i32.const 0))))
+    (global.set $patchN4 (global.get $MAX_PARAMETRIC_SEGMENTS_P4))
+    (i32.trunc_f32_s (f32.ceil (f32.sqrt (f32.sqrt
+      (f32.div (f32.min (local.get $n4) (global.get $MAX_SEGMENTS_PER_CURVE_P4)) (global.get $MAX_PARAMETRIC_SEGMENTS_P4)))))))
+
+  ;; (b - a) * t + a
+  (func $mixf (param $a f32) (param $b f32) (param $t f32) (result f32)
+    (f32.add (f32.mul (f32.sub (local.get $b) (local.get $a)) (local.get $t)) (local.get $a)))
+
+  (func $vectorX (param $x f32) (param $y f32) (result f32)
+    (f32.add (f32.mul (global.get $vxA) (local.get $x)) (f32.mul (global.get $vxC) (local.get $y))))
+  (func $vectorY (param $x f32) (param $y f32) (result f32)
+    (f32.add (f32.mul (global.get $vxB) (local.get $x)) (f32.mul (global.get $vxD) (local.get $y))))
+
+  ;; ------------------------------------------------------------ quads
+
+  (func $writeQuadPatch (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (local $t f32)
+    (local.set $t (f32.const 0.6666667))
+    (call $writePatch (local.get $x0) (local.get $y0)
+      (call $mixf (local.get $x0) (local.get $x1) (local.get $t)) (call $mixf (local.get $y0) (local.get $y1) (local.get $t))
+      (call $mixf (local.get $x2) (local.get $x1) (local.get $t)) (call $mixf (local.get $y2) (local.get $y1) (local.get $t))
+      (local.get $x2) (local.get $y2) (f32.const 0)))
+
+  (func $writeQuadratic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (local $vx f32) (local $vy f32) (local $tx f32) (local $ty f32) (local $n i32)
+    (local $t1 f32) (local $t2 f32) (local $m1 f32) (local $m2 f32)
+    (local $ab1x f32) (local $ab1y f32) (local $ab2x f32) (local $ab2y f32)
+    (local $bc1x f32) (local $bc1y f32) (local $bc2x f32) (local $bc2y f32)
+    (local $abc1x f32) (local $abc1y f32) (local $abc2x f32) (local $abc2y f32)
+    (local.set $vx (f32.add (f32.add (f32.mul (f32.const -2) (local.get $x1)) (local.get $x0)) (local.get $x2)))
+    (local.set $vy (f32.add (f32.add (f32.mul (f32.const -2) (local.get $y1)) (local.get $y0)) (local.get $y2)))
+    (local.set $tx (call $vectorX (local.get $vx) (local.get $vy)))
+    (local.set $ty (call $vectorY (local.get $vx) (local.get $vy)))
+    ;; length_term_p2<2>(4) is one.
+    (local.set $n (call $accountForCurve
+      (f32.add (f32.mul (local.get $tx) (local.get $tx)) (f32.mul (local.get $ty) (local.get $ty)))))
+    (if (i32.eqz (local.get $n))
+      (then (return (call $writeQuadPatch (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+        (local.get $x2) (local.get $y2)))))
+    ;; chopAndWriteQuads: three quads at a time.
+    (block $done (loop $three
+      (br_if $done (i32.lt_s (local.get $n) (i32.const 3)))
+      (local.set $t1 (f32.div (f32.const 1) (f32.convert_i32_s (local.get $n))))
+      (local.set $t2 (f32.div (f32.const 2) (f32.convert_i32_s (local.get $n))))
+      (local.set $ab1x (call $mixf (local.get $x0) (local.get $x1) (local.get $t1)))
+      (local.set $ab1y (call $mixf (local.get $y0) (local.get $y1) (local.get $t1)))
+      (local.set $ab2x (call $mixf (local.get $x0) (local.get $x1) (local.get $t2)))
+      (local.set $ab2y (call $mixf (local.get $y0) (local.get $y1) (local.get $t2)))
+      (local.set $bc1x (call $mixf (local.get $x1) (local.get $x2) (local.get $t1)))
+      (local.set $bc1y (call $mixf (local.get $y1) (local.get $y2) (local.get $t1)))
+      (local.set $bc2x (call $mixf (local.get $x1) (local.get $x2) (local.get $t2)))
+      (local.set $bc2y (call $mixf (local.get $y1) (local.get $y2) (local.get $t2)))
+      (local.set $abc1x (call $mixf (local.get $ab1x) (local.get $bc1x) (local.get $t1)))
+      (local.set $abc1y (call $mixf (local.get $ab1y) (local.get $bc1y) (local.get $t1)))
+      (local.set $abc2x (call $mixf (local.get $ab2x) (local.get $bc2x) (local.get $t2)))
+      (local.set $abc2y (call $mixf (local.get $ab2y) (local.get $bc2y) (local.get $t2)))
+      (local.set $m1 (call $mixf (local.get $t1) (local.get $t2) (f32.const 0.6666667)))
+      (local.set $m2 (call $mixf (local.get $t2) (local.get $t1) (f32.const 0.6666667)))
+      (call $writeQuadPatch (local.get $x0) (local.get $y0) (local.get $ab1x) (local.get $ab1y) (local.get $abc1x) (local.get $abc1y))
+      (call $writePatch (local.get $abc1x) (local.get $abc1y)
+        (call $mixf (local.get $ab1x) (local.get $bc1x) (local.get $m1)) (call $mixf (local.get $ab1y) (local.get $bc1y) (local.get $m1))
+        (call $mixf (local.get $ab2x) (local.get $bc2x) (local.get $m2)) (call $mixf (local.get $ab2y) (local.get $bc2y) (local.get $m2))
+        (local.get $abc2x) (local.get $abc2y) (f32.const 0))
+      (local.set $x0 (local.get $abc2x)) (local.set $y0 (local.get $abc2y))
+      (local.set $x1 (local.get $bc2x)) (local.set $y1 (local.get $bc2y))
+      (local.set $n (i32.sub (local.get $n) (i32.const 2)))
+      (br $three)))
+    (if (i32.eq (local.get $n) (i32.const 2))
+      (then
+        (local.set $ab1x (f32.mul (f32.add (local.get $x0) (local.get $x1)) (f32.const 0.5)))
+        (local.set $ab1y (f32.mul (f32.add (local.get $y0) (local.get $y1)) (f32.const 0.5)))
+        (local.set $bc1x (f32.mul (f32.add (local.get $x1) (local.get $x2)) (f32.const 0.5)))
+        (local.set $bc1y (f32.mul (f32.add (local.get $y1) (local.get $y2)) (f32.const 0.5)))
+        (local.set $abc1x (f32.mul (f32.add (local.get $ab1x) (local.get $bc1x)) (f32.const 0.5)))
+        (local.set $abc1y (f32.mul (f32.add (local.get $ab1y) (local.get $bc1y)) (f32.const 0.5)))
+        (call $writeQuadPatch (local.get $x0) (local.get $y0) (local.get $ab1x) (local.get $ab1y) (local.get $abc1x) (local.get $abc1y))
+        (call $writeQuadPatch (local.get $abc1x) (local.get $abc1y) (local.get $bc1x) (local.get $bc1y) (local.get $x2) (local.get $y2)))
+      (else
+        (call $writeQuadPatch (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)))))
+
+  ;; ----------------------------------------------------------- conics
+
+  (func $writeConicPatch (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $w f32)
+    (call $writePatch (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+      (local.get $w) (f32.const inf) (f32.const 1)))
+
+  ;; wangs_formula::conic_p2 with the vector transform.
+  (func $conicP2 (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $w f32) (result f32)
+    (local $ax f32) (local $ay f32) (local $bx f32) (local $by f32) (local $cx f32) (local $cy f32)
+    (local $mx f32) (local $my f32) (local $length f32) (local $dpx f32) (local $dpy f32) (local $dw f32) (local $rp f32)
+    (local.set $ax (call $vectorX (local.get $x0) (local.get $y0)))
+    (local.set $ay (call $vectorY (local.get $x0) (local.get $y0)))
+    (local.set $bx (call $vectorX (local.get $x1) (local.get $y1)))
+    (local.set $by (call $vectorY (local.get $x1) (local.get $y1)))
+    (local.set $cx (call $vectorX (local.get $x2) (local.get $y2)))
+    (local.set $cy (call $vectorY (local.get $x2) (local.get $y2)))
+    (local.set $mx (f32.mul (f32.const 0.5) (f32.add (f32.min (f32.min (local.get $ax) (local.get $bx)) (local.get $cx))
+      (f32.max (f32.max (local.get $ax) (local.get $bx)) (local.get $cx)))))
+    (local.set $my (f32.mul (f32.const 0.5) (f32.add (f32.min (f32.min (local.get $ay) (local.get $by)) (local.get $cy))
+      (f32.max (f32.max (local.get $ay) (local.get $by)) (local.get $cy)))))
+    (local.set $ax (f32.sub (local.get $ax) (local.get $mx))) (local.set $ay (f32.sub (local.get $ay) (local.get $my)))
+    (local.set $bx (f32.sub (local.get $bx) (local.get $mx))) (local.set $by (f32.sub (local.get $by) (local.get $my)))
+    (local.set $cx (f32.sub (local.get $cx) (local.get $mx))) (local.set $cy (f32.sub (local.get $cy) (local.get $my)))
+    (local.set $length (f32.sqrt (f32.max
+      (f32.add (f32.mul (local.get $ax) (local.get $ax)) (f32.mul (local.get $ay) (local.get $ay)))
+      (f32.max (f32.add (f32.mul (local.get $bx) (local.get $bx)) (f32.mul (local.get $by) (local.get $by)))
+        (f32.add (f32.mul (local.get $cx) (local.get $cx)) (f32.mul (local.get $cy) (local.get $cy)))))))
+    (local.set $dpx (f32.add (f32.add (f32.mul (f32.mul (f32.const -2) (local.get $w)) (local.get $bx)) (local.get $ax)) (local.get $cx)))
+    (local.set $dpy (f32.add (f32.add (f32.mul (f32.mul (f32.const -2) (local.get $w)) (local.get $by)) (local.get $ay)) (local.get $cy)))
+    (local.set $dw (f32.abs (f32.add (f32.mul (f32.const -2) (local.get $w)) (f32.const 2))))
+    (local.set $rp (f32.max (f32.const 0) (f32.sub (f32.mul (local.get $length) (f32.const 4)) (f32.const 1))))
+    (f32.div
+      (f32.add (f32.mul (f32.sqrt (f32.add (f32.mul (local.get $dpx) (local.get $dpx)) (f32.mul (local.get $dpy) (local.get $dpy))))
+        (f32.const 4)) (f32.mul (local.get $rp) (local.get $dw)))
+      (f32.mul (f32.const 4) (f32.min (local.get $w) (f32.const 1)))))
+
+  (func $writeConic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $w f32)
+    (local $n2 f32) (local $n i32) (local $t f32)
+    (local $h0x f32) (local $h0y f32) (local $h0w f32) (local $h1x f32) (local $h1y f32) (local $h1w f32)
+    (local $abx f32) (local $aby f32) (local $abw f32) (local $bcx f32) (local $bcy f32) (local $bcw f32)
+    (local $abcx f32) (local $abcy f32) (local $abcw f32)
+    (local.set $n2 (call $conicP2 (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+      (local.get $x2) (local.get $y2) (local.get $w)))
+    (local.set $n (call $accountForCurve (f32.mul (local.get $n2) (local.get $n2))))
+    (if (i32.eqz (local.get $n))
+      (then (return (call $writeConicPatch (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+        (local.get $x2) (local.get $y2) (local.get $w)))))
+    ;; chopAndWriteConics, in homogeneous coordinates.
+    (local.set $h0x (local.get $x0)) (local.set $h0y (local.get $y0)) (local.set $h0w (f32.const 1))
+    (local.set $h1x (f32.mul (local.get $x1) (local.get $w))) (local.set $h1y (f32.mul (local.get $y1) (local.get $w)))
+    (local.set $h1w (local.get $w))
+    (block $done (loop $chop
+      (br_if $done (i32.lt_s (local.get $n) (i32.const 2)))
+      (local.set $t (f32.div (f32.const 1) (f32.convert_i32_s (local.get $n))))
+      (local.set $abx (call $mixf (local.get $h0x) (local.get $h1x) (local.get $t)))
+      (local.set $aby (call $mixf (local.get $h0y) (local.get $h1y) (local.get $t)))
+      (local.set $abw (call $mixf (local.get $h0w) (local.get $h1w) (local.get $t)))
+      (local.set $bcx (call $mixf (local.get $h1x) (local.get $x2) (local.get $t)))
+      (local.set $bcy (call $mixf (local.get $h1y) (local.get $y2) (local.get $t)))
+      (local.set $bcw (call $mixf (local.get $h1w) (f32.const 1) (local.get $t)))
+      (local.set $abcx (call $mixf (local.get $abx) (local.get $bcx) (local.get $t)))
+      (local.set $abcy (call $mixf (local.get $aby) (local.get $bcy) (local.get $t)))
+      (local.set $abcw (call $mixf (local.get $abw) (local.get $bcw) (local.get $t)))
+      (call $writeConicPatch
+        (f32.div (local.get $h0x) (local.get $h0w)) (f32.div (local.get $h0y) (local.get $h0w))
+        (f32.div (local.get $abx) (local.get $abw)) (f32.div (local.get $aby) (local.get $abw))
+        (f32.div (local.get $abcx) (local.get $abcw)) (f32.div (local.get $abcy) (local.get $abcw))
+        (f32.div (local.get $abw) (f32.sqrt (f32.mul (local.get $h0w) (local.get $abcw)))))
+      (local.set $h0x (local.get $abcx)) (local.set $h0y (local.get $abcy)) (local.set $h0w (local.get $abcw))
+      (local.set $h1x (local.get $bcx)) (local.set $h1y (local.get $bcy)) (local.set $h1w (local.get $bcw))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br $chop)))
+    (call $writeConicPatch
+      (f32.div (local.get $h0x) (local.get $h0w)) (f32.div (local.get $h0y) (local.get $h0w))
+      (f32.div (local.get $h1x) (local.get $h1w)) (f32.div (local.get $h1y) (local.get $h1w))
+      (local.get $x2) (local.get $y2)
+      (f32.div (local.get $h1w) (f32.sqrt (local.get $h0w)))))
+
+  ;; ----------------------------------------------------------- cubics
+
+  (func $writeCubicPatch (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32)
+    (call $writePatch (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+      (local.get $x3) (local.get $y3) (f32.const 0)))
+
+  (func $writeCubic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32)
+    (local $vx f32) (local $vy f32) (local $ux f32) (local $uy f32) (local $tx f32) (local $ty f32) (local $sx f32) (local $sy f32)
+    (local $n i32) (local $t1 f32) (local $t2 f32)
+    (local $ab1x f32) (local $ab1y f32) (local $ab2x f32) (local $ab2y f32)
+    (local $bc1x f32) (local $bc1y f32) (local $bc2x f32) (local $bc2y f32)
+    (local $cd1x f32) (local $cd1y f32) (local $cd2x f32) (local $cd2y f32)
+    (local $abc1x f32) (local $abc1y f32) (local $abc2x f32) (local $abc2y f32)
+    (local $bcd1x f32) (local $bcd1y f32) (local $bcd2x f32) (local $bcd2y f32)
+    (local $abcd1x f32) (local $abcd1y f32) (local $abcd2x f32) (local $abcd2y f32)
+    (local.set $vx (f32.add (f32.add (f32.mul (f32.const -2) (local.get $x1)) (local.get $x0)) (local.get $x2)))
+    (local.set $vy (f32.add (f32.add (f32.mul (f32.const -2) (local.get $y1)) (local.get $y0)) (local.get $y2)))
+    (local.set $ux (f32.add (f32.add (f32.mul (f32.const -2) (local.get $x2)) (local.get $x1)) (local.get $x3)))
+    (local.set $uy (f32.add (f32.add (f32.mul (f32.const -2) (local.get $y2)) (local.get $y1)) (local.get $y3)))
+    (local.set $tx (call $vectorX (local.get $vx) (local.get $vy)))
+    (local.set $ty (call $vectorY (local.get $vx) (local.get $vy)))
+    (local.set $sx (call $vectorX (local.get $ux) (local.get $uy)))
+    (local.set $sy (call $vectorY (local.get $ux) (local.get $uy)))
+    ;; length_term_p2<3>(4) is nine.
+    (local.set $n (call $accountForCurve (f32.mul (f32.max
+      (f32.add (f32.mul (local.get $tx) (local.get $tx)) (f32.mul (local.get $ty) (local.get $ty)))
+      (f32.add (f32.mul (local.get $sx) (local.get $sx)) (f32.mul (local.get $sy) (local.get $sy)))) (f32.const 9))))
+    (if (i32.eqz (local.get $n))
+      (then (return (call $writeCubicPatch (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+        (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)))))
+    ;; chopAndWriteCubics: three cubics at a time.
+    (block $done (loop $three
+      (br_if $done (i32.lt_s (local.get $n) (i32.const 3)))
+      (local.set $t1 (f32.div (f32.const 1) (f32.convert_i32_s (local.get $n))))
+      (local.set $t2 (f32.div (f32.const 2) (f32.convert_i32_s (local.get $n))))
+      (local.set $ab1x (call $mixf (local.get $x0) (local.get $x1) (local.get $t1)))
+      (local.set $ab1y (call $mixf (local.get $y0) (local.get $y1) (local.get $t1)))
+      (local.set $ab2x (call $mixf (local.get $x0) (local.get $x1) (local.get $t2)))
+      (local.set $ab2y (call $mixf (local.get $y0) (local.get $y1) (local.get $t2)))
+      (local.set $bc1x (call $mixf (local.get $x1) (local.get $x2) (local.get $t1)))
+      (local.set $bc1y (call $mixf (local.get $y1) (local.get $y2) (local.get $t1)))
+      (local.set $bc2x (call $mixf (local.get $x1) (local.get $x2) (local.get $t2)))
+      (local.set $bc2y (call $mixf (local.get $y1) (local.get $y2) (local.get $t2)))
+      (local.set $cd1x (call $mixf (local.get $x2) (local.get $x3) (local.get $t1)))
+      (local.set $cd1y (call $mixf (local.get $y2) (local.get $y3) (local.get $t1)))
+      (local.set $cd2x (call $mixf (local.get $x2) (local.get $x3) (local.get $t2)))
+      (local.set $cd2y (call $mixf (local.get $y2) (local.get $y3) (local.get $t2)))
+      (local.set $abc1x (call $mixf (local.get $ab1x) (local.get $bc1x) (local.get $t1)))
+      (local.set $abc1y (call $mixf (local.get $ab1y) (local.get $bc1y) (local.get $t1)))
+      (local.set $abc2x (call $mixf (local.get $ab2x) (local.get $bc2x) (local.get $t2)))
+      (local.set $abc2y (call $mixf (local.get $ab2y) (local.get $bc2y) (local.get $t2)))
+      (local.set $bcd1x (call $mixf (local.get $bc1x) (local.get $cd1x) (local.get $t1)))
+      (local.set $bcd1y (call $mixf (local.get $bc1y) (local.get $cd1y) (local.get $t1)))
+      (local.set $bcd2x (call $mixf (local.get $bc2x) (local.get $cd2x) (local.get $t2)))
+      (local.set $bcd2y (call $mixf (local.get $bc2y) (local.get $cd2y) (local.get $t2)))
+      (local.set $abcd1x (call $mixf (local.get $abc1x) (local.get $bcd1x) (local.get $t1)))
+      (local.set $abcd1y (call $mixf (local.get $abc1y) (local.get $bcd1y) (local.get $t1)))
+      (local.set $abcd2x (call $mixf (local.get $abc2x) (local.get $bcd2x) (local.get $t2)))
+      (local.set $abcd2y (call $mixf (local.get $abc2y) (local.get $bcd2y) (local.get $t2)))
+      (call $writeCubicPatch (local.get $x0) (local.get $y0) (local.get $ab1x) (local.get $ab1y)
+        (local.get $abc1x) (local.get $abc1y) (local.get $abcd1x) (local.get $abcd1y))
+      ;; The middle cubic's control points: mix(abc, bcd, T.zwxy).
+      (call $writeCubicPatch (local.get $abcd1x) (local.get $abcd1y)
+        (call $mixf (local.get $abc1x) (local.get $bcd1x) (local.get $t2)) (call $mixf (local.get $abc1y) (local.get $bcd1y) (local.get $t2))
+        (call $mixf (local.get $abc2x) (local.get $bcd2x) (local.get $t1)) (call $mixf (local.get $abc2y) (local.get $bcd2y) (local.get $t1))
+        (local.get $abcd2x) (local.get $abcd2y))
+      (local.set $x0 (local.get $abcd2x)) (local.set $y0 (local.get $abcd2y))
+      (local.set $x1 (local.get $bcd2x)) (local.set $y1 (local.get $bcd2y))
+      (local.set $x2 (local.get $cd2x)) (local.set $y2 (local.get $cd2y))
+      (local.set $n (i32.sub (local.get $n) (i32.const 2)))
+      (br $three)))
+    (if (i32.eq (local.get $n) (i32.const 2))
+      (then
+        (local.set $ab1x (f32.mul (f32.add (local.get $x0) (local.get $x1)) (f32.const 0.5)))
+        (local.set $ab1y (f32.mul (f32.add (local.get $y0) (local.get $y1)) (f32.const 0.5)))
+        (local.set $bc1x (f32.mul (f32.add (local.get $x1) (local.get $x2)) (f32.const 0.5)))
+        (local.set $bc1y (f32.mul (f32.add (local.get $y1) (local.get $y2)) (f32.const 0.5)))
+        (local.set $cd1x (f32.mul (f32.add (local.get $x2) (local.get $x3)) (f32.const 0.5)))
+        (local.set $cd1y (f32.mul (f32.add (local.get $y2) (local.get $y3)) (f32.const 0.5)))
+        (local.set $abc1x (f32.mul (f32.add (local.get $ab1x) (local.get $bc1x)) (f32.const 0.5)))
+        (local.set $abc1y (f32.mul (f32.add (local.get $ab1y) (local.get $bc1y)) (f32.const 0.5)))
+        (local.set $bcd1x (f32.mul (f32.add (local.get $bc1x) (local.get $cd1x)) (f32.const 0.5)))
+        (local.set $bcd1y (f32.mul (f32.add (local.get $bc1y) (local.get $cd1y)) (f32.const 0.5)))
+        (local.set $abcd1x (f32.mul (f32.add (local.get $abc1x) (local.get $bcd1x)) (f32.const 0.5)))
+        (local.set $abcd1y (f32.mul (f32.add (local.get $abc1y) (local.get $bcd1y)) (f32.const 0.5)))
+        (call $writeCubicPatch (local.get $x0) (local.get $y0) (local.get $ab1x) (local.get $ab1y)
+          (local.get $abc1x) (local.get $abc1y) (local.get $abcd1x) (local.get $abcd1y))
+        (call $writeCubicPatch (local.get $abcd1x) (local.get $abcd1y) (local.get $bcd1x) (local.get $bcd1y)
+          (local.get $cd1x) (local.get $cd1y) (local.get $x3) (local.get $y3)))
+      (else
+        (call $writeCubicPatch (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+          (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)))))
+
+  ;; skgpu::tess::FindCubicConvex180Chops: the number of chops (0 to 2),
+  ;; their parameters in $chopT0 and $chopT1, and whether they are cusps.
+  (global $chopT0 (mut f32) (f32.const 0)) (global $chopT1 (mut f32) (f32.const 0))
+  (global $chopCusps (mut i32) (i32.const 0))
+  (func $insideChopRange (param $t f32) (result i32)
+    ;; (bits(t - epsilon) as unsigned) < bits(1 - 2 epsilon), epsilon 2^-11.
+    (i32.lt_u (i32.reinterpret_f32 (f32.sub (local.get $t) (f32.const 0.00048828125)))
+      (i32.reinterpret_f32 (f32.const 0.9990234375))))
+  (func $convex180Chops (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32) (result i32)
+    (local $cx f32) (local $cy f32) (local $dx f32) (local $dy f32) (local $ex f32) (local $ey f32)
+    (local $bx f32) (local $by f32) (local $ax f32) (local $ay f32)
+    (local $a f32) (local $b f32) (local $c f32) (local $bm2 f32) (local $discr f32) (local $threshold f32)
+    (local $root f32) (local $tx f32) (local $ty f32) (local $q f32) (local $r0 f32) (local $r1 f32)
+    (local $in0 i32) (local $in1 i32)
+    (local.set $cx (f32.sub (local.get $x1) (local.get $x0))) (local.set $cy (f32.sub (local.get $y1) (local.get $y0)))
+    (local.set $dx (f32.sub (local.get $x2) (local.get $x1))) (local.set $dy (f32.sub (local.get $y2) (local.get $y1)))
+    (local.set $ex (f32.sub (local.get $x3) (local.get $x0))) (local.set $ey (f32.sub (local.get $y3) (local.get $y0)))
+    (local.set $bx (f32.sub (local.get $dx) (local.get $cx))) (local.set $by (f32.sub (local.get $dy) (local.get $cy)))
+    (local.set $ax (f32.add (f32.mul (f32.const -3) (local.get $dx)) (local.get $ex)))
+    (local.set $ay (f32.add (f32.mul (f32.const -3) (local.get $dy)) (local.get $ey)))
+    (local.set $a (f32.sub (f32.mul (local.get $ax) (local.get $by)) (f32.mul (local.get $ay) (local.get $bx))))
+    (local.set $b (f32.sub (f32.mul (local.get $ax) (local.get $cy)) (f32.mul (local.get $ay) (local.get $cx))))
+    (local.set $c (f32.sub (f32.mul (local.get $bx) (local.get $cy)) (f32.mul (local.get $by) (local.get $cx))))
+    (local.set $bm2 (f32.mul (f32.const -0.5) (local.get $b)))
+    (local.set $discr (f32.sub (f32.mul (local.get $bm2) (local.get $bm2)) (f32.mul (local.get $a) (local.get $c))))
+    (local.set $threshold (f32.mul (local.get $a) (f32.const 0.000244140625)))
+    (local.set $threshold (f32.mul (local.get $threshold) (local.get $threshold)))
+    (global.set $chopCusps (i32.const 0))
+    (if (f32.lt (local.get $discr) (f32.neg (local.get $threshold)))
+      (then
+        ;; No inflection: chop where the rotation reaches 180 degrees.
+        (local.set $root (f32.div (local.get $c) (local.get $bm2)))
+        (if (call $insideChopRange (local.get $root))
+          (then (global.set $chopT0 (local.get $root)) (return (i32.const 1))))
+        (return (i32.const 0))))
+    (global.set $chopCusps (f32.le (local.get $discr) (local.get $threshold)))
+    (if (global.get $chopCusps)
+      (then
+        (if (i32.or (i32.or (f32.ne (local.get $a) (f32.const 0)) (f32.ne (local.get $bm2) (f32.const 0)))
+              (f32.ne (local.get $c) (f32.const 0)))
+          (then
+            (local.set $root (f32.div (local.get $bm2) (local.get $a)))
+            (if (call $insideChopRange (local.get $root))
+              (then (global.set $chopT0 (local.get $root)) (return (i32.const 1))))
+            (return (i32.const 0))))
+        ;; A flat line: chop where the tangent is perpendicular to tan0.
+        (local.set $tx (select (local.get $cx) (f32.sub (local.get $x2) (local.get $x0)) (f32.ne (local.get $cx) (f32.const 0))))
+        (local.set $ty (select (local.get $cy) (f32.sub (local.get $y2) (local.get $y0)) (f32.ne (local.get $cy) (f32.const 0))))
+        (local.set $a (f32.add (f32.mul (local.get $tx) (local.get $ax)) (f32.mul (local.get $ty) (local.get $ay))))
+        (local.set $bm2 (f32.neg (f32.add (f32.mul (local.get $tx) (local.get $bx)) (f32.mul (local.get $ty) (local.get $by)))))
+        (local.set $c (f32.add (f32.mul (local.get $tx) (local.get $cx)) (f32.mul (local.get $ty) (local.get $cy))))
+        (local.set $discr (f32.sub (f32.mul (local.get $bm2) (local.get $bm2)) (f32.mul (local.get $a) (local.get $c))))
+        (if (f32.lt (local.get $discr) (f32.neg (local.get $threshold))) (then (return (i32.const 0))))
+        (local.set $discr (f32.max (local.get $discr) (f32.const 0)))))
+    (local.set $q (f32.copysign (f32.sqrt (local.get $discr)) (local.get $bm2)))
+    (local.set $q (f32.add (local.get $q) (local.get $bm2)))
+    (local.set $r0 (f32.div (local.get $q) (local.get $a)))
+    (local.set $r1 (f32.div (local.get $c) (local.get $q)))
+    (local.set $in0 (i32.and (f32.gt (local.get $r0) (f32.const 0.00048828125)) (f32.lt (local.get $r0) (f32.const 0.99951171875))))
+    (local.set $in1 (i32.and (f32.gt (local.get $r1) (f32.const 0.00048828125)) (f32.lt (local.get $r1) (f32.const 0.99951171875))))
+    (if (local.get $in0)
+      (then
+        (if (i32.and (local.get $in1) (f32.ne (local.get $r0) (local.get $r1)))
+          (then
+            (global.set $chopT0 (f32.min (local.get $r0) (local.get $r1)))
+            (global.set $chopT1 (f32.max (local.get $r0) (local.get $r1)))
+            (return (i32.const 2))))
+        (global.set $chopT0 (local.get $r0))
+        (return (i32.const 1))))
+    (if (local.get $in1) (then (global.set $chopT0 (local.get $r1)) (return (i32.const 1))))
+    (i32.const 0))
+
+  (func $chopPoint (param $index i32) (param $x f32) (param $y f32)
+    (local $p i32)
+    (local.set $p (i32.add (call $arrayBase (global.get $CHOP_POINTS)) (i32.shl (local.get $index) (i32.const 3))))
+    (f32.store offset=0 (local.get $p) (local.get $x))
+    (f32.store offset=4 (local.get $p) (local.get $y)))
+  (func $chopX (param $index i32) (result f32)
+    (f32.load offset=0 (i32.add (call $arrayBase (global.get $CHOP_POINTS)) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $chopY (param $index i32) (result f32)
+    (f32.load offset=4 (i32.add (call $arrayBase (global.get $CHOP_POINTS)) (i32.shl (local.get $index) (i32.const 3)))))
+
+  ;; SkChopCubicAt at $chopT0, and at $chopT1 when $two: seven or ten
+  ;; points into CHOP_POINTS. Returns 1 or -1.
+  (func $chopCubic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32) (param $two i32) (result i32)
+    (local $t i32) (local $u i32) (local $s f32) (local $lane i32)
+    (local $abx f32) (local $aby f32) (local $bcx f32) (local $bcy f32) (local $cdx f32) (local $cdy f32)
+    (local $abcx f32) (local $abcy f32) (local $bcdx f32) (local $bcdy f32)
+    (call $arraySetCount (global.get $CHOP_POINTS) (i32.const 0))
+    (if (i32.eqz (call $reserve (global.get $CHOP_POINTS) (i32.const 8) (i32.const 10))) (then (return (i32.const -1))))
+    (call $chopPoint (i32.const 0) (local.get $x0) (local.get $y0))
+    ;; Each lane: the chop at T; the second lane writes points 6 to 9.
+    (block $lanes (loop $each
+      (br_if $lanes (i32.gt_u (local.get $lane) (local.get $two)))
+      (local.set $s (select (global.get $chopT1) (global.get $chopT0) (local.get $lane)))
+      (local.set $abx (call $mixf (local.get $x0) (local.get $x1) (local.get $s)))
+      (local.set $aby (call $mixf (local.get $y0) (local.get $y1) (local.get $s)))
+      (local.set $bcx (call $mixf (local.get $x1) (local.get $x2) (local.get $s)))
+      (local.set $bcy (call $mixf (local.get $y1) (local.get $y2) (local.get $s)))
+      (local.set $cdx (call $mixf (local.get $x2) (local.get $x3) (local.get $s)))
+      (local.set $cdy (call $mixf (local.get $y2) (local.get $y3) (local.get $s)))
+      (local.set $abcx (call $mixf (local.get $abx) (local.get $bcx) (local.get $s)))
+      (local.set $abcy (call $mixf (local.get $aby) (local.get $bcy) (local.get $s)))
+      (local.set $bcdx (call $mixf (local.get $bcx) (local.get $cdx) (local.get $s)))
+      (local.set $bcdy (call $mixf (local.get $bcy) (local.get $cdy) (local.get $s)))
+      (if (i32.eqz (local.get $lane))
+        (then
+          (call $chopPoint (i32.const 1) (local.get $abx) (local.get $aby))
+          (call $chopPoint (i32.const 2) (local.get $abcx) (local.get $abcy))
+          (call $chopPoint (i32.const 3) (call $mixf (local.get $abcx) (local.get $bcdx) (local.get $s))
+            (call $mixf (local.get $abcy) (local.get $bcdy) (local.get $s)))
+          (if (local.get $two)
+            (then
+              ;; middle.lo = mix(abc.lo, bcd.lo, t1)
+              (call $chopPoint (i32.const 4) (call $mixf (local.get $abcx) (local.get $bcdx) (global.get $chopT1))
+                (call $mixf (local.get $abcy) (local.get $bcdy) (global.get $chopT1))))
+            (else
+              (call $chopPoint (i32.const 4) (local.get $bcdx) (local.get $bcdy))
+              (call $chopPoint (i32.const 5) (local.get $cdx) (local.get $cdy))
+              (call $chopPoint (i32.const 6) (local.get $x3) (local.get $y3)))))
+        (else
+          ;; middle.hi = mix(abc.hi, bcd.hi, t0)
+          (call $chopPoint (i32.const 5) (call $mixf (local.get $abcx) (local.get $bcdx) (global.get $chopT0))
+            (call $mixf (local.get $abcy) (local.get $bcdy) (global.get $chopT0)))
+          (call $chopPoint (i32.const 6) (call $mixf (local.get $abcx) (local.get $bcdx) (local.get $s))
+            (call $mixf (local.get $abcy) (local.get $bcdy) (local.get $s)))
+          (call $chopPoint (i32.const 7) (local.get $bcdx) (local.get $bcdy))
+          (call $chopPoint (i32.const 8) (local.get $cdx) (local.get $cdy))
+          (call $chopPoint (i32.const 9) (local.get $x3) (local.get $y3))))
+      (local.set $lane (i32.add (local.get $lane) (i32.const 1)))
+      (br $each)))
+    (i32.const 1))
+
+  (func $writeChoppedCubic (param $first i32)
+    (call $writeCubic (call $chopX (local.get $first)) (call $chopY (local.get $first))
+      (call $chopX (i32.add (local.get $first) (i32.const 1))) (call $chopY (i32.add (local.get $first) (i32.const 1)))
+      (call $chopX (i32.add (local.get $first) (i32.const 2))) (call $chopY (i32.add (local.get $first) (i32.const 2)))
+      (call $chopX (i32.add (local.get $first) (i32.const 3))) (call $chopY (i32.add (local.get $first) (i32.const 3)))))
+
+  ;; The cubic verb of TessellateStrokesRenderStep::writeVertices.
+  (func $strokeCubic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32)
+    (local $chops i32)
+    (local.set $chops (call $convex180Chops (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+      (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)))
+    (if (i32.eqz (local.get $chops))
+      (then (return (call $writeCubic (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+        (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3)))))
+    (if (i32.lt_s (call $chopCubic (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)
+          (local.get $x2) (local.get $y2) (local.get $x3) (local.get $y3) (i32.eq (local.get $chops) (i32.const 2)))
+          (i32.const 0))
+      (then (global.set $patchFailed (i32.const 1)) (return)))
+    (if (i32.eq (local.get $chops) (i32.const 1))
+      (then
+        (if (global.get $chopCusps)
+          (then
+            (call $writeCircle (call $chopX (i32.const 3)) (call $chopY (i32.const 3)))
+            (call $chopPoint (i32.const 2) (call $chopX (i32.const 3)) (call $chopY (i32.const 3)))
+            (call $chopPoint (i32.const 4) (call $chopX (i32.const 3)) (call $chopY (i32.const 3)))))
+        (call $writeChoppedCubic (i32.const 0))
+        (call $writeChoppedCubic (i32.const 3))
+        (return)))
+    (if (global.get $chopCusps)
+      (then
+        (call $writeCircle (call $chopX (i32.const 3)) (call $chopY (i32.const 3)))
+        (call $writeCircle (call $chopX (i32.const 6)) (call $chopY (i32.const 6)))
+        (call $writeLine (call $chopX (i32.const 0)) (call $chopY (i32.const 0)) (call $chopX (i32.const 3)) (call $chopY (i32.const 3)))
+        (call $writeLine (call $chopX (i32.const 3)) (call $chopY (i32.const 3)) (call $chopX (i32.const 6)) (call $chopY (i32.const 6)))
+        (call $writeLine (call $chopX (i32.const 6)) (call $chopY (i32.const 6)) (call $chopX (i32.const 9)) (call $chopY (i32.const 9)))
+        (return)))
+    (call $writeChoppedCubic (i32.const 0))
+    (call $writeChoppedCubic (i32.const 3))
+    (call $writeChoppedCubic (i32.const 6)))
+
+  ;; ConicHasCusp: a flat quadratic or conic that turns back by 180
+  ;; degrees.
+  (func $conicHasCusp (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (result i32)
+    (local $ax f32) (local $ay f32) (local $bx f32) (local $by f32)
+    (local.set $ax (f32.sub (local.get $x1) (local.get $x0))) (local.set $ay (f32.sub (local.get $y1) (local.get $y0)))
+    (local.set $bx (f32.sub (local.get $x2) (local.get $x1))) (local.set $by (f32.sub (local.get $y2) (local.get $y1)))
+    (i32.and
+      (f32.eq (f32.sub (f32.mul (local.get $ax) (local.get $by)) (f32.mul (local.get $ay) (local.get $bx))) (f32.const 0))
+      (f32.lt (f32.add (f32.mul (local.get $ax) (local.get $bx)) (f32.mul (local.get $ay) (local.get $by))) (f32.const 0))))
+
+  ;; The cusp of a flat quadratic or conic: the parameter where its
+  ;; tangent vanishes, F'(T) = tan0 + T (tan1 - tan0) = 0, the point that
+  ;; SkFindQuadMidTangent finds on such a curve. Canvas paths make no flat
+  ;; conics (arc, ellipse, arcTo and roundRect give lines instead), so the
+  ;; conic case evaluates the conic at the quadratic's parameter. Calls the
+  ;; cusp's circle and two lines.
+  (func $strokeCusp (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $w f32)
+    (local $t0x f32) (local $t0y f32) (local $dx f32) (local $dy f32) (local $t f32) (local $u f32)
+    (local $denominator f32) (local $x f32) (local $y f32)
+    (local.set $t0x (f32.sub (local.get $x1) (local.get $x0))) (local.set $t0y (f32.sub (local.get $y1) (local.get $y0)))
+    (local.set $dx (f32.sub (local.get $t0x) (f32.sub (local.get $x2) (local.get $x1))))
+    (local.set $dy (f32.sub (local.get $t0y) (f32.sub (local.get $y2) (local.get $y1))))
+    (local.set $t (f32.div (f32.add (f32.mul (local.get $t0x) (local.get $dx)) (f32.mul (local.get $t0y) (local.get $dy)))
+      (f32.add (f32.mul (local.get $dx) (local.get $dx)) (f32.mul (local.get $dy) (local.get $dy)))))
+    (if (i32.eqz (i32.and (f32.gt (local.get $t) (f32.const 0)) (f32.lt (local.get $t) (f32.const 1))))
+      (then (local.set $t (f32.const 0.5))))
+    (local.set $u (f32.sub (f32.const 1) (local.get $t)))
+    (local.set $denominator (f32.add (f32.add (f32.mul (local.get $u) (local.get $u))
+      (f32.mul (f32.mul (f32.mul (f32.const 2) (local.get $w)) (local.get $t)) (local.get $u)))
+      (f32.mul (local.get $t) (local.get $t))))
+    (local.set $x (f32.div (f32.add (f32.add (f32.mul (f32.mul (local.get $u) (local.get $u)) (local.get $x0))
+      (f32.mul (f32.mul (f32.mul (f32.mul (f32.const 2) (local.get $w)) (local.get $t)) (local.get $u)) (local.get $x1)))
+      (f32.mul (f32.mul (local.get $t) (local.get $t)) (local.get $x2))) (local.get $denominator)))
+    (local.set $y (f32.div (f32.add (f32.add (f32.mul (f32.mul (local.get $u) (local.get $u)) (local.get $y0))
+      (f32.mul (f32.mul (f32.mul (f32.mul (f32.const 2) (local.get $w)) (local.get $t)) (local.get $u)) (local.get $y1)))
+      (f32.mul (f32.mul (local.get $t) (local.get $t)) (local.get $y2))) (local.get $denominator)))
+    (call $writeCircle (local.get $x) (local.get $y))
+    (call $writeLine (local.get $x0) (local.get $y0) (local.get $x) (local.get $y))
+    (call $writeLine (local.get $x) (local.get $y) (local.get $x2) (local.get $y2)))
+
+  ;; ---------------------------------------------------------- drawing
+
+  ;; Starts the patches of a stroke with the current state's parameters:
+  ;; aligns GEOMETRY and resets the writer. Returns the first vec2, or -1.
+  (func $patchesBegin (result i32)
+    (local $pad i32) (local $join i32)
+    (local.set $pad (i32.and (i32.sub (i32.const 0) (call $arrayCount (global.get $GEOMETRY))) (i32.const 7)))
+    (if (local.get $pad)
+      (then
+        (if (i32.eqz (call $reserve (global.get $GEOMETRY) (i32.const 8) (local.get $pad))) (then (return (i32.const -1))))))
+    (global.set $patchFailed (i32.const 0))
+    (global.set $patchN4 (f32.const 1))
+    (global.set $patchMaxN4 (f32.const 1))
+    (global.set $vxA (f32.demote_f64 (global.get $sa))) (global.set $vxB (f32.demote_f64 (global.get $sb)))
+    (global.set $vxC (f32.demote_f64 (global.get $sc))) (global.set $vxD (f32.demote_f64 (global.get $sd)))
+    (global.set $patchCap (global.get $strokeCap))
+    (local.set $join (global.get $strokeJoin))
+    (global.set $patchJoin
+      (select (f32.demote_f64 (f64.load offset=864 (global.get $CURRENT)))
+        (select (f32.const -1) (f32.const 0) (i32.eq (local.get $join) (i32.const 1)))
+        (i32.eqz (local.get $join))))
+    (global.set $joinX (f32.const 0)) (global.set $joinY (f32.const 0))
+    (global.set $deferType (f32.const -1))
+    (global.set $deferN4 (f32.const -1))
+    (call $arrayCount (global.get $GEOMETRY)))
+
+  (func $localX (param $x f64) (param $y f64) (result f32) (f32.demote_f64 (call $targetX (local.get $x) (local.get $y))))
+  (func $localY (param $x f64) (param $y f64) (result f32) (f32.demote_f64 (call $targetY (local.get $x) (local.get $y))))
+
+  ;; The patches of path $slot, its points mapped by the target transform.
+  (func $patchesOfPath (param $slot i32)
+    (local $index i32) (local $count i32) (local $verb i32) (local $at i32)
+    (local $px f32) (local $py f32) (local $x1 f32) (local $y1 f32) (local $x2 f32) (local $y2 f32)
+    (local $x3 f32) (local $y3 f32) (local $w f32)
+    (local.set $count (call $pathCount (local.get $slot)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $at (i32.add (i32.load (call $pathHeader (local.get $slot))) (i32.shl (local.get $index) (i32.const 3))))
+      (local.set $verb (i32.trunc_f64_u (f64.load (local.get $at))))
+      (if (i32.le_u (local.get $verb) (i32.const 4))
+        (then
+          (local.set $x1 (call $localX (f64.load offset=8 (local.get $at)) (f64.load offset=16 (local.get $at))))
+          (local.set $y1 (call $localY (f64.load offset=8 (local.get $at)) (f64.load offset=16 (local.get $at))))))
+      (if (i32.and (i32.ge_u (local.get $verb) (i32.const 2)) (i32.le_u (local.get $verb) (i32.const 4)))
+        (then
+          (local.set $x2 (call $localX (f64.load offset=24 (local.get $at)) (f64.load offset=32 (local.get $at))))
+          (local.set $y2 (call $localY (f64.load offset=24 (local.get $at)) (f64.load offset=32 (local.get $at))))))
+      (if (i32.eqz (local.get $verb))
+        (then (call $writeDeferred (local.get $x1) (local.get $y1) (global.get $patchCap))
+          (local.set $px (local.get $x1)) (local.set $py (local.get $y1))))
+      (if (i32.eq (local.get $verb) (i32.const 1))
+        (then (call $writeLine (local.get $px) (local.get $py) (local.get $x1) (local.get $y1))
+          (local.set $px (local.get $x1)) (local.set $py (local.get $y1))))
+      (if (i32.eq (local.get $verb) (i32.const 2))
+        (then
+          (if (call $conicHasCusp (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2))
+            (then (call $strokeCusp (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (f32.const 1)))
+            (else (call $writeQuadratic (local.get $px) (local.get $py) (local.get $x1) (local.get $y1)
+              (local.get $x2) (local.get $y2))))
+          (local.set $px (local.get $x2)) (local.set $py (local.get $y2))))
+      (if (i32.eq (local.get $verb) (i32.const 3))
+        (then
+          (local.set $w (f32.demote_f64 (f64.load offset=40 (local.get $at))))
+          (if (call $conicHasCusp (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2))
+            (then (call $strokeCusp (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (local.get $w)))
+            (else (call $writeConic (local.get $px) (local.get $py) (local.get $x1) (local.get $y1)
+              (local.get $x2) (local.get $y2) (local.get $w))))
+          (local.set $px (local.get $x2)) (local.set $py (local.get $y2))))
+      (if (i32.eq (local.get $verb) (i32.const 4))
+        (then
+          (local.set $x3 (call $localX (f64.load offset=40 (local.get $at)) (f64.load offset=48 (local.get $at))))
+          (local.set $y3 (call $localY (f64.load offset=40 (local.get $at)) (f64.load offset=48 (local.get $at))))
+          (call $strokeCubic (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+            (local.get $x3) (local.get $y3))
+          (local.set $px (local.get $x3)) (local.set $py (local.get $y3))))
+      (if (i32.eq (local.get $verb) (i32.const 5))
+        (then (call $closeDeferred)
+          (local.set $px (global.get $firstX)) (local.set $py (global.get $firstY))))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $each)))
+    (call $writeDeferred (f32.const 0) (f32.const 0) (global.get $patchCap)))
+
+  ;; The edges of each instance: LinearTolerances::requiredStrokeEdges,
+  ;; with every join counted as round, plus one, for the maximum scale
+  ;; factor $maxScale and the largest parametric segments of the patches.
+  (func $patchEdges (param $maxScale f32) (result i32)
+    (local $perRadian f64) (local $radial i32)
+    (local.set $perRadian (f64.div (f64.const 0.5) (call $acos (f64.max (f64.const -1)
+      (f64.sub (f64.const 1) (f64.div (f64.const 0.25)
+        (f64.mul (global.get $strokeHalf) (f64.promote_f32 (local.get $maxScale)))))))))
+    (local.set $radial (i32.trunc_sat_f64_u (f64.ceil (f64.mul (local.get $perRadian) (global.get $PI)))))
+    (if (i32.lt_u (local.get $radial) (i32.const 1)) (then (local.set $radial (i32.const 1))))
+    (i32.add (i32.add (i32.add (i32.const 4) (local.get $radial))
+      (i32.add (local.get $radial) (i32.trunc_sat_f32_u (f32.ceil (f32.sqrt (f32.sqrt (global.get $patchMaxN4)))))))
+      (i32.const 1)))
+
+  ;; Records the patches from vec2 $first as a stroke (kind 8): the stroke
+  ;; transform at 32 to 52, Graphite's maximum scale factor at 56, the
+  ;; patch count at 64, the edges of each instance at 68 and the stroke
+  ;; radius at 72. Returns 1, 0, or -1.
+  (func $recordPatches (param $first i32) (result i32)
+    (local $count i32) (local $record i32) (local $i i32) (local $command i32) (local $maxScale f32)
+    (if (global.get $patchFailed)
+      (then (call $arraySetCount (global.get $GEOMETRY) (local.get $first)) (return (i32.const -1))))
+    (local.set $count (i32.shr_u (i32.sub (call $arrayCount (global.get $GEOMETRY)) (local.get $first)) (i32.const 3)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $record (call $reserveDraw))
+    (if (i32.le_s (local.get $record) (i32.const 0))
+      (then
+        (call $arraySetCount (global.get $GEOMETRY) (local.get $first))
+        (return (local.get $record))))
+    (local.set $maxScale (call $maximumScale (global.get $sa) (global.get $sb) (global.get $sc) (global.get $sd)))
+    (i32.store offset=0 (local.get $record) (i32.const 8))
+    (i32.store offset=4 (local.get $record) (local.get $first))
+    (i32.store offset=8 (local.get $record) (i32.load offset=68 (global.get $CURRENT)))
+    (f32.store offset=12 (local.get $record) (call $paintAlpha))
+    (call $storeTransform (local.get $record))
+    (f32.store offset=56 (local.get $record) (local.get $maxScale))
+    (i32.store offset=64 (local.get $record) (local.get $count))
+    (i32.store offset=68 (local.get $record) (call $patchEdges (local.get $maxScale)))
+    (f32.store offset=72 (local.get $record) (f32.demote_f64 (global.get $strokeHalf)))
+    (local.set $command (i32.sub (global.get $commandCount) (i32.const 1)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (i32.store offset=48 (i32.add (call $arrayBase (global.get $GEOMETRY))
+        (i32.shl (i32.add (local.get $first) (i32.shl (local.get $i) (i32.const 3))) (i32.const 3)))
+        (local.get $command))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $each)))
+    (i32.const 1))
+
+  ;; --------------------------------------------------------- hit tests
+  ;;
+  ;; tessellate_stroked_curve of the WGSL stroke shader (src/dom/
+  ;; canvas-2d-raster.js), in single precision with the same formulas, so
+  ;; that each patch gives the triangle strip that the GPU rasterizes: two
+  ;; vertices for each edge (edge IDs +e and -e), the same edge count for
+  ;; every instance of the draw. fma is evaluated in double precision and
+  ;; rounded once.
+
+  ;; The uniforms of the draw: the stroke transform, the maximum scale
+  ;; factor, the stroke radius and the radial segments for each radian.
+  (global $ua (mut f32) (f32.const 1)) (global $ub (mut f32) (f32.const 0))
+  (global $uc (mut f32) (f32.const 0)) (global $ud (mut f32) (f32.const 1))
+  (global $ue (mut f32) (f32.const 0)) (global $uf (mut f32) (f32.const 0))
+  (global $uRadius (mut f32) (f32.const 0))
+  (global $uPerRadian (mut f32) (f32.const 0))
+  ;; The results of $normalizeDiff and $strokeVertex.
+  (global $nx (mut f32) (f32.const 0)) (global $ny (mut f32) (f32.const 0))
+  (global $vertexX (mut f32) (f32.const 0)) (global $vertexY (mut f32) (f32.const 0))
+  (global $MAX_STROKE_EDGES f32 (f32.const 16383))
+
+  (func $fmaf (param $a f32) (param $b f32) (param $c f32) (result f32)
+    (f32.demote_f64 (f64.add (f64.mul (f64.promote_f32 (local.get $a)) (f64.promote_f32 (local.get $b)))
+      (f64.promote_f32 (local.get $c)))))
+  (func $acosf (param $x f32) (result f32) (f32.demote_f64 (call $acos (f64.promote_f32 (local.get $x)))))
+  (func $clampUnit (param $x f32) (result f32) (f32.min (f32.max (local.get $x) (f32.const -1)) (f32.const 1)))
+  ;; WGSL sign: zero for either zero.
+  (func $signf (param $x f32) (result f32)
+    (if (f32.gt (local.get $x) (f32.const 0)) (then (return (f32.const 1))))
+    (if (f32.lt (local.get $x) (f32.const 0)) (then (return (f32.const -1))))
+    (f32.const 0))
+  (func $samePoint (param $ax f32) (param $ay f32) (param $bx f32) (param $by f32) (result i32)
+    (i32.and (f32.eq (local.get $ax) (local.get $bx)) (f32.eq (local.get $ay) (local.get $by))))
+
+  ;; robustNormalizeDiff of the difference (x, y), into $nx and $ny.
+  (func $normalizeDiff (param $x f32) (param $y f32)
+    (local $inverse f32) (local $length f32)
+    (if (i32.and (f32.eq (local.get $x) (f32.const 0)) (f32.eq (local.get $y) (f32.const 0)))
+      (then (global.set $nx (f32.const 0)) (global.set $ny (f32.const 0)) (return)))
+    (local.set $inverse (f32.div (f32.const 1) (f32.max (f32.abs (local.get $x)) (f32.abs (local.get $y)))))
+    (local.set $x (f32.mul (local.get $x) (local.get $inverse)))
+    (local.set $y (f32.mul (local.get $y) (local.get $inverse)))
+    (local.set $length (f32.sqrt (f32.add (f32.mul (local.get $x) (local.get $x)) (f32.mul (local.get $y) (local.get $y)))))
+    (global.set $nx (f32.div (local.get $x) (local.get $length)))
+    (global.set $ny (f32.div (local.get $y) (local.get $length))))
+
+  ;; wangsFormulaCubic with the stroke transform's linear part.
+  (func $wangsCubic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $x3 f32) (param $y3 f32) (result f32)
+    (local $ax f32) (local $ay f32) (local $bx f32) (local $by f32) (local $dx f32) (local $dy f32) (local $n f32)
+    (local.set $ax (f32.add (call $fmaf (f32.const -2) (local.get $x1) (local.get $x2)) (local.get $x0)))
+    (local.set $ay (f32.add (call $fmaf (f32.const -2) (local.get $y1) (local.get $y2)) (local.get $y0)))
+    (local.set $bx (f32.add (call $fmaf (f32.const -2) (local.get $x2) (local.get $x3)) (local.get $x1)))
+    (local.set $by (f32.add (call $fmaf (f32.const -2) (local.get $y2) (local.get $y3)) (local.get $y1)))
+    (local.set $dx (f32.add (f32.mul (global.get $ua) (local.get $ax)) (f32.mul (global.get $uc) (local.get $ay))))
+    (local.set $dy (f32.add (f32.mul (global.get $ub) (local.get $ax)) (f32.mul (global.get $ud) (local.get $ay))))
+    (local.set $n (f32.add (f32.mul (local.get $dx) (local.get $dx)) (f32.mul (local.get $dy) (local.get $dy))))
+    (local.set $dx (f32.add (f32.mul (global.get $ua) (local.get $bx)) (f32.mul (global.get $uc) (local.get $by))))
+    (local.set $dy (f32.add (f32.mul (global.get $ub) (local.get $bx)) (f32.mul (global.get $ud) (local.get $by))))
+    (local.set $n (f32.max (local.get $n) (f32.add (f32.mul (local.get $dx) (local.get $dx)) (f32.mul (local.get $dy) (local.get $dy)))))
+    (f32.max (f32.ceil (f32.sqrt (f32.mul (f32.const 3) (f32.sqrt (local.get $n))))) (f32.const 1)))
+
+  ;; wangsFormulaConic of points already mapped by the linear part.
+  (func $wangsConic (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $x2 f32) (param $y2 f32)
+    (param $w f32) (result f32)
+    (local $cx f32) (local $cy f32) (local $m f32) (local $dx f32) (local $dy f32) (local $dw f32) (local $rp f32)
+    (local.set $cx (f32.mul (f32.add (f32.min (f32.min (local.get $x0) (local.get $x1)) (local.get $x2))
+      (f32.max (f32.max (local.get $x0) (local.get $x1)) (local.get $x2))) (f32.const 0.5)))
+    (local.set $cy (f32.mul (f32.add (f32.min (f32.min (local.get $y0) (local.get $y1)) (local.get $y2))
+      (f32.max (f32.max (local.get $y0) (local.get $y1)) (local.get $y2))) (f32.const 0.5)))
+    (local.set $x0 (f32.sub (local.get $x0) (local.get $cx))) (local.set $y0 (f32.sub (local.get $y0) (local.get $cy)))
+    (local.set $x1 (f32.sub (local.get $x1) (local.get $cx))) (local.set $y1 (f32.sub (local.get $y1) (local.get $cy)))
+    (local.set $x2 (f32.sub (local.get $x2) (local.get $cx))) (local.set $y2 (f32.sub (local.get $y2) (local.get $cy)))
+    (local.set $m (f32.sqrt (f32.max (f32.max
+      (f32.add (f32.mul (local.get $x0) (local.get $x0)) (f32.mul (local.get $y0) (local.get $y0)))
+      (f32.add (f32.mul (local.get $x1) (local.get $x1)) (f32.mul (local.get $y1) (local.get $y1))))
+      (f32.add (f32.mul (local.get $x2) (local.get $x2)) (f32.mul (local.get $y2) (local.get $y2))))))
+    (local.set $dx (f32.add (call $fmaf (f32.mul (f32.const -2) (local.get $w)) (local.get $x1) (local.get $x0)) (local.get $x2)))
+    (local.set $dy (f32.add (call $fmaf (f32.mul (f32.const -2) (local.get $w)) (local.get $y1) (local.get $y0)) (local.get $y2)))
+    (local.set $dw (f32.abs (call $fmaf (f32.const -2) (local.get $w) (f32.const 2))))
+    (local.set $rp (f32.max (f32.const 0) (call $fmaf (local.get $m) (f32.const 4) (f32.const -1))))
+    (f32.max (f32.ceil (f32.sqrt (f32.div
+      (f32.add (f32.mul (f32.sqrt (f32.add (f32.mul (local.get $dx) (local.get $dx)) (f32.mul (local.get $dy) (local.get $dy))))
+        (f32.const 4)) (f32.mul (local.get $rp) (local.get $dw)))
+      (f32.mul (f32.const 4) (f32.min (local.get $w) (f32.const 1))))))
+      (f32.const 1)))
+
+  ;; tessellateStrokedCurve: the device position of edge $edgeID of the
+  ;; patch at $patch (GEOMETRY address), into $vertexX and $vertexY.
+  (func $strokeVertex (param $patch i32) (param $edgeID f32)
+    (local $p0x f32) (local $p0y f32) (local $p1x f32) (local $p1y f32) (local $p2x f32) (local $p2y f32)
+    (local $p3x f32) (local $p3y f32) (local $w f32) (local $lastX f32) (local $lastY f32) (local $joinType f32)
+    (local $parametric f32) (local $radius f32) (local $tan0x f32) (local $tan0y f32) (local $tan1x f32) (local $tan1y f32)
+    (local $prevX f32) (local $prevY f32) (local $joinEdges f32) (local $turn f32) (local $combined f32)
+    (local $cosTheta f32) (local $rotation f32) (local $radial f32) (local $outset f32) (local $maxCombined f32)
+    (local $radsPerSegment f32) (local $combinedSegments f32) (local $final i32)
+    (local $tangentX f32) (local $tangentY f32) (local $coordX f32) (local $coordY f32)
+    (local $ax f32) (local $ay f32) (local $bx f32) (local $by f32) (local $cx f32) (local $cy f32)
+    (local $dx f32) (local $dy f32) (local $ex f32) (local $ey f32) (local $b2x f32) (local $b2y f32)
+    (local $c2x f32) (local $c2y f32) (local $lastParametric f32) (local $maxParametric f32) (local $negAbsRads f32)
+    (local $maxRotation0 f32) (local $exponent f32) (local $test f32) (local $testX f32) (local $testY f32)
+    (local $length f32) (local $maxRotation f32) (local $parametricT f32) (local $lastRadial f32) (local $angle0 f32)
+    (local $radialAngle f32) (local $normX f32) (local $normY f32) (local $qa f32) (local $qb f32) (local $qc f32)
+    (local $q f32) (local $fiveQA f32) (local $rootX f32) (local $rootY f32) (local $radialT f32) (local $t f32)
+    (local $abx f32) (local $aby f32) (local $bcx f32) (local $bcy f32) (local $cdx f32) (local $cdy f32)
+    (local $abcx f32) (local $abcy f32) (local $bcdx f32) (local $bcdy f32) (local $u f32) (local $v f32) (local $uv f32)
+    (local.set $p0x (f32.load offset=0 (local.get $patch))) (local.set $p0y (f32.load offset=4 (local.get $patch)))
+    (local.set $p1x (f32.load offset=8 (local.get $patch))) (local.set $p1y (f32.load offset=12 (local.get $patch)))
+    (local.set $p2x (f32.load offset=16 (local.get $patch))) (local.set $p2y (f32.load offset=20 (local.get $patch)))
+    (local.set $p3x (f32.load offset=24 (local.get $patch))) (local.set $p3y (f32.load offset=28 (local.get $patch)))
+    (local.set $lastX (f32.load offset=32 (local.get $patch))) (local.set $lastY (f32.load offset=36 (local.get $patch)))
+    (local.set $joinType (f32.load offset=44 (local.get $patch)))
+    (local.set $radius (global.get $uRadius))
+    (local.set $w (f32.const -1))
+    (if (f32.ne (f32.load offset=40 (local.get $patch)) (f32.const 0))
+      (then (local.set $w (local.get $p3x)) (local.set $p3x (local.get $p2x)) (local.set $p3y (local.get $p2y))))
+    (if (f32.lt (local.get $w) (f32.const 0))
+      (then
+        (if (i32.and (call $samePoint (local.get $p0x) (local.get $p0y) (local.get $p1x) (local.get $p1y))
+              (call $samePoint (local.get $p2x) (local.get $p2y) (local.get $p3x) (local.get $p3y)))
+          (then (local.set $parametric (f32.const 1)))
+          (else (local.set $parametric (call $wangsCubic (local.get $p0x) (local.get $p0y) (local.get $p1x) (local.get $p1y)
+            (local.get $p2x) (local.get $p2y) (local.get $p3x) (local.get $p3y))))))
+      (else
+        (if (i32.or (call $samePoint (local.get $p0x) (local.get $p0y) (local.get $p1x) (local.get $p1y))
+              (call $samePoint (local.get $p1x) (local.get $p1y) (local.get $p2x) (local.get $p2y)))
+          (then (local.set $parametric (f32.const 1)))
+          (else (local.set $parametric (call $wangsConic
+            (f32.add (f32.mul (global.get $ua) (local.get $p0x)) (f32.mul (global.get $uc) (local.get $p0y)))
+            (f32.add (f32.mul (global.get $ub) (local.get $p0x)) (f32.mul (global.get $ud) (local.get $p0y)))
+            (f32.add (f32.mul (global.get $ua) (local.get $p1x)) (f32.mul (global.get $uc) (local.get $p1y)))
+            (f32.add (f32.mul (global.get $ub) (local.get $p1x)) (f32.mul (global.get $ud) (local.get $p1y)))
+            (f32.add (f32.mul (global.get $ua) (local.get $p2x)) (f32.mul (global.get $uc) (local.get $p2y)))
+            (f32.add (f32.mul (global.get $ub) (local.get $p2x)) (f32.mul (global.get $ud) (local.get $p2y)))
+            (local.get $w)))))))
+    ;; The tangents at both ends and of the join.
+    (if (call $samePoint (local.get $p0x) (local.get $p0y) (local.get $p1x) (local.get $p1y))
+      (then
+        (if (call $samePoint (local.get $p1x) (local.get $p1y) (local.get $p2x) (local.get $p2y))
+          (then (call $normalizeDiff (f32.sub (local.get $p3x) (local.get $p0x)) (f32.sub (local.get $p3y) (local.get $p0y))))
+          (else (call $normalizeDiff (f32.sub (local.get $p2x) (local.get $p0x)) (f32.sub (local.get $p2y) (local.get $p0y))))))
+      (else (call $normalizeDiff (f32.sub (local.get $p1x) (local.get $p0x)) (f32.sub (local.get $p1y) (local.get $p0y)))))
+    (local.set $tan0x (global.get $nx)) (local.set $tan0y (global.get $ny))
+    (if (call $samePoint (local.get $p3x) (local.get $p3y) (local.get $p2x) (local.get $p2y))
+      (then
+        (if (call $samePoint (local.get $p2x) (local.get $p2y) (local.get $p1x) (local.get $p1y))
+          (then (call $normalizeDiff (f32.sub (local.get $p3x) (local.get $p0x)) (f32.sub (local.get $p3y) (local.get $p0y))))
+          (else (call $normalizeDiff (f32.sub (local.get $p3x) (local.get $p1x)) (f32.sub (local.get $p3y) (local.get $p1y))))))
+      (else (call $normalizeDiff (f32.sub (local.get $p3x) (local.get $p2x)) (f32.sub (local.get $p3y) (local.get $p2y)))))
+    (local.set $tan1x (global.get $nx)) (local.set $tan1y (global.get $ny))
+    (call $normalizeDiff (f32.sub (local.get $p0x) (local.get $lastX)) (f32.sub (local.get $p0y) (local.get $lastY)))
+    (local.set $prevX (global.get $nx)) (local.set $prevY (global.get $ny))
+    (if (i32.and (f32.eq (local.get $tan0x) (f32.const 0)) (f32.eq (local.get $tan0y) (f32.const 0)))
+      (then
+        ;; A circle (round cap or join) or a square (square cap).
+        (local.set $joinType (f32.const 0))
+        (if (f32.lt (local.get $w) (f32.const 0))
+          (then
+            (local.set $tan0x (f32.const 1)) (local.set $tan0y (f32.const 0))
+            (local.set $tan1x (f32.const -1)) (local.set $tan1y (f32.const 0)))
+          (else
+            (local.set $w (f32.const -1))
+            (local.set $tan0x (local.get $prevX)) (local.set $tan0y (local.get $prevY))
+            (local.set $tan1x (local.get $prevX)) (local.set $tan1y (local.get $prevY))
+            (if (i32.and (f32.eq (local.get $prevX) (f32.const 0)) (f32.eq (local.get $prevY) (f32.const 0)))
+              (then
+                (local.set $p2x (f32.add (local.get $p0x) (local.get $radius)))
+                (local.set $p2y (f32.add (local.get $p0y) (f32.const 0)))
+                (local.set $p3x (local.get $p2x)) (local.set $p3y (local.get $p2y))
+                (local.set $p0x (f32.sub (local.get $p0x) (local.get $radius)))
+                (local.set $p0y (f32.sub (local.get $p0y) (f32.const 0)))
+                (local.set $p1x (local.get $p0x)) (local.set $p1y (local.get $p0y))
+                (local.set $prevX (f32.const 1)) (local.set $prevY (f32.const 0))
+                (local.set $tan0x (f32.const 1)) (local.set $tan0y (f32.const 0))
+                (local.set $tan1x (f32.const 1)) (local.set $tan1y (f32.const 0)))
+              (else
+                (local.set $p2x (f32.add (local.get $p0x) (f32.mul (local.get $radius) (local.get $prevX))))
+                (local.set $p2y (f32.add (local.get $p0y) (f32.mul (local.get $radius) (local.get $prevY))))
+                (local.set $p3x (local.get $p2x)) (local.set $p3y (local.get $p2y))))))))
+    (if (f32.ge (local.get $joinType) (f32.const 0))
+      (then (local.set $joinEdges (f32.add (call $signf (local.get $joinType)) (f32.const 3))))
+      (else
+        (local.set $joinEdges (f32.add (f32.max (f32.ceil (f32.mul
+          (call $acosf (call $clampUnit (f32.add (f32.mul (local.get $prevX) (local.get $tan0x)) (f32.mul (local.get $prevY) (local.get $tan0y)))))
+          (global.get $uPerRadian))) (f32.const 1)) (f32.const 2)))
+        (local.set $joinEdges (f32.min (local.get $joinEdges) (f32.sub (global.get $MAX_STROKE_EDGES) (f32.const 2))))))
+    (local.set $turn (f32.sub
+      (f32.mul (f32.sub (local.get $p2x) (local.get $p0x)) (f32.sub (local.get $p3y) (local.get $p1y)))
+      (f32.mul (f32.sub (local.get $p2y) (local.get $p0y)) (f32.sub (local.get $p3x) (local.get $p1x)))))
+    (local.set $combined (f32.sub (f32.abs (local.get $edgeID)) (local.get $joinEdges)))
+    (if (f32.lt (local.get $combined) (f32.const 0))
+      (then
+        (local.set $tan1x (local.get $tan0x)) (local.set $tan1y (local.get $tan0y))
+        (if (i32.eqz (call $samePoint (local.get $lastX) (local.get $lastY) (local.get $p0x) (local.get $p0y)))
+          (then (local.set $tan0x (local.get $prevX)) (local.set $tan0y (local.get $prevY))))
+        (local.set $turn (f32.sub (f32.mul (local.get $tan0x) (local.get $tan1y)) (f32.mul (local.get $tan0y) (local.get $tan1x))))))
+    (local.set $cosTheta (call $clampUnit
+      (f32.add (f32.mul (local.get $tan0x) (local.get $tan1x)) (f32.mul (local.get $tan0y) (local.get $tan1y)))))
+    (local.set $rotation (call $acosf (local.get $cosTheta)))
+    (if (f32.lt (local.get $turn) (f32.const 0)) (then (local.set $rotation (f32.neg (local.get $rotation)))))
+    (local.set $outset (call $signf (local.get $edgeID)))
+    (if (f32.lt (local.get $combined) (f32.const 0))
+      (then
+        ;; An edge of the join.
+        (local.set $radial (f32.sub (local.get $joinEdges) (f32.const 2)))
+        (local.set $parametric (f32.const 1))
+        (local.set $p1x (local.get $p0x)) (local.set $p1y (local.get $p0y))
+        (local.set $p2x (local.get $p0x)) (local.set $p2y (local.get $p0y))
+        (local.set $p3x (local.get $p0x)) (local.set $p3y (local.get $p0y))
+        (local.set $combined (f32.add (local.get $combined) (f32.add (local.get $radial) (f32.const 1))))
+        (if (f32.lt (local.get $combined) (f32.const 0))
+          (then (local.set $combined (f32.const 0)))
+          (else
+            ;; Only the outer side of a join that turns.
+            (if (i32.or
+                  (i32.eqz (f32.lt
+                    (f32.mul (f32.abs (local.get $turn))
+                      (f32.div (f32.const 1) (f32.sqrt (f32.mul
+                        (f32.add (f32.mul (local.get $tan0x) (local.get $tan0x)) (f32.mul (local.get $tan0y) (local.get $tan0y)))
+                        (f32.add (f32.mul (local.get $tan1x) (local.get $tan1x)) (f32.mul (local.get $tan1y) (local.get $tan1y)))))))
+                    (f32.const 0.01)))
+                  (f32.lt (f32.add (f32.mul (local.get $tan0x) (local.get $tan1x)) (f32.mul (local.get $tan0y) (local.get $tan1y)))
+                    (f32.const 0)))
+              (then
+                (local.set $outset (select
+                  (f32.min (local.get $outset) (f32.const 0))
+                  (f32.max (local.get $outset) (f32.const 0))
+                  (f32.lt (local.get $turn) (f32.const 0)))))))))
+      (else
+        (local.set $maxCombined (f32.sub (f32.sub (global.get $MAX_STROKE_EDGES) (local.get $joinEdges)) (f32.const 1)))
+        (local.set $radial (f32.max (f32.ceil (f32.mul (f32.abs (local.get $rotation)) (global.get $uPerRadian))) (f32.const 1)))
+        (local.set $radial (f32.min (local.get $radial) (local.get $maxCombined)))
+        (local.set $parametric (f32.min (local.get $parametric)
+          (f32.add (f32.sub (local.get $maxCombined) (local.get $radial)) (f32.const 1))))))
+    (local.set $radsPerSegment (f32.div (local.get $rotation) (local.get $radial)))
+    (local.set $combinedSegments (f32.sub (f32.add (local.get $parametric) (local.get $radial)) (f32.const 1)))
+    (local.set $final (f32.ge (local.get $combined) (local.get $combinedSegments)))
+    (if (f32.gt (local.get $combined) (local.get $combinedSegments)) (then (local.set $outset (f32.const 0))))
+    (if (i32.and (f32.eq (f32.abs (local.get $edgeID)) (f32.const 2)) (f32.gt (local.get $joinType) (f32.const 0)))
+      (then
+        ;; miterExtent
+        (local.set $t (call $fmaf (local.get $cosTheta) (f32.const 0.5) (f32.const 0.5)))
+        (local.set $outset (f32.mul (local.get $outset)
+          (select
+            (f32.div (f32.const 1) (f32.sqrt (local.get $t)))
+            (f32.sqrt (local.get $t))
+            (f32.ge (f32.mul (f32.mul (local.get $t) (local.get $joinType)) (local.get $joinType)) (f32.const 1)))))))
+    (if (i32.and (f32.ne (local.get $combined) (f32.const 0)) (i32.eqz (local.get $final)))
+      (then
+        ;; The curve's power basis.
+        (local.set $cx (f32.sub (local.get $p1x) (local.get $p0x))) (local.set $cy (f32.sub (local.get $p1y) (local.get $p0y)))
+        (local.set $dx (f32.sub (local.get $p3x) (local.get $p0x))) (local.set $dy (f32.sub (local.get $p3y) (local.get $p0y)))
+        (if (f32.ge (local.get $w) (f32.const 0))
+          (then
+            (local.set $cx (f32.mul (local.get $cx) (local.get $w))) (local.set $cy (f32.mul (local.get $cy) (local.get $w)))
+            (local.set $bx (f32.sub (f32.mul (f32.const 0.5) (local.get $dx)) (local.get $cx)))
+            (local.set $by (f32.sub (f32.mul (f32.const 0.5) (local.get $dy)) (local.get $cy)))
+            (local.set $ax (f32.mul (f32.sub (local.get $w) (f32.const 1)) (local.get $dx)))
+            (local.set $ay (f32.mul (f32.sub (local.get $w) (f32.const 1)) (local.get $dy)))
+            (local.set $p1x (f32.mul (local.get $p1x) (local.get $w))) (local.set $p1y (f32.mul (local.get $p1y) (local.get $w))))
+          (else
+            (local.set $ex (f32.sub (local.get $p2x) (local.get $p1x))) (local.set $ey (f32.sub (local.get $p2y) (local.get $p1y)))
+            (local.set $bx (f32.sub (local.get $ex) (local.get $cx))) (local.set $by (f32.sub (local.get $ey) (local.get $cy)))
+            (local.set $ax (call $fmaf (f32.const -3) (local.get $ex) (local.get $dx)))
+            (local.set $ay (call $fmaf (f32.const -3) (local.get $ey) (local.get $dy)))))
+        (local.set $b2x (f32.mul (local.get $bx) (f32.mul (local.get $parametric) (f32.const 2))))
+        (local.set $b2y (f32.mul (local.get $by) (f32.mul (local.get $parametric) (f32.const 2))))
+        (local.set $c2x (f32.mul (local.get $cx) (f32.mul (local.get $parametric) (local.get $parametric))))
+        (local.set $c2y (f32.mul (local.get $cy) (f32.mul (local.get $parametric) (local.get $parametric))))
+        ;; The last parametric edge whose tangent has not rotated past this
+        ;; edge's radial angle.
+        (local.set $maxParametric (f32.min (f32.sub (local.get $parametric) (f32.const 1)) (local.get $combined)))
+        (local.set $negAbsRads (f32.neg (f32.abs (local.get $radsPerSegment))))
+        (local.set $maxRotation0 (f32.mul (f32.add (f32.const 1) (local.get $combined)) (f32.abs (local.get $radsPerSegment))))
+        (local.set $exponent (f32.const 32))
+        (block $searched (loop $search
+          (br_if $searched (f32.lt (local.get $exponent) (f32.const 1)))
+          (local.set $test (f32.add (local.get $lastParametric) (local.get $exponent)))
+          (if (f32.le (local.get $test) (local.get $maxParametric))
+            (then
+              (local.set $testX (call $fmaf (local.get $test) (local.get $ax) (local.get $b2x)))
+              (local.set $testY (call $fmaf (local.get $test) (local.get $ay) (local.get $b2y)))
+              (local.set $testX (call $fmaf (local.get $test) (local.get $testX) (local.get $c2x)))
+              (local.set $testY (call $fmaf (local.get $test) (local.get $testY) (local.get $c2y)))
+              (local.set $length (f32.sqrt (f32.add (f32.mul (local.get $testX) (local.get $testX))
+                (f32.mul (local.get $testY) (local.get $testY)))))
+              (local.set $maxRotation (f32.min
+                (call $fmaf (local.get $test) (local.get $negAbsRads) (local.get $maxRotation0)) (f32.const 3.1415927)))
+              (if (f32.ge
+                    (f32.add (f32.mul (f32.div (local.get $testX) (local.get $length)) (local.get $tan0x))
+                      (f32.mul (f32.div (local.get $testY) (local.get $length)) (local.get $tan0y)))
+                    (call $cosf (local.get $maxRotation)))
+                (then (local.set $lastParametric (local.get $test))))))
+          (local.set $exponent (f32.mul (local.get $exponent) (f32.const 0.5)))
+          (br $search)))
+        (local.set $parametricT (f32.div (local.get $lastParametric) (local.get $parametric)))
+        (local.set $lastRadial (f32.sub (local.get $combined) (local.get $lastParametric)))
+        (local.set $angle0 (call $acosf (call $clampUnit (local.get $tan0x))))
+        (if (i32.eqz (f32.ge (local.get $tan0y) (f32.const 0))) (then (local.set $angle0 (f32.neg (local.get $angle0)))))
+        (local.set $radialAngle (call $fmaf (local.get $lastRadial) (local.get $radsPerSegment) (local.get $angle0)))
+        (local.set $tangentX (call $cosf (local.get $radialAngle)))
+        (local.set $tangentY (call $sinf (local.get $radialAngle)))
+        (local.set $normX (f32.neg (local.get $tangentY)))
+        (local.set $normY (local.get $tangentX))
+        ;; The point where the curve's tangent is the radial tangent.
+        (local.set $qa (f32.add (f32.mul (local.get $normX) (local.get $ax)) (f32.mul (local.get $normY) (local.get $ay))))
+        (local.set $qb (f32.add (f32.mul (local.get $normX) (local.get $bx)) (f32.mul (local.get $normY) (local.get $by))))
+        (local.set $qc (f32.add (f32.mul (local.get $normX) (local.get $cx)) (f32.mul (local.get $normY) (local.get $cy))))
+        (local.set $q (f32.sqrt (f32.max
+          (f32.sub (f32.mul (local.get $qb) (local.get $qb)) (f32.mul (local.get $qa) (local.get $qc))) (f32.const 0))))
+        (if (f32.gt (local.get $qb) (f32.const 0)) (then (local.set $q (f32.neg (local.get $q)))))
+        (local.set $q (f32.sub (local.get $q) (local.get $qb)))
+        (local.set $fiveQA (f32.mul (f32.mul (f32.const -0.5) (local.get $q)) (local.get $qa)))
+        (if (f32.lt (f32.abs (call $fmaf (local.get $q) (local.get $q) (local.get $fiveQA)))
+              (f32.abs (call $fmaf (local.get $qa) (local.get $qc) (local.get $fiveQA))))
+          (then (local.set $rootX (local.get $q)) (local.set $rootY (local.get $qa)))
+          (else (local.set $rootX (local.get $qc)) (local.set $rootY (local.get $q))))
+        (local.set $radialT (f32.const 0))
+        (if (i32.and (f32.ne (local.get $lastRadial) (f32.const 0)) (f32.ne (local.get $rootY) (f32.const 0)))
+          (then (local.set $radialT (f32.min (f32.max (f32.div (local.get $rootX) (local.get $rootY)) (f32.const 0)) (f32.const 1)))))
+        (local.set $t (f32.max (local.get $parametricT) (local.get $radialT)))
+        ;; De Casteljau at T.
+        (local.set $abx (call $fmaf (f32.sub (local.get $p1x) (local.get $p0x)) (local.get $t) (local.get $p0x)))
+        (local.set $aby (call $fmaf (f32.sub (local.get $p1y) (local.get $p0y)) (local.get $t) (local.get $p0y)))
+        (local.set $bcx (call $fmaf (f32.sub (local.get $p2x) (local.get $p1x)) (local.get $t) (local.get $p1x)))
+        (local.set $bcy (call $fmaf (f32.sub (local.get $p2y) (local.get $p1y)) (local.get $t) (local.get $p1y)))
+        (local.set $cdx (call $fmaf (f32.sub (local.get $p3x) (local.get $p2x)) (local.get $t) (local.get $p2x)))
+        (local.set $cdy (call $fmaf (f32.sub (local.get $p3y) (local.get $p2y)) (local.get $t) (local.get $p2y)))
+        (local.set $abcx (call $fmaf (f32.sub (local.get $bcx) (local.get $abx)) (local.get $t) (local.get $abx)))
+        (local.set $abcy (call $fmaf (f32.sub (local.get $bcy) (local.get $aby)) (local.get $t) (local.get $aby)))
+        (local.set $bcdx (call $fmaf (f32.sub (local.get $cdx) (local.get $bcx)) (local.get $t) (local.get $bcx)))
+        (local.set $bcdy (call $fmaf (f32.sub (local.get $cdy) (local.get $bcy)) (local.get $t) (local.get $bcy)))
+        (local.set $u (call $fmaf (f32.sub (local.get $w) (f32.const 1)) (local.get $t) (f32.const 1)))
+        (local.set $v (f32.sub (f32.add (local.get $w) (f32.const 1)) (local.get $u)))
+        (local.set $uv (call $fmaf (f32.sub (local.get $v) (local.get $u)) (local.get $t) (local.get $u)))
+        (if (f32.ne (local.get $t) (local.get $radialT))
+          (then
+            (if (f32.ge (local.get $w) (f32.const 0))
+              (then (call $normalizeDiff
+                (f32.sub (f32.mul (local.get $bcx) (local.get $u)) (f32.mul (local.get $abx) (local.get $v)))
+                (f32.sub (f32.mul (local.get $bcy) (local.get $u)) (f32.mul (local.get $aby) (local.get $v)))))
+              (else (call $normalizeDiff (f32.sub (local.get $bcdx) (local.get $abcx)) (f32.sub (local.get $bcdy) (local.get $abcy)))))
+            (local.set $tangentX (global.get $nx)) (local.set $tangentY (global.get $ny))))
+        (if (f32.ge (local.get $w) (f32.const 0))
+          (then
+            (local.set $coordX (f32.div (local.get $abcx) (local.get $uv)))
+            (local.set $coordY (f32.div (local.get $abcy) (local.get $uv))))
+          (else
+            (local.set $coordX (call $fmaf (f32.sub (local.get $bcdx) (local.get $abcx)) (local.get $t) (local.get $abcx)))
+            (local.set $coordY (call $fmaf (f32.sub (local.get $bcdy) (local.get $abcy)) (local.get $t) (local.get $abcy))))))
+      (else
+        (if (f32.eq (local.get $combined) (f32.const 0))
+          (then
+            (local.set $tangentX (local.get $tan0x)) (local.set $tangentY (local.get $tan0y))
+            (local.set $coordX (local.get $p0x)) (local.set $coordY (local.get $p0y)))
+          (else
+            (local.set $tangentX (local.get $tan1x)) (local.set $tangentY (local.get $tan1y))
+            (local.set $coordX (local.get $p3x)) (local.set $coordY (local.get $p3y))))))
+    ;; Out along the normal (tangent.y, -tangent.x), then to device space.
+    (local.set $coordX (f32.add (local.get $coordX) (f32.mul (local.get $tangentY) (f32.mul (local.get $radius) (local.get $outset)))))
+    (local.set $coordY (f32.add (local.get $coordY) (f32.mul (f32.neg (local.get $tangentX)) (f32.mul (local.get $radius) (local.get $outset)))))
+    (global.set $vertexX (f32.add (f32.add (f32.mul (global.get $ua) (local.get $coordX)) (f32.mul (global.get $uc) (local.get $coordY)))
+      (global.get $ue)))
+    (global.set $vertexY (f32.add (f32.add (f32.mul (global.get $ub) (local.get $coordX)) (f32.mul (global.get $ud) (local.get $coordY)))
+      (global.get $uf))))
+
+  ;; Whether the triangle (a, b, c) of the strip contains ($hitX, $hitY),
+  ;; its edges included. A triangle without area covers no sample.
+  (func $triangleContains (param $ax f64) (param $ay f64) (param $bx f64) (param $by f64) (param $cx f64) (param $cy f64)
+    (result i32)
+    (local $area f64) (local $s0 f64) (local $s1 f64) (local $s2 f64)
+    (local.set $area (f64.sub (f64.mul (f64.sub (local.get $bx) (local.get $ax)) (f64.sub (local.get $cy) (local.get $ay)))
+      (f64.mul (f64.sub (local.get $by) (local.get $ay)) (f64.sub (local.get $cx) (local.get $ax)))))
+    (if (f64.eq (local.get $area) (f64.const 0)) (then (return (i32.const 0))))
+    (local.set $s0 (f64.sub (f64.mul (f64.sub (local.get $bx) (local.get $ax)) (f64.sub (global.get $hitY) (local.get $ay)))
+      (f64.mul (f64.sub (local.get $by) (local.get $ay)) (f64.sub (global.get $hitX) (local.get $ax)))))
+    (local.set $s1 (f64.sub (f64.mul (f64.sub (local.get $cx) (local.get $bx)) (f64.sub (global.get $hitY) (local.get $by)))
+      (f64.mul (f64.sub (local.get $cy) (local.get $by)) (f64.sub (global.get $hitX) (local.get $bx)))))
+    (local.set $s2 (f64.sub (f64.mul (f64.sub (local.get $ax) (local.get $cx)) (f64.sub (global.get $hitY) (local.get $cy)))
+      (f64.mul (f64.sub (local.get $ay) (local.get $cy)) (f64.sub (global.get $hitX) (local.get $cx)))))
+    (if (f64.lt (local.get $area) (f64.const 0))
+      (then
+        (local.set $s0 (f64.neg (local.get $s0)))
+        (local.set $s1 (f64.neg (local.get $s1)))
+        (local.set $s2 (f64.neg (local.get $s2)))))
+    (i32.and (i32.and (f64.ge (local.get $s0) (f64.const 0)) (f64.ge (local.get $s1) (f64.const 0)))
+      (f64.ge (local.get $s2) (f64.const 0))))
+
+  ;; isPointInStroke for the patches from vec2 $first to the end of
+  ;; GEOMETRY, with the uniforms that $recordPatches would record: sets
+  ;; $hit when a triangle of a strip contains ($hitX, $hitY). Returns 1, or
+  ;; -1 when the patches could not be written.
+  (func $hitPatches (param $first i32) (result i32)
+    (local $count i32) (local $edges i32) (local $vertices i32) (local $maxScale f32) (local $i i32) (local $v i32)
+    (local $patch i32) (local $edgeID f32) (local $ax f64) (local $ay f64) (local $bx f64) (local $by f64)
+    (local $cx f64) (local $cy f64)
+    (if (global.get $patchFailed) (then (return (i32.const -1))))
+    (local.set $count (i32.shr_u (i32.sub (call $arrayCount (global.get $GEOMETRY)) (local.get $first)) (i32.const 3)))
+    (local.set $maxScale (call $maximumScale (global.get $sa) (global.get $sb) (global.get $sc) (global.get $sd)))
+    (local.set $edges (call $patchEdges (local.get $maxScale)))
+    (local.set $vertices (i32.shl (local.get $edges) (i32.const 1)))
+    (global.set $ua (f32.demote_f64 (call $ctm (i32.const 0)))) (global.set $ub (f32.demote_f64 (call $ctm (i32.const 8))))
+    (global.set $uc (f32.demote_f64 (call $ctm (i32.const 16)))) (global.set $ud (f32.demote_f64 (call $ctm (i32.const 24))))
+    (global.set $ue (f32.demote_f64 (call $ctm (i32.const 32)))) (global.set $uf (f32.demote_f64 (call $ctm (i32.const 40))))
+    (global.set $uRadius (f32.demote_f64 (global.get $strokeHalf)))
+    ;; radialSegmentsPerRadian(maxScale * strokeRadius)
+    (global.set $uPerRadian (f32.div (f32.const 0.5) (call $acosf (f32.max
+      (f32.sub (f32.const 1) (f32.div (f32.const 0.25) (f32.mul (local.get $maxScale) (global.get $uRadius))))
+      (f32.const -1)))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $patch (i32.add (call $arrayBase (global.get $GEOMETRY))
+        (i32.shl (i32.add (local.get $first) (i32.shl (local.get $i) (i32.const 3))) (i32.const 3))))
+      (local.set $v (i32.const 0))
+      (block $strip (loop $vertex
+        (br_if $strip (i32.ge_u (local.get $v) (local.get $vertices)))
+        (local.set $edgeID (f32.convert_i32_u (i32.shr_u (local.get $v) (i32.const 1))))
+        (if (i32.and (local.get $v) (i32.const 1)) (then (local.set $edgeID (f32.neg (local.get $edgeID)))))
+        (call $strokeVertex (local.get $patch) (local.get $edgeID))
+        (local.set $ax (local.get $bx)) (local.set $ay (local.get $by))
+        (local.set $bx (local.get $cx)) (local.set $by (local.get $cy))
+        (local.set $cx (f64.promote_f32 (global.get $vertexX)))
+        (local.set $cy (f64.promote_f32 (global.get $vertexY)))
+        (if (i32.ge_u (local.get $v) (i32.const 2))
+          (then
+            (if (call $triangleContains (local.get $ax) (local.get $ay) (local.get $bx) (local.get $by) (local.get $cx) (local.get $cy))
+              (then (global.set $hit (i32.const 1)) (return (i32.const 1))))))
+        (local.set $v (i32.add (local.get $v) (i32.const 1)))
+        (br $vertex)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $each)))
+    (i32.const 1))

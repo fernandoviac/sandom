@@ -1,0 +1,212 @@
+  ;; ==========================================================================
+  ;; leader() (CSS Generated Content 3 §5). Generated content holds a leader
+  ;; as U+FDD0, the leader string, then U+FDD1 (the core's
+  ;; $sceneContentFunction). Line breaking may break before U+FDD0 and
+  ;; nowhere inside the leader or after it ($lineBreakInLeader).
+  ;;
+  ;; After shaping, the U+FDD0 glyph takes the advance of one copy of the
+  ;; leader string, so line breaking keeps room for one copy. The glyphs
+  ;; of the string and the U+FDD1 glyph take no advance; each string glyph
+  ;; keeps its pen position in the copy in SHAPED_GLYPH_OFFSET_UNSCALED_
+  ;; ADVANCE, which only shaping writes. A finished line gives its free
+  ;; space to the U+FDD0 glyph ($leaderLineFill), so the content after the
+  ;; leader ends at the line's end edge. Painting draws copies of the string
+  ;; in boxes that tile from the line's end edge toward its start, each box
+  ;; that lies inside the leader ($leaderEmitCopies).
+  ;; ==========================================================================
+
+  (global $LEADER_START i32 (i32.const 0xFDD0))
+  (global $LEADER_END i32 (i32.const 0xFDD1))
+  ;; The code point that starts the cluster of pool glyph $glyph of the run
+  ;; at $runPtr.
+  (func $leaderGlyphCodePoint (param $runPtr i32) (param $glyph i32) (result i32)
+    (call $bidiUtf8CodePoint (i32.add
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET)))
+      (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))))
+
+  ;; Whether the run at $runPtr holds a leader: the flag its shaping wrote
+  ;; ($leaderShapeRun). A query per line costs nothing, whatever the
+  ;; length of the run's text.
+  (func $leaderRunHas (param $runPtr i32) (result i32)
+    (i32.load8_u (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_HAS_LEADER))))
+
+  ;; Sets the advances of the leaders of the freshly shaped run at $runPtr,
+  ;; and its leader flag ($leaderRunHas).
+  (func $leaderShapeRun (param $runPtr i32)
+    (local $glyph i32) (local $end i32) (local $codePoint i32) (local $start i32) (local $pen i32)
+    (i32.store8 (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_HAS_LEADER)) (i32.const 0))
+    (local.set $glyph (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_OFFSET))))
+    (local.set $end (i32.add (local.get $glyph) (i32.mul
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_COUNT)))
+      (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $glyph) (local.get $end)))
+      (local.set $codePoint (call $leaderGlyphCodePoint (local.get $runPtr) (local.get $glyph)))
+      (if (i32.eq (local.get $codePoint) (global.get $LEADER_START))
+        (then
+          (i32.store8 (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_HAS_LEADER)) (i32.const 1))
+          (local.set $start (local.get $glyph))
+          (local.set $pen (i32.const 0))
+          (block $closed (loop $string
+            (local.set $glyph (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+            (br_if $closed (i32.ge_u (local.get $glyph) (local.get $end)))
+            (if (i32.eq (call $leaderGlyphCodePoint (local.get $runPtr) (local.get $glyph)) (global.get $LEADER_END))
+              (then
+                (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)) (i32.const 0))
+                (br $closed)))
+            (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_UNSCALED_ADVANCE)) (local.get $pen))
+            (local.set $pen (i32.add (local.get $pen)
+              (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)))))
+            (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)) (i32.const 0))
+            (br $string)))
+          (i32.store (i32.add (local.get $start) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)) (local.get $pen))))
+      (local.set $glyph (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+      (br $glyphs))))
+
+  ;; Takes the break opportunities from the glyphs of the run at $runPtr
+  ;; from its first leader on: the leader and the content after it stay on
+  ;; one line, and a space there neither breaks nor hangs
+  ;; ($lineBreakInLeader decides the same).
+  (func $leaderGlueRun (param $runPtr i32)
+    (local $glyph i32) (local $end i32) (local $glued i32) (local $flags i32)
+    (local.set $glyph (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_OFFSET))))
+    (local.set $end (i32.add (local.get $glyph) (i32.mul
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_COUNT)))
+      (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $glyph) (local.get $end)))
+      (if (i32.eq (call $leaderGlyphCodePoint (local.get $runPtr) (local.get $glyph)) (global.get $LEADER_START))
+        (then (local.set $glued (i32.const 1))))
+      (if (local.get $glued)
+        (then
+          (local.set $flags (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS))))
+          (i32.store16 (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS))
+            (i32.and (local.get $flags) (i32.xor (i32.const 0xFFFF)
+              (i32.or (i32.or (global.get $SHAPED_GLYPH_FLAG_BREAK_AFTER) (global.get $SHAPED_GLYPH_FLAG_SPACE))
+                (i32.or (global.get $SHAPED_GLYPH_FLAG_HANGING)
+                  (i32.or (global.get $SHAPED_GLYPH_FLAG_EMERGENCY_BREAK) (global.get $SHAPED_GLYPH_FLAG_MIN_CONTENT_BREAK)))))))))
+      (local.set $glyph (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+      (br $glyphs))))
+
+  ;; Whether pool glyph $glyph of the run at $runPtr is U+FDD0, a glyph of
+  ;; a leader string or U+FDD1: a U+FDD0 comes before it in the run with no
+  ;; U+FDD1 between, or it is U+FDD1.
+  (func $leaderGlyphHidden (param $runPtr i32) (param $glyph i32) (result i32)
+    (local $first i32) (local $codePoint i32)
+    (local.set $first (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_OFFSET))))
+    (if (i32.eq (call $leaderGlyphCodePoint (local.get $runPtr) (local.get $glyph)) (global.get $LEADER_END))
+      (then (return (i32.const 1))))
+    (block $done (loop $back
+      (br_if $done (i32.lt_u (local.get $glyph) (local.get $first)))
+      (local.set $codePoint (call $leaderGlyphCodePoint (local.get $runPtr) (local.get $glyph)))
+      (if (i32.eq (local.get $codePoint) (global.get $LEADER_START)) (then (return (i32.const 1))))
+      (if (i32.eq (local.get $codePoint) (global.get $LEADER_END)) (then (return (i32.const 0))))
+      (local.set $glyph (i32.sub (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+      (br $back)))
+    (i32.const 0))
+
+  ;; The first virtual glyph of [$start, $end) that starts a leader, or -1.
+  (func $leaderLineGlyph (param $mapBase i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32) (local $runPtr i32)
+    (local.set $index (local.get $start))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (if (i32.eq (call $vGlyphItemKind (local.get $mapBase) (local.get $index)) (global.get $INLINE_ITEM_KIND_TEXT))
+        (then
+          (local.set $runPtr (call $textRunPtrOf (i32.load (i32.add
+            (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+              (i32.mul (call $vGlyphItemIndex (local.get $mapBase) (local.get $index)) (global.get $INLINE_ITEM_ENTRY_SIZE)))
+            (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+          (if (i32.eq (call $leaderGlyphCodePoint (local.get $runPtr) (call $vGlyphPtr (local.get $mapBase) (local.get $index)))
+                (global.get $LEADER_START))
+            (then (return (local.get $index))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (i32.const -1))
+
+  ;; Gives the free space of the line of virtual glyphs [$start, $end),
+  ;; $end the end of its visible content, to its first leader: $spaceLu
+  ;; LayoutUnits.
+  (func $leaderLineFill (param $mapBase i32) (param $start i32) (param $end i32) (param $spaceLu i32) (result f32)
+    (local $leader i32) (local $index i32) (local $others f32) (local $copy f32)
+    (if (i32.le_s (local.get $spaceLu) (i32.const 0)) (then (return (f32.const 0))))
+    (local.set $leader (call $leaderLineGlyph (local.get $mapBase) (local.get $start) (local.get $end)))
+    (if (i32.lt_s (local.get $leader) (i32.const 0)) (then (return (f32.const 0))))
+    ;; A leader can't be the only thing on a line (§5.2): alone, it takes
+    ;; no width and shows no copy.
+    (local.set $copy (call $vGlyphAdvancePx (local.get $mapBase) (local.get $leader)))
+    (local.set $index (local.get $start))
+    (block $measured (loop $glyphs
+      (br_if $measured (i32.ge_u (local.get $index) (local.get $end)))
+      (if (i32.ne (local.get $index) (local.get $leader))
+        (then (local.set $others (f32.add (local.get $others) (call $vGlyphAdvancePx (local.get $mapBase) (local.get $index))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (if (f32.eq (local.get $others) (f32.const 0))
+      (then
+        (call $justifyAdd (local.get $mapBase) (local.get $leader)
+          (i64.trunc_f32_s (f32.neg (f32.mul (local.get $copy) (f32.const 65536)))))
+        (return (f32.neg (local.get $copy)))))
+    (call $justifyAdd (local.get $mapBase) (local.get $leader)
+      (i64.div_s (i64.shl (i64.extend_i32_s (local.get $spaceLu)) (i64.const 16))
+        (i64.extend_i32_s (global.get $LAYOUT_UNIT))))
+    (call $luToPx (local.get $spaceLu)))
+
+  ;; Writes into the glyph buffer at $dstBase the copies of the leader whose
+  ;; U+FDD0 is pool glyph $leader of the run at $runPtr: the leader spans
+  ;; [$from, $from + $width) and the line's end edge is at $endEdge, all in
+  ;; glyph buffer units from the fragment's start. Each copy is a box as
+  ;; wide as one copy of the leader string, on a grid from the end edge;
+  ;; a box that is not inside the leader does not show. Every glyph takes
+  ;; the cluster of U+FDD0, and, when the run has several faces
+  ;; ($stacked), notes its face from glyph index $glyphIndex. Returns the
+  ;; number of glyphs written; they end at $leaderEmitEnd.
+  (global $leaderEmitEnd (mut i32) (i32.const 0))
+  (func $leaderEmitCopies (param $dstBase i32) (param $runPtr i32) (param $leader i32)
+    (param $from f32) (param $width f32) (param $endEdge f32) (param $fontSize f32) (param $upem i32)
+    (param $stacked i32) (param $glyphIndex i32) (result i32)
+    (local $box f32) (local $boxStart f32) (local $glyph i32) (local $end i32) (local $written i32)
+    (local.set $box (f32.div (f32.convert_i32_s (i32.load (i32.add (local.get $leader) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE))))
+      (f32.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION))))
+    (local.set $end (i32.add
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_OFFSET)))
+      (i32.mul (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_COUNT))) (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
+    (global.set $leaderEmitEnd (local.get $dstBase))
+    (if (f32.le (local.get $box) (f32.const 0)) (then (return (i32.const 0))))
+    ;; The first box from the end edge that ends inside the leader: k boxes
+    ;; after it reach the end edge.
+    (local.set $boxStart (f32.sub (local.get $endEdge)
+      (f32.mul (local.get $box) (f32.add (f32.const 1) (f32.max (f32.const 0)
+        (f32.ceil (f32.div (f32.sub (local.get $endEdge) (f32.add (local.get $from) (local.get $width))) (local.get $box))))))))
+    (block $boxesDone (loop $boxes
+      (br_if $boxesDone (f32.lt (local.get $boxStart) (local.get $from)))
+      (if (f32.le (f32.add (local.get $boxStart) (local.get $box)) (f32.add (local.get $from) (local.get $width)))
+        (then
+          (local.set $glyph (i32.add (local.get $leader) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+          (block $copyDone (loop $copy
+            (br_if $copyDone (i32.ge_u (local.get $glyph) (local.get $end)))
+            (br_if $copyDone (i32.eq (call $leaderGlyphCodePoint (local.get $runPtr) (local.get $glyph)) (global.get $LEADER_END)))
+            (call $glyphEnsure (local.get $dstBase))
+            (i32.store16 (i32.add (local.get $dstBase) (global.get $GLYPH_OFFSET_ID))
+              (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_ID))))
+            (f32.store (i32.add (local.get $dstBase) (global.get $GLYPH_OFFSET_X_OFFSET))
+              (f32.add (local.get $boxStart)
+                (f32.div (f32.convert_i32_s (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_UNSCALED_ADVANCE))))
+                  (f32.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION)))))
+            (f32.store (i32.add (local.get $dstBase) (global.get $GLYPH_OFFSET_X_ADVANCE)) (f32.const 0))
+            (i32.store (i32.add (local.get $dstBase) (global.get $GLYPH_OFFSET_CLUSTER_START))
+              (i32.load (i32.add (local.get $leader) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))
+            (i32.store (i32.add (local.get $dstBase) (global.get $GLYPH_OFFSET_CLUSTER_END))
+              (i32.load (i32.add (local.get $leader) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_END))))
+            (call $glyphStoreInk (local.get $dstBase) (local.get $glyph) (local.get $fontSize) (local.get $upem))
+            (if (local.get $stacked)
+              (then (call $glyphFontNote (i32.add (local.get $glyphIndex) (local.get $written))
+                (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FONT))))))
+            (local.set $dstBase (i32.add (local.get $dstBase) (global.get $GLYPH_ENTRY_SIZE)))
+            (local.set $written (i32.add (local.get $written) (i32.const 1)))
+            (local.set $glyph (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+            (br $copy)))))
+      (local.set $boxStart (f32.sub (local.get $boxStart) (local.get $box)))
+      (br $boxes)))
+    (global.set $leaderEmitEnd (local.get $dstBase))
+    (local.get $written))

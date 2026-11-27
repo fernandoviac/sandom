@@ -1,0 +1,1002 @@
+  ;; ==========================================================================
+  ;; Layout verification exports
+  ;;
+  ;; The JS loader calls each of these at init time and compares against
+  ;; the mirror constants in layout.js. If any disagree, the module
+  ;; refuses to load.
+  ;; ==========================================================================
+
+  (func $tileDirtyMapBase (export "tile_dirty_map_base") (result i32) (global.get $TILE_DIRTY_MAP_BASE))
+  (func (export "trap_site") (result i32) (global.get $trapSite))
+  (func (export "trap_value") (result i32) (global.get $trapValue))
+  (func (export "trap_limit") (result i32) (global.get $trapLimit))
+  ;; ---- Node capacity ---------------------------------------------------
+  ;; The initial map holds 1697 layout nodes in fixed regions (the layout
+  ;; buffer's 1008-byte records; the side tables hold 2251 rows). A scene with
+  ;; more nodes moves every per-node table into one block from the shared
+  ;; allocator (the DOM core's, reached through the HarfBuzz import),
+  ;; copies the persistent state across, rebases the layout buffer's
+  ;; absolute child pointers, and doubles at least. Caches are dropped.
+  ;; Chrome has no node limit; neither does this engine now.
+  ;; The initial capacity: LAYOUT_BUFFER_SIZE / NODE_SIZE of the fixed map
+  ;; (layout.js verifies it at load).
+  (global $nodeCapacity (mut i32) (i32.const 1697))
+  (global $nodeTablesBlock (mut i32) (i32.const 0))
+  ;; The byte length of the block at $nodeTablesBlock, and the bytes from
+  ;; its start to the end of the last table that node_tables_reserve placed
+  ;; in it.
+  (global $nodeTablesBlockBytes (mut i32) (i32.const 0))
+  (global $nodeTablesPlacedBytes (mut i32) (i32.const 0))
+  (global $COLLAPSED_EDGE_BYTES_PER_NODE i32 (i32.const 256))
+  (func (export "node_capacity") (result i32) (global.get $nodeCapacity))
+  (func (export "node_tables_block_bytes") (result i32) (global.get $nodeTablesBlockBytes))
+  (func (export "node_tables_placed_bytes") (result i32) (global.get $nodeTablesPlacedBytes))
+  ;; The per-node tables in placement order. node_tables_reserve sizes its
+  ;; block and places each table from $nodeTableBytes, so the block always
+  ;; holds what the placement writes.
+  (global $NODE_TABLE_COUNT i32 (i32.const 17))
+  ;; Bytes of table $table at $capacity nodes: 0 layout records, 1 boxes,
+  ;; 2 table grid boxes, 3 pristine boxes, 4 pristine grid boxes, 5 subtree
+  ;; information, 6 layout cache, 7 math boxes, 8 previously painted boxes,
+  ;; 9 scroll table, 10 last emitted scroll offsets, 11 scroll scope flags,
+  ;; 12 scroll data, 13 intrinsic sizes, 14 text run directory, 15 text run
+  ;; validity generations, 16 collapsed border arena (meta 16, original
+  ;; borders 104 and 8, edge records).
+  (func $nodeTableBytes (param $table i32) (param $capacity i32) (result i32)
+    (block $invalid (block $arena (block $runValidity (block $textRuns (block $intrinsic
+    (block $scrollData (block $scopeFlags (block $lastEmitted (block $scroll (block $previousPainted
+    (block $math (block $cache (block $subtree (block $pristineGrid (block $pristineBox (block $grid
+    (block $box (block $layout
+      (br_table $layout $box $grid $pristineBox $pristineGrid $subtree $cache $math $previousPainted
+        $scroll $lastEmitted $scopeFlags $scrollData $intrinsic $textRuns $runValidity $arena $invalid
+        (local.get $table)))
+      (return (i32.mul (local.get $capacity) (global.get $NODE_SIZE))))
+      (return (i32.mul (local.get $capacity) (i32.const 32))))
+      (return (i32.mul (local.get $capacity) (i32.const 16))))
+      (return (i32.mul (local.get $capacity) (i32.const 32))))
+      (return (i32.mul (local.get $capacity) (i32.const 16))))
+      (return (i32.mul (local.get $capacity) (i32.const 16))))
+      (return (i32.mul (local.get $capacity) (i32.const 128))))
+      (return (i32.mul (local.get $capacity) (global.get $MATH_BOX_ENTRY_SIZE))))
+      (return (i32.mul (local.get $capacity) (i32.const 32))))
+      (return (i32.add (i32.mul (local.get $capacity) (i32.const 16)) (i32.const 8))))
+      (return (i32.add (i32.mul (local.get $capacity) (i32.const 8)) (i32.const 8))))
+      (return (i32.add (local.get $capacity) (i32.const 4))))
+      (return (i32.mul (local.get $capacity) (i32.const 40))))
+      (return (i32.mul (local.get $capacity) (global.get $INTRINSIC_SIZE))))
+      (return (i32.mul (local.get $capacity) (global.get $TEXT_RUN_ENTRY_SIZE))))
+      (return (i32.mul (local.get $capacity) (i32.const 8))))
+      (return (i32.add (i32.mul (local.get $capacity)
+        (i32.add (i32.const 120) (global.get $COLLAPSED_EDGE_BYTES_PER_NODE))) (i32.const 8))))
+    (unreachable))
+  ;; The block bytes of every table at $capacity nodes, each with the 15
+  ;; bytes that its 16-byte alignment can skip.
+  (func $nodeTablesBlockBytesFor (param $capacity i32) (result i32)
+    (local $table i32) (local $total i32)
+    (block $done (loop $tables
+      (br_if $done (i32.ge_u (local.get $table) (global.get $NODE_TABLE_COUNT)))
+      (local.set $total (i32.add (local.get $total)
+        (i32.add (call $nodeTableBytes (local.get $table) (local.get $capacity)) (i32.const 15))))
+      (local.set $table (i32.add (local.get $table) (i32.const 1)))
+      (br $tables)))
+    (local.get $total))
+  ;; Places the next table of $bytes at the block cursor (16-aligned):
+  ;; copies $copy bytes from $oldBase, zeroes the rest, returns the base.
+  (func $nodeTablePlace (param $oldBase i32) (param $copy i32) (param $bytes i32) (result i32)
+    (local $base i32)
+    ;; A table sized for more nodes than the new capacity (the initial
+    ;; map's 4096-node intrinsic and text-run tables) copies only what
+    ;; fits; the rows past the capacity belong to no node.
+    (if (i32.gt_u (local.get $copy) (local.get $bytes)) (then (local.set $copy (local.get $bytes))))
+    (local.set $base (i32.and (i32.add (global.get $nodeTablesCursor) (i32.const 15)) (i32.const -16)))
+    (global.set $nodeTablesCursor (i32.add (local.get $base) (local.get $bytes)))
+    (if (local.get $copy) (then (memory.copy (local.get $base) (local.get $oldBase) (local.get $copy))))
+    (memory.fill (i32.add (local.get $base) (local.get $copy)) (i32.const 0) (i32.sub (local.get $bytes) (local.get $copy)))
+    (local.get $base))
+  (global $nodeTablesCursor (mut i32) (i32.const 0))
+  ;; The record pools hold the blocks that engine records point into, at
+  ;; offsets from each pool's base: 1 grid tracks, 2 background layers,
+  ;; 3 gradient stops, 4 shadows, 5 SVG geometry, 6 filters, 7 clip paths,
+  ;; 8 mask layers, 9 border images (the pool numbers of the record
+  ;; blocks). Each starts in the fixed map. A frame whose blocks need more
+  ;; than a pool's size moves the pool to an allocated block of at least
+  ;; twice the size, with its bytes, and frees the block it had: offsets
+  ;; from the base survive the move.
+  (global $recordPoolBlocks (mut i32) (i32.const 0))
+  (func $recordPoolBase (param $pool i32) (result i32)
+    (if (i32.eq (local.get $pool) (i32.const 1)) (then (return (global.get $GRID_TRACK_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 2)) (then (return (global.get $BG_LAYER_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 3)) (then (return (global.get $GRADIENT_STOP_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 4)) (then (return (global.get $SHADOW_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 5)) (then (return (global.get $SVG_GEOM_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 6)) (then (return (global.get $FILTER_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 7)) (then (return (global.get $CLIP_PATH_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 8)) (then (return (global.get $MASK_LAYER_POOL_BASE))))
+    (if (i32.eq (local.get $pool) (i32.const 9)) (then (return (global.get $BORDER_IMAGE_POOL_BASE))))
+    (unreachable))
+  (func $recordPoolSize (param $pool i32) (result i32)
+    (if (i32.eq (local.get $pool) (i32.const 1)) (then (return (global.get $GRID_TRACK_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 2)) (then (return (global.get $BG_LAYER_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 3)) (then (return (global.get $GRADIENT_STOP_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 4)) (then (return (global.get $SHADOW_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 5)) (then (return (global.get $SVG_GEOM_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 6)) (then (return (global.get $FILTER_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 7)) (then (return (global.get $CLIP_PATH_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 8)) (then (return (global.get $MASK_LAYER_POOL_SIZE))))
+    (if (i32.eq (local.get $pool) (i32.const 9)) (then (return (global.get $BORDER_IMAGE_POOL_SIZE))))
+    (unreachable))
+  (func $recordPoolPlace (param $pool i32) (param $base i32) (param $size i32)
+    (if (i32.eq (local.get $pool) (i32.const 1)) (then (global.set $GRID_TRACK_POOL_BASE (local.get $base)) (global.set $GRID_TRACK_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 2)) (then (global.set $BG_LAYER_POOL_BASE (local.get $base)) (global.set $BG_LAYER_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 3)) (then (global.set $GRADIENT_STOP_POOL_BASE (local.get $base)) (global.set $GRADIENT_STOP_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 4)) (then (global.set $SHADOW_POOL_BASE (local.get $base)) (global.set $SHADOW_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 5)) (then (global.set $SVG_GEOM_POOL_BASE (local.get $base)) (global.set $SVG_GEOM_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 6)) (then (global.set $FILTER_POOL_BASE (local.get $base)) (global.set $FILTER_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 7)) (then (global.set $CLIP_PATH_POOL_BASE (local.get $base)) (global.set $CLIP_PATH_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 8)) (then (global.set $MASK_LAYER_POOL_BASE (local.get $base)) (global.set $MASK_LAYER_POOL_SIZE (local.get $size))))
+    (if (i32.eq (local.get $pool) (i32.const 9)) (then (global.set $BORDER_IMAGE_POOL_BASE (local.get $base)) (global.set $BORDER_IMAGE_POOL_SIZE (local.get $size)))))
+  ;; Makes record pool $pool hold at least $bytes. Returns 0 when the
+  ;; allocator refuses; the pool is then unchanged.
+  (func $recordPoolEnsure (param $pool i32) (param $bytes i32) (result i32)
+    (local $size i32) (local $block i32) (local $slot i32)
+    (if (i32.or (i32.lt_u (local.get $pool) (i32.const 1)) (i32.gt_u (local.get $pool) (i32.const 9))) (then (unreachable)))
+    (if (i32.le_u (local.get $bytes) (call $recordPoolSize (local.get $pool))) (then (return (i32.const 1))))
+    (if (i32.eqz (global.get $recordPoolBlocks))
+      (then
+        (global.set $recordPoolBlocks (call $hb_malloc (i32.const 40)))
+        (if (i32.eqz (global.get $recordPoolBlocks)) (then (return (i32.const 0))))
+        (memory.fill (global.get $recordPoolBlocks) (i32.const 0) (i32.const 40))))
+    (local.set $size (i32.shl (call $recordPoolSize (local.get $pool)) (i32.const 1)))
+    (if (i32.lt_u (local.get $size) (local.get $bytes)) (then (local.set $size (local.get $bytes))))
+    (local.set $block (call $hb_malloc (local.get $size)))
+    (if (i32.eqz (local.get $block)) (then (return (i32.const 0))))
+    (memory.copy (local.get $block) (call $recordPoolBase (local.get $pool)) (call $recordPoolSize (local.get $pool)))
+    (local.set $slot (i32.add (global.get $recordPoolBlocks) (i32.shl (local.get $pool) (i32.const 2))))
+    (if (i32.load (local.get $slot)) (then (call $hb_free (i32.load (local.get $slot)))))
+    (i32.store (local.get $slot) (local.get $block))
+    (call $recordPoolPlace (local.get $pool) (local.get $block) (local.get $size))
+    (call $syncDomNodeTables)
+    (i32.const 1))
+  ;; ---- Text pool capacity ----------------------------------------------
+  ;; The glyph-proportional pools (inline glyph and edge maps, paint glyph
+  ;; buffer, shaped-glyph cache, line, item and fragment pools, and the
+  ;; line breaker's position scratch) start in the fixed map and move to
+  ;; one allocated block when a scene's text needs more: at layout entry
+  ;; the scene's text bytes bound its glyph count (UTF-8 bytes >= code
+  ;; points; shaping rarely exceeds one glyph per code point, and the map
+  ;; and the position scratch still trap rather than overrun). The pools
+  ;; are not copied: every cursor restarts at its new base and the epoch
+  ;; bump invalidates each cached span, the same flip the pools do at
+  ;; their midpoint. The position scratch is rebuilt by each line break.
+  (global $textPoolsBlock (mut i32) (i32.const 0))
+  (func $textPoolPlace (param $bytes i32) (result i32)
+    (local $base i32)
+    (local.set $base (i32.and (i32.add (global.get $nodeTablesCursor) (i32.const 15)) (i32.const -16)))
+    (global.set $nodeTablesCursor (i32.add (local.get $base) (local.get $bytes)))
+    (local.get $base))
+  (func $textPoolGrown (param $current i32) (param $needed i32) (result i32)
+    (if (i32.le_u (local.get $needed) (local.get $current)) (then (return (local.get $current))))
+    (if (i32.lt_u (local.get $needed) (i32.add (local.get $current) (i32.shr_u (local.get $current) (i32.const 1))))
+      (then (return (i32.add (local.get $current) (i32.shr_u (local.get $current) (i32.const 1))))))
+    (local.get $needed))
+  (func $textPoolsEnsure (param $nodeCount i32)
+    (local $i i32) (local $bytes i32) (local $glyphs i32) (local $lines i32) (local $items i32) (local $nodePtr i32)
+    (local $multicolumn i32)
+    (local $mapBytes i32) (local $glyphBytes i32) (local $shapedBytes i32) (local $lineBytes i32)
+    (local $itemBytes i32) (local $fragmentBytes i32) (local $total i32) (local $block i32) (local $old i32)
+    ;; The edge map holds one entry for each glyph map entry.
+    (local $edgeBytes i32)
+    ;; The position scratch holds one entry for each glyph of a run or an
+    ;; item stream and one for its end; it does not flip.
+    (local $positionBytes i32)
+    ;; Only text leaves carry a run: a directory row of any other node
+    ;; holds whatever an earlier scene left there.
+    (block $summed (loop $sum
+      (br_if $summed (i32.ge_u (local.get $i) (local.get $nodeCount)))
+      (local.set $nodePtr (call $nodePtrOf (local.get $i)))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+        (then (local.set $bytes (i32.add (local.get $bytes)
+          (i32.load (i32.add (call $textRunPtrOf (local.get $i)) (global.get $TEXT_RUN_OFFSET_TEXT_LENGTH))))))
+        (else (if (call $isMulticolumnContainer (local.get $nodePtr)
+              (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+          (then (local.set $multicolumn (i32.const 1))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $sum)))
+    (local.set $glyphs (i32.add (local.get $bytes) (i32.const 4096)))
+    (local.set $lines (i32.add (i32.shr_u (local.get $glyphs) (i32.const 1)) (local.get $nodeCount)))
+    ;; One layout() call of a multi-column container keeps two layouts of
+    ;; its content, its strip and its collecting run, and a column lays a
+    ;; flex or grid container out whole once more before it breaks it
+    ;; ($pageFragmentItems): in a scene with such a container each line
+    ;; counts three times.
+    (if (local.get $multicolumn)
+      (then (local.set $lines (i32.mul (local.get $lines) (i32.const 3)))))
+    (local.set $items (i32.add (i32.shl (local.get $nodeCount) (i32.const 1)) (i32.const 256)))
+    ;; Each pool flips at its midpoint: hold twice the scene's worst case.
+    (local.set $mapBytes (i32.mul (local.get $glyphs) (i32.const 16)))
+    (local.set $glyphBytes (i32.mul (local.get $glyphs) (global.get $GLYPH_ENTRY_SIZE)))
+    (local.set $shapedBytes (i32.mul (local.get $glyphs) (i32.shl (global.get $SHAPED_GLYPH_ENTRY_SIZE) (i32.const 1))))
+    (local.set $lineBytes (i32.mul (local.get $lines) (i32.const 48)))
+    (local.set $itemBytes (i32.mul (local.get $items) (i32.const 48)))
+    (local.set $fragmentBytes (i32.mul (i32.add (local.get $lines) (local.get $items))
+      (i32.shl (global.get $LINE_FRAGMENT_ENTRY_SIZE) (i32.const 1))))
+    ;; A stream's virtual glyphs are its text glyphs and at most one for
+    ;; each item.
+    (local.set $positionBytes (i32.shl (i32.add (i32.add (local.get $glyphs) (local.get $items)) (i32.const 1)) (i32.const 2)))
+    (if (i32.and (i32.and (i32.and (i32.le_u (local.get $mapBytes) (global.get $INLINE_GLYPH_MAP_SIZE))
+                                   (i32.le_u (local.get $glyphBytes) (global.get $GLYPH_BUFFER_SIZE)))
+                          (i32.le_u (local.get $positionBytes) (global.get $TEXT_POS_SCRATCH_SIZE)))
+                 (i32.and (i32.and (i32.le_u (local.get $shapedBytes) (global.get $SHAPED_GLYPH_POOL_SIZE))
+                                   (i32.le_u (local.get $lineBytes) (global.get $TEXT_LINE_POOL_SIZE)))
+                          (i32.and (i32.le_u (local.get $itemBytes) (global.get $INLINE_ITEM_POOL_SIZE))
+                                   (i32.le_u (local.get $fragmentBytes) (global.get $LINE_FRAGMENT_POOL_SIZE)))))
+      (then (return)))
+    ;; A pool that is short grows to its need or by half, whichever is
+    ;; larger; a pool that suffices keeps its size (never shrinks).
+    (local.set $mapBytes (call $textPoolGrown (global.get $INLINE_GLYPH_MAP_SIZE) (local.get $mapBytes)))
+    (local.set $glyphBytes (call $textPoolGrown (global.get $GLYPH_BUFFER_SIZE) (local.get $glyphBytes)))
+    (local.set $shapedBytes (call $textPoolGrown (global.get $SHAPED_GLYPH_POOL_SIZE) (local.get $shapedBytes)))
+    (local.set $lineBytes (call $textPoolGrown (global.get $TEXT_LINE_POOL_SIZE) (local.get $lineBytes)))
+    (local.set $itemBytes (call $textPoolGrown (global.get $INLINE_ITEM_POOL_SIZE) (local.get $itemBytes)))
+    (local.set $fragmentBytes (call $textPoolGrown (global.get $LINE_FRAGMENT_POOL_SIZE) (local.get $fragmentBytes)))
+    (local.set $positionBytes (call $textPoolGrown (global.get $TEXT_POS_SCRATCH_SIZE) (local.get $positionBytes)))
+    (local.set $edgeBytes (i32.mul (i32.div_u (local.get $mapBytes) (global.get $INLINE_GLYPH_MAP_ENTRY_SIZE))
+      (global.get $INLINE_EDGE_MAP_ENTRY_SIZE)))
+    (local.set $total (i32.add (i32.add (i32.add (i32.add (local.get $mapBytes) (local.get $edgeBytes)) (local.get $glyphBytes))
+      (i32.add (local.get $shapedBytes) (local.get $lineBytes)))
+      (i32.add (i32.add (i32.add (local.get $itemBytes) (local.get $fragmentBytes)) (local.get $positionBytes)) (i32.const 256))))
+    (local.set $block (call $hb_malloc (local.get $total)))
+    (if (i32.eqz (local.get $block)) (then (global.set $trapSite (i32.const 9)) (unreachable)))
+    (local.set $old (global.get $textPoolsBlock))
+    (global.set $nodeTablesCursor (local.get $block))
+    (global.set $INLINE_GLYPH_MAP_BASE (call $textPoolPlace (local.get $mapBytes)))
+    (global.set $INLINE_GLYPH_MAP_SIZE (local.get $mapBytes))
+    (global.set $INLINE_EDGE_MAP_BASE (call $textPoolPlace (local.get $edgeBytes)))
+    (global.set $INLINE_EDGE_MAP_SIZE (local.get $edgeBytes))
+    (global.set $GLYPH_BUFFER_BASE (call $textPoolPlace (local.get $glyphBytes)))
+    (global.set $GLYPH_BUFFER_SIZE (local.get $glyphBytes))
+    (global.set $SHAPED_GLYPH_POOL_BASE (call $textPoolPlace (local.get $shapedBytes)))
+    (global.set $SHAPED_GLYPH_POOL_SIZE (local.get $shapedBytes))
+    (global.set $TEXT_LINE_POOL_BASE (call $textPoolPlace (local.get $lineBytes)))
+    (global.set $TEXT_LINE_POOL_SIZE (local.get $lineBytes))
+    (global.set $INLINE_ITEM_POOL_BASE (call $textPoolPlace (local.get $itemBytes)))
+    (global.set $INLINE_ITEM_POOL_SIZE (local.get $itemBytes))
+    (global.set $LINE_FRAGMENT_POOL_BASE (call $textPoolPlace (local.get $fragmentBytes)))
+    (global.set $LINE_FRAGMENT_POOL_SIZE (local.get $fragmentBytes))
+    (global.set $TEXT_POS_SCRATCH_BASE (call $textPoolPlace (local.get $positionBytes)))
+    (global.set $TEXT_POS_SCRATCH_SIZE (local.get $positionBytes))
+    ;; Fresh pools: restart every cursor, drop every cached span.
+    (global.set $textLineCursor (global.get $TEXT_LINE_POOL_BASE))
+    (global.set $inlineItemCursor (global.get $INLINE_ITEM_POOL_BASE))
+    (global.set $inlineGlyphMapCursor (global.get $INLINE_GLYPH_MAP_BASE))
+    (global.set $lineFragmentCursor (global.get $LINE_FRAGMENT_POOL_BASE))
+    (global.set $shapedGlyphCursor (global.get $SHAPED_GLYPH_POOL_BASE))
+    (global.set $glyphCursor (global.get $GLYPH_BUFFER_BASE))
+    (call $bumpGlyphPoolEpoch)
+    (memory.fill (global.get $LAYOUT_CACHE_BASE) (i32.const 0) (global.get $LAYOUT_CACHE_SIZE))
+    (global.set $linePoolEpoch (i32.add (global.get $linePoolEpoch) (i32.const 1)))
+    (if (i32.eq (global.get $linePoolEpoch) (i32.const 0)) (then (global.set $linePoolEpoch (i32.const 1))))
+    (global.set $textPoolsBlock (local.get $block))
+    (if (local.get $old) (then (call $hb_free (local.get $old)))))
+
+  (func (export "node_tables_reserve") (param $requested i32) (result i32)
+    (local $capacity i32) (local $total i32) (local $block i32) (local $old i32)
+    (local $oldBase i32) (local $delta i32) (local $node i32) (local $end i32) (local $child i32)
+    (local $arenaBytes i32) (local $oldArena i32) (local $oldCursor i32)
+    (if (i32.le_u (local.get $requested) (global.get $nodeCapacity))
+      (then (call $syncDomNodeTables) (return (i32.const 1))))
+    ;; Grow by half at least: the old and new blocks coexist during the
+    ;; copy, and a page near the memory maximum cannot afford a doubling.
+    (local.set $capacity (local.get $requested))
+    (if (i32.lt_u (local.get $capacity) (i32.add (global.get $nodeCapacity) (i32.shr_u (global.get $nodeCapacity) (i32.const 1))))
+      (then (local.set $capacity (i32.add (global.get $nodeCapacity) (i32.shr_u (global.get $nodeCapacity) (i32.const 1))))))
+    (local.set $arenaBytes (call $nodeTableBytes (i32.const 16) (local.get $capacity)))
+    (local.set $total (call $nodeTablesBlockBytesFor (local.get $capacity)))
+    (local.set $block (call $hb_malloc (local.get $total)))
+    (if (i32.eqz (local.get $block))
+      (then (call $syncDomNodeTables) (return (i32.const 0))))
+    (local.set $old (global.get $nodeTablesBlock))
+    (global.set $nodeTablesCursor (local.get $block))
+    ;; Layout buffer: copy every record, then rebase child pointers.
+    (local.set $oldBase (global.get $LAYOUT_BUFFER_BASE))
+    (global.set $LAYOUT_BUFFER_BASE (call $nodeTablePlace (local.get $oldBase)
+      (global.get $LAYOUT_BUFFER_SIZE) (call $nodeTableBytes (i32.const 0) (local.get $capacity))))
+    (local.set $delta (i32.sub (global.get $LAYOUT_BUFFER_BASE) (local.get $oldBase)))
+    (local.set $node (global.get $LAYOUT_BUFFER_BASE))
+    (local.set $end (i32.add (local.get $node) (global.get $LAYOUT_BUFFER_SIZE)))
+    (block $done (loop $nodes
+      (br_if $done (i32.ge_u (local.get $node) (local.get $end)))
+      (local.set $child (i32.load (i32.add (local.get $node) (global.get $NODE_CHILD_OFFSET))))
+      (if (i32.and (i32.ne (local.get $child) (i32.const 0))
+            (i32.load16_u (i32.add (local.get $node) (global.get $NODE_CHILD_COUNT))))
+        (then (i32.store (i32.add (local.get $node) (global.get $NODE_CHILD_OFFSET))
+          (i32.add (local.get $child) (local.get $delta)))))
+      (local.set $node (i32.add (local.get $node) (global.get $NODE_SIZE)))
+      (br $nodes)))
+    (global.set $LAYOUT_BUFFER_SIZE (call $nodeTableBytes (i32.const 0) (local.get $capacity)))
+    (global.set $COMPUTED_BOX_BUFFER_BASE (call $nodeTablePlace (global.get $COMPUTED_BOX_BUFFER_BASE)
+      (global.get $COMPUTED_BOX_BUFFER_SIZE) (call $nodeTableBytes (i32.const 1) (local.get $capacity))))
+    (global.set $COMPUTED_BOX_BUFFER_SIZE (call $nodeTableBytes (i32.const 1) (local.get $capacity)))
+    (global.set $TABLE_GRID_BOX_BASE (call $nodeTablePlace (global.get $TABLE_GRID_BOX_BASE)
+      (global.get $TABLE_GRID_BOX_SIZE) (call $nodeTableBytes (i32.const 2) (local.get $capacity))))
+    (global.set $TABLE_GRID_BOX_SIZE (call $nodeTableBytes (i32.const 2) (local.get $capacity)))
+    (global.set $PRISTINE_BOX_BUFFER_BASE (call $nodeTablePlace (global.get $PRISTINE_BOX_BUFFER_BASE)
+      (global.get $PRISTINE_BOX_BUFFER_SIZE) (call $nodeTableBytes (i32.const 3) (local.get $capacity))))
+    (global.set $PRISTINE_BOX_BUFFER_SIZE (call $nodeTableBytes (i32.const 3) (local.get $capacity)))
+    (global.set $PRISTINE_TABLE_GRID_BOX_BASE (call $nodeTablePlace (global.get $PRISTINE_TABLE_GRID_BOX_BASE)
+      (global.get $PRISTINE_TABLE_GRID_BOX_SIZE) (call $nodeTableBytes (i32.const 4) (local.get $capacity))))
+    (global.set $PRISTINE_TABLE_GRID_BOX_SIZE (call $nodeTableBytes (i32.const 4) (local.get $capacity)))
+    ;; Caches: dropped, not copied (rebuilt at the next layout entry).
+    (global.set $SUBTREE_INFO_BASE (call $nodeTablePlace (i32.const 0) (i32.const 0)
+      (call $nodeTableBytes (i32.const 5) (local.get $capacity))))
+    (global.set $SUBTREE_INFO_SIZE (call $nodeTableBytes (i32.const 5) (local.get $capacity)))
+    (global.set $LAYOUT_CACHE_BASE (call $nodeTablePlace (i32.const 0) (i32.const 0)
+      (call $nodeTableBytes (i32.const 6) (local.get $capacity))))
+    (global.set $LAYOUT_CACHE_SIZE (call $nodeTableBytes (i32.const 6) (local.get $capacity)))
+    ;; Math box results are rebuilt by the next layout with the cache.
+    (global.set $MATH_BOX_BASE (call $nodeTablePlace (i32.const 0) (i32.const 0)
+      (call $nodeTableBytes (i32.const 7) (local.get $capacity))))
+    (global.set $MATH_BOX_SIZE (call $nodeTableBytes (i32.const 7) (local.get $capacity)))
+    (global.set $PREV_PAINTED_BOX_BASE (call $nodeTablePlace (global.get $PREV_PAINTED_BOX_BASE)
+      (global.get $PREV_PAINTED_BOX_SIZE) (call $nodeTableBytes (i32.const 8) (local.get $capacity))))
+    (global.set $PREV_PAINTED_BOX_SIZE (call $nodeTableBytes (i32.const 8) (local.get $capacity)))
+    (global.set $SCROLL_TABLE_BASE (call $nodeTablePlace (global.get $SCROLL_TABLE_BASE)
+      (global.get $SCROLL_TABLE_SIZE) (call $nodeTableBytes (i32.const 9) (local.get $capacity))))
+    (global.set $SCROLL_TABLE_SIZE (call $nodeTableBytes (i32.const 9) (local.get $capacity)))
+    (global.set $SCROLL_LAST_EMITTED_BASE (call $nodeTablePlace (global.get $SCROLL_LAST_EMITTED_BASE)
+      (global.get $SCROLL_LAST_EMITTED_SIZE) (call $nodeTableBytes (i32.const 10) (local.get $capacity))))
+    (global.set $SCROLL_LAST_EMITTED_SIZE (call $nodeTableBytes (i32.const 10) (local.get $capacity)))
+    (global.set $SCROLL_SCOPE_FLAGS_BASE (call $nodeTablePlace (global.get $SCROLL_SCOPE_FLAGS_BASE)
+      (global.get $SCROLL_SCOPE_FLAGS_SIZE) (call $nodeTableBytes (i32.const 11) (local.get $capacity))))
+    (global.set $SCROLL_SCOPE_FLAGS_SIZE (call $nodeTableBytes (i32.const 11) (local.get $capacity)))
+    (global.set $SCROLL_DATA_BUFFER_BASE (call $nodeTablePlace (global.get $SCROLL_DATA_BUFFER_BASE)
+      (global.get $SCROLL_DATA_BUFFER_SIZE) (call $nodeTableBytes (i32.const 12) (local.get $capacity))))
+    (global.set $SCROLL_DATA_BUFFER_SIZE (call $nodeTableBytes (i32.const 12) (local.get $capacity)))
+    ;; Intrinsic sizes and text-run records are per node too (they were
+    ;; sized for 4096 nodes and overran into the animation tables past it).
+    (global.set $INTRINSIC_BUFFER_BASE (call $nodeTablePlace (global.get $INTRINSIC_BUFFER_BASE)
+      (global.get $INTRINSIC_BUFFER_SIZE) (call $nodeTableBytes (i32.const 13) (local.get $capacity))))
+    (global.set $INTRINSIC_BUFFER_SIZE (call $nodeTableBytes (i32.const 13) (local.get $capacity)))
+    (global.set $TEXT_RUN_DIR_BASE (call $nodeTablePlace (global.get $TEXT_RUN_DIR_BASE)
+      (global.get $TEXT_RUN_DIR_SIZE) (call $nodeTableBytes (i32.const 14) (local.get $capacity))))
+    (global.set $TEXT_RUN_DIR_SIZE (call $nodeTableBytes (i32.const 14) (local.get $capacity)))
+    (global.set $TEXT_RUN_VALID_GEN_BASE (call $nodeTablePlace (global.get $TEXT_RUN_VALID_GEN_BASE)
+      (global.get $TEXT_RUN_VALID_GEN_SIZE) (call $nodeTableBytes (i32.const 15) (local.get $capacity))))
+    (global.set $TEXT_RUN_VALID_GEN_SIZE (call $nodeTableBytes (i32.const 15) (local.get $capacity)))
+    ;; Collapsed arena: meta (16/node), original borders (104/node + 8),
+    ;; then edge records. Copy up to the current cursor.
+    (local.set $oldArena (global.get $collapsedArenaBase))
+    (local.set $oldCursor (global.get $collapsedArenaCursor))
+    (if (i32.gt_u (local.get $oldCursor) (i32.sub (global.get $collapsedArenaEnd) (local.get $oldArena)))
+      (then (local.set $oldCursor (i32.sub (global.get $collapsedArenaEnd) (local.get $oldArena)))))
+    (global.set $collapsedArenaBase (call $nodeTablePlace (local.get $oldArena) (i32.const 0) (local.get $arenaBytes)))
+    (global.set $collapsedArenaEnd (i32.add (global.get $collapsedArenaBase) (local.get $arenaBytes)))
+    ;; Meta and original records are per node: copy the old node range of
+    ;; each into its new (wider) slot; edges follow the new original end.
+    (memory.copy (global.get $collapsedArenaBase) (local.get $oldArena) (global.get $COLLAPSED_META_SIZE))
+    (memory.copy (i32.add (global.get $collapsedArenaBase) (i32.mul (local.get $capacity) (i32.const 16)))
+      (i32.add (local.get $oldArena) (global.get $COLLAPSED_ORIGINAL_BASE)) (global.get $COLLAPSED_ORIGINAL_SIZE))
+    (global.set $COLLAPSED_META_SIZE (i32.mul (local.get $capacity) (i32.const 16)))
+    (global.set $COLLAPSED_ORIGINAL_BASE (global.get $COLLAPSED_META_SIZE))
+    (global.set $COLLAPSED_ORIGINAL_SIZE (i32.add (i32.mul (local.get $capacity) (i32.const 104)) (i32.const 8)))
+    (global.set $COLLAPSED_EDGE_START (i32.add (global.get $COLLAPSED_ORIGINAL_BASE) (global.get $COLLAPSED_ORIGINAL_SIZE)))
+    ;; Edge records are per layout pass and re-derived before use; the
+    ;; cursor restarts at the new edge start.
+    (global.set $collapsedArenaCursor (global.get $COLLAPSED_EDGE_START))
+    (global.set $nodeCapacity (local.get $capacity))
+    (global.set $nodeTablesBlock (local.get $block))
+    (global.set $nodeTablesBlockBytes (local.get $total))
+    (global.set $nodeTablesPlacedBytes (i32.sub (global.get $nodeTablesCursor) (local.get $block)))
+    (if (local.get $old) (then (call $hb_free (local.get $old))))
+    (call $syncDomNodeTables)
+    (i32.const 1))
+
+  (func (export "layout_buffer_base") (result i32) (global.get $LAYOUT_BUFFER_BASE))
+  (func (export "layout_buffer_size") (result i32) (global.get $LAYOUT_BUFFER_SIZE))
+  (func (export "table_scratch_base") (result i32) (global.get $TABLE_SCRATCH_BASE))
+  (func (export "command_buffer_base") (result i32) (global.get $COMMAND_BUFFER_BASE))
+  (func (export "command_buffer_size") (result i32) (global.get $COMMAND_BUFFER_SIZE))
+  (func (export "glyph_buffer_base") (result i32) (global.get $GLYPH_BUFFER_BASE))
+  ;; The capacity of the glyph buffer. glyph_bytes is the end of the glyphs
+  ;; of the newest paint walk; a retained splice writes the glyphs of each
+  ;; block again at its recorded offsets, below that end.
+  (func (export "glyph_buffer_size") (result i32) (global.get $GLYPH_BUFFER_SIZE))
+  (func (export "computed_box_buffer_base") (result i32) (global.get $COMPUTED_BOX_BUFFER_BASE))
+  (func (export "scroll_data_buffer_base") (result i32) (global.get $SCROLL_DATA_BUFFER_BASE))
+  (func (export "intrinsic_buffer_base") (result i32) (global.get $INTRINSIC_BUFFER_BASE))
+  (func (export "intrinsic_compute_count") (result i32) (global.get $intrinsicComputeCount))
+  (func (export "flex_scratch_base") (result i32) (global.get $FLEX_SCRATCH_BASE))
+  ;; The per-level slice stride and item budget: both grow with the widest
+  ;; flex container a scene holds, so a reader of the depth-indexed slices
+  ;; must take them from here rather than assume the initial map's values.
+  (func (export "flex_scratch_level") (result i32) (global.get $FLEX_SCRATCH_LEVEL))
+  (func (export "flex_items_per_level") (result i32) (global.get $FLEX_ITEMS_PER_LEVEL))
+  (func (export "exclusion_levels") (result i32) (global.get $EXCLUSION_LEVELS))
+  ;; Post-layout invariant probe (F1): push/pop balance — 0 after layout().
+  (func (export "bfc_level") (result i32) (global.get $bfcLevel))
+  (func (export "debug_trace_base") (result i32) (global.get $DEBUG_TRACE_BASE))
+  (func (export "text_run_dir_base") (result i32) (global.get $TEXT_RUN_DIR_BASE))
+  (func (export "shaped_glyph_pool_size") (result i32) (global.get $SHAPED_GLYPH_POOL_SIZE))
+  (func (export "inline_glyph_map_base") (result i32) (global.get $INLINE_GLYPH_MAP_BASE))
+  (func (export "inline_glyph_map_size") (result i32) (global.get $INLINE_GLYPH_MAP_SIZE))
+  (func (export "line_pool_epoch") (result i32) (global.get $linePoolEpoch))
+  (func (export "glyph_pool_epoch") (result i32) (global.get $glyphPoolEpoch))
+  (func (export "layout_compute_count") (result i32) (global.get $layoutComputeCount))
+  (func (export "layout_compute_total") (result i32) (global.get $layoutComputeTotal))
+  (func (export "text_line_layout_total") (result i32) (global.get $textLineLayoutTotal))
+  (func (export "text_scan_total") (result i32) (global.get $textScanTotal))
+  (func (export "layout_cache_hit_count") (result i32) (global.get $layoutCacheHitCount))
+  (func (export "emission_reuse_count") (result i32) (global.get $emissionReuseCount))
+  (func (export "inline_context_geometry_count") (result i32) (global.get $inlineContextGeometryCount))
+  (func (export "inline_pending_scan_count") (result i32) (global.get $inlinePendingScanCount))
+  (func (export "table_part_cell_visit_count") (result i32) (global.get $tablePartCellVisitCount))
+  (func (export "scrollable_overflow_measure_count") (result i32) (global.get $scrollableOverflowMeasureCount))
+  (func (export "node_size") (result i32) (global.get $NODE_SIZE))
+  ;; The hb_feature_t records (16 B: tag, value, start, end) that shape the
+  ;; text of node $nodeIndex ($shapeFeaturesBuild): their count, with the
+  ;; records at shape_features_pointer until the next call.
+  (global $SHAPE_FEATURE_SIZE i32 (i32.const 16))
+  (global $SHAPE_FEATURE_TAG i32 (i32.const 0))
+  (global $SHAPE_FEATURE_VALUE i32 (i32.const 4))
+  (func (export "shape_features") (param $nodeIndex i32) (result i32)
+    (call $shapeFeaturesBuild (i32.add (global.get $LAYOUT_BUFFER_BASE)
+      (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE)))))
+  (func (export "shape_features_pointer") (result i32) (global.get $shapeFeatures))
+  (func (export "font_is_italic") (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $fontTableCount)) (then (unreachable)))
+    (i32.load (i32.add (global.get $FONT_TABLE_BASE)
+      (i32.add (i32.mul (local.get $index) (global.get $FONT_TABLE_ENTRY_SIZE)) (global.get $FONT_TABLE_OFFSET_ITALIC)))))
+  (func (export "font_stack_table_base") (result i32) (global.get $FONT_STACK_TABLE_BASE))
+  (func (export "font_stack_entry_size") (result i32) (global.get $FONT_STACK_ENTRY_SIZE))
+  (func (export "font_stack_count") (result i32) (global.get $fontStackCount))
+
+  (func $fontStackEntry (param $index i32) (result i32)
+    (i32.add (global.get $FONT_STACK_TABLE_BASE) (i32.mul (local.get $index) (global.get $FONT_STACK_ENTRY_SIZE))))
+
+  ;; The FONT_STACK_TABLE entry of the $count FONT_TABLE indices (u16) at
+  ;; $fonts: an equal entry when one exists, else a new one. A stack of one
+  ;; face is 0 (NODE_FONT_INDEX alone). -1 when $count exceeds
+  ;; FONT_STACK_MAX_FACES or the table is full; the caller reports it.
+  (func $fontStackIntern (param $fonts i32) (param $count i32) (result i32)
+    (local $index i32) (local $entry i32)
+    (if (i32.le_u (local.get $count) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $count) (global.get $FONT_STACK_MAX_FACES)) (then (return (i32.const -1))))
+    (local.set $index (i32.const 1))
+    (block $new (loop $entries
+      (br_if $new (i32.ge_u (local.get $index) (global.get $fontStackCount)))
+      (local.set $entry (call $fontStackEntry (local.get $index)))
+      (if (i32.and
+            (i32.and
+              (i32.eqz (i32.load (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_SLOTS))))
+              (i32.eq (i32.load16_u (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_COUNT))) (local.get $count)))
+            (call $fontBytesEqual (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_FONTS))
+              (local.get $fonts) (i32.shl (local.get $count) (i32.const 1))))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.ge_u (global.get $fontStackCount) (global.get $FONT_STACK_MAX_ENTRIES)) (then (return (i32.const -1))))
+    (local.set $index (global.get $fontStackCount))
+    (local.set $entry (call $fontStackEntry (local.get $index)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $FONT_STACK_ENTRY_SIZE))
+    (i32.store16 (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_COUNT)) (local.get $count))
+    (memory.copy (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_FONTS))
+      (local.get $fonts) (i32.shl (local.get $count) (i32.const 1)))
+    (global.set $fontStackCount (i32.add (local.get $index) (i32.const 1)))
+    (local.get $index))
+
+  ;; The FONT_STACK_TABLE entry of a stack with unicode-range faces
+  ;; (design/text-rendering.md, "unicode-range faces"): the slot block at $block (see
+  ;; FONT_STACK_TABLE_BASE; its first u32 is its byte length) and the
+  ;; primary slot $primary. An entry with an equal block and primary slot
+  ;; when one exists, else a new entry with an owned copy of the block. -1
+  ;; when the table is full or the copy cannot be allocated; the caller
+  ;; reports it.
+  (func $fontStackInternSlots (param $block i32) (param $primary i32) (result i32)
+    (local $index i32) (local $entry i32) (local $slots i32) (local $copy i32)
+    (local.set $index (i32.const 1))
+    (block $new (loop $entries
+      (br_if $new (i32.ge_u (local.get $index) (global.get $fontStackCount)))
+      (local.set $entry (call $fontStackEntry (local.get $index)))
+      (local.set $slots (i32.load (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_SLOTS))))
+      (if (i32.and (i32.ne (local.get $slots) (i32.const 0))
+            (i32.eq (i32.load16_u (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_PRIMARY))) (local.get $primary)))
+        (then
+          (if (i32.and (i32.eq (i32.load (local.get $slots)) (i32.load (local.get $block)))
+                (call $fontBytesEqual (local.get $slots) (local.get $block) (i32.load (local.get $block))))
+            (then (return (local.get $index))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.ge_u (global.get $fontStackCount) (global.get $FONT_STACK_MAX_ENTRIES)) (then (return (i32.const -1))))
+    (local.set $copy (call $hb_malloc (i32.load (local.get $block))))
+    (if (i32.eqz (local.get $copy)) (then (return (i32.const -1))))
+    (memory.copy (local.get $copy) (local.get $block) (i32.load (local.get $block)))
+    (local.set $index (global.get $fontStackCount))
+    (local.set $entry (call $fontStackEntry (local.get $index)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $FONT_STACK_ENTRY_SIZE))
+    (i32.store16 (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_COUNT)) (i32.load offset=4 (local.get $block)))
+    (i32.store16 (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_PRIMARY)) (local.get $primary))
+    (i32.store (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_SLOTS)) (local.get $copy))
+    (global.set $fontStackCount (i32.add (local.get $index) (i32.const 1)))
+    (local.get $index))
+
+  ;; Records the font request of the unloaded range face $face (a catalog
+  ;; face ID) at the weight and style of the core face number $style, once.
+  (func $rangeFaceRequest (param $face i32) (param $style i32)
+    (local $index i32) (local $entry i32) (local $grown i32)
+    (block $missing (loop $requests
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $rangeFaceRequestCount)))
+      (local.set $entry (i32.add (global.get $rangeFaceRequests) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.and (i32.eq (i32.load (local.get $entry)) (local.get $face))
+            (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $style)))
+        (then (return)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $requests)))
+    (if (i32.eq (global.get $rangeFaceRequestCount) (global.get $rangeFaceRequestCapacity))
+      (then
+        (global.set $rangeFaceRequestCapacity (i32.add (i32.shl (global.get $rangeFaceRequestCapacity) (i32.const 1)) (i32.const 8)))
+        (local.set $grown (call $hb_malloc (i32.shl (global.get $rangeFaceRequestCapacity) (i32.const 3))))
+        ;; The allocator reports exhaustion with a null pointer.
+        (if (i32.eqz (local.get $grown)) (then (unreachable)))
+        (if (global.get $rangeFaceRequests)
+          (then
+            (memory.copy (local.get $grown) (global.get $rangeFaceRequests) (i32.shl (global.get $rangeFaceRequestCount) (i32.const 3)))
+            (call $hb_free (global.get $rangeFaceRequests))))
+        (global.set $rangeFaceRequests (local.get $grown))))
+    (local.set $entry (i32.add (global.get $rangeFaceRequests) (i32.shl (global.get $rangeFaceRequestCount) (i32.const 3))))
+    (i32.store (local.get $entry) (local.get $face))
+    (i32.store offset=4 (local.get $entry) (local.get $style))
+    (global.set $rangeFaceRequestCount (i32.add (global.get $rangeFaceRequestCount) (i32.const 1))))
+
+  ;; The font requests of unloaded range faces: their count, and the
+  ;; catalog face ID and core face number of request $request.
+  (func (export "font_range_request_count") (result i32) (global.get $rangeFaceRequestCount))
+  (func (export "font_range_request_face") (param $request i32) (result i32)
+    (if (i32.ge_u (local.get $request) (global.get $rangeFaceRequestCount)) (then (unreachable)))
+    (i32.load (i32.add (global.get $rangeFaceRequests) (i32.shl (local.get $request) (i32.const 3)))))
+  (func (export "font_range_request_style") (param $request i32) (result i32)
+    (if (i32.ge_u (local.get $request) (global.get $rangeFaceRequestCount)) (then (unreachable)))
+    (i32.load offset=4 (i32.add (global.get $rangeFaceRequests) (i32.shl (local.get $request) (i32.const 3)))))
+
+  ;; The host's answer to the font request of the range face $face at the
+  ;; core face number $style: the FONT_TABLE index of the loaded face, or
+  ;; FONT_STACK_UNLOADED for a face whose load failed, which shaping then
+  ;; skips. Every slot of the request takes the answer, and every text
+  ;; shapes again.
+  (func $fontRangeAnswer (export "font_range_answer") (param $face i32) (param $style i32) (param $font i32)
+    (local $index i32) (local $slots i32) (local $slot i32) (local $end i32)
+    (if (i32.and (i32.ne (local.get $font) (global.get $FONT_STACK_UNLOADED))
+          (i32.ge_u (local.get $font) (global.get $fontTableCount)))
+      (then (unreachable)))
+    (local.set $index (i32.const 1))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $fontStackCount)))
+      (local.set $slots (i32.load (i32.add (call $fontStackEntry (local.get $index)) (global.get $FONT_STACK_OFFSET_SLOTS))))
+      (if (local.get $slots)
+        (then
+          (local.set $slot (i32.add (local.get $slots) (global.get $FONT_STACK_SLOT_HEADER_SIZE)))
+          (local.set $end (i32.add (local.get $slot)
+            (i32.mul (i32.load offset=4 (local.get $slots)) (global.get $FONT_STACK_SLOT_SIZE))))
+          (block $slotsDone (loop $slotLoop
+            (br_if $slotsDone (i32.ge_u (local.get $slot) (local.get $end)))
+            (if (i32.and (i32.eq (i32.load offset=8 (local.get $slot)) (local.get $face))
+                  (i32.eq (i32.load offset=12 (local.get $slot)) (local.get $style)))
+              (then
+                (i32.store16 (local.get $slot) (local.get $font))
+                (i32.store offset=8 (local.get $slot) (i32.const 0))
+                (i32.store offset=12 (local.get $slot) (i32.const 0))))
+            (local.set $slot (i32.add (local.get $slot) (global.get $FONT_STACK_SLOT_SIZE)))
+            (br $slotLoop)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.set $index (i32.const 0))
+    (block $removed (loop $requests
+      (br_if $removed (i32.ge_u (local.get $index) (global.get $rangeFaceRequestCount)))
+      (local.set $slot (i32.add (global.get $rangeFaceRequests) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.and (i32.eq (i32.load (local.get $slot)) (local.get $face))
+            (i32.eq (i32.load offset=4 (local.get $slot)) (local.get $style)))
+        (then
+          (global.set $rangeFaceRequestCount (i32.sub (global.get $rangeFaceRequestCount) (i32.const 1)))
+          (memory.copy (local.get $slot) (i32.add (local.get $slot) (i32.const 8))
+            (i32.shl (i32.sub (global.get $rangeFaceRequestCount) (local.get $index)) (i32.const 3)))
+          (br $removed)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $requests)))
+    (call $fallbackFacesChanged))
+
+  ;; Registry fallback families (design/font-fallback.md, "The coverage index").
+  ;; Takes the coverage index ranges at $ranges (an hb_malloc block of
+  ;; $count 12 B ranges, $defaultCount default ranges first) and its
+  ;; $languageCount language tags at $languages (an hb_malloc block of
+  ;; LANGUAGE_TABLE-format entries: a length byte, then the tag in ASCII
+  ;; lowercase), frees the blocks of the previous index, and forgets every
+  ;; face answer of it.
+  (func $fontCoverageSet (export "font_coverage_set") (param $ranges i32) (param $count i32) (param $defaultCount i32)
+    (param $languages i32) (param $languageCount i32)
+    (if (global.get $coverageRanges) (then (call $hb_free (global.get $coverageRanges))))
+    (if (global.get $coverageLanguages) (then (call $hb_free (global.get $coverageLanguages))))
+    (if (global.get $fallbackCodepoints) (then (call $hb_free (global.get $fallbackCodepoints))))
+    (global.set $fallbackCodepoints (i32.const 0))
+    (global.set $fallbackCodepointCount (i32.const 0))
+    (global.set $fallbackCodepointCapacity (i32.const 0))
+    (global.set $coverageRanges (local.get $ranges))
+    (global.set $coverageRangeCount (local.get $count))
+    (global.set $coverageDefaultCount (local.get $defaultCount))
+    (global.set $coverageLanguages (local.get $languages))
+    (global.set $coverageLanguageCount (local.get $languageCount))
+    (global.set $fallbackFaceCount (i32.const 0))
+    (call $fallbackFacesChanged))
+
+  ;; The font requests: faces that a shaped range needs and the host has
+  ;; not answered.
+  (func (export "font_fallback_request_count") (result i32)
+    (local $index i32) (local $count i32)
+    (block $done (loop $faces
+      (br_if $done (i32.ge_u (local.get $index) (global.get $fallbackFaceCount)))
+      (if (i32.eq (i32.load16_u offset=4 (i32.add (global.get $fallbackFaces) (i32.shl (local.get $index) (i32.const 3))))
+            (i32.const 0xFFFF))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $faces)))
+    (local.get $count))
+
+  ;; The entry of font request $request: u16 family (0-based), u16 style
+  ;; (italic << 8 | weight in scene units).
+  (func $fallbackRequestEntry (param $request i32) (result i32)
+    (local $index i32) (local $entry i32)
+    (block $done (loop $faces
+      (br_if $done (i32.ge_u (local.get $index) (global.get $fallbackFaceCount)))
+      (local.set $entry (i32.add (global.get $fallbackFaces) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.eq (i32.load16_u offset=4 (local.get $entry)) (i32.const 0xFFFF))
+        (then
+          (if (i32.eqz (local.get $request)) (then (return (local.get $entry))))
+          (local.set $request (i32.sub (local.get $request) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $faces)))
+    (unreachable))
+  ;; The fallback family (0-based) of font request $request.
+  (func (export "font_fallback_request_family") (param $request i32) (result i32)
+    (i32.load16_u (call $fallbackRequestEntry (local.get $request))))
+  ;; The style key of font request $request, which font_fallback_answer
+  ;; takes back.
+  (func (export "font_fallback_request_style") (param $request i32) (result i32)
+    (i32.load16_u offset=2 (call $fallbackRequestEntry (local.get $request))))
+  ;; The weight of font request $request in scene units.
+  (func (export "font_fallback_request_weight") (param $request i32) (result i32)
+    (i32.and (i32.load16_u offset=2 (call $fallbackRequestEntry (local.get $request))) (i32.const 0xFF)))
+  ;; 1 when font request $request is for an italic face, else 0.
+  (func (export "font_fallback_request_italic") (param $request i32) (result i32)
+    (i32.and (i32.shr_u (i32.load16_u offset=2 (call $fallbackRequestEntry (local.get $request))) (i32.const 8))
+      (i32.const 1)))
+
+  ;; Position -1 counts distinct scalars; other positions read insertion order.
+  (func $fallbackRequestCodepoint (param $request i32) (param $position i32) (result i32)
+    (local $face i32) (local $index i32) (local $count i32) (local $entry i32)
+    (local.set $face (call $fallbackRequestEntry (local.get $request)))
+    (block $done (loop $points
+      (br_if $done (i32.ge_u (local.get $index) (global.get $fallbackCodepointCount)))
+      (local.set $entry (i32.add (global.get $fallbackCodepoints) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.and
+          (i32.eq (i32.load16_u (local.get $entry)) (i32.load16_u (local.get $face)))
+          (i32.eq (i32.load16_u offset=2 (local.get $entry)) (i32.load16_u offset=2 (local.get $face))))
+        (then
+          (if (i32.eq (local.get $count) (local.get $position)) (then (return (i32.load offset=4 (local.get $entry)))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $points)))
+    (if (i32.eq (local.get $position) (i32.const -1)) (then (return (local.get $count))))
+    (unreachable))
+  (func (export "font_fallback_request_codepoint_count") (param $request i32) (result i32)
+    (call $fallbackRequestCodepoint (local.get $request) (i32.const -1)))
+  (func (export "font_fallback_request_codepoint") (param $request i32) (param $position i32) (result i32)
+    (if (i32.lt_s (local.get $position) (i32.const 0)) (then (unreachable)))
+    (call $fallbackRequestCodepoint (local.get $request) (local.get $position)))
+
+  (func $fallbackCodepointsClearPair (param $family i32) (param $style i32)
+    (local $index i32) (local $kept i32) (local $entry i32)
+    (block $done (loop $points
+      (br_if $done (i32.ge_u (local.get $index) (global.get $fallbackCodepointCount)))
+      (local.set $entry (i32.add (global.get $fallbackCodepoints) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.eqz (i32.and
+          (i32.eq (i32.load16_u (local.get $entry)) (local.get $family))
+          (i32.eq (i32.load16_u offset=2 (local.get $entry)) (local.get $style))))
+        (then
+          (if (i32.ne (local.get $kept) (local.get $index))
+            (then (memory.copy
+              (i32.add (global.get $fallbackCodepoints) (i32.shl (local.get $kept) (i32.const 3)))
+              (local.get $entry) (i32.const 8))))
+          (local.set $kept (i32.add (local.get $kept) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $points)))
+    (global.set $fallbackCodepointCount (local.get $kept)))
+
+  ;; The host's answer to a font request: the FONT_TABLE index of the face
+  ;; of $family at $style (italic << 8 | weight). Every text shapes again.
+  (func (export "font_fallback_answer") (param $family i32) (param $style i32) (param $font i32)
+    (local $index i32) (local $entry i32)
+    (if (i32.ge_u (local.get $font) (global.get $fontTableCount)) (then (unreachable)))
+    (block $done (loop $faces
+      (br_if $done (i32.ge_u (local.get $index) (global.get $fallbackFaceCount)))
+      (local.set $entry (i32.add (global.get $fallbackFaces) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.and (i32.eq (i32.load16_u (local.get $entry)) (local.get $family))
+            (i32.eq (i32.load16_u offset=2 (local.get $entry)) (local.get $style)))
+        (then
+          (i32.store16 offset=4 (local.get $entry) (local.get $font))
+          (call $fallbackCodepointsClearPair (local.get $family) (local.get $style))
+          (call $fallbackFacesChanged)
+          (return)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $faces)))
+    (unreachable))
+  ;; The current bases and sizes of the record pools the host reads: the
+  ;; gradient stop pool, which it copies with a frame's commands and gives
+  ;; to the raster plan, and the shadow pool, which computed-style readback
+  ;; reads. A pool moves when a frame needs more ($recordPoolEnsure).
+  (func (export "gradient_stop_pool_base") (result i32) (global.get $GRADIENT_STOP_POOL_BASE))
+  (func (export "gradient_stop_pool_size") (result i32) (global.get $GRADIENT_STOP_POOL_SIZE))
+  (func (export "shadow_pool_base") (result i32) (global.get $SHADOW_POOL_BASE))
+  (func (export "scroll_table_base") (result i32) (global.get $SCROLL_TABLE_BASE))
+  (func (export "scroll_table_size") (result i32) (global.get $SCROLL_TABLE_SIZE))
+  (func (export "clip_path_pool_base") (result i32) (global.get $CLIP_PATH_POOL_BASE))
+  (func (export "animation_table_base") (result i32) (global.get $ANIMATION_TABLE_BASE))
+  (func (export "animation_table_size") (result i32) (global.get $ANIMATION_TABLE_SIZE))
+  (func (export "keyframe_pool_base") (result i32) (global.get $KEYFRAME_POOL_BASE))
+  (func (export "keyframe_pool_size") (result i32) (global.get $KEYFRAME_POOL_SIZE))
+  (func (export "animation_event_queue_base") (result i32) (global.get $ANIMATION_EVENT_QUEUE_BASE))
+  (func (export "debug_trace_count") (result i32) (global.get $debugTraceCount))
+
+  ;; Verification helper: drives a real multi-step HarfBuzz call chain
+  ;; (hb_blob_create -> hb_face_create -> hb_face_get_upem, plus a
+  ;; destroy/re-create pass to exercise cleanup) entirely from WAT, with
+  ;; zero JS mediation, using the "hb" imports declared at the top of this
+  ;; file. Caller writes font bytes into HarfBuzz's heap region of the
+  ;; shared memory (allocate via hb_malloc_for_test) at
+  ;; $fontPtr first. Exercised by test/frame-pipeline/engine_test.js as the committed
+  ;; regression guard for the Slice 6 WAT-to-WAT wiring (see
+  ;; design/layout-engine.md's HarfBuzz section) — not throwaway, keep.
+  (func (export "hb_face_upem_for_test") (param $fontPtr i32) (param $fontLen i32) (result i32)
+    (local $blob i32) (local $face i32)
+    (local.set $blob (call $hb_blob_create (local.get $fontPtr) (local.get $fontLen) (i32.const 2) (i32.const 0) (i32.const 0)))
+    (local.set $face (call $hb_face_create (local.get $blob) (i32.const 0)))
+    (call $hb_face_destroy (local.get $face))
+    (call $hb_blob_destroy (local.get $blob))
+    ;; re-create (destroy above exercises cleanup calls too) and return upem
+    (local.set $blob (call $hb_blob_create (local.get $fontPtr) (local.get $fontLen) (i32.const 2) (i32.const 0) (i32.const 0)))
+    (local.set $face (call $hb_face_create (local.get $blob) (i32.const 0)))
+    (call $hb_face_get_upem (local.get $face)))
+
+  (func (export "hb_malloc_for_test") (param $n i32) (result i32) (call $hb_malloc (local.get $n)))
+
+  ;; Register a resolved (family, weight, style) font as a shaping-ready
+  ;; hb_font_t, returning its fontIndex into FONT_TABLE_BASE (a node's
+  ;; NODE_FONT_INDEX references this return value). Caller (JS, at scene-
+  ;; setup time) has already written the font FILE bytes into hb.wasm's
+  ;; memory at fontPtr/fontLen (same pattern hb_malloc_for_test's caller
+  ;; uses) — everything from here is pure WAT-to-hb.wasm calls, per 6A.
+  ;;
+  ;; weight: the CSS weight to instance this font at (400, 700, ...), or 0
+  ;; to use the font's own default; width: the wdth coordinate (a CSS
+  ;; font-stretch percentage) to instance it at, or 0 for the font's own
+  ;; default; slant: the slnt coordinate (the negated CSS oblique angle,
+  ;; OpenType's counter-clockwise sign), 0 for upright. Setting a variation
+  ;; on a face with no matching axis is a documented HarfBuzz no-op, so
+  ;; this function does not need to detect variable-vs-static itself — the
+  ;; SAME code path handles both; the fork this slice's design discussion
+  ;; worried about collapses to "did the caller pass a nonzero
+  ;; coordinate", not "is this font variable".
+  (func $registerFontHashed
+    (param $fontPtr i32) (param $fontLen i32) (param $faceIndex i32) (param $weight i32) (param $width f32)
+    (param $slant f32) (param $fontHash i32)
+    (result i32)
+    (local $blob i32) (local $face i32) (local $font i32) (local $upem i32)
+    (local $entryPtr i32) (local $fontIndex i32)
+    (local $extentsPtr i32)
+    (local $buffer i32) (local $textPtr i32) (local $glyphInfoPtr i32) (local $xGlyph i32)
+    (local $candidateIndex i32) (local $candidate i32) (local $canonicalBytes i32)
+    (local $physicalItalic i32)
+    (block $scanned (loop $scan
+      (br_if $scanned (i32.ge_u (local.get $candidateIndex) (global.get $fontTableCount)))
+      (local.set $candidate (i32.add (global.get $FONT_TABLE_BASE)
+        (i32.mul (local.get $candidateIndex) (global.get $FONT_TABLE_ENTRY_SIZE))))
+      (if (i32.and
+          (i32.eq (i32.load offset=28 (local.get $candidate)) (local.get $fontLen))
+          (i32.eq (i32.load offset=32 (local.get $candidate)) (local.get $fontHash)))
+        (then
+          (if (if (result i32)
+                (i32.and (i32.ne (local.get $canonicalBytes) (i32.const 0))
+                  (i32.eq (local.get $canonicalBytes) (i32.load offset=24 (local.get $candidate))))
+                (then (i32.const 1))
+                (else (call $fontBytesEqual (i32.load offset=24 (local.get $candidate)) (local.get $fontPtr) (local.get $fontLen))))
+            (then
+              (local.set $canonicalBytes (i32.load offset=24 (local.get $candidate)))
+              (if (i32.and
+                  (i32.and (i32.eq (i32.load offset=36 (local.get $candidate)) (local.get $faceIndex))
+                    (i32.eq (i32.load16_u offset=20 (local.get $candidate)) (local.get $weight)))
+                  (i32.and
+                    (i32.eq (i32.load (call $fontVariationPtr (local.get $candidate))) (i32.reinterpret_f32 (local.get $width)))
+                    (i32.eq (i32.load offset=4 (call $fontVariationPtr (local.get $candidate))) (i32.reinterpret_f32 (local.get $slant)))))
+                (then
+                  (if (i32.ne (local.get $fontPtr) (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+                  (return (local.get $candidateIndex))))))))
+      (local.set $candidateIndex (i32.add (local.get $candidateIndex) (i32.const 1))) (br $scan)))
+    ;; An upload is consumed on every outcome. Existing files remain borrowed.
+    (if (local.get $canonicalBytes)
+      (then
+        (if (i32.ne (local.get $fontPtr) (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+        (local.set $fontPtr (local.get $canonicalBytes))))
+
+    ;; A full table returns -1: the caller reports font_table_count() and
+    ;; FONT_TABLE_MAX_ENTRIES (register_font's JavaScript callers throw; the
+    ;; core's $fontResolveEngineIndex sets its error).
+    (if (i32.ge_u (global.get $fontTableCount) (global.get $FONT_TABLE_MAX_ENTRIES))
+      (then
+        (if (i32.eqz (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+        (return (i32.const -1))))
+    (local.set $physicalItalic (call $fontPhysicalItalic (local.get $fontPtr) (local.get $fontLen) (local.get $faceIndex)))
+    (if (i32.lt_s (local.get $physicalItalic) (i32.const 0))
+      (then
+        (if (i32.eqz (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+        (unreachable)))
+
+    (local.set $blob (call $hb_blob_create (local.get $fontPtr) (local.get $fontLen) (i32.const 2) (i32.const 0) (i32.const 0)))
+    (local.set $face (call $hb_face_create (local.get $blob) (local.get $faceIndex)))
+    (local.set $upem (call $hb_face_get_upem (local.get $face)))
+    (local.set $font (call $hb_font_create (local.get $face)))
+
+    ;; Instance the variable font at the requested weight, width and slant
+    ;; (no-op on a static face — see doc comment above). The coordinates go
+    ;; into the tables first: $fontApplyVariations reads them from there,
+    ;; as every later shape does.
+    (local.set $fontIndex (global.get $fontTableCount))
+    (local.set $entryPtr (i32.add (global.get $FONT_TABLE_BASE)
+      (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE))))
+    (i32.store offset=24 (local.get $entryPtr) (local.get $fontPtr))
+    (i32.store offset=28 (local.get $entryPtr) (local.get $fontLen))
+    (i32.store offset=32 (local.get $entryPtr) (local.get $fontHash))
+    (i32.store offset=36 (local.get $entryPtr) (local.get $faceIndex))
+    (i32.store offset=40 (local.get $entryPtr) (local.get $physicalItalic))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR)) (local.get $font))
+    (i32.store16 (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_WEIGHT)) (local.get $weight))
+    (f32.store (i32.add (call $fontVariationPtr (local.get $entryPtr)) (global.get $FONT_VARIATION_OFFSET_WIDTH))
+      (local.get $width))
+    (f32.store (i32.add (call $fontVariationPtr (local.get $entryPtr)) (global.get $FONT_VARIATION_OFFSET_SLANT))
+      (local.get $slant))
+    (call $fontApplyVariations (local.get $entryPtr) (f32.const nan) (i32.const 0) (i32.const 0))
+
+    ;; hb_shape's scale is set once here at registration (not per-node in
+    ;; $layoutText): scale to upem × $FONT_UNIT_SUBDIVISION so glyph
+    ;; positions/advances come back in SUBDIVIDED font units
+    ;; (SHAPED_GLYPH_OFFSET_X_ADVANCE stores them raw — see 6C — scaled to
+    ;; px by fontSize/storedUpem only at READ time, so one registered font
+    ;; still serves every fontSize a document uses without re-shaping).
+    ;; The subdivision exists because HarfBuzz rounds per-glyph
+    ;; variable-font deltas and kerning to this integer grid — see
+    ;; $FONT_UNIT_SUBDIVISION's doc comment for the drift this repaired.
+    (local.set $upem (i32.mul (local.get $upem) (global.get $FONT_UNIT_SUBDIVISION)))
+    (call $hb_font_set_scale (local.get $font) (local.get $upem) (local.get $upem))
+
+    ;; Query vertical metrics ONCE here (subdivided font units, same scale
+    ;; as xAdvance) — see FONT_TABLE_OFFSET_ASCENDER's doc comment. Struct is
+    ;; {ascender, descender, line_gap, ...9 reserved i32 fields} = 48 B;
+    ;; allocate the full size even though only the first 12 B are read.
+    (local.set $extentsPtr (call $hb_malloc (i32.const 48)))
+    (drop (call $hb_font_get_h_extents (local.get $font) (local.get $extentsPtr)))
+    ;; Resolve the nominal lowercase-x glyph once. Its outline height is
+    ;; queried later at each node's optical-size instance; OS/2.sxHeight is
+    ;; static and therefore wrong for variable fonts with an opsz axis.
+    (local.set $textPtr (call $hb_malloc (i32.const 1)))
+    (i32.store8 (local.get $textPtr) (i32.const 120))
+    (local.set $buffer (call $hb_buffer_create))
+    (call $hb_buffer_add_utf8
+      (local.get $buffer) (local.get $textPtr) (i32.const 1) (i32.const 0) (i32.const 1))
+    (call $hb_buffer_guess_segment_properties (local.get $buffer))
+    (call $hb_shape (local.get $font) (local.get $buffer) (i32.const 0) (i32.const 0))
+    (local.set $glyphInfoPtr (call $hb_buffer_get_glyph_infos (local.get $buffer) (local.get $extentsPtr)))
+    (local.set $xGlyph (i32.load (local.get $glyphInfoPtr)))
+    (call $hb_buffer_destroy (local.get $buffer))
+    (call $hb_free (local.get $textPtr))
+    (drop (call $hb_font_get_h_extents (local.get $font) (local.get $extentsPtr)))
+
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_UPEM)) (local.get $upem))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_ASCENDER))
+      (i32.load (local.get $extentsPtr)))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_DESCENDER))
+      (i32.load (i32.add (local.get $extentsPtr) (i32.const 4))))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_LINE_GAP))
+      (i32.load (i32.add (local.get $extentsPtr) (i32.const 8))))
+    (i32.store16 (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_X_GLYPH)) (local.get $xGlyph))
+    (call $hb_free (local.get $extentsPtr))
+    (global.set $fontTableCount (i32.add (local.get $fontIndex) (i32.const 1)))
+
+    (call $hb_face_destroy (local.get $face))
+    (call $hb_blob_destroy (local.get $blob))
+    (local.get $fontIndex))
+
+  (func $setFontDecorationMetrics (export "set_font_decoration_metrics")
+    (param $fontIndex i32) (param $underlinePosition i32) (param $underlineThickness i32)
+    (param $strikeoutPosition i32) (param $strikeoutThickness i32)
+    (local $entryPtr i32)
+    (if (i32.ge_u (local.get $fontIndex) (global.get $fontTableCount))
+      (then (unreachable)))
+    (local.set $entryPtr (i32.add (global.get $FONT_DECORATION_TABLE_BASE)
+      (i32.mul (local.get $fontIndex) (global.get $FONT_DECORATION_TABLE_ENTRY_SIZE))))
+    ;; JS supplies raw head/post font units; every consumer divides by the
+    ;; stored (subdivided) upem, so the subdivision is applied here once.
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_DECORATION_OFFSET_UNDERLINE_POSITION))
+      (i32.mul (local.get $underlinePosition) (global.get $FONT_UNIT_SUBDIVISION)))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_DECORATION_OFFSET_UNDERLINE_THICKNESS))
+      (i32.mul (local.get $underlineThickness) (global.get $FONT_UNIT_SUBDIVISION)))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_DECORATION_OFFSET_STRIKEOUT_POSITION))
+      (i32.mul (local.get $strikeoutPosition) (global.get $FONT_UNIT_SUBDIVISION)))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_DECORATION_OFFSET_STRIKEOUT_THICKNESS))
+      (i32.mul (local.get $strikeoutThickness) (global.get $FONT_UNIT_SUBDIVISION))))
+
+  ;; Registers a decoded image's intrinsic size at a JS-picked index (see
+  ;; IMAGE_TABLE's doc comment above for why the caller, not the engine,
+  ;; picks the index). Pixels never enter WASM memory — src/images.js
+  ;; decodes off-engine and src/rasterize.js uploads straight to a GPU
+  ;; texture at draw time; the engine only ever needs the natural size for
+  ;; replaced-box layout (design/paint-coverage.md P5b). $defaultSized: the
+  ;; image has neither a natural width nor a natural height; $ratio: its
+  ;; natural ratio, width / height, or 0.
+  (func $registerImage (export "register_image")
+    (param $index i32) (param $width i32) (param $height i32)
+    (param $defaultSized i32) (param $ratio f32)
+    (local $entryPtr i32) (local $flags i32)
+    (if (i32.ge_u (local.get $index) (global.get $IMAGE_TABLE_MAX_ENTRIES))
+      (then (unreachable)))
+    (local.set $entryPtr (i32.add (global.get $IMAGE_TABLE_BASE)
+      (i32.mul (local.get $index) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
+    (local.set $flags (select (global.get $IMAGE_FLAG_DEFAULT_SIZED) (i32.const 0) (local.get $defaultSized)))
+    ;; A replaced box's natural size is a layout input outside the node
+    ;; records, so a changed entry ends whole-pass reuse.
+    (if (i32.or
+          (i32.or
+            (i32.ne (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_WIDTH))) (local.get $width))
+            (i32.ne (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_HEIGHT))) (local.get $height)))
+          (i32.or
+            (f32.ne (f32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_RATIO))) (local.get $ratio))
+            (i32.ne (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_FLAGS))) (local.get $flags))))
+      (then (global.set $layoutPassRecorded (i32.const 0))))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_WIDTH)) (local.get $width))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_HEIGHT)) (local.get $height))
+    (f32.store (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_RATIO)) (local.get $ratio))
+    (i32.store (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_FLAGS)) (local.get $flags)))
+
+  ;; For a record that shows image $index as replaced content: -1 when the
+  ;; image has a natural width or height, else its natural ratio (0 for
+  ;; none). Such a record sizes as content without natural dimensions.
+  (func $imageDefaultSizedRatio (param $index i32) (result f32)
+    (local $entryPtr i32)
+    (local.set $entryPtr (i32.add (global.get $IMAGE_TABLE_BASE)
+      (i32.mul (local.get $index) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
+    (if (result f32) (i32.and (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_FLAGS)))
+          (global.get $IMAGE_FLAG_DEFAULT_SIZED))
+      (then (f32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_RATIO))))
+      (else (f32.const -1))))
+
+  ;; The concrete object size of image $index, in the units of $defaultW
+  ;; and $defaultH, for a use whose default object size is $defaultW by
+  ;; $defaultH (CSS Images 3 §5.2, with no specified size). An image with a
+  ;; natural size has that size times the device scale. A default-sized
+  ;; image with a natural ratio has the largest size of that ratio that the
+  ;; default object size contains; one without a ratio has the default
+  ;; object size.
+  (func $imageConcreteSize (param $index i32) (param $defaultW f32) (param $defaultH f32)
+    (result f32 f32)
+    (local $entryPtr i32) (local $ratio f32)
+    (local.set $entryPtr (i32.add (global.get $IMAGE_TABLE_BASE)
+      (i32.mul (local.get $index) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
+    (if (i32.eqz (i32.and (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_FLAGS)))
+          (global.get $IMAGE_FLAG_DEFAULT_SIZED)))
+      (then
+        (return
+          (f32.mul (f32.convert_i32_u (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_WIDTH))))
+            (f32.convert_i32_s (global.get $deviceScale)))
+          (f32.mul (f32.convert_i32_u (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_HEIGHT))))
+            (f32.convert_i32_s (global.get $deviceScale))))))
+    (local.set $ratio (f32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_RATIO))))
+    (if (i32.or (i32.eqz (f32.gt (local.get $ratio) (f32.const 0)))
+          (i32.or (i32.eqz (f32.gt (local.get $defaultW) (f32.const 0))) (i32.eqz (f32.gt (local.get $defaultH) (f32.const 0)))))
+      (then (return (local.get $defaultW) (local.get $defaultH))))
+    (if (result f32 f32) (f32.le (f32.div (local.get $defaultW) (local.get $defaultH)) (local.get $ratio))
+      (then (local.get $defaultW) (f32.div (local.get $defaultW) (local.get $ratio)))
+      (else (f32.mul (local.get $defaultH) (local.get $ratio)) (local.get $defaultH))))
+

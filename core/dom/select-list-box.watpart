@@ -1,0 +1,432 @@
+  ;; A list box select's selection by the pointer and the keyboard, and its
+  ;; active option (design/interaction.md, "Select", L1, L6 and L7).
+  ;;
+  ;; One list box at a time keeps an anchor and an active option: the one
+  ;; the user last worked in. A press or a key in another list box starts
+  ;; from that box's first selected option.
+  (global $listBoxSelect (mut i64) (i64.const 0))
+  (global $listBoxAnchor (mut i32) (i32.const 0))
+  (global $listBoxActive (mut i32) (i32.const 0))
+  ;; The press under way: the list box, the selectedness of each option at
+  ;; the press (one byte per option, in list order; change compares the
+  ;; selection at the release with it), the base selection a drag adds its
+  ;; range to (0: none), and the selectedness the range takes.
+  (global $listBoxDragHost (mut i64) (i64.const 0))
+  (global $listBoxDragStart (mut i32) (i32.const 0))
+  (global $listBoxDragBase (mut i32) (i32.const 0))
+  (global $listBoxDragValue (mut i32) (i32.const 1))
+
+  ;; The list box select that holds option $index in its list of options,
+  ;; or 0.
+  (func $listBoxOf (param $index i32) (result i32)
+    (local $select i32)
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6))) (then (return (i32.const 0))))
+    (local.set $select (call $inputControlOwnerSelect (local.get $index)))
+    (if (i32.eqz (local.get $select)) (then (return (i32.const 0))))
+    (select (local.get $select) (i32.const 0) (i32.ne (call $sceneListBoxSize (call $selectionNode (local.get $select))) (i32.const 0))))
+
+  ;; Whether list box $select has the multiple attribute.
+  (func $listBoxMultiple (param $select i32) (result i32)
+    (call $validityHasAttribute (local.get $select) (i32.const 0x036bd060) (i32.const 8)))
+
+  ;; The option that $index is or is inside, or 0.
+  (func $listBoxOptionAt (param $index i32) (result i32)
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (if (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6)) (then (return (local.get $index))))
+      (local.set $index (i32.load offset=16 (call $selectionNode (local.get $index)))) (br $ancestors)))
+    (i32.const 0))
+
+  ;; The number of options of $select, and the ordinal of option $option in
+  ;; them (-1 when it is none of them).
+  (func $listBoxCount (param $select i32) (result i32)
+    (local $option i32) (local $count i32)
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $options)))
+    (local.get $count))
+  (func $listBoxOrdinal (param $select i32) (param $option i32) (result i32)
+    (local $current i32) (local $ordinal i32)
+    (local.set $current (local.get $select))
+    (block $done (loop $options
+      (local.set $current (call $inputControlNextOption (local.get $current) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.eq (local.get $current) (local.get $option)) (then (return (local.get $ordinal))))
+      (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1))) (br $options)))
+    (i32.const -1))
+
+  ;; The selectedness of every option of $select, one byte each in list
+  ;; order, in a new allocation of $listBoxCount bytes (at least one).
+  (func $listBoxSnapshot (param $select i32) (result i32)
+    (local $bytes i32) (local $option i32) (local $ordinal i32)
+    (local.set $bytes (call $allocate (i32.add (call $listBoxCount (local.get $select)) (i32.const 1))))
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (i32.store8 (i32.add (local.get $bytes) (local.get $ordinal)) (call $inputControlSelected (local.get $option)))
+      (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1))) (br $options)))
+    (local.get $bytes))
+
+  ;; Sets the selectedness of the options of $select: the byte of $base
+  ;; (none when $base is 0), and $value for the enabled options from
+  ;; ordinal $from to ordinal $to, either way round. Each change notifies
+  ;; the option's wrapper (INPUT_ACTION_CHECKED_STATE) and restyles it.
+  (func $listBoxApply (param $batch i32) (param $select i32) (param $base i32) (param $from i32) (param $to i32) (param $value i32)
+    (local $option i32) (local $ordinal i32) (local $low i32) (local $high i32) (local $selected i32)
+    (local.set $low (select (local.get $from) (local.get $to) (i32.lt_s (local.get $from) (local.get $to))))
+    (local.set $high (select (local.get $to) (local.get $from) (i32.lt_s (local.get $from) (local.get $to))))
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (local.set $selected (i32.const 0))
+      (if (local.get $base) (then (local.set $selected (i32.load8_u (i32.add (local.get $base) (local.get $ordinal))))))
+      (if (i32.and (i32.and (i32.ge_s (local.get $ordinal) (local.get $low)) (i32.le_s (local.get $ordinal) (local.get $high)))
+            (i32.eqz (call $inputControlDisabled (local.get $option))))
+        (then (local.set $selected (local.get $value))))
+      (if (call $inputControlSetSelected (local.get $option) (local.get $selected))
+        (then
+          (drop (call $elementStateInvalidate (call $handleForIndex (local.get $option)) (i32.const 0)))
+          (call $selectedContentMark (local.get $select))
+          (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_CHECKED_STATE) (i32.const 0) (i32.const 0) (i32.const 1)
+            (call $handleForIndex (local.get $option)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))))
+      (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1))) (br $options))))
+
+  ;; Whether the list box the user works in is still a live list box and
+  ;; its active option, if any, still one of its options. The state
+  ;; outlives documents, and an index can come to hold another node:
+  ;; otherwise the state clears. Every reader of the state asks first.
+  (func $listBoxStateLive (result i32)
+    (if (i64.eqz (global.get $listBoxSelect)) (then (return (i32.const 0))))
+    (block $dead
+      (br_if $dead (i32.eqz (call $datalistLive (global.get $listBoxSelect))))
+      (br_if $dead (i32.eqz (call $sceneListBoxSize (call $selectionNode (i32.wrap_i64 (global.get $listBoxSelect))))))
+      (if (global.get $listBoxActive)
+        (then
+          (br_if $dead (i32.eqz (call $datalistLive (call $handleForIndex (global.get $listBoxActive)))))
+          (br_if $dead (i32.ne (call $listBoxOf (global.get $listBoxActive)) (i32.wrap_i64 (global.get $listBoxSelect))))))
+      (return (i32.const 1)))
+    (global.set $listBoxSelect (i64.const 0))
+    (global.set $listBoxActive (i32.const 0))
+    (global.set $listBoxAnchor (i32.const 0))
+    (i32.const 0))
+
+  ;; Makes $select the list box whose anchor and active option the user
+  ;; works with: another one starts from its first selected option, else
+  ;; from none, so the first key moves to its first enabled option.
+  (func $listBoxTake (param $select i32)
+    (local $option i32) (local $first i32)
+    (drop (call $listBoxStateLive))
+    ;; The same list box keeps them while its active option is none or
+    ;; still one of its options.
+    (if (i64.eq (global.get $listBoxSelect) (call $handleForIndex (local.get $select)))
+      (then (if (i32.or (i32.eqz (global.get $listBoxActive))
+            (i32.ge_s (call $listBoxOrdinal (local.get $select) (global.get $listBoxActive)) (i32.const 0)))
+        (then (return)))))
+    (global.set $listBoxSelect (call $handleForIndex (local.get $select)))
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (if (call $inputControlSelected (local.get $option)) (then (local.set $first (local.get $option)) (br $done)))
+      (br $options)))
+    (global.set $listBoxAnchor (local.get $first))
+    (global.set $listBoxActive (local.get $first)))
+
+  ;; Scrolls list box $select so that option $option shows: by the least
+  ;; distance that brings its border box inside the list box's content box
+  ;; (the client box less its padding, geometry fields 40 and 42), within
+  ;; the list box's own scroll range, so no ancestor scrolls.
+  (func $listBoxReveal (param $batch i32) (param $select i32) (param $option i32)
+    (local $snapshot i64) (local $box i64) (local $row i64) (local $top f64) (local $bottom f64)
+    (local $rowTop f64) (local $rowBottom f64) (local $delta f64) (local $scroll f64)
+    (local.set $snapshot (i64.load offset=48 (local.get $batch)))
+    (local.set $box (call $handleForIndex (local.get $select)))
+    (local.set $row (call $handleForIndex (local.get $option)))
+    (local.set $top (f64.add (call $geometry_value (local.get $snapshot) (local.get $box) (global.get $GEOMETRY_BOX_Y))
+      (call $geometry_value (local.get $snapshot) (local.get $box) (global.get $GEOMETRY_CLIENT_TOP))))
+    (local.set $bottom (f64.sub (f64.add (local.get $top) (call $geometry_value (local.get $snapshot) (local.get $box) (global.get $GEOMETRY_CLIENT_HEIGHT)))
+      (call $geometry_value (local.get $snapshot) (local.get $box) (i32.const 42))))
+    (local.set $top (f64.add (local.get $top) (call $geometry_value (local.get $snapshot) (local.get $box) (i32.const 40))))
+    (local.set $rowTop (call $geometry_value (local.get $snapshot) (local.get $row) (global.get $GEOMETRY_BOX_Y)))
+    (local.set $rowBottom (f64.add (local.get $rowTop) (call $geometry_value (local.get $snapshot) (local.get $row) (global.get $GEOMETRY_OFFSET_HEIGHT))))
+    (if (f64.lt (local.get $rowTop) (local.get $top)) (then (local.set $delta (f64.sub (local.get $rowTop) (local.get $top)))))
+    (if (f64.gt (local.get $rowBottom) (local.get $bottom)) (then (local.set $delta (f64.sub (local.get $rowBottom) (local.get $bottom)))))
+    (local.set $scroll (call $geometry_value (local.get $snapshot) (local.get $box) (global.get $GEOMETRY_SCROLL_TOP)))
+    (local.set $delta (f64.max (f64.sub (call $geometry_value (local.get $snapshot) (local.get $box) (global.get $GEOMETRY_SCROLL_MIN_TOP)) (local.get $scroll))
+      (f64.min (f64.sub (call $geometry_value (local.get $snapshot) (local.get $box) (global.get $GEOMETRY_SCROLL_MAX_TOP)) (local.get $scroll))
+        (local.get $delta))))
+    (if (f64.ne (local.get $delta) (f64.const 0))
+      (then (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_SCROLL_CHAIN) (i32.const 0) (i32.const 0) (i32.const 0)
+        (local.get $box) (i64.const 0) (f64.const 0) (local.get $delta) (f64.const 0) (f64.const 0)))))
+
+  ;; Moves the active option of $select to $option: the old and new ones
+  ;; restyle (the active option's ring, engine-record.watpart), and the new
+  ;; one shows.
+  (func $listBoxActivate (param $batch i32) (param $select i32) (param $option i32)
+    (if (i32.ne (global.get $listBoxActive) (local.get $option))
+      (then
+        (if (i32.and (call $listBoxStateLive) (i32.ne (global.get $listBoxActive) (i32.const 0)))
+          (then (call $listBoxRestyle (global.get $listBoxActive))))
+        (global.set $listBoxActive (local.get $option))
+        (call $listBoxRestyle (local.get $option))))
+    (call $listBoxReveal (local.get $batch) (local.get $select) (local.get $option)))
+  ;; Option $option restyles, and a new resolution serial writes its
+  ;; engine record, which carries the ring, again (as a checkbox's checked
+  ;; setter does).
+  (func $listBoxRestyle (param $option i32)
+    (if (i32.eqz (call $datalistLive (call $handleForIndex (local.get $option)))) (then (return)))
+    (drop (call $elementStateInvalidate (call $handleForIndex (local.get $option)) (i32.const 0)))
+    (global.set $computedSerial (i32.add (global.get $computedSerial) (i32.const 1)))
+    (i32.store offset=208 (call $selectionNode (local.get $option)) (global.get $computedSerial))
+    (call $geometryLogNode (local.get $option)))
+
+  ;; The default action of a press on $target with modifier $flags (bit 2
+  ;; shift, and the platform's command modifier, input-keyboard.watpart):
+  ;; a press on an option of an enabled list box focuses the list box and
+  ;; selects (L6). Returns 1 when it took the press.
+  (func $listBoxPress (param $batch i32) (param $state i32) (param $target i64) (param $flags i32) (result i32)
+    (local $option i32) (local $select i32) (local $multiple i32) (local $shift i32) (local $command i32)
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const 0))))
+    (local.set $option (call $listBoxOptionAt (i32.wrap_i64 (local.get $target))))
+    (local.set $select (call $listBoxOf (local.get $option)))
+    (if (i32.eqz (local.get $select)) (then (return (i32.const 0))))
+    (if (call $inputControlDisabled (local.get $select)) (then (return (i32.const 0))))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (i32.const 0) (i32.const 0) (i32.const 0)
+      (call $handleForIndex (local.get $select)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (if (call $inputControlDisabled (local.get $option)) (then (return (i32.const 1))))
+    (call $listBoxTake (local.get $select))
+    (local.set $multiple (call $listBoxMultiple (local.get $select)))
+    (local.set $shift (i32.and (local.get $multiple) (i32.ne (i32.and (local.get $flags) (i32.const 2)) (i32.const 0))))
+    (local.set $command (i32.and (local.get $multiple) (call $inputCommandModifier (local.get $state) (local.get $flags))))
+    (call $listBoxDragEnd)
+    (global.set $listBoxDragHost (call $handleForIndex (local.get $select)))
+    (global.set $listBoxDragStart (call $listBoxSnapshot (local.get $select)))
+    (if (local.get $command) (then (global.set $listBoxDragBase (call $listBoxSnapshot (local.get $select)))))
+    (global.set $listBoxDragValue (i32.const 1))
+    (if (i32.and (local.get $command) (i32.eqz (local.get $shift)))
+      (then (global.set $listBoxDragValue (i32.eqz (call $inputControlSelected (local.get $option))))))
+    (if (i32.eqz (local.get $shift)) (then (global.set $listBoxAnchor (local.get $option))))
+    (call $listBoxSelectTo (local.get $batch) (local.get $select) (local.get $option))
+    (i32.const 1))
+
+  ;; Selects from the anchor to $option by the press's rule and makes
+  ;; $option active. Without multiple the selection follows $option alone.
+  (func $listBoxSelectTo (param $batch i32) (param $select i32) (param $option i32)
+    (if (i32.eqz (call $listBoxMultiple (local.get $select))) (then (global.set $listBoxAnchor (local.get $option))))
+    (call $listBoxApply (local.get $batch) (local.get $select) (global.get $listBoxDragBase)
+      (call $listBoxOrdinal (local.get $select) (global.get $listBoxAnchor))
+      (call $listBoxOrdinal (local.get $select) (local.get $option))
+      (global.get $listBoxDragValue))
+    (call $listBoxActivate (local.get $batch) (local.get $select) (local.get $option)))
+
+  ;; A move of the pointer to client y $y during a press in a list box: the
+  ;; selection extends to the option row at $y. Above or below the list
+  ;; box it reaches one row past the first or last row that shows, which
+  ;; scrolls in. Returns 1 during a press.
+  (func $listBoxMove (param $batch i32) (param $y f64) (result i32)
+    (local $select i32) (local $option i32) (local $row i32) (local $snapshot i64) (local $top f64) (local $bottom f64)
+    (local $rowTop f64) (local $rowBottom f64) (local $rowMiddle f64) (local $previous i32)
+    (local $firstShown i32) (local $beforeFirst i32) (local $lastShown i32) (local $afterLast i32)
+    (if (i64.eqz (global.get $listBoxDragHost)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (global.get $listBoxDragHost))) (then (call $listBoxDragEnd) (return (i32.const 0))))
+    (local.set $select (i32.wrap_i64 (global.get $listBoxDragHost)))
+    (local.set $snapshot (i64.load offset=48 (local.get $batch)))
+    (local.set $top (f64.add (call $geometry_value (local.get $snapshot) (global.get $listBoxDragHost) (global.get $GEOMETRY_BOX_Y))
+      (call $geometry_value (local.get $snapshot) (global.get $listBoxDragHost) (global.get $GEOMETRY_CLIENT_TOP))))
+    (local.set $bottom (f64.add (local.get $top)
+      (call $geometry_value (local.get $snapshot) (global.get $listBoxDragHost) (global.get $GEOMETRY_CLIENT_HEIGHT))))
+    ;; The row under $y, the first and last rows that show (their middle
+    ;; inside the box: a row that only reaches into the 4px inset does not
+    ;; show), and the rows just before the first and just after the last.
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (local.set $rowTop (call $geometry_value (local.get $snapshot) (call $handleForIndex (local.get $option)) (global.get $GEOMETRY_BOX_Y)))
+      (local.set $rowBottom (f64.add (local.get $rowTop)
+        (call $geometry_value (local.get $snapshot) (call $handleForIndex (local.get $option)) (global.get $GEOMETRY_OFFSET_HEIGHT))))
+      (if (i32.and (f64.le (local.get $rowTop) (local.get $y)) (f64.gt (local.get $rowBottom) (local.get $y)))
+        (then (local.set $row (local.get $option))))
+      (local.set $rowMiddle (f64.mul (f64.add (local.get $rowTop) (local.get $rowBottom)) (f64.const 0.5)))
+      (if (i32.and (i32.eqz (local.get $firstShown)) (f64.gt (local.get $rowMiddle) (local.get $top)))
+        (then (local.set $firstShown (local.get $option)) (local.set $beforeFirst (local.get $previous))))
+      (if (f64.lt (local.get $rowMiddle) (local.get $bottom)) (then (local.set $lastShown (local.get $option))))
+      (if (f64.ge (local.get $rowMiddle) (local.get $bottom)) (then (local.set $afterLast (local.get $option)) (br $done)))
+      (local.set $previous (local.get $option))
+      (br $options)))
+    (if (f64.lt (local.get $y) (local.get $top))
+      (then (local.set $row (select (local.get $beforeFirst) (local.get $firstShown) (local.get $beforeFirst)))))
+    (if (f64.ge (local.get $y) (local.get $bottom))
+      (then (local.set $row (select (local.get $afterLast) (local.get $lastShown) (local.get $afterLast)))))
+    (if (i32.eqz (local.get $row)) (then (return (i32.const 1))))
+    (if (call $inputControlDisabled (local.get $row)) (then (return (i32.const 1))))
+    (if (i32.ne (local.get $row) (global.get $listBoxActive))
+      (then (call $listBoxSelectTo (local.get $batch) (local.get $select) (local.get $row))))
+    (i32.const 1))
+
+  ;; A pointer went up or was cancelled: the press ends, and input then
+  ;; change fire at the list box when its selection differs from the one
+  ;; at the press.
+  (func $listBoxRelease (param $batch i32)
+    (local $now i32) (local $count i32) (local $index i32) (local $changed i32)
+    (if (i64.eqz (global.get $listBoxDragHost)) (then (return)))
+    (if (call $datalistLive (global.get $listBoxDragHost))
+      (then
+        (local.set $count (call $listBoxCount (i32.wrap_i64 (global.get $listBoxDragHost))))
+        (local.set $now (call $listBoxSnapshot (i32.wrap_i64 (global.get $listBoxDragHost))))
+        (block $done (loop $bytes
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (if (i32.ne (i32.load8_u (i32.add (local.get $now) (local.get $index))) (i32.load8_u (i32.add (global.get $listBoxDragStart) (local.get $index))))
+            (then (local.set $changed (i32.const 1)) (br $done)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes)))
+        (call $free (local.get $now))
+        (if (local.get $changed)
+          (then
+            ;; The user chose the options: a fill keeps them (autofill.watpart).
+            (call $validityValueChangedBy (i32.wrap_i64 (global.get $listBoxDragHost)) (i32.const 1))
+            (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (global.get $listBoxDragHost))
+            (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (global.get $listBoxDragHost))))))
+    (call $listBoxDragEnd))
+  (func $listBoxDragEnd
+    (call $free (global.get $listBoxDragStart))
+    (call $free (global.get $listBoxDragBase))
+    (global.set $listBoxDragStart (i32.const 0))
+    (global.set $listBoxDragBase (i32.const 0))
+    (global.set $listBoxDragHost (i64.const 0))
+    (global.set $listBoxDragValue (i32.const 1)))
+
+  ;; Whether option $index draws the active option's ring: it is the
+  ;; active option of the list box the user works in, and that list box
+  ;; has focus (engine-record.watpart).
+  (func $listBoxRing (param $index i32) (result i32)
+    (local $select i32)
+    (if (i32.eqz (global.get $listBoxActive)) (then (return (i32.const 0))))
+    (if (i32.ne (local.get $index) (global.get $listBoxActive)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $listBoxStateLive)) (then (return (i32.const 0))))
+    (local.set $select (call $listBoxOf (local.get $index)))
+    (if (i32.ne (local.get $select) (i32.wrap_i64 (global.get $listBoxSelect))) (then (return (i32.const 0))))
+    (i32.eq (i32.wrap_i64 (call $selectorFocusedIndex (call $selectionNode (local.get $select)))) (local.get $select)))
+
+  ;; The focused element of a document went from $previous to $next: when
+  ;; either is the list box the user works in, its active option restyles
+  ;; to show or hide its ring.
+  (func $listBoxFocusChanged (param $previous i64) (param $next i64)
+    (if (i32.eqz (call $listBoxStateLive)) (then (return)))
+    (if (i32.eqz (global.get $listBoxActive)) (then (return)))
+    (if (i32.or (i32.eq (i32.wrap_i64 (local.get $previous)) (i32.wrap_i64 (global.get $listBoxSelect)))
+          (i32.eq (i32.wrap_i64 (local.get $next)) (i32.wrap_i64 (global.get $listBoxSelect))))
+      (then (call $listBoxRestyle (global.get $listBoxActive)))))
+
+  ;; The enabled option $steps rows from $option in $select's list, going
+  ;; past disabled ones: forward, the first enabled option at or after the
+  ;; target row, else the last enabled one; back, the last enabled option
+  ;; at or before it, else the first enabled one. 0 when none is enabled.
+  (func $listBoxStep (param $select i32) (param $option i32) (param $steps i32) (result i32)
+    (local $current i32) (local $ordinal i32) (local $target i32) (local $result i32) (local $edge i32)
+    (local.set $target (i32.add (call $listBoxOrdinal (local.get $select) (local.get $option)) (local.get $steps)))
+    (local.set $current (local.get $select))
+    (block $done (loop $options
+      (local.set $current (call $inputControlNextOption (local.get $current) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $current)))
+      ;; A hidden option shows no row to step to, as in Chrome.
+      (if (i32.eqz (i32.or (call $inputControlDisabled (local.get $current))
+            (call $validityHasAttribute (local.get $current) (i32.const 0x036ffc38) (i32.const 6))))
+        (then
+          (if (i32.ge_s (local.get $steps) (i32.const 0))
+            (then
+              (if (i32.ge_s (local.get $ordinal) (local.get $target)) (then (return (local.get $current))))
+              (local.set $edge (local.get $current)))
+            (else
+              (if (i32.eqz (local.get $edge)) (then (local.set $edge (local.get $current))))
+              (if (i32.le_s (local.get $ordinal) (local.get $target)) (then (local.set $result (local.get $current))))))))
+      (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1))) (br $options)))
+    (select (local.get $result) (local.get $edge) (local.get $result)))
+
+  ;; A key on list box $select with focus (L7): ArrowUp, ArrowDown, Home,
+  ;; End, PageUp and PageDown (input-keyboard.watpart key codes 3 to 8)
+  ;; move the active option over enabled options and select it alone;
+  ;; with multiple, shift extends from the anchor, the command modifier
+  ;; moves without selecting, and Space (9) toggles the active option.
+  ;; Each change fires input then change. Returns 1 when it took the key.
+  (func $listBoxKey (param $batch i32) (param $state i32) (param $select i32) (param $key i32) (param $flags i32) (result i32)
+    (local $multiple i32) (local $shift i32) (local $command i32) (local $option i32) (local $before i32) (local $page i32)
+    (if (i32.eqz (call $sceneListBoxSize (call $selectionNode (local.get $select)))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_u (local.get $key) (i32.const 3)) (i32.gt_u (local.get $key) (i32.const 9))) (then (return (i32.const 0))))
+    (call $listBoxTake (local.get $select))
+    (if (i32.and (i32.eq (local.get $key) (i32.const 9)) (i32.eqz (global.get $listBoxActive))) (then (return (i32.const 1))))
+    (local.set $multiple (call $listBoxMultiple (local.get $select)))
+    (local.set $shift (i32.and (local.get $multiple) (i32.ne (i32.and (local.get $flags) (i32.const 2)) (i32.const 0))))
+    (local.set $command (i32.and (local.get $multiple) (call $inputCommandModifier (local.get $state) (local.get $flags))))
+    (local.set $before (call $listBoxSnapshot (local.get $select)))
+    (local.set $page (i32.sub (call $sceneListBoxSize (call $selectionNode (local.get $select))) (i32.const 1)))
+    (if (i32.lt_s (local.get $page) (i32.const 1)) (then (local.set $page (i32.const 1))))
+    (if (i32.eq (local.get $key) (i32.const 9))
+      (then
+        ;; Space: toggles the active option with multiple, else selects it.
+        (local.set $option (global.get $listBoxActive))
+        (global.set $listBoxAnchor (local.get $option))
+        (if (local.get $multiple)
+          (then (call $listBoxApplyOne (local.get $batch) (local.get $option) (i32.eqz (call $inputControlSelected (local.get $option)))))
+          (else (call $listBoxApply (local.get $batch) (local.get $select) (i32.const 0)
+            (call $listBoxOrdinal (local.get $select) (local.get $option)) (call $listBoxOrdinal (local.get $select) (local.get $option)) (i32.const 1)))))
+      (else
+        (local.set $option (call $listBoxStep (local.get $select) (global.get $listBoxActive)
+          (if (result i32) (i32.eq (local.get $key) (i32.const 3)) (then (i32.const -1))
+            (else (if (result i32) (i32.eq (local.get $key) (i32.const 4)) (then (i32.const 1))
+              (else (if (result i32) (i32.eq (local.get $key) (i32.const 5)) (then (i32.sub (i32.const 0) (local.get $page)))
+                (else (if (result i32) (i32.eq (local.get $key) (i32.const 6)) (then (local.get $page))
+                  (else (select (i32.const -100000) (i32.const 100000) (i32.eq (local.get $key) (i32.const 7)))))))))))))
+        (if (i32.eqz (local.get $option)) (then (call $free (local.get $before)) (return (i32.const 1))))
+        (if (i32.eqz (i32.or (local.get $shift) (local.get $command))) (then (global.set $listBoxAnchor (local.get $option))))
+        (if (i32.eqz (local.get $command))
+          (then (call $listBoxApply (local.get $batch) (local.get $select) (i32.const 0)
+            (call $listBoxOrdinal (local.get $select) (global.get $listBoxAnchor))
+            (call $listBoxOrdinal (local.get $select) (local.get $option)) (i32.const 1))))))
+    (call $listBoxActivate (local.get $batch) (local.get $select) (local.get $option))
+    (call $listBoxNotifyChange (local.get $batch) (local.get $select) (local.get $before))
+    (i32.const 1))
+
+  ;; Selects option $option of list box $select alone and makes it the
+  ;; anchor and the active option (L5).
+  (func $listBoxSelectOnly (param $batch i32) (param $select i32) (param $option i32)
+    (local $before i32) (local $ordinal i32)
+    (call $listBoxTake (local.get $select))
+    (local.set $before (call $listBoxSnapshot (local.get $select)))
+    (local.set $ordinal (call $listBoxOrdinal (local.get $select) (local.get $option)))
+    (global.set $listBoxAnchor (local.get $option))
+    (call $listBoxApply (local.get $batch) (local.get $select) (i32.const 0) (local.get $ordinal) (local.get $ordinal) (i32.const 1))
+    (call $listBoxActivate (local.get $batch) (local.get $select) (local.get $option))
+    (call $listBoxNotifyChange (local.get $batch) (local.get $select) (local.get $before)))
+
+  ;; Fires input then change at list box $select when its selection
+  ;; differs from $before ($listBoxSnapshot), which it frees.
+  (func $listBoxNotifyChange (param $batch i32) (param $select i32) (param $before i32)
+    (local $after i32) (local $count i32) (local $index i32) (local $changed i32)
+    (local.set $after (call $listBoxSnapshot (local.get $select)))
+    (local.set $count (call $listBoxCount (local.get $select)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.ne (i32.load8_u (i32.add (local.get $after) (local.get $index))) (i32.load8_u (i32.add (local.get $before) (local.get $index))))
+        (then (local.set $changed (i32.const 1)) (br $done)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes)))
+    (call $free (local.get $before))
+    (call $free (local.get $after))
+    (if (local.get $changed)
+      (then
+        (call $validityValueChangedBy (local.get $select) (i32.const 1))
+        (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (call $handleForIndex (local.get $select)))
+        (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (call $handleForIndex (local.get $select))))))
+
+  ;; Sets option $option's selectedness to $value, as $listBoxApply does
+  ;; for each option it changes.
+  (func $listBoxApplyOne (param $batch i32) (param $option i32) (param $value i32)
+    (if (call $inputControlSetSelected (local.get $option) (local.get $value))
+      (then
+        (drop (call $elementStateInvalidate (call $handleForIndex (local.get $option)) (i32.const 0)))
+        (call $selectedContentMark (call $inputControlOwnerSelect (local.get $option)))
+        (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_CHECKED_STATE) (i32.const 0) (i32.const 0) (i32.const 1)
+          (call $handleForIndex (local.get $option)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)))))

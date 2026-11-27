@@ -25,7 +25,6 @@ import {
   replayDocumentLog,
   withDocumentScope,
 } from "./document-operations.js";
-import { recommendViewportFromInspection } from "./viewport-recommendation.js";
 import {
   captureDocumentMetrics,
   captureDocumentPaint,
@@ -414,38 +413,10 @@ export class DocumentSession {
     return Object.freeze(identify(outline));
   }
 
-  async recommendViewport({
-    instance = "instance-1",
-    root = null,
-    initialViewport = { width: 640, height: 640 },
-    deviceScale = 1,
-    ...options
-  } = {}) {
-    const state = requiredState(this);
-    const current = state.instances.get(instance);
-    if (!current) {
-      throw new RangeError(`Unknown document instance: ${instance}`);
-    }
-    const renderRoot = root ?? current.document.documentElement;
-    return await recommendViewportFromInspection(
-      async (viewport) => ({
-        layout: (await this.layout({
-          instance,
-          root: renderRoot,
-          environment: { ...viewport, deviceScale },
-        })).layout,
-      }),
-      { initialViewport, ...options },
-    );
-  }
-
   async resolveViewport({
     constraint = "auto",
     target = null,
-    instance = "instance-1",
-    root = null,
     deviceScale = 1,
-    ...options
   } = {}) {
     requiredState(this);
     if (constraint !== "auto" && constraint !== null) {
@@ -472,30 +443,13 @@ export class DocumentSession {
         });
       }
     }
-    const recommendation = await this.recommendViewport({
-      instance,
-      root,
-      deviceScale,
-      ...options,
-    });
-    if (recommendation.viewport) {
-      return Object.freeze({
-        viewport: Object.freeze({
-          ...recommendation.viewport,
-          deviceScale,
-        }),
-        source: "analytical-trial",
-        recommendation,
-      });
-    }
     const error = new Error(
-      "The document session cannot resolve a viewport without a caller constraint.",
+      "The document session cannot resolve a viewport without a caller constraint or an attached target.",
     );
     error.name = "DocumentSessionSizingError";
     error.details = Object.freeze({
       unresolvedField: "viewport",
       acceptedCallerConstraints: Object.freeze(["constraint"]),
-      recommendation,
     });
     throw error;
   }
@@ -543,7 +497,7 @@ export class DocumentSession {
     constraint = "auto",
     instance = "instance-1",
     deviceScale = 1,
-    ...options
+    target = null,
   } = {}) {
     const effectiveInstance = this.#addressInstance(address, instance);
     const nodes = this.#resolveNodes(address, effectiveInstance);
@@ -553,13 +507,7 @@ export class DocumentSession {
       );
     }
     const [root] = nodes;
-    const resolution = await this.resolveViewport({
-      constraint,
-      instance: effectiveInstance,
-      root,
-      deviceScale,
-      ...options,
-    });
+    const resolution = await this.resolveViewport({ constraint, target, deviceScale });
     const world = await this.layout({
       instance: effectiveInstance,
       root,
@@ -619,7 +567,7 @@ export class DocumentSession {
     constraint = "auto",
     instance = "instance-1",
     deviceScale = 1,
-    ...options
+    target = null,
   } = {}) {
     const state = requiredState(this);
     const effectiveInstance = this.#addressInstance(address, instance);
@@ -630,12 +578,7 @@ export class DocumentSession {
       );
     }
     const current = state.instances.get(effectiveInstance);
-    const resolution = await this.resolveViewport({
-      constraint,
-      instance: effectiveInstance,
-      deviceScale,
-      ...options,
-    });
+    const resolution = await this.resolveViewport({ constraint, target, deviceScale });
     const world = await this.layout({
       instance: effectiveInstance,
       environment: resolution.viewport,

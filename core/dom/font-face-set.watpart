@@ -1,0 +1,167 @@
+  ;; The faces that a script adds to a document's FontFaceSet (CSS Font
+  ;; Loading 3): each FontFace is one @font-face rule in its own sheet. A
+  ;; document cascades its face sheets after its adopted sheets
+  ;; ($scopeWriteActive), so a face answers its family as an @font-face
+  ;; rule does, and font-face-rules.watpart loads it. The host keeps the
+  ;; FontFace objects and the sheets.
+
+  ;; The pieces of a face's rule text, each a length byte and its text:
+  ;; 0 the rule start, 1 to 7 the descriptor names after the family, 8 the
+  ;; rule end, 9 and 10 the url() around a URL source.
+  (data (i32.const 0x036ffd00)
+    "\17@font-face{font-family:\05;src:\0c;font-style:\0d;font-weight:\0e;font-stretch:"
+    "\0f;unicode-range:\17;font-feature-settings:\0e;font-display:\01}\04url(\01)")
+  (func $fontFaceSetPiece (param $index i32)
+    (local $piece i32)
+    (local.set $piece (i32.const 0x036ffd00))
+    (block $found (loop $pieces
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $piece (i32.add (local.get $piece) (i32.add (i32.load8_u (local.get $piece)) (i32.const 1))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $pieces)))
+    (call $serializeEmit (i32.add (local.get $piece) (i32.const 1)) (i32.load8_u (local.get $piece))))
+
+  ;; Emits the rule text of a face. $values addresses 8 pairs of (pointer,
+  ;; length): the family, the source, then the style, weight, stretch,
+  ;; unicode-range, feature-settings and display descriptors as CSS text.
+  ;; With $sourceIsURL the source is a URL, which the rule quotes in url().
+  (func $fontFaceSetRuleEmit (param $values i32) (param $sourceIsURL i32)
+    (local $index i32) (local $quoted i32)
+    (call $fontFaceSetPiece (i32.const 0))
+    (local.set $quoted (call $cssQuotedString (i32.load (local.get $values)) (i32.load offset=4 (local.get $values))))
+    (call $serializeEmit (local.get $quoted) (global.get $cssQuotedLength))
+    (call $fontFaceSetPiece (i32.const 1))
+    (if (local.get $sourceIsURL)
+      (then
+        (call $fontFaceSetPiece (i32.const 9))
+        (local.set $quoted (call $cssQuotedString (i32.load offset=8 (local.get $values)) (i32.load offset=12 (local.get $values))))
+        (call $serializeEmit (local.get $quoted) (global.get $cssQuotedLength))
+        (call $fontFaceSetPiece (i32.const 10)))
+      (else (call $serializeEmit (i32.load offset=8 (local.get $values)) (i32.load offset=12 (local.get $values)))))
+    (local.set $index (i32.const 2))
+    (block $done (loop $descriptors
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 8)))
+      (call $fontFaceSetPiece (local.get $index))
+      (call $serializeEmit
+        (i32.load (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3))))
+        (i32.load offset=4 (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $descriptors)))
+    (call $fontFaceSetPiece (i32.const 8)))
+
+  ;; Whether $text parses as one @font-face rule with exactly the eight
+  ;; declarations of $fontFaceSetRuleEmit: a value that ends its
+  ;; declaration or its rule early makes more declarations or rules.
+  (func $fontFaceSetRuleValid (param $text i32) (param $length i32) (result i32)
+    (local $copy i32) (local $head i32) (local $count i32) (local $declaration i32) (local $declarations i32) (local $valid i32)
+    (local.set $copy (call $copyString (local.get $text) (local.get $length) (i32.const 0)))
+    (global.set $cssMalformed (i32.const 0))
+    (call $cssParseRuleList (local.get $copy) (i32.const 0) (local.get $length) (i32.const 0) (i32.const 1))
+    (local.set $count)
+    (local.set $head)
+    (if (i32.and (i32.eq (local.get $count) (i32.const 1)) (i32.eqz (global.get $cssMalformed)))
+      (then
+        (if (i32.eq (i32.load offset=4 (local.get $head)) (i32.const 5))
+          (then
+            (local.set $declaration (i32.load offset=24 (local.get $head)))
+            (block $counted (loop $each
+              (br_if $counted (i32.eqz (local.get $declaration)))
+              (local.set $declarations (i32.add (local.get $declarations) (i32.const 1)))
+              (local.set $declaration (i32.load (local.get $declaration)))
+              (br $each)))
+            (local.set $valid (i32.eq (local.get $declarations) (i32.const 8)))))))
+    (call $cssReleaseRules (local.get $head) (local.get $copy) (local.get $length))
+    (call $free (local.get $copy))
+    (local.get $valid))
+
+  (data (i32.const 0x036ffdb0) "A FontFace descriptor or source does not parse")
+
+  ;; The @font-face rule text of a FontFace, as standard output; 1, or 0
+  ;; with a SyntaxError when a descriptor or the source would not make one
+  ;; rule of the eight descriptors. The arguments are the family, the
+  ;; source (CSS src text, or a URL with $sourceIsURL), and the style,
+  ;; weight, stretch, unicode-range, feature-settings and display
+  ;; descriptors as CSS text.
+  (func (export "font_face_rule_text")
+    (param $familyPointer i32) (param $familyLength i32)
+    (param $sourcePointer i32) (param $sourceLength i32) (param $sourceIsURL i32)
+    (param $stylePointer i32) (param $styleLength i32)
+    (param $weightPointer i32) (param $weightLength i32)
+    (param $stretchPointer i32) (param $stretchLength i32)
+    (param $rangePointer i32) (param $rangeLength i32)
+    (param $featuresPointer i32) (param $featuresLength i32)
+    (param $displayPointer i32) (param $displayLength i32)
+    (result i32)
+    (local $values i32) (local $length i32) (local $text i32)
+    (call $beginOperation)
+    (local.set $values (call $allocateTransient (i32.const 64)))
+    (i32.store offset=0 (local.get $values) (local.get $familyPointer))
+    (i32.store offset=4 (local.get $values) (local.get $familyLength))
+    (i32.store offset=8 (local.get $values) (local.get $sourcePointer))
+    (i32.store offset=12 (local.get $values) (local.get $sourceLength))
+    (i32.store offset=16 (local.get $values) (local.get $stylePointer))
+    (i32.store offset=20 (local.get $values) (local.get $styleLength))
+    (i32.store offset=24 (local.get $values) (local.get $weightPointer))
+    (i32.store offset=28 (local.get $values) (local.get $weightLength))
+    (i32.store offset=32 (local.get $values) (local.get $stretchPointer))
+    (i32.store offset=36 (local.get $values) (local.get $stretchLength))
+    (i32.store offset=40 (local.get $values) (local.get $rangePointer))
+    (i32.store offset=44 (local.get $values) (local.get $rangeLength))
+    (i32.store offset=48 (local.get $values) (local.get $featuresPointer))
+    (i32.store offset=52 (local.get $values) (local.get $featuresLength))
+    (i32.store offset=56 (local.get $values) (local.get $displayPointer))
+    (i32.store offset=60 (local.get $values) (local.get $displayLength))
+    (if (i32.eqz (call $validByteRange (local.get $familyPointer) (local.get $familyLength)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $sourcePointer) (local.get $sourceLength)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (call $fontFaceSetRuleEmit (local.get $values) (local.get $sourceIsURL))
+    (local.set $length (global.get $serializeCursor))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (global.set $serializeBuffer (local.get $text))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (call $fontFaceSetRuleEmit (local.get $values) (local.get $sourceIsURL))
+    (global.set $serializeWriting (i32.const 0))
+    (if (i32.eqz (call $fontFaceSetRuleValid (local.get $text) (local.get $length)))
+      (then
+        (call $setError (global.get $ERROR_KIND_SYNTAX) (i32.const 0x036ffdb0) (i32.const 46) (local.get $length) (i32.const 0))
+        (return (i32.const 0))))
+    (call $setStringOutput (local.get $text) (local.get $length))
+    (i32.const 1))
+
+  ;; Replaces the face sheets of document $handle: $count sheet pointers at
+  ;; $pointer, one sheet for each face of its FontFaceSet, in insertion
+  ;; order.
+  (func (export "document_font_face_sheets_set")
+    (param $handle i64) (param $pointer i32) (param $count i32) (result i32)
+    (local $node i32) (local $record i32) (local $copy i32) (local $index i32)
+    (call $beginOperation)
+    (local.set $node (call $scopeRequireRoot (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 9))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x03600100) (i32.const 24) (i32.load (local.get $node)) (i32.const 9))
+        (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (i32.mul (local.get $count) (i32.const 4))))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $count))
+        (return (i32.const 0))))
+    (block $checked (loop $sheets
+      (br_if $checked (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.eqz (call $cssRequireSheet (i32.load (i32.add (local.get $pointer) (i32.shl (local.get $index) (i32.const 2))))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sheets)))
+    (local.set $record (call $scopeRootRecord (call $nodeIndexFromPointer (local.get $node))))
+    (if (local.get $count)
+      (then
+        (local.set $copy (call $allocate (i32.shl (local.get $count) (i32.const 2))))
+        (memory.copy (local.get $copy) (local.get $pointer) (i32.shl (local.get $count) (i32.const 2)))))
+    (if (i32.load offset=48 (local.get $record)) (then (call $free (i32.load offset=48 (local.get $record)))))
+    (i32.store offset=48 (local.get $record) (local.get $copy))
+    (i32.store offset=52 (local.get $record) (local.get $count))
+    (call $frameStyleScopeChanged (local.get $handle))
+    (i32.const 1))

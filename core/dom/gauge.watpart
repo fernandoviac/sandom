@@ -1,0 +1,216 @@
+  ;; progress and meter (design/interaction.md, "Progress and meter", Q1 to
+  ;; Q7): their values as HTML computes them, and a user-agent root that
+  ;; draws them. The root holds a track and a fill; $gaugeSync writes the
+  ;; fill's fraction as --p in its style and the state as the track's class
+  ;; (indeterminate, or the meter's region), and the root's sheet draws them.
+
+  ;; Strings: low@00, high@04, optimum@09, track@11, fill@17, progressbar@1c,
+  ;; and the track's class for each state.
+  (data (i32.const 0x036dd900) "low\00high\00optimum\00track\00fill\00progressbar\00")
+  (data (i32.const 0x036dd940) "track indeterminate")
+  (data (i32.const 0x036dd960) "track optimum")
+  (data (i32.const 0x036dd970) "track suboptimum")
+  (data (i32.const 0x036dd988) "track even-less-good")
+
+  ;; The root's sheet, candidate A of examples/progress-meter-review.js
+  ;; (shadcn/ui's New York Progress): a 0.5em track at 20% of the text
+  ;; colour, fully rounded and centred in the 1em box; the fill covers --p
+  ;; of it from the inline start in the text colour. An indeterminate
+  ;; progress moves a 40% segment along the track by translate, from just
+  ;; before the track to just past it, and stands it still at 30% when the
+  ;; user asks for reduced motion. A meter's fill takes its region's
+  ;; colour (Q4). With base appearance the track is CSS Forms 1 Appendix
+  ;; A's ::slider-track, 1em tall in a 1px line of the text colour, and
+  ;; the fill its ::slider-fill in the text colour, no width while the
+  ;; progress is indeterminate.
+  (data (i32.const 0x036f6c00)
+    ".track { display: block; position: relative; box-sizing: border-box; inline-size: 100%; block-size: -internal-auto-base(0.5em, 1em);"
+    " margin-block: -internal-auto-base(0.25em, 0); overflow: -internal-auto-base(hidden, visible); border-radius: -internal-auto-base(9999px, 0);"
+    " border: -internal-auto-base(none, 1px solid currentcolor);"
+    " background: -internal-auto-base(color-mix(in srgb, currentcolor 20%, transparent), light-dark(transparent, rgb(255 255 255 / 4%))); }\n"
+    ".fill { position: absolute; box-sizing: border-box; inset-block: 0; inset-inline-start: 0; inline-size: calc(var(--p, 0) * 100%);"
+    " border-radius: inherit; background: currentcolor; }\n"
+    ".track.indeterminate .fill { inline-size: -internal-auto-base(40%, 0); animation: sandom-gauge-indeterminate 1.5s ease-in-out infinite;"
+    " animation-name: -internal-auto-base(sandom-gauge-indeterminate, none); }\n"
+    "@keyframes sandom-gauge-indeterminate { from { translate: -100%; } to { translate: 250%; } }\n"
+    "@keyframes sandom-gauge-indeterminate-rtl { from { translate: 100%; } to { translate: -250%; } }\n"
+    ".track.indeterminate:dir(rtl) .fill { animation-name: -internal-auto-base(sandom-gauge-indeterminate-rtl, none); }\n"
+    "@media (prefers-reduced-motion: reduce) { .track.indeterminate .fill { animation: none; translate: -internal-auto-base(75%, none); }"
+    " .track.indeterminate:dir(rtl) .fill { translate: -internal-auto-base(-75%, none); } }\n"
+    ".track.optimum .fill { background: -internal-auto-base(light-dark(#16a34a, #4ade80), currentcolor); }\n"
+    ".track.suboptimum .fill { background: -internal-auto-base(light-dark(#ca8a04, #facc15), currentcolor); }\n"
+    ".track.even-less-good .fill { background: -internal-auto-base(light-dark(#dc2626, #f87171), currentcolor); }\n")
+  (global $GAUGE_SHEET_LENGTH i32 (i32.const 1698))
+  (global $gaugeSheet (mut i32) (i32.const 0))
+
+  ;; The values of the last $gaugeCompute.
+  (global $gaugeMinimum (mut f64) (f64.const 0))
+  (global $gaugeMaximum (mut f64) (f64.const 1))
+  (global $gaugeValue (mut f64) (f64.const 0))
+  (global $gaugeLow (mut f64) (f64.const 0))
+  (global $gaugeHigh (mut f64) (f64.const 1))
+  (global $gaugeOptimum (mut f64) (f64.const 0.5))
+  (global $gaugeDeterminate (mut i32) (i32.const 0))
+
+  (global $GAUGE_PROGRESS i32 (i32.const 1))
+  (global $GAUGE_METER i32 (i32.const 2))
+
+  ;; Whether element $index is an HTML progress (1) or meter (2), else 0.
+  (func $gaugeKind (param $index i32) (result i32)
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e4a30) (i32.const 8)) (then (return (global.get $GAUGE_PROGRESS))))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e4a10) (i32.const 5)) (then (return (global.get $GAUGE_METER))))
+    (i32.const 0))
+
+  (func $gaugeClamp (param $value f64) (param $low f64) (param $high f64) (result f64)
+    (f64.max (local.get $low) (f64.min (local.get $high) (local.get $value))))
+
+  ;; Computes the values of progress or meter $index (Q2, Q3) into the
+  ;; gauge globals. Returns its kind, 0 for another element.
+  (func $gaugeCompute (param $index i32) (result i32)
+    (local $node i32) (local $kind i32)
+    (local.set $kind (call $gaugeKind (local.get $index)))
+    (if (i32.eqz (local.get $kind)) (then (return (i32.const 0))))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.eq (local.get $kind) (global.get $GAUGE_PROGRESS))
+      (then
+        (global.set $gaugeMinimum (f64.const 0))
+        (global.set $gaugeMaximum (call $elementNumericAttribute (local.get $node) (i32.const 0x036e5974) (i32.const 3) (f64.const 1)))
+        (if (f64.le (global.get $gaugeMaximum) (f64.const 0)) (then (global.set $gaugeMaximum (f64.const 1))))
+        ;; HTML: a value attribute makes the bar determinate; a value that
+        ;; does not parse is 0.
+        (global.set $gaugeDeterminate (i32.ne (call $findAttribute (local.get $node) (i32.const 0x036e5830) (i32.const 5)) (i32.const 0)))
+        (global.set $gaugeValue (call $gaugeClamp
+          (call $elementNumericAttribute (local.get $node) (i32.const 0x036e5830) (i32.const 5) (f64.const 0))
+          (f64.const 0) (global.get $gaugeMaximum)))
+        (return (local.get $kind))))
+    (global.set $gaugeDeterminate (i32.const 1))
+    (global.set $gaugeMinimum (call $elementNumericAttribute (local.get $node) (i32.const 0x036e5970) (i32.const 3) (f64.const 0)))
+    (global.set $gaugeMaximum (f64.max (global.get $gaugeMinimum)
+      (call $elementNumericAttribute (local.get $node) (i32.const 0x036e5974) (i32.const 3) (f64.const 1))))
+    (global.set $gaugeValue (call $gaugeClamp
+      (call $elementNumericAttribute (local.get $node) (i32.const 0x036e5830) (i32.const 5) (f64.const 0))
+      (global.get $gaugeMinimum) (global.get $gaugeMaximum)))
+    (global.set $gaugeLow (call $gaugeClamp
+      (call $elementNumericAttribute (local.get $node) (i32.const 0x036dd900) (i32.const 3) (global.get $gaugeMinimum))
+      (global.get $gaugeMinimum) (global.get $gaugeMaximum)))
+    (global.set $gaugeHigh (call $gaugeClamp
+      (call $elementNumericAttribute (local.get $node) (i32.const 0x036dd904) (i32.const 4) (global.get $gaugeMaximum))
+      (global.get $gaugeLow) (global.get $gaugeMaximum)))
+    (global.set $gaugeOptimum (call $gaugeClamp
+      (call $elementNumericAttribute (local.get $node) (i32.const 0x036dd909) (i32.const 7)
+        (f64.mul (f64.add (global.get $gaugeMinimum) (global.get $gaugeMaximum)) (f64.const 0.5)))
+      (global.get $gaugeMinimum) (global.get $gaugeMaximum)))
+    (local.get $kind))
+
+  ;; The region of the meter that $gaugeCompute computed (Q4): 0 optimal,
+  ;; 1 suboptimal, 2 even less good.
+  (func $gaugeRegion (result i32)
+    (if (f64.lt (global.get $gaugeOptimum) (global.get $gaugeLow))
+      (then (return
+        (if (result i32) (f64.lt (global.get $gaugeValue) (global.get $gaugeLow)) (then (i32.const 0))
+          (else (select (i32.const 1) (i32.const 2) (f64.le (global.get $gaugeValue) (global.get $gaugeHigh))))))))
+    (if (f64.gt (global.get $gaugeOptimum) (global.get $gaugeHigh))
+      (then (return
+        (if (result i32) (f64.gt (global.get $gaugeValue) (global.get $gaugeHigh)) (then (i32.const 0))
+          (else (select (i32.const 1) (i32.const 2) (f64.ge (global.get $gaugeValue) (global.get $gaugeLow))))))))
+    (select (i32.const 0) (i32.const 1)
+      (i32.and (f64.ge (global.get $gaugeValue) (global.get $gaugeLow)) (f64.le (global.get $gaugeValue) (global.get $gaugeHigh)))))
+
+  ;; Field $field of progress or meter $handle (Q6): 0 value, 1 minimum,
+  ;; 2 maximum, 3 low boundary, 4 high boundary, 5 optimum point,
+  ;; 6 position (value / maximum, -1 for an indeterminate progress).
+  (func (export "gauge_value") (param $handle i64) (param $field i32) (result f64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (f64.const 0))))
+    (if (i32.or (i32.gt_u (local.get $field) (i32.const 6))
+          (i32.eqz (call $gaugeCompute (i32.wrap_i64 (local.get $handle)))))
+      (then (call $continuationError) (return (f64.const 0))))
+    (if (i32.eq (local.get $field) (i32.const 6))
+      (then (return (select (f64.div (global.get $gaugeValue) (global.get $gaugeMaximum)) (f64.const -1) (global.get $gaugeDeterminate)))))
+    (if (i32.eq (local.get $field) (i32.const 1)) (then (return (global.get $gaugeMinimum))))
+    (if (i32.eq (local.get $field) (i32.const 2)) (then (return (global.get $gaugeMaximum))))
+    (if (i32.eq (local.get $field) (i32.const 3)) (then (return (global.get $gaugeLow))))
+    (if (i32.eq (local.get $field) (i32.const 4)) (then (return (global.get $gaugeHigh))))
+    (if (i32.eq (local.get $field) (i32.const 5)) (then (return (global.get $gaugeOptimum))))
+    (global.get $gaugeValue))
+
+  ;; Gives progress or meter $hostIndex its user-agent root: a closed
+  ;; shadow root holding the track and its fill, with the root's sheet. A
+  ;; host that has a root already keeps it. The element's children do not
+  ;; render, as in Chrome: the root has no slot.
+  (func $gaugeAttachUserAgentRoot (param $hostIndex i32)
+    (local $host i32) (local $documentIndex i32) (local $rootIndex i32) (local $root i32) (local $track i32) (local $fill i32)
+    (local $record i32) (local $sheets i32)
+    (local.set $host (call $slotNode (local.get $hostIndex)))
+    (if (i32.load offset=36 (local.get $host)) (then (return)))
+    (local.set $documentIndex (i32.load offset=12 (local.get $host)))
+    (local.set $rootIndex (call $allocateNode (i32.const 11) (i32.const 0x03600540) (i32.const 18)
+      (local.get $documentIndex) (i32.const 0)))
+    (if (i32.eqz (local.get $rootIndex)) (then (return)))
+    (local.set $root (call $slotNode (local.get $rootIndex)))
+    ;; Closed (1), a shadow root (0x100).
+    (i32.store offset=4 (local.get $root) (i32.const 0x101))
+    (i32.store offset=40 (local.get $root) (local.get $hostIndex))
+    (i32.store offset=36 (local.get $host) (local.get $rootIndex))
+    (call $nodeStampTouch (local.get $hostIndex))
+    (call $geometryTreeChanged)
+    (local.set $track (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc00) (i32.const 3)))
+    (local.set $fill (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc00) (i32.const 3)))
+    (if (i32.or (i32.eqz (local.get $track)) (i32.eqz (local.get $fill))) (then (return)))
+    (call $detailsAppend (local.get $rootIndex) (local.get $track))
+    (call $detailsAppend (local.get $track) (local.get $fill))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $track)) (i32.const 0x036ffc62) (i32.const 5) (i32.const 0x036dd911) (i32.const 5))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $fill)) (i32.const 0x036ffc62) (i32.const 5) (i32.const 0x036dd917) (i32.const 4))
+    (if (i32.eqz (global.get $gaugeSheet))
+      (then
+        (global.set $gaugeSheet (call $stylesheetCreate))
+        (drop (call $stylesheetReplace (global.get $gaugeSheet) (i32.const 0x036f6c00) (global.get $GAUGE_SHEET_LENGTH) (i32.const 0)))))
+    (local.set $record (call $scopeRootRecord (local.get $rootIndex)))
+    (local.set $sheets (call $allocate (i32.const 4)))
+    (i32.store (local.get $sheets) (global.get $gaugeSheet))
+    (i32.store offset=16 (local.get $record) (local.get $sheets))
+    (i32.store offset=20 (local.get $record) (i32.const 1))
+    (call $gaugeSync (local.get $hostIndex)))
+
+  ;; Writes the state of progress or meter $index into its root (Q5): the
+  ;; fill's fraction of the range as --p, and the track's class.
+  (func $gaugeSync (param $index i32)
+    (local $kind i32) (local $rootIndex i32) (local $track i32) (local $fill i32) (local $fraction f64)
+    (local $class i32) (local $classLength i32) (local $region i32)
+    (local.set $kind (call $gaugeCompute (local.get $index)))
+    (if (i32.eqz (local.get $kind)) (then (return)))
+    (local.set $rootIndex (i32.load offset=36 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $rootIndex)) (then (return)))
+    (local.set $track (i32.load offset=20 (call $slotNode (local.get $rootIndex))))
+    (if (i32.eqz (local.get $track)) (then (return)))
+    (local.set $fill (i32.load offset=20 (call $slotNode (local.get $track))))
+    (if (i32.eqz (local.get $fill)) (then (return)))
+    (if (f64.gt (global.get $gaugeMaximum) (global.get $gaugeMinimum))
+      (then (local.set $fraction (f64.div (f64.sub (global.get $gaugeValue) (global.get $gaugeMinimum))
+        (f64.sub (global.get $gaugeMaximum) (global.get $gaugeMinimum))))))
+    (local.set $class (i32.const 0x036dd911))
+    (local.set $classLength (i32.const 5))
+    (if (i32.eq (local.get $kind) (global.get $GAUGE_PROGRESS))
+      (then (if (i32.eqz (global.get $gaugeDeterminate))
+        (then (local.set $class (i32.const 0x036dd940)) (local.set $classLength (i32.const 19)))))
+      (else
+        (local.set $region (call $gaugeRegion))
+        (if (i32.eqz (local.get $region)) (then (local.set $class (i32.const 0x036dd960)) (local.set $classLength (i32.const 13))))
+        (if (i32.eq (local.get $region) (i32.const 1)) (then (local.set $class (i32.const 0x036dd970)) (local.set $classLength (i32.const 16))))
+        (if (i32.eq (local.get $region) (i32.const 2)) (then (local.set $class (i32.const 0x036dd988)) (local.set $classLength (i32.const 20))))))
+    (call $gaugeSetAttributeOnce (local.get $track) (i32.const 0x036ffc62) (i32.const 5) (local.get $class) (local.get $classLength))
+    (call $specifiedStart (i32.const 32))
+    (call $specifiedAppend (i32.const 0x036f96e8) (i32.const 5))
+    (call $specifiedAppend (call $cssNumberText (local.get $fraction)) (global.get $cssNumberTextLength))
+    (call $rangeStyleSet (local.get $fill)))
+
+  ;; Sets attribute $name of element $index to $value unless it holds it.
+  (func $gaugeSetAttributeOnce (param $index i32) (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (call $slotNode (local.get $index)) (local.get $name) (local.get $nameLength)))
+    (if (i32.and (i32.ne (local.get $attribute) (i32.const 0))
+          (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+            (local.get $value) (local.get $valueLength)))
+      (then (return)))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $index)) (local.get $name) (local.get $nameLength)
+      (local.get $value) (local.get $valueLength)))

@@ -1,0 +1,1157 @@
+  ;; The drop-down list of a select element shown as a drop-down box
+  ;; (design/interaction.md, "Select", L2 to L4). Its user-agent shadow
+  ;; tree:
+  ;;
+  ;;   #shadow-root (closed, user agent)
+  ;;     <slot>                      the select button slot: a first child
+  ;;       <div>                       button; the fallback button text
+  ;;     <span>                      ::picker-icon: its content draws
+  ;;                                   through span::before
+  ;;     <div>                       the select popover, ::picker(select)
+  ;;       <slot>                      every other child
+  ;;     <div role=listbox hidden>   the list
+  ;;       <div class=group>         an optgroup's label
+  ;;       <div role=option>         one for each option, its label
+  ;;
+  ;; With appearance: auto the select paints its label and chevron and lays
+  ;; out no child ($sceneMenulistPainted), and its list is Sandom's. With
+  ;; base appearance (HTML §15.5.16) the select lays out the button slot
+  ;; (its button, or the fallback text, which shows the label) and the
+  ;; popover takes the options. The slots take the host's children by
+  ;; that rule, whatever their slot attribute. The tree is built from
+  ;; records directly, as the details element's is (details.watpart); the
+  ;; root carries $SELECT_USER_AGENT_ROOT in its flags.
+  ;;
+  ;; One list shows at a time, as the suggestion popup does
+  ;; (datalist-popup.watpart), with the same frame steps: input operations
+  ;; change the state below only; at the start of each frame
+  ;; ($selectListPrepare) the rows are rebuilt when what they show changed
+  ;; and the open list enters the top layer, hidden, to be measured; after
+  ;; the frame ($selectListPlace) it is placed and shows. Rows: a row's
+  ;; aria-checked marks the selected option, aria-disabled a disabled one,
+  ;; aria-selected the active row.
+  (global $SELECT_USER_AGENT_ROOT i32 (i32.const 0x400))
+
+  ;; The select whose list is open (0 when closed), the option of the
+  ;; active row (0 for none), the phase (DATALIST_PHASE_*), the placement
+  ;; (left, top, minimum width, the room of its side, in the coordinates of
+  ;; the initial containing block), the select's place at the last
+  ;; placement, the signature of the rows the list holds, the active
+  ;; option they show, whether the next placement scrolls the selected row
+  ;; into view, and the list element in the top layer.
+  (global $selectListHost (mut i64) (i64.const 0))
+  (global $selectListActive (mut i32) (i32.const 0))
+  (global $selectListPhase (mut i32) (i32.const 0))
+  (global $selectListLeft (mut f64) (f64.const 0))
+  (global $selectListTop (mut f64) (f64.const 0))
+  (global $selectListWidth (mut f64) (f64.const 0))
+  (global $selectListRoom (mut f64) (f64.const 0))
+  (global $selectListHostX (mut f64) (f64.const 0))
+  (global $selectListHostY (mut f64) (f64.const 0))
+  (global $selectListSignature (mut i32) (i32.const 0))
+  (global $selectListBuiltActive (mut i32) (i32.const 0))
+  (global $selectListScrollReset (mut i32) (i32.const 0))
+  (global $selectListStyleSignature (mut i32) (i32.const 0))
+  (global $selectListShown (mut i64) (i64.const 0))
+  (global $selectListSheet (mut i32) (i32.const 0))
+
+  (data (i32.const 0x036dd000) "aria-checked\00aria-disabled\00group\00F4\00")
+  ;; The placement pieces: as the suggestion popup's (0x036fff00), with at
+  ;; most 20 rows.
+  (data (i32.const 0x036dd040) "px; max-height: min(calc(20lh + 128px), \00")
+  ;; The list's sheet: shadcn/ui's New York SelectContent
+  ;; (examples/select-review.js, candidate A): a 15% line, a 6px radius, a
+  ;; medium shadow and a 4px inset; rows with a 4px radius and SelectItem's
+  ;; padding, the active row an 8% tint, lucide's Check at the end of the
+  ;; selected row, a disabled row at 45%, a group's label small, semibold
+  ;; and at 60%, and the options of a group indented. The list's
+  ;; ::backdrop, which covers the viewport, takes no press. With base
+  ;; appearance the select popover shows only while open, and the fallback
+  ;; button text only then shows the label; otherwise the popover passes
+  ;; its slot through and the fallback text takes no box.
+  (data (i32.const 0x036dd080)
+    "slot { display: contents; }\n"
+    "span::before { content: inherit; }\n"
+    "span + div:not([role]) { display: -internal-auto-base(contents, none); }\n"
+    "span + div:not([role])[open] { display: -internal-auto-base(contents, block); position: absolute; }\n"
+    "span + div:not([role])::backdrop { pointer-events: none; }\n"
+    "slot > div { display: -internal-auto-base(none, block); }\n"
+    "[role=listbox] { position: absolute; display: block; box-sizing: border-box; margin: 0; padding: 4px;"
+    " overflow-y: auto; background: Canvas; color: CanvasText; font: inherit; line-height: normal;"
+    " border: 1px solid color-mix(in srgb, currentcolor 15%, transparent); border-radius: 6px;"
+    " box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);"
+    " cursor: default; white-space: pre; text-align: start; }\n"
+    "[role=listbox][hidden] { display: none; }\n"
+    "[role=listbox]::backdrop { pointer-events: none; }\n"
+    "[role=option] { display: block; position: relative; padding: 0.375em 2em 0.375em 0.5em; border-radius: 4px; }\n"
+    ".group { display: block; padding: 0.375em 0.5em; font-size: 0.75em; font-weight: 600;"
+    " color: color-mix(in srgb, currentcolor 60%, transparent); }\n"
+    ".group ~ [role=option] { padding-inline-start: 1.25em; }\n"
+    "[role=option][aria-selected=true] { background: color-mix(in srgb, currentcolor 8%, transparent); }\n"
+    "[role=option][aria-checked=true]::after { content: \22\22; position: absolute; inset-inline-end: 0.5em; inset-block: 0;"
+    " margin-block: auto; width: 1em; height: 1em; background: currentcolor; mask-size: 100% 100%;"
+    " mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'"
+    " stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>\22); }\n"
+    "[role=option][aria-disabled=true] { color: color-mix(in srgb, currentcolor 45%, transparent); }\n")
+  (global $SELECT_LIST_SHEET_LENGTH i32 (i32.const 1813))
+
+  ;; Whether $rootIndex is a select element's user-agent root.
+  (func $selectIsUserAgentRoot (param $rootIndex i32) (result i32)
+    (if (i32.eqz (local.get $rootIndex)) (then (return (i32.const 0))))
+    (i32.ne (i32.const 0)
+      (i32.and (i32.load offset=4 (call $slotNode (local.get $rootIndex))) (global.get $SELECT_USER_AGENT_ROOT))))
+
+  ;; Whether $rootIndex is a user-agent root whose slots take the host's
+  ;; children by a rule of their element, not by the slot attribute: a
+  ;; details element's, a select element's, an option element's or an
+  ;; optgroup element's.
+  (func $userAgentSlotsRoot (param $rootIndex i32) (result i32)
+    (i32.or (i32.or (call $detailsIsUserAgentRoot (local.get $rootIndex)) (call $optgroupIsUserAgentRoot (local.get $rootIndex)))
+      (i32.or (call $selectIsUserAgentRoot (local.get $rootIndex)) (call $optionIsUserAgentRoot (local.get $rootIndex)))))
+
+  ;; The slot of such a root $rootIndex of host $hostIndex that child
+  ;; $childIndex is assigned to: a details element's rule
+  ;; ($detailsSlotFor), an option's ($optionSlotFor), an optgroup's
+  ;; ($optgroupSlotFor), or a select element's: its first child element, a
+  ;; button, to the select button slot, every other child to the select
+  ;; popover's slot (HTML §15.5.16).
+  (func $userAgentSlotFor (param $rootIndex i32) (param $hostIndex i32) (param $childIndex i32) (result i32)
+    (local $first i32)
+    (if (call $detailsIsUserAgentRoot (local.get $rootIndex))
+      (then (return (call $detailsSlotFor (local.get $rootIndex) (local.get $hostIndex) (local.get $childIndex)))))
+    (if (call $optionIsUserAgentRoot (local.get $rootIndex))
+      (then (return (call $optionSlotFor (local.get $rootIndex) (local.get $hostIndex) (local.get $childIndex)))))
+    (if (call $optgroupIsUserAgentRoot (local.get $rootIndex))
+      (then (return (call $optgroupSlotFor (local.get $rootIndex) (local.get $hostIndex) (local.get $childIndex)))))
+    (local.set $first (call $selectFirstChildElement (local.get $hostIndex)))
+    (if (i32.and (i32.eq (local.get $childIndex) (local.get $first))
+          (call $inputControlTag (local.get $childIndex) (i32.const 0x036e42c0) (i32.const 6)))
+      (then (return (i32.load offset=20 (call $slotNode (local.get $rootIndex))))))
+    (i32.load offset=20 (call $slotNode (call $selectPickerIndex (local.get $rootIndex)))))
+  ;; The first child element of $hostIndex, or 0.
+  (func $selectFirstChildElement (param $hostIndex i32) (result i32)
+    (local $child i32)
+    (local.set $child (i32.load offset=20 (call $slotNode (local.get $hostIndex))))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (br_if $done (i32.eq (i32.load (call $slotNode (local.get $child))) (i32.const 1)))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $children)))
+    (local.get $child))
+  ;; Whether element $index is a select's first child button, or lies in
+  ;; one: that button is inert (HTML §4.10.6), the select takes its press.
+  (func $selectInertButton (param $index i32) (result i32)
+    (local $parent i32)
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (call $inputControlTag (local.get $parent) (i32.const 0x036e5806) (i32.const 6))
+        (then (return (i32.and (i32.eq (local.get $index) (call $selectFirstChildElement (local.get $parent)))
+          (call $inputControlTag (local.get $index) (i32.const 0x036e42c0) (i32.const 6))))))
+      (local.set $index (local.get $parent))
+      (br $ancestors)))
+    (i32.const 0))
+  ;; The select popover of select user-agent root $rootIndex: its third
+  ;; child, after the button slot and the picker icon.
+  (func $selectPickerIndex (param $rootIndex i32) (result i32)
+    (i32.load offset=32 (call $slotNode (call $selectPickerIconIndex (local.get $rootIndex)))))
+  ;; The picker icon of select user-agent root $rootIndex, the element
+  ;; select::picker-icon names: its second child.
+  (func $selectPickerIconIndex (param $rootIndex i32) (result i32)
+    (i32.load offset=32 (call $slotNode (i32.load offset=20 (call $slotNode (local.get $rootIndex))))))
+  ;; Whether element $index is a select's picker icon.
+  (func $selectIsPickerIcon (param $index i32) (result i32)
+    (local $rootIndex i32)
+    (local.set $rootIndex (call $slotContainingRootIndex (local.get $index)))
+    (if (i32.eqz (call $selectIsUserAgentRoot (local.get $rootIndex))) (then (return (i32.const 0))))
+    (i32.eq (call $selectPickerIconIndex (local.get $rootIndex)) (local.get $index)))
+  (data (i32.const 0x036de2d0) "counter(disclosure-open)disclosure-closed)")
+  ;; The chevron that picker icon $index paints for content $value of
+  ;; $length bytes, its computed content: one counter() in the
+  ;; disclosure-open or disclosure-closed style, which HTML gives it, paints
+  ;; the open or the closed chevron of a details marker in place of the
+  ;; glyph (design/interaction.md, H3 and L11); other content paints as it
+  ;; is (0).
+  (func $selectPickerIconChevron (param $index i32) (param $value i32) (param $length i32) (result i32)
+    (local $at i32)
+    (if (i32.eqz (call $selectIsPickerIcon (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.lt_u (local.get $length) (i32.const 26)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $stringsEqual (local.get $value) (i32.const 8) (i32.const 0x036de2d0) (i32.const 8)))
+      (then (return (i32.const 0))))
+    ;; One function: no other opening parenthesis.
+    (local.set $at (i32.const 8))
+    (block $scanned (loop $bytes
+      (br_if $scanned (i32.ge_u (local.get $at) (local.get $length)))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $value) (local.get $at))) (i32.const 40)) (then (return (i32.const 0))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $bytes)))
+    (if (call $stringsEqual (i32.add (local.get $value) (i32.sub (local.get $length) (i32.const 16))) (i32.const 16)
+          (i32.const 0x036de2d8) (i32.const 16))
+      (then (return (global.get $ENGINE_LIST_MARKER_GLYPH_CHEVRON_OPEN))))
+    (if (call $stringsEqual (i32.add (local.get $value) (i32.sub (local.get $length) (i32.const 18))) (i32.const 18)
+          (i32.const 0x036de2e8) (i32.const 18))
+      (then (return (global.get $ENGINE_LIST_MARKER_GLYPH_CHEVRON_CLOSED))))
+    (i32.const 0))
+  ;; Whether element $index is a select popover, the element
+  ;; ::picker(select) names; its select is the host of its root.
+  (func $selectIsPicker (param $index i32) (result i32)
+    (local $rootIndex i32)
+    (local.set $rootIndex (call $slotContainingRootIndex (local.get $index)))
+    (if (i32.eqz (call $selectIsUserAgentRoot (local.get $rootIndex))) (then (return (i32.const 0))))
+    (i32.eq (call $selectPickerIndex (local.get $rootIndex)) (local.get $index)))
+  ;; Whether element $index is the select fallback button text.
+  (func $selectIsFallbackText (param $index i32) (result i32)
+    (local $rootIndex i32)
+    (local.set $rootIndex (call $slotContainingRootIndex (local.get $index)))
+    (if (i32.eqz (call $selectIsUserAgentRoot (local.get $rootIndex))) (then (return (i32.const 0))))
+    (i32.eq (i32.load offset=20 (call $slotNode (i32.load offset=20 (call $slotNode (local.get $rootIndex))))) (local.get $index)))
+
+  ;; Gives HTML select element $hostIndex its user-agent shadow tree. A host
+  ;; that has a root already keeps it.
+  (func $selectAttachUserAgentRoot (param $hostIndex i32)
+    (local $host i32) (local $documentIndex i32) (local $rootIndex i32) (local $root i32) (local $slot i32) (local $list i32)
+    (local $fallback i32) (local $picker i32) (local $pickerSlot i32) (local $icon i32)
+    (local $record i32) (local $sheets i32)
+    (local.set $host (call $slotNode (local.get $hostIndex)))
+    (if (i32.load offset=36 (local.get $host)) (then (return)))
+    (local.set $documentIndex (i32.load offset=12 (local.get $host)))
+    (local.set $rootIndex (call $allocateNode (i32.const 11) (i32.const 0x03600540) (i32.const 18)
+      (local.get $documentIndex) (i32.const 0)))
+    (if (i32.eqz (local.get $rootIndex)) (then (return)))
+    (local.set $root (call $slotNode (local.get $rootIndex)))
+    ;; Closed (1), a shadow root (0x100), the select user-agent root.
+    (i32.store offset=4 (local.get $root) (i32.or (i32.const 0x101) (global.get $SELECT_USER_AGENT_ROOT)))
+    (i32.store offset=40 (local.get $root) (local.get $hostIndex))
+    (i32.store offset=36 (local.get $host) (local.get $rootIndex))
+    (call $nodeStampTouch (local.get $hostIndex))
+    (call $geometryTreeChanged)
+    (local.set $slot (call $detailsNewElement (local.get $documentIndex) (i32.const 0x03600c20) (i32.const 4)))
+    (local.set $fallback (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc00) (i32.const 3)))
+    (local.set $picker (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc00) (i32.const 3)))
+    (local.set $icon (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036bf418) (i32.const 4)))
+    (local.set $pickerSlot (call $detailsNewElement (local.get $documentIndex) (i32.const 0x03600c20) (i32.const 4)))
+    (local.set $list (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc00) (i32.const 3)))
+    (if (i32.or (i32.or (i32.or (i32.eqz (local.get $slot)) (i32.eqz (local.get $list))) (i32.eqz (local.get $icon)))
+          (i32.or (i32.eqz (local.get $fallback)) (i32.or (i32.eqz (local.get $picker)) (i32.eqz (local.get $pickerSlot)))))
+      (then (return)))
+    (call $detailsAppend (local.get $slot) (local.get $fallback))
+    (call $detailsAppend (local.get $picker) (local.get $pickerSlot))
+    (call $detailsAppend (local.get $rootIndex) (local.get $slot))
+    (call $detailsAppend (local.get $rootIndex) (local.get $icon))
+    (call $detailsAppend (local.get $rootIndex) (local.get $picker))
+    (call $detailsAppend (local.get $rootIndex) (local.get $list))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $list)) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036ffc10) (i32.const 7))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $list)) (i32.const 0x036ffc38) (i32.const 6) (i32.const 0) (i32.const 0))
+    ;; The select's own options, under its MenuListPopup part, are the
+    ;; list in the accessibility tree (geometry-accessibility.watpart); the
+    ;; rows only draw it.
+    (call $datalistSetAttribute (call $handleForIndex (local.get $list)) (i32.const 0x036e4220) (i32.const 11) (i32.const 0x036e4240) (i32.const 4))
+    (if (i32.eqz (global.get $selectListSheet))
+      (then
+        (global.set $selectListSheet (call $stylesheetCreate))
+        (drop (call $stylesheetReplace (global.get $selectListSheet) (i32.const 0x036dd080) (global.get $SELECT_LIST_SHEET_LENGTH) (i32.const 0)))))
+    (local.set $record (call $scopeRootRecord (local.get $rootIndex)))
+    (local.set $sheets (call $allocate (i32.const 4)))
+    (i32.store (local.get $sheets) (global.get $selectListSheet))
+    (i32.store offset=16 (local.get $record) (local.get $sheets))
+    (i32.store offset=20 (local.get $record) (i32.const 1)))
+
+  ;; Whether element $index is a select shown as a drop-down box.
+  (func $selectIsMenulist (param $index i32) (result i32)
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5806) (i32.const 6))) (then (return (i32.const 0))))
+    (call $sceneMenulist (call $selectionNode (local.get $index))))
+
+  ;; The list element of select $index, or 0.
+  (func $selectListOf (param $index i32) (result i64)
+    (local $rootIndex i32) (local $list i32)
+    (local.set $rootIndex (i32.load offset=36 (call $slotNode (local.get $index))))
+    (if (i32.eqz (call $selectIsUserAgentRoot (local.get $rootIndex))) (then (return (i64.const 0))))
+    (local.set $list (i32.load offset=24 (call $slotNode (local.get $rootIndex))))
+    (if (i32.eqz (local.get $list)) (then (return (i64.const 0))))
+    (call $handleForIndex (local.get $list)))
+
+  ;; What the open select $index shows: its select popover when its
+  ;; contents are rendered with base appearance (HTML §15.5.16,
+  ;; computed.watpart $selectContentsRenderBase), else Sandom's list.
+  (func $selectPopupOf (param $index i32) (result i64)
+    (local $rootIndex i32)
+    (if (call $selectContentsRenderBase (local.get $index))
+      (then
+        (local.set $rootIndex (i32.load offset=36 (call $slotNode (local.get $index))))
+        (if (call $selectIsUserAgentRoot (local.get $rootIndex))
+          (then (return (call $handleForIndex (call $selectPickerIndex (local.get $rootIndex))))))))
+    (call $selectListOf (local.get $index)))
+
+  ;; The open select whose base-appearance picker shows option $index, or
+  ;; 0: such an option takes focus and its keys are the select's.
+  (func $selectPickerOptionHost (param $index i32) (result i32)
+    (local $host i32) (local $ancestor i32)
+    (if (i32.eqz (call $datalistLive (global.get $selectListHost))) (then (return (i32.const 0))))
+    (local.set $host (i32.wrap_i64 (global.get $selectListHost)))
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $selectContentsRenderBase (local.get $host))) (then (return (i32.const 0))))
+    (local.set $ancestor (local.get $index))
+    (block $done (loop $ancestors
+      (local.set $ancestor (i32.load offset=16 (call $slotNode (local.get $ancestor))))
+      (br_if $done (i32.eqz (local.get $ancestor)))
+      (if (i32.eq (local.get $ancestor) (local.get $host)) (then (return (local.get $host))))
+      (br $ancestors)))
+    (i32.const 0))
+
+  ;; Makes option $option the active one of the open select: with a base
+  ;; picker, focus moves to it (Chrome's customizable select).
+  (func $selectListActivate (param $batch i32) (param $option i32)
+    (global.set $selectListActive (local.get $option))
+    (call $selectListNotify (local.get $batch))
+    (call $selectListFocusActive (local.get $batch)))
+  ;; With a base picker, focus moves to the open select's active option.
+  (func $selectListFocusActive (param $batch i32)
+    (if (i32.eqz (global.get $selectListActive)) (then (return)))
+    (if (i32.eqz (call $selectPickerOptionHost (global.get $selectListActive))) (then (return)))
+    (call $inputQueueCall (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (call $handleForIndex (global.get $selectListActive))))
+
+  ;; Whether the list of select $index is open (:open): the open host's
+  ;; handle, generation included, so a later node at a freed host's index
+  ;; is not open.
+  (func $selectListOpenFor (param $index i32) (result i32)
+    (i32.and (i64.ne (global.get $selectListHost) (i64.const 0))
+      (i64.eq (global.get $selectListHost) (call $handleForIndex (local.get $index)))))
+
+  ;; Whether the open select rendered with base appearance when it opened,
+  ;; from its style before :open matched it: a switch since closes it
+  ;; ($selectListPrepare).
+  (global $selectListOpenedBase (mut i32) (i32.const 0))
+  ;; Opens the list of select $handle with the selected option active; a
+  ;; select without one has no active row. A select popover shows at once:
+  ;; its options can take focus before the next frame places it. $snapshot
+  ;; is the presented geometry that places it first, or 0 (showPicker()):
+  ;; the measuring frame places it then.
+  (func $selectListOpen (param $snapshot i64) (param $handle i64)
+    (local $rootIndex i32)
+    (drop (call $styleElementResolve (call $slotNode (i32.wrap_i64 (local.get $handle)))))
+    (local.set $rootIndex (i32.load offset=36 (call $slotNode (i32.wrap_i64 (local.get $handle)))))
+    (if (call $selectIsUserAgentRoot (local.get $rootIndex))
+      (then (drop (call $styleElementResolve (call $slotNode (call $selectPickerIndex (local.get $rootIndex)))))))
+    (global.set $selectListOpenedBase (call $selectContentsRenderBase (i32.wrap_i64 (local.get $handle))))
+    (global.set $selectListHost (local.get $handle))
+    (global.set $selectListActive (call $selectSelectedOption (i32.wrap_i64 (local.get $handle))))
+    (global.set $selectListPhase (global.get $DATALIST_PHASE_MEASURING))
+    (global.set $selectListScrollReset (i32.const 1))
+    (call $selectListPlaceUnder (local.get $snapshot) (local.get $handle))
+    ;; A select popover shows at once and takes its place by anchor
+    ;; positioning (user-agent.css ::picker(select)): a script reads its
+    ;; options' boxes before the next frame. Sandom's list is placed by
+    ;; the measuring frame; each open writes its placement, whatever list
+    ;; was styled before.
+    (global.set $selectListStyleSignature (i32.const 0))
+    (if (call $selectContentsRenderBase (i32.wrap_i64 (local.get $handle)))
+      (then
+        (global.set $selectListPhase (global.get $DATALIST_PHASE_SHOWN))
+        (call $datalistSetAttribute (call $selectPopupOf (i32.wrap_i64 (local.get $handle)))
+          (i32.const 0x036c30c0) (i32.const 4) (i32.const 0) (i32.const 0)))))
+
+  ;; The first place of the list of select $host over the presented
+  ;; geometry $snapshot of its batch: under the select, at least its width,
+  ;; with the room under it ($selectListPlace). The measuring frame shows
+  ;; the list there, and the next places it over the select when it does
+  ;; not fit under it.
+  (func $selectListPlaceUnder (param $snapshot i64) (param $host i64)
+    (local $x f64) (local $y f64) (local $height f64)
+    (if (if (result i32) (i64.eqz (local.get $snapshot))
+          (then (i32.const 1))
+          (else (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $host)) (i32.const 0))))
+      (then
+        (global.set $selectListLeft (f64.const 0)) (global.set $selectListTop (f64.const 0))
+        (global.set $selectListWidth (f64.const 0)) (global.set $selectListRoom (f64.const 0))
+        (return)))
+    (local.set $x (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_X)))
+    (local.set $y (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_Y)))
+    (local.set $height (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_HEIGHT)))
+    (global.set $selectListHostX (local.get $x))
+    (global.set $selectListHostY (local.get $y))
+    (global.set $selectListLeft (f64.add (local.get $x)
+      (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_LEFT))))
+    (global.set $selectListTop (f64.add (f64.add (f64.add (local.get $y) (local.get $height))
+      (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_TOP))) (f64.const 1)))
+    (global.set $selectListWidth (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_WIDTH)))
+    (global.set $selectListRoom (f64.max (f64.const 0)
+      (f64.sub (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_CLIENT_HEIGHT))
+        (f64.add (f64.add (local.get $y) (local.get $height)) (f64.const 5))))))
+
+  ;; The drop-down box that a press on $target presses: the select itself,
+  ;; its own parts (the fallback text in the button slot, the picker icon)
+  ;; and the first child button its button slot takes; not its select
+  ;; popover nor Sandom's list. 0 for another target.
+  (func $selectButtonHost (param $target i64) (result i32)
+    (local $index i32) (local $rootIndex i32) (local $host i32) (local $parent i32) (local $part i32)
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (if (call $selectIsMenulist (local.get $index)) (then (return (local.get $index))))
+    (local.set $rootIndex (call $slotContainingRootIndex (local.get $index)))
+    (if (call $selectIsUserAgentRoot (local.get $rootIndex))
+      (then
+        ;; The root's child that holds $target: the button slot and the
+        ;; picker icon are the button.
+        (local.set $part (local.get $index))
+        (block $top (loop $up
+          (local.set $parent (i32.load offset=16 (call $slotNode (local.get $part))))
+          (br_if $top (i32.or (i32.eqz (local.get $parent)) (i32.eq (local.get $parent) (local.get $rootIndex))))
+          (local.set $part (local.get $parent))
+          (br $up)))
+        (if (i32.or (i32.eq (local.get $part) (i32.load offset=20 (call $slotNode (local.get $rootIndex))))
+              (i32.eq (local.get $part) (call $selectPickerIconIndex (local.get $rootIndex))))
+          (then (return (i32.load offset=40 (call $slotNode (local.get $rootIndex))))))
+        (return (i32.const 0))))
+    (block $done (loop $ancestors
+      (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (call $selectIsMenulist (local.get $parent))
+        (then
+          (if (i32.and (i32.eq (local.get $index) (call $selectFirstChildElement (local.get $parent)))
+                (call $inputControlTag (local.get $index) (i32.const 0x036e42c0) (i32.const 6)))
+            (then (return (local.get $parent))))
+          (return (i32.const 0))))
+      (local.set $index (local.get $parent))
+      (br $ancestors)))
+    (i32.const 0))
+
+  ;; The first selected option of select $select, or 0.
+  (func $selectSelectedOption (param $select i32) (result i32)
+    (local $option i32)
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (if (call $inputControlSelected (local.get $option)) (then (return (local.get $option))))
+      (br $options)))
+    (i32.const 0))
+
+  ;; The list state of document index $documentIndex ends
+  ;; (popups_release_document): the open list or picker of one of its
+  ;; selects closes, and a list of it that shows leaves the top layer with
+  ;; $hide, or is forgotten without it (a disposed document).
+  (func $selectListReleaseDocument (param $documentIndex i32) (param $hide i32)
+    (if (call $popupHostDisposed (global.get $selectListHost) (local.get $documentIndex))
+      (then (call $selectListClose)))
+    (if (call $popupHostDisposed (global.get $selectListShown) (local.get $documentIndex))
+      (then
+        (if (local.get $hide) (then (call $selectListHide (global.get $selectListShown))))
+        (global.set $selectListShown (i64.const 0))
+        (global.set $selectListSignature (i32.const 0)))))
+
+  ;; Closes the open list. A select popover hides now, as it showed when
+  ;; it opened (HTML: closing the select hides its picker): a script reads
+  ;; its options' boxes before the next frame. The next frame hides
+  ;; Sandom's list.
+  (func $selectListClose
+    (global.set $selectListHost (i64.const 0))
+    (global.set $selectListActive (i32.const 0))
+    (global.set $selectListPhase (global.get $DATALIST_PHASE_CLOSED))
+    (if (i64.eqz (global.get $selectListShown)) (then (return)))
+    (if (i32.eqz (call $selectIsPicker (i32.wrap_i64 (global.get $selectListShown)))) (then (return)))
+    (call $selectListHide (global.get $selectListShown))
+    (global.set $selectListShown (i64.const 0))
+    (global.set $selectListSignature (i32.const 0)))
+
+  ;; The label of option $index (HTML: its label attribute, else its
+  ;; text), copied to $datalistCopyOutput's buffer.
+  (func $selectOptionLabel (param $index i32) (result i32)
+    (call $selectOptionLabelOutput (local.get $index))
+    (call $datalistCopyOutput))
+  ;; The label of option $index as the string output.
+  (func $selectOptionLabelOutput (param $index i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036ffc3f) (i32.const 5)))
+    (if (i32.and (i32.ne (local.get $attribute) (i32.const 0)) (i32.ne (i32.load offset=40 (local.get $attribute)) (i32.const 0)))
+      (then (call $setStringOutput (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+      (else (drop (call $inputControlOptionText (local.get $index))))))
+
+  ;; The optgroup that holds option $option as its parent, or 0.
+  (func $selectOptionGroup (param $option i32) (result i32)
+    (local $parent i32)
+    (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $option))))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (select (local.get $parent) (i32.const 0)
+      (call $inputControlTag (local.get $parent) (i32.const 0x036e5904) (i32.const 8))))
+
+  ;; A signature of what the rows of select $select show: each option's
+  ;; label, selectedness and disabledness, and each group's label.
+  (func $selectListRowsSignature (param $select i32) (result i32)
+    (local $hash i32) (local $option i32) (local $group i32) (local $attribute i32) (local $text i32)
+    (local.set $hash (i32.const -2128831035))
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (local.set $group (call $selectOptionGroup (local.get $option)))
+      (if (local.get $group)
+        (then
+          (local.set $attribute (call $findAttribute (call $selectionNode (local.get $group)) (i32.const 0x036ffc3f) (i32.const 5)))
+          (if (local.get $attribute)
+            (then (local.set $hash (call $datalistHash (local.get $hash)
+              (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))))))
+      (local.set $text (call $selectOptionLabel (local.get $option)))
+      (local.set $hash (call $datalistHash (local.get $hash) (local.get $text) (global.get $datalistCopyLength)))
+      (local.set $hash (i32.add (i32.mul (local.get $hash) (i32.const 31))
+        (i32.add (call $inputControlSelected (local.get $option))
+          (i32.shl (call $inputControlDisabled (local.get $option)) (i32.const 1)))))
+      (br $options)))
+    (local.get $hash))
+
+  ;; Rebuilds the rows of list $list from select $select.
+  (func $selectListBuildRows (param $list i64) (param $select i32)
+    (local $documentHandle i64) (local $row i64) (local $option i32) (local $group i32) (local $previousGroup i32)
+    (local $attribute i32) (local $text i32)
+    (local.set $documentHandle (call $handleForIndex (i32.load offset=12 (call $slotNode (i32.wrap_i64 (local.get $list))))))
+    (call $datalistClear (local.get $list))
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      ;; A group's label row before its first option.
+      (local.set $group (call $selectOptionGroup (local.get $option)))
+      (if (i32.and (i32.ne (local.get $group) (i32.const 0)) (i32.ne (local.get $group) (local.get $previousGroup)))
+        (then
+          (local.set $row (call $datalistAppendElement (local.get $documentHandle) (local.get $list) (i32.const 0x036ffc00) (i32.const 3)))
+          (if (i64.eqz (local.get $row)) (then (return)))
+          (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc62) (i32.const 5) (i32.const 0x036dd01b) (i32.const 5))
+          (local.set $attribute (call $findAttribute (call $selectionNode (local.get $group)) (i32.const 0x036ffc3f) (i32.const 5)))
+          (if (local.get $attribute)
+            (then (call $datalistAppendText (local.get $documentHandle) (local.get $row)
+              (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))))
+      (local.set $previousGroup (local.get $group))
+      (local.set $row (call $datalistAppendElement (local.get $documentHandle) (local.get $list) (i32.const 0x036ffc00) (i32.const 3)))
+      (if (i64.eqz (local.get $row)) (then (return)))
+      (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036ffc18) (i32.const 6))
+      (if (call $inputControlSelected (local.get $option))
+        (then (call $datalistSetAttribute (local.get $row) (i32.const 0x036dd000) (i32.const 12) (i32.const 0x036ffc2d) (i32.const 4))))
+      (if (call $inputControlDisabled (local.get $option))
+        (then (call $datalistSetAttribute (local.get $row) (i32.const 0x036dd00d) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4))))
+      (if (i32.eq (local.get $option) (global.get $selectListActive))
+        (then (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc1f) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4))))
+      (local.set $text (call $selectOptionLabel (local.get $option)))
+      (call $datalistAppendText (local.get $documentHandle) (local.get $row) (local.get $text) (global.get $datalistCopyLength))
+      (br $options))))
+
+  ;; The row element of option $option in list $list, or 0: the rows
+  ;; follow the list of options, group rows between them. In a select
+  ;; popover the option is its own row.
+  (func $selectListRowOf (param $list i64) (param $select i32) (param $option i32) (result i32)
+    (local $row i32) (local $current i32)
+    (if (i32.eqz (local.get $option)) (then (return (i32.const 0))))
+    (if (call $selectIsPicker (i32.wrap_i64 (local.get $list))) (then (return (local.get $option))))
+    (local.set $row (i32.load offset=20 (call $slotNode (i32.wrap_i64 (local.get $list)))))
+    (local.set $current (call $inputControlNextOption (local.get $select) (local.get $select)))
+    (block $done (loop $rows
+      (br_if $done (i32.or (i32.eqz (local.get $row)) (i32.eqz (local.get $current))))
+      (if (call $findAttribute (call $slotNode (local.get $row)) (i32.const 0x036ffc0b) (i32.const 4))
+        (then
+          (if (i32.eq (local.get $current) (local.get $option)) (then (return (local.get $row))))
+          (local.set $current (call $inputControlNextOption (local.get $current) (local.get $select)))))
+      (local.set $row (i32.load offset=32 (call $slotNode (local.get $row))))
+      (br $rows)))
+    (i32.const 0))
+
+  ;; The option of row element $row of list $list, or 0 for a group row or
+  ;; another node. In a select popover the row is the option.
+  (func $selectListOptionOf (param $list i64) (param $select i32) (param $row i32) (result i32)
+    (local $child i32) (local $current i32)
+    (if (call $selectIsPicker (i32.wrap_i64 (local.get $list))) (then (return (local.get $row))))
+    (local.set $child (i32.load offset=20 (call $slotNode (i32.wrap_i64 (local.get $list)))))
+    (local.set $current (call $inputControlNextOption (local.get $select) (local.get $select)))
+    (block $done (loop $rows
+      (br_if $done (i32.or (i32.eqz (local.get $child)) (i32.eqz (local.get $current))))
+      (if (call $findAttribute (call $slotNode (local.get $child)) (i32.const 0x036ffc0b) (i32.const 4))
+        (then
+          (if (i32.eq (local.get $child) (local.get $row)) (then (return (local.get $current))))
+          (local.set $current (call $inputControlNextOption (local.get $current) (local.get $select)))))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $rows)))
+    (i32.const 0))
+
+  ;; Gives the row of option $option in $list aria-selected="true"
+  ;; ($active 1), or takes it away.
+  (func $selectListMarkRow (param $list i64) (param $select i32) (param $option i32) (param $active i32)
+    (local $row i32)
+    (local.set $row (call $selectListRowOf (local.get $list) (local.get $select) (local.get $option)))
+    (if (i32.eqz (local.get $row)) (then (return)))
+    (if (local.get $active)
+      (then (call $datalistSetAttribute (call $handleForIndex (local.get $row)) (i32.const 0x036ffc1f) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4)))
+      (else (drop (call $removeElementAttribute (call $handleForIndex (local.get $row)) (i32.const 0x036ffc1f) (i32.const 13))))))
+
+  (data (i32.const 0x036de2c0) "; opacity: 0\00")
+  ;; Sets list $list's style attribute to the placement, when it changed.
+  ;; A select popover takes its place by anchor positioning instead.
+  (func $selectListPlacementStyle (param $list i64)
+    (local $signature i32)
+    (if (call $selectIsPicker (i32.wrap_i64 (local.get $list))) (then (return)))
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036fff00))
+    (call $textAppendNumber (global.get $selectListLeft))
+    (call $textAppendPiece (i32.const 0x036fff07))
+    (call $textAppendNumber (global.get $selectListTop))
+    (call $textAppendPiece (i32.const 0x036fff11))
+    (call $textAppendNumber (global.get $selectListWidth))
+    (call $textAppendPiece (i32.const 0x036dd040))
+    (call $textAppendNumber (global.get $selectListRoom))
+    (call $textAppendPiece (i32.const 0x036fff48))
+    ;; A measured list is invisible for one frame. A select popover stays
+    ;; rendered then (opacity, not visibility): it holds the focused option.
+    (if (i32.eq (global.get $selectListPhase) (global.get $DATALIST_PHASE_MEASURING))
+      (then (call $textAppendPiece (select (i32.const 0x036de2c0) (i32.const 0x036fff4c)
+        (call $selectIsPicker (i32.wrap_i64 (local.get $list)))))))
+    (local.set $signature (call $datalistHash (i32.const -2128831035) (global.get $textBuffer) (global.get $textLength)))
+    (if (i32.eq (local.get $signature) (global.get $selectListStyleSignature)) (then (return)))
+    (global.set $selectListStyleSignature (local.get $signature))
+    (call $datalistSetAttribute (local.get $list) (i32.const 0x036ffc32) (i32.const 5)
+      (global.get $textBuffer) (global.get $textLength)))
+
+  ;; Takes list $list out of the top layer and hides it. A select popover
+  ;; loses its open attribute and its placement; it keeps its children,
+  ;; the author's.
+  (func $selectListHide (param $list i64)
+    (local $record i32)
+    (if (i32.eqz (call $datalistLive (local.get $list))) (then (return)))
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $list))) (i32.const 0)))
+    (if (local.get $record) (then (call $topLayerRemoveNow (local.get $record) (local.get $list))))
+    (global.set $selectListStyleSignature (i32.const 0))
+    (if (call $selectIsPicker (i32.wrap_i64 (local.get $list)))
+      (then
+        (drop (call $removeElementAttribute (local.get $list) (i32.const 0x036c30c0) (i32.const 4)))
+        (drop (call $removeElementAttribute (local.get $list) (i32.const 0x036ffc32) (i32.const 5)))
+        (return)))
+    (call $datalistSetAttribute (local.get $list) (i32.const 0x036ffc38) (i32.const 6) (i32.const 0) (i32.const 0))
+    (call $datalistClear (local.get $list)))
+
+  ;; Applies the list state to the document of $root at the start of a
+  ;; frame (datalist_popup_prepare): an open list holds its rows, carries
+  ;; its placement and is in the top layer; a closed one is hidden.
+  ;; Returns 1 when the tree changed.
+  (func $selectListPrepare (param $root i64) (result i32)
+    (local $host i64) (local $index i32) (local $list i64) (local $signature i32) (local $changed i32) (local $record i32)
+    (local.set $host (global.get $selectListHost))
+    ;; A select that left its document, stopped being a drop-down box or
+    ;; became disabled closes.
+    (if (i64.ne (local.get $host) (i64.const 0))
+      (then
+        (if (if (result i32) (call $datalistLive (local.get $host))
+              (then (i32.or (i32.eqz (call $selectIsMenulist (i32.wrap_i64 (local.get $host))))
+                (call $inputControlDisabled (i32.wrap_i64 (local.get $host)))))
+              (else (i32.const 1)))
+          (then (call $selectListClose) (local.set $host (i64.const 0))))))
+    (if (i64.ne (local.get $host) (i64.const 0))
+      (then
+        (if (i64.ne (call $inputActivationDocument (i32.wrap_i64 (local.get $host)))
+              (call $inputActivationDocument (i32.wrap_i64 (local.get $root))))
+          (then (return (i32.const 0))))))
+    ;; A list in the top layer that does not belong to the open select
+    ;; leaves it. A select whose appearance switched between its picker
+    ;; and Sandom's list since it opened closes (HTML: the picker closes
+    ;; when the select stops or starts rendering with base appearance),
+    ;; even when its new style comes from :open.
+    ;; A select popover opened in it shows at once, before any frame: it
+    ;; is hidden here when this frame never showed it.
+    (if (i64.ne (local.get $host) (i64.const 0))
+      (then
+        (if (i32.ne (global.get $selectListOpenedBase) (call $selectContentsRenderBase (i32.wrap_i64 (local.get $host))))
+          (then
+            (if (global.get $selectListOpenedBase)
+              (then
+                (local.set $index (i32.load offset=36 (call $slotNode (i32.wrap_i64 (local.get $host)))))
+                (if (call $selectIsUserAgentRoot (local.get $index))
+                  (then
+                    (local.set $list (call $handleForIndex (call $selectPickerIndex (local.get $index))))
+                    (if (i64.ne (local.get $list) (global.get $selectListShown))
+                      (then (call $selectListHide (local.get $list))))))))
+            (drop (call $elementStateInvalidate (local.get $host) (i32.const 0)))
+            (call $selectListClose)
+            (local.set $host (i64.const 0))
+            (local.set $changed (i32.const 1))))))
+    (if (i64.ne (global.get $selectListShown) (i64.const 0))
+      (then
+        (local.set $list (i64.const 0))
+        (if (i64.ne (local.get $host) (i64.const 0))
+          (then (local.set $list (call $selectPopupOf (i32.wrap_i64 (local.get $host))))))
+        (if (i64.ne (global.get $selectListShown) (local.get $list))
+          (then
+            (call $selectListHide (global.get $selectListShown))
+            (global.set $selectListShown (i64.const 0))
+            (global.set $selectListSignature (i32.const 0))
+            (local.set $changed (i32.const 1))))))
+    (if (i64.eqz (local.get $host)) (then (return (local.get $changed))))
+    (local.set $index (i32.wrap_i64 (local.get $host)))
+    (local.set $list (call $selectPopupOf (local.get $index)))
+    (if (i64.eqz (local.get $list)) (then (return (local.get $changed))))
+    ;; Sandom's list builds its rows; a select popover holds the options.
+    (if (i32.eqz (call $selectIsPicker (i32.wrap_i64 (local.get $list)))) (then
+      (local.set $signature (call $selectListRowsSignature (local.get $index)))
+      (if (i32.or (i32.ne (local.get $signature) (global.get $selectListSignature)) (i64.eqz (global.get $selectListShown)))
+        (then
+          (call $selectListBuildRows (local.get $list) (local.get $index))
+          (global.set $selectListSignature (local.get $signature))
+          (global.set $selectListBuiltActive (global.get $selectListActive))
+          (local.set $changed (i32.const 1)))
+        (else
+          ;; A move of the active row changes two rows only.
+          (if (i32.ne (global.get $selectListActive) (global.get $selectListBuiltActive))
+            (then
+              (call $selectListMarkRow (local.get $list) (local.get $index) (global.get $selectListBuiltActive) (i32.const 0))
+              (call $selectListMarkRow (local.get $list) (local.get $index) (global.get $selectListActive) (i32.const 1))
+              (global.set $selectListBuiltActive (global.get $selectListActive))
+              (local.set $changed (i32.const 1))))))))
+    (call $selectListPlacementStyle (local.get $list))
+    (if (i64.eqz (global.get $selectListShown))
+      (then
+        (if (call $selectIsPicker (i32.wrap_i64 (local.get $list)))
+          (then (call $datalistSetAttribute (local.get $list) (i32.const 0x036c30c0) (i32.const 4) (i32.const 0) (i32.const 0)))
+          (else (drop (call $removeElementAttribute (local.get $list) (i32.const 0x036ffc38) (i32.const 6)))))
+        (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 1)))
+        (call $topLayerAdd (local.get $record) (local.get $list))
+        (global.set $selectListShown (local.get $list))
+        (local.set $changed (i32.const 1))))
+    (local.get $changed))
+
+  ;; Places the open list over presented geometry $snapshot
+  ;; (datalist_popup_place): under its select, or over it when it does not
+  ;; fit under it and there is more room over it, at least the select's
+  ;; width, in the coordinates of the initial containing block. A measured
+  ;; list shows. A scroll or a resize that moves the select closes a shown
+  ;; list (L4); a select popover follows its select by anchor positioning
+  ;; instead, and scrolls its active option into view. Returns 1 when the
+  ;; placement, a scroll or the state changed.
+  (func $selectListPlace (param $ownerHandle i64) (param $snapshot i64) (result i32)
+    (local $host i64) (local $list i64) (local $x f64) (local $y f64) (local $width f64) (local $height f64)
+    (local $listHeight f64) (local $viewportHeight f64) (local $scrollLeft f64) (local $scrollTop f64)
+    (local $left f64) (local $top f64) (local $below f64) (local $above f64) (local $changed i32)
+    (local $whole f64) (local $over i32) (local $room f64)
+    (local.set $host (global.get $selectListHost))
+    (if (i64.eqz (local.get $host)) (then (return (i32.const 0))))
+    (local.set $list (global.get $selectListShown))
+    (if (i64.eqz (local.get $list)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $host))) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $host)) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $list)) (i32.const 0)) (then (return (i32.const 0))))
+    (if (call $selectIsPicker (i32.wrap_i64 (local.get $list)))
+      (then (return (call $selectListReveal (local.get $ownerHandle) (local.get $snapshot) (local.get $list)))))
+    (local.set $x (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_X)))
+    (local.set $y (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_Y)))
+    (local.set $width (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_WIDTH)))
+    (local.set $height (call $geometry_value (local.get $snapshot) (local.get $host) (global.get $GEOMETRY_BOUNDS_HEIGHT)))
+    (if (i32.and (i32.eq (global.get $selectListPhase) (global.get $DATALIST_PHASE_SHOWN))
+          (i32.or (f64.ne (local.get $x) (global.get $selectListHostX)) (f64.ne (local.get $y) (global.get $selectListHostY))))
+      (then (call $selectListClose) (return (i32.const 1))))
+    (global.set $selectListHostX (local.get $x))
+    (global.set $selectListHostY (local.get $y))
+    (local.set $listHeight (call $geometry_value (local.get $snapshot) (local.get $list) (global.get $GEOMETRY_OFFSET_HEIGHT)))
+    (local.set $viewportHeight (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_CLIENT_HEIGHT)))
+    (local.set $scrollLeft (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_LEFT)))
+    (local.set $scrollTop (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_TOP)))
+    ;; The room under and over the select, with the 1px gap and 4px from
+    ;; the viewport's edge (L3).
+    (local.set $below (f64.sub (local.get $viewportHeight) (f64.add (f64.add (local.get $y) (local.get $height)) (f64.const 5))))
+    (local.set $above (f64.sub (local.get $y) (f64.const 5)))
+    (local.set $whole (f64.add (call $geometry_value (local.get $snapshot) (local.get $list) (global.get $GEOMETRY_SCROLL_HEIGHT))
+      (f64.const 2)))
+    (local.set $over (i32.and (f64.gt (local.get $whole) (local.get $below)) (f64.gt (local.get $above) (local.get $below))))
+    (local.set $room (f64.max (f64.const 0) (select (local.get $above) (local.get $below) (local.get $over))))
+    (local.set $left (f64.add (local.get $x) (local.get $scrollLeft)))
+    (local.set $top
+      (if (result f64) (local.get $over)
+        (then (f64.sub (f64.add (local.get $y) (local.get $scrollTop)) (f64.add (local.get $listHeight) (f64.const 1))))
+        (else (f64.add (f64.add (f64.add (local.get $y) (local.get $height)) (local.get $scrollTop)) (f64.const 1)))))
+    (local.set $changed (i32.or
+      (i32.or (f64.ne (local.get $left) (global.get $selectListLeft)) (f64.ne (local.get $top) (global.get $selectListTop)))
+      (i32.or (f64.ne (local.get $width) (global.get $selectListWidth)) (f64.ne (local.get $room) (global.get $selectListRoom)))))
+    (global.set $selectListLeft (local.get $left))
+    (global.set $selectListTop (local.get $top))
+    (global.set $selectListWidth (local.get $width))
+    (global.set $selectListRoom (local.get $room))
+    (if (i32.and (i32.eq (global.get $selectListPhase) (global.get $DATALIST_PHASE_MEASURING)) (i32.eqz (local.get $changed)))
+      (then
+        (global.set $selectListPhase (global.get $DATALIST_PHASE_SHOWN))
+        (local.set $changed (i32.const 1))))
+    (i32.or (local.get $changed) (call $selectListReveal (local.get $ownerHandle) (local.get $snapshot) (local.get $list))))
+
+  ;; Scrolls list $list over $snapshot so its active row shows whole; a
+  ;; newly opened list scrolls its selected row to the top of what shows.
+  ;; Returns 1 when it requested a scroll.
+  (func $selectListReveal (param $owner i64) (param $snapshot i64) (param $list i64) (result i32)
+    (local $row i32) (local $rowHandle i64) (local $rowTop f64) (local $rowBottom f64)
+    (local $visibleTop f64) (local $visibleBottom f64) (local $scroll f64) (local $next f64) (local $state i32) (local $reset i32)
+    (local.set $scroll (call $geometry_value (local.get $snapshot) (local.get $list) (global.get $GEOMETRY_SCROLL_TOP)))
+    (local.set $next (local.get $scroll))
+    (local.set $reset (global.get $selectListScrollReset))
+    (global.set $selectListScrollReset (i32.const 0))
+    (local.set $row (call $selectListRowOf (local.get $list) (i32.wrap_i64 (global.get $selectListHost)) (global.get $selectListActive)))
+    (if (local.get $row)
+      (then
+        (local.set $rowHandle (call $handleForIndex (local.get $row)))
+        (if (i32.ge_s (call $geometry_index (local.get $snapshot) (local.get $rowHandle)) (i32.const 0))
+          (then
+            (local.set $rowTop (call $geometry_value (local.get $snapshot) (local.get $rowHandle) (global.get $GEOMETRY_BOUNDS_Y)))
+            (local.set $rowBottom (f64.add (local.get $rowTop)
+              (call $geometry_value (local.get $snapshot) (local.get $rowHandle) (global.get $GEOMETRY_BOUNDS_HEIGHT))))
+            (local.set $visibleTop (f64.add (call $geometry_value (local.get $snapshot) (local.get $list) (global.get $GEOMETRY_BOUNDS_Y))
+              (call $geometry_value (local.get $snapshot) (local.get $list) (global.get $GEOMETRY_CLIENT_TOP))))
+            (local.set $visibleBottom (f64.add (local.get $visibleTop)
+              (call $geometry_value (local.get $snapshot) (local.get $list) (global.get $GEOMETRY_CLIENT_HEIGHT))))
+            (if (local.get $reset)
+              (then (local.set $next (f64.add (local.get $scroll) (f64.sub (local.get $rowTop) (local.get $visibleTop)))))
+              (else
+                (if (f64.lt (local.get $rowTop) (local.get $visibleTop))
+                  (then (local.set $next (f64.sub (local.get $scroll) (f64.sub (local.get $visibleTop) (local.get $rowTop))))))
+                (if (f64.gt (local.get $rowBottom) (local.get $visibleBottom))
+                  (then (local.set $next (f64.add (local.get $scroll) (f64.sub (local.get $rowBottom) (local.get $visibleBottom)))))))))))
+      (else (if (local.get $reset) (then (local.set $next (f64.const 0))))))
+    (if (f64.eq (local.get $next) (local.get $scroll)) (then (return (i32.const 0))))
+    (local.set $state (call $scrollGeometryState (call $scrollOwnerRequire (local.get $owner)) (local.get $snapshot) (local.get $list)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (call $scrollRequest (local.get $state)
+      (call $geometry_value (local.get $snapshot) (local.get $list) (global.get $GEOMETRY_SCROLL_LEFT))
+      (f64.max (f64.const 0) (f64.nearest (local.get $next))) (i32.const 0) (global.get $TEXT_SCROLL_SOURCE)))
+
+  ;; The select's frame needs to apply the list state (INPUT_ACTION_POPUP).
+  (func $selectListNotify (param $batch i32)
+    (if (i64.ne (global.get $selectListHost) (i64.const 0))
+      (then (call $datalistNotify (local.get $batch) (global.get $selectListHost)))))
+
+  ;; Where $target is in the shown list: its row element, -1 in the list
+  ;; outside an option's row, -2 outside the list.
+  (func $selectListRowAt (param $target i64) (result i32)
+    (local $index i32) (local $list i32) (local $row i32)
+    (if (i64.eqz (global.get $selectListShown)) (then (return (i32.const -2))))
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const -2))))
+    (local.set $list (i32.wrap_i64 (global.get $selectListShown)))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (if (call $selectIsPicker (local.get $list)) (then (return (call $selectPickerRowAt (local.get $index)))))
+    (if (i32.eq (local.get $index) (local.get $list)) (then (return (i32.const -1))))
+    (block $found (loop $ancestors
+      (if (i32.eqz (local.get $index)) (then (return (i32.const -2))))
+      (local.set $row (local.get $index))
+      (local.set $index (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br_if $found (i32.eq (local.get $index) (local.get $list)))
+      (br $ancestors)))
+    (if (call $findAttribute (call $slotNode (local.get $row)) (i32.const 0x036ffc0b) (i32.const 4))
+      (then (return (local.get $row))))
+    (i32.const -1))
+  ;; Where node $index is in the shown select popover: the option of the
+  ;; open select that holds it, -1 elsewhere in the popover (its own
+  ;; parts, an optgroup's legend, a separator), -2 on the select or
+  ;; outside it.
+  (func $selectPickerRowAt (param $index i32) (result i32)
+    (local $host i32) (local $option i32) (local $parent i32)
+    (local.set $host (i32.wrap_i64 (global.get $selectListHost)))
+    (if (i32.eq (local.get $index) (local.get $host)) (then (return (i32.const -2))))
+    (if (i32.eq (call $slotContainingRootIndex (local.get $index)) (i32.load offset=36 (call $slotNode (local.get $host))))
+      (then (return (i32.const -1))))
+    (block $done (loop $ancestors
+      (if (i32.and (i32.eqz (local.get $option)) (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6)))
+        (then (local.set $option (local.get $index))))
+      (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (i32.eq (local.get $parent) (local.get $host))
+        (then (return (select (local.get $option) (i32.const -1) (i32.ne (local.get $option) (i32.const 0))))))
+      (local.set $index (local.get $parent))
+      (br $ancestors)))
+    (i32.const -2))
+
+  ;; Chooses option $option of the open select, which closes its list
+  ;; (L4), as $selectChooseOption does. With a select popover, focus
+  ;; returns to the select.
+  (func $selectListChoose (param $batch i32) (param $option i32)
+    (local $host i64)
+    (local.set $host (global.get $selectListHost))
+    ;; A select popover closes after the choice's input and change, and its
+    ;; select then takes focus (Chrome); Sandom's list closes first.
+    (if (call $selectIsPicker (i32.wrap_i64 (global.get $selectListShown)))
+      (then
+        (if (local.get $option) (then (call $selectChooseOption (local.get $batch) (i32.wrap_i64 (local.get $host)) (local.get $option))))
+        (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_POPUP) (i32.const 0) (i32.const 0) (i32.const 1)
+          (local.get $host) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+        (call $inputQueueCall (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (local.get $host))
+        (return)))
+    (call $selectListClose)
+    (call $datalistNotify (local.get $batch) (local.get $host))
+    (if (i32.eqz (local.get $option)) (then (return)))
+    (call $selectChooseOption (local.get $batch) (i32.wrap_i64 (local.get $host)) (local.get $option)))
+
+  ;; Whether options $a and $b, either 0 for none, give a select different
+  ;; values: the same option, or two of the same value, do not.
+  (func $selectOptionValuesDiffer (param $a i32) (param $b i32) (result i32)
+    (local $copy i32) (local $length i32)
+    (if (i32.eq (local.get $a) (local.get $b)) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (local.get $a)) (i32.eqz (local.get $b))) (then (return (i32.const 1))))
+    (drop (call $inputControlValue (local.get $a)))
+    (local.set $length (global.get $outputLength))
+    (local.set $copy (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $copy) (global.get $outputPointer) (local.get $length))
+    (drop (call $inputControlValue (local.get $b)))
+    (i32.eqz (call $stringsEqual (local.get $copy) (local.get $length) (global.get $outputPointer) (global.get $outputLength))))
+
+  ;; Makes enabled option $option the one selected option of drop-down
+  ;; box $select; input then change fire when that changed the select's
+  ;; value. An option's own selectedness can become dirty without that
+  ;; (one the selected attribute selected, chosen again), and another
+  ;; option of the same value keeps the value; its selectedcontent still
+  ;; follows the option.
+  (func $selectChooseOption (param $batch i32) (param $select i32) (param $option i32)
+    (local $current i32) (local $before i32)
+    (if (call $inputControlDisabled (local.get $option)) (then (return)))
+    (local.set $before (call $selectSelectedOption (local.get $select)))
+    (local.set $current (local.get $select))
+    (block $done (loop $options
+      (local.set $current (call $inputControlNextOption (local.get $current) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (call $inputControlSetSelected (local.get $current) (i32.eq (local.get $current) (local.get $option)))
+        (then
+          (drop (call $elementStateInvalidate (call $handleForIndex (local.get $current)) (i32.const 0)))
+          (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_CHECKED_STATE) (i32.const 0) (i32.const 0) (i32.const 1)
+            (call $handleForIndex (local.get $current)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))))
+      (br $options)))
+    (if (i32.ne (local.get $before) (local.get $option)) (then (call $selectedContentMark (local.get $select))))
+    (if (call $selectOptionValuesDiffer (local.get $before) (local.get $option))
+      (then
+        (call $validityValueChangedBy (local.get $select) (i32.const 1))
+        (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (call $handleForIndex (local.get $select)))
+        (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (call $handleForIndex (local.get $select))))))
+
+  ;; The default action of a press on $target (L2, L4): on the open select
+  ;; it closes the list; a press on an enabled option's row chooses it;
+  ;; elsewhere in the list it does nothing, and in a select popover it
+  ;; moves focus only to what there takes focus; outside both it closes
+  ;; the list and goes on as a press there. A press on an enabled
+  ;; drop-down box focuses it and opens its list. Returns 1 when it took
+  ;; the press.
+  (func $selectListPress (param $batch i32) (param $target i64) (result i32)
+    (local $row i32) (local $index i32) (local $host i32) (local $focus i64)
+    (global.set $selectListPressOpened (i32.const 0))
+    (local.set $host (call $selectButtonHost (local.get $target)))
+    (if (i64.ne (global.get $selectListHost) (i64.const 0))
+      (then
+        (if (i32.eq (local.get $host) (i32.wrap_i64 (global.get $selectListHost)))
+          (then
+            (call $selectListNotify (local.get $batch))
+            (call $selectListClose)
+            (return (i32.const 1))))
+        (local.set $row (call $selectListRowAt (local.get $target)))
+        (if (i32.gt_s (local.get $row) (i32.const 0))
+          (then
+            ;; A select popover's option is chosen by the release
+            ;; ($selectListRelease) and focused by the press as any
+            ;; focusable element; Sandom's list takes the press.
+            (if (call $selectIsPicker (i32.wrap_i64 (global.get $selectListShown))) (then (return (i32.const 0))))
+            (local.set $index (call $selectListOptionOf (global.get $selectListShown) (i32.wrap_i64 (global.get $selectListHost)) (local.get $row)))
+            (if (i32.eqz (call $inputControlDisabled (local.get $index)))
+              (then (call $selectListChoose (local.get $batch) (local.get $index))))
+            (return (i32.const 1))))
+        (if (i32.eq (local.get $row) (i32.const -1))
+          (then
+            (local.set $focus (call $inputPointerFocusTarget (local.get $target)))
+            (return (i32.eqz (i32.and (i64.ne (local.get $focus) (i64.const 0))
+              (i32.ne (call $selectPickerHolds (i32.wrap_i64 (local.get $focus))) (i32.const 0)))))))
+        ;; A select popover closes by light dismiss, and the press goes on to
+        ;; what it hits, which may open another select; so does a press in
+        ;; another document. Sandom's list, as a browser's, takes the press
+        ;; that closes it.
+        (local.set $index (i32.or (call $selectContentsRenderBase (i32.wrap_i64 (global.get $selectListHost)))
+          (i64.ne (call $inputActivationDocument (i32.wrap_i64 (global.get $selectListHost)))
+            (call $inputActivationDocument (i32.wrap_i64 (local.get $target))))))
+        (call $selectListNotify (local.get $batch))
+        (call $selectListClose)
+        (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (call $inputControlDisabled (local.get $host)) (then (return (i32.const 0))))
+    (call $selectListOpen (i64.load offset=48 (local.get $batch)) (call $handleForIndex (local.get $host)))
+    (global.set $selectListPressOpened (i32.const 1))
+    ;; Focus goes straight to a select popover's active option; the select
+    ;; takes it otherwise (Chrome).
+    (if (i32.or (i32.eqz (global.get $selectListActive))
+          (i32.eqz (call $selectPickerOptionHost (global.get $selectListActive))))
+      (then
+        (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (i32.const 0) (i32.const 0) (i32.const 0)
+          (call $handleForIndex (local.get $host)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))))
+    (call $selectListNotify (local.get $batch))
+    (call $selectListFocusActive (local.get $batch))
+    (i32.const 1))
+
+  ;; Whether the last press opened the list: its release then chooses only
+  ;; after the pointer moved, so an option the picker places under the
+  ;; pointer is not chosen by the click that opened it.
+  (global $selectListPressOpened (mut i32) (i32.const 0))
+  ;; Whether a listener canceled the last mouseup (input-pointer.watpart
+  ;; phase 33): it cancels the release's choice.
+  (global $inputMouseUpCanceled (mut i32) (i32.const 0))
+  ;; The release of a press at $target: in an open select popover, a
+  ;; release on an enabled option chooses it (HTML: mouseup chooses), and
+  ;; so does a drag from the select's button to an option. $moved: the
+  ;; pointer moved more than the click slop since the press; $canceled: a
+  ;; listener canceled the mouseup.
+  (func $selectListRelease (param $batch i32) (param $target i64) (param $moved i32) (param $canceled i32)
+    (local $row i32) (local $option i32) (local $opened i32)
+    (local.set $opened (global.get $selectListPressOpened))
+    (global.set $selectListPressOpened (i32.const 0))
+    (if (local.get $canceled) (then (return)))
+    (if (i64.eqz (global.get $selectListHost)) (then (return)))
+    (if (i32.eqz (call $selectIsPicker (i32.wrap_i64 (global.get $selectListShown)))) (then (return)))
+    (if (i32.and (local.get $opened) (i32.eqz (local.get $moved))) (then (return)))
+    (local.set $row (call $selectListRowAt (local.get $target)))
+    (if (i32.le_s (local.get $row) (i32.const 0)) (then (return)))
+    (local.set $option (call $selectListOptionOf (global.get $selectListShown) (i32.wrap_i64 (global.get $selectListHost)) (local.get $row)))
+    (if (call $inputControlDisabled (local.get $option)) (then (return)))
+    (call $selectListChoose (local.get $batch) (local.get $option)))
+
+  ;; An accessibility press on option $index chooses it when it and its
+  ;; select are enabled: alone in a list box, and in a drop-down box as a
+  ;; choice in its list, closing an open one.
+  (func $inputAccessibilityOptionPress (param $batch i32) (param $index i32)
+    (local $select i32)
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e580d) (i32.const 6))) (then (return)))
+    (local.set $select (call $inputControlOwnerSelect (local.get $index)))
+    (if (i32.eqz (local.get $select)) (then (return)))
+    (if (i32.or (call $inputControlDisabled (local.get $select)) (call $inputControlDisabled (local.get $index))) (then (return)))
+    (if (call $listBoxOf (local.get $index))
+      (then (call $listBoxSelectOnly (local.get $batch) (local.get $select) (local.get $index)) (return)))
+    (if (call $selectListOpenFor (local.get $select))
+      (then (call $selectListChoose (local.get $batch) (local.get $index)) (return)))
+    (call $selectChooseOption (local.get $batch) (local.get $select) (local.get $index)))
+
+  ;; Pointer event $event at $target: the list of a browser is not part of
+  ;; the page, so the page sees no event at it (returns 1). A pointer that
+  ;; moves over an option's row (pointerover 3, pointermove 11) makes it
+  ;; the active row (L4). A select popover is the page's: its options take
+  ;; their events.
+  (func $selectListPointerEvent (param $batch i32) (param $event i32) (param $target i64) (result i32)
+    (local $row i32) (local $option i32)
+    (if (i64.ne (global.get $selectListShown) (i64.const 0))
+      (then (if (call $selectIsPicker (i32.wrap_i64 (global.get $selectListShown))) (then (return (i32.const 0))))))
+    (local.set $row (call $selectListRowAt (local.get $target)))
+    (if (i32.eq (local.get $row) (i32.const -2)) (then (return (i32.const 0))))
+    (if (i32.and (i32.gt_s (local.get $row) (i32.const 0))
+          (i32.or (i32.eq (local.get $event) (i32.const 3)) (i32.eq (local.get $event) (i32.const 11))))
+      (then
+        (local.set $option (call $selectListOptionOf (global.get $selectListShown) (i32.wrap_i64 (global.get $selectListHost)) (local.get $row)))
+        (if (i32.and (i32.ne (local.get $option) (global.get $selectListActive))
+              (i32.eqz (call $inputControlDisabled (local.get $option))))
+          (then
+            (global.set $selectListActive (local.get $option))
+            (call $selectListNotify (local.get $batch))))))
+    (i32.const 1))
+
+  ;; A key on drop-down box $index with focus (L2, L4, L5, L11). $command
+  ;; is the platform's (mac 1 when the arrows and Enter open the list).
+  ;; Closed: Alt+ArrowDown, Alt+ArrowUp, F4 and Space open the list, and on
+  ;; mac ArrowDown, ArrowUp and Enter; every arrow opens a select popover,
+  ;; as Chrome's customizable select does. Open: the arrows, Home, End,
+  ;; PageUp and PageDown move the active row over enabled options; Enter,
+  ;; Space and Tab choose it and close the list (Tab then moves focus on,
+  ;; returning 0), while Tab and Shift+Tab close a select popover with no
+  ;; choice; Escape closes it. Returns 1 when it took the key.
+  (func $selectListKey (param $batch i32) (param $index i32) (param $key i32) (param $flags i32) (param $mac i32) (result i32)
+    (local $alt i32) (local $option i32) (local $step i32) (local $count i32) (local $mode i32) (local $base i32)
+    (local.set $alt (i32.ne (i32.and (local.get $flags) (i32.const 4)) (i32.const 0)))
+    (if (i32.eqz (call $selectListOpenFor (local.get $index)))
+      (then
+        (local.set $base (call $selectContentsRenderBase (local.get $index)))
+        ;; Every select: Alt+ArrowUp or Alt+ArrowDown, F4 and Space. Sandom's
+        ;; list on mac: ArrowUp, ArrowDown and Enter. A select popover: every
+        ;; arrow, and Enter except on mac (Chrome's customizable select).
+        (if (i32.or
+              (i32.or
+                (i32.or (i32.and (local.get $alt) (i32.or (i32.eq (local.get $key) (i32.const 3)) (i32.eq (local.get $key) (i32.const 4))))
+                  (i32.or (i32.eq (local.get $key) (i32.const 17)) (i32.eq (local.get $key) (i32.const 9))))
+                (i32.and (i32.and (local.get $mac) (i32.eqz (local.get $base)))
+                  (i32.or (i32.or (i32.eq (local.get $key) (i32.const 3)) (i32.eq (local.get $key) (i32.const 4)))
+                    (i32.eq (local.get $key) (i32.const 11)))))
+              (i32.and (local.get $base)
+                (i32.or (i32.and (i32.ge_u (local.get $key) (i32.const 1)) (i32.le_u (local.get $key) (i32.const 4)))
+                  (i32.and (i32.eq (local.get $key) (i32.const 11)) (i32.eqz (local.get $mac))))))
+          (then
+            (call $selectListOpen (i64.load offset=48 (local.get $batch)) (call $handleForIndex (local.get $index)))
+            (call $selectListNotify (local.get $batch))
+            (call $selectListFocusActive (local.get $batch))
+            (return (i32.const 1))))
+        (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $key) (i32.const 10)) (call $selectIsPicker (i32.wrap_i64 (global.get $selectListShown))))
+      (then (call $selectListNotify (local.get $batch)) (call $selectListClose) (return (i32.const 0))))
+    ;; Escape and Alt+an arrow close without a choice; focus returns to the
+    ;; select from a select popover's option.
+    (if (i32.or (i32.eq (local.get $key) (i32.const 14))
+          (i32.and (local.get $alt) (i32.or (i32.eq (local.get $key) (i32.const 3)) (i32.eq (local.get $key) (i32.const 4)))))
+      (then
+        (if (call $selectIsPicker (i32.wrap_i64 (global.get $selectListShown)))
+          (then (call $inputQueueCall (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (global.get $selectListHost))))
+        (call $selectListNotify (local.get $batch)) (call $selectListClose) (return (i32.const 1))))
+    (if (i32.or (i32.or (i32.eq (local.get $key) (i32.const 9)) (i32.eq (local.get $key) (i32.const 11))) (i32.eq (local.get $key) (i32.const 10)))
+      (then
+        (call $selectListChoose (local.get $batch) (global.get $selectListActive))
+        (return (i32.ne (local.get $key) (i32.const 10)))))
+    ;; In a vertical writing mode the options run along the block axis:
+    ;; ArrowLeft and ArrowRight move as ArrowUp and ArrowDown do, the next
+    ;; option leftward in vertical-rl and rightward in vertical-lr.
+    (if (i32.and (i32.ge_u (local.get $key) (i32.const 1)) (i32.le_u (local.get $key) (i32.const 2)))
+      (then
+        (local.set $mode (call $selectWritingMode (local.get $index)))
+        (if (i32.eqz (local.get $mode)) (then (return (i32.const 1))))
+        (local.set $step (select (i32.const 1) (i32.const -1)
+          (i32.eq (local.get $key) (select (i32.const 1) (i32.const 2) (i32.eq (local.get $mode) (i32.const 1)))))))
+      (else
+        (if (i32.gt_u (local.get $key) (i32.const 8)) (then (return (i32.const 1))))
+        (local.set $step
+          (if (result i32) (i32.eq (local.get $key) (i32.const 3)) (then (i32.const -1))
+            (else (if (result i32) (i32.eq (local.get $key) (i32.const 4)) (then (i32.const 1))
+              (else (if (result i32) (i32.eq (local.get $key) (i32.const 5)) (then (i32.const -19))
+                (else (if (result i32) (i32.eq (local.get $key) (i32.const 6)) (then (i32.const 19))
+                  (else (select (i32.const -100000) (i32.const 100000) (i32.eq (local.get $key) (i32.const 7))))))))))))))
+    (local.set $option (call $listBoxStep (local.get $index) (global.get $selectListActive) (local.get $step)))
+    (if (i32.and (i32.ne (local.get $option) (i32.const 0)) (i32.ne (local.get $option) (global.get $selectListActive)))
+      (then (call $selectListActivate (local.get $batch) (local.get $option))))
+    (i32.const 1))
+
+  ;; The writing mode of select $index: 0 horizontal, 1 vertical-rl (and
+  ;; sideways-rl), 2 vertical-lr (and sideways-lr) (context.watpart).
+  (func $selectWritingMode (param $index i32) (result i32)
+    (local $record i32)
+    (local.set $record (i32.load offset=184 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.load offset=88 (local.get $record)))
+
+  ;; The focused element of a document went from $previous: an open list
+  ;; whose select loses focus closes (L4). Focus that moves between a
+  ;; select and the options of its select popover keeps it open.
+  (func $selectListFocusChanged (param $previous i64) (param $next i64)
+    (local $host i32) (local $from i32) (local $to i32)
+    (if (i64.eqz (global.get $selectListHost)) (then (return)))
+    (local.set $host (i32.wrap_i64 (global.get $selectListHost)))
+    (local.set $from (i32.wrap_i64 (local.get $previous)))
+    (local.set $to (i32.wrap_i64 (local.get $next)))
+    (if (i32.eqz (i32.or (i32.eq (local.get $from) (local.get $host))
+          (i32.eq (call $selectPickerHolds (local.get $from)) (local.get $host))))
+      (then (return)))
+    (if (i32.or (i32.eq (local.get $to) (local.get $host))
+          (i32.eq (call $selectPickerHolds (local.get $to)) (local.get $host)))
+      (then (return)))
+    (call $selectListClose))
+
+  ;; The open select whose base-appearance picker holds element $index, or
+  ;; 0: a descendant of the select other than its first child button and
+  ;; what that button holds, which the select button slot takes.
+  (func $selectPickerHolds (param $index i32) (result i32)
+    (local $host i32) (local $child i32) (local $parent i32)
+    (if (i32.eqz (call $datalistLive (global.get $selectListHost))) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (local.set $host (i32.wrap_i64 (global.get $selectListHost)))
+    (if (i32.eqz (call $selectContentsRenderBase (local.get $host))) (then (return (i32.const 0))))
+    (local.set $child (local.get $index))
+    (block $done (loop $ancestors
+      (local.set $parent (i32.load offset=16 (call $slotNode (local.get $child))))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (if (i32.eq (local.get $parent) (local.get $host))
+        (then
+          (if (i32.and (i32.eq (local.get $child) (call $selectFirstChildElement (local.get $host)))
+                (call $inputControlTag (local.get $child) (i32.const 0x036e42c0) (i32.const 6)))
+            (then (return (i32.const 0))))
+          (return (local.get $host))))
+      (local.set $child (local.get $parent))
+      (br $ancestors)))
+    (i32.const 0))

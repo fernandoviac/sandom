@@ -1,0 +1,727 @@
+  ;; The text geometry of the engine's last emission, captured before any
+  ;; other engine writer can run: one
+  ;; operation per text command without the text-shadow flag, in paint
+  ;; order, with its glyphs in visual order. Coordinates are CSS px, as the
+  ;; engine lays out.
+  ;;
+  ;; Operation record (80 bytes): u32 source row (the prepared run's source
+  ;; id; the emitted row for a row without a run), u32 first glyph, u32
+  ;; glyph count, u32 1 for a right-to-left run, then f64 x, y, width and
+  ;; height of its line rectangle, then u64 its owner node's handle and u32
+  ;; its owner kind (geometry_text_capture), u32 the emitted row, then f64
+  ;; top and height of its text box (a query emit's; 0 otherwise).
+  ;; Glyph record (24 bytes): f64 x, f64 width, u32 source start, u32 source
+  ;; end, in UTF-16 code units of the owner text node's data as the
+  ;; publication holds it, for a run whose owner is a text node (the
+  ;; prepared run's source offsets, result offset 36), and of the prepared
+  ;; run otherwise. Adjacent glyphs that one scalar of the node's data gave
+  ;; (the two S of an uppercase ß) are one glyph record, as in Blink.
+  (global $textCaptureOperations (mut i32) (i32.const 0))
+  (global $textCaptureOperationCapacity (mut i32) (i32.const 0))
+  (global $textCaptureOperationCount (mut i32) (i32.const 0))
+  (global $textCaptureGlyphs (mut i32) (i32.const 0))
+  (global $textCaptureGlyphCapacity (mut i32) (i32.const 0))
+  (global $textCaptureGlyphCount (mut i32) (i32.const 0))
+  ;; Per UTF-8 byte of the current run: its UTF-16 offset.
+  (global $textCaptureUnits (mut i32) (i32.const 0))
+  (global $textCaptureUnitCapacity (mut i32) (i32.const 0))
+  ;; The run that $textCaptureUnitTable last read in this scan (its bytes,
+  ;; 0 for none, and length) and its result: the text commands of the
+  ;; lines of one run share it, so a scan reads each run once.
+  (global $textCaptureUnitRun (mut i32) (i32.const 0))
+  (global $textCaptureUnitRunLength (mut i32) (i32.const 0))
+  (global $textCaptureUnitResult (mut i32) (i32.const 0))
+  ;; Bytes of prepared runs and source texts that the unit tables and the
+  ;; grapheme boundary marks of the last scan read
+  ;; (geometry_text_capture_steps).
+  (global $textCaptureUnitSteps (mut i32) (i32.const 0))
+  (func (export "geometry_text_capture_steps") (result i32) (global.get $textCaptureUnitSteps))
+  ;; Per prepared byte of the run $textCaptureBoundaryRun and its end: 1 at
+  ;; a grapheme cluster boundary ($textCaptureBoundaryMarks), then the
+  ;; boundary marks of its source text.
+  (global $textCaptureBoundaries (mut i32) (i32.const 0))
+  (global $textCaptureBoundaryCapacity (mut i32) (i32.const 0))
+  (global $textCaptureBoundaryRun (mut i32) (i32.const 0))
+  (global $textCaptureFailedOffset (mut i32) (i32.const 0))
+  ;; A query emit's scan (geometry_text_store_query): its glyph entries hold
+  ;; px.
+  (global $textCaptureQuery (mut i32) (i32.const 0))
+  ;; The publication of the scan's owners, or 0 for an authored scene. The
+  ;; source offsets of a run whose owner is a text node are the prepared
+  ;; run's source offsets.
+  (global $textCapturePublication (mut i32) (i32.const 0))
+
+  (data (i32.const 0x036cd1a0) "text geometry: the text command at byte \00")
+  (data (i32.const 0x036cd1d0) " has no node marker before it\00")
+  (data (i32.const 0x036cd1f0) " under node \00")
+  (data (i32.const 0x036cd200) " has glyphs, but the node carries no prepared text run\00")
+  (data (i32.const 0x036cd240) "text geometry: the command at byte \00")
+  (data (i32.const 0x036cd270) " is unknown or truncated\00")
+
+  ;; A buffer of at least $count records of $size bytes, grown by doubling
+  ;; from $buffer of $capacity records; its contents are kept. 0 when it
+  ;; cannot grow.
+  (func $textCaptureGrow (param $buffer i32) (param $capacity i32) (param $count i32) (param $size i32) (result i32 i32)
+    (local $grown i32) (local $next i32)
+    (if (i32.le_u (local.get $count) (local.get $capacity)) (then (return (local.get $buffer) (local.get $capacity))))
+    (local.set $next (select (local.get $capacity) (i32.const 64) (local.get $capacity)))
+    (block $sized (loop $double
+      (br_if $sized (i32.ge_u (local.get $next) (local.get $count)))
+      (local.set $next (i32.shl (local.get $next) (i32.const 1)))
+      (br $double)))
+    (local.set $grown (call $tryAllocate (i32.mul (local.get $next) (local.get $size))))
+    (if (i32.eqz (local.get $grown)) (then (return (i32.const 0) (i32.const 0))))
+    (if (local.get $buffer)
+      (then
+        (memory.copy (local.get $grown) (local.get $buffer) (i32.mul (local.get $capacity) (local.get $size)))
+        (call $free (local.get $buffer))))
+    (local.get $grown) (local.get $next))
+
+  ;; The UTF-16 offset of each UTF-8 byte of the $length bytes at $bytes,
+  ;; and of their end, in $textCaptureUnits. Returns 0 for ASCII text (the
+  ;; offsets are the byte offsets), 1 with the table, -1 when it cannot grow.
+  ;; The run of the last call gives its result again.
+  (func $textCaptureUnitTable (param $bytes i32) (param $length i32) (result i32)
+    (local $index i32) (local $units i32) (local $byte i32) (local $ascii i32) (local $grown i32) (local $capacity i32)
+    (if (i32.and (i32.eq (local.get $bytes) (global.get $textCaptureUnitRun))
+          (i32.eq (local.get $length) (global.get $textCaptureUnitRunLength)))
+      (then (return (global.get $textCaptureUnitResult))))
+    (global.set $textCaptureUnitRun (local.get $bytes))
+    (global.set $textCaptureUnitRunLength (local.get $length))
+    (global.set $textCaptureUnitResult (i32.const 0))
+    (local.set $ascii (i32.const 1))
+    (block $scanned (loop $scan
+      (br_if $scanned (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.ge_u (i32.load8_u (i32.add (local.get $bytes) (local.get $index))) (i32.const 0x80))
+        (then (local.set $ascii (i32.const 0)) (br $scanned)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (global.set $textCaptureUnitSteps (i32.add (global.get $textCaptureUnitSteps) (local.get $index)))
+    (if (local.get $ascii) (then (return (i32.const 0))))
+    (call $textCaptureGrow (global.get $textCaptureUnits) (global.get $textCaptureUnitCapacity)
+      (i32.add (local.get $length) (i32.const 1)) (i32.const 4))
+    (local.set $capacity)
+    (local.set $grown)
+    (if (i32.eqz (local.get $grown)) (then (global.set $textCaptureUnitRun (i32.const 0)) (return (i32.const -1))))
+    (global.set $textCaptureUnits (local.get $grown))
+    (global.set $textCaptureUnitCapacity (local.get $capacity))
+    (local.set $index (i32.const 0))
+    (block $done (loop $bytesLoop
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (i32.store (i32.add (global.get $textCaptureUnits) (i32.shl (local.get $index) (i32.const 2))) (local.get $units))
+      (local.set $byte (i32.load8_u (i32.add (local.get $bytes) (local.get $index))))
+      ;; A code unit begins at every non-continuation byte; a 4-byte
+      ;; sequence (astral) is a surrogate pair.
+      (if (i32.ne (i32.and (local.get $byte) (i32.const 0xc0)) (i32.const 0x80))
+        (then (local.set $units (i32.add (local.get $units) (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 0xf0)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytesLoop)))
+    (i32.store (i32.add (global.get $textCaptureUnits) (i32.shl (local.get $length) (i32.const 2))) (local.get $units))
+    (global.set $textCaptureUnitSteps (i32.add (global.get $textCaptureUnitSteps) (local.get $length)))
+    (global.set $textCaptureUnitResult (i32.const 1))
+    (i32.const 1))
+
+  ;; Scans the $bytes command bytes of the last emission, whose prepared
+  ;; text runs are the batch results at $results (40-byte records per row,
+  ;; src/wasm/text-preparation-interface.js: bytes at 0, length at 4, source
+  ;; id at 16), into the scratch stores. Returns the operation count, or -1
+  ;; after an error.
+  (func $textCaptureScan (param $bytes i32) (param $results i32) (result i32)
+    (local $offset i32) (local $size i32) (local $command i32) (local $row i32) (local $hasRow i32)
+    (local $glyphCount i32) (local $glyphs i32) (local $result i32) (local $runBytes i32) (local $runLength i32)
+    (local $table i32) (local $operation i32) (local $glyph i32) (local $entry i32) (local $index i32)
+    (local $fontSize f64) (local $unitsPerEm f64) (local $x f64) (local $width f64) (local $end f64)
+    (local $start i32) (local $last i32) (local $sourceStart i32) (local $sourceEnd i32) (local $source i32)
+    (local $grown i32) (local $capacity i32) (local $mapping i32) (local $preparedLength i32) (local $written i32)
+    (local $rawStart i32) (local $previousRaw i32) (local $previous i32) (local $merged f64)
+    (local $ownerKind i32) (local $ownerHandle i64) (local $baseline f64) (local $ascent f64) (local $descent f64)
+    (local $rtl i32) (local $runMapping i32) (local $runSource i32) (local $runSourceLength i32)
+    (local $glyphX f64) (local $advance f64) (local $pieces i32) (local $at i32) (local $piece i32) (local $next i32)
+    (local $pieceX f64) (local $pieceWidth f64) (local $join i32) (local $stickyX f64) (local $stickyY f64)
+    (call $beginOperation)
+    (global.set $textCaptureOperationCount (i32.const 0))
+    (global.set $textCaptureGlyphCount (i32.const 0))
+    (global.set $textCaptureUnitRun (i32.const 0))
+    (global.set $textCaptureUnitSteps (i32.const 0))
+    (global.set $textCaptureBoundaryRun (i32.const 0))
+    (block $done (loop $commands
+      (br_if $done (i32.ge_u (local.get $offset) (local.get $bytes)))
+      (local.set $command (i32.add (global.get $renderer_engine_COMMAND_BUFFER_BASE) (local.get $offset)))
+      (local.set $size (call $renderer_engine_rasterCommandSize (local.get $command) (i32.sub (local.get $bytes) (local.get $offset))))
+      (if (i32.eqz (local.get $size))
+        (then
+          (call $textBegin)
+          (call $textAppendPiece (i32.const 0x036cd240))
+          (call $textAppendNumber (f64.convert_i32_u (local.get $offset)))
+          (call $textAppendPiece (i32.const 0x036cd270))
+          (call $textFail (i32.const 18))
+          (return (i32.const -1))))
+      ;; The bytes under a sticky scope lack its offset, which the scroll
+      ;; table adds: a query's text takes it here. A frame's text keeps the
+      ;; place the bytes give, and its store translates each sticky owner
+      ;; (geometry-text-store.watpart $textStoreStickyTranslate).
+      (if (i32.and (global.get $textCaptureQuery)
+            (i32.eq (i32.load8_u (local.get $command)) (global.get $renderer_engine_CMD_SET_SCROLL)))
+        (then
+          (local.set $stickyX (call $renderer_engine_stickyReferenceOffset
+            (i32.load16_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_SET_SCROLL_OFFSET_REF))) (i32.const 0)))
+          (local.set $stickyY (call $renderer_engine_stickyReferenceOffset
+            (i32.load16_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_SET_SCROLL_OFFSET_REF))) (i32.const 1)))))
+      (if (i32.eq (i32.load8_u (local.get $command)) (global.get $renderer_engine_CMD_SET_NODE))
+        (then
+          (local.set $row (i32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_SET_NODE_OFFSET_INDEX))))
+          (local.set $hasRow (i32.const 1))))
+      (if (i32.and
+            (i32.eq (i32.load8_u (local.get $command)) (global.get $renderer_engine_CMD_TEXT))
+            (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_FLAGS)))
+              (global.get $renderer_engine_CMD_TEXT_FLAG_TEXT_SHADOW))))
+        (then
+          (if (i32.eqz (local.get $hasRow))
+            (then
+              (call $textBegin)
+              (call $textAppendPiece (i32.const 0x036cd1a0))
+              (call $textAppendNumber (f64.convert_i32_u (local.get $offset)))
+              (call $textAppendPiece (i32.const 0x036cd1d0))
+              (call $textFail (i32.const 18))
+              (return (i32.const -1))))
+          (local.set $glyphCount (i32.load16_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_GCOUNT))))
+          (local.set $glyphs (i32.add (global.get $renderer_engine_GLYPH_BUFFER_BASE)
+            (i32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_GOFF)))))
+          ;; A row has a prepared run when it is a text row.
+          (local.set $result (i32.const 0))
+          (if (i32.eq (i32.load8_u (i32.add (i32.add (global.get $ENGINE_LAYOUT_BUFFER_BASE)
+                (i32.mul (local.get $row) (global.get $ENGINE_LAYOUT_NODE_SIZE))) (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY)))
+                (global.get $ENGINE_DISPLAY_TEXT))
+            (then (local.set $result (i32.add (local.get $results) (i32.mul (local.get $row) (i32.const 40))))))
+          ;; Glyphs of a row without a run (MathML operators) name no source
+          ;; bytes: their cluster ends are 0.
+          (local.set $last (i32.const 0))
+          (if (i32.eqz (local.get $result))
+            (then
+              (local.set $index (i32.const 0))
+              (block $ends (loop $endLoop
+                (br_if $ends (i32.ge_u (local.get $index) (local.get $glyphCount)))
+                (local.set $last (i32.or (local.get $last)
+                  (i32.load (i32.add (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $renderer_engine_GLYPH_ENTRY_SIZE)))
+                    (global.get $renderer_engine_GLYPH_OFFSET_CLUSTER_END)))))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br $endLoop)))))
+          (if (i32.and (i32.eqz (local.get $result)) (i32.ne (local.get $last) (i32.const 0)))
+            (then
+              (call $textBegin)
+              (call $textAppendPiece (i32.const 0x036cd1a0))
+              (call $textAppendNumber (f64.convert_i32_u (local.get $offset)))
+              (call $textAppendPiece (i32.const 0x036cd1f0))
+              (call $textAppendNumber (f64.convert_i32_u (local.get $row)))
+              (call $textAppendPiece (i32.const 0x036cd200))
+              (call $textFail (i32.const 18))
+              (return (i32.const -1))))
+          (local.set $table (i32.const 0))
+          (local.set $source (local.get $row))
+          (if (local.get $result)
+            (then
+              (local.set $runBytes (i32.load (local.get $result)))
+              (local.set $runLength (i32.load offset=4 (local.get $result)))
+              (local.set $source (i32.load offset=16 (local.get $result)))
+              (local.set $table (call $textCaptureUnitTable (local.get $runBytes) (local.get $runLength)))
+              (if (i32.lt_s (local.get $table) (i32.const 0)) (then (call $resourceError) (return (i32.const -1))))))
+          ;; The offsets of a run whose owner is a text node are UTF-16
+          ;; offsets of the node's data as the frame's publication holds
+          ;; it: the prepared run's source offsets map each prepared byte
+          ;; through white-space collapsing and text-transform. The live
+          ;; data of the node can differ from that text (a page script that
+          ;; replaced it after the publication), so the node's data does
+          ;; not give the offsets.
+          (local.set $mapping (i32.const 0))
+          (if (i32.and (i32.ne (global.get $textCapturePublication) (i32.const 0)) (i32.ne (local.get $result) (i32.const 0)))
+            (then
+              (call $textCaptureOwner (global.get $textCapturePublication) (local.get $source))
+              (local.set $ownerKind) (local.set $ownerHandle)
+              (if (i32.eq (local.get $ownerKind) (i32.const 2))
+                (then
+                  (local.set $mapping (i32.load offset=36 (local.get $result)))
+                  (local.set $preparedLength (local.get $runLength)))
+                (else (if (global.get $textCaptureQuery) (then (local.set $table (i32.const 0))))))))
+          ;; Grow the operation and glyph stores.
+          (call $textCaptureGrow (global.get $textCaptureOperations) (global.get $textCaptureOperationCapacity)
+            (i32.add (global.get $textCaptureOperationCount) (i32.const 1)) (i32.const 80))
+          (local.set $capacity) (local.set $grown)
+          (if (i32.eqz (local.get $grown)) (then (call $resourceError) (return (i32.const -1))))
+          (global.set $textCaptureOperations (local.get $grown))
+          (global.set $textCaptureOperationCapacity (local.get $capacity))
+          (call $textCaptureGrow (global.get $textCaptureGlyphs) (global.get $textCaptureGlyphCapacity)
+            (i32.add (global.get $textCaptureGlyphCount) (local.get $glyphCount)) (i32.const 24))
+          (local.set $capacity) (local.set $grown)
+          (if (i32.eqz (local.get $grown)) (then (call $resourceError) (return (i32.const -1))))
+          (global.set $textCaptureGlyphs (local.get $grown))
+          (global.set $textCaptureGlyphCapacity (local.get $capacity))
+          (local.set $fontSize (f64.promote_f32 (call $renderer_engine_effectiveFontSize
+            (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_FSIZE))))))
+          (local.set $unitsPerEm (f64.convert_i32_u (i32.load16_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_UPEM)))))
+          ;; A query emit's glyph entries hold px.
+          (if (global.get $textCaptureQuery)
+            (then (local.set $fontSize (f64.const 1)) (local.set $unitsPerEm (f64.const 1))))
+          (local.set $x (f64.add (local.get $stickyX)
+            (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_X))))))
+          (local.set $width (f64.const 0))
+          (local.set $operation (i32.add (global.get $textCaptureOperations) (i32.mul (global.get $textCaptureOperationCount) (i32.const 80))))
+          (i32.store (local.get $operation) (local.get $source))
+          (i32.store offset=4 (local.get $operation) (global.get $textCaptureGlyphCount))
+          (i32.store offset=8 (local.get $operation) (local.get $glyphCount))
+          ;; A right-to-left run's glyphs come in visual order, with
+          ;; decreasing cluster offsets.
+          (i32.store offset=12 (local.get $operation)
+            (i32.and (i32.gt_u (local.get $glyphCount) (i32.const 1))
+              (i32.gt_u
+                (i32.load (i32.add (local.get $glyphs) (global.get $renderer_engine_GLYPH_OFFSET_CLUSTER_START)))
+                (i32.load (i32.add (i32.add (local.get $glyphs)
+                  (i32.mul (i32.sub (local.get $glyphCount) (i32.const 1)) (global.get $renderer_engine_GLYPH_ENTRY_SIZE)))
+                  (global.get $renderer_engine_GLYPH_OFFSET_CLUSTER_START))))))
+          ;; The glyph entries stand at grapheme cluster boundaries (UAX
+          ;; #29), as Blink places carets. A glyph whose cluster holds more
+          ;; than one grapheme cluster becomes one entry per grapheme, which
+          ;; divide its advance equally, as Blink places carets inside a
+          ;; ligature. A glyph whose cluster starts inside a grapheme
+          ;; cluster joins the entry before it in logical order, so a
+          ;; grapheme that spans shaping clusters ("x\u200c\u0301") is one
+          ;; entry. The run's source text decides the boundaries, where a
+          ;; lone surrogate is Control ($textCaptureBoundaryMarks, once per
+          ;; run).
+          (local.set $rtl (i32.load offset=12 (local.get $operation)))
+          (local.set $runMapping (i32.const 0))
+          (local.set $runSource (i32.const 0))
+          (local.set $runSourceLength (i32.const 0))
+          (if (local.get $result)
+            (then
+              (if (i32.and (i32.ne (global.get $textCapturePublication) (i32.const 0))
+                    (i32.lt_u (local.get $row) (global.get $directTextRunCount)))
+                (then
+                  (local.set $runMapping (i32.load offset=8 (local.get $result)))
+                  (local.set $runSource (i32.load (i32.add (global.get $directTextRuns) (i32.mul (local.get $row) (i32.const 40)))))
+                  (local.set $runSourceLength (i32.load offset=4 (i32.add (global.get $directTextRuns) (i32.mul (local.get $row) (i32.const 40)))))))
+              (if (i32.ne (global.get $textCaptureBoundaryRun) (local.get $result))
+                (then
+                  (if (i32.eqz (call $textCaptureBoundaryMarks (local.get $runBytes) (local.get $runLength) (local.get $runMapping)
+                        (local.get $runSource) (local.get $runSourceLength)))
+                    (then (call $resourceError) (return (i32.const -1))))
+                  (global.set $textCaptureBoundaryRun (local.get $result))))))
+          (local.set $written (i32.const 0))
+          (local.set $index (i32.const 0))
+          (block $glyphsDone (loop $glyphLoop
+            (br_if $glyphsDone (i32.ge_u (local.get $index) (local.get $glyphCount)))
+            (local.set $entry (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $renderer_engine_GLYPH_ENTRY_SIZE))))
+            (local.set $end (f64.add
+              (f64.promote_f32 (f32.load (i32.add (local.get $entry) (global.get $renderer_engine_GLYPH_OFFSET_X_OFFSET))))
+              (f64.promote_f32 (f32.load (i32.add (local.get $entry) (global.get $renderer_engine_GLYPH_OFFSET_X_ADVANCE))))))
+            (local.set $width (f64.max (local.get $width) (local.get $end)))
+            (local.set $glyphX (f64.add (local.get $x)
+              (f64.div (f64.mul (f64.promote_f32 (f32.load (i32.add (local.get $entry) (global.get $renderer_engine_GLYPH_OFFSET_X_OFFSET))))
+                (local.get $fontSize)) (local.get $unitsPerEm))))
+            (local.set $advance
+              (f64.div (f64.mul (f64.promote_f32 (f32.load (i32.add (local.get $entry) (global.get $renderer_engine_GLYPH_OFFSET_X_ADVANCE))))
+                (local.get $fontSize)) (local.get $unitsPerEm)))
+            (local.set $sourceStart (i32.load (i32.add (local.get $entry) (global.get $renderer_engine_GLYPH_OFFSET_CLUSTER_START))))
+            (local.set $sourceEnd (i32.load (i32.add (local.get $entry) (global.get $renderer_engine_GLYPH_OFFSET_CLUSTER_END))))
+            ;; The graphemes of the cluster: one more than the boundaries
+            ;; inside it.
+            (local.set $pieces (i32.const 1))
+            (if (local.get $result)
+              (then
+                (local.set $at (i32.add (local.get $sourceStart) (i32.const 1)))
+                (block $counted (loop $countPieces
+                  (br_if $counted (i32.ge_u (local.get $at) (local.get $sourceEnd)))
+                  (local.set $pieces (i32.add (local.get $pieces)
+                    (i32.load8_u (i32.add (global.get $textCaptureBoundaries) (local.get $at)))))
+                  (local.set $at (i32.add (local.get $at) (i32.const 1)))
+                  (br $countPieces)))
+                (if (i32.gt_u (local.get $pieces) (i32.const 1))
+                  (then
+                    (call $textCaptureGrow (global.get $textCaptureGlyphs) (global.get $textCaptureGlyphCapacity)
+                      (i32.add (i32.add (global.get $textCaptureGlyphCount) (local.get $written))
+                        (i32.add (local.get $pieces) (i32.sub (local.get $glyphCount) (local.get $index))))
+                      (i32.const 24))
+                    (local.set $capacity) (local.set $grown)
+                    (if (i32.eqz (local.get $grown)) (then (call $resourceError) (return (i32.const -1))))
+                    (global.set $textCaptureGlyphs (local.get $grown))
+                    (global.set $textCaptureGlyphCapacity (local.get $capacity))))))
+            ;; The pieces in visual order, from the cluster edge at the
+            ;; glyph's left: its start, or a right-to-left glyph's end.
+            (local.set $piece (i32.const 0))
+            (local.set $at (select (local.get $sourceEnd) (local.get $sourceStart) (local.get $rtl)))
+            (block $piecesDone (loop $pieceLoop
+              (br_if $piecesDone (i32.ge_u (local.get $piece) (local.get $pieces)))
+              (local.set $next (select (local.get $sourceStart) (local.get $sourceEnd) (local.get $rtl)))
+              (if (i32.lt_u (i32.add (local.get $piece) (i32.const 1)) (local.get $pieces))
+                (then
+                  (local.set $next (local.get $at))
+                  (block $found (loop $seek
+                    (local.set $next (select (i32.sub (local.get $next) (i32.const 1)) (i32.add (local.get $next) (i32.const 1)) (local.get $rtl)))
+                    (br_if $found (i32.load8_u (i32.add (global.get $textCaptureBoundaries) (local.get $next))))
+                    (br $seek)))))
+              (local.set $pieceX (f64.add (local.get $glyphX)
+                (f64.div (f64.mul (local.get $advance) (f64.convert_i32_u (local.get $piece))) (f64.convert_i32_u (local.get $pieces)))))
+              (local.set $pieceWidth (f64.div (local.get $advance) (f64.convert_i32_u (local.get $pieces))))
+              ;; The piece's prepared bytes [$rawStart, $last) in logical
+              ;; order, as offsets of the node's data, or of the prepared run.
+              (local.set $rawStart (select (local.get $next) (local.get $at) (local.get $rtl)))
+              (local.set $start (local.get $rawStart))
+              (local.set $last (select (local.get $at) (local.get $next) (local.get $rtl)))
+              (if (local.get $mapping)
+                (then
+                  ;; An end inside the prepared bytes of one node scalar
+                  ;; moves to the end of that scalar.
+                  (block $boundary (loop $inside
+                    (br_if $boundary (i32.or (i32.eqz (local.get $last)) (i32.ge_u (local.get $last) (local.get $preparedLength))))
+                    (br_if $boundary (i32.ne
+                      (i32.load (i32.add (local.get $mapping) (i32.shl (local.get $last) (i32.const 2))))
+                      (i32.load (i32.add (local.get $mapping) (i32.shl (i32.sub (local.get $last) (i32.const 1)) (i32.const 2))))))
+                    (local.set $last (i32.add (local.get $last) (i32.const 1)))
+                    (br $inside)))
+                  (local.set $start (i32.load (i32.add (local.get $mapping) (i32.shl (local.get $start) (i32.const 2)))))
+                  (local.set $last (i32.load (i32.add (local.get $mapping) (i32.shl (local.get $last) (i32.const 2))))))
+                (else
+                  (if (i32.eq (local.get $table) (i32.const 1))
+                    (then
+                      (local.set $start (i32.load (i32.add (global.get $textCaptureUnits) (i32.shl (local.get $start) (i32.const 2)))))
+                      (local.set $last (i32.load (i32.add (global.get $textCaptureUnits) (i32.shl (local.get $last) (i32.const 2)))))))))
+              ;; The piece joins the entry before it when its cluster edge
+              ;; at the left is inside a grapheme cluster (the grapheme
+              ;; continues there), or when it is a glyph of the node scalar
+              ;; of that entry from other prepared bytes.
+              (local.set $join (i32.const 0))
+              (if (local.get $written)
+                (then
+                  (local.set $previous (i32.add (global.get $textCaptureGlyphs)
+                    (i32.mul (i32.sub (i32.add (global.get $textCaptureGlyphCount) (local.get $written)) (i32.const 1)) (i32.const 24))))
+                  (local.set $join
+                    (i32.or
+                      (i32.and (i32.ne (local.get $result) (i32.const 0))
+                        (i32.eqz (i32.load8_u (i32.add (global.get $textCaptureBoundaries) (local.get $at)))))
+                      (i32.and (i32.and (i32.ne (local.get $mapping) (i32.const 0)) (i32.ne (local.get $rawStart) (local.get $previousRaw)))
+                        (i32.and (i32.eq (i32.load offset=16 (local.get $previous)) (local.get $start))
+                          (i32.eq (i32.load offset=20 (local.get $previous)) (local.get $last))))))))
+              (if (local.get $join)
+                (then
+                  (local.set $merged (f64.max (f64.add (f64.load (local.get $previous)) (f64.load offset=8 (local.get $previous)))
+                    (f64.add (local.get $pieceX) (local.get $pieceWidth))))
+                  (f64.store (local.get $previous) (f64.min (f64.load (local.get $previous)) (local.get $pieceX)))
+                  (f64.store offset=8 (local.get $previous) (f64.sub (local.get $merged) (f64.load (local.get $previous))))
+                  (if (i32.lt_u (local.get $start) (i32.load offset=16 (local.get $previous)))
+                    (then (i32.store offset=16 (local.get $previous) (local.get $start))))
+                  (if (i32.gt_u (local.get $last) (i32.load offset=20 (local.get $previous)))
+                    (then (i32.store offset=20 (local.get $previous) (local.get $last)))))
+                (else
+                  (local.set $glyph (i32.add (global.get $textCaptureGlyphs)
+                    (i32.mul (i32.add (global.get $textCaptureGlyphCount) (local.get $written)) (i32.const 24))))
+                  (f64.store (local.get $glyph) (local.get $pieceX))
+                  (f64.store offset=8 (local.get $glyph) (local.get $pieceWidth))
+                  (i32.store offset=16 (local.get $glyph) (local.get $start))
+                  (i32.store offset=20 (local.get $glyph) (local.get $last))
+                  (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+              (local.set $previousRaw (local.get $rawStart))
+              (local.set $at (local.get $next))
+              (local.set $piece (i32.add (local.get $piece) (i32.const 1)))
+              (br $pieceLoop)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $glyphLoop)))
+          (i32.store offset=8 (local.get $operation) (local.get $written))
+          (f64.store offset=16 (local.get $operation) (local.get $x))
+          (f64.store offset=24 (local.get $operation) (f64.add (local.get $stickyY)
+            (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_Y))))))
+          (f64.store offset=32 (local.get $operation) (f64.div (f64.mul (local.get $width) (local.get $fontSize)) (local.get $unitsPerEm)))
+          (f64.store offset=40 (local.get $operation)
+            (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_LH)))))
+          (i32.store offset=60 (local.get $operation) (local.get $row))
+          (f64.store offset=64 (local.get $operation) (f64.const 0))
+          (f64.store offset=72 (local.get $operation) (f64.const 0))
+          ;; A query emit's text box: from the baseline less the ascent of
+          ;; the row's primary font to the baseline plus its descent.
+          (if (global.get $textCaptureQuery)
+            (then
+              (local.set $baseline (f64.add (f64.load offset=24 (local.get $operation))
+                (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_BL))))))
+              (local.set $ascent (f64.promote_f32 (call $renderer_engine_textFontExtent (local.get $row) (i32.const 0))))
+              (local.set $descent (f64.promote_f32 (call $renderer_engine_textFontExtent (local.get $row) (i32.const 1))))
+              (f64.store offset=64 (local.get $operation) (f64.sub (local.get $baseline) (local.get $ascent)))
+              (f64.store offset=72 (local.get $operation) (f64.add (local.get $ascent) (local.get $descent)))))
+          (global.set $textCaptureGlyphCount (i32.add (global.get $textCaptureGlyphCount) (local.get $written)))
+          (global.set $textCaptureOperationCount (i32.add (global.get $textCaptureOperationCount) (i32.const 1)))))
+      (local.set $offset (i32.add (local.get $offset) (local.get $size)))
+      (br $commands)))
+    (global.get $textCaptureOperationCount))
+
+  ;; The grapheme cluster boundaries (UAX #29) of the prepared run at $bytes
+  ;; ($length bytes) in $textCaptureBoundaries: byte $i is 1 when prepared
+  ;; byte offset $i is a boundary, for $i from 0 to $length. With a source
+  ;; text ($source, $sourceLength and the prepared run's $mapping from
+  ;; prepared to source bytes, result offset 8), the boundaries are the
+  ;; source text's, where a lone surrogate (prepared as U+FFFD) is Control:
+  ;; a prepared code point starts a cluster when a source boundary is after
+  ;; the source byte of the prepared byte before it and at or before its
+  ;; own, or when it has no source byte of its own (an ellipsis). Without a
+  ;; source text, the boundaries are the prepared bytes'. One forward scan
+  ;; of the text. 0 when the store cannot grow.
+  (func $textCaptureBoundaryMarks (param $bytes i32) (param $length i32) (param $mapping i32)
+      (param $source i32) (param $sourceLength i32) (result i32)
+    (local $grown i32) (local $capacity i32) (local $marks i32) (local $index i32)
+    (local $from i32) (local $to i32) (local $flag i32)
+    (call $textCaptureGrow (global.get $textCaptureBoundaries) (global.get $textCaptureBoundaryCapacity)
+      (i32.add (i32.add (local.get $length) (i32.const 1))
+        (select (i32.add (local.get $sourceLength) (i32.const 1)) (i32.const 0) (local.get $source)))
+      (i32.const 1))
+    (local.set $capacity)
+    (local.set $grown)
+    (if (i32.eqz (local.get $grown)) (then (return (i32.const 0))))
+    (global.set $textCaptureBoundaries (local.get $grown))
+    (global.set $textCaptureBoundaryCapacity (local.get $capacity))
+    (global.set $textCaptureUnitSteps (i32.add (global.get $textCaptureUnitSteps)
+      (i32.add (local.get $length) (select (local.get $sourceLength) (i32.const 0) (local.get $source)))))
+    (if (i32.eqz (local.get $source))
+      (then
+        (call $inputGraphemeByteMarks (local.get $bytes) (local.get $length) (global.get $textCaptureBoundaries))
+        (return (i32.const 1))))
+    (local.set $marks (i32.add (global.get $textCaptureBoundaries) (i32.add (local.get $length) (i32.const 1))))
+    (call $inputGraphemeByteMarks (local.get $source) (local.get $sourceLength) (local.get $marks))
+    (i32.store8 (global.get $textCaptureBoundaries) (i32.const 1))
+    (local.set $index (i32.const 1))
+    (block $done (loop $prepared
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $flag (i32.const 0))
+      (if (i32.ne (i32.and (i32.load8_u (i32.add (local.get $bytes) (local.get $index))) (i32.const 0xc0)) (i32.const 0x80))
+        (then
+          (local.set $from (i32.load (i32.add (local.get $mapping) (i32.shl (i32.sub (local.get $index) (i32.const 1)) (i32.const 2)))))
+          (local.set $to (i32.load (i32.add (local.get $mapping) (i32.shl (local.get $index) (i32.const 2)))))
+          (if (i32.gt_u (local.get $to) (local.get $sourceLength)) (then (local.set $to (local.get $sourceLength))))
+          (local.set $flag (i32.le_u (local.get $to) (local.get $from)))
+          (block $found (loop $scan
+            (br_if $found (i32.or (local.get $flag) (i32.ge_u (local.get $from) (local.get $to))))
+            (local.set $from (i32.add (local.get $from) (i32.const 1)))
+            (local.set $flag (i32.load8_u (i32.add (local.get $marks) (local.get $from))))
+            (br $scan)))))
+      (i32.store8 (i32.add (global.get $textCaptureBoundaries) (local.get $index)) (local.get $flag))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $prepared)))
+    (i32.store8 (i32.add (global.get $textCaptureBoundaries) (local.get $length)) (i32.const 1))
+    (i32.const 1))
+
+  ;; The owner of the text of publication row $row of publication $publication
+  ;; (render-surface.js grouped text by it): the row's own node, or for
+  ;; generated content (a text box with an owner, a ::before or ::after box,
+  ;; or kind 18) the node of its owner row; only element (1) and text node
+  ;; (2) rows name a node. A first line's text (24) is its original's
+  ;; (its owner row), whose node's data its offset map names. Its kind: 1
+  ;; for an input or textarea element, 2 for a text node of non-generated
+  ;; text, 0 for no owner.
+  (func $textCaptureOwner (param $publication i32) (param $row i32) (result i64 i32)
+    (local $identity i32) (local $kind i32) (local $owner i32) (local $generated i32) (local $node i32) (local $handle i64)
+    (if (i32.or (i32.eqz (local.get $publication)) (i32.ge_u (local.get $row) (i32.load offset=4 (local.get $publication))))
+      (then (return (i64.const 0) (i32.const 0))))
+    (local.set $identity (call $publicationIdentity (local.get $publication) (local.get $row)))
+    (local.set $kind (i32.load8_u (local.get $identity)))
+    (local.set $owner (i32.load offset=4 (local.get $identity)))
+    (if (i32.eq (local.get $kind) (i32.const 24))
+      (then
+        (if (i32.or (i32.lt_s (local.get $owner) (i32.const 0)) (i32.ge_u (local.get $owner) (i32.load offset=4 (local.get $publication))))
+          (then (return (i64.const 0) (i32.const 0))))
+        (local.set $identity (call $publicationIdentity (local.get $publication) (local.get $owner)))
+        (local.set $kind (i32.load8_u (local.get $identity)))
+        (local.set $owner (i32.load offset=4 (local.get $identity)))))
+    (local.set $generated
+      (i32.or
+        (i32.and (i32.ge_s (local.get $owner) (i32.const 0))
+          (i32.and (i64.ne (i64.load offset=16 (local.get $identity)) (i64.const 0))
+            (i32.or (i32.eq (local.get $kind) (i32.const 2))
+              (i32.and (i32.ge_u (local.get $kind) (i32.const 4)) (i32.le_u (local.get $kind) (i32.const 9))))))
+        (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 14)) (i32.eq (local.get $kind) (i32.const 15)))
+          (i32.eq (local.get $kind) (i32.const 18)))))
+    (if (local.get $generated)
+      (then
+        (if (i32.or (i32.lt_s (local.get $owner) (i32.const 0)) (i32.ge_u (local.get $owner) (i32.load offset=4 (local.get $publication))))
+          (then (return (i64.const 0) (i32.const 0))))
+        (local.set $identity (call $publicationIdentity (local.get $publication) (local.get $owner)))
+        (local.set $kind (i32.load8_u (local.get $identity)))))
+    (if (i32.and (i32.ne (local.get $kind) (i32.const 1)) (i32.ne (local.get $kind) (i32.const 2)))
+      (then (return (i64.const 0) (i32.const 0))))
+    (local.set $handle (i64.load offset=8 (local.get $identity)))
+    (local.set $node (call $scopeNode (i32.wrap_i64 (local.get $handle))))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (if (i32.or
+              (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0x036e5800) (i32.const 5))
+              (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0x036e5814) (i32.const 8)))
+          (then (return (local.get $handle) (i32.const 1))))
+        (return (i64.const 0) (i32.const 0))))
+    (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 3)) (i32.eqz (local.get $generated)))
+      (then (return (local.get $handle) (i32.const 2))))
+    (i64.const 0) (i32.const 0))
+
+  ;; Captures the text geometry of the $bytes command bytes of the last
+  ;; emission (prepared runs at $results, as $textCaptureScan reads them)
+  ;; into a block that the caller owns until geometry_text_release, with
+  ;; each operation's owner in publication $publicationHandle (0 for an
+  ;; authored scene: no owner). Block (24 bytes): u32 magic "TXGC", u32
+  ;; operation count (TEXT_CAPTURE_OPERATION_COUNT), u32 glyph count, u32
+  ;; operations, u32 glyphs, 4 reserved bytes. Returns 0 after an error.
+  (global $TEXT_CAPTURE_OPERATION_COUNT i32 (i32.const 4))
+  (data (i32.const 0x036cd290) "TXGC")
+  (func $geometryTextCaptureExport (export "geometry_text_capture") (param $bytes i32) (param $results i32) (param $publicationHandle i32) (result i32)
+    (local $count i32) (local $publication i32)
+    (call $beginOperation)
+    (if (local.get $publicationHandle)
+      (then
+        (local.set $publication (call $publicationFind (local.get $publicationHandle)))
+        (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const 0))))))
+    (global.set $textCapturePublication (local.get $publication))
+    (local.set $count (call $textCaptureScan (local.get $bytes) (local.get $results)))
+    (global.set $textCapturePublication (i32.const 0))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (call $textCaptureBlock (local.get $count) (local.get $publication)))
+
+  ;; The capture block of the $count scanned operations, each with its
+  ;; owner in publication $publication (0 for none), or 0 after an error.
+  (func $textCaptureBlock (param $count i32) (param $publication i32) (result i32)
+    (local $block i32) (local $operations i32) (local $glyphs i32) (local $index i32)
+    (local $operation i32) (local $kind i32) (local $handle i64)
+    (local.set $block (call $tryAllocate (i32.const 24)))
+    (local.set $operations (call $tryAllocate (select (i32.mul (local.get $count) (i32.const 80)) (i32.const 1) (local.get $count))))
+    (local.set $glyphs (call $tryAllocate (select (i32.mul (global.get $textCaptureGlyphCount) (i32.const 24)) (i32.const 1)
+      (global.get $textCaptureGlyphCount))))
+    (if (i32.or (i32.eqz (local.get $block)) (i32.or (i32.eqz (local.get $operations)) (i32.eqz (local.get $glyphs))))
+      (then
+        (if (local.get $block) (then (call $free (local.get $block))))
+        (if (local.get $operations) (then (call $free (local.get $operations))))
+        (if (local.get $glyphs) (then (call $free (local.get $glyphs))))
+        (call $resourceError) (return (i32.const 0))))
+    (memory.copy (local.get $operations) (global.get $textCaptureOperations) (i32.mul (local.get $count) (i32.const 80)))
+    (memory.copy (local.get $glyphs) (global.get $textCaptureGlyphs) (i32.mul (global.get $textCaptureGlyphCount) (i32.const 24)))
+    (block $owned (loop $owners
+      (br_if $owned (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $operation (i32.add (local.get $operations) (i32.mul (local.get $index) (i32.const 80))))
+      (call $textCaptureOwner (local.get $publication) (i32.load (local.get $operation)))
+      (local.set $kind)
+      (local.set $handle)
+      (i64.store offset=48 (local.get $operation) (local.get $handle))
+      (i32.store offset=56 (local.get $operation) (local.get $kind))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $owners)))
+    (i32.store (local.get $block) (i32.load (i32.const 0x036cd290)))
+    (i32.store offset=$TEXT_CAPTURE_OPERATION_COUNT (local.get $block) (local.get $count))
+    (i32.store offset=8 (local.get $block) (global.get $textCaptureGlyphCount))
+    (i32.store offset=12 (local.get $block) (local.get $operations))
+    (i32.store offset=16 (local.get $block) (local.get $glyphs))
+    (i32.store offset=20 (local.get $block) (i32.const 0))
+    (local.get $block))
+
+  ;; The text geometry capture of the $bytes command bytes of a query emit
+  ;; (set_query_text_geometry; prepared runs at $results) whose rows are
+  ;; publication $publicationHandle's, moved by $dx and $dy (the place of a
+  ;; page laid out in its own coordinates in the space of a paged surface;
+  ;; 0 and 0 for the page shown): its line rectangles and text tops by the
+  ;; offsets, its glyphs by $dx. The caller owns the capture
+  ;; (geometry_text_store_of_query or geometry_text_release). 0 after an
+  ;; error.
+  (func (export "geometry_text_query_capture") (param $bytes i32) (param $results i32) (param $publicationHandle i32)
+    (param $dx f64) (param $dy f64) (result i32)
+    (local $count i32) (local $publication i32) (local $capture i32) (local $index i32) (local $at i32)
+    (call $beginOperation)
+    (local.set $publication (call $publicationFind (local.get $publicationHandle)))
+    (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const 0))))
+    (global.set $textCaptureQuery (i32.const 1))
+    (global.set $textCapturePublication (local.get $publication))
+    (local.set $count (call $textCaptureScan (local.get $bytes) (local.get $results)))
+    (global.set $textCaptureQuery (i32.const 0))
+    (global.set $textCapturePublication (i32.const 0))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $capture (call $textCaptureBlock (local.get $count) (local.get $publication)))
+    (if (i32.eqz (local.get $capture)) (then (return (i32.const 0))))
+    (block $operationsDone (loop $operations
+      (br_if $operationsDone (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $at (i32.add (i32.load offset=12 (local.get $capture)) (i32.mul (local.get $index) (i32.const 80))))
+      (f64.store offset=16 (local.get $at) (f64.add (f64.load offset=16 (local.get $at)) (local.get $dx)))
+      (f64.store offset=24 (local.get $at) (f64.add (f64.load offset=24 (local.get $at)) (local.get $dy)))
+      (f64.store offset=64 (local.get $at) (f64.add (f64.load offset=64 (local.get $at)) (local.get $dy)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $operations)))
+    (local.set $index (i32.const 0))
+    (block $glyphsDone (loop $glyphs
+      (br_if $glyphsDone (i32.ge_u (local.get $index) (i32.load offset=8 (local.get $capture))))
+      (local.set $at (i32.add (i32.load offset=16 (local.get $capture)) (i32.mul (local.get $index) (i32.const 24))))
+      (f64.store (local.get $at) (f64.add (f64.load (local.get $at)) (local.get $dx)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (local.get $capture))
+
+  (func $textCaptureLive (param $block i32) (result i32)
+    (i32.and (i32.ne (local.get $block) (i32.const 0))
+      (i32.eq (i32.load (select (local.get $block) (i32.const 0x036cd290) (local.get $block))) (i32.load (i32.const 0x036cd290)))))
+
+  ;; One capture of the operations of $first, then those of $second, each
+  ;; operation's first glyph moved to the joined glyph list. Takes both
+  ;; captures; the caller owns the result. 0 after an error.
+  (func (export "geometry_text_capture_join") (param $first i32) (param $second i32) (result i32)
+    (local $firstCount i32) (local $secondCount i32) (local $firstGlyphs i32) (local $secondGlyphs i32)
+    (local $operations i32) (local $glyphs i32) (local $block i32) (local $index i32) (local $at i32)
+    (call $beginOperation)
+    (if (i32.eqz (i32.and (call $textCaptureLive (local.get $first)) (call $textCaptureLive (local.get $second))))
+      (then (call $resourceError) (return (i32.const 0))))
+    (local.set $firstCount (i32.load offset=4 (local.get $first)))
+    (local.set $secondCount (i32.load offset=4 (local.get $second)))
+    (local.set $firstGlyphs (i32.load offset=8 (local.get $first)))
+    (local.set $secondGlyphs (i32.load offset=8 (local.get $second)))
+    (local.set $block (call $tryAllocate (i32.const 24)))
+    (local.set $operations (call $tryAllocate (i32.add (i32.mul (i32.add (local.get $firstCount) (local.get $secondCount)) (i32.const 80)) (i32.const 1))))
+    (local.set $glyphs (call $tryAllocate (i32.add (i32.mul (i32.add (local.get $firstGlyphs) (local.get $secondGlyphs)) (i32.const 24)) (i32.const 1))))
+    (if (i32.or (i32.eqz (local.get $block)) (i32.or (i32.eqz (local.get $operations)) (i32.eqz (local.get $glyphs))))
+      (then
+        (if (local.get $block) (then (call $free (local.get $block))))
+        (if (local.get $operations) (then (call $free (local.get $operations))))
+        (if (local.get $glyphs) (then (call $free (local.get $glyphs))))
+        (call $resourceError) (return (i32.const 0))))
+    (memory.copy (local.get $operations) (i32.load offset=12 (local.get $first)) (i32.mul (local.get $firstCount) (i32.const 80)))
+    (memory.copy (i32.add (local.get $operations) (i32.mul (local.get $firstCount) (i32.const 80)))
+      (i32.load offset=12 (local.get $second)) (i32.mul (local.get $secondCount) (i32.const 80)))
+    (block $moved (loop $operationsOfSecond
+      (br_if $moved (i32.ge_u (local.get $index) (local.get $secondCount)))
+      (local.set $at (i32.add (local.get $operations) (i32.mul (i32.add (local.get $firstCount) (local.get $index)) (i32.const 80))))
+      (i32.store offset=4 (local.get $at) (i32.add (i32.load offset=4 (local.get $at)) (local.get $firstGlyphs)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $operationsOfSecond)))
+    (memory.copy (local.get $glyphs) (i32.load offset=16 (local.get $first)) (i32.mul (local.get $firstGlyphs) (i32.const 24)))
+    (memory.copy (i32.add (local.get $glyphs) (i32.mul (local.get $firstGlyphs) (i32.const 24)))
+      (i32.load offset=16 (local.get $second)) (i32.mul (local.get $secondGlyphs) (i32.const 24)))
+    (i32.store (local.get $block) (i32.load (i32.const 0x036cd290)))
+    (i32.store offset=4 (local.get $block) (i32.add (local.get $firstCount) (local.get $secondCount)))
+    (i32.store offset=8 (local.get $block) (i32.add (local.get $firstGlyphs) (local.get $secondGlyphs)))
+    (i32.store offset=12 (local.get $block) (local.get $operations))
+    (i32.store offset=16 (local.get $block) (local.get $glyphs))
+    (i32.store offset=20 (local.get $block) (i32.const 0))
+    (call $textCaptureFree (local.get $first))
+    (call $textCaptureFree (local.get $second))
+    (local.get $block))
+
+  ;; The text geometry store of query capture $capture
+  ;; (geometry_text_query_capture): one entry per text node, its glyphs on
+  ;; its text boxes and its caret stops on its line boxes, at UTF-16
+  ;; offsets of the node's data, in scroll space with no translation.
+  ;; Takes the capture; the caller owns the store
+  ;; (geometry_text_store_release). 0 after an error.
+  (func (export "geometry_text_store_of_query") (param $capture i32) (result i32)
+    (local $store i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $textCaptureLive (local.get $capture))) (then (call $resourceError) (return (i32.const 0))))
+    (local.set $store (call $textStoreBuild (local.get $capture) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1)))
+    (call $textCaptureFree (local.get $capture))
+    (local.get $store))
+
+  (func $textCaptureFree (param $block i32)
+    (i32.store (local.get $block) (i32.const 0))
+    (call $free (i32.load offset=12 (local.get $block)))
+    (call $free (i32.load offset=16 (local.get $block)))
+    (call $free (local.get $block)))
+
+  (func (export "geometry_text_release") (param $block i32) (result i32)
+    (call $beginOperation)
+    (if (i32.or (i32.eqz (local.get $block)) (i32.ne (i32.load (local.get $block)) (i32.load (i32.const 0x036cd290))))
+      (then (call $resourceError) (return (i32.const 0))))
+    (call $textCaptureFree (local.get $block))
+    (i32.const 1))

@@ -1,0 +1,1094 @@
+  ;; The filter attribute of the Canvas 2D context: parsing, resolution and
+  ;; the filter block that canvas-2d.wasm reads (canvas-2d-filter.watpart).
+  ;;
+  ;; Chrome parses the value as the CSS filter property
+  ;; (CSSParser::ParseSingleValue). An invalid value, a CSS-wide keyword
+  ;; included, is ignored. Chrome resolves the value against the canvas
+  ;; font of the time the value was set (em) and the document (rem), with
+  ;; currentcolor as black (CanvasRenderingContext2DState::GetFilter). Each
+  ;; function becomes one filter effect of Blink's FilterEffectBuilder, in
+  ;; sRGB:
+  ;;   grayscale(), sepia(), saturate(), hue-rotate()  FEColorMatrix, a Skia
+  ;;     matrix color filter on unpremultiplied color, clamped;
+  ;;   invert(), opacity(), brightness(), contrast()   FEComponentTransfer, a
+  ;;     Skia table color filter: four 256-entry tables of bytes;
+  ;;   blur(), drop-shadow()                           a Gaussian blur and a
+  ;;     drop shadow.
+  ;; The numbers resolve as Blink computes them, in the same precision, so
+  ;; that the rasterizer applies exactly Chrome's tables and matrices.
+  ;;
+  ;; A value that Chrome accepts and Sandom cannot draw fails as
+  ;; unsupported: an SVG filter reference (url()), a length in a unit that
+  ;; needs font metrics, the viewport or a container, and a math function
+  ;; other than calc().
+
+  ;; The filter functions, in the order of their identifiers 1 to 10.
+  (data (i32.const 0x036cf000)
+    "\09grayscale\05sepia\08saturate\0ahue-rotate\06invert\07opacity\0abrightness\08contrast\04blur\0bdrop-shadow")
+  ;; Angle units: deg, grad, rad, turn.
+  (data (i32.const 0x036cf060) "\03deg\04grad\03rad\04turn")
+  ;; Absolute lengths: px, cm, mm, q, in, pt, pc.
+  (data (i32.const 0x036cf078) "\02px\02cm\02mm\01q\02in\02pt\02pc")
+  ;; Lengths that Chrome resolves and Sandom does not: font metrics, the
+  ;; viewport and containers.
+  (data (i32.const 0x036cf0a0)
+    "\02ex\02ch\03cap\02ic\02lh\03rlh\03rex\03rch\04rcap\03ric"
+    "\02vw\02vh\02vi\02vb\04vmin\04vmax\03svw\03svh\03svi\03svb\05svmin\05svmax\03lvw\03lvh\03lvi"
+    "\03lvb\05lvmin\05lvmax\03dvw\03dvh\03dvi\03dvb\05dvmin\05dvmax\03cqw\03cqh\03cqi\03cqb\05cqmin"
+    "\05cqmax")
+  (data (i32.const 0x036cf1a0)
+    "\03min\03max\05clamp\05round\03mod\03rem\03sin\03cos\03tan\04asin\04acos\04atan\05atan2\03pow\04sqrt"
+    "\05hypot\03log\03exp\03abs\04sign")
+  ;; calc() constants: pi, e, infinity, -infinity, nan.
+  (data (i32.const 0x036cf210) "\02pi\01e\08infinity\09-infinity\03nan")
+  (data (i32.const 0x036cf240) "em")
+  (data (i32.const 0x036cf244) "rem")
+  (data (i32.const 0x036cf248) "calc")
+  (data (i32.const 0x036cf24c) "url")
+  (data (i32.const 0x036cf250) "none")
+  (data (i32.const 0x036cf258) "currentcolor")
+  (data (i32.const 0x036cf268) "the unit ")
+  (data (i32.const 0x036cf278) "the math function ")
+  (data (i32.const 0x036cf290) "()")
+  (data (i32.const 0x036cf298) "an SVG filter reference")
+
+  ;; Token types.
+  (global $CF_NUMBER i32 (i32.const 1))
+  (global $CF_PERCENTAGE i32 (i32.const 2))
+  (global $CF_DIMENSION i32 (i32.const 3))
+  (global $CF_IDENT i32 (i32.const 4))
+  (global $CF_HASH i32 (i32.const 5))
+  (global $CF_FUNCTION i32 (i32.const 6))
+  (global $CF_URL i32 (i32.const 7))
+  (global $CF_SPACE i32 (i32.const 8))
+  (global $CF_DELIM i32 (i32.const 9))
+  (global $CF_STRING i32 (i32.const 10))
+  ;; Numeric value types.
+  (global $CV_NUMBER i32 (i32.const 0))
+  (global $CV_PERCENTAGE i32 (i32.const 1))
+  (global $CV_LENGTH i32 (i32.const 2))
+  (global $CV_ANGLE i32 (i32.const 3))
+  (global $CV_UNKNOWN i32 (i32.const 4))
+
+  ;; The parse: the tokens (32 bytes each: type, start, end, the index after
+  ;; the token's subtree, f64 value, name pointer and length), the cursor,
+  ;; and the failure (1 invalid, 2 unsupported, 3 the root font size needed).
+  (global $cfTokens (mut i32) (i32.const 0))
+  (global $cfTokenCount (mut i32) (i32.const 0))
+  (global $cfAt (mut i32) (i32.const 0))
+  (global $cfEnd (mut i32) (i32.const 0))
+  (global $cfFail (mut i32) (i32.const 0))
+  (global $cfReason (mut i32) (i32.const 0))
+  (global $cfReasonPointer (mut i32) (i32.const 0))
+  (global $cfReasonLength (mut i32) (i32.const 0))
+  (global $cfFontSize (mut f64) (f64.const 0))
+  (global $cfRootFontSize (mut f64) (f64.const 0))
+  ;; The last numeric value.
+  (global $cvType (mut i32) (i32.const 0))
+  (global $cvValue (mut f64) (f64.const 0))
+  (global $cvZero (mut i32) (i32.const 0))
+  (global $cvCalc (mut i32) (i32.const 0))
+  (global $cvReason (mut i32) (i32.const 0))
+  (global $cvReasonPointer (mut i32) (i32.const 0))
+  (global $cvReasonLength (mut i32) (i32.const 0))
+  ;; The calc() cursor over a token range.
+  (global $ccAt (mut i32) (i32.const 0))
+  (global $ccEnd (mut i32) (i32.const 0))
+
+  (func $cfInvalid (if (i32.eqz (global.get $cfFail)) (then (global.set $cfFail (i32.const 1)))))
+
+  (func $cfToken (param $index i32) (result i32)
+    (i32.add (global.get $cfTokens) (i32.shl (local.get $index) (i32.const 5))))
+  (func $cfType (param $index i32) (result i32) (i32.load (call $cfToken (local.get $index))))
+  (func $cfNext (param $index i32) (result i32) (i32.load offset=12 (call $cfToken (local.get $index))))
+
+  (func $cfIsSpace (param $byte i32) (result i32)
+    (i32.or (i32.eq (local.get $byte) (i32.const 32))
+      (i32.and (i32.ge_u (local.get $byte) (i32.const 9)) (i32.le_u (local.get $byte) (i32.const 13)))))
+  (func $cfIsDigit (param $byte i32) (result i32)
+    (i32.lt_u (i32.sub (local.get $byte) (i32.const 48)) (i32.const 10)))
+  (func $cfIsWord (param $byte i32) (result i32)
+    (i32.or (i32.or (call $cfIsDigit (local.get $byte)) (i32.eq (local.get $byte) (i32.const 95)))
+      (i32.lt_u (i32.sub (i32.or (local.get $byte) (i32.const 32)) (i32.const 97)) (i32.const 26))))
+  (func $cfNameStart (param $byte i32) (result i32)
+    (i32.or (i32.ge_u (local.get $byte) (i32.const 0x80))
+      (i32.or (i32.eq (local.get $byte) (i32.const 95))
+        (i32.lt_u (i32.sub (i32.or (local.get $byte) (i32.const 32)) (i32.const 97)) (i32.const 26)))))
+  (func $cfNameByte (param $byte i32) (result i32)
+    (i32.or (i32.ge_u (local.get $byte) (i32.const 0x80))
+      (i32.or (call $cfIsWord (local.get $byte)) (i32.eq (local.get $byte) (i32.const 45)))))
+
+  ;; The end of a name at $cursor (-?[A-Za-z_or non-ASCII][\w- or non-ASCII]*), or 0.
+  (func $cfNameEnd (param $cursor i32) (result i32)
+    (if (if (result i32) (i32.lt_u (local.get $cursor) (global.get $cfEnd))
+          (then (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 45)))
+          (else (i32.const 0)))
+      (then (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))
+    (if (i32.ge_u (local.get $cursor) (global.get $cfEnd)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $cfNameStart (i32.load8_u (local.get $cursor)))) (then (return (i32.const 0))))
+    (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $cursor) (global.get $cfEnd)))
+      (br_if $done (i32.eqz (call $cfNameByte (i32.load8_u (local.get $cursor)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (local.get $cursor))
+
+  ;; Appends a token; returns its index.
+  (func $cfPush (param $type i32) (param $start i32) (param $end i32) (result i32)
+    (local $token i32) (local $index i32)
+    (local.set $index (global.get $cfTokenCount))
+    (local.set $token (call $cfToken (local.get $index)))
+    (i32.store (local.get $token) (local.get $type))
+    (i32.store offset=4 (local.get $token) (local.get $start))
+    (i32.store offset=8 (local.get $token) (local.get $end))
+    (i32.store offset=12 (local.get $token) (i32.add (local.get $index) (i32.const 1)))
+    (f64.store offset=16 (local.get $token) (f64.const 0))
+    (i32.store offset=24 (local.get $token) (i32.const 0))
+    (i32.store offset=28 (local.get $token) (i32.const 0))
+    (global.set $cfTokenCount (i32.add (local.get $index) (i32.const 1)))
+    (local.get $index))
+
+  ;; Reads component values up to the end, or with $closing to a ")".
+  (func $cfReadList (param $closing i32)
+    (local $start i32) (local $byte i32) (local $end i32) (local $index i32) (local $search i32)
+    (loop $tokens
+      (if (global.get $cfFail) (then (return)))
+      (if (i32.ge_u (global.get $cfAt) (global.get $cfEnd)) (then (return)))
+      (local.set $start (global.get $cfAt))
+      (local.set $byte (i32.load8_u (local.get $start)))
+      ;; A comment.
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 47))
+            (if (result i32) (i32.lt_u (i32.add (local.get $start) (i32.const 1)) (global.get $cfEnd))
+              (then (i32.eq (i32.load8_u (i32.add (local.get $start) (i32.const 1))) (i32.const 42)))
+              (else (i32.const 0))))
+        (then
+          (local.set $search (i32.add (local.get $start) (i32.const 2)))
+          (block $closed (loop $bytes
+            (if (i32.ge_u (i32.add (local.get $search) (i32.const 1)) (global.get $cfEnd))
+              (then (global.set $cfAt (global.get $cfEnd)) (br $closed)))
+            (if (i32.and (i32.eq (i32.load8_u (local.get $search)) (i32.const 42))
+                  (i32.eq (i32.load8_u (i32.add (local.get $search) (i32.const 1))) (i32.const 47)))
+              (then (global.set $cfAt (i32.add (local.get $search) (i32.const 2))) (br $closed)))
+            (local.set $search (i32.add (local.get $search) (i32.const 1)))
+            (br $bytes)))
+          (br $tokens)))
+      (if (call $cfIsSpace (local.get $byte))
+        (then
+          (block $done (loop $bytes
+            (br_if $done (i32.ge_u (global.get $cfAt) (global.get $cfEnd)))
+            (br_if $done (i32.eqz (call $cfIsSpace (i32.load8_u (global.get $cfAt)))))
+            (global.set $cfAt (i32.add (global.get $cfAt) (i32.const 1)))
+            (br $bytes)))
+          (drop (call $cfPush (global.get $CF_SPACE) (local.get $start) (global.get $cfAt)))
+          (br $tokens)))
+      (if (i32.eq (local.get $byte) (i32.const 41))
+        (then
+          (if (i32.eqz (local.get $closing)) (then (call $cfInvalid) (return)))
+          (global.set $cfAt (i32.add (global.get $cfAt) (i32.const 1)))
+          (return)))
+      (if (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+            (i32.or (i32.eq (local.get $byte) (i32.const 123)) (i32.eq (local.get $byte) (i32.const 92))))
+        (then (call $cfInvalid) (return)))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+        (then
+          (local.set $search (i32.add (local.get $start) (i32.const 1)))
+          (block $closed (loop $bytes
+            (if (i32.ge_u (local.get $search) (global.get $cfEnd)) (then (call $cfInvalid) (return)))
+            (br_if $closed (i32.eq (i32.load8_u (local.get $search)) (local.get $byte)))
+            (local.set $search (i32.add (local.get $search) (i32.const 1)))
+            (br $bytes)))
+          (global.set $cfAt (i32.add (local.get $search) (i32.const 1)))
+          (drop (call $cfPush (global.get $CF_STRING) (local.get $start) (global.get $cfAt)))
+          (br $tokens)))
+      (if (i32.eq (local.get $byte) (i32.const 35))
+        (then
+          (local.set $end (i32.add (local.get $start) (i32.const 1)))
+          (block $done (loop $bytes
+            (br_if $done (i32.ge_u (local.get $end) (global.get $cfEnd)))
+            (br_if $done (i32.eqz (i32.or (call $cfIsWord (i32.load8_u (local.get $end)))
+              (i32.eq (i32.load8_u (local.get $end)) (i32.const 45)))))
+            (local.set $end (i32.add (local.get $end) (i32.const 1)))
+            (br $bytes)))
+          (if (i32.eq (local.get $end) (i32.add (local.get $start) (i32.const 1))) (then (call $cfInvalid) (return)))
+          (global.set $cfAt (local.get $end))
+          (drop (call $cfPush (global.get $CF_HASH) (local.get $start) (local.get $end)))
+          (br $tokens)))
+      (local.set $end (call $cssSignedNumberEnd (local.get $start) (global.get $cfEnd)))
+      (if (local.get $end)
+        (then
+          (global.set $cfAt (local.get $end))
+          (if (if (result i32) (i32.lt_u (local.get $end) (global.get $cfEnd))
+                (then (i32.eq (i32.load8_u (local.get $end)) (i32.const 37)))
+                (else (i32.const 0)))
+            (then
+              (global.set $cfAt (i32.add (local.get $end) (i32.const 1)))
+              (local.set $index (call $cfPush (global.get $CF_PERCENTAGE) (local.get $start) (global.get $cfAt)))
+              (f64.store offset=16 (call $cfToken (local.get $index))
+                (call $cssParseNumber (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+              (br $tokens)))
+          (local.set $search (call $cfNameEnd (local.get $end)))
+          (if (local.get $search)
+            (then
+              (global.set $cfAt (local.get $search))
+              (local.set $index (call $cfPush (global.get $CF_DIMENSION) (local.get $start) (local.get $search)))
+              (i32.store offset=24 (call $cfToken (local.get $index)) (local.get $end))
+              (i32.store offset=28 (call $cfToken (local.get $index)) (i32.sub (local.get $search) (local.get $end))))
+            (else
+              (local.set $index (call $cfPush (global.get $CF_NUMBER) (local.get $start) (local.get $end)))))
+          (f64.store offset=16 (call $cfToken (local.get $index))
+            (call $cssParseNumber (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+          (br $tokens)))
+      (local.set $end (call $cfNameEnd (local.get $start)))
+      (if (local.get $end)
+        (then
+          (global.set $cfAt (local.get $end))
+          (if (if (result i32) (i32.ge_u (local.get $end) (global.get $cfEnd))
+                (then (i32.const 1))
+                (else (i32.ne (i32.load8_u (local.get $end)) (i32.const 40))))
+            (then
+              (local.set $index (call $cfPush (global.get $CF_IDENT) (local.get $start) (local.get $end)))
+              (i32.store offset=24 (call $cfToken (local.get $index)) (local.get $start))
+              (i32.store offset=28 (call $cfToken (local.get $index)) (i32.sub (local.get $end) (local.get $start)))
+              (br $tokens)))
+          (global.set $cfAt (i32.add (local.get $end) (i32.const 1)))
+          (if (call $selectorStringEqual (local.get $start) (i32.sub (local.get $end) (local.get $start)) (i32.const 0x036cf24c) (i32.const 3) (i32.const 1))
+            (then
+              (local.set $search (global.get $cfAt))
+              (block $closed (loop $bytes
+                (if (i32.ge_u (local.get $search) (global.get $cfEnd)) (then (call $cfInvalid) (return)))
+                (br_if $closed (i32.eq (i32.load8_u (local.get $search)) (i32.const 41)))
+                (local.set $search (i32.add (local.get $search) (i32.const 1)))
+                (br $bytes)))
+              (global.set $cfAt (i32.add (local.get $search) (i32.const 1)))
+              (drop (call $cfPush (global.get $CF_URL) (local.get $start) (global.get $cfAt)))
+              (br $tokens)))
+          (local.set $index (call $cfPush (global.get $CF_FUNCTION) (local.get $start) (i32.const 0)))
+          (i32.store offset=24 (call $cfToken (local.get $index)) (local.get $start))
+          (i32.store offset=28 (call $cfToken (local.get $index)) (i32.sub (local.get $end) (local.get $start)))
+          (call $cfReadList (i32.const 1))
+          (i32.store offset=8 (call $cfToken (local.get $index)) (global.get $cfAt))
+          (i32.store offset=12 (call $cfToken (local.get $index)) (global.get $cfTokenCount))
+          (br $tokens)))
+      ;; A delimiter.
+      (global.set $cfAt (i32.add (local.get $start) (i32.const 1)))
+      (drop (call $cfPush (global.get $CF_DELIM) (local.get $start) (global.get $cfAt)))
+      (br $tokens)))
+
+  ;; Whether token $index has the name $pointer (ASCII case-insensitive).
+  (func $cfNamed (param $index i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $token i32)
+    (local.set $token (call $cfToken (local.get $index)))
+    (call $selectorStringEqual (i32.load offset=24 (local.get $token)) (i32.load offset=28 (local.get $token))
+      (local.get $pointer) (local.get $length) (i32.const 1)))
+
+  ;; The index of token $index's name in the length-prefixed list, or -1.
+  (func $cfNameIn (param $index i32) (param $list i32) (param $count i32) (result i32)
+    (local $token i32)
+    (local.set $token (call $cfToken (local.get $index)))
+    (call $fieldMatchIndex (local.get $list) (local.get $count)
+      (i32.load offset=24 (local.get $token)) (i32.load offset=28 (local.get $token)) (i32.const 1)))
+
+  ;; Whether token $index is the delimiter $byte; the name is read only for
+  ;; a delimiter token.
+  (func $cfDelim (param $index i32) (param $byte i32) (result i32)
+    (if (i32.ne (call $cfType (local.get $index)) (global.get $CF_DELIM)) (then (return (i32.const 0))))
+    (i32.eq (i32.load8_u (i32.load offset=4 (call $cfToken (local.get $index)))) (local.get $byte)))
+
+  (func $cvSet (param $type i32) (param $value f64)
+    (global.set $cvType (local.get $type)) (global.set $cvValue (local.get $value))
+    (global.set $cvZero (i32.const 0)) (global.set $cvCalc (i32.const 0))
+    (global.set $cvReason (i32.const 0)))
+
+  ;; The numeric value of token $index into the $cv globals.
+  (func $cfNumeric (param $index i32)
+    (local $token i32) (local $type i32) (local $unit i32) (local $value f64) (local $savedAt i32) (local $savedEnd i32)
+    (local.set $token (call $cfToken (local.get $index)))
+    (local.set $type (i32.load (local.get $token)))
+    (local.set $value (f64.load offset=16 (local.get $token)))
+    (if (i32.eq (local.get $type) (global.get $CF_NUMBER))
+      (then
+        (call $cvSet (global.get $CV_NUMBER) (local.get $value))
+        (global.set $cvZero (f64.eq (local.get $value) (f64.const 0)))
+        (return)))
+    (if (i32.eq (local.get $type) (global.get $CF_PERCENTAGE))
+      (then (call $cvSet (global.get $CV_PERCENTAGE) (local.get $value)) (return)))
+    (if (i32.eq (local.get $type) (global.get $CF_DIMENSION))
+      (then
+        (local.set $unit (call $cfNameIn (local.get $index) (i32.const 0x036cf060) (i32.const 4)))
+        (if (i32.ge_s (local.get $unit) (i32.const 0))
+          (then
+            (call $cvSet (global.get $CV_ANGLE) (f64.mul (local.get $value)
+              (select (f64.const 1)
+                (select (f64.const 0.9)
+                  (select (f64.div (f64.const 180) (f64.const 3.141592653589793)) (f64.const 360) (i32.eq (local.get $unit) (i32.const 2)))
+                  (i32.eq (local.get $unit) (i32.const 1)))
+                (i32.eqz (local.get $unit)))))
+            (return)))
+        (local.set $unit (call $cfNameIn (local.get $index) (i32.const 0x036cf078) (i32.const 7)))
+        (if (i32.ge_s (local.get $unit) (i32.const 0))
+          (then
+            (call $cvSet (global.get $CV_LENGTH) (f64.mul (local.get $value) (call $cfAbsoluteLength (local.get $unit))))
+            (return)))
+        (if (call $cfNamed (local.get $index) (i32.const 0x036cf240) (i32.const 2))
+          (then (call $cvSet (global.get $CV_LENGTH) (f64.mul (local.get $value) (global.get $cfFontSize))) (return)))
+        (if (call $cfNamed (local.get $index) (i32.const 0x036cf244) (i32.const 3))
+          (then
+            (if (f64.ne (global.get $cfRootFontSize) (global.get $cfRootFontSize))
+              (then (if (i32.eqz (global.get $cfFail)) (then (global.set $cfFail (i32.const 3)))) (return)))
+            (call $cvSet (global.get $CV_LENGTH) (f64.mul (local.get $value) (global.get $cfRootFontSize)))
+            (return)))
+        (if (i32.ge_s (call $cfNameIn (local.get $index) (i32.const 0x036cf0a0) (i32.const 40)) (i32.const 0))
+          (then
+            (call $cvSet (global.get $CV_LENGTH) (f64.const nan))
+            (global.set $cvReason (i32.const 1))
+            (global.set $cvReasonPointer (i32.load offset=24 (local.get $token)))
+            (global.set $cvReasonLength (i32.load offset=28 (local.get $token)))
+            (return)))
+        (call $cfInvalid) (return)))
+    (if (i32.eq (local.get $type) (global.get $CF_FUNCTION))
+      (then
+        (if (call $cfNamed (local.get $index) (i32.const 0x036cf248) (i32.const 4))
+          (then
+            (local.set $savedAt (global.get $ccAt)) (local.set $savedEnd (global.get $ccEnd))
+            (call $cfCalc (i32.add (local.get $index) (i32.const 1)) (call $cfNext (local.get $index)))
+            (global.set $ccAt (local.get $savedAt)) (global.set $ccEnd (local.get $savedEnd))
+            (global.set $cvCalc (i32.const 1))
+            (return)))
+        (if (i32.ge_s (call $cfNameIn (local.get $index) (i32.const 0x036cf1a0) (i32.const 20)) (i32.const 0))
+          (then
+            (call $cvSet (global.get $CV_UNKNOWN) (f64.const nan))
+            (global.set $cvReason (i32.const 2))
+            (global.set $cvReasonPointer (i32.load offset=24 (local.get $token)))
+            (global.set $cvReasonLength (i32.load offset=28 (local.get $token)))
+            (return)))))
+    (call $cfInvalid))
+
+  (func $cfAbsoluteLength (param $unit i32) (result f64)
+    (if (i32.eqz (local.get $unit)) (then (return (f64.const 1))))
+    (if (i32.eq (local.get $unit) (i32.const 1)) (then (return (f64.div (f64.const 96) (f64.const 2.54)))))
+    (if (i32.eq (local.get $unit) (i32.const 2)) (then (return (f64.div (f64.const 96) (f64.const 25.4)))))
+    (if (i32.eq (local.get $unit) (i32.const 3)) (then (return (f64.div (f64.const 96) (f64.const 101.6)))))
+    (if (i32.eq (local.get $unit) (i32.const 4)) (then (return (f64.const 96))))
+    (if (i32.eq (local.get $unit) (i32.const 5)) (then (return (f64.div (f64.const 96) (f64.const 72)))))
+    (f64.const 16))
+
+  (func $ccSkip
+    (block $done (loop $spaces
+      (br_if $done (i32.ge_u (global.get $ccAt) (global.get $ccEnd)))
+      (br_if $done (i32.ne (call $cfType (global.get $ccAt)) (global.get $CF_SPACE)))
+      (global.set $ccAt (call $cfNext (global.get $ccAt)))
+      (br $spaces))))
+
+  ;; A calc() factor: a constant or a numeric value.
+  (func $ccFactor
+    (local $index i32) (local $constant i32)
+    (call $ccSkip)
+    (if (i32.ge_u (global.get $ccAt) (global.get $ccEnd)) (then (call $cfInvalid) (return)))
+    (local.set $index (global.get $ccAt))
+    (global.set $ccAt (call $cfNext (local.get $index)))
+    (if (i32.eq (call $cfType (local.get $index)) (global.get $CF_IDENT))
+      (then
+        (local.set $constant (call $cfNameIn (local.get $index) (i32.const 0x036cf210) (i32.const 5)))
+        (if (i32.lt_s (local.get $constant) (i32.const 0)) (then (call $cfInvalid) (return)))
+        (call $cvSet (global.get $CV_NUMBER)
+          (select (f64.const 3.141592653589793)
+            (select (f64.const 2.718281828459045)
+              (select (f64.const inf)
+                (select (f64.const -inf) (f64.const nan) (i32.eq (local.get $constant) (i32.const 3)))
+                (i32.eq (local.get $constant) (i32.const 2)))
+              (i32.eq (local.get $constant) (i32.const 1)))
+            (i32.eqz (local.get $constant))))
+        (return)))
+    (call $cfNumeric (local.get $index)))
+
+  (func $ccProduct
+    (local $leftType i32) (local $leftValue f64) (local $leftReason i32) (local $leftPointer i32) (local $leftLength i32)
+    (local $before i32) (local $operator i32)
+    (call $ccFactor)
+    (if (global.get $cfFail) (then (return)))
+    (loop $operations
+      (local.set $before (global.get $ccAt))
+      (call $ccSkip)
+      (if (i32.ge_u (global.get $ccAt) (global.get $ccEnd)) (then (global.set $ccAt (local.get $before)) (return)))
+      (local.set $operator (i32.const 0))
+      (if (call $cfDelim (global.get $ccAt) (i32.const 42)) (then (local.set $operator (i32.const 42))))
+      (if (call $cfDelim (global.get $ccAt) (i32.const 47)) (then (local.set $operator (i32.const 47))))
+      (if (i32.eqz (local.get $operator)) (then (global.set $ccAt (local.get $before)) (return)))
+      (global.set $ccAt (call $cfNext (global.get $ccAt)))
+      (local.set $leftType (global.get $cvType)) (local.set $leftValue (global.get $cvValue))
+      (local.set $leftReason (global.get $cvReason)) (local.set $leftPointer (global.get $cvReasonPointer))
+      (local.set $leftLength (global.get $cvReasonLength))
+      (call $ccFactor)
+      (if (global.get $cfFail) (then (return)))
+      (if (local.get $leftReason)
+        (then
+          (global.set $cvReason (local.get $leftReason))
+          (global.set $cvReasonPointer (local.get $leftPointer))
+          (global.set $cvReasonLength (local.get $leftLength))))
+      (if (i32.eq (local.get $operator) (i32.const 42))
+        (then
+          (if (i32.and (i32.ne (local.get $leftType) (global.get $CV_NUMBER)) (i32.ne (global.get $cvType) (global.get $CV_NUMBER)))
+            (then (call $cfInvalid) (return)))
+          (if (i32.ne (local.get $leftType) (global.get $CV_NUMBER)) (then (global.set $cvType (local.get $leftType))))
+          (global.set $cvValue (f64.mul (local.get $leftValue) (global.get $cvValue))))
+        (else
+          (if (i32.ne (global.get $cvType) (global.get $CV_NUMBER)) (then (call $cfInvalid) (return)))
+          (global.set $cvType (local.get $leftType))
+          (global.set $cvValue (f64.div (local.get $leftValue) (global.get $cvValue)))))
+      (global.set $cvZero (i32.const 0)) (global.set $cvCalc (i32.const 0))
+      (br $operations)))
+
+  (func $ccSum
+    (local $leftType i32) (local $leftValue f64) (local $leftReason i32) (local $leftPointer i32) (local $leftLength i32)
+    (local $before i32) (local $spaced i32) (local $operator i32)
+    (call $ccProduct)
+    (if (global.get $cfFail) (then (return)))
+    (loop $operations
+      (local.set $before (global.get $ccAt))
+      (local.set $spaced (i32.and (i32.lt_u (global.get $ccAt) (global.get $ccEnd))
+        (i32.eq (call $cfType (global.get $ccAt)) (global.get $CF_SPACE))))
+      (call $ccSkip)
+      (if (i32.ge_u (global.get $ccAt) (global.get $ccEnd)) (then (return)))
+      (local.set $operator (i32.const 0))
+      (if (call $cfDelim (global.get $ccAt) (i32.const 43)) (then (local.set $operator (i32.const 43))))
+      (if (call $cfDelim (global.get $ccAt) (i32.const 45)) (then (local.set $operator (i32.const 45))))
+      (if (i32.eqz (local.get $operator)) (then (global.set $ccAt (local.get $before)) (return)))
+      ;; + and - need white space on both sides.
+      (if (i32.or (i32.eqz (local.get $spaced))
+            (i32.or (i32.ge_u (call $cfNext (global.get $ccAt)) (global.get $ccEnd))
+              (i32.ne (call $cfType (call $cfNext (global.get $ccAt))) (global.get $CF_SPACE))))
+        (then (call $cfInvalid) (return)))
+      (global.set $ccAt (call $cfNext (global.get $ccAt)))
+      (local.set $leftType (global.get $cvType)) (local.set $leftValue (global.get $cvValue))
+      (local.set $leftReason (global.get $cvReason)) (local.set $leftPointer (global.get $cvReasonPointer))
+      (local.set $leftLength (global.get $cvReasonLength))
+      (call $ccProduct)
+      (if (global.get $cfFail) (then (return)))
+      (if (i32.and (i32.ne (local.get $leftType) (global.get $cvType))
+            (i32.and (i32.ne (local.get $leftType) (global.get $CV_UNKNOWN)) (i32.ne (global.get $cvType) (global.get $CV_UNKNOWN))))
+        (then (call $cfInvalid) (return)))
+      (if (local.get $leftReason)
+        (then
+          (global.set $cvReason (local.get $leftReason))
+          (global.set $cvReasonPointer (local.get $leftPointer))
+          (global.set $cvReasonLength (local.get $leftLength))))
+      (if (i32.ne (local.get $leftType) (global.get $CV_UNKNOWN)) (then (global.set $cvType (local.get $leftType))))
+      (global.set $cvValue
+        (select (f64.add (local.get $leftValue) (global.get $cvValue)) (f64.sub (local.get $leftValue) (global.get $cvValue))
+          (i32.eq (local.get $operator) (i32.const 43))))
+      (global.set $cvZero (i32.const 0)) (global.set $cvCalc (i32.const 0))
+      (br $operations)))
+
+  ;; calc() over the tokens [$first, $end): sums and products.
+  (func $cfCalc (param $first i32) (param $end i32)
+    (global.set $ccAt (local.get $first)) (global.set $ccEnd (local.get $end))
+    (call $ccSum)
+    (if (global.get $cfFail) (then (return)))
+    (call $ccSkip)
+    (if (i32.ne (global.get $ccAt) (global.get $ccEnd)) (then (call $cfInvalid))))
+
+  ;; Fails as unsupported when the last value names a reason.
+  (func $cfRequireSupported
+    (if (i32.eqz (global.get $cvReason)) (then (return)))
+    (if (i32.eqz (global.get $cfFail))
+      (then
+        (global.set $cfFail (i32.const 2))
+        (global.set $cfReason (global.get $cvReason))
+        (global.set $cfReasonPointer (global.get $cvReasonPointer))
+        (global.set $cfReasonLength (global.get $cvReasonLength)))))
+
+  ;; A length argument (lengthOf): unknown values pass with their reason;
+  ;; an unsuffixed 0 is 0px; $nonNegative rejects a negative value and
+  ;; clamps a negative calc().
+  (func $cfLength (param $index i32) (param $nonNegative i32)
+    (call $cfNumeric (local.get $index))
+    (if (global.get $cfFail) (then (return)))
+    (if (i32.eq (global.get $cvType) (global.get $CV_UNKNOWN)) (then (return)))
+    (if (i32.and (i32.eq (global.get $cvType) (global.get $CV_NUMBER))
+          (i32.and (global.get $cvZero) (i32.eqz (global.get $cvCalc))))
+      (then (call $cvSet (global.get $CV_LENGTH) (f64.const 0)) (return)))
+    (if (i32.ne (global.get $cvType) (global.get $CV_LENGTH)) (then (call $cfInvalid) (return)))
+    (if (i32.and (local.get $nonNegative) (f64.lt (global.get $cvValue) (f64.const 0)))
+      (then
+        (if (global.get $cvCalc)
+          (then (global.set $cvValue (f64.const 0)))
+          (else (call $cfInvalid))))))
+
+  ;; The next token of the list from $index that is not white space, or $end.
+  (func $cfSkipSpaces (param $index i32) (param $end i32) (result i32)
+    (block $done (loop $spaces
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (br_if $done (i32.ne (call $cfType (local.get $index)) (global.get $CF_SPACE)))
+      (local.set $index (call $cfNext (local.get $index)))
+      (br $spaces)))
+    (local.get $index))
+
+  ;; The resolved functions: 80 bytes each, the identifier, the currentcolor
+  ;; flag, the amount or deviation (f64 at 8), the drop shadow offset (16,
+  ;; 24), deviation (32) and color (r, g, b, a at 40).
+  (global $cfFunctions (mut i32) (i32.const 0))
+  (global $cfFunctionCount (mut i32) (i32.const 0))
+
+  (func $cfFunctionRecord (param $id i32) (result i32)
+    (local $record i32)
+    (local.set $record (i32.add (global.get $cfFunctions) (i32.mul (global.get $cfFunctionCount) (i32.const 80))))
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 80))
+    (i32.store (local.get $record) (local.get $id))
+    (global.set $cfFunctionCount (i32.add (global.get $cfFunctionCount) (i32.const 1)))
+    (local.get $record))
+
+  ;; Whether token $index can be a drop-shadow() length.
+  (func $cfIsLength (param $index i32) (param $end i32) (result i32)
+    (local $type i32)
+    (if (i32.ge_u (local.get $index) (local.get $end)) (then (return (i32.const 0))))
+    (local.set $type (call $cfType (local.get $index)))
+    (if (i32.eq (local.get $type) (global.get $CF_DIMENSION))
+      (then (return (i32.lt_s (call $cfNameIn (local.get $index) (i32.const 0x036cf060) (i32.const 4)) (i32.const 0)))))
+    (if (i32.eq (local.get $type) (global.get $CF_NUMBER))
+      (then (return (f64.eq (f64.load offset=16 (call $cfToken (local.get $index))) (f64.const 0)))))
+    (if (i32.eq (local.get $type) (global.get $CF_FUNCTION))
+      (then
+        (return (i32.or (call $cfNamed (local.get $index) (i32.const 0x036cf248) (i32.const 4))
+          (i32.ge_s (call $cfNameIn (local.get $index) (i32.const 0x036cf1a0) (i32.const 20)) (i32.const 0))))))
+    (i32.const 0))
+
+  ;; drop-shadow( <color>? <length>{2} <length [0,∞]>? <color>? ), one color.
+  (func $cfDropShadow (param $first i32) (param $end i32) (param $displayP3 i32)
+    (local $at i32) (local $color i32) (local $count i32) (local $record i32) (local $lengths i32)
+    (local.set $at (call $cfSkipSpaces (local.get $first) (local.get $end)))
+    (if (i32.ge_u (local.get $at) (local.get $end)) (then (call $cfInvalid) (return)))
+    (local.set $color (i32.const -1))
+    (if (i32.eqz (call $cfIsLength (local.get $at) (local.get $end)))
+      (then
+        (local.set $color (local.get $at))
+        (local.set $at (call $cfSkipSpaces (call $cfNext (local.get $at)) (local.get $end)))))
+    (local.set $record (call $cfFunctionRecord (i32.const 10)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $count) (i32.const 3)))
+      (br_if $done (i32.eqz (call $cfIsLength (local.get $at) (local.get $end))))
+      (call $cfLength (local.get $at) (i32.eq (local.get $count) (i32.const 2)))
+      (if (global.get $cfFail) (then (return)))
+      (call $cfRequireSupported)
+      (if (global.get $cfFail) (then (return)))
+      (f64.store offset=16 (i32.add (local.get $record) (i32.shl (local.get $count) (i32.const 3))) (global.get $cvValue))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $at (call $cfSkipSpaces (call $cfNext (local.get $at)) (local.get $end)))
+      (br $each)))
+    (if (i32.lt_u (local.get $count) (i32.const 2)) (then (call $cfInvalid) (return)))
+    (if (i32.lt_u (local.get $at) (local.get $end))
+      (then
+        (if (i32.ge_s (local.get $color) (i32.const 0)) (then (call $cfInvalid) (return)))
+        (local.set $color (local.get $at))
+        (local.set $at (call $cfSkipSpaces (call $cfNext (local.get $at)) (local.get $end)))))
+    (if (i32.ne (local.get $at) (local.get $end)) (then (call $cfInvalid) (return)))
+    ;; The default color is black and currentcolor, which taints the canvas.
+    (f64.store offset=64 (local.get $record) (f64.const 1))
+    (i32.store offset=4 (local.get $record) (i32.const 1))
+    (if (i32.ge_s (local.get $color) (i32.const 0))
+      (then (call $cfShadowColor (local.get $record) (local.get $color) (local.get $displayP3)))))
+
+  ;; The color of a drop shadow from token $index: encoded components 0 to
+  ;; 1 in the canvas's color space; a legacy sRGB color keeps 8-bit
+  ;; alpha. currentcolor resolves to black and marks the record.
+  (func $cfShadowColor (param $record i32) (param $index i32) (param $displayP3 i32)
+    (local $token i32) (local $start i32) (local $length i32) (local $prepared i32) (local $status i32)
+    (local $savedR f64) (local $savedG f64) (local $savedB f64) (local $savedA f64)
+    (local $r f64) (local $g f64) (local $b f64) (local $a f64)
+    (local.set $token (call $cfToken (local.get $index)))
+    (local.set $start (i32.load offset=4 (local.get $token)))
+    (local.set $length (i32.sub (i32.load offset=8 (local.get $token)) (local.get $start)))
+    (call $colorEnsureInit)
+    (local.set $prepared (call $colorPrepare (local.get $start) (local.get $length)))
+    (if (i32.lt_s (local.get $prepared) (i32.const 0)) (then (call $cfInvalid) (return)))
+    (local.set $savedR (global.get $colorCurrentR)) (local.set $savedG (global.get $colorCurrentG))
+    (local.set $savedB (global.get $colorCurrentB)) (local.set $savedA (global.get $colorCurrentA))
+    (global.set $colorCurrentR (f64.const 0)) (global.set $colorCurrentG (f64.const 0))
+    (global.set $colorCurrentB (f64.const 0)) (global.set $colorCurrentA (f64.const 1))
+    ;; Outside an element context: the light scheme ($colorSchemeDark).
+    (local.set $index (global.get $colorSchemeDark))
+    (global.set $colorSchemeDark (i32.const 0))
+    (local.set $status (call $colorParseValue (local.get $prepared)))
+    (global.set $colorSchemeDark (local.get $index))
+    (global.set $colorCurrentR (local.get $savedR)) (global.set $colorCurrentG (local.get $savedG))
+    (global.set $colorCurrentB (local.get $savedB)) (global.set $colorCurrentA (local.get $savedA))
+    (if (i32.gt_u (local.get $status) (i32.const 1)) (then (call $cfInvalid) (return)))
+    (i32.store offset=4 (local.get $record) (call $cfContainsCurrentColor (local.get $start) (local.get $length)))
+    (if (i32.eq (local.get $status) (i32.const 1)) (then (return)))
+    (local.set $r (f64.load (global.get $outputPointer)))
+    (local.set $g (f64.load offset=8 (global.get $outputPointer)))
+    (local.set $b (f64.load offset=16 (global.get $outputPointer)))
+    (local.set $a (f64.load offset=24 (global.get $outputPointer)))
+    (if (i32.eqz (global.get $colorParsedForm))
+      (then (local.set $a (f64.div (f64.floor (f64.add (f64.mul (local.get $a) (f64.const 255)) (f64.const 0.5))) (f64.const 255)))))
+    (call $canvasColorSpace (local.get $r) (local.get $g) (local.get $b) (local.get $displayP3))
+    (f64.store offset=40 (local.get $record) (global.get $canvasColorR))
+    (f64.store offset=48 (local.get $record) (global.get $canvasColorG))
+    (f64.store offset=56 (local.get $record) (global.get $canvasColorB))
+    (f64.store offset=64 (local.get $record) (local.get $a)))
+
+  (func $cfContainsCurrentColor (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32)
+    (block $done (loop $positions
+      (br_if $done (i32.gt_u (i32.add (local.get $index) (i32.const 12)) (local.get $length)))
+      (if (call $selectorStringEqual (i32.add (local.get $pointer) (local.get $index)) (i32.const 12) (i32.const 0x036cf258) (i32.const 12) (i32.const 1))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $positions)))
+    (i32.const 0))
+
+  ;; One filter function token $index (identifier $id).
+  (func $cfFunction (param $index i32) (param $id i32) (param $displayP3 i32)
+    (local $first i32) (local $end i32) (local $argument i32) (local $record i32) (local $amount f64)
+    (local.set $end (call $cfNext (local.get $index)))
+    (local.set $first (i32.add (local.get $index) (i32.const 1)))
+    (if (i32.eq (local.get $id) (i32.const 10))
+      (then (call $cfDropShadow (local.get $first) (local.get $end) (local.get $displayP3)) (return)))
+    ;; One argument at most.
+    (local.set $argument (call $cfSkipSpaces (local.get $first) (local.get $end)))
+    (if (i32.lt_u (local.get $argument) (local.get $end))
+      (then
+        (if (i32.lt_u (call $cfSkipSpaces (call $cfNext (local.get $argument)) (local.get $end)) (local.get $end))
+          (then (call $cfInvalid) (return))))
+      (else (local.set $argument (i32.const -1))))
+    (if (i32.eq (local.get $id) (i32.const 9))
+      (then
+        (local.set $amount (f64.const 0))
+        (if (i32.ge_s (local.get $argument) (i32.const 0))
+          (then
+            (call $cfLength (local.get $argument) (i32.const 1))
+            (if (global.get $cfFail) (then (return)))
+            (call $cfRequireSupported)
+            (if (global.get $cfFail) (then (return)))
+            (local.set $amount (global.get $cvValue))))
+        (f64.store offset=8 (call $cfFunctionRecord (local.get $id)) (local.get $amount))
+        (return)))
+    (if (i32.eq (local.get $id) (i32.const 4))
+      (then
+        (local.set $amount (f64.const 0))
+        (if (i32.ge_s (local.get $argument) (i32.const 0))
+          (then
+            (call $cfNumeric (local.get $argument))
+            (if (global.get $cfFail) (then (return)))
+            (call $cfRequireSupported)
+            (if (global.get $cfFail) (then (return)))
+            (if (i32.eqz (i32.and (i32.eq (global.get $cvType) (global.get $CV_NUMBER))
+                  (i32.and (global.get $cvZero) (i32.eqz (global.get $cvCalc)))))
+              (then
+                (if (i32.and (i32.ne (global.get $cvType) (global.get $CV_ANGLE)) (i32.ne (global.get $cvType) (global.get $CV_UNKNOWN)))
+                  (then (call $cfInvalid) (return)))
+                (local.set $amount (global.get $cvValue))))))
+        (f64.store offset=8 (call $cfFunctionRecord (local.get $id)) (local.get $amount))
+        (return)))
+    (local.set $amount (f64.const 1))
+    (if (i32.ge_s (local.get $argument) (i32.const 0))
+      (then
+        (call $cfNumeric (local.get $argument))
+        (if (global.get $cfFail) (then (return)))
+        (if (i32.and (i32.and (i32.ne (global.get $cvType) (global.get $CV_NUMBER)) (i32.ne (global.get $cvType) (global.get $CV_PERCENTAGE)))
+              (i32.ne (global.get $cvType) (global.get $CV_UNKNOWN)))
+          (then (call $cfInvalid) (return)))
+        (call $cfRequireSupported)
+        (if (global.get $cfFail) (then (return)))
+        (if (i32.and (i32.eqz (global.get $cvCalc)) (f64.lt (global.get $cvValue) (f64.const 0)))
+          (then (call $cfInvalid) (return)))
+        (local.set $amount (select (f64.div (global.get $cvValue) (f64.const 100)) (global.get $cvValue)
+          (i32.eq (global.get $cvType) (global.get $CV_PERCENTAGE))))
+        (if (i32.and (global.get $cvCalc) (f64.lt (local.get $amount) (f64.const 0))) (then (local.set $amount (f64.const 0))))
+        ;; grayscale, invert, opacity and sepia clamp to 1.
+        (if (i32.or (i32.or (i32.eq (local.get $id) (i32.const 1)) (i32.eq (local.get $id) (i32.const 2)))
+              (i32.or (i32.eq (local.get $id) (i32.const 5)) (i32.eq (local.get $id) (i32.const 6))))
+          (then (local.set $amount (f64.min (local.get $amount) (f64.const 1)))))))
+    (f64.store offset=8 (call $cfFunctionRecord (local.get $id)) (local.get $amount)))
+
+  ;; Parses the filter value; the functions in $cfFunctions, or $cfFail.
+  (func $cfParse (param $pointer i32) (param $length i32) (param $displayP3 i32)
+    (local $index i32) (local $id i32) (local $count i32) (local $first i32)
+    (global.set $cfTokens (call $allocateTransient (i32.shl (i32.add (local.get $length) (i32.const 2)) (i32.const 5))))
+    (global.set $cfTokenCount (i32.const 0))
+    (global.set $cfAt (local.get $pointer))
+    (global.set $cfEnd (i32.add (local.get $pointer) (local.get $length)))
+    (call $cfReadList (i32.const 0))
+    (if (global.get $cfFail) (then (return)))
+    (global.set $cfFunctions (call $allocateTransient (i32.add (i32.mul (global.get $cfTokenCount) (i32.const 80)) (i32.const 80))))
+    (global.set $cfFunctionCount (i32.const 0))
+    ;; The tokens without white space at the top level.
+    (local.set $first (call $cfSkipSpaces (i32.const 0) (global.get $cfTokenCount)))
+    (if (i32.ge_u (local.get $first) (global.get $cfTokenCount)) (then (call $cfInvalid) (return)))
+    (if (i32.and (i32.eq (call $cfType (local.get $first)) (global.get $CF_IDENT))
+          (i32.ge_u (call $cfSkipSpaces (call $cfNext (local.get $first)) (global.get $cfTokenCount)) (global.get $cfTokenCount)))
+      (then
+        (if (i32.eqz (call $cfNamed (local.get $first) (i32.const 0x036cf250) (i32.const 4))) (then (call $cfInvalid)))
+        (return)))
+    (local.set $index (local.get $first))
+    (block $done (loop $tokens
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cfTokenCount)))
+      (if (i32.eq (call $cfType (local.get $index)) (global.get $CF_URL))
+        (then
+          (global.set $cfFail (i32.const 2))
+          (global.set $cfReason (i32.const 3))
+          (return)))
+      (if (i32.ne (call $cfType (local.get $index)) (global.get $CF_FUNCTION)) (then (call $cfInvalid) (return)))
+      (local.set $id (i32.add (call $cfNameIn (local.get $index) (i32.const 0x036cf000) (i32.const 10)) (i32.const 1)))
+      (if (i32.eqz (local.get $id)) (then (call $cfInvalid) (return)))
+      (call $cfFunction (local.get $index) (local.get $id) (local.get $displayP3))
+      (if (global.get $cfFail) (then (return)))
+      (local.set $index (call $cfSkipSpaces (call $cfNext (local.get $index)) (global.get $cfTokenCount)))
+      (br $tokens))))
+
+  ;; ---------------------------------------------------------- resolution
+
+  (func $cfF32 (param $value f64) (result f64) (f64.promote_f32 (f32.demote_f64 (local.get $value))))
+
+  ;; Blink's ClampToFloat: the value clamped to the float range, rounded.
+  (func $cfClampToFloat (param $value f64) (result f64)
+    (call $cfF32 (f64.min (f64.max (local.get $value) (f64.const -3.4028234663852886e38)) (f64.const 3.4028234663852886e38))))
+
+  ;; Blink's ClampToU8: the value clamped to [0, 255], truncated.
+  (func $cfByte (param $value f64) (result f64)
+    (f64.trunc (f64.min (f64.max (local.get $value) (f64.const 0)) (f64.const 255))))
+
+  ;; The steps: 32 bytes each, the kind, the vec4 of its data in the block
+  ;; data, and the step's own values at 8: the table function parameters
+  ;; or the matrix pointer.
+  (global $FILTER_MATRIX i32 (i32.const 1))
+  (global $FILTER_TABLE i32 (i32.const 2))
+  (global $FILTER_BLUR i32 (i32.const 3))
+  (global $FILTER_DROP_SHADOW i32 (i32.const 4))
+  (global $FILTER_DROP_SHADOW_ONLY i32 (i32.const 5))
+  (global $cfSteps (mut i32) (i32.const 0))
+  (global $cfStepCount (mut i32) (i32.const 0))
+  (global $cfData (mut i32) (i32.const 0))
+  (global $cfDataCount (mut i32) (i32.const 0))
+
+  (func $cfStep (param $index i32) (result i32)
+    (i32.add (global.get $cfSteps) (i32.shl (local.get $index) (i32.const 5))))
+  (func $cfStepKind (param $index i32) (result i32)
+    (if (result i32) (i32.or (i32.lt_s (local.get $index) (i32.const 0)) (i32.ge_s (local.get $index) (global.get $cfStepCount)))
+      (then (i32.const 0)) (else (i32.load (call $cfStep (local.get $index))))))
+  (func $cfIsColorStep (param $index i32) (result i32)
+    (local $kind i32)
+    (local.set $kind (call $cfStepKind (local.get $index)))
+    (i32.or (i32.eq (local.get $kind) (global.get $FILTER_MATRIX)) (i32.eq (local.get $kind) (global.get $FILTER_TABLE))))
+
+  ;; Appends a vec4 of block data (as f32).
+  (func $cfVec4 (param $x f64) (param $y f64) (param $z f64) (param $w f64)
+    (local $at i32)
+    (local.set $at (i32.add (global.get $cfData) (i32.shl (global.get $cfDataCount) (i32.const 4))))
+    (f32.store (local.get $at) (f32.demote_f64 (local.get $x)))
+    (f32.store offset=4 (local.get $at) (f32.demote_f64 (local.get $y)))
+    (f32.store offset=8 (local.get $at) (f32.demote_f64 (local.get $z)))
+    (f32.store offset=12 (local.get $at) (f32.demote_f64 (local.get $w)))
+    (global.set $cfDataCount (i32.add (global.get $cfDataCount) (i32.const 1))))
+
+  (func $cfBeginStep (param $kind i32) (result i32)
+    (local $step i32)
+    (local.set $step (call $cfStep (global.get $cfStepCount)))
+    (i32.store (local.get $step) (local.get $kind))
+    (i32.store offset=4 (local.get $step) (global.get $cfDataCount))
+    (global.set $cfStepCount (i32.add (global.get $cfStepCount) (i32.const 1)))
+    (local.get $step))
+
+  ;; A matrix step: the header (its green-first flag is set later) and the
+  ;; columns of the 3x3 matrix by rows at $m (9 f64).
+  (func $cfMatrixStep (param $m i32)
+    (drop (call $cfBeginStep (global.get $FILTER_MATRIX)))
+    (call $cfVec4 (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 0))
+    (call $cfVec4 (f64.load (local.get $m)) (f64.load offset=24 (local.get $m)) (f64.load offset=48 (local.get $m)) (f64.const 0))
+    (call $cfVec4 (f64.load offset=8 (local.get $m)) (f64.load offset=32 (local.get $m)) (f64.load offset=56 (local.get $m)) (f64.const 0))
+    (call $cfVec4 (f64.load offset=16 (local.get $m)) (f64.load offset=40 (local.get $m)) (f64.load offset=64 (local.get $m)) (f64.const 0)))
+
+  ;; Table kinds: 0 identity, 1 the table function of ($p, $q), 2 the
+  ;; linear function of slope $p and intercept $q.
+  (func $cfTableEntry (param $kind i32) (param $p f64) (param $q f64) (param $i i32) (result f64)
+    (local $c f64) (local $k f64) (local $v1 f64) (local $v2 f64)
+    (if (i32.eqz (local.get $kind)) (then (return (f64.convert_i32_u (local.get $i)))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (local.set $c (f64.div (f64.convert_i32_u (local.get $i)) (f64.const 255)))
+        (local.set $k (f64.trunc (f64.mul (local.get $c) (f64.const 1))))
+        (local.set $v1 (select (local.get $q) (local.get $p) (f64.ge (local.get $k) (f64.const 1))))
+        (local.set $v2 (local.get $q))
+        (return (call $cfByte (f64.mul (f64.const 255)
+          (f64.add (local.get $v1) (f64.mul (f64.sub (f64.mul (local.get $c) (f64.const 1)) (local.get $k))
+            (f64.sub (local.get $v2) (local.get $v1)))))))))
+    (call $cfByte (call $cfF32 (f64.add
+      (call $cfF32 (f64.mul (local.get $p) (f64.convert_i32_u (local.get $i))))
+      (call $cfF32 (f64.mul (f64.const 255) (local.get $q)))))))
+
+  ;; A table step: tables for red, green and blue of one kind, alpha of another.
+  (func $cfTableStep (param $colorKind i32) (param $p f64) (param $q f64) (param $alphaKind i32) (param $ap f64) (param $aq f64)
+    (local $i i32) (local $value f64)
+    (drop (call $cfBeginStep (global.get $FILTER_TABLE)))
+    (call $cfVec4 (f64.const 2) (f64.div (f64.const 0.5) (f64.const 256)) (f64.const 0) (f64.const 0))
+    (call $cfVec4 (f64.div (f64.const 255) (f64.const 256)) (f64.div (f64.const 255) (f64.const 256))
+      (f64.div (f64.const 255) (f64.const 256)) (f64.div (f64.const 255) (f64.const 256)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $i) (i32.const 256)))
+      (local.set $value (f64.div (call $cfTableEntry (local.get $colorKind) (local.get $p) (local.get $q) (local.get $i)) (f64.const 255)))
+      (call $cfVec4 (local.get $value) (local.get $value) (local.get $value)
+        (f64.div (call $cfTableEntry (local.get $alphaKind) (local.get $ap) (local.get $aq) (local.get $i)) (f64.const 255)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $entries))))
+
+  (func $cfPut (param $out i32) (param $index i32) (param $value f64)
+    (f64.store (i32.add (local.get $out) (i32.shl (local.get $index) (i32.const 3))) (local.get $value)))
+
+  ;; FilterEffectBuilder's grayscale and sepia matrix entry: double, then float.
+  (func $cfAmountEntry (param $base f64) (param $scale f64) (param $o f64) (result f64)
+    (call $cfClampToFloat (f64.add (local.get $base) (f64.mul (local.get $scale) (local.get $o)))))
+
+  (func $cfGrayscaleMatrix (param $amount f64) (param $out i32)
+    (local $o f64)
+    (local.set $o (f64.min (f64.max (f64.sub (f64.const 1) (local.get $amount)) (f64.const 0)) (f64.const 1)))
+    (call $cfPut (local.get $out) (i32.const 0) (call $cfAmountEntry (f64.const 0.2126) (f64.const 0.7874) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 1) (call $cfAmountEntry (f64.const 0.7152) (f64.const -0.7152) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 2) (call $cfAmountEntry (f64.const 0.0722) (f64.const -0.0722) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 3) (call $cfAmountEntry (f64.const 0.2126) (f64.const -0.2126) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 4) (call $cfAmountEntry (f64.const 0.7152) (f64.const 0.2848) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 5) (call $cfAmountEntry (f64.const 0.0722) (f64.const -0.0722) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 6) (call $cfAmountEntry (f64.const 0.2126) (f64.const -0.2126) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 7) (call $cfAmountEntry (f64.const 0.7152) (f64.const -0.7152) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 8) (call $cfAmountEntry (f64.const 0.0722) (f64.const 0.9278) (local.get $o))))
+
+  (func $cfSepiaMatrix (param $amount f64) (param $out i32)
+    (local $o f64)
+    (local.set $o (f64.min (f64.max (f64.sub (f64.const 1) (local.get $amount)) (f64.const 0)) (f64.const 1)))
+    (call $cfPut (local.get $out) (i32.const 0) (call $cfAmountEntry (f64.const 0.393) (f64.const 0.607) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 1) (call $cfAmountEntry (f64.const 0.769) (f64.const -0.769) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 2) (call $cfAmountEntry (f64.const 0.189) (f64.const -0.189) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 3) (call $cfAmountEntry (f64.const 0.349) (f64.const -0.349) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 4) (call $cfAmountEntry (f64.const 0.686) (f64.const 0.314) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 5) (call $cfAmountEntry (f64.const 0.168) (f64.const -0.168) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 6) (call $cfAmountEntry (f64.const 0.272) (f64.const -0.272) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 7) (call $cfAmountEntry (f64.const 0.534) (f64.const -0.534) (local.get $o)))
+    (call $cfPut (local.get $out) (i32.const 8) (call $cfAmountEntry (f64.const 0.131) (f64.const 0.869) (local.get $o))))
+
+  ;; FEColorMatrix's saturate entry, in single precision.
+  (func $cfSaturateEntry (param $base f64) (param $scale f64) (param $s f64) (result f64)
+    (call $cfF32 (f64.add (call $cfF32 (local.get $base)) (call $cfF32 (f64.mul (call $cfF32 (local.get $scale)) (local.get $s))))))
+
+  (func $cfSaturateMatrix (param $amount f64) (param $out i32)
+    (local $s f64)
+    (local.set $s (call $cfClampToFloat (local.get $amount)))
+    (call $cfPut (local.get $out) (i32.const 0) (call $cfSaturateEntry (f64.const 0.213) (f64.const 0.787) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 1) (call $cfSaturateEntry (f64.const 0.715) (f64.const -0.715) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 2) (call $cfSaturateEntry (f64.const 0.072) (f64.const -0.072) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 3) (call $cfSaturateEntry (f64.const 0.213) (f64.const -0.213) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 4) (call $cfSaturateEntry (f64.const 0.715) (f64.const 0.285) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 5) (call $cfSaturateEntry (f64.const 0.072) (f64.const -0.072) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 6) (call $cfSaturateEntry (f64.const 0.213) (f64.const -0.213) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 7) (call $cfSaturateEntry (f64.const 0.715) (f64.const -0.715) (local.get $s)))
+    (call $cfPut (local.get $out) (i32.const 8) (call $cfSaturateEntry (f64.const 0.072) (f64.const 0.928) (local.get $s))))
+
+  ;; FEColorMatrix's hue rotation entry, in single precision.
+  (func $cfHueEntry (param $base f64) (param $cosScale f64) (param $sinScale f64) (param $cos f64) (param $sin f64) (result f64)
+    (call $cfF32 (f64.add
+      (call $cfF32 (f64.add (call $cfF32 (local.get $base)) (call $cfF32 (f64.mul (local.get $cos) (call $cfF32 (local.get $cosScale))))))
+      (call $cfF32 (f64.mul (local.get $sin) (call $cfF32 (local.get $sinScale)))))))
+
+  (func $cfHueRotateMatrix (param $degrees f64) (param $out i32)
+    (local $radians f64) (local $cos f64) (local $sin f64)
+    (local.set $radians (call $cfF32 (f64.mul (call $cfClampToFloat (local.get $degrees))
+      (call $cfF32 (f64.div (call $cfF32 (f64.const 3.141592653589793)) (f64.const 180))))))
+    (local.set $cos (call $cfF32 (call $cos (local.get $radians))))
+    (local.set $sin (call $cfF32 (call $sin (local.get $radians))))
+    (call $cfPut (local.get $out) (i32.const 0) (call $cfHueEntry (f64.const 0.213) (f64.const 0.787) (f64.const -0.213) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 1) (call $cfHueEntry (f64.const 0.715) (f64.const -0.715) (f64.const -0.715) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 2) (call $cfHueEntry (f64.const 0.072) (f64.const -0.072) (f64.const 0.928) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 3) (call $cfHueEntry (f64.const 0.213) (f64.const -0.213) (f64.const 0.143) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 4) (call $cfHueEntry (f64.const 0.715) (f64.const 0.285) (f64.const 0.140) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 5) (call $cfHueEntry (f64.const 0.072) (f64.const -0.072) (f64.const -0.283) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 6) (call $cfHueEntry (f64.const 0.213) (f64.const -0.213) (f64.const -0.787) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 7) (call $cfHueEntry (f64.const 0.715) (f64.const -0.715) (f64.const 0.715) (local.get $cos) (local.get $sin)))
+    (call $cfPut (local.get $out) (i32.const 8) (call $cfHueEntry (f64.const 0.072) (f64.const 0.928) (f64.const 0.072) (local.get $cos) (local.get $sin))))
+
+  ;; The steps of the parsed functions, in order.
+  (func $cfBuildSteps
+    (local $index i32) (local $record i32) (local $id i32) (local $amount f64) (local $matrix i32) (local $step i32)
+    (local.set $matrix (call $allocateTransient (i32.const 72)))
+    (block $done (loop $functions
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cfFunctionCount)))
+      (local.set $record (i32.add (global.get $cfFunctions) (i32.mul (local.get $index) (i32.const 80))))
+      (local.set $id (i32.load (local.get $record)))
+      (local.set $amount (f64.load offset=8 (local.get $record)))
+      (block $built
+        (if (i32.eq (local.get $id) (i32.const 1))
+          (then (call $cfGrayscaleMatrix (local.get $amount) (local.get $matrix)) (call $cfMatrixStep (local.get $matrix)) (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 2))
+          (then (call $cfSepiaMatrix (local.get $amount) (local.get $matrix)) (call $cfMatrixStep (local.get $matrix)) (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 3))
+          (then (call $cfSaturateMatrix (local.get $amount) (local.get $matrix)) (call $cfMatrixStep (local.get $matrix)) (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 4))
+          (then (call $cfHueRotateMatrix (local.get $amount) (local.get $matrix)) (call $cfMatrixStep (local.get $matrix)) (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 5))
+          (then
+            (call $cfTableStep (i32.const 1) (call $cfClampToFloat (local.get $amount))
+              (call $cfClampToFloat (f64.sub (f64.const 1) (local.get $amount))) (i32.const 0) (f64.const 0) (f64.const 0))
+            (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 6))
+          (then
+            (call $cfTableStep (i32.const 0) (f64.const 0) (f64.const 0)
+              (i32.const 1) (f64.const 0) (call $cfClampToFloat (local.get $amount)))
+            (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 7))
+          (then
+            (call $cfTableStep (i32.const 2) (call $cfClampToFloat (local.get $amount)) (f64.const 0) (i32.const 0) (f64.const 0) (f64.const 0))
+            (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 8))
+          (then
+            (local.set $amount (call $cfClampToFloat (local.get $amount)))
+            (call $cfTableStep (i32.const 2) (local.get $amount)
+              (call $cfF32 (f64.add (f64.mul (f64.const -0.5) (local.get $amount)) (f64.const 0.5)))
+              (i32.const 0) (f64.const 0) (f64.const 0))
+            (br $built)))
+        (if (i32.eq (local.get $id) (i32.const 9))
+          (then
+            (drop (call $cfBeginStep (global.get $FILTER_BLUR)))
+            (call $cfVec4 (f64.const 3) (call $cfF32 (local.get $amount)) (call $cfF32 (local.get $amount)) (f64.const 0))
+            (br $built)))
+        (drop (call $cfBeginStep (global.get $FILTER_DROP_SHADOW)))
+        (call $cfVec4 (f64.const 4) (f64.load offset=16 (local.get $record)) (f64.load offset=24 (local.get $record))
+          (f64.load offset=32 (local.get $record)))
+        (call $cfVec4 (f64.load offset=40 (local.get $record)) (f64.load offset=48 (local.get $record))
+          (f64.load offset=56 (local.get $record)) (f64.load offset=64 (local.get $record))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $functions))))
+
+  ;; The run head before step $end, as the vec4 at $at of the block: the
+  ;; number of color steps of the run that ends there, and the vec4 of its
+  ;; first step from the head.
+  (func $cfRunHead (param $out i32) (param $end i32) (param $at i32) (param $spatial i32)
+    (local $start i32)
+    (local.set $start (local.get $end))
+    (block $done (loop $back
+      (br_if $done (i32.le_s (local.get $start) (i32.const 0)))
+      (br_if $done (i32.eqz (call $cfIsColorStep (i32.sub (local.get $start) (i32.const 1)))))
+      (local.set $start (i32.sub (local.get $start) (i32.const 1)))
+      (br $back)))
+    (f32.store (local.get $out) (f32.convert_i32_s (i32.sub (local.get $end) (local.get $start))))
+    (f32.store offset=4 (local.get $out)
+      (if (result f32) (i32.gt_s (local.get $end) (local.get $start))
+        (then (f32.convert_i32_s (i32.sub
+          (i32.add (i32.add (i32.const 1) (local.get $spatial)) (i32.load offset=4 (call $cfStep (local.get $start))))
+          (local.get $at))))
+        (else (f32.const 0))))
+    (f32.store offset=8 (local.get $out) (f32.const 0))
+    (f32.store offset=12 (local.get $out) (f32.const 0)))
+
+  ;; The filter block of the steps (filterWords): the trailing run head with
+  ;; the number of blur and drop-shadow steps in z, a run head for each of
+  ;; them, then the step data. A matrix sums green first when it follows a
+  ;; color step or a matrix follows it, as Chrome's compiled shader does.
+  (func $cfWords (result i32)
+    (local $spatial i32) (local $index i32) (local $out i32) (local $head i32) (local $total i32)
+    (block $done (loop $count
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cfStepCount)))
+      (if (i32.eqz (call $cfIsColorStep (local.get $index))) (then (local.set $spatial (i32.add (local.get $spatial) (i32.const 1)))))
+      (if (i32.eq (call $cfStepKind (local.get $index)) (global.get $FILTER_MATRIX))
+        (then
+          (if (i32.or (call $cfIsColorStep (i32.sub (local.get $index) (i32.const 1)))
+                (i32.eq (call $cfStepKind (i32.add (local.get $index) (i32.const 1))) (global.get $FILTER_MATRIX)))
+            (then
+              (f32.store offset=4 (i32.add (global.get $cfData) (i32.shl (i32.load offset=4 (call $cfStep (local.get $index))) (i32.const 4)))
+                (f32.const 1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $count)))
+    (local.set $total (i32.add (i32.add (i32.const 1) (local.get $spatial)) (global.get $cfDataCount)))
+    (local.set $out (call $allocateTransient (i32.shl (local.get $total) (i32.const 4))))
+    (call $cfRunHead (local.get $out) (global.get $cfStepCount) (i32.const 0) (local.get $spatial))
+    (f32.store offset=8 (local.get $out) (f32.convert_i32_s (local.get $spatial)))
+    (local.set $head (i32.const 1))
+    (local.set $index (i32.const 0))
+    (block $done (loop $heads
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cfStepCount)))
+      (if (i32.eqz (call $cfIsColorStep (local.get $index)))
+        (then
+          (call $cfRunHead (i32.add (local.get $out) (i32.shl (local.get $head) (i32.const 4))) (local.get $index) (local.get $head) (local.get $spatial))
+          (local.set $head (i32.add (local.get $head) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $heads)))
+    (memory.copy (i32.add (local.get $out) (i32.shl (i32.add (i32.const 1) (local.get $spatial)) (i32.const 4)))
+      (global.get $cfData) (i32.shl (global.get $cfDataCount) (i32.const 4)))
+    (call $setStringOutput (local.get $out) (i32.shl (local.get $total) (i32.const 4)))
+    (local.get $total))
+
+  ;; The failure text of an unsupported value.
+  (func $cfReasonText
+    (local $start i32)
+    (call $textBegin)
+    (if (i32.eq (global.get $cfReason) (i32.const 3))
+      (then (call $textAppend (i32.const 0x036cf298) (i32.const 23)) (call $textOutput) (return)))
+    (if (i32.eq (global.get $cfReason) (i32.const 1))
+      (then (call $textAppend (i32.const 0x036cf268) (i32.const 9)))
+      (else (call $textAppend (i32.const 0x036cf278) (i32.const 18))))
+    (local.set $start (global.get $textLength))
+    (call $textAppend (global.get $cfReasonPointer) (global.get $cfReasonLength))
+    ;; The name lowercased.
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $start) (global.get $textLength)))
+      (if (i32.lt_u (i32.sub (i32.load8_u (i32.add (global.get $textBuffer) (local.get $start))) (i32.const 65)) (i32.const 26))
+        (then
+          (i32.store8 (i32.add (global.get $textBuffer) (local.get $start))
+            (i32.or (i32.load8_u (i32.add (global.get $textBuffer) (local.get $start))) (i32.const 32)))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $bytes)))
+    (if (i32.eq (global.get $cfReason) (i32.const 2)) (then (call $textAppend (i32.const 0x036cf290) (i32.const 2))))
+    (call $textOutput))
+
+  ;; The Canvas 2D filter value $pointer ("none" for a draw without a
+  ;; filter: only the shadow), resolved against the canvas font size
+  ;; $fontSize and the root font size $rootFontSize ($rootFontSizeComputed
+  ;; 0 when the host has not computed it; NaN when the host cannot, as for
+  ;; a canvas outside a document: the initial 16px), with drop shadow
+  ;; colors in the canvas color space
+  ;; ($displayP3). With $shadow, a shadow-only drop shadow (offset,
+  ;; deviation and the 8-bit color word, red in the low byte) follows the
+  ;; filter's steps. Result: CANVAS_FILTER_VALID, plus CANVAS_FILTER_NONE
+  ;; for none (no function), with the filter block (f32 vec4s) as the
+  ;; standard output; 0 for an invalid value;
+  ;; CANVAS_FILTER_UNSUPPORTED for a value Sandom cannot draw, with the
+  ;; reason as output; CANVAS_FILTER_NEEDS_ROOT_FONT_SIZE when the value
+  ;; needs the root font size.
+  (global $CANVAS_FILTER_VALID i32 (i32.const 1))
+  (global $CANVAS_FILTER_NONE i32 (i32.const 2))
+  ;; A filter never changes the canvas's origin-clean flag: HTML clears it
+  ;; only for content of another origin, and a canvas's currentcolor comes
+  ;; from the canvas element, which :visited never styles.
+  (global $CANVAS_FILTER_UNSUPPORTED i32 (i32.const -1))
+  (global $CANVAS_FILTER_NEEDS_ROOT_FONT_SIZE i32 (i32.const -2))
+  (func (export "canvas_filter_resolve") (param $pointer i32) (param $length i32)
+    (param $fontSize f64) (param $rootFontSize f64) (param $rootFontSizeComputed i32) (param $displayP3 i32)
+    (param $shadow i32) (param $offsetX f64) (param $offsetY f64) (param $deviation f64) (param $color i32) (result i32)
+    (local $result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (call $continuationError) (return (i32.const 0))))
+    (global.set $cfFail (i32.const 0))
+    (global.set $cfReason (i32.const 0))
+    (global.set $cfFontSize (local.get $fontSize))
+    (if (local.get $rootFontSizeComputed)
+      (then
+        (if (f64.ne (local.get $rootFontSize) (local.get $rootFontSize)) (then (local.set $rootFontSize (f64.const 16)))))
+      (else (local.set $rootFontSize (f64.const nan))))
+    (global.set $cfRootFontSize (local.get $rootFontSize))
+    (call $cfParse (local.get $pointer) (local.get $length) (local.get $displayP3))
+    (if (i32.eq (global.get $cfFail) (i32.const 3)) (then (return (global.get $CANVAS_FILTER_NEEDS_ROOT_FONT_SIZE))))
+    (if (i32.eq (global.get $cfFail) (i32.const 2)) (then (call $cfReasonText) (return (global.get $CANVAS_FILTER_UNSUPPORTED))))
+    (if (global.get $cfFail) (then (return (i32.const 0))))
+    (global.set $cfSteps (call $allocateTransient (i32.shl (i32.add (global.get $cfFunctionCount) (i32.const 1)) (i32.const 5))))
+    (global.set $cfStepCount (i32.const 0))
+    (global.set $cfData (call $allocateTransient (i32.mul (i32.add (global.get $cfFunctionCount) (i32.const 1)) (i32.const 4128))))
+    (global.set $cfDataCount (i32.const 0))
+    (call $cfBuildSteps)
+    (if (local.get $shadow)
+      (then
+        (drop (call $cfBeginStep (global.get $FILTER_DROP_SHADOW_ONLY)))
+        (call $cfVec4 (f64.const 5) (local.get $offsetX) (local.get $offsetY) (local.get $deviation))
+        (call $cfVec4
+          (f64.div (f64.convert_i32_u (i32.and (local.get $color) (i32.const 0xff))) (f64.const 255))
+          (f64.div (f64.convert_i32_u (i32.and (i32.shr_u (local.get $color) (i32.const 8)) (i32.const 0xff))) (f64.const 255))
+          (f64.div (f64.convert_i32_u (i32.and (i32.shr_u (local.get $color) (i32.const 16)) (i32.const 0xff))) (f64.const 255))
+          (f64.div (f64.convert_i32_u (i32.shr_u (local.get $color) (i32.const 24))) (f64.const 255)))))
+    (drop (call $cfWords))
+    (i32.or (global.get $CANVAS_FILTER_VALID)
+      (select (global.get $CANVAS_FILTER_NONE) (i32.const 0) (i32.eqz (global.get $cfFunctionCount)))))

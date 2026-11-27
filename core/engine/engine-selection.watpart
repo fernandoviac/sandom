@@ -1,0 +1,824 @@
+  ;; Highlight overlays follow engine text owners (CSS Pseudo 4 §3.6). Each
+  ;; owner has a 64-byte row: span count, first span index, the hash of its
+  ;; spans, and at 60 its change bit. The spans of a row are consecutive in
+  ;; $selectionSpans, in painting order from bottom to top. An 88-byte span
+  ;; holds its UTF-16 start and end, its paint flags (background=2, color=4,
+  ;; decoration color=8), its background RGBA32 at 16, its glyph RGBA32 at
+  ;; 32, the UTF-8 byte range that painting finds at 48, its decoration
+  ;; lines at 56 (underline=1, overline=2, line-through=4, spelling error=8,
+  ;; grammar error=16), its decoration style at 60 (solid, double, dotted,
+  ;; dashed, wavy), its thickness at 64 (f32 CSS px, -1 auto, -2 from-font),
+  ;; its decoration RGBA32 at 72, its text shadows at 88 (count) and 92
+  ;; (first index in $selectionShadows), its underline offset at 96 (f32
+  ;; CSS px) and its underline position at 100 (0 auto, 1 under, 2
+  ;; from-font; bit 4 when the offset is a length). A 32-byte shadow holds
+  ;; its x and y offsets and blur radius (f32 device px) and its RGBA32 at
+  ;; 16, in the order listed.
+  (global $selectionRows (mut i32) (i32.const 0))
+  (global $selectionPaintedRows (mut i32) (i32.const 0))
+  (global $selectionCapacity (mut i32) (i32.const 0))
+  (global $selectionCount (mut i32) (i32.const 0))
+  (global $selectionPaintedCount (mut i32) (i32.const 0))
+  (global $selectionChanged (mut i32) (i32.const 0))
+  (global $selectionCurrentNode (mut i32) (i32.const -1))
+  (global $selectionAnchor (mut i32) (i32.const 0))
+  (global $selectionSpans (mut i32) (i32.const 0))
+  (global $selectionSpanCapacity (mut i32) (i32.const 0))
+  (global $selectionSpanCount (mut i32) (i32.const 0))
+  (global $HIGHLIGHT_SPAN_SIZE i32 (i32.const 104))
+  (global $selectionShadows (mut i32) (i32.const 0))
+  (global $selectionShadowCapacity (mut i32) (i32.const 0))
+  (global $selectionShadowCount (mut i32) (i32.const 0))
+
+  (func $selectionPrepare (param $count i32)
+    (local $rows i32) (local $painted i32)
+    (if (i32.gt_u (local.get $count) (global.get $selectionCapacity))
+      (then
+        (if (i32.gt_u (local.get $count) (i32.const 0x00ffffff)) (then (unreachable)))
+        (local.set $rows (call $hb_malloc (i32.mul (local.get $count) (i32.const 64))))
+        (local.set $painted (call $hb_malloc (i32.mul (local.get $count) (i32.const 64))))
+        (if (i32.or (i32.eqz (local.get $rows)) (i32.eqz (local.get $painted))) (then (unreachable)))
+        (memory.fill (local.get $painted) (i32.const 0) (i32.mul (local.get $count) (i32.const 64)))
+        (if (global.get $selectionPaintedCount)
+          (then (memory.copy (local.get $painted) (global.get $selectionPaintedRows)
+            (i32.mul (global.get $selectionPaintedCount) (i32.const 64)))))
+        (if (global.get $selectionRows) (then (call $hb_free (global.get $selectionRows))))
+        (if (global.get $selectionPaintedRows) (then (call $hb_free (global.get $selectionPaintedRows))))
+        (global.set $selectionRows (local.get $rows))
+        (global.set $selectionPaintedRows (local.get $painted))
+        (global.set $selectionCapacity (local.get $count))))
+    (global.set $selectionCount (local.get $count))
+    (global.set $selectionSpanCount (i32.const 0))
+    (global.set $selectionShadowCount (i32.const 0))
+    (if (local.get $count) (then (memory.fill (global.get $selectionRows) (i32.const 0)
+      (i32.mul (local.get $count) (i32.const 64))))))
+
+  ;; Appends a span to the row of $owner, above its earlier spans, and
+  ;; returns it for its colours. A row's spans are appended together.
+  (func $selectionSpanAppend (param $owner i32) (param $start i32) (param $end i32) (param $flags i32) (result i32)
+    (local $row i32) (local $spans i32) (local $span i32)
+    (if (i32.ge_u (local.get $owner) (global.get $selectionCount)) (then (unreachable)))
+    (local.set $row (i32.add (global.get $selectionRows) (i32.mul (local.get $owner) (i32.const 64))))
+    (if (i32.load (local.get $row))
+      (then
+        (if (i32.ne (i32.add (i32.load offset=4 (local.get $row)) (i32.load (local.get $row))) (global.get $selectionSpanCount))
+          (then (unreachable))))
+      (else (i32.store offset=4 (local.get $row) (global.get $selectionSpanCount))))
+    (if (i32.ge_u (global.get $selectionSpanCount) (global.get $selectionSpanCapacity))
+      (then
+        (global.set $selectionSpanCapacity (select (i32.shl (global.get $selectionSpanCapacity) (i32.const 1)) (i32.const 16)
+          (global.get $selectionSpanCapacity)))
+        (if (i32.gt_u (global.get $selectionSpanCapacity) (i32.const 0x00ffffff)) (then (unreachable)))
+        (local.set $spans (call $hb_malloc (i32.mul (global.get $selectionSpanCapacity) (global.get $HIGHLIGHT_SPAN_SIZE))))
+        (if (i32.eqz (local.get $spans)) (then (unreachable)))
+        (if (global.get $selectionSpans)
+          (then
+            (memory.copy (local.get $spans) (global.get $selectionSpans)
+              (i32.mul (global.get $selectionSpanCount) (global.get $HIGHLIGHT_SPAN_SIZE)))
+            (call $hb_free (global.get $selectionSpans))))
+        (global.set $selectionSpans (local.get $spans))))
+    (local.set $span (i32.add (global.get $selectionSpans) (i32.mul (global.get $selectionSpanCount) (global.get $HIGHLIGHT_SPAN_SIZE))))
+    (memory.fill (local.get $span) (i32.const 0) (global.get $HIGHLIGHT_SPAN_SIZE))
+    (i32.store (local.get $span) (local.get $start))
+    (i32.store offset=4 (local.get $span) (local.get $end))
+    (i32.store offset=8 (local.get $span) (local.get $flags))
+    (i32.store (local.get $row) (i32.add (i32.load (local.get $row)) (i32.const 1)))
+    (global.set $selectionSpanCount (i32.add (global.get $selectionSpanCount) (i32.const 1)))
+    (local.get $span))
+
+  (func $selectionSpanAt (param $row i32) (param $index i32) (result i32)
+    (i32.add (global.get $selectionSpans)
+      (i32.mul (i32.add (i32.load offset=4 (local.get $row)) (local.get $index)) (global.get $HIGHLIGHT_SPAN_SIZE))))
+
+  ;; Gives $span $count shadows and returns where their bytes go.
+  (func $selectionShadowsReserve (param $span i32) (param $count i32) (result i32)
+    (local $shadows i32)
+    (if (i32.gt_u (i32.add (global.get $selectionShadowCount) (local.get $count)) (global.get $selectionShadowCapacity))
+      (then
+        (global.set $selectionShadowCapacity (i32.add (i32.shl (global.get $selectionShadowCapacity) (i32.const 1)) (local.get $count)))
+        (if (i32.gt_u (global.get $selectionShadowCapacity) (i32.const 0x00ffffff)) (then (unreachable)))
+        (local.set $shadows (call $hb_malloc (i32.shl (global.get $selectionShadowCapacity) (i32.const 5))))
+        (if (i32.eqz (local.get $shadows)) (then (unreachable)))
+        (if (global.get $selectionShadows)
+          (then
+            (memory.copy (local.get $shadows) (global.get $selectionShadows) (i32.shl (global.get $selectionShadowCount) (i32.const 5)))
+            (call $hb_free (global.get $selectionShadows))))
+        (global.set $selectionShadows (local.get $shadows))))
+    (i32.store offset=88 (local.get $span) (local.get $count))
+    (i32.store offset=92 (local.get $span) (global.get $selectionShadowCount))
+    (global.set $selectionShadowCount (i32.add (global.get $selectionShadowCount) (local.get $count)))
+    (i32.add (global.get $selectionShadows) (i32.shl (i32.load offset=92 (local.get $span)) (i32.const 5))))
+
+  (func $selectionShadowAt (param $span i32) (param $index i32) (result i32)
+    (i32.add (global.get $selectionShadows)
+      (i32.shl (i32.add (i32.load offset=92 (local.get $span)) (local.get $index)) (i32.const 5))))
+
+  ;; The FNV-1a hash of a row's span count, span bytes and shadows: a
+  ;; change of any span changes the row's paint. A row without spans hashes
+  ;; to 0, as a cleared painted row does.
+  (func $selectionRowHash (param $row i32) (result i32)
+    (local $hash i32) (local $index i32) (local $span i32)
+    (if (i32.eqz (i32.load (local.get $row))) (then (return (i32.const 0))))
+    (local.set $hash (i32.xor (i32.const 0x811c9dc5) (i32.load (local.get $row))))
+    (local.set $hash (i32.mul (local.get $hash) (i32.const 0x01000193)))
+    (block $done (loop $spans
+      (br_if $done (i32.ge_u (local.get $index) (i32.load (local.get $row))))
+      (local.set $span (call $selectionSpanAt (local.get $row) (local.get $index)))
+      (local.set $hash (call $selectionHashBytes (local.get $hash) (local.get $span) (global.get $HIGHLIGHT_SPAN_SIZE)))
+      (local.set $hash (call $selectionHashBytes (local.get $hash) (call $selectionShadowAt (local.get $span) (i32.const 0))
+        (i32.shl (i32.load offset=88 (local.get $span)) (i32.const 5))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $spans)))
+    (local.get $hash))
+
+  (func $selectionHashBytes (param $hash i32) (param $start i32) (param $bytes i32) (result i32)
+    (local $byte i32)
+    (block $done (loop $hashing
+      (br_if $done (i32.ge_u (local.get $byte) (local.get $bytes)))
+      (local.set $hash (i32.mul (i32.xor (local.get $hash) (i32.load8_u (i32.add (local.get $start) (local.get $byte))))
+        (i32.const 0x01000193)))
+      (local.set $byte (i32.add (local.get $byte) (i32.const 1))) (br $hashing)))
+    (local.get $hash))
+
+  (func $selectionPrepareFinish
+    (local $index i32) (local $row i32) (local $painted i32) (local $changed i32)
+    (global.set $selectionChanged (i32.ne (global.get $selectionCount) (global.get $selectionPaintedCount)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $index) (global.get $selectionCount)))
+      (local.set $row (i32.add (global.get $selectionRows) (i32.mul (local.get $index) (i32.const 64))))
+      (local.set $painted (i32.add (global.get $selectionPaintedRows) (i32.mul (local.get $index) (i32.const 64))))
+      (i32.store offset=8 (local.get $row) (call $selectionRowHash (local.get $row)))
+      (local.set $changed (i32.or
+        (i32.ne (i32.load (local.get $row)) (i32.load (local.get $painted)))
+        (i32.ne (i32.load offset=8 (local.get $row)) (i32.load offset=8 (local.get $painted)))))
+      (i32.store offset=60 (local.get $row) (local.get $changed))
+      (global.set $selectionChanged (i32.or (global.get $selectionChanged) (local.get $changed)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $rows))))
+
+  (func $selectionMarkReaders
+    (local $index i32)
+    (if (i32.eqz (global.get $selectionChanged)) (then (return)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $index) (global.get $selectionCount)))
+      (if (i32.load offset=60 (i32.add (global.get $selectionRows) (i32.mul (local.get $index) (i32.const 64))))
+        (then
+          (if (i32.eqz (call $retainedMarkReader (local.get $index) (global.get $RETAINED_FIELD_TEXT)))
+            (then (drop (call $retainedFail))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $rows))))
+
+  ;; The text damage of each row whose selection changed: the text part of
+  ;; the block that reads the row's text color (its inline block, which
+  ;; paints the row's text with its line), else of the row itself. The
+  ;; retained trailers name the readers only while the retained frame
+  ;; records them ($retainedNoteReader: retained frames enabled, a row
+  ;; within the retained capacity); without them a trailer is no node's
+  ;; record, and the row's own text part takes the damage.
+  (func $selectionFinishPass
+    (local $index i32) (local $reader i32)
+    (if (global.get $queryEmitMode) (then (return)))
+    (if (global.get $selectionChanged)
+      (then
+        ;; Text damage includes highlight rectangles. Mark both painted and
+        ;; emitted text areas through the reader's owning inline block.
+        (block $done (loop $rows
+          (br_if $done (i32.ge_u (local.get $index) (global.get $selectionCount)))
+          (if (i32.load offset=60 (i32.add (global.get $selectionRows) (i32.mul (local.get $index) (i32.const 64))))
+            (then
+              (local.set $reader (i32.const 0))
+              (if (i32.and (i32.ne (global.get $retainedEnabled) (i32.const 0))
+                    (i32.lt_u (local.get $index) (global.get $retainedCapacity)))
+                (then
+                  (local.set $reader (i32.load (i32.add (call $retainedTrailer (local.get $index))
+                    (i32.add (global.get $RETAINED_TRAILER_READERS) (i32.shl (global.get $RETAINED_FIELD_TEXT) (i32.const 2))))))))
+              (if (i32.gt_s (local.get $reader) (i32.const 0))
+                (then (call $damageMarkParts (i32.shr_u (i32.sub (local.get $reader) (i32.const 1)) (i32.const 1))
+                  (global.get $DAMAGE_PART_TEXT)))
+                (else (call $damageMarkParts (local.get $index) (global.get $DAMAGE_PART_TEXT))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $rows)))
+        (memory.copy (global.get $selectionPaintedRows) (global.get $selectionRows)
+          (i32.mul (global.get $selectionCount) (i32.const 64)))
+        (global.set $selectionPaintedCount (global.get $selectionCount))
+        (global.set $selectionChanged (i32.const 0)))))
+
+  (func $selectionByteOffset (param $text i32) (param $length i32) (param $target i32) (param $ceil i32) (result i32)
+    (local $offset i32) (local $units i32) (local $lead i32) (local $bytes i32) (local $width i32)
+    (block $done (loop $characters
+      (br_if $done (i32.or (i32.ge_u (local.get $offset) (local.get $length)) (i32.ge_u (local.get $units) (local.get $target))))
+      (local.set $lead (i32.load8_u (i32.add (local.get $text) (local.get $offset))))
+      (local.set $bytes (select (i32.const 1)
+        (select (i32.const 2) (select (i32.const 3) (i32.const 4) (i32.lt_u (local.get $lead) (i32.const 240)))
+          (i32.lt_u (local.get $lead) (i32.const 224))) (i32.lt_u (local.get $lead) (i32.const 128))))
+      (local.set $width (select (i32.const 2) (i32.const 1) (i32.eq (local.get $bytes) (i32.const 4))))
+      (if (i32.gt_u (i32.add (local.get $units) (local.get $width)) (local.get $target))
+        (then (return (i32.add (local.get $offset) (select (local.get $bytes) (i32.const 0) (local.get $ceil))))))
+      (local.set $units (i32.add (local.get $units) (local.get $width)))
+      (local.set $offset (i32.add (local.get $offset) (local.get $bytes))) (br $characters)))
+    (local.get $offset))
+
+  ;; Finalize shadows and strokes before inserting the backgrounds and
+  ;; splitting the ink span. Glyph storage, origins, transforms and resource
+  ;; requests stay unchanged; a split changes only its glyph interval and
+  ;; fill color.
+  (func $advanceTextCommand (param $command i32) (param $node i32)
+    (local $owner i32) (local $anchor i32) (local $start i32)
+    (local.set $owner (global.get $selectionCurrentNode))
+    (local.set $anchor (global.get $selectionAnchor))
+    (local.set $start (call $advanceUnselectedTextCommand (local.get $command) (local.get $node)))
+    (if (i32.and (i32.eqz (global.get $queryEmitMode)) (i32.lt_u (local.get $owner) (global.get $selectionCount)))
+      (then (call $selectionPaintText (local.get $owner) (local.get $start) (local.get $anchor))))
+    (global.set $selectionAnchor (i32.const 0)))
+
+  ;; Whether glyph $glyph lies in the UTF-8 byte range of span $span.
+  (func $selectionGlyphIn (param $glyph i32) (param $span i32) (result i32)
+    (i32.and
+      (i32.gt_u (i32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_END))) (i32.load offset=48 (local.get $span)))
+      (i32.lt_u (i32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_START))) (i32.load offset=52 (local.get $span)))))
+
+  ;; The index of the topmost span of $row with a glyph colour that covers
+  ;; glyph $glyph, or -1 for the text's own colour (§3.6.3).
+  (func $selectionGlyphColorSpan (param $row i32) (param $glyph i32) (result i32)
+    (local $index i32) (local $span i32)
+    (local.set $index (i32.load (local.get $row)))
+    (block $done (loop $spans
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $span (call $selectionSpanAt (local.get $row) (local.get $index)))
+      (if (i32.and (i32.ne (i32.and (i32.load offset=8 (local.get $span)) (i32.const 4)) (i32.const 0))
+            (call $selectionGlyphIn (local.get $glyph) (local.get $span)))
+        (then (return (local.get $index))))
+      (br $spans)))
+    (i32.const -1))
+
+  (func $selectionPaintText (param $owner i32) (param $start i32) (param $anchor i32)
+    (local $row i32) (local $text i32) (local $length i32) (local $command i32) (local $size i32)
+    (local $flags i32) (local $glyphs i32) (local $count i32) (local $index i32) (local $glyph i32)
+    (local $rectangleSize i32) (local $at i32) (local $spanIndex i32) (local $span i32)
+    (local $glyphOffset i32) (local $scan i32) (local $opcode i32) (local $covered i32)
+    (local $runs i32) (local $runStart i32) (local $colorSpan i32) (local $previous i32) (local $piece i32)
+    (local $ownColorLow i64) (local $ownColorHigh i64)
+    (local $left f64) (local $right f64) (local $x f64) (local $width f64) (local $fontSize f64) (local $unitsPerEm f64)
+    ;; A walk in the counting state is walked again: its commands are not read.
+    (if (global.get $commandOverflow) (then (return)))
+    (local.set $row (i32.add (global.get $selectionRows) (i32.mul (local.get $owner) (i32.const 64))))
+    (if (i32.eqz (i32.load (local.get $row))) (then (return)))
+    ;; Each span's UTF-8 byte range, at 48 and 52 of the span.
+    (local.set $text (i32.load (i32.add (call $textRunPtrOf (local.get $owner)) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (local.set $length (i32.load (i32.add (call $textRunPtrOf (local.get $owner)) (global.get $TEXT_RUN_OFFSET_TEXT_LENGTH))))
+    (block $converted (loop $convert
+      (br_if $converted (i32.ge_u (local.get $spanIndex) (i32.load (local.get $row))))
+      (local.set $span (call $selectionSpanAt (local.get $row) (local.get $spanIndex)))
+      (i32.store offset=48 (local.get $span) (call $selectionByteOffset (local.get $text) (local.get $length) (i32.load (local.get $span)) (i32.const 0)))
+      (i32.store offset=52 (local.get $span) (call $selectionByteOffset (local.get $text) (local.get $length) (i32.load offset=4 (local.get $span)) (i32.const 1)))
+      (local.set $spanIndex (i32.add (local.get $spanIndex) (i32.const 1))) (br $convert)))
+    (local.set $command (local.get $start))
+    (block $found (loop $commands
+      (if (i32.ge_u (local.get $command) (global.get $commandCursor)) (then (return)))
+      (br_if $found (i32.and (i32.eq (i32.load8_u (local.get $command)) (global.get $CMD_TEXT))
+        (i32.eqz (i32.and (i32.load8_u offset=1 (local.get $command)) (global.get $CMD_TEXT_FLAG_TEXT_SHADOW)))))
+      (local.set $command (i32.add (local.get $command) (call $emittedCommandSize (local.get $command) (global.get $commandCursor)))) (br $commands)))
+    (local.set $size (call $retainedCommandSize (local.get $command)))
+    (local.set $flags (i32.load8_u offset=1 (local.get $command)))
+    (local.set $glyphOffset (i32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GOFF))))
+    (local.set $glyphs (i32.add (global.get $GLYPH_BUFFER_BASE) (local.get $glyphOffset)))
+    (local.set $count (i32.load16_u (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GCOUNT))))
+    (local.set $fontSize (f64.promote_f32 (call $effectiveFontSize (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_FSIZE))))))
+    (local.set $unitsPerEm (f64.convert_i32_u (i32.load16_u (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_UPEM)))))
+    (local.set $rectangleSize (select (global.get $CMD_RECT_SIZE_XFORM) (global.get $CMD_RECT_SIZE)
+      (i32.and (local.get $flags) (global.get $CMD_TEXT_FLAG_TRANSFORM))))
+    ;; A clip, group or scroll reference is a paint-state boundary.
+    (if (i32.and (i32.ne (local.get $anchor) (i32.const 0)) (i32.le_u (local.get $anchor) (local.get $start)))
+      (then
+        (local.set $scan (local.get $anchor))
+        (block $scanned (loop $scanning
+          (br_if $scanned (i32.ge_u (local.get $scan) (local.get $command)))
+          (local.set $opcode (i32.load8_u (local.get $scan)))
+          (if (i32.eq (local.get $opcode) (global.get $CMD_SET_NODE))
+            (then (local.set $anchor (local.get $scan)))
+            (else
+              (if (i32.eqz (i32.or
+                (i32.or (i32.eq (local.get $opcode) (global.get $CMD_RECT)) (i32.eq (local.get $opcode) (global.get $CMD_TEXT)))
+                (i32.or (i32.eq (local.get $opcode) (global.get $CMD_IMAGE))
+                  (i32.or (i32.eq (local.get $opcode) (global.get $CMD_SVG_PATH)) (i32.eq (local.get $opcode) (global.get $CMD_BOX_SHADOW))))))
+                (then (local.set $anchor (i32.const 0))))))
+          (local.set $scan (i32.add (local.get $scan) (call $emittedCommandSize (local.get $scan) (global.get $commandCursor))))
+          (br $scanning)))))
+    (local.set $at (select (local.get $anchor) (local.get $command)
+      (i32.and (i32.ne (local.get $anchor) (i32.const 0)) (i32.le_u (local.get $anchor) (local.get $start)))))
+    ;; Pass 1: each span's background, bottom to top, under the text.
+    (local.set $spanIndex (i32.const 0))
+    (block $backgrounds (loop $spans
+      (br_if $backgrounds (i32.ge_u (local.get $spanIndex) (i32.load (local.get $row))))
+      (local.set $span (call $selectionSpanAt (local.get $row) (local.get $spanIndex)))
+      (local.set $spanIndex (i32.add (local.get $spanIndex) (i32.const 1)))
+      (br_if $spans (i32.eqz (i32.and (i32.load offset=8 (local.get $span)) (i32.const 2))))
+      (br_if $spans (i32.eqz (f32.gt (f32.load offset=28 (local.get $span)) (f32.const 0))))
+      (local.set $covered (i32.const 0))
+      (local.set $left (f64.const inf)) (local.set $right (f64.const -inf))
+      (local.set $index (i32.const 0))
+      (block $measured (loop $glyphLoop
+        (br_if $measured (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $glyph (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE))))
+        (if (call $selectionGlyphIn (local.get $glyph) (local.get $span))
+          (then
+            (local.set $covered (i32.const 1))
+            (local.set $x (f64.add (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_X))))
+              (f64.div (f64.mul (f64.promote_f32 (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET)))) (local.get $fontSize)) (local.get $unitsPerEm))))
+            (local.set $width (f64.div (f64.mul (f64.promote_f32 (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_ADVANCE)))) (local.get $fontSize)) (local.get $unitsPerEm)))
+            (local.set $left (f64.min (local.get $left) (local.get $x)))
+            (local.set $right (f64.max (local.get $right) (f64.add (local.get $x) (local.get $width))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $glyphLoop)))
+      (br_if $spans (i32.eqz (local.get $covered)))
+      ;; The commands from $at move up by the rectangle: the stream grows by it.
+      (drop (call $commandReserve (local.get $rectangleSize)))
+      (memory.copy (i32.add (local.get $at) (local.get $rectangleSize)) (local.get $at)
+        (i32.sub (global.get $commandCursor) (local.get $at)))
+      (global.set $commandCursor (i32.add (global.get $commandCursor) (local.get $rectangleSize)))
+      (local.set $command (i32.add (local.get $command) (local.get $rectangleSize)))
+      (memory.fill (local.get $at) (i32.const 0) (local.get $rectangleSize))
+      (i32.store8 (local.get $at) (global.get $CMD_RECT))
+      (i32.store8 offset=$CMD_RECT_OFFSET_FLAGS (local.get $at) (i32.or (global.get $CMD_RECT_FLAG_FILL)
+        (select (global.get $CMD_RECT_FLAG_TRANSFORM) (i32.const 0) (i32.and (local.get $flags) (global.get $CMD_TEXT_FLAG_TRANSFORM)))))
+      (f32.store offset=$CMD_RECT_OFFSET_X (local.get $at) (f32.demote_f64 (local.get $left)))
+      (f32.store offset=$CMD_RECT_OFFSET_Y (local.get $at) (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_Y))))
+      (f32.store offset=$CMD_RECT_OFFSET_W (local.get $at) (f32.demote_f64 (f64.sub (local.get $right) (local.get $left))))
+      (f32.store offset=$CMD_RECT_OFFSET_H (local.get $at) (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_LH))))
+      (memory.copy (i32.add (local.get $at) (i32.const 20)) (i32.add (local.get $span) (i32.const 16)) (i32.const 16))
+      (if (i32.and (local.get $flags) (global.get $CMD_TEXT_FLAG_TRANSFORM))
+        (then (memory.copy (i32.add (local.get $at) (global.get $CMD_RECT_OFFSET_XFORM))
+          (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (i32.const 24))))
+      ;; The next span's background paints above this one.
+      (local.set $at (i32.add (local.get $at) (local.get $rectangleSize)))
+      (br $spans)))
+    ;; The text shadows of the spans (§3.6.2) go between the backgrounds
+    ;; and the text, made from the text command before it splits.
+    (local.set $command (i32.add (local.get $command)
+      (call $selectionPaintShadows (local.get $row) (local.get $command) (local.get $size) (local.get $glyphs) (local.get $count))))
+    ;; Pass 2: the text splits into runs of glyphs that take the same
+    ;; colour, each the colour of the topmost span with a glyph colour
+    ;; that covers it, else the text's own.
+    (local.set $previous (i32.const -2))
+    (local.set $colorSpan (i32.const -1))
+    (local.set $index (i32.const 0))
+    (block $counted (loop $countRuns
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $spanIndex (call $selectionGlyphColorSpan (local.get $row)
+        (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE)))))
+      (if (i32.ne (local.get $spanIndex) (local.get $previous))
+        (then (local.set $runs (i32.add (local.get $runs) (i32.const 1))) (local.set $previous (local.get $spanIndex))))
+      (if (i32.ge_s (local.get $spanIndex) (i32.const 0)) (then (local.set $colorSpan (local.get $spanIndex))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $countRuns)))
+    (local.set $ownColorLow (i64.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_COLOR))))
+    (local.set $ownColorHigh (i64.load offset=8 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_COLOR))))
+    (local.set $piece (i32.add (local.get $command) (local.get $size)))
+    (block $recoloured
+    (br_if $recoloured (i32.lt_s (local.get $colorSpan) (i32.const 0)))
+    ;; The command becomes $runs copies, each over its run's glyphs.
+    (drop (call $commandReserve (i32.mul (local.get $size) (i32.sub (local.get $runs) (i32.const 1)))))
+    (memory.copy (i32.add (i32.add (local.get $command) (local.get $size)) (i32.mul (local.get $size) (i32.sub (local.get $runs) (i32.const 1))))
+      (i32.add (local.get $command) (local.get $size))
+      (i32.sub (global.get $commandCursor) (i32.add (local.get $command) (local.get $size))))
+    (global.set $commandCursor (i32.add (global.get $commandCursor) (i32.mul (local.get $size) (i32.sub (local.get $runs) (i32.const 1)))))
+    (local.set $piece (local.get $command))
+    (local.set $index (i32.const 0))
+    (block $written (loop $writeRuns
+      (br_if $written (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $runStart (local.get $index))
+      (local.set $previous (call $selectionGlyphColorSpan (local.get $row)
+        (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE)))))
+      (block $runEnd (loop $extend
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $runEnd (i32.ge_u (local.get $index) (local.get $count)))
+        (br_if $extend (i32.eq (local.get $previous) (call $selectionGlyphColorSpan (local.get $row)
+          (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE))))))))
+      (if (i32.ne (local.get $piece) (local.get $command)) (then (memory.copy (local.get $piece) (local.get $command) (local.get $size))))
+      (i32.store16 (i32.add (local.get $piece) (global.get $CMD_TEXT_OFFSET_GCOUNT)) (i32.sub (local.get $index) (local.get $runStart)))
+      (i32.store (i32.add (local.get $piece) (global.get $CMD_TEXT_OFFSET_GOFF))
+        (i32.add (local.get $glyphOffset) (i32.mul (local.get $runStart) (global.get $GLYPH_ENTRY_SIZE))))
+      (if (i32.ge_s (local.get $previous) (i32.const 0))
+        (then (memory.copy (i32.add (local.get $piece) (global.get $CMD_TEXT_OFFSET_COLOR))
+          (i32.add (call $selectionSpanAt (local.get $row) (local.get $previous)) (i32.const 32)) (i32.const 16)))
+        (else
+          (i64.store (i32.add (local.get $piece) (global.get $CMD_TEXT_OFFSET_COLOR)) (local.get $ownColorLow))
+          (i64.store offset=8 (i32.add (local.get $piece) (global.get $CMD_TEXT_OFFSET_COLOR)) (local.get $ownColorHigh))))
+      (local.set $piece (i32.add (local.get $piece) (local.get $size)))
+      (br $writeRuns))))
+    ;; Pass 3: each span's decoration lines (§3.6.3), bottom to top:
+    ;; underlines, overlines and error lines under the text, line-throughs
+    ;; over it.
+    (call $selectionPaintDecorations (local.get $row) (local.get $command) (local.get $piece) (local.get $size)
+      (local.get $glyphs) (local.get $count) (local.get $fontSize) (local.get $unitsPerEm) (local.get $ownColorLow) (local.get $ownColorHigh)))
+
+  ;; Inserts before the text command at $command the text shadows of the
+  ;; spans of $row, bottom span first and within a span the last listed
+  ;; first, as the text shadows of an unhighlighted text paint
+  ;; ($advanceUnselectedTextCommand): each a copy of the command over the
+  ;; glyphs the span covers, with CMD_TEXT_FLAG_TEXT_SHADOW and its colour
+  ;; and offset; a blurred one inside a compositing group with that blur.
+  ;; Returns the inserted bytes.
+  (func $selectionPaintShadows (param $row i32) (param $command i32) (param $size i32) (param $glyphs i32) (param $count i32)
+    (result i32)
+    (local $spanIndex i32) (local $span i32) (local $shadowIndex i32) (local $shadow i32)
+    (local $first i32) (local $end i32) (local $index i32) (local $tail i32) (local $tailLength i32)
+    (local $slot i32) (local $sigma f32) (local $scaleX f32) (local $scaleY f32) (local $xform i32)
+    (local $glyphOffset i32)
+    ;; The command and what follows it leave the buffer for the shadows.
+    (local.set $tailLength (i32.sub (global.get $commandCursor) (local.get $command)))
+    (local.set $tail (call $cgAllocate (local.get $tailLength)))
+    (memory.copy (local.get $tail) (local.get $command) (local.get $tailLength))
+    (global.set $commandCursor (local.get $command))
+    (local.set $glyphOffset (i32.load (i32.add (local.get $tail) (global.get $CMD_TEXT_OFFSET_GOFF))))
+    (local.set $scaleX (f32.const 1))
+    (local.set $scaleY (f32.const 1))
+    (if (i32.and (i32.load8_u offset=1 (local.get $tail)) (global.get $CMD_TEXT_FLAG_TRANSFORM))
+      (then
+        (local.set $xform (i32.add (local.get $tail) (global.get $CMD_TEXT_OFFSET_XFORM)))
+        (local.set $scaleX (f32.sqrt (f32.add (f32.mul (f32.load (local.get $xform)) (f32.load (local.get $xform)))
+          (f32.mul (f32.load offset=8 (local.get $xform)) (f32.load offset=8 (local.get $xform))))))
+        (local.set $scaleY (f32.sqrt (f32.add (f32.mul (f32.load offset=4 (local.get $xform)) (f32.load offset=4 (local.get $xform)))
+          (f32.mul (f32.load offset=12 (local.get $xform)) (f32.load offset=12 (local.get $xform))))))))
+    (block $done (loop $spans
+      (br_if $done (i32.ge_u (local.get $spanIndex) (i32.load (local.get $row))))
+      (local.set $span (call $selectionSpanAt (local.get $row) (local.get $spanIndex)))
+      (local.set $spanIndex (i32.add (local.get $spanIndex) (i32.const 1)))
+      (br_if $spans (i32.eqz (i32.load offset=88 (local.get $span))))
+      ;; The covered glyphs: from the first covered to the last.
+      (local.set $first (i32.const -1))
+      (local.set $index (i32.const 0))
+      (block $found (loop $glyphLoop
+        (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+        (if (call $selectionGlyphIn (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE))) (local.get $span))
+          (then
+            (if (i32.lt_s (local.get $first) (i32.const 0)) (then (local.set $first (local.get $index))))
+            (local.set $end (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $glyphLoop)))
+      (br_if $spans (i32.lt_s (local.get $first) (i32.const 0)))
+      (local.set $shadowIndex (i32.load offset=88 (local.get $span)))
+      (block $shadowsDone (loop $shadows
+        (br_if $shadowsDone (i32.eqz (local.get $shadowIndex)))
+        (local.set $shadowIndex (i32.sub (local.get $shadowIndex) (i32.const 1)))
+        (local.set $shadow (call $selectionShadowAt (local.get $span) (local.get $shadowIndex)))
+        (local.set $sigma (f32.mul (f32.load offset=8 (local.get $shadow)) (f32.const 0.5)))
+        (if (f32.gt (local.get $sigma) (f32.const 0))
+          (then
+            (call $writeBlurSegment (i32.const 0)
+              (f32.mul (local.get $sigma) (local.get $scaleX)) (f32.mul (local.get $sigma) (local.get $scaleY)))
+            (call $emitPushOpacity (f32.const 1) (i32.const 0) (i32.const 1) (i32.const 0))))
+        (local.set $slot (call $commandReserve (i32.add (local.get $size) (global.get $CMD_TEXT_SHADOW_EXT_SIZE))))
+        (memory.copy (local.get $slot) (local.get $tail) (local.get $size))
+        (i32.store8 offset=1 (local.get $slot)
+          (i32.or (i32.load8_u offset=1 (local.get $slot)) (global.get $CMD_TEXT_FLAG_TEXT_SHADOW)))
+        (i32.store16 (i32.add (local.get $slot) (global.get $CMD_TEXT_OFFSET_GCOUNT)) (i32.sub (local.get $end) (local.get $first)))
+        (i32.store (i32.add (local.get $slot) (global.get $CMD_TEXT_OFFSET_GOFF))
+          (i32.add (local.get $glyphOffset) (i32.mul (local.get $first) (global.get $GLYPH_ENTRY_SIZE))))
+        ;; The extension: colour, then offset.
+        (memory.copy (i32.add (local.get $slot) (local.get $size)) (i32.add (local.get $shadow) (i32.const 16)) (i32.const 16))
+        (i64.store offset=16 (i32.add (local.get $slot) (local.get $size)) (i64.load (local.get $shadow)))
+        (global.set $commandCursor (i32.add (local.get $slot) (i32.add (local.get $size) (global.get $CMD_TEXT_SHADOW_EXT_SIZE))))
+        (if (f32.gt (local.get $sigma) (f32.const 0)) (then (call $emitPopOpacity)))
+        (br $shadows)))
+      (br $spans)))
+    (local.set $index (i32.sub (global.get $commandCursor) (local.get $command)))
+    (local.set $slot (call $commandReserve (local.get $tailLength)))
+    (memory.copy (local.get $slot) (local.get $tail) (local.get $tailLength))
+    (global.set $commandCursor (i32.add (local.get $slot) (local.get $tailLength)))
+    (call $hb_free (local.get $tail))
+    (local.get $index))
+
+  ;; The decoration lines of the spans of $row over the text command at
+  ;; $command, whose pieces end at $end. Each line is a run of rects in
+  ;; the text's coordinates: under the text pieces for underlines,
+  ;; overlines and error lines, after them for line-throughs. The lines
+  ;; take the decoration colour, else the highlight's text colour, else the
+  ;; text's own ($ownLow, $ownHigh).
+  (func $selectionPaintDecorations (param $row i32) (param $command i32) (param $end i32) (param $size i32)
+    (param $glyphs i32) (param $count i32) (param $fontSize f64) (param $unitsPerEm f64) (param $ownLow i64) (param $ownHigh i64)
+    (local $spanIndex i32) (local $span i32) (local $lines i32) (local $under i32) (local $over i32) (local $added i32)
+    (local $color i32) (local $own i32) (local $error i32) (local $style i32)
+    (local $deviceScaleF f32) (local $thickness f32) (local $declared f32) (local $baseline f32) (local $scale f32)
+    (local $fontIndex i32) (local $x f32) (local $width f32) (local $top f32)
+    (local.set $under (local.get $command))
+    (local.set $over (local.get $end))
+    (local.set $deviceScaleF (f32.convert_i32_s (global.get $deviceScale)))
+    (local.set $baseline (f32.add (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_Y)))
+      (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_BL)))))
+    (local.set $fontIndex (i32.load16_u (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_FONT))))
+    ;; Font table metrics are in subdivided font units.
+    (local.set $scale (f32.demote_f64 (f64.div (local.get $fontSize)
+      (f64.mul (local.get $unitsPerEm) (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION))))))
+    (local.set $own (global.get $selectionOwnColor))
+    (if (i32.eqz (local.get $own))
+      (then
+        (local.set $own (call $hb_malloc (i32.const 72)))
+        (if (i32.eqz (local.get $own)) (then (unreachable)))
+        (global.set $selectionOwnColor (local.get $own))
+        ;; The spelling error red and the grammar error green.
+        (f32.store offset=16 (local.get $own) (f32.const 1)) (f32.store offset=20 (local.get $own) (f32.const 0))
+        (f32.store offset=24 (local.get $own) (f32.const 0)) (f32.store offset=28 (local.get $own) (f32.const 1))
+        (f32.store offset=32 (local.get $own) (f32.const 0)) (f32.store offset=36 (local.get $own) (f32.const 0.5019608))
+        (f32.store offset=40 (local.get $own) (f32.const 0)) (f32.store offset=44 (local.get $own) (f32.const 1))))
+    (i64.store (local.get $own) (local.get $ownLow))
+    (i64.store offset=8 (local.get $own) (local.get $ownHigh))
+    ;; The text command moves as lines go in before it: its origin and
+    ;; transform are read once (the transform at 48 of the scratch).
+    (global.set $selectionTextX (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_X))))
+    (global.set $selectionTextTransformed
+      (i32.ne (i32.and (i32.load8_u offset=1 (local.get $command)) (global.get $CMD_TEXT_FLAG_TRANSFORM)) (i32.const 0)))
+    (if (global.get $selectionTextTransformed)
+      (then (memory.copy (i32.add (local.get $own) (i32.const 48)) (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (i32.const 24))))
+    (block $done (loop $spans
+      (br_if $done (i32.ge_u (local.get $spanIndex) (i32.load (local.get $row))))
+      (local.set $span (call $selectionSpanAt (local.get $row) (local.get $spanIndex)))
+      (local.set $spanIndex (i32.add (local.get $spanIndex) (i32.const 1)))
+      (local.set $lines (i32.load offset=56 (local.get $span)))
+      (br_if $spans (i32.eqz (local.get $lines)))
+      (br_if $spans (i32.eqz (call $selectionSpanExtent (local.get $span) (local.get $glyphs)
+        (local.get $count) (local.get $fontSize) (local.get $unitsPerEm))))
+      (local.set $x (global.get $selectionExtentLeft))
+      (local.set $width (f32.sub (global.get $selectionExtentRight) (global.get $selectionExtentLeft)))
+      (local.set $color (select (i32.add (local.get $span) (i32.const 72))
+        (select (i32.add (local.get $span) (i32.const 32)) (local.get $own)
+          (i32.and (i32.load offset=8 (local.get $span)) (i32.const 4)))
+        (i32.and (i32.load offset=8 (local.get $span)) (i32.const 8))))
+      ;; The thickness: a declared length in whole CSS px, else a tenth of
+      ;; the font size, at least 1 px, in device px.
+      (local.set $declared (f32.load offset=64 (local.get $span)))
+      (local.set $thickness (f32.mul (local.get $deviceScaleF) (f32.max (f32.const 1)
+        (select (f32.floor (local.get $declared))
+          (f32.floor (f32.div (f32.demote_f64 (local.get $fontSize)) (f32.mul (f32.const 10) (local.get $deviceScaleF))))
+          (f32.ge (local.get $declared) (f32.const 0))))))
+      (local.set $style (i32.load offset=60 (local.get $span)))
+      (if (i32.and (local.get $lines) (i32.const 1))
+        (then
+          (local.set $top (call $selectionUnderlineTop (local.get $span) (local.get $baseline) (local.get $thickness)
+            (local.get $deviceScaleF) (local.get $fontIndex) (local.get $scale) (f32.demote_f64 (local.get $fontSize))))
+          (local.set $added (call $selectionLine (local.get $under) (local.get $command) (local.get $x) (local.get $top)
+            (local.get $width) (local.get $thickness) (local.get $style) (i32.const 0) (local.get $color)))
+          (local.set $under (i32.add (local.get $under) (local.get $added)))
+          (local.set $over (i32.add (local.get $over) (local.get $added)))))
+      (if (i32.and (local.get $lines) (i32.const 2))
+        (then
+          (local.set $top (f32.sub (f32.sub (local.get $baseline)
+            (f32.mul (f32.convert_i32_s (i32.load (i32.add (call $fontTableEntry (local.get $fontIndex)) (global.get $FONT_TABLE_OFFSET_ASCENDER))))
+              (local.get $scale)))
+            (local.get $thickness)))
+          (local.set $added (call $selectionLine (local.get $under) (local.get $command) (local.get $x) (local.get $top)
+            (local.get $width) (local.get $thickness) (local.get $style) (i32.const 2) (local.get $color)))
+          (local.set $under (i32.add (local.get $under) (local.get $added)))
+          (local.set $over (i32.add (local.get $over) (local.get $added)))))
+      ;; A spelling or grammar error line is a wavy underline in red or
+      ;; green unless a decoration colour applies.
+      (local.set $error (i32.const 8))
+      (loop $errors
+        (if (i32.and (local.get $lines) (local.get $error))
+          (then
+            (local.set $added (call $selectionLine (local.get $under) (local.get $command) (local.get $x)
+              (f32.add (local.get $baseline) (local.get $deviceScaleF))
+              (local.get $width) (local.get $thickness) (i32.const 4) (i32.const 0)
+              (select (local.get $color)
+                (i32.add (local.get $own) (select (i32.const 16) (i32.const 32) (i32.eq (local.get $error) (i32.const 8))))
+                (i32.and (i32.load offset=8 (local.get $span)) (i32.const 8)))))
+            (local.set $under (i32.add (local.get $under) (local.get $added)))
+            (local.set $over (i32.add (local.get $over) (local.get $added)))))
+        (local.set $error (i32.shl (local.get $error) (i32.const 1)))
+        (br_if $errors (i32.le_u (local.get $error) (i32.const 16))))
+      (if (i32.and (local.get $lines) (i32.const 4))
+        (then
+          (local.set $top (f32.sub (f32.sub (local.get $baseline)
+            (f32.mul (f32.convert_i32_s (i32.load (i32.add
+              (i32.add (global.get $FONT_DECORATION_TABLE_BASE) (i32.mul (local.get $fontIndex) (global.get $FONT_DECORATION_TABLE_ENTRY_SIZE)))
+              (global.get $FONT_DECORATION_OFFSET_STRIKEOUT_POSITION))))
+              (local.get $scale)))
+            (f32.div (local.get $thickness) (f32.const 2))))
+          (local.set $added (call $selectionLine (local.get $over) (local.get $command) (local.get $x) (local.get $top)
+            (local.get $width) (local.get $thickness) (local.get $style) (i32.const 1) (local.get $color)))
+          (local.set $over (i32.add (local.get $over) (local.get $added)))))
+      (br $spans))))
+  (global $selectionOwnColor (mut i32) (i32.const 0))
+  (global $selectionTextX (mut f32) (f32.const 0))
+  (global $selectionTextTransformed (mut i32) (i32.const 0))
+
+  ;; The top of a highlight's underline, in device px, as
+  ;; $emitTextDecorations places an element's: at max(1, ceil(T / 2)) CSS
+  ;; px below the baseline $baseline for a thickness T; from-font at the
+  ;; font's underline position; under one pixel below the em box's
+  ;; bottom, which splits the font size in the ratio of the ascender and
+  ;; descender, plus the offset; else a length offset below the baseline.
+  (func $selectionUnderlineTop (param $span i32) (param $baseline f32) (param $thickness f32) (param $deviceScaleF f32)
+    (param $fontIndex i32) (param $scale f32) (param $fontSize f32) (result f32)
+    (local $position i32) (local $offset f32) (local $font i32)
+    (local.set $position (i32.load offset=100 (local.get $span)))
+    (local.set $offset (select (f32.load offset=96 (local.get $span)) (f32.const 0) (i32.and (local.get $position) (i32.const 4))))
+    (local.set $font (call $fontTableEntry (local.get $fontIndex)))
+    (if (i32.eq (i32.and (local.get $position) (i32.const 3)) (i32.const 1))
+      (then
+        (return (f32.mul (local.get $deviceScaleF) (f32.add (f32.const 1) (f32.floor (f32.add
+          (f32.div (local.get $baseline) (local.get $deviceScaleF))
+          (f32.add
+            (f32.div (f32.mul (f32.div (local.get $fontSize) (local.get $deviceScaleF))
+                (f32.neg (f32.convert_i32_s (i32.load (i32.add (local.get $font) (global.get $FONT_TABLE_OFFSET_DESCENDER))))))
+              (f32.convert_i32_s (i32.sub (i32.load (i32.add (local.get $font) (global.get $FONT_TABLE_OFFSET_ASCENDER)))
+                (i32.load (i32.add (local.get $font) (global.get $FONT_TABLE_OFFSET_DESCENDER))))))
+            (f32.nearest (local.get $offset))))))))))
+    (if (i32.and (local.get $position) (i32.const 4))
+      (then (return (f32.mul (local.get $deviceScaleF)
+        (f32.nearest (f32.add (f32.div (local.get $baseline) (local.get $deviceScaleF)) (local.get $offset)))))))
+    (if (i32.eq (i32.and (local.get $position) (i32.const 3)) (i32.const 2))
+      (then (return (f32.mul (local.get $deviceScaleF) (f32.floor (f32.div
+        (f32.sub (f32.sub (local.get $baseline)
+          (f32.mul (f32.convert_i32_s (i32.load (i32.add
+            (i32.add (global.get $FONT_DECORATION_TABLE_BASE) (i32.mul (local.get $fontIndex) (global.get $FONT_DECORATION_TABLE_ENTRY_SIZE)))
+            (global.get $FONT_DECORATION_OFFSET_UNDERLINE_POSITION))))
+            (local.get $scale)))
+          (local.get $thickness))
+        (local.get $deviceScaleF)))))))
+    (f32.add (local.get $baseline)
+      (f32.mul (f32.max (f32.const 1) (f32.ceil (f32.div (f32.div (local.get $thickness) (local.get $deviceScaleF)) (f32.const 2))))
+        (local.get $deviceScaleF))))
+
+  ;; The horizontal extent of the glyphs of the text command at $command
+  ;; that span $span covers, in $selectionExtentLeft and Right; 0 when it
+  ;; covers none.
+  (global $selectionExtentLeft (mut f32) (f32.const 0))
+  (global $selectionExtentRight (mut f32) (f32.const 0))
+  (func $selectionSpanExtent (param $span i32) (param $glyphs i32) (param $count i32)
+    (param $fontSize f64) (param $unitsPerEm f64) (result i32)
+    (local $index i32) (local $glyph i32) (local $covered i32) (local $left f64) (local $right f64) (local $x f64) (local $width f64)
+    (local.set $left (f64.const inf)) (local.set $right (f64.const -inf))
+    (block $done (loop $glyphLoop
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $glyph (i32.add (local.get $glyphs) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE))))
+      (if (call $selectionGlyphIn (local.get $glyph) (local.get $span))
+        (then
+          (local.set $covered (i32.const 1))
+          (local.set $x (f64.add (f64.promote_f32 (global.get $selectionTextX))
+            (f64.div (f64.mul (f64.promote_f32 (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET)))) (local.get $fontSize)) (local.get $unitsPerEm))))
+          (local.set $width (f64.div (f64.mul (f64.promote_f32 (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_ADVANCE)))) (local.get $fontSize)) (local.get $unitsPerEm)))
+          (local.set $left (f64.min (local.get $left) (local.get $x)))
+          (local.set $right (f64.max (local.get $right) (f64.add (local.get $x) (local.get $width))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $glyphLoop)))
+    (global.set $selectionExtentLeft (f32.demote_f64 (local.get $left)))
+    (global.set $selectionExtentRight (f32.demote_f64 (local.get $right)))
+    (local.get $covered))
+
+  ;; One decoration line ($line 0 underline, 1 line-through, 2 overline)
+  ;; whose top is $y, $thickness device px thick, in $style (0 solid, 1
+  ;; double, 2 dotted, 3 dashed, 4 wavy), inserted at $at as rects in the
+  ;; coordinates of the text command $command. Returns the inserted bytes.
+  ;; The geometry follows $emitTextDecorationLine: a double line repeats
+  ;; one thickness and a pixel away, dots are as long as thick, dashes
+  ;; three times as long, and a wave has Blink's wavelength and amplitude.
+  (func $selectionLine (param $at i32) (param $command i32) (param $x f32) (param $y f32) (param $width f32)
+    (param $thickness f32) (param $style i32) (param $line i32) (param $color i32) (result i32)
+    (local $added i32) (local $cursor f32) (local $end f32) (local $dash f32) (local $gap f32)
+    (local $wavelength f32) (local $control f32) (local $centre f32) (local $step i32) (local $t f32)
+    (local $px f32) (local $py f32) (local $qx f32) (local $qy f32)
+    (if (i32.eq (local.get $style) (i32.const 1))
+      (then
+        (local.set $added (call $selectionInsertQuad (local.get $at) (local.get $command) (local.get $x) (local.get $y)
+          (local.get $width) (local.get $thickness) (local.get $color) (f32.const 1) (f32.const 0)))
+        (return (i32.add (local.get $added)
+          (call $selectionInsertQuad (i32.add (local.get $at) (local.get $added)) (local.get $command) (local.get $x)
+            (f32.add (local.get $y) (f32.mul (select (f32.const -1) (f32.const 1) (i32.eq (local.get $line) (i32.const 2)))
+              (f32.add (f32.mul (local.get $thickness) (f32.const 2)) (f32.const 1))))
+            (local.get $width) (local.get $thickness) (local.get $color) (f32.const 1) (f32.const 0))))))
+    (if (i32.or (i32.eq (local.get $style) (i32.const 2)) (i32.eq (local.get $style) (i32.const 3)))
+      (then
+        (local.set $dash (f32.mul (local.get $thickness) (select (f32.const 3) (f32.const 1) (i32.eq (local.get $style) (i32.const 3)))))
+        (local.set $gap (local.get $thickness))
+        (local.set $cursor (local.get $x))
+        (local.set $end (f32.add (local.get $x) (local.get $width)))
+        (block $done (loop $dashes
+          (br_if $done (f32.ge (local.get $cursor) (local.get $end)))
+          (local.set $added (i32.add (local.get $added)
+            (call $selectionInsertQuad (i32.add (local.get $at) (local.get $added)) (local.get $command) (local.get $cursor) (local.get $y)
+              (f32.min (local.get $dash) (f32.sub (local.get $end) (local.get $cursor))) (local.get $thickness) (local.get $color)
+              (f32.const 1) (f32.const 0))))
+          (local.set $cursor (f32.add (local.get $cursor) (f32.add (local.get $dash) (local.get $gap))))
+          (br $dashes)))
+        (return (local.get $added))))
+    (if (i32.eq (local.get $style) (i32.const 4))
+      (then
+        (local.set $wavelength (f32.add (f32.const 1) (f32.mul (f32.const 2)
+          (f32.floor (f32.add (f32.mul (local.get $thickness) (f32.const 2)) (f32.const 1))))))
+        (local.set $control (f32.add (f32.const 0.5) (f32.floor (f32.add (f32.mul (local.get $thickness) (f32.const 3)) (f32.const 1)))))
+        (local.set $centre (local.get $y))
+        (if (i32.eqz (local.get $line)) (then (local.set $centre (f32.add (local.get $y) (f32.add (local.get $thickness) (f32.const 1))))))
+        (if (i32.eq (local.get $line) (i32.const 2)) (then (local.set $centre (f32.sub (local.get $y) (f32.add (local.get $thickness) (f32.const 1))))))
+        (local.set $end (f32.add (local.get $x) (local.get $width)))
+        (local.set $px (local.get $x))
+        (local.set $py (local.get $centre))
+        ;; 16 straight segments per wavelength along each cubic
+        ;; (x, c) (x + w/2, c + d) (x + w/2, c - d) (x + w, c).
+        (block $done (loop $segments
+          (br_if $done (f32.ge (local.get $px) (local.get $end)))
+          (local.set $step (i32.add (local.get $step) (i32.const 1)))
+          (local.set $t (f32.div (f32.convert_i32_u (i32.rem_u (local.get $step) (i32.const 16))) (f32.const 16)))
+          (if (i32.eqz (i32.rem_u (local.get $step) (i32.const 16))) (then (local.set $t (f32.const 1))))
+          (local.set $qx (f32.add
+            (f32.add (local.get $x) (f32.mul (local.get $wavelength) (f32.convert_i32_u (i32.div_u (i32.sub (local.get $step) (i32.const 1)) (i32.const 16)))))
+            (f32.mul (local.get $wavelength)
+              (f32.add (f32.mul (f32.const 1.5) (f32.mul (local.get $t) (f32.sub (f32.const 1) (local.get $t))))
+                (f32.mul (local.get $t) (f32.mul (local.get $t) (local.get $t)))))))
+          (local.set $qy (f32.add (local.get $centre)
+            (f32.mul (local.get $control)
+              (f32.mul (f32.mul (f32.const 3) (local.get $t))
+                (f32.mul (f32.sub (f32.const 1) (local.get $t)) (f32.sub (f32.const 1) (f32.mul (f32.const 2) (local.get $t))))))))
+          (if (f32.gt (local.get $qx) (local.get $end))
+            (then
+              (local.set $qy (f32.add (local.get $py) (f32.mul (f32.sub (local.get $qy) (local.get $py))
+                (f32.div (f32.sub (local.get $end) (local.get $px)) (f32.sub (local.get $qx) (local.get $px))))))
+              (local.set $qx (local.get $end))))
+          (local.set $added (i32.add (local.get $added)
+            (call $selectionInsertSegment (i32.add (local.get $at) (local.get $added)) (local.get $command)
+              (local.get $px) (local.get $py) (local.get $qx) (local.get $qy) (local.get $thickness) (local.get $color))))
+          (local.set $px (local.get $qx))
+          (local.set $py (local.get $qy))
+          (br $segments)))
+        (return (local.get $added))))
+    (call $selectionInsertQuad (local.get $at) (local.get $command) (local.get $x) (local.get $y)
+      (local.get $width) (local.get $thickness) (local.get $color) (f32.const 1) (f32.const 0)))
+
+  ;; A butt-capped stroke from (x0, y0) to (x1, y1), $width wide: a rect
+  ;; along the segment, turned about its middle.
+  (func $selectionInsertSegment (param $at i32) (param $command i32) (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32)
+    (param $width f32) (param $color i32) (result i32)
+    (local $length f32) (local $ux f32) (local $uy f32)
+    (local.set $ux (f32.sub (local.get $x1) (local.get $x0)))
+    (local.set $uy (f32.sub (local.get $y1) (local.get $y0)))
+    (local.set $length (f32.sqrt (f32.add (f32.mul (local.get $ux) (local.get $ux)) (f32.mul (local.get $uy) (local.get $uy)))))
+    (if (f32.le (local.get $length) (f32.const 0)) (then (return (i32.const 0))))
+    (call $selectionInsertQuad (local.get $at) (local.get $command)
+      (f32.sub (f32.mul (f32.add (local.get $x0) (local.get $x1)) (f32.const 0.5)) (f32.mul (local.get $length) (f32.const 0.5)))
+      (f32.sub (f32.mul (f32.add (local.get $y0) (local.get $y1)) (f32.const 0.5)) (f32.mul (local.get $width) (f32.const 0.5)))
+      (local.get $length) (local.get $width) (local.get $color)
+      (f32.div (local.get $ux) (local.get $length)) (f32.div (local.get $uy) (local.get $length))))
+
+  ;; Inserts at $at a filled rect ($x, $y, $w, $h) in the coordinates of the
+  ;; text command $command, turned by the unit direction ($ux, $uy) about
+  ;; its centre, in the RGBA32 at $color. Returns its size.
+  (func $selectionInsertQuad (param $at i32) (param $command i32) (param $x f32) (param $y f32) (param $w f32) (param $h f32)
+    (param $color i32) (param $ux f32) (param $uy f32) (result i32)
+    (local $size i32) (local $textTransform i32) (local $turned i32) (local $xform i32)
+    (local $cx f32) (local $cy f32) (local $re f32) (local $rf f32)
+    (local $ta f32) (local $tb f32) (local $tc f32) (local $td f32) (local $te f32) (local $tf f32) (local $ax f32) (local $ay f32)
+    (local.set $textTransform (global.get $selectionTextTransformed))
+    (local.set $turned (i32.or (f32.ne (local.get $ux) (f32.const 1)) (f32.ne (local.get $uy) (f32.const 0))))
+    (local.set $size (select (global.get $CMD_RECT_SIZE_XFORM) (global.get $CMD_RECT_SIZE)
+      (i32.or (local.get $textTransform) (local.get $turned))))
+    (drop (call $commandReserve (local.get $size)))
+    (memory.copy (i32.add (local.get $at) (local.get $size)) (local.get $at) (i32.sub (global.get $commandCursor) (local.get $at)))
+    (global.set $commandCursor (i32.add (global.get $commandCursor) (local.get $size)))
+    (memory.fill (local.get $at) (i32.const 0) (local.get $size))
+    (i32.store8 (local.get $at) (global.get $CMD_RECT))
+    (i32.store8 offset=$CMD_RECT_OFFSET_FLAGS (local.get $at) (i32.or (global.get $CMD_RECT_FLAG_FILL)
+      (select (global.get $CMD_RECT_FLAG_TRANSFORM) (i32.const 0) (i32.or (local.get $textTransform) (local.get $turned)))))
+    (f32.store offset=$CMD_RECT_OFFSET_X (local.get $at) (local.get $x))
+    (f32.store offset=$CMD_RECT_OFFSET_Y (local.get $at) (local.get $y))
+    (f32.store offset=$CMD_RECT_OFFSET_W (local.get $at) (local.get $w))
+    (f32.store offset=$CMD_RECT_OFFSET_H (local.get $at) (local.get $h))
+    (memory.copy (i32.add (local.get $at) (i32.const 20)) (local.get $color) (i32.const 16))
+    (if (i32.eqz (i32.or (local.get $textTransform) (local.get $turned))) (then (return (local.get $size))))
+    ;; The text's transform (the identity for untransformed text), its
+    ;; scroll fold removed; the turn about the centre after it; the fold
+    ;; applied to the result (as $emitThemeRect folds the scroll ambient).
+    (local.set $ax (call $luToPx (global.get $scrollAmbX)))
+    (local.set $ay (call $luToPx (global.get $scrollAmbY)))
+    (local.set $ta (f32.const 1)) (local.set $td (f32.const 1))
+    (if (local.get $textTransform)
+      (then
+        (local.set $xform (i32.add (global.get $selectionOwnColor) (i32.const 48)))
+        (local.set $ta (f32.load (local.get $xform))) (local.set $tb (f32.load offset=4 (local.get $xform)))
+        (local.set $tc (f32.load offset=8 (local.get $xform))) (local.set $td (f32.load offset=12 (local.get $xform)))
+        (local.set $te (f32.add (f32.sub (f32.load offset=16 (local.get $xform)) (local.get $ax))
+          (f32.add (f32.mul (local.get $ta) (local.get $ax)) (f32.mul (local.get $tc) (local.get $ay)))))
+        (local.set $tf (f32.add (f32.sub (f32.load offset=20 (local.get $xform)) (local.get $ay))
+          (f32.add (f32.mul (local.get $tb) (local.get $ax)) (f32.mul (local.get $td) (local.get $ay)))))))
+    ;; The fold makes the matrix act on the payload less the scroll
+    ;; ambient, so the turn is about the centre there.
+    (local.set $cx (f32.sub (f32.add (local.get $x) (f32.mul (local.get $w) (f32.const 0.5))) (local.get $ax)))
+    (local.set $cy (f32.sub (f32.add (local.get $y) (f32.mul (local.get $h) (f32.const 0.5))) (local.get $ay)))
+    ;; The turn: (ux, uy, -uy, ux) about the centre.
+    (local.set $re (f32.sub (local.get $cx) (f32.sub (f32.mul (local.get $ux) (local.get $cx)) (f32.mul (local.get $uy) (local.get $cy)))))
+    (local.set $rf (f32.sub (local.get $cy) (f32.add (f32.mul (local.get $uy) (local.get $cx)) (f32.mul (local.get $ux) (local.get $cy)))))
+    (local.set $xform (i32.add (local.get $at) (global.get $CMD_RECT_OFFSET_XFORM)))
+    (call $selectionStoreTurned (local.get $xform)
+      (f32.add (f32.mul (local.get $ta) (local.get $ux)) (f32.mul (local.get $tc) (local.get $uy)))
+      (f32.add (f32.mul (local.get $tb) (local.get $ux)) (f32.mul (local.get $td) (local.get $uy)))
+      (f32.sub (f32.mul (local.get $tc) (local.get $ux)) (f32.mul (local.get $ta) (local.get $uy)))
+      (f32.sub (f32.mul (local.get $td) (local.get $ux)) (f32.mul (local.get $tb) (local.get $uy)))
+      (f32.add (f32.add (f32.mul (local.get $ta) (local.get $re)) (f32.mul (local.get $tc) (local.get $rf))) (local.get $te))
+      (f32.add (f32.add (f32.mul (local.get $tb) (local.get $re)) (f32.mul (local.get $td) (local.get $rf))) (local.get $tf))
+      (local.get $ax) (local.get $ay))
+    (local.get $size))
+
+  ;; Stores the affine (a b c d e f) at $xform with the scroll ambient
+  ;; ($ax, $ay) folded into its translation.
+  (func $selectionStoreTurned (param $xform i32) (param $a f32) (param $b f32) (param $c f32) (param $d f32) (param $e f32) (param $f f32)
+    (param $ax f32) (param $ay f32)
+    (f32.store (local.get $xform) (local.get $a))
+    (f32.store offset=4 (local.get $xform) (local.get $b))
+    (f32.store offset=8 (local.get $xform) (local.get $c))
+    (f32.store offset=12 (local.get $xform) (local.get $d))
+    (f32.store offset=16 (local.get $xform)
+      (f32.sub (f32.add (local.get $e) (local.get $ax)) (f32.add (f32.mul (local.get $a) (local.get $ax)) (f32.mul (local.get $c) (local.get $ay)))))
+    (f32.store offset=20 (local.get $xform)
+      (f32.sub (f32.add (local.get $f) (local.get $ay)) (f32.add (f32.mul (local.get $b) (local.get $ax)) (f32.mul (local.get $d) (local.get $ay))))))

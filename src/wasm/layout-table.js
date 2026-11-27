@@ -1,5 +1,5 @@
 // The layout constants of a WebAssembly module, read from its custom
-// section "sandom.layout" (plans/PLAN-wat-host-logic-removal.md, "One
+// section "sandom.layout" (docs/specifications/logic-placement.md, "One
 // source for each format constant"): u32 row count, then for each row u16
 // name length, the UTF-8 name and its f64 value. The module's WAT globals
 // are the source; the core build (core/tools/layout-section.js) writes the section

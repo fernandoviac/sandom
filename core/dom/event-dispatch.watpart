@@ -1,0 +1,1024 @@
+  ;; Event targets and listeners use the shared continuation slot allocator.
+  ;; Target(kind8): node@40, refs@48, listeners head@56/tail@64, window@72.
+  ;; Listener(kind9): next@40, callback identity@48, flags@52,
+  ;; type pointer@56/length@60. Flags: capture1 once2 passive4.
+  (global $eventNodeTargets (mut i32) (i32.const 0))
+  (global $eventNodeTargetCapacity (mut i32) (i32.const 0))
+  (global $eventDispatchHead (mut i32) (i32.const 0))
+  (data (i32.const 0x036e0080) "The event is already being dispatched")
+
+  (func $eventRetainNode (param $handle i64)
+    (local $node i32)
+    (if (i64.eqz (local.get $handle)) (then (return)))
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (local.get $node) (then
+      (i32.store offset=8 (local.get $node) (i32.add (i32.load offset=8 (local.get $node)) (i32.const 1))))))
+
+  (func $eventReleaseNode (param $handle i64)
+    (local $index i32)
+    (local $node i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.or (i32.eqz (local.get $index)) (i32.ge_u (local.get $index) (global.get $nextNodeIndex)))
+      (then (return)))
+    (if (i64.ne (call $handleForIndex (local.get $index)) (local.get $handle)) (then (return)))
+    (local.set $node (call $slotNode (local.get $index)))
+    (if (local.get $node) (then
+      (i32.store offset=8 (local.get $node) (i32.sub (i32.load offset=8 (local.get $node)) (i32.const 1)))
+      (call $nodeReleased (local.get $node)))))
+
+  (func $eventTargetAcquire (param $node i64) (result i64)
+    (local $index i32) (local $capacity i32) (local $grown i32)
+    (local $target i64) (local $entry i32)
+    (if (i64.ne (local.get $node) (i64.const 0)) (then
+      (if (i32.eqz (call $requireNode (local.get $node))) (then (return (i64.const 0))))
+      (local.set $index (i32.wrap_i64 (local.get $node)))
+      (if (i32.ge_u (local.get $index) (global.get $eventNodeTargetCapacity)) (then
+        (local.set $capacity (i32.add (global.get $maximumNodeCount) (i32.const 1)))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 8))))
+        (memory.fill (local.get $grown) (i32.const 0) (i32.mul (local.get $capacity) (i32.const 8)))
+        (if (global.get $eventNodeTargetCapacity) (then
+          (memory.copy (local.get $grown) (global.get $eventNodeTargets)
+            (i32.mul (global.get $eventNodeTargetCapacity) (i32.const 8)))))
+        (call $free (global.get $eventNodeTargets))
+        (global.set $eventNodeTargets (local.get $grown))
+        (global.set $eventNodeTargetCapacity (local.get $capacity))))
+      (local.set $target (i64.load (i32.add (global.get $eventNodeTargets) (i32.mul (local.get $index) (i32.const 8)))))
+      (local.set $entry (call $continuationFind (local.get $target) (i32.const 8)))
+      (if (local.get $entry) (then
+        (if (i64.eq (i64.load offset=40 (local.get $entry)) (local.get $node)) (then
+          (i32.store offset=48 (local.get $entry) (i32.add (i32.load offset=48 (local.get $entry)) (i32.const 1)))
+          (return (local.get $target))))))))
+    (local.set $target (call $continuationCreate (i32.const 8) (i64.const 0) (i32.const 40)))
+    (if (i64.eqz (local.get $target)) (then (return (i64.const 0))))
+    (local.set $entry (call $continuationRequire (local.get $target) (i32.const 8)))
+    (i64.store offset=40 (local.get $entry) (local.get $node))
+    (i32.store offset=48 (local.get $entry) (i32.const 1))
+    (if (local.get $index) (then
+      (i64.store (i32.add (global.get $eventNodeTargets) (i32.mul (local.get $index) (i32.const 8))) (local.get $target))
+      (call $eventRetainNode (local.get $node))))
+    (local.get $target))
+
+  (func (export "event_target_acquire") (param $node i64) (result i64)
+    (call $beginOperation)
+    (call $eventTargetAcquire (local.get $node)))
+
+  ;; The number of nodes of $document (the document and the nodes that it
+  ;; owns) with an event target identity, for a host's test of its
+  ;; releases.
+  (func (export "event_node_target_count") (param $document i64) (result i32)
+    (local $index i32) (local $count i32) (local $node i32) (local $owner i32)
+    (local.set $owner (i32.wrap_i64 (local.get $document)))
+    (block $done (loop $targets
+      (br_if $done (i32.ge_u (local.get $index) (global.get $eventNodeTargetCapacity)))
+      (if (i64.ne (i64.load (i32.add (global.get $eventNodeTargets) (i32.shl (local.get $index) (i32.const 3)))) (i64.const 0))
+        (then
+          (local.set $node (call $slotNode (local.get $index)))
+          (if (i32.and (i32.ne (local.get $node) (i32.const 0))
+                (i32.or (i32.eq (local.get $index) (local.get $owner)) (i32.eq (i32.load offset=12 (local.get $node)) (local.get $owner))))
+            (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $targets)))
+    (local.get $count))
+
+  (func $eventListenerDelete (param $target i32) (param $listener i32)
+    (local $cursor i64) (local $entry i32) (local $previous i32)
+    (local.set $cursor (i64.load offset=56 (local.get $target)))
+    (block $done (loop $listeners
+      (br_if $done (i64.eqz (local.get $cursor)))
+      (local.set $entry (call $continuationFind (local.get $cursor) (i32.const 9)))
+      (if (i32.eq (local.get $entry) (local.get $listener)) (then
+        (if (local.get $previous)
+          (then (i64.store offset=40 (local.get $previous) (i64.load offset=40 (local.get $entry))))
+          (else (i64.store offset=56 (local.get $target) (i64.load offset=40 (local.get $entry)))))
+        (if (i64.eq (i64.load offset=64 (local.get $target)) (local.get $cursor)) (then
+          (i64.store offset=64 (local.get $target)
+            (if (result i64) (local.get $previous) (then (i64.load offset=8 (local.get $previous))) (else (i64.const 0))))))
+        (call $free (i32.load offset=56 (local.get $entry)))
+        (call $continuationRelease (local.get $entry))
+        (return)))
+      (local.set $previous (local.get $entry))
+      (local.set $cursor (i64.load offset=40 (local.get $entry)))
+      (br $listeners))))
+
+  (func $eventTargetRelease (param $target i64)
+    (local $entry i32) (local $listener i32) (local $node i64) (local $slot i32)
+    (local.set $entry (call $continuationFind (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (i32.store offset=48 (local.get $entry) (i32.sub (i32.load offset=48 (local.get $entry)) (i32.const 1)))
+    (if (i32.load offset=48 (local.get $entry)) (then (return)))
+    (block $done (loop $listeners
+      (br_if $done (i64.eqz (i64.load offset=56 (local.get $entry))))
+      (local.set $listener (call $continuationFind (i64.load offset=56 (local.get $entry)) (i32.const 9)))
+      (call $eventListenerDelete (local.get $entry) (local.get $listener))
+      (br $listeners)))
+    (call $eventTargetRelease (i64.load offset=72 (local.get $entry)))
+    (local.set $node (i64.load offset=40 (local.get $entry)))
+    (if (i64.ne (local.get $node) (i64.const 0)) (then
+      (local.set $slot (i32.add (global.get $eventNodeTargets) (i32.mul (i32.wrap_i64 (local.get $node)) (i32.const 8))))
+      (if (i64.eq (i64.load (local.get $slot)) (local.get $target)) (then (i64.store (local.get $slot) (i64.const 0))))
+      (call $eventReleaseNode (local.get $node))))
+    (call $continuationRelease (local.get $entry)))
+
+  (func (export "event_target_release") (param $target i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $continuationRequire (local.get $target) (i32.const 8))) (then (return (i32.const 0))))
+    (call $eventTargetRelease (local.get $target))
+    (call $collectUnretainedNodes)
+    (i32.const 1))
+
+  ;; The target references of each dom module's owner (dom_owner_attach):
+  ;; 16-byte records, target i64@0, owner@8, count@12. The core keeps them
+  ;; across the owner's termination, so that a restored module of the owner
+  ;; takes them again (dom_owner_targets) and gives back the references that
+  ;; its image does not hold, also after a drone that ended without its
+  ;; module's termination command.
+  (global $ownerHolds (mut i32) (i32.const 0))
+  (global $ownerHoldCount (mut i32) (i32.const 0))
+  (global $ownerHoldCapacity (mut i32) (i32.const 0))
+
+  ;; The record of $owner's references of $target, or 0.
+  (func $ownerHoldFind (param $owner i32) (param $target i64) (result i32)
+    (local $index i32) (local $record i32)
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (global.get $ownerHoldCount)))
+      (local.set $record (i32.add (global.get $ownerHolds) (i32.shl (local.get $index) (i32.const 4))))
+      (if (i32.and (i32.eq (i32.load offset=8 (local.get $record)) (local.get $owner))
+            (i64.eq (i64.load (local.get $record)) (local.get $target)))
+        (then (return (local.get $record))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (i32.const 0))
+
+  (func $ownerHoldAdd (param $owner i32) (param $target i64)
+    (local $record i32) (local $grown i32)
+    (local.set $record (call $ownerHoldFind (local.get $owner) (local.get $target)))
+    (if (local.get $record) (then
+      (i32.store offset=12 (local.get $record) (i32.add (i32.load offset=12 (local.get $record)) (i32.const 1)))
+      (return)))
+    (if (i32.ge_u (global.get $ownerHoldCount) (global.get $ownerHoldCapacity)) (then
+      (global.set $ownerHoldCapacity
+        (select (i32.shl (global.get $ownerHoldCapacity) (i32.const 1)) (i32.const 32) (global.get $ownerHoldCapacity)))
+      (local.set $grown (call $allocate (i32.shl (global.get $ownerHoldCapacity) (i32.const 4))))
+      (if (global.get $ownerHolds) (then
+        (memory.copy (local.get $grown) (global.get $ownerHolds) (i32.shl (global.get $ownerHoldCount) (i32.const 4)))
+        (call $free (global.get $ownerHolds))))
+      (global.set $ownerHolds (local.get $grown))))
+    (local.set $record (i32.add (global.get $ownerHolds) (i32.shl (global.get $ownerHoldCount) (i32.const 4))))
+    (i64.store (local.get $record) (local.get $target))
+    (i32.store offset=8 (local.get $record) (local.get $owner))
+    (i32.store offset=12 (local.get $record) (i32.const 1))
+    (global.set $ownerHoldCount (i32.add (global.get $ownerHoldCount) (i32.const 1))))
+
+  ;; The number of target references that owner $owner holds.
+  (func $ownerHoldTotal (param $owner i32) (result i32)
+    (local $index i32) (local $record i32) (local $count i32)
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (global.get $ownerHoldCount)))
+      (local.set $record (i32.add (global.get $ownerHolds) (i32.shl (local.get $index) (i32.const 4))))
+      (if (i32.eq (i32.load offset=8 (local.get $record)) (local.get $owner))
+        (then (local.set $count (i32.add (local.get $count) (i32.load offset=12 (local.get $record))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (local.get $count))
+
+  ;; event_target_acquire for owner $owner, which holds the reference (0
+  ;; holds none).
+  (func (export "dom_owner_target_acquire") (param $node i64) (param $owner i32) (result i64)
+    (local $target i64)
+    (call $beginOperation)
+    (local.set $target (call $eventTargetAcquire (local.get $node)))
+    (if (i32.and (i64.ne (local.get $target) (i64.const 0)) (i32.ne (local.get $owner) (i32.const 0)))
+      (then (call $ownerHoldAdd (local.get $owner) (local.get $target))))
+    (local.get $target))
+
+  ;; event_target_release of a reference that owner $owner holds (0 holds
+  ;; none); 0 for an invalid target or a reference that the owner does not
+  ;; hold.
+  (func (export "dom_owner_target_release") (param $target i64) (param $owner i32) (result i32)
+    (local $record i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $continuationRequire (local.get $target) (i32.const 8))) (then (return (i32.const 0))))
+    (if (local.get $owner) (then
+      (local.set $record (call $ownerHoldFind (local.get $owner) (local.get $target)))
+      (if (i32.eqz (local.get $record)) (then (call $continuationError) (return (i32.const 0))))
+      (i32.store offset=12 (local.get $record) (i32.sub (i32.load offset=12 (local.get $record)) (i32.const 1)))
+      (if (i32.eqz (i32.load offset=12 (local.get $record))) (then
+        (global.set $ownerHoldCount (i32.sub (global.get $ownerHoldCount) (i32.const 1)))
+        (memory.copy (local.get $record)
+          (i32.add (global.get $ownerHolds) (i32.shl (global.get $ownerHoldCount) (i32.const 4))) (i32.const 16))))))
+    (call $eventTargetRelease (local.get $target))
+    (call $collectUnretainedNodes)
+    (i32.const 1))
+
+  ;; The target references of owner $owner, published as the standard
+  ;; output: a pair of u64 handles [node, target] for each reference (node
+  ;; 0 for a target without a node). Answers the number of references.
+  (func (export "dom_owner_targets") (param $owner i32) (result i32)
+    (local $index i32) (local $record i32) (local $count i32) (local $out i32) (local $at i32) (local $times i32)
+    (local $entry i32) (local $node i64)
+    (call $beginOperation)
+    (local.set $count (call $ownerHoldTotal (local.get $owner)))
+    (local.set $out (call $allocateTransient (select (i32.shl (local.get $count) (i32.const 4)) (i32.const 8) (local.get $count))))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (global.get $ownerHoldCount)))
+      (local.set $record (i32.add (global.get $ownerHolds) (i32.shl (local.get $index) (i32.const 4))))
+      (if (i32.eq (i32.load offset=8 (local.get $record)) (local.get $owner)) (then
+        (local.set $entry (call $continuationFind (i64.load (local.get $record)) (i32.const 8)))
+        (local.set $node (if (result i64) (local.get $entry) (then (i64.load offset=40 (local.get $entry))) (else (i64.const 0))))
+        (local.set $times (i32.load offset=12 (local.get $record)))
+        (block $stored (loop $references
+          (br_if $stored (i32.eqz (local.get $times)))
+          (i64.store (i32.add (local.get $out) (local.get $at)) (local.get $node))
+          (i64.store offset=8 (i32.add (local.get $out) (local.get $at)) (i64.load (local.get $record)))
+          (local.set $at (i32.add (local.get $at) (i32.const 16)))
+          (local.set $times (i32.sub (local.get $times) (i32.const 1)))
+          (br $references)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (call $setStringOutput (local.get $out) (local.get $at))
+    (local.get $count))
+
+  ;; The number of target references that owner $owner holds, for a host's
+  ;; test of its modules' releases.
+  (func (export "dom_owner_target_count") (param $owner i32) (result i32)
+    (call $ownerHoldTotal (local.get $owner)))
+
+  (func (export "event_target_window_set") (param $target i64) (param $window i64) (result i32)
+    (local $entry i32) (local $windowEntry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i64.eq (i64.load offset=72 (local.get $entry)) (local.get $window)) (then (return (i32.const 1))))
+    (if (i64.ne (local.get $window) (i64.const 0)) (then
+      (local.set $windowEntry (call $continuationRequire (local.get $window) (i32.const 8)))
+      (if (i32.eqz (local.get $windowEntry)) (then (return (i32.const 0))))
+      (if (i64.ne (i64.load offset=40 (local.get $windowEntry)) (i64.const 0))
+        (then (call $continuationError) (return (i32.const 0))))
+      (i32.store offset=48 (local.get $windowEntry) (i32.add (i32.load offset=48 (local.get $windowEntry)) (i32.const 1)))))
+    (call $eventTargetRelease (i64.load offset=72 (local.get $entry)))
+    (i64.store offset=72 (local.get $entry) (local.get $window))
+    (i32.const 1))
+
+  ;; A listener (kind 9): next listener i64@40, callback identity@48,
+  ;; flags@52, owned type@56/60, owner@64 (dom_owner_attach: 0 for the
+  ;; JavaScript host's listener, else the dom module that registered it).
+  ;; The listener of $target with the type, callback and owner whose
+  ;; capture and handler flags (LISTENER_CAPTURE, LISTENER_HANDLER) are $key.
+  (func $eventListenerFind (param $target i32) (param $type i32) (param $length i32)
+    (param $callback i32) (param $key i32) (param $owner i32) (result i32)
+    (local $cursor i64) (local $entry i32)
+    (local.set $cursor (i64.load offset=56 (local.get $target)))
+    (block $done (loop $listeners
+      (br_if $done (i64.eqz (local.get $cursor)))
+      (local.set $entry (call $continuationFind (local.get $cursor) (i32.const 9)))
+      (if (i32.and (i32.and (i32.eq (i32.load offset=48 (local.get $entry)) (local.get $callback))
+            (i32.eq (i32.load offset=64 (local.get $entry)) (local.get $owner)))
+          (i32.eq (i32.and (i32.load offset=52 (local.get $entry)) (i32.const 9)) (local.get $key))) (then
+        (if (call $stringsEqual (i32.load offset=56 (local.get $entry)) (i32.load offset=60 (local.get $entry))
+            (local.get $type) (local.get $length)) (then (return (local.get $entry))))))
+      (local.set $cursor (i64.load offset=40 (local.get $entry)))
+      (br $listeners)))
+    (i32.const 0))
+
+  (func (export "listener_add") (param $target i64) (param $type i32) (param $length i32)
+    (param $callback i32) (param $flags i32) (param $owner i32) (result i64)
+    (local $entry i32) (local $listener i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (if (i32.load offset=52 (local.get $entry)) (then
+      (call $continuationError) (return (i64.const 0))))
+    ;; A handler listener comes only from listener_handler_set.
+    (local.set $flags (i32.and (local.get $flags) (i32.xor (global.get $LISTENER_HANDLER) (i32.const -1))))
+    (local.set $listener (call $eventListenerFind (local.get $entry) (local.get $type) (local.get $length)
+      (local.get $callback) (i32.and (local.get $flags) (i32.const 1)) (local.get $owner)))
+    (if (local.get $listener) (then (return (i64.const 0))))
+    (call $eventListenerAppend (local.get $target) (local.get $entry) (local.get $type) (local.get $length)
+      (local.get $callback) (local.get $flags) (local.get $owner)))
+
+  ;; Appends a listener to the listener list of target entry $entry; its
+  ;; handle, 0 with the error.
+  (func $eventListenerAppend (param $target i64) (param $entry i32) (param $type i32) (param $length i32)
+    (param $callback i32) (param $flags i32) (param $owner i32) (result i64)
+    (local $listener i32) (local $handle i64) (local $copy i32)
+    (local.set $copy (call $copyString (local.get $type) (local.get $length) (i32.const 0)))
+    (if (global.get $errorKind) (then (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (i32.const 9) (local.get $target) (i32.const 32)))
+    (if (i64.eqz (local.get $handle)) (then (call $free (local.get $copy)) (return (i64.const 0))))
+    (local.set $listener (call $continuationRequire (local.get $handle) (i32.const 9)))
+    (i32.store offset=48 (local.get $listener) (local.get $callback))
+    (i32.store offset=52 (local.get $listener) (local.get $flags))
+    (i32.store offset=64 (local.get $listener) (local.get $owner))
+    (i32.store offset=56 (local.get $listener) (local.get $copy))
+    (i32.store offset=60 (local.get $listener) (local.get $length))
+    (if (i64.ne (i64.load offset=64 (local.get $entry)) (i64.const 0))
+      (then (i64.store offset=40 (call $continuationFind (i64.load offset=64 (local.get $entry)) (i32.const 9)) (local.get $handle)))
+      (else (i64.store offset=56 (local.get $entry) (local.get $handle))))
+    (i64.store offset=64 (local.get $entry) (local.get $handle))
+    (local.get $handle))
+
+  ;; An event handler (HTML "event handlers"): the listener with
+  ;; LISTENER_HANDLER of a target, type and owner, at most one. Its callback
+  ;; is the handler's value; it keeps its place among the listeners while
+  ;; the value changes.
+  (global $LISTENER_HANDLER i32 (i32.const 8))
+  (func $eventHandlerFind (param $entry i32) (param $type i32) (param $length i32) (param $owner i32) (result i32)
+    (local $cursor i64) (local $listener i32)
+    (local.set $cursor (i64.load offset=56 (local.get $entry)))
+    (block $done (loop $listeners
+      (br_if $done (i64.eqz (local.get $cursor)))
+      (local.set $listener (call $continuationFind (local.get $cursor) (i32.const 9)))
+      (if (i32.and (i32.eq (i32.load offset=64 (local.get $listener)) (local.get $owner))
+            (i32.ne (i32.and (i32.load offset=52 (local.get $listener)) (global.get $LISTENER_HANDLER)) (i32.const 0)))
+        (then
+          (if (call $stringsEqual (i32.load offset=56 (local.get $listener)) (i32.load offset=60 (local.get $listener))
+              (local.get $type) (local.get $length)) (then (return (local.get $listener))))))
+      (local.set $cursor (i64.load offset=40 (local.get $listener)))
+      (br $listeners)))
+    (i32.const 0))
+
+  ;; Sets the event handler of the target, type and owner to $callback: a
+  ;; new handler listener after the target's listeners, the same listener
+  ;; with the new callback, or for $callback 0 no handler (HTML "activate
+  ;; an event handler", "deactivate an event handler"). The callback it
+  ;; had, 0 for none or with the error.
+  (func (export "listener_handler_set") (param $target i64) (param $type i32) (param $length i32)
+    (param $callback i32) (param $owner i32) (result i32)
+    (local $entry i32) (local $listener i32) (local $old i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.load offset=52 (local.get $entry)) (then
+      (call $continuationError) (return (i32.const 0))))
+    (local.set $listener (call $eventHandlerFind (local.get $entry) (local.get $type) (local.get $length) (local.get $owner)))
+    (if (local.get $listener)
+      (then
+        (local.set $old (i32.load offset=48 (local.get $listener)))
+        (if (local.get $callback)
+          (then (i32.store offset=48 (local.get $listener) (local.get $callback)))
+          (else (call $eventListenerDelete (local.get $entry) (local.get $listener))))
+        (return (local.get $old))))
+    (if (local.get $callback)
+      (then (drop (call $eventListenerAppend (local.get $target) (local.get $entry) (local.get $type) (local.get $length)
+        (local.get $callback) (global.get $LISTENER_HANDLER) (local.get $owner)))))
+    (i32.const 0))
+
+  ;; The callback of the event handler of the target, type and owner; 0 for
+  ;; none or with the error.
+  (func (export "listener_handler_get") (param $target i64) (param $type i32) (param $length i32)
+    (param $owner i32) (result i32)
+    (local $entry i32) (local $listener i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $listener (call $eventHandlerFind (local.get $entry) (local.get $type) (local.get $length) (local.get $owner)))
+    (if (result i32) (local.get $listener) (then (i32.load offset=48 (local.get $listener))) (else (i32.const 0))))
+
+  (func (export "listener_remove") (param $target i64) (param $type i32) (param $length i32)
+    (param $callback i32) (param $capture i32) (param $owner i32) (result i64)
+    (local $entry i32) (local $listener i32) (local $handle i64)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (local.set $listener (call $eventListenerFind (local.get $entry) (local.get $type) (local.get $length)
+      (local.get $callback) (local.get $capture) (local.get $owner)))
+    (if (i32.eqz (local.get $listener)) (then (return (i64.const 0))))
+    (local.set $handle (i64.load offset=8 (local.get $listener)))
+    (call $eventListenerDelete (local.get $entry) (local.get $listener))
+    (local.get $handle))
+
+  ;; The number of listeners, on any target, whose callback identity is
+  ;; $callback and whose owner is $owner: a dom module releases a callback
+  ;; that it keeps once no listener of its own uses it (a removal, a once
+  ;; listener's invocation or a target's final release deleted the last).
+  (func (export "listener_callback_used") (param $callback i32) (param $owner i32) (result i32)
+    (local $index i32) (local $slot i32) (local $entry i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $index (i32.const 1))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $index) (global.get $continuationCount)))
+      (local.set $slot (i32.add (global.get $continuationSlots) (i32.mul (local.get $index) (i32.const 16))))
+      (if (i32.eq (i32.load offset=8 (local.get $slot)) (i32.const 9)) (then
+        (local.set $entry (i32.load (local.get $slot)))
+        (if (i32.and (i32.eq (i32.load offset=48 (local.get $entry)) (local.get $callback))
+              (i32.eq (i32.load offset=64 (local.get $entry)) (local.get $owner)))
+          (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $slots)))
+    (local.get $count))
+
+  ;; The composed root of the target node of each listener whose callback
+  ;; identity is $callback and whose owner is $owner, published as the
+  ;; standard output (u64 handles): 0 for a connected node or a target
+  ;; without a node. The result is the number of listeners. A dom module
+  ;; keys a listener's closure on its drone's handles of the nodes of these
+  ;; trees while none of them is connected.
+  (func (export "listener_callback_roots") (param $callback i32) (param $owner i32) (result i32)
+    (local $index i32) (local $slot i32) (local $entry i32) (local $target i32) (local $node i64) (local $root i32)
+    (call $beginOperation)
+    (global.set $formListCount (i32.const 0))
+    (local.set $index (i32.const 1))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $index) (global.get $continuationCount)))
+      (local.set $slot (i32.add (global.get $continuationSlots) (i32.mul (local.get $index) (i32.const 16))))
+      (if (i32.eq (i32.load offset=8 (local.get $slot)) (i32.const 9)) (then
+        (local.set $entry (i32.load (local.get $slot)))
+        (if (i32.and (i32.eq (i32.load offset=48 (local.get $entry)) (local.get $callback))
+              (i32.eq (i32.load offset=64 (local.get $entry)) (local.get $owner)))
+          (then
+            (local.set $root (i32.const 0))
+            (local.set $target (call $continuationFind (i64.load offset=16 (local.get $entry)) (i32.const 8)))
+            (if (local.get $target) (then
+              (local.set $node (i64.load offset=40 (local.get $target)))
+              (if (i64.ne (local.get $node) (i64.const 0)) (then
+                (local.set $root (call $eventRootIndex (i32.wrap_i64 (local.get $node)) (i32.const 1)))
+                (if (i32.eq (i32.load (call $slotNode (local.get $root))) (i32.const 9))
+                  (then (local.set $root (i32.const 0))))))))
+            (call $formListPush (local.get $root))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $slots)))
+    (call $formListOutput))
+
+  ;; Deletes every listener whose callback identity is $callback and whose
+  ;; owner is $owner, on any target: the drone no longer reaches the
+  ;; callback. Answers their number.
+  (func (export "listener_remove_callback") (param $callback i32) (param $owner i32) (result i32)
+    (local $index i32) (local $slot i32) (local $entry i32) (local $target i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $index (i32.const 1))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $index) (global.get $continuationCount)))
+      (local.set $slot (i32.add (global.get $continuationSlots) (i32.mul (local.get $index) (i32.const 16))))
+      (if (i32.eq (i32.load offset=8 (local.get $slot)) (i32.const 9)) (then
+        (local.set $entry (i32.load (local.get $slot)))
+        (if (i32.and (i32.eq (i32.load offset=48 (local.get $entry)) (local.get $callback))
+              (i32.eq (i32.load offset=64 (local.get $entry)) (local.get $owner)))
+          (then
+            (local.set $target (call $continuationFind (i64.load offset=16 (local.get $entry)) (i32.const 8)))
+            (if (local.get $target) (then
+              (call $eventListenerDelete (local.get $target) (local.get $entry))
+              (local.set $count (i32.add (local.get $count) (i32.const 1)))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $slots)))
+    (local.get $count))
+
+  ;; Deletes every listener of owner $owner, on any target, whose callback
+  ;; identity is not one of the u64 values [$callbacks, + $length)
+  ;; ($present 0 for none): a restored dom module keeps the listeners of the
+  ;; callbacks that its image holds. Answers their number.
+  (func (export "listener_keep_callbacks") (param $callbacks i32) (param $length i32) (param $present i32)
+    (param $owner i32) (result i32)
+    (local $index i32) (local $slot i32) (local $entry i32) (local $target i32) (local $count i32) (local $at i32)
+    (local $kept i32)
+    (call $beginOperation)
+    (if (i32.eqz (local.get $present)) (then (local.set $length (i32.const 0))))
+    (local.set $index (i32.const 1))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $index) (global.get $continuationCount)))
+      (local.set $slot (i32.add (global.get $continuationSlots) (i32.mul (local.get $index) (i32.const 16))))
+      (if (i32.eq (i32.load offset=8 (local.get $slot)) (i32.const 9)) (then
+        (local.set $entry (i32.load (local.get $slot)))
+        (if (i32.eq (i32.load offset=64 (local.get $entry)) (local.get $owner)) (then
+          (local.set $kept (i32.const 0))
+          (local.set $at (i32.const 0))
+          (block $found (loop $callbacks
+            (br_if $found (i32.ge_u (local.get $at) (local.get $length)))
+            (if (i64.eq (i64.load (i32.add (local.get $callbacks) (local.get $at)))
+                  (i64.extend_i32_u (i32.load offset=48 (local.get $entry))))
+              (then (local.set $kept (i32.const 1)) (br $found)))
+            (local.set $at (i32.add (local.get $at) (i32.const 8)))
+            (br $callbacks)))
+          (if (i32.eqz (local.get $kept)) (then
+            (local.set $target (call $continuationFind (i64.load offset=16 (local.get $entry)) (i32.const 8)))
+            (if (local.get $target) (then
+              (call $eventListenerDelete (local.get $target) (local.get $entry))
+              (local.set $count (i32.add (local.get $count) (i32.const 1)))))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $slots)))
+    (local.get $count))
+
+  ;; The number of listeners of owner $owner on target $target; 0 for an
+  ;; invalid target. A dom module gives a target identity back once it has
+  ;; no listener of its own and no handle of its node.
+  (func (export "listener_target_owned") (param $target i64) (param $owner i32) (result i32)
+    (local $entry i32) (local $cursor i64) (local $listener i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationFind (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $cursor (i64.load offset=56 (local.get $entry)))
+    (block $done (loop $listeners
+      (br_if $done (i64.eqz (local.get $cursor)))
+      (local.set $listener (call $continuationFind (local.get $cursor) (i32.const 9)))
+      (br_if $done (i32.eqz (local.get $listener)))
+      (if (i32.eq (i32.load offset=64 (local.get $listener)) (local.get $owner))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $cursor (i64.load offset=40 (local.get $listener)))
+      (br $listeners)))
+    (local.get $count))
+
+  ;; The composed root of each node of the u64 handles [$nodes, + $length)
+  ;; ($present 0 for none), published as the standard output (u64
+  ;; handles): 0 for a connected node or a handle that names no live node.
+  ;; The result is their number.
+  (func (export "node_tree_roots") (param $nodes i32) (param $length i32) (param $present i32) (result i32)
+    (local $at i32) (local $index i32) (local $root i32)
+    (call $beginOperation)
+    (global.set $formListCount (i32.const 0))
+    (if (i32.eqz (local.get $present)) (then (local.set $length (i32.const 0))))
+    (block $done (loop $handles
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $root (i32.const 0))
+      (local.set $index (call $slotLiveIndexForHandle (i64.load (i32.add (local.get $nodes) (local.get $at)))))
+      (if (local.get $index) (then
+        (local.set $root (call $eventRootIndex (local.get $index) (i32.const 1)))
+        (if (i32.eq (i32.load (call $slotNode (local.get $root))) (i32.const 9))
+          (then (local.set $root (i32.const 0))))))
+      (call $formListPush (local.get $root))
+      (local.set $at (i32.add (local.get $at) (i32.const 8)))
+      (br $handles)))
+    (call $formListOutput))
+
+  ;; Dispatch(kind1): target@40, related node@48, owned type@56/60,
+  ;; owned path@64/count@68, index@72, stage@76, bubbles@80,
+  ;; flags@88 (stop1 immediate2 canceled4 passive8), snapshot@92/96/100,
+  ;; invocation listener@104/callback@112/index@116/phase@120/flags@124/
+  ;; owner@128, related opaque target@136, snapshot-ready@144. Path entries (EVENT_PATH_*) are owned: target
+  ;; identity, node, adjusted target, root, path flags, reserved, related
+  ;; target.
+  (global $EVENT_PATH_SIZE i32 (i32.const 48))
+  (global $EVENT_PATH_IDENTITY i32 (i32.const 0))
+  (global $EVENT_PATH_NODE i32 (i32.const 8))
+  (global $EVENT_PATH_TARGET i32 (i32.const 16))
+  (global $EVENT_PATH_RELATED i32 (i32.const 40))
+  (func $eventDispatchPathEntry (param $entry i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=64 (local.get $entry)) (i32.mul (local.get $index) (global.get $EVENT_PATH_SIZE))))
+
+  (func (export "event_dispatch_begin") (param $target i64) (param $event i64)
+    (param $type i32) (param $length i32) (param $bubbles i32) (param $composed i32)
+    (param $related i64) (param $canceled i32) (param $relatedOpaque i64) (result i64)
+    (local $targetEntry i32) (local $entry i32) (local $cursor i32)
+    (local $handle i64) (local $node i64) (local $identity i64)
+    (local $window i64) (local $count i32) (local $index i32)
+    (local $path i32) (local $source i32) (local $item i32) (local $copy i32)
+    (call $beginOperation)
+    (local.set $targetEntry (call $continuationRequire (local.get $target) (i32.const 8)))
+    (if (i32.eqz (local.get $targetEntry)) (then (return (i64.const 0))))
+    (local.set $node (i64.load offset=40 (local.get $targetEntry)))
+    (if (i64.ne (local.get $node) (i64.const 0)) (then
+      (if (i32.eqz (call $requireNode (local.get $node))) (then (return (i64.const 0))))))
+    (local.set $cursor (global.get $eventDispatchHead))
+    (block $done (loop $active
+      (br_if $done (i32.eqz (local.get $cursor)))
+      (if (i64.eq (i64.load offset=16 (local.get $cursor)) (local.get $event)) (then
+        (call $setError (i32.const 9) (i32.const 0x036e0080) (i32.const 37) (i32.const 0) (i32.const 0))
+        (return (i64.const 0))))
+      (local.set $cursor (i32.load (local.get $cursor)))
+      (br $active)))
+    (if (i64.ne (local.get $related) (i64.const 0)) (then
+      (if (i32.eqz (call $requireNode (local.get $related))) (then (return (i64.const 0))))))
+    (if (i64.ne (local.get $relatedOpaque) (i64.const 0)) (then
+      (if (i32.eqz (call $continuationRequire (local.get $relatedOpaque) (i32.const 8))) (then (return (i64.const 0))))))
+    (local.set $copy (call $copyString (local.get $type) (local.get $length) (i32.const 0)))
+    (if (global.get $errorKind) (then (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (i32.const 1) (local.get $event) (i32.const 112)))
+    (if (i64.eqz (local.get $handle)) (then (call $free (local.get $copy)) (return (i64.const 0))))
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (i64.store offset=40 (local.get $entry) (local.get $target))
+    (i64.store offset=48 (local.get $entry) (local.get $related))
+    (call $eventRetainNode (local.get $related))
+    (i64.store offset=136 (local.get $entry) (local.get $relatedOpaque))
+    (if (i64.ne (local.get $relatedOpaque) (i64.const 0)) (then
+      (local.set $cursor (call $continuationRequire (local.get $relatedOpaque) (i32.const 8)))
+      (i32.store offset=48 (local.get $cursor) (i32.add (i32.load offset=48 (local.get $cursor)) (i32.const 1)))))
+    (i32.store offset=56 (local.get $entry) (local.get $copy))
+    (i32.store offset=60 (local.get $entry) (local.get $length))
+    (i32.store offset=80 (local.get $entry) (local.get $bubbles))
+    (i32.store offset=88 (local.get $entry) (i32.shl (local.get $canceled) (i32.const 2)))
+    (local.set $node (i64.load offset=40 (local.get $targetEntry)))
+    (if (i64.ne (local.get $node) (i64.const 0))
+      (then
+        (local.set $count (call $eventPathBuild (local.get $node) (local.get $composed)))
+        (local.set $count (call $eventPathStopAtRelated (local.get $node) (local.get $related)))
+        ;; A path that ends at its document continues to the document's
+        ;; window.
+        (if (local.get $count) (then
+          (local.set $identity (call $eventTargetAcquire
+            (i64.load (call $eventPathEntry (i32.sub (local.get $count) (i32.const 1))))))
+          (local.set $window (i64.load offset=72 (call $continuationRequire (local.get $identity) (i32.const 8))))
+          ;; The path acquisition below replaces this temporary reference.
+          (call $eventTargetRelease (local.get $identity)))))
+      (else (local.set $count (i32.const 1))))
+    (local.set $path (call $allocate
+      (i32.mul (i32.add (local.get $count) (i32.const 1)) (i32.const 48))))
+    (memory.fill (local.get $path) (i32.const 0)
+      (i32.mul (i32.add (local.get $count) (i32.const 1)) (i32.const 48)))
+    (i32.store offset=64 (local.get $entry) (local.get $path))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $item (i32.add (local.get $path) (i32.mul (local.get $index) (i32.const 48))))
+      (if (i64.ne (local.get $node) (i64.const 0))
+        (then
+          (local.set $source (call $eventPathEntry (local.get $index)))
+          (local.set $identity (call $eventTargetAcquire (i64.load (local.get $source))))
+          (i64.store offset=8 (local.get $item) (i64.load (local.get $source)))
+          (i64.store offset=16 (local.get $item) (i64.load offset=8 (local.get $source)))
+          (i64.store offset=24 (local.get $item) (i64.load offset=16 (local.get $source)))
+          (i32.store offset=32 (local.get $item) (i32.load offset=24 (local.get $source))))
+        (else
+          (local.set $identity (local.get $target))
+          (i32.store offset=48 (local.get $targetEntry)
+            (i32.add (i32.load offset=48 (local.get $targetEntry)) (i32.const 1)))))
+      (i64.store (local.get $item) (local.get $identity))
+      (if (i64.ne (local.get $related) (i64.const 0)) (then
+        (i64.store offset=40 (local.get $item)
+          (call $nodeRetarget (local.get $related) (i64.load offset=8 (local.get $item))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i64.ne (local.get $window) (i64.const 0)) (then
+      (local.set $item (i32.add (local.get $path) (i32.mul (local.get $count) (i32.const 48))))
+      (i64.store (local.get $item) (local.get $window))
+      (i64.store offset=16 (local.get $item)
+        (i64.load offset=16 (i32.sub (local.get $item) (i32.const 48))))
+      (if (i64.ne (local.get $related) (i64.const 0)) (then
+        (i64.store offset=40 (local.get $item) (call $nodeRetarget (local.get $related) (i64.const 0)))))
+      (local.set $targetEntry (call $continuationRequire (local.get $window) (i32.const 8)))
+      (i32.store offset=48 (local.get $targetEntry) (i32.add (i32.load offset=48 (local.get $targetEntry)) (i32.const 1)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+    (i32.store offset=68 (local.get $entry) (local.get $count))
+    (i32.store offset=72 (local.get $entry) (i32.sub (local.get $count) (i32.const 1)))
+    ;; An empty path (DOM "dispatch" step 5) invokes no listener.
+    (if (i32.eqz (local.get $count)) (then (i32.store offset=76 (local.get $entry) (i32.const 5))))
+    (i32.store (local.get $entry) (global.get $eventDispatchHead))
+    (global.set $eventDispatchHead (local.get $entry))
+    (local.get $handle))
+
+  (func (export "event_dispatch_path") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (global.set $outputPointer (i32.load offset=64 (local.get $entry)))
+    (global.set $outputLength (i32.mul (i32.load offset=68 (local.get $entry)) (global.get $EVENT_PATH_SIZE)))
+    (i32.load offset=68 (local.get $entry)))
+
+  (func $eventDispatchAdvance (param $entry i32)
+    (local $stage i32) (local $index i32) (local $flags i32)
+    (local.set $stage (i32.load offset=76 (local.get $entry)))
+    (local.set $index (i32.load offset=72 (local.get $entry)))
+    (local.set $flags (i32.load offset=88 (local.get $entry)))
+    (if (i32.eq (local.get $stage) (i32.const 0))
+      (then
+        (if (i32.and
+            (i32.eqz (i32.load offset=80 (local.get $entry)))
+            (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 2)))
+              (i32.ne (i32.and (i32.load offset=32 (call $eventDispatchPathEntry (local.get $entry) (local.get $index))) (i32.const 2)) (i32.const 0))))
+          (then (local.set $stage (i32.const 1)))
+          (else (local.set $index (i32.sub (local.get $index) (i32.const 1))))))
+      (else (if (i32.eq (local.get $stage) (i32.const 1))
+        (then (local.set $stage (i32.const 0)) (local.set $index (i32.sub (local.get $index) (i32.const 1))))
+        (else (if (i32.eq (local.get $stage) (i32.const 2))
+          (then (local.set $stage (select (i32.const 5) (i32.const 3) (i32.and (local.get $flags) (i32.const 2)))))
+          (else (if (i32.eq (local.get $stage) (i32.const 3))
+            (then (local.set $stage (select (i32.const 4) (i32.const 5) (i32.load offset=80 (local.get $entry))))
+              (local.set $index (i32.const 1)))
+            (else (local.set $index (i32.add (local.get $index) (i32.const 1)))))))))))
+    (if (i32.or (i32.eq (local.get $stage) (i32.const 0)) (i32.eq (local.get $stage) (i32.const 4))) (then
+      (if (i32.and (local.get $flags) (i32.const 1)) (then (local.set $stage (i32.const 5))))))
+    (if (i32.and (i32.eqz (local.get $stage)) (i32.eqz (local.get $index))) (then (local.set $stage (i32.const 2))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=68 (local.get $entry))) (then (local.set $stage (i32.const 5))))
+    (i32.store offset=72 (local.get $entry) (local.get $index))
+    (i32.store offset=76 (local.get $entry) (local.get $stage))
+    (i32.store offset=144 (local.get $entry) (i32.const 0))
+    (call $free (i32.load offset=92 (local.get $entry)))
+    (i32.store offset=92 (local.get $entry) (i32.const 0)))
+
+  (func $eventDispatchSnapshot (param $entry i32)
+    (local $target i32) (local $cursor i64) (local $listener i32)
+    (local $count i32) (local $snapshot i32) (local $index i32)
+    (local.set $target (call $continuationFind
+      (i64.load (call $eventDispatchPathEntry (local.get $entry) (i32.load offset=72 (local.get $entry)))) (i32.const 8)))
+    (local.set $cursor (i64.load offset=56 (local.get $target)))
+    (block $done (loop $listeners
+      (br_if $done (i64.eqz (local.get $cursor)))
+      (local.set $listener (call $continuationFind (local.get $cursor) (i32.const 9)))
+      (if (call $stringsEqual (i32.load offset=56 (local.get $listener)) (i32.load offset=60 (local.get $listener))
+          (i32.load offset=56 (local.get $entry)) (i32.load offset=60 (local.get $entry))) (then
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $cursor (i64.load offset=40 (local.get $listener)))
+      (br $listeners)))
+    (local.set $snapshot (call $allocate (i32.mul (local.get $count) (i32.const 8))))
+    (local.set $cursor (i64.load offset=56 (local.get $target)))
+    (block $done (loop $listeners
+      (br_if $done (i64.eqz (local.get $cursor)))
+      (local.set $listener (call $continuationFind (local.get $cursor) (i32.const 9)))
+      (if (call $stringsEqual (i32.load offset=56 (local.get $listener)) (i32.load offset=60 (local.get $listener))
+          (i32.load offset=56 (local.get $entry)) (i32.load offset=60 (local.get $entry))) (then
+        (i64.store (i32.add (local.get $snapshot) (i32.mul (local.get $index) (i32.const 8))) (local.get $cursor))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+      (local.set $cursor (i64.load offset=40 (local.get $listener)))
+      (br $listeners)))
+    (i32.store offset=92 (local.get $entry) (local.get $snapshot))
+    (i32.store offset=96 (local.get $entry) (local.get $count))
+    (i32.store offset=100 (local.get $entry) (i32.const 0))
+    (i32.store offset=144 (local.get $entry) (i32.const 1)))
+
+  (func (export "event_dispatch_next") (param $handle i64) (result i64)
+    (local $entry i32) (local $stage i32) (local $item i32) (local $index i32)
+    (local $listenerHandle i64) (local $listener i32) (local $flags i32) (local $capture i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (if (i64.ne (i64.load offset=24 (local.get $entry)) (i64.const 0))
+      (then (call $continuationError) (return (i64.const 0))))
+    (if (i32.and (i32.eqz (i32.load offset=76 (local.get $entry))) (i32.eqz (i32.load offset=72 (local.get $entry))))
+      (then (i32.store offset=76 (local.get $entry) (i32.const 2))))
+    (block $done (loop $phases
+      (local.set $stage (i32.load offset=76 (local.get $entry)))
+      (br_if $done (i32.eq (local.get $stage) (i32.const 5)))
+      (local.set $item (call $eventDispatchPathEntry (local.get $entry) (i32.load offset=72 (local.get $entry))))
+      (if (i32.eqz (i32.load offset=144 (local.get $entry))) (then (call $eventDispatchSnapshot (local.get $entry))))
+      (if (i64.eq (i64.load offset=136 (local.get $entry)) (i64.load (local.get $item))) (then
+        (call $eventDispatchAdvance (local.get $entry)) (br $phases)))
+      (local.set $capture (i32.or (i32.eqz (local.get $stage)) (i32.eq (local.get $stage) (i32.const 2))))
+      (block $exhausted (loop $listeners
+        (br_if $exhausted (i32.and (i32.load offset=88 (local.get $entry)) (i32.const 2)))
+        (local.set $index (i32.load offset=100 (local.get $entry)))
+        (br_if $exhausted (i32.ge_u (local.get $index) (i32.load offset=96 (local.get $entry))))
+        (i32.store offset=100 (local.get $entry) (i32.add (local.get $index) (i32.const 1)))
+        (local.set $listenerHandle (i64.load (i32.add (i32.load offset=92 (local.get $entry)) (i32.mul (local.get $index) (i32.const 8)))))
+        (local.set $listener (call $continuationFind (local.get $listenerHandle) (i32.const 9)))
+        (br_if $listeners (i32.eqz (local.get $listener)))
+        (local.set $flags (i32.load offset=52 (local.get $listener)))
+        (br_if $listeners (i32.ne (i32.and (local.get $flags) (global.get $EVENT_LISTENER_CAPTURE)) (local.get $capture)))
+        (br_if $listeners (i32.eqz (call $stringsEqual
+          (i32.load offset=56 (local.get $listener)) (i32.load offset=60 (local.get $listener))
+          (i32.load offset=56 (local.get $entry)) (i32.load offset=60 (local.get $entry)))))
+        (i64.store offset=$EVENT_INVOCATION_LISTENER (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION)) (local.get $listenerHandle))
+        (i32.store offset=$EVENT_INVOCATION_IDENTITY (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION))
+          (i32.load offset=48 (local.get $listener)))
+        (i32.store offset=$EVENT_INVOCATION_INDEX (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION))
+          (i32.load offset=72 (local.get $entry)))
+        (i32.store offset=$EVENT_INVOCATION_PHASE (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION))
+          (if (result i32) (i32.eq (local.get $stage) (i32.const 4)) (then (i32.const 3))
+            (else (if (result i32) (i32.and (i32.eqz (local.get $stage))
+                (i32.or (i32.load offset=80 (local.get $entry))
+                  (i32.eqz (i32.and (i32.load offset=32 (local.get $item)) (i32.const 2)))))
+              (then (i32.const 1)) (else (i32.const 2))))))
+        (i32.store offset=$EVENT_INVOCATION_FLAGS (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION)) (local.get $flags))
+        (i32.store offset=$EVENT_INVOCATION_OWNER (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION))
+          (i32.load offset=64 (local.get $listener)))
+        (i32.store offset=88 (local.get $entry)
+          (i32.or (i32.and (i32.load offset=88 (local.get $entry)) (i32.const -9))
+            (i32.shl (i32.and (local.get $flags) (global.get $EVENT_LISTENER_PASSIVE)) (i32.const 1))))
+        (if (i32.and (local.get $flags) (global.get $EVENT_LISTENER_ONCE)) (then
+          (call $eventListenerDelete (call $continuationFind (i64.load (local.get $item)) (i32.const 8)) (local.get $listener))))
+        (return (call $continuationClaim (local.get $entry)))))
+      (call $eventDispatchAdvance (local.get $entry))
+      (br $phases)))
+    (i64.const 0))
+
+  ;; The listener invocation that event_dispatch_invocation outputs
+  ;; (EVENT_INVOCATION_*), at EVENT_ENTRY_INVOCATION of the dispatch entry:
+  ;; listener handle, callback identity, path index, event phase, the
+  ;; listener's flags (capture 1, EVENT_LISTENER_ONCE, EVENT_LISTENER_PASSIVE)
+  ;; and its owner: 0 for a listener of the JavaScript host, which the host
+  ;; invokes; else the dom module that registered it (dom_owner_attach),
+  ;; which the host hands the invocation to.
+  (global $EVENT_ENTRY_INVOCATION i32 (i32.const 104))
+  (global $EVENT_INVOCATION_SIZE i32 (i32.const 28))
+  (global $EVENT_INVOCATION_LISTENER i32 (i32.const 0))
+  (global $EVENT_INVOCATION_IDENTITY i32 (i32.const 8))
+  (global $EVENT_INVOCATION_INDEX i32 (i32.const 12))
+  (global $EVENT_INVOCATION_PHASE i32 (i32.const 16))
+  (global $EVENT_INVOCATION_FLAGS i32 (i32.const 20))
+  (global $EVENT_INVOCATION_OWNER i32 (i32.const 24))
+  (global $EVENT_LISTENER_CAPTURE i32 (i32.const 1))
+  (global $EVENT_LISTENER_ONCE i32 (i32.const 2))
+  (global $EVENT_LISTENER_PASSIVE i32 (i32.const 4))
+  (func (export "event_dispatch_invocation") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i64.eqz (i64.load offset=24 (local.get $entry))) (then (call $continuationError) (return (i32.const 0))))
+    (global.set $outputPointer (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION)))
+    (global.set $outputLength (global.get $EVENT_INVOCATION_SIZE))
+    (i32.const 1))
+
+  ;; One field of the pending invocation of dispatch $handle as a number,
+  ;; for a host that reads numbers (the dom swarm module): 0 the callback
+  ;; identity, 1 the event phase, 2 the listener's flags, 3 the node of the
+  ;; current target (0 for a target that is not a node), 4 the target as the
+  ;; current target sees it (the adjusted target node), 5 the listener's
+  ;; owner.
+  (func (export "event_dispatch_invocation_field") (param $handle i64) (param $field i32) (result f64)
+    (local $entry i32) (local $invocation i32) (local $item i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (f64.const 0))))
+    (if (i64.eqz (i64.load offset=24 (local.get $entry))) (then (call $continuationError) (return (f64.const 0))))
+    (local.set $invocation (i32.add (local.get $entry) (global.get $EVENT_ENTRY_INVOCATION)))
+    (if (i32.eqz (local.get $field))
+      (then (return (f64.convert_i32_u (i32.load offset=$EVENT_INVOCATION_IDENTITY (local.get $invocation))))))
+    (if (i32.eq (local.get $field) (i32.const 1))
+      (then (return (f64.convert_i32_u (i32.load offset=$EVENT_INVOCATION_PHASE (local.get $invocation))))))
+    (if (i32.eq (local.get $field) (i32.const 2))
+      (then (return (f64.convert_i32_u (i32.load offset=$EVENT_INVOCATION_FLAGS (local.get $invocation))))))
+    (if (i32.eq (local.get $field) (i32.const 5))
+      (then (return (f64.convert_i32_u (i32.load offset=$EVENT_INVOCATION_OWNER (local.get $invocation))))))
+    (local.set $item (call $eventDispatchPathEntry (local.get $entry)
+      (i32.load offset=$EVENT_INVOCATION_INDEX (local.get $invocation))))
+    (if (i32.eq (local.get $field) (i32.const 3))
+      (then (return (f64.convert_i64_u (i64.load offset=$EVENT_PATH_NODE (local.get $item))))))
+    (if (i32.eq (local.get $field) (i32.const 4))
+      (then (return (f64.convert_i64_u (i64.load offset=$EVENT_PATH_TARGET (local.get $item))))))
+    (call $continuationError)
+    (f64.const 0))
+
+;; The type of dispatch $handle as the standard output (1), for a host
+  ;; that hands an invocation to the dom module that owns its listener.
+  (func (export "event_dispatch_type") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (global.set $outputPointer (i32.load offset=56 (local.get $entry)))
+    (global.set $outputLength (i32.load offset=60 (local.get $entry)))
+    (i32.const 1))
+
+  ;; The owners of listeners and custom element definitions: each dom
+  ;; module (sandom-mothership-capability) that changes a document is an owner, a
+  ;; number above 0 that is never reused. The host's own listeners and
+  ;; definitions have owner 0. The core keeps whether each owner is live
+  ;; (its drone runs: the host hands it its listeners' invocations and its
+  ;; definitions' reactions) or terminated (the host skips its listeners
+  ;; and completes its reactions as failed).
+  (global $DOM_OWNER_LIVE i32 (i32.const 1))
+  (global $DOM_OWNER_TERMINATED i32 (i32.const 2))
+  (global $domOwnerStates (mut i32) (i32.const 0))
+  (global $domOwnerNext (mut i32) (i32.const 1))
+  ;; Owner $owner becomes live; owner 0 is a new owner. Answers the owner. A
+  ;; host whose page outlives its document's core attaches its owners to the
+  ;; core of a new document by their numbers, which no new owner takes.
+  (func (export "dom_owner_attach") (param $owner i32) (result i32)
+    (call $beginOperation)
+    (if (i32.lt_s (local.get $owner) (i32.const 0)) (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (local.get $owner))
+      (then (local.set $owner (global.get $domOwnerNext))))
+    (if (i32.ge_u (local.get $owner) (global.get $domOwnerNext))
+      (then (global.set $domOwnerNext (i32.add (local.get $owner) (i32.const 1)))))
+    (global.set $domOwnerStates (call $customTablePut (global.get $domOwnerStates) (local.get $owner) (global.get $DOM_OWNER_LIVE)))
+    (local.get $owner))
+  ;; Owner $owner terminated (its drone ended): 1, or 0 for an owner that is
+  ;; not live.
+  (func (export "dom_owner_terminate") (param $owner i32) (result i32)
+    (call $beginOperation)
+    (if (i32.ne (call $customTableGet (global.get $domOwnerStates) (local.get $owner)) (global.get $DOM_OWNER_LIVE))
+      (then (return (i32.const 0))))
+    (global.set $domOwnerStates (call $customTablePut (global.get $domOwnerStates) (local.get $owner) (global.get $DOM_OWNER_TERMINATED)))
+    (i32.const 1))
+  ;; The state of owner $owner: DOM_OWNER_LIVE, DOM_OWNER_TERMINATED, or 0
+  ;; for owner 0 and an owner that the core never gave.
+  (func (export "dom_owner_state") (param $owner i32) (result i32)
+    (call $beginOperation)
+    (call $customTableGet (global.get $domOwnerStates) (local.get $owner)))
+
+  ;; The dispatch flags that event listeners set. A passive listener's
+  ;; dispatch (flag 8 of the entry) ignores EVENT_CANCELED.
+  (global $EVENT_STOP_PROPAGATION i32 (i32.const 1))
+  (global $EVENT_STOP_IMMEDIATE_PROPAGATION i32 (i32.const 2))
+  (global $EVENT_CANCELED i32 (i32.const 4))
+  (func (export "event_dispatch_flags") (param $handle i64) (param $flags i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.and (i32.load offset=88 (local.get $entry)) (i32.const 8))
+      (then (local.set $flags (i32.and (local.get $flags) (i32.xor (global.get $EVENT_CANCELED) (i32.const -1))))))
+    (i32.store offset=88 (local.get $entry)
+      (i32.or (i32.load offset=88 (local.get $entry)) (i32.and (local.get $flags) (i32.const 7))))
+    (i32.load offset=88 (local.get $entry)))
+
+  ;; The outcome of a listener invocation that event_dispatch_resume takes.
+  ;; Listener exceptions are reported synchronously by the host. Both
+  ;; outcomes continue the same dispatch.
+  (global $EVENT_LISTENER_RETURNED i32 (i32.const 0))
+  (global $EVENT_LISTENER_THREW i32 (i32.const 1))
+  (func (export "event_dispatch_resume") (param $handle i64) (param $token i64) (param $outcome i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $entry) (local.get $token))) (then (return (i32.const 0))))
+    (i32.store offset=88 (local.get $entry) (i32.and (i32.load offset=88 (local.get $entry)) (i32.const -9)))
+    (i32.const 1))
+
+  (func $eventDispatchRelease (param $entry i32)
+    (local $index i32) (local $cursor i32) (local $previous i32)
+    (local.set $cursor (global.get $eventDispatchHead))
+    (block $unlinked (loop $active
+      (br_if $unlinked (i32.eqz (local.get $cursor)))
+      (if (i32.eq (local.get $cursor) (local.get $entry)) (then
+        (if (local.get $previous) (then (i32.store (local.get $previous) (i32.load (local.get $entry))))
+          (else (global.set $eventDispatchHead (i32.load (local.get $entry)))))
+        (br $unlinked)))
+      (local.set $previous (local.get $cursor))
+      (local.set $cursor (i32.load (local.get $cursor)))
+      (br $active)))
+    (block $done (loop $path
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=68 (local.get $entry))))
+      (call $eventTargetRelease (i64.load (call $eventDispatchPathEntry (local.get $entry) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $path)))
+    (call $eventReleaseNode (i64.load offset=48 (local.get $entry)))
+    (call $eventTargetRelease (i64.load offset=136 (local.get $entry)))
+    (call $free (i32.load offset=56 (local.get $entry)))
+    (call $free (i32.load offset=64 (local.get $entry)))
+    (call $free (i32.load offset=92 (local.get $entry)))
+    (call $continuationRelease (local.get $entry))
+    (call $collectUnretainedNodes))
+
+  (func (export "event_dispatch_abort") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $eventDispatchRelease (local.get $entry))
+    (i32.const 1))
+
+  (func (export "event_dispatch_complete") (param $handle i64) (result i32)
+    (local $entry i32) (local $accepted i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.or (i64.ne (i64.load offset=24 (local.get $entry)) (i64.const 0))
+        (i32.ne (i32.load offset=76 (local.get $entry)) (i32.const 5)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $accepted (i32.eqz (i32.and (i32.load offset=88 (local.get $entry)) (i32.const 4))))
+    (call $eventDispatchRelease (local.get $entry))
+    (local.get $accepted))
+
+  (func (export "event_dispatch_visible_path") (param $handle i64) (param $index i32) (result i32)
+    (local $entry i32) (local $root i64) (local $cursor i32)
+    (local $item i32) (local $output i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=68 (local.get $entry)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $root (i64.load offset=24 (call $eventDispatchPathEntry (local.get $entry) (local.get $index))))
+    (local.set $output (call $allocateTransient (i32.mul (i32.load offset=68 (local.get $entry)) (i32.const 4))))
+    (block $done (loop $path
+      (br_if $done (i32.ge_u (local.get $cursor) (i32.load offset=68 (local.get $entry))))
+      (local.set $item (call $eventDispatchPathEntry (local.get $entry) (local.get $cursor)))
+      (if (i32.or (i32.eqz (i32.and (i32.load offset=32 (local.get $item)) (i32.const 1)))
+          (i64.eq (i64.load offset=24 (local.get $item)) (local.get $root))) (then
+        (i32.store (i32.add (local.get $output) (i32.mul (local.get $count) (i32.const 4))) (local.get $cursor))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $path)))
+    (global.set $outputPointer (local.get $output))
+    (global.set $outputLength (i32.mul (local.get $count) (i32.const 4)))
+    (local.get $count))
+
+  (func (export "event_target_document") (param $handle i64) (result i64)
+    (local $entry i32) (local $node i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (if (i32.load offset=52 (local.get $entry)) (then (return (i64.load offset=16 (local.get $entry)))))
+    (if (i64.eqz (i64.load offset=40 (local.get $entry))) (then (return (i64.const 0))))
+    (local.set $node (call $requireNode (i64.load offset=40 (local.get $entry))))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (call $handleForIndex (i32.load offset=12 (local.get $node))))
+
+  ;; Visits the document node and the nodes of its ring ($documentRingLink):
+  ;; a node's target sits at its slot index in $eventNodeTargets.
+  (func $eventDisposeDocument (param $document i64)
+    (local $documentIndex i32) (local $index i32)
+    (local.set $documentIndex (i32.wrap_i64 (local.get $document)))
+    (local.set $index (local.get $documentIndex))
+    (loop $nodes
+      (call $eventDisposeNodeTarget (local.get $index) (local.get $document))
+      (local.set $index (i32.load offset=256 (call $slotNode (local.get $index))))
+      (br_if $nodes (i32.ne (local.get $index) (local.get $documentIndex)))))
+  (func $eventDisposeNodeTarget (param $index i32) (param $document i64)
+    (local $entry i32) (local $node i32)
+    (if (i32.ge_u (local.get $index) (global.get $eventNodeTargetCapacity)) (then (return)))
+    (local.set $entry (call $continuationFind
+      (i64.load (i32.add (global.get $eventNodeTargets) (i32.mul (local.get $index) (i32.const 8)))) (i32.const 8)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (if (i32.load offset=52 (local.get $entry)) (then (return)))
+    (local.set $node (call $slotNode (i32.wrap_i64 (i64.load offset=40 (local.get $entry)))))
+    (if (i32.ne (i32.load offset=12 (local.get $node)) (i32.wrap_i64 (local.get $document))) (then (return)))
+    (i32.store offset=52 (local.get $entry) (i32.const 1))
+    (i64.store offset=16 (local.get $entry) (local.get $document))
+    ;; The disposal frees the node: its slot no longer names the target,
+    ;; which its holders still release, so a node that takes the slot again
+    ;; starts without one.
+    (i64.store (i32.add (global.get $eventNodeTargets) (i32.mul (local.get $index) (i32.const 8))) (i64.const 0))
+    (block $cleared (loop $listeners
+      (br_if $cleared (i64.eqz (i64.load offset=56 (local.get $entry))))
+      (call $eventListenerDelete (local.get $entry)
+        (call $continuationFind (i64.load offset=56 (local.get $entry)) (i32.const 9)))
+      (br $listeners))))

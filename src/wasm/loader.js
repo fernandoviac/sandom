@@ -133,7 +133,7 @@ function trapMessage(name, site, observed, limit) {
 
 function attributeEngineTraps(exports) {
   const attributed = { ...exports };
-  for (const name of ["layout", "emit_commands", "scene_layout", "scene_emit_commands", "page_advance"]) {
+  for (const name of ["layout", "emit_commands", "frame_commands", "scene_layout", "scene_emit_commands", "page_advance"]) {
     const call = exports[name];
     attributed[name] = function () {
       try {
@@ -204,14 +204,17 @@ export function linkHarfBuzz(coreExports, hb, operations) {
   return base;
 }
 
-export async function loadHb(memory, allocator, harfbuzzBytes) {
-  const wasmBytes = harfbuzzBytes ??
-    globalThis[Symbol.for('sandom.hbBytes')] ??
-    await readPackageAsset(new URL('../../vendor/hb.wasm', import.meta.url));
+// The compiled package HarfBuzz module, once per realm: every engine
+// instantiates it with its own memory, and the module's bytes and compiled
+// code are the same for all of them.
+let packageHbModule = null;
 
-  const module = await WebAssembly.compile(
-    wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes),
-  );
+export async function loadHb(memory, allocator, harfbuzzBytes) {
+  const suppliedBytes = harfbuzzBytes ?? globalThis[Symbol.for('sandom.hbBytes')] ?? null;
+  const module = suppliedBytes === null
+    ? await (packageHbModule ??= readPackageAsset(new URL('../../vendor/hb.wasm', import.meta.url))
+      .then((bytes) => WebAssembly.compile(bytes)))
+    : await WebAssembly.compile(suppliedBytes instanceof Uint8Array ? suppliedBytes : new Uint8Array(suppliedBytes));
   const imports = WebAssembly.Module.imports(module);
   const memoryImports = imports.filter((entry) => entry.kind === 'memory');
   if (memoryImports.length !== 1) {

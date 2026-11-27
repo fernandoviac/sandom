@@ -150,6 +150,16 @@ export async function createWebGpuMsdfGenerator(options = {}) {
             broken = await scoped.then(() => new Error(`MSDF batch ${timings.batchCount} did not execute`), (error) => error);
             throw broken;
           }
+          // A batch without readback ends at its submission: it writes only
+          // the atlas, which later submissions read in queue order, and the
+          // core releases its replaced resources at its completion.
+          if (!readBack) {
+            await scoped.catch((error) => {
+              broken = error;
+              throw error;
+            });
+            continue;
+          }
           // A submitted batch completes whether or not WebGPU rejected its
           // commands; its error throws after the completion.
           const completed = new Promise((reply, reject) => binding.completion(token, { reply, throw: reject }));
@@ -175,15 +185,56 @@ export async function createWebGpuMsdfGenerator(options = {}) {
         return { results, timings };
       } finally { core.gpu_msdf_release(state); }
     },
-    shutdown() {
+    // Releases the generator once the GPU work of its batches has completed.
+    async shutdown() {
       if (closed) return;
       try {
         core.gpu_msdf_destroy(state);
-        try { binding.execute(); } finally { binding.close(); }
+        try { binding.execute(); } finally { await binding.destroy(); }
       } finally {
         closed = true;
         if (ownsDevice) device.destroy();
       }
     },
+  };
+}
+
+// The MSDF generator of `device`, shared by every glyph resource manager on
+// it: each runtime on a device would otherwise compile the generator's
+// shaders again, and a WebGPU without a shader cache (wgpu, in Firefox and
+// Deno) pays for each. The generator takes one request at a time, so the
+// views queue their requests in order. It lives as long as the device; a
+// view's shutdown releases nothing, and the device's loss shuts it down. A
+// generator whose creation failed is not kept.
+const deviceGenerators = new WeakMap();
+
+export async function deviceMsdfGenerator({ device }) {
+  if (!device) throw new WebGpuMsdfError('no-device', 'a shared MSDF generator needs the device it serves');
+  let entry = deviceGenerators.get(device);
+  const creates = entry === undefined;
+  if (creates) {
+    entry = { generator: createWebGpuMsdfGenerator({ device }), queue: Promise.resolve() };
+    deviceGenerators.set(device, entry);
+    entry.generator.then(
+      (generator) => device.lost.then(() => {
+        if (deviceGenerators.get(device) === entry) deviceGenerators.delete(device);
+        generator.shutdown();
+      }),
+      () => {
+        if (deviceGenerators.get(device) === entry) deviceGenerators.delete(device);
+      },
+    );
+  }
+  const generator = await entry.generator;
+  return {
+    device,
+    limits: generator.limits,
+    pipelineCreationMilliseconds: creates ? generator.pipelineCreationMilliseconds : 0,
+    generate(preparedBuffers, options) {
+      const request = entry.queue.then(() => generator.generate(preparedBuffers, options));
+      entry.queue = request.then(() => {}, () => {});
+      return request;
+    },
+    shutdown() {},
   };
 }

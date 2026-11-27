@@ -1,0 +1,1503 @@
+  ;; The suggestion popup of a text field with a list of suggestions
+  ;; (HTML §4.10.5.3.9; design/interaction.md, "Suggestion popup").
+  ;; The popup of a browser is not part of the page; Sandom draws it inside
+  ;; the page's canvas, in a closed user-agent shadow root of the field:
+  ;;
+  ;;   #shadow-root (closed, user agent)
+  ;;     <div role=listbox hidden>       the popup
+  ;;       <div role=option>             one for each matching suggestion
+  ;;         <span>Ma<b>n</b>go</span>   the value, the typed text bold
+  ;;         <data>Fruit</data>          the label, when it is not the value
+  ;;
+  ;; One popup shows at a time: the state below names its field. Input
+  ;; operations change the state only. The render surface applies it at the
+  ;; start of each frame (datalist_popup_prepare), which rebuilds the rows
+  ;; when they change and puts the open popup in the top layer, and places
+  ;; the popup over the presented geometry after each frame
+  ;; (datalist_popup_place).
+  ;;
+  ;; State: the field (i64 handle, 0 when closed), the active row (-1 for
+  ;; none), the phase (DATALIST_PHASE_*), the placement (left, top, minimum
+  ;; width, in the coordinates of the initial containing block) and the
+  ;; signature of the rows the popup holds.
+  (global $datalistField (mut i64) (i64.const 0))
+  (global $datalistActive (mut i32) (i32.const -1))
+  (global $datalistPhase (mut i32) (i32.const 0))
+  (global $datalistLeft (mut f64) (f64.const 0))
+  (global $datalistTop (mut f64) (f64.const 0))
+  (global $datalistWidth (mut f64) (f64.const 0))
+  ;; The most height the popup may take: the room on its side.
+  (global $datalistRoom (mut f64) (f64.const 0))
+  ;; The field's place on screen at the last placement.
+  (global $datalistFieldX (mut f64) (f64.const 0))
+  (global $datalistFieldY (mut f64) (f64.const 0))
+  (global $datalistSignature (mut i32) (i32.const 0))
+  ;; The popup element in the top layer, 0 for none.
+  (global $datalistShown (mut i64) (i64.const 0))
+  ;; Closed; open and laid out hidden to be measured; open and shown.
+  (global $DATALIST_PHASE_CLOSED i32 (i32.const 0))
+  (global $DATALIST_PHASE_MEASURING i32 (i32.const 1))
+  (global $DATALIST_PHASE_SHOWN i32 (i32.const 2))
+
+  ;; The input types whose field shows the popup ($selectorInputTypeBit):
+  ;; text, search, url, tel, email and number.
+  (global $DATALIST_INPUT_TYPES i32 (i32.const 0x1003e))
+
+  (data (i32.const 0x036ffc00) "div\00span\00b\00role\00listbox\00option\00aria-selected\00true\00style\00hidden\00label\00aria-label\00data\00aria-pressed\00class\00reveal\00")
+  ;; The sheet of a text field's user-agent root: the suggestion popup and
+  ;; the end button of a search or password field, in the operator's looks
+  ;; (design/interaction.md, "Suggestion popup", "Search clear button" and "Password reveal button"). The popup:
+  ;; a sheet under the field in the field's font, the field's 25% line and
+  ;; 6px radius, eight rows at most, an 8% fill on the active row, the
+  ;; typed text in weight 650 and the label at 62%. The end button: a 16px
+  ;; box at the field's end whose span child draws its glyph at 62% as a
+  ;; mask over the colour; on hover the glyph takes the full colour over
+  ;; an 8% disc. Both take the field's transitions (transition: inherit).
+  ;; The clear button's glyph is a cross of two 1.5px bars; the reveal
+  ;; button's an eye (an almond outline that opens 7.4 of 24 units and a
+  ;; pupil of radius 3.6), struck through with a gap while the value shows
+  ;; (aria-pressed). The spin buttons of a number field
+  ;; (design/interaction.md, "Number spin buttons"): a 16px
+  ;; column 4px inside the field's end, top and bottom, shown while the
+  ;; pointer is on the field or it has focus; each half holds a filled
+  ;; chevron at 62% (the corner of a 6.5px square with a 1.5px stroke,
+  ;; 9.19px by 5.66px) and shows a pointer cursor; the half under the
+  ;; pointer takes an 8% tint and the full colour, 16% pressed, as the
+  ;; popup's rows; it dims to 35% where a step cannot move (aria-disabled); a
+  ;; disabled or read-only field dims the column to 40% and takes no press.
+  ;; The slider of a range input (design/interaction.md, "Range slider",
+  ;; after shadcn/ui's Slider): the whole box; a 6px
+  ;; track at 10% with round ends; the filled part from the start to the
+  ;; thumb's center; a 16px thumb in the background colour with a 1px
+  ;; border and a small shadow, whose start moves from the box's start (the
+  ;; minimum) to 16px before its end (the maximum) by --p, the value's
+  ;; fraction ($rangeSync); a 4px halo at 15% under the pointer, while
+  ;; pressed and with focus. The filled part, the border and the halo take
+  ;; -internal-accent-color: the author's accent-color, else the text
+  ;; colour. A disabled slider dims to 45%.
+  (data (i32.const 0x03698000)
+    "[role=listbox] { position: absolute; display: block; box-sizing: border-box; margin: 0; padding: 4px 0;"
+    " max-height: calc(8lh + 56px); overflow-y: auto; background: Canvas; color: CanvasText;"
+    " border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); border-radius: 6px;"
+    " box-shadow: 0 4px 12px rgb(0 0 0 / 0.12); cursor: default; white-space: pre; text-align: start; }\n"
+    "[role=option] { display: flex; justify-content: space-between; gap: 12px; padding: 3px 10px; }\n"
+    "[aria-selected=true] { background: color-mix(in srgb, currentcolor 8%, transparent); }\n"
+    "b { font-weight: 650; }\n"
+    "data { opacity: 0.62; font-size: 0.87em; }\n"
+    "div:not([role]) { position: absolute; inset-inline-end: 4px; top: 50%; width: 16px; height: 16px;"
+    " margin-top: -8px; border-radius: 50%; cursor: default; transition: inherit; }\n"
+    "div:not([role]) > span { position: absolute; inset: 0; pointer-events: none; transition: inherit;"
+    " background: color-mix(in srgb, currentcolor 62%, transparent); mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M5 5L11 11M11 5L5 11' stroke='black' stroke-width='1.5' stroke-linecap='round'/></svg>\22); mask-size: 100% 100%; }\n"
+    "div:not([role]):hover { background: color-mix(in srgb, currentcolor 8%, transparent); }\n"
+    "div:not([role]):hover > span { background: currentcolor; }\n"
+    "div.reveal:not([role]) > span { mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M2 12C5.2 4.6 18.8 4.6 22 12C18.8 19.4 5.2 19.4 2 12Z' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'/><circle cx='12' cy='12' r='3.6'/></svg>\22); }\n"
+    "div.reveal[aria-pressed]:not([role]) > span { mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><clipPath id='c'><path d='M3.54 0H24V20.46ZM0 3.54V24H20.46Z'/></clipPath><g clip-path='url(%23c)'><path d='M2 12C5.2 4.6 18.8 4.6 22 12C18.8 19.4 5.2 19.4 2 12Z' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'/><circle cx='12' cy='12' r='3.6'/></g><path d='M3.5 3.5L20.5 20.5' stroke='black' stroke-width='2' stroke-linecap='round'/></svg>\22); }\n"
+    "[role=menu] { position: absolute; display: block; box-sizing: border-box; margin: 0; padding: 4px 0; min-width: 190px;"
+    " background: Canvas; color: CanvasText; border: 1px solid color-mix(in srgb, currentcolor 25%, transparent);"
+    " border-radius: 6px; box-shadow: 0 4px 12px rgb(0 0 0 / 0.12); cursor: default; white-space: pre; text-align: start; }\n"
+    "[role=menuitem] { display: flex; justify-content: space-between; gap: 24px; padding: 3px 10px; }\n"
+    "[aria-disabled=true] { opacity: 0.4; }\n"
+    "[role=separator] { border-top: 1px solid color-mix(in srgb, currentcolor 15%, transparent); margin: 4px 0; }\n"
+    "kbd { font: inherit; opacity: 0.62; }\n"
+    "[role=menu]::backdrop, [role=listbox]::backdrop { pointer-events: none; }\n"
+    "[hidden] { display: none; }\n"
+    "div.spin:not([role]) { display: -internal-auto-base(none, flex); flex-direction: column; top: 4px; bottom: 4px; height: auto; margin-top: 0;"
+    " border-radius: 0; background: none; }\n"
+    ":host(:hover) div.spin:not([role]), :host(:focus) div.spin:not([role]) { display: flex; }\n"
+    "div.spin:not([role]) > span { position: relative; inset: auto; flex: 1; pointer-events: auto; border-radius: 3px; cursor: pointer;"
+    " background: none; mask-image: none; }\n"
+    "div.spin:not([role]) > span::before { content: ''; position: absolute; left: 50%; top: 50%; width: 9.19px; height: 5.66px;"
+    " translate: -50% -50%; background: color-mix(in srgb, currentcolor 62%, transparent); transition: inherit;"
+    " clip-path: polygon(50% 0, 100% 4.6px, calc(100% - 1.06px) 100%, 50% 2.12px, 1.06px 100%, 0 4.6px); }\n"
+    "div.spin:not([role]) > span:last-child::before { rotate: 180deg; }\n"
+    "div.spin:not([role]) > span:hover { background: color-mix(in srgb, currentcolor 8%, transparent); }\n"
+    "div.spin:not([role]) > span:active { background: color-mix(in srgb, currentcolor 16%, transparent); }\n"
+    "div.spin:not([role]) > span:hover::before, div.spin:not([role]) > span:active::before { background: currentcolor; }\n"
+    "div.spin:not([role]) > span[aria-disabled=true] { opacity: 0.35; background: none; cursor: default; }\n"
+    "div.spin:not([role]) > span[aria-disabled=true]::before { background: color-mix(in srgb, currentcolor 62%, transparent); }\n"
+    ":host(:disabled) div.spin:not([role]), :host(:read-only) div.spin:not([role]) { opacity: 0.4; }\n"
+    ":host(:disabled) div.spin:not([role]) > span, :host(:read-only) div.spin:not([role]) > span { pointer-events: none; }\n"
+    "div.grip:not([role]) { display: none; top: auto; bottom: 3px; inset-inline-end: 3px; width: 12px; height: 12px;"
+    " margin-top: 0; border-radius: 3px; background: none; }\n"
+    ":host(:hover) div.grip:not([role]), :host(:focus) div.grip:not([role]), div.grip:not([role]):active { display: block; }\n"
+    "@media (hover: none) { div.grip:not([role]) { display: block; } }\n"
+    "div.grip:not([role]) > span { inset: auto; right: 1px; bottom: 1px; width: 2px; height: 2px; border-radius: 50%; mask-image: none;"
+    " background: color-mix(in srgb, currentcolor 45%, transparent);"
+    " box-shadow: -5px 0 color-mix(in srgb, currentcolor 45%, transparent), 0 -5px color-mix(in srgb, currentcolor 45%, transparent); }\n"
+    "div.grip:not([role]):hover > span, div.grip:not([role]):active > span { background: currentcolor;"
+    " box-shadow: -5px 0 currentcolor, 0 -5px currentcolor; }\n"
+    ":host(:disabled) div.grip:not([role]) { opacity: 0.4; }\n"
+    "div.range:not([role]) { position: relative; display: -internal-auto-base(block, contents); inset: auto; width: 100%; height: 100%; margin-top: 0;"
+    " border-radius: 0; background: none; cursor: grab; }\n"
+    ":host(:active) div.range:not([role]) { cursor: grabbing; }\n"
+    ":host(:disabled) div.range:not([role]) { cursor: default; }\n"
+    "div.range:not([role]) > span { inset: auto; pointer-events: none; mask-image: none; }\n"
+    "div.range:not([role]) > span:first-child { position: -internal-auto-base(absolute, relative); box-sizing: border-box; inset-inline: 0;"
+    " inset-block-start: -internal-auto-base(50%, auto); inline-size: -internal-auto-base(auto, 100%); block-size: -internal-auto-base(6px, 0.5em);"
+    " margin-block-start: -internal-auto-base(-3px, 0); border: -internal-auto-base(none, 1px solid currentcolor);"
+    " border-radius: -internal-auto-base(3px, 0); overflow: -internal-auto-base(hidden, visible);"
+    " background: -internal-auto-base(color-mix(in srgb, currentcolor 10%, transparent), light-dark(transparent, rgb(255 255 255 / 4%))); }\n"
+    "div.range:not([role]) > span:first-child > span { display: block; position: absolute; inset-block: 0; inset-inline-start: 0;"
+    " box-sizing: border-box; border-radius: -internal-auto-base(0, inherit);"
+    " inline-size: -internal-auto-base(calc(8px + (100% - 16px) * var(--p, 0.5)), calc(100% * var(--p, 0.5)));"
+    " background: -internal-auto-base(-internal-accent-color, color-mix(in srgb, currentcolor 25%, transparent)); }\n"
+    "div.range:not([role]) > span:nth-child(2) { inset-block-start: 50%;"
+    " inset-inline-start: -internal-auto-base(calc((100% - 16px) * var(--p, 0.5)), calc((100% - 1em) * var(--p, 0.5)));"
+    " width: -internal-auto-base(16px, 1em); height: -internal-auto-base(16px, 1em); margin-block-start: -internal-auto-base(-8px, -0.5em);"
+    " box-sizing: border-box; border-radius: 50%; background: -internal-auto-base(Canvas, currentcolor);"
+    " border: -internal-auto-base(1px solid -internal-accent-color, none); box-shadow: -internal-auto-base(0 1px 2px rgb(0 0 0 / 0.12), none); }\n"
+    ":host(:hover) div.range:not([role]) > span:nth-child(2), :host(:active) div.range:not([role]) > span:nth-child(2),"
+    " :host(:focus-visible) div.range:not([role]) > span:nth-child(2) { box-shadow: 0 1px 2px rgb(0 0 0 / -internal-auto-base(0.12, 0)),"
+    " 0 0 0 4px color-mix(in srgb, -internal-accent-color -internal-auto-base(15%, 0%), transparent); }\n"
+    ":host(:disabled) div.range:not([role]) { opacity: 0.45; }\n"
+    ":host(:disabled) div.range:not([role]) > span:nth-child(2) { box-shadow: 0 1px 2px rgb(0 0 0 / -internal-auto-base(0.12, 0)); }\n"
+    "div.range:not([role]) > b { position: absolute; inset-inline: 0; inset-block-start: 100%; block-size: 5px; opacity: 0.35;"
+    " pointer-events: none; }\n"
+    "div.range:not([role]) > b > b { position: absolute; inset-block: 0; inline-size: 1px;"
+    " inset-inline-start: calc(7.5px + (100% - 16px) * var(--t)); background: currentcolor; }\n"
+    "div.color:not([role]) { position: relative; display: block; inset: auto; width: 100%; height: 100%; margin-top: 0;"
+    " border-radius: -internal-auto-base(5px, 0); cursor: inherit; background-position: 0 0;"
+    " background-image: linear-gradient(var(--c, #000), var(--c, #000)),"
+    " -internal-auto-base(conic-gradient(#ccc 25%, #fff 0 50%, #ccc 0 75%, #fff 0), linear-gradient(to bottom right, black 50%, white 50%));"
+    " background-size: auto, -internal-auto-base(8px 8px, auto); }\n"
+    "div.color:not([role]) > span { display: none; }\n"
+    "div.picker[role=dialog]:not([hidden]) { position: absolute; inset: auto; display: flex; flex-direction: column; gap: 10px;"
+    " box-sizing: border-box; width: 248px; margin: 0; padding: 10px; background: Canvas; color: CanvasText;"
+    " border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); border-radius: 8px;"
+    " box-shadow: 0 6px 16px rgb(0 0 0 / 0.14); font: 12px/16px system-ui, sans-serif; cursor: default; text-align: start; }\n"
+    "div.picker > p { position: relative; display: block; margin: 0; }\n"
+    "p.plane { height: 160px; border-radius: 6px; overflow: hidden; }\n"
+    "p.strip { height: 12px; border-radius: 6px; }\n"
+    "p.hue { background: linear-gradient(to right in oklch, oklch(0.72 0.14 0), oklch(0.72 0.14 60), oklch(0.72 0.14 120),"
+    " oklch(0.72 0.14 180), oklch(0.72 0.14 240), oklch(0.72 0.14 300), oklch(0.72 0.14 360)); }\n"
+    "p.alpha { background: linear-gradient(to right, transparent, var(--o)),"
+    " conic-gradient(#ccc 25%, #fff 0 50%, #ccc 0 75%, #fff 0) 0 0 / 8px 8px; }\n"
+    "span.thumb { position: absolute; box-sizing: border-box; width: 16px; height: 16px; margin: -8px 0 0 -8px;"
+    " border: 2px solid #fff; border-radius: 50%; pointer-events: none;"
+    " box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.25); }\n"
+    "p.strip > span.thumb { top: 50%; }\n"
+    "div.picker > p.preview { display: flex; align-items: center; }\n"
+    "span.before, span.after { width: 36px; height: 24px;"
+    " background: linear-gradient(var(--b), var(--b)), conic-gradient(#ccc 25%, #fff 0 50%, #ccc 0 75%, #fff 0) 0 0 / 8px 8px; }\n"
+    "span.before { border-radius: 4px 0 0 4px; }\n"
+    "span.after { border-radius: 0 4px 4px 0;"
+    " background: linear-gradient(var(--c), var(--c)), conic-gradient(#ccc 25%, #fff 0 50%, #ccc 0 75%, #fff 0) 0 0 / 8px 8px; }\n"
+    "div.picker > input.value { box-sizing: border-box; width: 100%; margin: 0; }\n"
+    "input.value[aria-invalid=true] { border-color: rgb(210 40 40); }\n"
+    "div.picker > p.modes { display: flex; flex-wrap: wrap; gap: 4px; }\n"
+    "div.picker > p.status { font-size: 12px; opacity: 0.72; }\n"
+    "div.picker > p.tabs { display: flex; gap: 4px; }\n"
+    "span.tab { padding: 2px 10px; border-radius: 4px; cursor: default; }\n"
+    "span.tab[aria-selected=true] { background: color-mix(in srgb, currentcolor 14%, transparent); }\n"
+    "div.picker > div.names { position: static; height: 196px; max-height: none; padding: 0; border: 0; border-radius: 0; box-shadow: none; background: none; }\n"
+    "div.names > p { display: flex; justify-content: flex-start; align-items: center; gap: 8px; margin: 0; padding: 2px 4px; border-radius: 4px; }\n"
+    "div.names > p > b { display: block; width: 16px; height: 16px; border-radius: 3px; background: var(--c); box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.15); }\n"
+    "div.picker > [hidden] { display: none; }\n"
+    "span.mode { padding: 1px 6px; border-radius: 4px; border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); cursor: default; }\n"
+    "span.mode.range { margin-inline-start: auto; }\n"
+    "span.mode[aria-pressed=true] { background: color-mix(in srgb, currentcolor 14%, transparent);"
+    " border-color: color-mix(in srgb, currentcolor 45%, transparent); }\n"
+    "span.mode[hidden] { display: none; }\n"
+    "span.tool { display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 28px; height: 24px;"
+    " margin-inline-start: 4px; border-radius: 4px; border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); cursor: default; }\n"
+    "span.tool.page { margin-inline-start: auto; }\n"
+    "span.tool[aria-pressed=true] { background: color-mix(in srgb, currentcolor 14%, transparent);"
+    " border-color: color-mix(in srgb, currentcolor 45%, transparent); }\n"
+    "span.tool > b { display: block; width: 16px; height: 16px; background: currentcolor;"
+    " mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M13.5 7.5l3-3a2.12 2.12 0 0 1 3 3l-3 3M12 6l6 6M14.5 8.5L6 17v1h1l8.5-8.5M4 20l2-2' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/></svg>\22); }\n"
+    "span.tool.screen > b { mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M4.5 4h15A1.5 1.5 0 0 1 21 5.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 14.5v-9A1.5 1.5 0 0 1 4.5 4zM9 20h6M12 16v4M13.5 8l1.25-1.25a1.06 1.06 0 0 1 1.5 1.5L15 9.5M12.75 7.25l3 3M14.25 8.75L10 13' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/></svg>\22); }\n"
+    "span.loupe { position: fixed; display: grid; grid-template-columns: repeat(11, 10px); grid-auto-rows: 10px; gap: 1px;"
+    " width: 120px; height: 120px; border: 6px solid #f2f2f2; border-radius: 50%; overflow: hidden; background: rgb(0 0 0 / 0.14);"
+    " box-shadow: 0 6px 18px rgb(0 0 0 / 0.3), 0 0 0 1px rgb(0 0 0 / 0.18); pointer-events: none; }\n"
+    "span.loupe > b { background: var(--c); }\n"
+    "span.loupe > i { position: absolute; left: 54px; top: 54px; width: 12px; height: 12px; box-sizing: border-box;"
+    " border: 1px solid #000; box-shadow: 0 0 0 1px #fff; }\n"
+    "div.picker > p.suggestions { display: flex; flex-wrap: wrap; gap: 6px; }\n"
+    "span.swatch { width: 20px; height: 20px; border-radius: 4px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.15);"
+    " background: linear-gradient(var(--c), var(--c)), conic-gradient(#ccc 25%, #fff 0 50%, #ccc 0 75%, #fff 0) 0 0 / 8px 8px; }\n"
+    "[role=dialog]::backdrop { pointer-events: none; }\n"
+    "div.date:not([role]) { position: static; display: -internal-auto-base(flex, flow) !important; align-items: baseline; width: 100%; height: auto; margin: 0; border-radius: 0; cursor: text; white-space: pre; font-variant-numeric: tabular-nums; }\n"
+    "div.date:not([role]) > span { position: static !important; inset: auto; pointer-events: auto; background: none; mask-image: none; }\n"
+    "div.date:not([role]):hover { background: none; }\n"
+    "div.date:not([role]):hover > span { background: none; }\n"
+    "div.date > span::before { content: attr(label); }\n"
+    "div.date > span.part { border-radius: 3px; padding: 0 1px; }\n"
+    "div.date > span.empty, div.date > span.sep { opacity: 0.55; }\n"
+    ":host(:focus) div.date > span.on { background: color-mix(in srgb, currentcolor 12%, transparent); opacity: 1; }\n"
+    "div.date:not([role]) > span.gap { flex: 1 0 8px; }\n"
+    "div.date:not([role]) > span.opener { display: inline-block; width: 16px; height: 16px; align-self: center; flex: none; border-radius: 4px; cursor: default;"
+    " background: color-mix(in srgb, currentcolor 62%, transparent); mask-size: 100% 100%;"
+    " mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='4' width='18' height='18' rx='2'/><path d='M16 2v4M8 2v4M3 10h18'/></svg>\22); }\n"
+    "div.date:not([role]) > span.opener.time { mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><path d='M12 6v6l4 2'/></svg>\22); }\n"
+    "div.date:not([role]):hover > span.opener:hover, :host(:open) div.date:not([role]) > span.opener { background: currentcolor; }\n"
+    "div.calendar[role=dialog]:not([hidden]) { position: absolute; inset: auto; display: flex; gap: 12px; box-sizing: border-box; margin: 0; padding: 12px;"
+    " background: Canvas; color: CanvasText; border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); border-radius: 8px;"
+    " box-shadow: 0 4px 12px rgb(0 0 0 / 0.1); font: 14px/20px system-ui, sans-serif; font-variant-numeric: tabular-nums;"
+    " cursor: default; text-align: start; white-space: nowrap; }\n"
+    "div.calendar [label]::before { content: attr(label); }\n"
+    "div.calendar p { display: block; margin: 0; }\n"
+    "div.calendar p.side { display: flex; flex-direction: column; gap: 2px; width: 132px; padding-inline-end: 12px;"
+    " border-inline-end: 1px solid color-mix(in srgb, currentcolor 12%, transparent); }\n"
+    "div.calendar span.sidehead { font-size: 11px; line-height: 16px; font-weight: 500; padding: 2px 8px; color: color-mix(in srgb, currentcolor 55%, transparent); }\n"
+    "div.calendar span.item { display: flex; justify-content: space-between; gap: 6px; font-size: 13px; line-height: 18px; padding: 6px 8px; border-radius: 6px; }\n"
+    "div.calendar span.note { font-size: 12px; color: color-mix(in srgb, currentcolor 55%, transparent); }\n"
+    "div.calendar span.rule { height: 1px; margin: 6px 0; background: color-mix(in srgb, currentcolor 12%, transparent); }\n"
+    "div.calendar p.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }\n"
+    "div.calendar span.chip { font-size: 13px; line-height: 18px; padding: 4px 10px; border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); border-radius: 6px; }\n"
+    "div.calendar p.cap { display: flex; align-items: center; justify-content: space-between; height: 28px; margin-bottom: 8px; }\n"
+    "div.calendar span.title { font-weight: 500; }\n"
+    "div.calendar span.nav { display: block; box-sizing: border-box; width: 28px; height: 28px; padding: 5px; border-radius: 6px; opacity: 0.5;"
+    " border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); }\n"
+    "div.calendar span.nav > b { display: block; width: 16px; height: 16px; background: currentcolor; mask-size: 100% 100%;"
+    " mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='m15 18-6-6 6-6'/></svg>\22); }\n"
+    "div.calendar span.nav.next > b { mask-image: url(\22data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='m9 18 6-6-6-6'/></svg>\22); }\n"
+    "div.calendar span.nav:hover { opacity: 1; }\n"
+    "div.calendar p.days { display: grid; grid-template-columns: repeat(7, 32px); row-gap: 2px; }\n"
+    "div.calendar p.days.numbered { grid-template-columns: repeat(8, 32px); }\n"
+    "div.calendar span.wd { display: flex; align-items: center; justify-content: center; height: 24px; font-size: 12px; color: color-mix(in srgb, currentcolor 55%, transparent); }\n"
+    "div.calendar span.day, div.calendar span.wk { position: relative; display: flex; align-items: center; justify-content: center; height: 32px; border-radius: 6px; }\n"
+    "div.calendar span.wk { font-size: 12px; color: color-mix(in srgb, currentcolor 55%, transparent); }\n"
+    "div.calendar span.out { color: color-mix(in srgb, currentcolor 40%, transparent); }\n"
+    "div.calendar span.today { background: color-mix(in srgb, currentcolor 10%, Canvas); font-weight: 500; }\n"
+    "div.calendar span.mark::after { content: \22\22; position: absolute; bottom: 4px; left: 14px; width: 4px; height: 4px; border-radius: 2px; background: currentcolor; opacity: 0.6; }\n"
+    "div.calendar p.months { display: grid; grid-template-columns: repeat(3, 64px); gap: 4px; }\n"
+    "div.calendar span.mon { display: flex; align-items: center; justify-content: center; height: 36px; border-radius: 6px; }\n"
+    "div.calendar p.times { display: flex; gap: 4px; }\n"
+    "div.calendar p.col { display: flex; flex-direction: column; gap: 2px; height: 236px; padding: 0 2px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }\n"
+    "div.calendar span.cell { display: flex; flex: none; align-items: center; justify-content: center; width: 40px; height: 28px; border-radius: 6px; }\n"
+    "div.calendar p.pair { display: flex; gap: 12px; }\n"
+    "div.calendar p.pair > p.times { padding-inline-start: 12px; border-inline-start: 1px solid color-mix(in srgb, currentcolor 12%, transparent); }\n"
+    "div.calendar span.day:hover, div.calendar span.mon:hover, div.calendar span.cell:hover, div.calendar span.chip:hover,"
+    " div.calendar span.item:hover { background: color-mix(in srgb, currentcolor 6%, Canvas); }\n"
+    "div.calendar span.sel, div.calendar span.band, div.calendar span.sel:hover, div.calendar span.band:hover { background: CanvasText; color: Canvas; }\n"
+    "div.calendar span.band { border-radius: 0; }\n"
+    "div.calendar span.band.start { border-radius: 6px 0 0 6px; } div.calendar span.band.end { border-radius: 0 6px 6px 0; }\n"
+    "div.calendar span.cursor { box-shadow: inset 0 0 0 2px color-mix(in srgb, currentcolor 45%, transparent); }\n"
+    "div.calendar span.off, div.calendar span.off:hover { background: none; color: color-mix(in srgb, currentcolor 30%, transparent); }\n"
+    "div.checkmark::before { content: inherit; }\n"
+    "div.checkmark > span { display: none; }\n"
+    "div.field { display: flow !important; }\n")
+  (global $INPUT_SHEET_LENGTH i32 (i32.const 20931))
+  (global $inputUserAgentSheet (mut i32) (i32.const 0))
+  (data (i32.const 0x036fff00) "left: \00px; top: \00px; min-width: \00px; max-height: min(calc(8lh + 56px), \00px)\00; visibility: hidden\00")
+
+  ;; Whether $handle names a live node, without the error $requireNode
+  ;; sets for a stale one.
+  (func $datalistLive (param $handle i64) (result i32)
+    (local $index i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.or (i32.or (i32.eqz (local.get $index)) (i32.shr_u (local.get $index) (i32.const 30)))
+          (i32.ge_u (local.get $index) (global.get $nextNodeIndex)))
+      (then (return (i32.const 0))))
+    (i32.and
+      (i32.eq (i32.load offset=4 (call $slotPointer (local.get $index)))
+        (i32.wrap_i64 (i64.shr_u (local.get $handle) (i64.const 32))))
+      (i32.ne (call $slotNode (local.get $index)) (i32.const 0))))
+
+  ;; Whether element $index is a text field with a suggestions source.
+  (func $datalistFieldIs (param $index i32) (result i32)
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (call $selectorInputTypeBit (local.get $index)) (global.get $DATALIST_INPUT_TYPES))) (then (return (i32.const 0))))
+    (i32.ne (call $formSuggestionsSource (local.get $index)) (i32.const 0)))
+
+  ;; :open on element $index: its popup shows.
+  (func $datalistOpenFor (param $index i32) (result i32)
+    (i64.eq (global.get $datalistField) (call $handleForIndex (local.get $index))))
+
+  ;; A copy of the standard output in transient memory; its length is in
+  ;; $datalistCopyLength.
+  (global $datalistCopyLength (mut i32) (i32.const 0))
+  (func $datalistCopyOutput (result i32)
+    (local $copy i32)
+    (global.set $datalistCopyLength (global.get $outputLength))
+    (local.set $copy (call $allocateTransient (i32.add (global.get $outputLength) (i32.const 1))))
+    (memory.copy (local.get $copy) (global.get $outputPointer) (global.get $outputLength))
+    (local.get $copy))
+
+  ;; The value of control $index (an option's value, or a field's), copied.
+  (func $datalistValue (param $index i32) (result i32)
+    (drop (call $inputControlValue (local.get $index)))
+    (call $datalistCopyOutput))
+
+  ;; The label of option $index (HTML "the label of an option"): its label
+  ;; attribute when it is not empty, else its text, copied.
+  (func $datalistLabel (param $index i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036ffc3f) (i32.const 5)))
+    (if (i32.and (i32.ne (local.get $attribute) (i32.const 0)) (i32.ne (i32.load offset=40 (local.get $attribute)) (i32.const 0)))
+      (then
+        (global.set $datalistCopyLength (i32.load offset=40 (local.get $attribute)))
+        (return (i32.load offset=36 (local.get $attribute)))))
+    (drop (call $inputControlOptionText (local.get $index)))
+    (call $datalistCopyOutput))
+
+  (func $datalistLower (param $byte i32) (result i32)
+    (select (i32.or (local.get $byte) (i32.const 0x20)) (local.get $byte)
+      (i32.and (i32.ge_u (local.get $byte) (i32.const 0x41)) (i32.le_u (local.get $byte) (i32.const 0x5a)))))
+
+  ;; The byte offset of the first occurrence of $needle in $text, ASCII
+  ;; case-insensitively, or -1.
+  (func $datalistFind (param $text i32) (param $textLength i32) (param $needle i32) (param $needleLength i32) (result i32)
+    (local $start i32) (local $offset i32)
+    (if (i32.gt_u (local.get $needleLength) (local.get $textLength)) (then (return (i32.const -1))))
+    (block $done (loop $starts
+      (br_if $done (i32.gt_u (local.get $start) (i32.sub (local.get $textLength) (local.get $needleLength))))
+      (local.set $offset (i32.const 0))
+      (block $mismatch (loop $bytes
+        (if (i32.ge_u (local.get $offset) (local.get $needleLength)) (then (return (local.get $start))))
+        (br_if $mismatch (i32.ne
+          (call $datalistLower (i32.load8_u (i32.add (local.get $text) (i32.add (local.get $start) (local.get $offset)))))
+          (call $datalistLower (i32.load8_u (i32.add (local.get $needle) (local.get $offset))))))
+        (local.set $offset (i32.add (local.get $offset) (i32.const 1)))
+        (br $bytes)))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $starts)))
+    (i32.const -1))
+
+  ;; The matching suggestions of field $index whose value is
+  ;; $value/$valueLength: in tree order, the options of input_control_
+  ;; suggestions whose value differs from the field's and whose value or
+  ;; label holds it. A number field takes only the options whose value is
+  ;; a valid floating-point number (HTML §4.10.5.1.12). Writes their
+  ;; indices to $datalistRows and returns their count.
+  (global $datalistRows (mut i32) (i32.const 0))
+  (func $datalistCollect (param $index i32) (param $value i32) (param $valueLength i32) (result i32)
+    (local $source i32) (local $option i32) (local $parent i32) (local $count i32) (local $capacity i32)
+    (local $optionValue i32) (local $optionValueLength i32) (local $label i32) (local $grown i32)
+    (local.set $source (call $formSuggestionsSource (local.get $index)))
+    (if (i32.eqz (local.get $source)) (then (return (i32.const 0))))
+    (local.set $capacity (i32.const 16))
+    (global.set $datalistRows (call $allocateTransient (i32.shl (local.get $capacity) (i32.const 2))))
+    (local.set $option (call $formNext (local.get $source) (local.get $source)))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $option)))
+      (block $skip
+        (br_if $skip (i32.eqz (call $formHtmlTag (local.get $option) (i32.const 0x036e580d) (i32.const 6))))
+        (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $option))))
+        (br_if $skip (call $inputControlOwnDisabled (local.get $option)))
+        (br_if $skip (i32.and (call $formHtmlTag (local.get $parent) (i32.const 0x036e5904) (i32.const 8))
+          (call $inputControlOwnDisabled (local.get $parent))))
+        (local.set $optionValue (call $datalistValue (local.get $option)))
+        (local.set $optionValueLength (global.get $datalistCopyLength))
+        (br_if $skip (i32.eqz (local.get $optionValueLength)))
+        (br_if $skip (i32.and (call $inputIsNumber (local.get $index))
+          (i32.eqz (call $numberValidText (local.get $optionValue) (local.get $optionValueLength)))))
+        (br_if $skip (call $stringsEqual (local.get $optionValue) (local.get $optionValueLength) (local.get $value) (local.get $valueLength)))
+        (if (i32.lt_s (call $datalistFind (local.get $optionValue) (local.get $optionValueLength) (local.get $value) (local.get $valueLength)) (i32.const 0))
+          (then
+            (local.set $label (call $datalistLabel (local.get $option)))
+            (br_if $skip (i32.lt_s (call $datalistFind (local.get $label) (global.get $datalistCopyLength) (local.get $value) (local.get $valueLength))
+              (i32.const 0)))))
+        (if (i32.ge_u (local.get $count) (local.get $capacity))
+          (then
+            (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+            (local.set $grown (call $allocateTransient (i32.shl (local.get $capacity) (i32.const 2))))
+            (memory.copy (local.get $grown) (global.get $datalistRows) (i32.shl (local.get $count) (i32.const 2)))
+            (global.set $datalistRows (local.get $grown))))
+        (i32.store (i32.add (global.get $datalistRows) (i32.shl (local.get $count) (i32.const 2))) (local.get $option))
+        (local.set $count (i32.add (local.get $count) (i32.const 1))))
+      (local.set $option (call $formNext (local.get $option) (local.get $source)))
+      (br $nodes)))
+    (local.get $count))
+
+  ;; Opens the popup of field $handle, or keeps it open, or closes it, as
+  ;; its matching suggestions decide. The :open state of a field that opens
+  ;; or closes changes.
+  (func $datalistOpen (param $handle i64)
+    (local $index i32)
+    (if (i64.ne (global.get $datalistField) (local.get $handle)) (then (call $datalistClose (global.get $datalistField))))
+    (if (i64.eq (global.get $datalistField) (local.get $handle)) (then (return)))
+    (global.set $datalistField (local.get $handle))
+    (global.set $datalistActive (i32.const -1))
+    (global.set $datalistPhase (global.get $DATALIST_PHASE_MEASURING))
+    (drop (call $elementStateInvalidate (local.get $handle) (i32.const 0))))
+
+  ;; Closes the popup of field $handle, when it is open.
+  (func $datalistClose (param $handle i64)
+    (if (i64.eqz (local.get $handle)) (then (return)))
+    (if (i64.ne (global.get $datalistField) (local.get $handle)) (then (return)))
+    (global.set $datalistField (i64.const 0))
+    (global.set $datalistActive (i32.const -1))
+    (global.set $datalistPhase (global.get $DATALIST_PHASE_CLOSED))
+    (if (call $datalistLive (local.get $handle))
+      (then (drop (call $elementStateInvalidate (local.get $handle) (i32.const 0))))))
+
+  ;; Whether node $handle of popup state (the field or host of an open
+  ;; popup, or a shown popup) belongs to document index $documentIndex, or
+  ;; is gone: that state ends with the document.
+  (func $popupHostDisposed (param $handle i64) (param $documentIndex i32) (result i32)
+    (if (i64.eqz (local.get $handle)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $handle))) (then (return (i32.const 1))))
+    (i32.eq (i32.load offset=12 (call $slotNode (i32.wrap_i64 (local.get $handle)))) (local.get $documentIndex)))
+  ;; The suggestion popup state of document index $documentIndex ends
+  ;; (popups_release_document): the popup of one of its fields closes, and
+  ;; a popup of it that shows leaves the top layer with $hide, or is
+  ;; forgotten without it (a disposed document has no tree to hide it in).
+  (func $datalistReleaseDocument (param $documentIndex i32) (param $hide i32)
+    (if (call $popupHostDisposed (global.get $datalistField) (local.get $documentIndex))
+      (then (call $datalistClose (global.get $datalistField))))
+    (if (call $popupHostDisposed (global.get $datalistShown) (local.get $documentIndex))
+      (then
+        (if (local.get $hide) (then (call $datalistHide (global.get $datalistShown))))
+        (global.set $datalistShown (i64.const 0))
+        (global.set $datalistSignature (i32.const 0)))))
+
+  ;; The user edited the value of control $index (input-run.watpart): its
+  ;; popup opens when a suggestion matches the new value, and closes when
+  ;; none does or the value is empty. The edit that takes a suggestion
+  ;; commits it, as the change event that follows it reports, and closes
+  ;; the popup.
+  (func $datalistUserEdited (param $index i32)
+    (local $value i32) (local $handle i64)
+    (if (i32.eqz (call $datalistFieldIs (local.get $index))) (then (return)))
+    (local.set $handle (call $handleForIndex (local.get $index)))
+    (if (i64.eq (global.get $datalistTaking) (local.get $handle))
+      (then
+        (global.set $datalistTaking (i64.const 0))
+        (drop (call $inputControlEditCommit (local.get $index)))
+        (call $datalistClose (local.get $handle))
+        (return)))
+    (local.set $value (call $datalistValue (local.get $index)))
+    (if (i32.and (i32.ne (global.get $datalistCopyLength) (i32.const 0))
+          (i32.ne (call $datalistCollect (local.get $index) (local.get $value) (global.get $datalistCopyLength)) (i32.const 0)))
+      (then
+        (call $datalistOpen (local.get $handle))
+        (global.set $datalistActive (i32.const -1)))
+      (else (call $datalistClose (local.get $handle)))))
+
+  ;; The field whose next value edit takes a suggestion, or 0.
+  (global $datalistTaking (mut i64) (i64.const 0))
+
+  ;; The matching suggestions of field $index in $datalistRows, with the
+  ;; text they match, its value, in $datalistNeedle/$datalistNeedleLength:
+  ;; every suggestion for an empty value. Their count.
+  (global $datalistNeedle (mut i32) (i32.const 0))
+  (global $datalistNeedleLength (mut i32) (i32.const 0))
+  (func $datalistRowsOf (param $index i32) (result i32)
+    (global.set $datalistNeedle (call $datalistValue (local.get $index)))
+    (global.set $datalistNeedleLength (global.get $datalistCopyLength))
+    (call $datalistCollect (local.get $index) (global.get $datalistNeedle) (global.get $datalistNeedleLength)))
+
+  ;; Opens the popup of field $index ($target) from a click or an arrow
+  ;; key, as Chrome's AutofillAgent::ShowSuggestions does for them: an
+  ;; enabled field without readonly, with the suggestions that match its
+  ;; value, or every one when it is empty. Queues the notification in batch
+  ;; $batch. Returns 1 when it opened.
+  (func $datalistOpenBy (param $batch i32) (param $index i32) (param $target i64) (result i32)
+    (if (i32.eqz (call $datalistFieldIs (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputEditable (local.get $index))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistRowsOf (local.get $index))) (then (return (i32.const 0))))
+    (call $datalistOpen (local.get $target))
+    (call $datalistNotify (local.get $batch) (local.get $target))
+    (i32.const 1))
+
+  ;; Queues the taking of suggestion $option into field $target in input
+  ;; batch $batch: the field's value becomes the suggestion's, the caret
+  ;; goes to its end, and input and change fire, as Chrome's popup sets
+  ;; the value; the edit closes the popup ($datalistUserEdited).
+  (func $datalistTake (param $batch i32) (param $target i64) (param $option i32)
+    (local $value i32) (local $length i32) (local $units f64)
+    (local.set $value (call $datalistValue (local.get $option)))
+    (local.set $length (global.get $datalistCopyLength))
+    (call $free (i32.load offset=136 (local.get $batch)))
+    (i32.store offset=136 (local.get $batch) (call $copyString (local.get $value) (local.get $length) (i32.const 0)))
+    (i32.store offset=140 (local.get $batch) (local.get $length))
+    (local.set $units (f64.convert_i32_u (call $inputUtf16Length (local.get $value) (local.get $length))))
+    (global.set $datalistTaking (local.get $target))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_TEXT_EDIT) (i32.const 0) (i32.const 0) (i32.const 2048)
+      (local.get $target) (i64.const 0) (local.get $units) (local.get $units) (f64.const 0) (f64.const 0))
+    (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (local.get $target))
+    (call $inputQueueEvent (local.get $batch) (i32.const 26) (i32.const 1) (i32.const 0) (local.get $target)))
+
+  ;; The default action of keydown $key (input-keyboard.watpart key codes)
+  ;; with modifier $flags on field $index ($target), in batch $batch.
+  ;; Without ctrl, alt or meta: ArrowDown and ArrowUp open a closed popup
+  ;; when the caret is at the end of the value (Chrome's
+  ;; RequiresCaretAtEnd), and move the active row of an open popup through
+  ;; its rows and no row; Escape closes it; Enter takes its active row.
+  ;; Returns 1 when the key acted.
+  (func $datalistKey (param $batch i32) (param $index i32) (param $target i64) (param $key i32) (param $flags i32) (result i32)
+    (local $count i32) (local $active i32) (local $length f64)
+    (if (i32.and (local.get $flags) (i32.const 28)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistFieldIs (local.get $index))) (then (return (i32.const 0))))
+    (if (i64.ne (global.get $datalistField) (local.get $target))
+      (then
+        (if (i32.and (i32.ne (local.get $key) (i32.const 3)) (i32.ne (local.get $key) (i32.const 4))) (then (return (i32.const 0))))
+        (local.set $length (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))
+        (if (i32.or (f64.ne (call $inputControlSelectionGet (local.get $index) (i32.const 0)) (local.get $length))
+              (f64.ne (call $inputControlSelectionGet (local.get $index) (i32.const 1)) (local.get $length)))
+          (then (return (i32.const 0))))
+        (return (call $datalistOpenBy (local.get $batch) (local.get $index) (local.get $target)))))
+    (if (i32.eq (local.get $key) (i32.const 14))
+      (then
+        (call $datalistClose (local.get $target))
+        (call $datalistNotify (local.get $batch) (local.get $target))
+        (return (i32.const 1))))
+    (local.set $count (call $datalistRowsOf (local.get $index)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $active (global.get $datalistActive))
+    (if (i32.eq (local.get $key) (i32.const 4))
+      (then
+        (local.set $active (i32.add (local.get $active) (i32.const 1)))
+        (if (i32.ge_s (local.get $active) (local.get $count)) (then (local.set $active (i32.const -1))))))
+    (if (i32.eq (local.get $key) (i32.const 3))
+      (then (local.set $active (select (i32.sub (local.get $count) (i32.const 1)) (i32.sub (local.get $active) (i32.const 1))
+        (i32.lt_s (local.get $active) (i32.const 0))))))
+    (if (i32.or (i32.eq (local.get $key) (i32.const 3)) (i32.eq (local.get $key) (i32.const 4)))
+      (then
+        (global.set $datalistActive (local.get $active))
+        (call $datalistNotify (local.get $batch) (local.get $target))
+        (return (i32.const 1))))
+    (if (i32.and (i32.eq (local.get $key) (i32.const 11)) (i32.ge_s (local.get $active) (i32.const 0)))
+      (then
+        (call $datalistTake (local.get $batch) (local.get $target)
+          (i32.load (i32.add (global.get $datalistRows) (i32.shl (local.get $active) (i32.const 2)))))
+        (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; Queues the notification of a change of the popup of $target in batch
+  ;; $batch: the field's :open state and the next frame (input-run.watpart
+  ;; INPUT_ACTION_POPUP).
+  (func $datalistNotify (param $batch i32) (param $target i64)
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_POPUP) (i32.const 0) (i32.const 0) (i32.const 0)
+      (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)))
+
+  ;; Where $target is in the shown popup: the position of its row, -1 in
+  ;; the popup outside a row, -2 outside the popup.
+  (func $datalistRowOf (param $target i64) (result i32)
+    (if (i64.eqz (global.get $datalistShown)) (then (return (i32.const -2))))
+    (call $popupRowOf (global.get $datalistShown) (local.get $target)))
+
+  ;; Where $target is in popup element $popupHandle (the suggestion popup
+  ;; or a field's context menu, field-menu.watpart): the position of the
+  ;; child that holds it, -1 the popup itself, -2 outside the popup.
+  (func $popupRowOf (param $popupHandle i64) (param $target i64) (result i32)
+    (local $index i32) (local $popup i32) (local $row i32) (local $child i32) (local $position i32)
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const -2))))
+    (local.set $popup (i32.wrap_i64 (local.get $popupHandle)))
+    (if (i32.eq (i32.wrap_i64 (local.get $target)) (local.get $popup)) (then (return (i32.const -1))))
+    ;; The child of the popup that holds the target: its row.
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (block $found (loop $ancestors
+      (if (i32.eqz (local.get $index)) (then (return (i32.const -2))))
+      (local.set $row (local.get $index))
+      (local.set $index (i32.load offset=16 (call $slotNode (local.get $index))))
+      (br_if $found (i32.eq (local.get $index) (local.get $popup)))
+      (br $ancestors)))
+    (local.set $child (i32.load offset=20 (call $slotNode (local.get $popup))))
+    (block $counted (loop $rows
+      (br_if $counted (i32.eq (local.get $child) (local.get $row)))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $rows)))
+    (local.get $position))
+
+  ;; The child of user-agent root $rootIndex whose role attribute is
+  ;; [$role, $role + $length), or 0.
+  (func $userAgentRootChildWithRole (param $rootIndex i32) (param $role i32) (param $length i32) (result i32)
+    (local $child i32) (local $attribute i32)
+    (local.set $child (i32.load offset=20 (call $slotNode (local.get $rootIndex))))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (local.set $attribute (call $findAttribute (call $slotNode (local.get $child)) (i32.const 0x036ffc0b) (i32.const 4)))
+      (if (i32.and (i32.ne (local.get $attribute) (i32.const 0))
+            (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+              (local.get $role) (local.get $length)))
+        (then (return (local.get $child))))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $children)))
+    (i32.const 0))
+
+  ;; The default action of a press on $target in batch $batch: a press on a
+  ;; row of the shown popup takes its suggestion. Returns 1 when it did.
+  (func $datalistPress (param $batch i32) (param $target i64) (result i32)
+    (local $position i32)
+    (local.set $position (call $datalistRowOf (local.get $target)))
+    (if (i32.lt_s (local.get $position) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i64.eqz (global.get $datalistField)) (then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $position) (call $datalistRowsOf (i32.wrap_i64 (global.get $datalistField)))) (then (return (i32.const 0))))
+    (call $datalistTake (local.get $batch) (global.get $datalistField)
+      (i32.load (i32.add (global.get $datalistRows) (i32.shl (local.get $position) (i32.const 2)))))
+    (i32.const 1))
+
+  ;; Pointer event $event (input-run.watpart event codes) at $target in
+  ;; batch $batch: the popup of a browser is not part of the page, so the
+  ;; page sees no event at the popup (returns 1). A pointer that moves over
+  ;; a row (pointerover 3, pointermove 11) makes it the active row.
+  (func $datalistPointerEvent (param $batch i32) (param $event i32) (param $target i64) (result i32)
+    (local $position i32)
+    (local.set $position (call $datalistRowOf (local.get $target)))
+    (if (i32.eq (local.get $position) (i32.const -2)) (then (return (i32.const 0))))
+    (if (i32.and (i32.or (i32.eq (local.get $event) (i32.const 3)) (i32.eq (local.get $event) (i32.const 11)))
+          (i32.and (i32.ge_s (local.get $position) (i32.const 0))
+            (i32.and (i64.ne (global.get $datalistField) (i64.const 0)) (i32.ne (local.get $position) (global.get $datalistActive)))))
+      (then
+        (global.set $datalistActive (local.get $position))
+        (call $datalistNotify (local.get $batch) (global.get $datalistField))))
+    (i32.const 1))
+
+  ;; An HTML element $name/$length under the document of $documentHandle,
+  ;; appended to $parent; its handle, or 0 with the error.
+  (func $datalistAppendElement (param $documentHandle i64) (param $parent i64) (param $name i32) (param $length i32) (result i64)
+    (local $element i64)
+    (local.set $element (call $createLocalElementNode (local.get $documentHandle)
+      (i32.const 0x03600400) (i32.const 28) (local.get $name) (local.get $length)))
+    (if (i64.eqz (local.get $element)) (then (return (i64.const 0))))
+    (call $datalistAppend (local.get $parent) (local.get $element))
+    (local.get $element))
+
+  ;; Appends new node $child to $parent and drops the creation's retain.
+  (func $datalistAppend (param $parent i64) (param $child i64)
+    (drop (call $insertOne (call $slotNode (i32.wrap_i64 (local.get $parent))) (i32.wrap_i64 (local.get $parent))
+      (call $slotNode (i32.wrap_i64 (local.get $child))) (i32.wrap_i64 (local.get $child)) (i32.const 0)))
+    (drop (call $nodeReleaseReference (local.get $child))))
+
+  ;; Appends a text node of $text/$length to $parent, when not empty.
+  (func $datalistAppendText (param $documentHandle i64) (param $parent i64) (param $text i32) (param $length i32)
+    (local $node i64)
+    (if (i32.eqz (local.get $length)) (then (return)))
+    (local.set $node (call $createCharacterNode (local.get $documentHandle) (i32.const 3)
+      (i32.const 0x03600510) (i32.const 5) (local.get $text) (local.get $length)))
+    (if (i64.eqz (local.get $node)) (then (return)))
+    (call $datalistAppend (local.get $parent) (local.get $node)))
+
+  (func $datalistSetAttribute (param $element i64) (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32)
+    (drop (call $setAttributeInternal (local.get $element) (call $slotNode (i32.wrap_i64 (local.get $element)))
+      (i32.const 0) (i32.const 0) (local.get $name) (local.get $nameLength) (local.get $value) (local.get $valueLength) (i32.const 0))))
+
+  ;; Queues the clearing of search field $target in batch $batch, as
+  ;; Chrome's cancel button and Escape clear it (SearchInputType): the
+  ;; value becomes empty as the user edits it, and input fires; change
+  ;; fires when the field loses focus. The clear is a step of the undo
+  ;; history, so Undo brings the text back.
+  (func $inputClearValue (param $batch i32) (param $target i64)
+    (call $free (i32.load offset=136 (local.get $batch)))
+    (i32.store offset=136 (local.get $batch) (i32.const 0))
+    (i32.store offset=140 (local.get $batch) (i32.const 0))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_TEXT_EDIT) (i32.const 0) (i32.const 0)
+      (i32.or (i32.const 2048) (global.get $INPUT_AUX_EDIT_RECORDED))
+      (local.get $target) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    (call $inputQueueEvent (local.get $batch) (i32.const 25) (i32.const 5) (i32.const 0) (local.get $target)))
+
+  ;; Whether field $index shows its end button: the clear button of a
+  ;; search field or the reveal button of a password field, with a value,
+  ;; enabled and without readonly ($inputClearHidden's rule); the spin
+  ;; buttons of a number field and the resize handle of a textarea, which
+  ;; the sheet shows while the pointer is on the field or it has focus;
+  ;; the handle only while the resize property lets the user resize.
+  (func $inputClearShown (param $index i32) (result i32)
+    (if (call $inputIsNumber (local.get $index)) (then (return (call $numberSpinShown (local.get $index)))))
+    ;; A range input always shows its slider, a color input its swatch, a
+    ;; date or time input its fields (input-date-fields.watpart), and a
+    ;; checkbox or radio button its ::checkmark, which its display hides
+    ;; without base appearance.
+    (if (i32.or (i32.or (i32.or (call $inputIsRange (local.get $index)) (call $inputIsColor (local.get $index)))
+          (i32.ne (call $inputDateBit (local.get $index)) (i32.const 0))) (call $inputIsCheckable (local.get $index)))
+      (then (return (i32.const 1))))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+      (then (return (i32.ne (call $textareaResizeAxes (local.get $index) (i32.const 0)) (i32.const 0)))))
+    ;; A password field with input-security: none shows its value, and no
+    ;; reveal button.
+    (if (i32.eq (call $inputControlType (local.get $index)) (i32.const 6))
+      (then (if (call $inputSecurityNone (local.get $index)) (then (return (i32.const 0))))))
+    (i32.and
+      (i32.or (i32.eq (call $inputControlType (local.get $index)) (i32.const 2))
+        (i32.eq (call $inputControlType (local.get $index)) (i32.const 6)))
+      (i32.and (i32.eqz (call $selectorControlValueEmpty (local.get $index))) (call $inputEditable (local.get $index)))))
+
+  ;; The end button of field $index: the first child of its user-agent
+  ;; root, or the child after the field when the field leads (a
+  ;; textarea's handle follows its field so that it takes the hits over
+  ;; it); 0 when the root has none (a popup).
+  (func $inputEndButton (param $index i32) (result i32)
+    (local $root i32) (local $first i32)
+    (local.set $root (call $inputUserAgentRoot (local.get $index)))
+    (if (i32.eqz (local.get $root)) (then (return (i32.const 0))))
+    (local.set $first (i32.load offset=20 (call $slotNode (local.get $root))))
+    (if (i32.eqz (local.get $first)) (then (return (i32.const 0))))
+    (if (call $userAgentClassIs (local.get $first) (i32.const 0x036dfed0) (i32.const 5))
+      (then (local.set $first (i32.load offset=32 (call $slotNode (local.get $first))))))
+    (if (i32.eqz (local.get $first)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputIsEndButtonElement (local.get $first))) (then (return (i32.const 0))))
+    (local.get $first))
+  ;; Whether element $index of an input's root is its end button: a div
+  ;; that is neither the field nor a popup (which carries a role).
+  (func $inputIsEndButtonElement (param $index i32) (result i32)
+    (if (call $userAgentClassIs (local.get $index) (i32.const 0x036dfed0) (i32.const 5)) (then (return (i32.const 0))))
+    (local.set $index (call $findAttribute (call $slotNode (local.get $index)) (i32.const 0x036e4200) (i32.const 4)))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 1))))
+    ;; A checkmark carries role presentation.
+    (call $stringsEqual (i32.load offset=36 (local.get $index)) (i32.load offset=40 (local.get $index)) (i32.const 0x036e48f0) (i32.const 12)))
+
+  ;; Gives input or textarea $index its end button when its root has none:
+  ;; a div before the other children, with a glyph span unless $glyph is 0
+  ;; (a checkbox's or radio button's ::checkmark draws no glyph).
+  (func $inputEnsureEndButton (param $index i32) (param $glyph i32)
+    (local $root i32) (local $button i32) (local $span i32) (local $documentIndex i32)
+    (local.set $root (call $inputUserAgentRoot (local.get $index)))
+    (if (i32.eqz (local.get $root)) (then (return)))
+    (local.set $documentIndex (i32.load offset=12 (call $slotNode (local.get $index))))
+    (local.set $button (call $inputEndButton (local.get $index)))
+    (if (i32.eqz (local.get $button))
+      (then
+        (local.set $button (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc00) (i32.const 3)))
+        (if (i32.eqz (local.get $button)) (then (return)))
+        (call $detailsPrepend (local.get $root) (local.get $button))))
+    (if (i32.and (local.get $glyph) (i32.eqz (i32.load offset=20 (call $slotNode (local.get $button)))))
+      (then
+        (local.set $span (call $detailsNewElement (local.get $documentIndex) (i32.const 0x036ffc04) (i32.const 4)))
+        (if (local.get $span) (then (call $detailsAppend (local.get $button) (local.get $span)))))))
+
+  ;; Whether element $index is a checkbox or a radio button input.
+  (func $inputIsCheckable (param $index i32) (result i32)
+    (if (i32.eqz (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))) (then (return (i32.const 0))))
+    (i32.or (i32.eq (call $inputControlType (local.get $index)) (i32.const 7))
+      (i32.eq (call $inputControlType (local.get $index)) (i32.const 8))))
+
+  ;; Whether element $index is the ::checkmark of a checkbox or radio
+  ;; button (CSS Forms 1 §4.3): the end button of its user-agent root.
+  (func $inputIsCheckmark (param $index i32) (result i32)
+    (local $rootIndex i32) (local $host i32)
+    (local.set $rootIndex (call $slotContainingRootIndex (local.get $index)))
+    (if (i32.eqz (local.get $rootIndex)) (then (return (i32.const 0))))
+    (local.set $host (i32.load offset=40 (call $slotNode (local.get $rootIndex))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputIsCheckable (local.get $host))) (then (return (i32.const 0))))
+    (i32.eq (call $inputEndButton (local.get $host)) (local.get $index)))
+
+  ;; Whether password field $index shows its value: its reveal button is
+  ;; pressed (aria-pressed on the button).
+  (func $inputRevealed (param $index i32) (result i32)
+    (local $button i32)
+    (if (i32.ne (call $inputControlType (local.get $index)) (i32.const 6)) (then (return (i32.const 0))))
+    (local.set $button (call $inputEndButton (local.get $index)))
+    (if (i32.eqz (local.get $button)) (then (return (i32.const 0))))
+    (i32.ne (call $findAttribute (call $slotNode (local.get $button)) (i32.const 0x036ffc55) (i32.const 12)) (i32.const 0)))
+
+  ;; Whether the computed input-security of field $index is none (CSS Forms
+  ;; 1 §7.4): the user agent does not obscure its text. The record names the
+  ;; property by its IDL name.
+  (data (i32.const 0x036dfec0) "inputSecurity")
+  (func $inputSecurityNone (param $index i32) (result i32)
+    (local $record i32) (local $entry i32)
+    (local.set $record (i32.load offset=184 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x036dfec0) (i32.const 13)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $propertyTrim (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))
+    (call $htmlEqualInsensitive (global.get $propertyStart) (i32.sub (global.get $propertyEnd) (global.get $propertyStart))
+      (i32.const 0x03602920) (i32.const 4)))
+
+  ;; Whether element $index edits text in a field: a textarea, or an input
+  ;; that shows a text field (text, search, email, url, tel, password and
+  ;; number; $inputControlType 1 to 6).
+  (func $inputIsTextField (param $index i32) (result i32)
+    (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+      (i32.and (i32.ge_u (call $inputControlType (local.get $index)) (i32.const 1))
+        (i32.le_u (call $inputControlType (local.get $index)) (i32.const 6)))))
+
+  ;; The field of text field $index: the child of its user-agent root with
+  ;; the class field, its ::field-content (CSS Forms 1 §4.5, §4.6), which
+  ;; holds the value text, the placeholder or the empty line
+  ;; (scene-build.watpart $sceneTextFieldContent); or 0.
+  (data (i32.const 0x036dfed0) "field")
+  (func $inputFieldContent (param $index i32) (result i32)
+    (local $root i32) (local $child i32)
+    (local.set $root (i32.load offset=36 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $root)) (then (return (i32.const 0))))
+    (local.set $child (i32.load offset=20 (call $slotNode (local.get $root))))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (i32.eq (i32.load (call $slotNode (local.get $child))) (i32.const 1))
+        (then (if (call $userAgentClassIs (local.get $child) (i32.const 0x036dfed0) (i32.const 5))
+          (then (return (local.get $child))))))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $children)))
+    (i32.const 0))
+
+  ;; Gives text field $index its field, and takes it from another control.
+  ;; The field is a div with the class field, role presentation (the end
+  ;; button's rules, div:not([role]), stay off it) and aria-hidden: the
+  ;; input is the accessibility node.
+  (func $inputFieldSync (param $index i32)
+    (local $field i32) (local $root i32)
+    (local.set $field (call $inputFieldContent (local.get $index)))
+    (if (i32.eqz (call $inputIsTextField (local.get $index)))
+      (then
+        (if (local.get $field)
+          (then (drop (call $removeChildNode (call $handleForIndex (i32.load offset=16 (call $slotNode (local.get $field))))
+            (call $handleForIndex (local.get $field))))))
+        (return)))
+    (if (local.get $field) (then (return)))
+    (local.set $root (i32.load offset=36 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $root)) (then (return)))
+    (local.set $field (call $detailsNewElement (i32.load offset=12 (call $slotNode (local.get $index))) (i32.const 0x036ffc00) (i32.const 3)))
+    (if (i32.eqz (local.get $field)) (then (return)))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $field)) (i32.const 0x036ffc62) (i32.const 5) (i32.const 0x036dfed0) (i32.const 5))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $field)) (i32.const 0x036e4200) (i32.const 4) (i32.const 0x036e48f0) (i32.const 12))
+    (call $datalistSetAttribute (call $handleForIndex (local.get $field)) (i32.const 0x036e4220) (i32.const 11) (i32.const 0x036e4240) (i32.const 4))
+    ;; First in the root: a textarea's resize handle follows and takes
+    ;; the hits over it.
+    (call $detailsPrepend (local.get $root) (local.get $field)))
+
+  ;; Returns password field $index to bullets: its reveal button is no
+  ;; longer pressed. A type change and a form reset hide the value.
+  (func $inputConceal (param $index i32)
+    (local $button i32)
+    (local.set $button (call $inputEndButton (local.get $index)))
+    (if (i32.eqz (local.get $button)) (then (return)))
+    (if (i32.eqz (call $findAttribute (call $slotNode (local.get $button)) (i32.const 0x036ffc55) (i32.const 12))) (then (return)))
+    (drop (call $removeElementAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036ffc55) (i32.const 12)))
+    (drop (call $elementStateInvalidate (call $handleForIndex (local.get $index)) (i32.const 0))))
+
+  ;; The default action of a press on $target in batch $batch: a press on
+  ;; the shown end button of a field focuses the field; the clear button
+  ;; of a search field clears it, and the reveal button of a password
+  ;; field switches it between bullets and its value, as Edge's reveal
+  ;; button does. Returns 1 when it did.
+  (func $inputClearPress (param $batch i32) (param $target i64) (result i32)
+    (local $index i32) (local $parent i32) (local $host i32)
+    (if (i32.eqz (call $datalistLive (local.get $target))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $target)))
+    (local.set $parent (i32.load offset=16 (call $slotNode (local.get $index))))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (call $slotNode (local.get $parent))) (i32.const 11)) (then (return (i32.const 0))))
+    (local.set $host (i32.load offset=40 (call $slotNode (local.get $parent))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.ne (call $inputUserAgentRoot (local.get $host)) (local.get $parent)) (then (return (i32.const 0))))
+    (if (i32.ne (call $inputEndButton (local.get $host)) (local.get $index)) (then (return (i32.const 0))))
+    ;; The spin buttons of a number field and the resize handle of a
+    ;; textarea, and the slider of a range input take their own press
+    ;; (input-number.watpart, textarea-resize.watpart).
+    (if (i32.or (i32.eqz (call $inputClearShown (local.get $host)))
+          (i32.or (i32.or (i32.or (call $inputIsNumeric (local.get $host)) (call $inputIsColor (local.get $host)))
+              (i32.ne (call $inputDateBit (local.get $host)) (i32.const 0)))
+            (call $inputControlTag (local.get $host) (i32.const 0x036e5814) (i32.const 8))))
+      (then (return (i32.const 0))))
+    (call $inputQueueAppend (local.get $batch) (global.get $INPUT_ACTION_FOCUS) (i32.const 0) (i32.const 0) (i32.const 0)
+      (call $handleForIndex (local.get $host)) (i64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))
+    ;; The reveal changes the field's drawn text, which the next frame
+    ;; draws as it draws a change of the popup ($datalistNotify).
+    (if (i32.eq (call $inputControlType (local.get $host)) (i32.const 6))
+      (then
+        (if (call $inputRevealed (local.get $host))
+          (then (call $inputConceal (local.get $host)))
+          (else (call $datalistSetAttribute (local.get $target) (i32.const 0x036ffc55) (i32.const 12) (i32.const 0x036ffc2d) (i32.const 4))))
+        (call $datalistNotify (local.get $batch) (call $handleForIndex (local.get $host)))
+        (return (i32.const 1))))
+    (call $inputClearValue (local.get $batch) (call $handleForIndex (local.get $host)))
+    (i32.const 1))
+
+  ;; The default action of Escape (key 14) without ctrl, alt or meta on
+  ;; search field $index ($target) whose clear button shows: it clears the
+  ;; field. Returns 1 when it did.
+  (func $inputClearKey (param $batch i32) (param $index i32) (param $target i64) (param $key i32) (param $flags i32) (result i32)
+    (if (i32.ne (local.get $key) (i32.const 14)) (then (return (i32.const 0))))
+    (if (i32.and (local.get $flags) (i32.const 28)) (then (return (i32.const 0))))
+    (if (i32.ne (call $inputControlType (local.get $index)) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputClearShown (local.get $index))) (then (return (i32.const 0))))
+    (call $inputClearValue (local.get $batch) (local.get $target))
+    (i32.const 1))
+
+  ;; Gives HTML input element $hostIndex its closed user-agent shadow root,
+  ;; which holds its end button ($inputEnsureEndButton), the field of a
+  ;; text field ($inputFieldSync) and, once a list opens, the suggestion
+  ;; popup. Each root is a style scope with its own sheet, so an input holds
+  ;; only the parts its type draws ($inputUserAgentRootFor). Built from
+  ;; records directly, as the details root is (details.watpart): it runs
+  ;; inside the operation that creates the element, sets the type, clones
+  ;; it or opens the popup. A host that has a root keeps it.
+  (func $inputAttachUserAgentRoot (param $hostIndex i32)
+    (local $host i32) (local $documentIndex i32) (local $rootIndex i32) (local $root i32)
+    (local $record i32) (local $sheets i32)
+    (local.set $host (call $slotNode (local.get $hostIndex)))
+    (if (i32.load offset=36 (local.get $host)) (then (return)))
+    (local.set $documentIndex (i32.load offset=12 (local.get $host)))
+    (local.set $rootIndex (call $allocateNode (i32.const 11) (i32.const 0x03600540) (i32.const 18)
+      (local.get $documentIndex) (i32.const 0)))
+    (if (i32.eqz (local.get $rootIndex)) (then (return)))
+    (local.set $root (call $slotNode (local.get $rootIndex)))
+    ;; Closed (1) and a shadow root (0x100).
+    (i32.store offset=4 (local.get $root) (i32.const 0x101))
+    (i32.store offset=40 (local.get $root) (local.get $hostIndex))
+    (i32.store offset=36 (local.get $host) (local.get $rootIndex))
+    (call $nodeStampTouch (local.get $hostIndex))
+    (call $geometryTreeChanged)
+    (if (i32.eqz (global.get $inputUserAgentSheet))
+      (then
+        (global.set $inputUserAgentSheet (call $stylesheetCreate))
+        (drop (call $stylesheetReplace (global.get $inputUserAgentSheet) (i32.const 0x03698000) (global.get $INPUT_SHEET_LENGTH) (i32.const 0)))))
+    (local.set $record (call $scopeRootRecord (local.get $rootIndex)))
+    (local.set $sheets (call $allocate (i32.const 4)))
+    (i32.store (local.get $sheets) (global.get $inputUserAgentSheet))
+    (i32.store offset=16 (local.get $record) (local.get $sheets))
+    (i32.store offset=20 (local.get $record) (i32.const 1)))
+
+  ;; Gives input $index its user-agent root when its type is search,
+  ;; password, number or range, whose end button the root holds, and marks
+  ;; the button: a password field's is its reveal button (class reveal),
+  ;; which the sheet draws as an eye; a number field's is its spin buttons
+  ;; (class spin), with an up and a down span; a range input's is its
+  ;; slider (class range), with a track span and a thumb span. A
+  ;; textarea's root holds its resize handle (class grip,
+  ;; textarea-resize.watpart).
+  (func $inputUserAgentRootFor (param $index i32)
+    (local $button i32) (local $class i32) (local $classLength i32) (local $attribute i32) (local $last i32) (local $track i32)
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+      (then
+        (call $inputAttachUserAgentRoot (local.get $index))
+        (call $inputEnsureEndButton (local.get $index) (i32.const 1))
+        (local.set $button (call $inputEndButton (local.get $index)))
+        (if (i32.and (i32.ne (local.get $button) (i32.const 0))
+              (i32.eqz (call $findAttribute (call $slotNode (local.get $button)) (i32.const 0x036ffc62) (i32.const 5))))
+          (then (call $datalistSetAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036ffc62) (i32.const 5)
+            (i32.const 0x036f9600) (i32.const 4))))
+        (call $inputFieldSync (local.get $index))
+        (return)))
+    ;; A date or time input's root holds its fields (input-date-fields.watpart);
+    ;; another type's end button drops them.
+    (if (call $inputDateBit (local.get $index))
+      (then (call $dateFieldsSync (local.get $index)) (call $inputFieldSync (local.get $index)) (return)))
+    (call $dateFieldsDrop (local.get $index))
+    (local.set $class (i32.const 0x036ffc68))
+    (local.set $classLength (i32.const 6))
+    (if (call $inputIsNumber (local.get $index))
+      (then (local.set $class (i32.const 0x036f9530)) (local.set $classLength (i32.const 4)))
+      (else
+        (if (call $inputIsRange (local.get $index))
+          (then (local.set $class (i32.const 0x036e58c9)) (local.set $classLength (i32.const 5)))
+          (else
+            (if (call $inputIsColor (local.get $index))
+              (then (local.set $class (i32.const 0x036e5890)) (local.set $classLength (i32.const 5)))
+              (else
+                ;; A checkbox's or radio button's end button is its
+                ;; ::checkmark (CSS Forms 1 §4.3), with base appearance.
+                (if (call $inputIsCheckable (local.get $index))
+                  (then (local.set $class (i32.const 0x036de262)) (local.set $classLength (i32.const 9)))
+                  (else
+                    (if (i32.ne (call $inputControlType (local.get $index)) (i32.const 6))
+                      (then (local.set $classLength (i32.const 0))))))))))))
+    (if (i32.or (i32.or (call $inputIsTextField (local.get $index))
+          (call $inputIsNumeric (local.get $index))) (i32.or (call $inputIsColor (local.get $index)) (call $inputIsCheckable (local.get $index))))
+      (then (call $inputAttachUserAgentRoot (local.get $index))))
+    (call $inputFieldSync (local.get $index))
+    ;; A search field's clear button, a password field's reveal button, a
+    ;; number field's spin buttons, a slider, a swatch and a checkmark are
+    ;; end buttons; a checkmark draws no glyph.
+    (if (i32.or (i32.or (i32.eq (call $inputControlType (local.get $index)) (i32.const 2))
+          (i32.eq (call $inputControlType (local.get $index)) (i32.const 6)))
+          (i32.or (i32.or (call $inputIsNumeric (local.get $index)) (call $inputIsColor (local.get $index)))
+            (call $inputIsCheckable (local.get $index))))
+      (then (call $inputEnsureEndButton (local.get $index) (i32.eqz (call $inputIsCheckable (local.get $index))))))
+    (local.set $button (call $inputEndButton (local.get $index)))
+    (if (i32.eqz (local.get $button)) (then (return)))
+    ;; The spin buttons have a second span, the down half, and the slider
+    ;; a second span, its thumb, and the b element of its ticks
+    ;; (input-number.watpart $rangeTicksSync), which another type drops;
+    ;; another button has one span, its glyph.
+    (local.set $last (i32.load offset=24 (call $slotNode (local.get $button))))
+    (if (i32.and (i32.eqz (call $inputIsRange (local.get $index)))
+          (i32.and (i32.ne (local.get $last) (i32.const 0)) (call $formHtmlTag (local.get $last) (i32.const 0x036ffc09) (i32.const 1))))
+      (then
+        (drop (call $removeChildNode (call $handleForIndex (local.get $button)) (call $handleForIndex (local.get $last))))
+        (local.set $last (i32.load offset=24 (call $slotNode (local.get $button))))))
+    (if (call $inputIsNumeric (local.get $index))
+      (then
+        (if (i32.eq (local.get $last) (i32.load offset=20 (call $slotNode (local.get $button))))
+          (then
+            (local.set $last (call $detailsNewElement (i32.load offset=12 (call $slotNode (local.get $index))) (i32.const 0x036ffc04) (i32.const 4)))
+            (if (local.get $last) (then (call $detailsAppend (local.get $button) (local.get $last)))))))
+      (else
+        (if (i32.ne (local.get $last) (i32.load offset=20 (call $slotNode (local.get $button))))
+          (then (drop (call $removeChildNode (call $handleForIndex (local.get $button)) (call $handleForIndex (local.get $last))))))))
+    ;; The slider's track span holds its fill span (::slider-fill); another
+    ;; button's glyph span holds nothing.
+    (local.set $track (i32.load offset=20 (call $slotNode (local.get $button))))
+    (if (local.get $track)
+      (then
+        (if (call $inputIsRange (local.get $index))
+          (then (if (i32.eqz (i32.load offset=20 (call $slotNode (local.get $track))))
+            (then
+              (local.set $last (call $detailsNewElement (i32.load offset=12 (call $slotNode (local.get $index))) (i32.const 0x036ffc04) (i32.const 4)))
+              (if (local.get $last) (then (call $detailsAppend (local.get $track) (local.get $last)))))))
+          (else (if (i32.load offset=20 (call $slotNode (local.get $track)))
+            (then (drop (call $removeChildNode (call $handleForIndex (local.get $track))
+              (call $handleForIndex (i32.load offset=20 (call $slotNode (local.get $track))))))))))))
+    (local.set $attribute (call $findAttribute (call $slotNode (local.get $button)) (i32.const 0x036ffc62) (i32.const 5)))
+    (if (local.get $classLength)
+      (then
+        (if (i32.eqz (i32.and (i32.ne (local.get $attribute) (i32.const 0))
+              (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+                (local.get $class) (local.get $classLength))))
+          (then (call $datalistSetAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036ffc62) (i32.const 5)
+            (local.get $class) (local.get $classLength)))))
+      (else
+        (if (local.get $attribute)
+          (then (drop (call $removeElementAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036ffc62) (i32.const 5)))))))
+    ;; The slider's, the colour well's and the checkmark's parts are drawing
+    ;; only: the input is the node (aria-hidden on the part element;
+    ;; geometry-accessibility.watpart).
+    (local.set $attribute (call $findAttribute (call $slotNode (local.get $button)) (i32.const 0x036e4220) (i32.const 11)))
+    (if (i32.or (i32.or (call $inputIsRange (local.get $index)) (call $inputIsColor (local.get $index))) (call $inputIsCheckable (local.get $index)))
+      (then (if (i32.eqz (local.get $attribute))
+        (then (call $datalistSetAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036e4220) (i32.const 11)
+          (i32.const 0x036e4240) (i32.const 4)))))
+      (else (if (local.get $attribute)
+        (then (drop (call $removeElementAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036e4220) (i32.const 11)))))))
+    ;; The checkmark takes role presentation, which keeps the end button's
+    ;; rules (div:not([role])) off it: its look is user-agent.css's
+    ;; ::checkmark.
+    (local.set $attribute (call $findAttribute (call $slotNode (local.get $button)) (i32.const 0x036e4200) (i32.const 4)))
+    (if (call $inputIsCheckable (local.get $index))
+      (then (if (i32.eqz (local.get $attribute))
+        (then (call $datalistSetAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036e4200) (i32.const 4)
+          (i32.const 0x036e48f0) (i32.const 12)))))
+      (else (if (local.get $attribute)
+        (then (drop (call $removeElementAttribute (call $handleForIndex (local.get $button)) (i32.const 0x036e4200) (i32.const 4)))))))
+    (call $numberSpinSync (local.get $index)))
+
+  ;; The user-agent root of input or textarea $index, or 0. A textarea gets
+  ;; one only for its context menu (field-menu.watpart).
+  (func $inputUserAgentRoot (param $index i32) (result i32)
+    (if (i32.eqz (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5800) (i32.const 5))
+          (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))))
+      (then (return (i32.const 0))))
+    (i32.load offset=36 (call $slotNode (local.get $index))))
+
+  ;; Whether element $node is the end button of a field that shows none:
+  ;; its host is not a search or password field, has an empty value, or
+  ;; is disabled or read-only, as Chrome's
+  ;; SearchInputType::UpdateCancelButtonVisibility hides the clear
+  ;; button. The scene gives such a button no box (scene.watpart
+  ;; $sceneDisplay).
+  (func $inputClearHidden (param $node i32) (result i32)
+    (local $parent i32) (local $host i32)
+    (local.set $parent (i32.load offset=16 (local.get $node)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (call $slotNode (local.get $parent))) (i32.const 11)) (then (return (i32.const 0))))
+    (local.set $host (i32.load offset=40 (call $slotNode (local.get $parent))))
+    (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+    (if (i32.ne (call $inputUserAgentRoot (local.get $host)) (local.get $parent)) (then (return (i32.const 0))))
+    (if (i32.ne (call $inputEndButton (local.get $host)) (call $nodeIndexFromPointer (local.get $node)))
+      (then (return (i32.const 0))))
+    (i32.eqz (call $inputClearShown (local.get $host))))
+
+  ;; The popup element of field $index: the child of its user-agent root
+  ;; with role listbox, which this creates on first use, with the root
+  ;; when the field has none. 0 with the error.
+  (func $datalistPopupOf (param $index i32) (result i64)
+    (local $rootIndex i32) (local $popup i64) (local $child i32)
+    (call $inputAttachUserAgentRoot (local.get $index))
+    (local.set $rootIndex (call $inputUserAgentRoot (local.get $index)))
+    (if (i32.eqz (local.get $rootIndex)) (then (return (i64.const 0))))
+    (local.set $child (call $userAgentRootChildWithRole (local.get $rootIndex) (i32.const 0x036ffc10) (i32.const 7)))
+    (if (local.get $child) (then (return (call $handleForIndex (local.get $child)))))
+    (local.set $popup (call $datalistAppendElement (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $index))))
+      (call $handleForIndex (local.get $rootIndex)) (i32.const 0x036ffc00) (i32.const 3)))
+    (if (i64.eqz (local.get $popup)) (then (return (i64.const 0))))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036ffc10) (i32.const 7))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc38) (i32.const 6) (i32.const 0) (i32.const 0))
+    (local.get $popup))
+
+  ;; Removes every child of $parent.
+  (func $datalistClear (param $parent i64)
+    (local $child i32)
+    (block $done (loop $children
+      (local.set $child (i32.load offset=20 (call $slotNode (i32.wrap_i64 (local.get $parent)))))
+      (br_if $done (i32.eqz (local.get $child)))
+      (drop (call $removeChildNode (local.get $parent) (call $handleForIndex (local.get $child))))
+      (br_if $done (global.get $errorKind))
+      (br $children))))
+
+  ;; FNV-1a over $length bytes at $pointer, from $hash.
+  (func $datalistHash (param $hash i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $offset i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $offset) (local.get $length)))
+      (local.set $hash (i32.mul (i32.xor (local.get $hash) (i32.load8_u (i32.add (local.get $pointer) (local.get $offset))))
+        (i32.const 16777619)))
+      (local.set $offset (i32.add (local.get $offset) (i32.const 1)))
+      (br $bytes)))
+    (local.get $hash))
+
+  ;; Rebuilds the rows of $popup for field value $value/$valueLength from
+  ;; the $count matching suggestions in $datalistRows.
+  (func $datalistBuildRows (param $popup i64) (param $value i32) (param $valueLength i32) (param $count i32)
+    (local $documentHandle i64) (local $row i64) (local $span i64) (local $bold i64) (local $i i32) (local $option i32)
+    (local $text i32) (local $textLength i32) (local $match i32) (local $label i32) (local $labelLength i32)
+    (local.set $documentHandle (call $handleForIndex (i32.load offset=12 (call $slotNode (i32.wrap_i64 (local.get $popup))))))
+    (call $datalistClear (local.get $popup))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $option (i32.load (i32.add (global.get $datalistRows) (i32.shl (local.get $i) (i32.const 2)))))
+      (local.set $row (call $datalistAppendElement (local.get $documentHandle) (local.get $popup) (i32.const 0x036ffc00) (i32.const 3)))
+      (if (i64.eqz (local.get $row)) (then (return)))
+      (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc0b) (i32.const 4) (i32.const 0x036ffc18) (i32.const 6))
+      (if (i32.eq (local.get $i) (global.get $datalistActive))
+        (then (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc1f) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4))))
+      ;; The value, its first occurrence of the typed text bold.
+      (local.set $span (call $datalistAppendElement (local.get $documentHandle) (local.get $row) (i32.const 0x036ffc04) (i32.const 4)))
+      (local.set $text (call $datalistValue (local.get $option)))
+      (local.set $textLength (global.get $datalistCopyLength))
+      ;; The option's accessible name is its value; the label is shown text.
+      (call $datalistSetAttribute (local.get $row) (i32.const 0x036ffc45) (i32.const 10) (local.get $text) (local.get $textLength))
+      (local.set $match (call $datalistFind (local.get $text) (local.get $textLength) (local.get $value) (local.get $valueLength)))
+      (if (i32.or (i32.lt_s (local.get $match) (i32.const 0)) (i32.eqz (local.get $valueLength)))
+        (then (call $datalistAppendText (local.get $documentHandle) (local.get $span) (local.get $text) (local.get $textLength)))
+        (else
+          (call $datalistAppendText (local.get $documentHandle) (local.get $span) (local.get $text) (local.get $match))
+          (local.set $bold (call $datalistAppendElement (local.get $documentHandle) (local.get $span) (i32.const 0x036ffc09) (i32.const 1)))
+          (call $datalistAppendText (local.get $documentHandle) (local.get $bold)
+            (i32.add (local.get $text) (local.get $match)) (local.get $valueLength))
+          (call $datalistAppendText (local.get $documentHandle) (local.get $span)
+            (i32.add (local.get $text) (i32.add (local.get $match) (local.get $valueLength)))
+            (i32.sub (local.get $textLength) (i32.add (local.get $match) (local.get $valueLength))))))
+      ;; The label, when it is not the value.
+      (local.set $label (call $datalistLabel (local.get $option)))
+      (local.set $labelLength (global.get $datalistCopyLength))
+      (if (i32.and (i32.ne (local.get $labelLength) (i32.const 0))
+            (i32.eqz (call $stringsEqual (local.get $label) (local.get $labelLength) (local.get $text) (local.get $textLength))))
+        (then
+          (local.set $span (call $datalistAppendElement (local.get $documentHandle) (local.get $row) (i32.const 0x036ffc50) (i32.const 4)))
+          (call $datalistAppendText (local.get $documentHandle) (local.get $span) (local.get $label) (local.get $labelLength))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $rows))))
+
+  ;; The signature of the rows field $index shows: its value, the active
+  ;; row and each matching suggestion's value and label.
+  (func $datalistRowsSignature (param $value i32) (param $valueLength i32) (param $count i32) (result i32)
+    (local $hash i32) (local $i i32) (local $option i32) (local $text i32)
+    (local.set $hash (call $datalistHash (i32.const -2128831035)
+      (local.get $value) (local.get $valueLength)))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $option (i32.load (i32.add (global.get $datalistRows) (i32.shl (local.get $i) (i32.const 2)))))
+      (local.set $text (call $datalistValue (local.get $option)))
+      (local.set $hash (call $datalistHash (i32.mul (local.get $hash) (i32.const 31)) (local.get $text) (global.get $datalistCopyLength)))
+      (local.set $text (call $datalistLabel (local.get $option)))
+      (local.set $hash (call $datalistHash (i32.mul (local.get $hash) (i32.const 31)) (local.get $text) (global.get $datalistCopyLength)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $rows)))
+    (local.get $hash))
+
+  ;; The popup's inline style: its placement, and visibility: hidden while
+  ;; it is measured. The style that the popup holds is not set again, so
+  ;; an unchanged frame records no mutation.
+  (global $datalistStyleSignature (mut i32) (i32.const 0))
+  (func $datalistPlacementStyle (param $popup i64)
+    (local $signature i32)
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036fff00))
+    (call $textAppendNumber (global.get $datalistLeft))
+    (call $textAppendPiece (i32.const 0x036fff07))
+    (call $textAppendNumber (global.get $datalistTop))
+    (call $textAppendPiece (i32.const 0x036fff11))
+    (call $textAppendNumber (global.get $datalistWidth))
+    (call $textAppendPiece (i32.const 0x036fff21))
+    (call $textAppendNumber (global.get $datalistRoom))
+    (call $textAppendPiece (i32.const 0x036fff48))
+    (if (i32.eq (global.get $datalistPhase) (global.get $DATALIST_PHASE_MEASURING))
+      (then (call $textAppendPiece (i32.const 0x036fff4c))))
+    (local.set $signature (call $datalistHash (i32.const -2128831035) (global.get $textBuffer) (global.get $textLength)))
+    (if (i32.eq (local.get $signature) (global.get $datalistStyleSignature)) (then (return)))
+    (global.set $datalistStyleSignature (local.get $signature))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc32) (i32.const 5)
+      (global.get $textBuffer) (global.get $textLength)))
+
+  ;; Takes popup $popup out of the top layer and hides it.
+  (func $datalistHide (param $popup i64)
+    (local $record i32)
+    (if (i32.eqz (call $datalistLive (local.get $popup))) (then (return)))
+    (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (i32.wrap_i64 (local.get $popup))) (i32.const 0)))
+    (if (local.get $record) (then (call $topLayerRemoveNow (local.get $record) (local.get $popup))))
+    (call $datalistSetAttribute (local.get $popup) (i32.const 0x036ffc38) (i32.const 6) (i32.const 0) (i32.const 0))
+    (call $datalistClear (local.get $popup))
+    (global.set $datalistStyleSignature (i32.const 0)))
+
+  ;; Applies the popup state and the context menu state
+  ;; (field-menu.watpart) to the document of $root at the start of a
+  ;; frame. Returns 1 when the tree changed. The popups' nodes live in
+  ;; user-agent roots, which the engine builds: their changes are no
+  ;; document session's mutation, and the document log neither records
+  ;; nor refuses them.
+  (func (export "datalist_popup_prepare") (param $root i64) (result i32)
+    (local $changed i32)
+    (call $beginOperation)
+    (call $startRecords)
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (call $logSuppressEnter)
+    (local.set $changed (call $popupsPrepare (local.get $root)))
+    (call $logSuppressLeave)
+    (local.get $changed))
+  (func $popupsPrepare (param $root i64) (result i32)
+    (local $changed i32)
+    (local.set $changed (call $datalistPrepare (local.get $root)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $changed (i32.or (local.get $changed) (call $colorPickerPrepare (local.get $root))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $changed (i32.or (local.get $changed) (call $datePickerPrepare (local.get $root))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $changed (i32.or (local.get $changed) (call $fieldMenuPrepare (local.get $root))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    ;; A select's drop-down list (select-drop-down.watpart).
+    (i32.or (local.get $changed) (call $selectListPrepare (local.get $root))))
+
+  ;; The popup state of document $document ends: its last render surface,
+  ;; which presented its popups, shut down. The process holds one popup
+  ;; state of each kind, and a later frame or input of another document
+  ;; would hide a popup of this one; after a host drops the document, its
+  ;; nodes then change while no wrapper of them can exist. The open popups
+  ;; of the document close and its shown popups leave its top layer now.
+  ;; Returns 1, or 0 with an error for a handle that is not a document.
+  (func (export "popups_release_document") (param $document i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (call $startRecords)
+    (local.set $node (call $requireNode (local.get $document)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 9))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600180) (i32.const 28) (i32.load (local.get $node)) (i32.const 9))
+        (return (i32.const 0))))
+    (call $logSuppressEnter)
+    (call $popupsReleaseDocument (i32.wrap_i64 (local.get $document)) (i32.const 1))
+    (call $logSuppressLeave)
+    (i32.const 1))
+  ;; Ends the popup state of every kind of document index $documentIndex;
+  ;; $hide 1 takes its shown popups out of its top layer.
+  (func $popupsReleaseDocument (param $documentIndex i32) (param $hide i32)
+    (call $selectListReleaseDocument (local.get $documentIndex) (local.get $hide))
+    (call $datalistReleaseDocument (local.get $documentIndex) (local.get $hide))
+    (call $colorPickerReleaseDocument (local.get $documentIndex) (local.get $hide))
+    (call $datePickerReleaseDocument (local.get $documentIndex) (local.get $hide))
+    (call $fieldMenuReleaseDocument (local.get $documentIndex) (local.get $hide)))
+
+  ;; Applies the popup state to the document of $root: an open popup holds
+  ;; its rows, carries its placement and is in the top layer; a closed one
+  ;; is hidden. Returns 1 when the tree changed.
+  (func $datalistPrepare (param $root i64) (result i32)
+    (local $field i64) (local $index i32) (local $popup i64) (local $value i32) (local $valueLength i32)
+    (local $count i32) (local $signature i32) (local $changed i32) (local $record i32)
+    (local.set $field (global.get $datalistField))
+    ;; A field that left its document, or its list, closes.
+    (if (i64.ne (local.get $field) (i64.const 0))
+      (then
+        ;; Only a live field's node is read (i32.or would evaluate both).
+        (if (if (result i32) (call $datalistLive (local.get $field))
+              (then (i32.eqz (call $datalistFieldIs (i32.wrap_i64 (local.get $field)))))
+              (else (i32.const 1)))
+          (then (call $datalistClose (local.get $field)) (local.set $field (i64.const 0))))))
+    (if (i64.ne (local.get $field) (i64.const 0))
+      (then
+        (if (i64.ne (call $inputActivationDocument (i32.wrap_i64 (local.get $field)))
+              (call $inputActivationDocument (i32.wrap_i64 (local.get $root))))
+          (then (return (i32.const 0))))))
+    ;; A popup in the top layer that does not belong to the open field
+    ;; leaves it.
+    (if (i64.ne (global.get $datalistShown) (i64.const 0))
+      (then
+        (local.set $popup (i64.const 0))
+        (if (i64.ne (local.get $field) (i64.const 0))
+          (then (local.set $popup (call $datalistPopupOf (i32.wrap_i64 (local.get $field))))))
+        (if (i64.ne (global.get $datalistShown) (local.get $popup))
+          (then
+            (call $datalistHide (global.get $datalistShown))
+            (global.set $datalistShown (i64.const 0))
+            (global.set $datalistSignature (i32.const 0))
+            (local.set $changed (i32.const 1))))))
+    (if (i64.eqz (local.get $field)) (then (return (local.get $changed))))
+    (local.set $index (i32.wrap_i64 (local.get $field)))
+    (local.set $popup (call $datalistPopupOf (local.get $index)))
+    (if (i64.eqz (local.get $popup)) (then (return (i32.const 0))))
+    (local.set $count (call $datalistRowsOf (local.get $index)))
+    (local.set $value (global.get $datalistNeedle))
+    (local.set $valueLength (global.get $datalistNeedleLength))
+    (if (i32.eqz (local.get $count))
+      (then
+        (call $datalistClose (local.get $field))
+        (call $datalistHide (local.get $popup))
+        (global.set $datalistShown (i64.const 0))
+        (global.set $datalistSignature (i32.const 0))
+        (return (i32.const 1))))
+    (if (i32.ge_s (global.get $datalistActive) (local.get $count)) (then (global.set $datalistActive (i32.const -1))))
+    (local.set $signature (call $datalistRowsSignature (local.get $value) (local.get $valueLength) (local.get $count)))
+    (if (i32.or (i32.ne (local.get $signature) (global.get $datalistSignature)) (i64.eqz (global.get $datalistShown)))
+      (then
+        ;; New rows start scrolled to the top.
+        (call $datalistBuildRows (local.get $popup) (local.get $value) (local.get $valueLength) (local.get $count))
+        (global.set $datalistSignature (local.get $signature))
+        (global.set $datalistBuiltActive (global.get $datalistActive))
+        (global.set $datalistScrollReset (i32.const 1))
+        (local.set $changed (i32.const 1)))
+      (else
+        ;; A move of the active row changes the selected state of two
+        ;; rows only.
+        (if (i32.ne (global.get $datalistActive) (global.get $datalistBuiltActive))
+          (then
+            (call $datalistMarkRow (local.get $popup) (global.get $datalistBuiltActive) (i32.const 0))
+            (call $datalistMarkRow (local.get $popup) (global.get $datalistActive) (i32.const 1))
+            (global.set $datalistBuiltActive (global.get $datalistActive))
+            (local.set $changed (i32.const 1))))))
+    (call $datalistPlacementStyle (local.get $popup))
+    (if (i64.eqz (global.get $datalistShown))
+      (then
+        (drop (call $removeElementAttribute (local.get $popup) (i32.const 0x036ffc38) (i32.const 6)))
+        (local.set $record (call $topLayerDocument (call $topLayerNodeDocument (local.get $index)) (i32.const 1)))
+        (call $topLayerAdd (local.get $record) (local.get $popup))
+        (global.set $datalistShown (local.get $popup))
+        (local.set $changed (i32.const 1))))
+    (local.get $changed))
+
+  ;; Places the open popup and the open context menu of the document of
+  ;; $root over presented frame geometry $snapshot. Returns 1 when a
+  ;; placement or a scroll changed; the host renders again. As in
+  ;; datalist_popup_prepare, the document log neither records nor refuses
+  ;; the changes.
+  (func (export "datalist_popup_place") (param $ownerHandle i64) (param $snapshot i64) (param $root i64) (result i32)
+    (local $changed i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $scrollOwnerRequire (local.get $ownerHandle))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (call $logSuppressEnter)
+    (local.set $changed (call $popupsPlace (local.get $ownerHandle) (local.get $snapshot)))
+    (call $logSuppressLeave)
+    (local.get $changed))
+  (func $popupsPlace (param $ownerHandle i64) (param $snapshot i64) (result i32)
+    (local $changed i32)
+    (local.set $changed (call $datalistPlace (local.get $ownerHandle) (local.get $snapshot)))
+    (local.set $changed (i32.or (local.get $changed) (call $colorPickerPlace (local.get $snapshot))))
+    (local.set $changed (i32.or (local.get $changed) (call $datePickerPlace (local.get $snapshot))))
+    (local.set $changed (i32.or (local.get $changed) (call $datePickerScrollColumns (local.get $ownerHandle) (local.get $snapshot))))
+    (local.set $changed (i32.or (local.get $changed) (call $fieldMenuPlace (local.get $snapshot))))
+    (i32.or (local.get $changed) (call $selectListPlace (local.get $ownerHandle) (local.get $snapshot))))
+
+  ;; Places the open popup over $snapshot: under its field, or over it
+  ;; when there is more room there and the popup does not fit under it, at
+  ;; least the field's width, in the coordinates of the initial containing
+  ;; block. A measured popup shows. The popup scrolls its active row into
+  ;; view with the scroll states of render surface scroll owner
+  ;; $ownerHandle. Returns 1 when the placement or the scroll changed.
+  (func $datalistPlace (param $ownerHandle i64) (param $snapshot i64) (result i32)
+    (local $field i64) (local $popup i64) (local $x f64) (local $y f64) (local $width f64) (local $height f64)
+    (local $popupHeight f64) (local $viewportHeight f64) (local $scrollLeft f64) (local $scrollTop f64)
+    (local $left f64) (local $top f64) (local $below f64) (local $above f64) (local $changed i32)
+    (local $owner i32) (local $whole f64) (local $over i32) (local $room f64)
+    (local.set $owner (call $scrollOwnerRequire (local.get $ownerHandle)))
+    (local.set $field (global.get $datalistField))
+    (if (i64.eqz (local.get $field)) (then (return (i32.const 0))))
+    (local.set $popup (global.get $datalistShown))
+    (if (i64.eqz (local.get $popup)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $datalistLive (local.get $field))) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $field)) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.lt_s (call $geometry_index (local.get $snapshot) (local.get $popup)) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $x (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_X)))
+    (local.set $y (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_Y)))
+    (local.set $width (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_WIDTH)))
+    (local.set $height (call $geometry_value (local.get $snapshot) (local.get $field) (global.get $GEOMETRY_BOUNDS_HEIGHT)))
+    ;; A scroll moves the field on screen; a shown popup then closes, as a
+    ;; browser's does.
+    (if (i32.and (i32.eq (global.get $datalistPhase) (global.get $DATALIST_PHASE_SHOWN))
+          (i32.or (f64.ne (local.get $x) (global.get $datalistFieldX)) (f64.ne (local.get $y) (global.get $datalistFieldY))))
+      (then
+        (call $datalistClose (local.get $field))
+        (return (i32.const 1))))
+    (global.set $datalistFieldX (local.get $x))
+    (global.set $datalistFieldY (local.get $y))
+    (local.set $popupHeight (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_OFFSET_HEIGHT)))
+    (local.set $viewportHeight (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_CLIENT_HEIGHT)))
+    (local.set $scrollLeft (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_LEFT)))
+    (local.set $scrollTop (call $geometry_value (local.get $snapshot) (i64.const 0) (global.get $GEOMETRY_SCROLL_TOP)))
+    ;; The room under and over the field, with the 1px gap and 4px from
+    ;; the viewport's edge. The popup goes over the field when its whole
+    ;; height (its rows and its border) does not fit under it and there is
+    ;; more room over it, and takes at most the room of its side.
+    (local.set $below (f64.sub (local.get $viewportHeight) (f64.add (f64.add (local.get $y) (local.get $height)) (f64.const 5))))
+    (local.set $above (f64.sub (local.get $y) (f64.const 5)))
+    (local.set $whole (f64.add (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_SCROLL_HEIGHT))
+      (f64.const 2)))
+    (local.set $over (i32.and (f64.gt (local.get $whole) (local.get $below)) (f64.gt (local.get $above) (local.get $below))))
+    (local.set $room (f64.max (f64.const 0) (select (local.get $above) (local.get $below) (local.get $over))))
+    (local.set $left (f64.add (local.get $x) (local.get $scrollLeft)))
+    (local.set $top
+      (if (result f64) (local.get $over)
+        (then (f64.sub (f64.add (local.get $y) (local.get $scrollTop)) (f64.add (local.get $popupHeight) (f64.const 1))))
+        (else (f64.add (f64.add (f64.add (local.get $y) (local.get $height)) (local.get $scrollTop)) (f64.const 1)))))
+    (local.set $changed (i32.or
+      (i32.or (f64.ne (local.get $left) (global.get $datalistLeft)) (f64.ne (local.get $top) (global.get $datalistTop)))
+      (i32.or (f64.ne (local.get $width) (global.get $datalistWidth)) (f64.ne (local.get $room) (global.get $datalistRoom)))))
+    (global.set $datalistLeft (local.get $left))
+    (global.set $datalistTop (local.get $top))
+    (global.set $datalistWidth (local.get $width))
+    (global.set $datalistRoom (local.get $room))
+    ;; A measuring popup shows once a frame lays it out where it stays.
+    (if (i32.and (i32.eq (global.get $datalistPhase) (global.get $DATALIST_PHASE_MEASURING)) (i32.eqz (local.get $changed)))
+      (then
+        (global.set $datalistPhase (global.get $DATALIST_PHASE_SHOWN))
+        (local.set $changed (i32.const 1))))
+    (local.get $changed)
+    (call $datalistRevealActive (local.get $ownerHandle) (local.get $snapshot) (local.get $popup))
+    (i32.or))
+
+  ;; The active row the popup's rows show, and whether the next placement
+  ;; scrolls new rows to the top.
+  (global $datalistBuiltActive (mut i32) (i32.const -1))
+  (global $datalistScrollReset (mut i32) (i32.const 0))
+
+  ;; Row $position of popup $popup (an index), or 0.
+  (func $datalistRowAt (param $popup i64) (param $position i32) (result i32)
+    (local $row i32) (local $i i32)
+    (if (i32.lt_s (local.get $position) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $row (i32.load offset=20 (call $slotNode (i32.wrap_i64 (local.get $popup)))))
+    (block $found (loop $rows
+      (br_if $found (i32.or (i32.eqz (local.get $row)) (i32.eq (local.get $i) (local.get $position))))
+      (local.set $row (i32.load offset=32 (call $slotNode (local.get $row))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $rows)))
+    (local.get $row))
+
+  ;; Gives row $position of $popup aria-selected="true" ($selected 1), or
+  ;; takes it away.
+  (func $datalistMarkRow (param $popup i64) (param $position i32) (param $selected i32)
+    (local $row i32)
+    (local.set $row (call $datalistRowAt (local.get $popup) (local.get $position)))
+    (if (i32.eqz (local.get $row)) (then (return)))
+    (if (local.get $selected)
+      (then (call $datalistSetAttribute (call $handleForIndex (local.get $row)) (i32.const 0x036ffc1f) (i32.const 13) (i32.const 0x036ffc2d) (i32.const 4)))
+      (else (drop (call $removeElementAttribute (call $handleForIndex (local.get $row)) (i32.const 0x036ffc1f) (i32.const 13))))))
+
+  ;; Scrolls popup $popup over geometry $snapshot: new rows to the top, else
+  ;; so its active row shows whole. Returns 1 when it requested a scroll.
+  (func $datalistRevealActive (param $owner i64) (param $snapshot i64) (param $popup i64) (result i32)
+    (local $row i32) (local $rowHandle i64) (local $rowTop f64) (local $rowBottom f64)
+    (local $visibleTop f64) (local $visibleBottom f64) (local $scroll f64) (local $next f64) (local $state i32)
+    (local.set $scroll (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_SCROLL_TOP)))
+    (local.set $next (local.get $scroll))
+    (if (global.get $datalistScrollReset)
+      (then
+        (global.set $datalistScrollReset (i32.const 0))
+        (local.set $next (f64.const 0))))
+    (local.set $row (call $datalistRowAt (local.get $popup) (global.get $datalistActive)))
+    (if (local.get $row)
+      (then
+        (local.set $rowHandle (call $handleForIndex (local.get $row)))
+        (if (i32.ge_s (call $geometry_index (local.get $snapshot) (local.get $rowHandle)) (i32.const 0))
+          (then
+            ;; The row's place at the scroll $next.
+            (local.set $rowTop (f64.add (call $geometry_value (local.get $snapshot) (local.get $rowHandle) (global.get $GEOMETRY_BOUNDS_Y))
+              (f64.sub (local.get $scroll) (local.get $next))))
+            (local.set $rowBottom (f64.add (local.get $rowTop)
+              (call $geometry_value (local.get $snapshot) (local.get $rowHandle) (global.get $GEOMETRY_BOUNDS_HEIGHT))))
+            (local.set $visibleTop (f64.add (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_BOUNDS_Y))
+              (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_CLIENT_TOP))))
+            (local.set $visibleBottom (f64.add (local.get $visibleTop)
+              (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_CLIENT_HEIGHT))))
+            (if (f64.lt (local.get $rowTop) (local.get $visibleTop))
+              (then (local.set $next (f64.sub (local.get $next) (f64.sub (local.get $visibleTop) (local.get $rowTop))))))
+            (if (f64.gt (local.get $rowBottom) (local.get $visibleBottom))
+              (then (local.set $next (f64.add (local.get $next) (f64.sub (local.get $rowBottom) (local.get $visibleBottom))))))))))
+    (if (f64.eq (local.get $next) (local.get $scroll)) (then (return (i32.const 0))))
+    (local.set $state (call $scrollGeometryState (call $scrollOwnerRequire (local.get $owner)) (local.get $snapshot) (local.get $popup)))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (call $scrollRequest (local.get $state)
+      (call $geometry_value (local.get $snapshot) (local.get $popup) (global.get $GEOMETRY_SCROLL_LEFT))
+      (f64.nearest (local.get $next)) (i32.const 0) (global.get $TEXT_SCROLL_SOURCE)))

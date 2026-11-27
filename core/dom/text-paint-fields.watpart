@@ -1,0 +1,1211 @@
+  ;; The text paint properties of CSS Text Decoration 3 and 4 beside
+  ;; text-decoration-line: their parse into store fields (fields.watpart
+  ;; kinds 90 to 96), their specified text and their computed read-back, in
+  ;; the forms Chrome gives.
+  ;;
+  ;; Field kinds: 90 the text-decoration shorthand, 91
+  ;; text-decoration-thickness, 92 text-underline-offset, 93
+  ;; text-underline-position, 94 text-emphasis-style, 95
+  ;; text-emphasis-position, 96 the text-emphasis shorthand.
+  ;;
+  ;; Store forms: the lines of text-decoration-line in the textDecoration
+  ;; field; a thickness or an offset as pixels (value kind 1), a percentage
+  ;; (2), pixels and a fraction of the font size (3) or from-font (4), and
+  ;; absent for auto; text-underline-position and text-emphasis-position as
+  ;; their computed text, absent for their initial values; text-emphasis-style
+  ;; as its computed text, absent for none.
+
+  ;; The parts of the value being resolved, copied out of the shared split
+  ;; buffer, which a color parse reuses.
+  (global $textPaintParts (mut i32) (i32.const 0))
+  (global $textPaintPartCount (mut i32) (i32.const 0))
+  (func $textPaintSplit (param $start i32) (param $end i32) (result i32)
+    (local $count i32)
+    (call $shorthandRequireBuffers)
+    (local.set $count (call $shorthandSplit (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+    (if (i32.gt_u (local.get $count) (i32.const 16)) (then (local.set $count (i32.const 0))))
+    (global.set $textPaintParts (call $allocateTransient (i32.add (i32.mul (local.get $count) (i32.const 8)) (i32.const 8))))
+    (memory.copy (global.get $textPaintParts) (global.get $shorthandParts) (i32.mul (local.get $count) (i32.const 8)))
+    (global.set $textPaintPartCount (local.get $count))
+    (local.get $count))
+  (func $textPaintPart (param $index i32) (result i32)
+    (call $shorthandPart (global.get $textPaintParts) (local.get $index)))
+  (func $textPaintPartLength (param $index i32) (result i32)
+    (call $shorthandPartLength (global.get $textPaintParts) (local.get $index)))
+
+  ;; The index of a word in a run of length-prefixed words, matched ASCII
+  ;; case-insensitively, or -1.
+  (func $textPaintWord (param $list i32) (param $count i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32)
+    (block $done
+      (loop $words
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (if (call $selectorStringEqual (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))
+              (local.get $pointer) (local.get $length) (i32.const 1))
+          (then (return (local.get $index))))
+        (local.set $list (i32.add (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $words)))
+    (i32.const -1))
+  ;; The length byte of word $index of a run of length-prefixed words.
+  (func $textPaintWordAt (param $list i32) (param $index i32) (result i32)
+    (block $done
+      (loop $words
+        (br_if $done (i32.eqz (local.get $index)))
+        (local.set $list (i32.add (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (br $words)))
+    (local.get $list))
+
+  ;; The inherited text paint fields, length-prefixed (CSS Text Decoration
+  ;; 3 and 4: the underline position and offset, skip-ink, emphasis and
+  ;; text-shadow; SVG 2: paint-order), then the decoration details that
+  ;; text-decoration.watpart propagates.
+  (data (i32.const 0x036c8600)
+    "\13textUnderlineOffset\15textUnderlinePosition\15textDecorationSkipInk"
+    "\11textEmphasisStyle\11textEmphasisColor\14textEmphasisPosition"
+    "\15appliedUnderlineColor\10appliedUnderline\17appliedLineThroughColor\12appliedLineThrough"
+    "\14appliedOverlineColor\0fappliedOverline")
+  (data (i32.const 0x036c8800) "textShadowList")
+  (data (i32.const 0x036c8810) "\0atextShadow\0etextShadowList\0apaintOrder")
+  (func $textPaintInheritedField (param $name i32) (param $length i32) (result i32)
+    (i32.or
+      (i32.ge_s (call $textPaintWord (i32.const 0x036c8600) (i32.const 12) (local.get $name) (local.get $length)) (i32.const 0))
+      (i32.ge_s (call $textPaintWord (i32.const 0x036c8810) (i32.const 3) (local.get $name) (local.get $length)) (i32.const 0))))
+
+  ;; text-shadow (kind 97, CSS Text Decoration 3, 4): none, or shadows of
+  ;; two or three lengths (the blur non-negative: a negative literal is
+  ;; invalid, a math function's negative value clamps to 0, CSS Values 4
+  ;; §5.1, §10.12) and at most one color, in either order; a missing color
+  ;; is currentcolor. The field textShadow keeps the text; the list
+  ;; textShadowList holds one shadow slot per item (value kind 9: a offset
+  ;; x, b offset y, c blur, d 0, the color text), which the engine record
+  ;; writes after the box shadows (engine-paint.watpart $paintWriteShadows).
+  (func $textPaintShadowResolve (param $index i32) (param $start i32) (param $end i32)
+    (local $count i32) (local $item i32) (local $parts i32) (local $part i32) (local $token i32) (local $tokenLength i32)
+    (local $lengths i32) (local $color i32) (local $colorLength i32) (local $x f64) (local $y f64) (local $blur f64)
+    (local $first i32) (local $colorAfter i32)
+    (local.set $first (global.get $fieldSlotCount))
+    (if (call $selectorStringEqual (local.get $start) (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03602920) (i32.const 4) (i32.const 1))
+      (then
+        (call $fieldEmitString (i32.const 2) (i32.const 4) (i32.const 0x036c8811) (i32.const 10) (i32.const 0) (i32.const 0x03602920) (i32.const 4) (local.get $index))
+        (call $fieldEmitString (i32.const 9) (i32.const 0) (i32.const 0x036c8800) (i32.const 14) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $index))
+        (return)))
+    (local.set $count (call $fieldSplitItems (local.get $start) (local.get $end)))
+    (if (i32.le_s (local.get $count) (i32.const 0))
+      (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+    (call $fieldEmitString (i32.const 2) (i32.const 4) (i32.const 0x036c8811) (i32.const 10) (i32.const 0)
+      (local.get $start) (i32.sub (local.get $end) (local.get $start)) (local.get $index))
+    (block $done
+      (loop $items
+        (br_if $done (i32.ge_u (local.get $item) (local.get $count)))
+        (local.set $parts (call $fieldSplitParts (call $fieldItem (local.get $item))
+          (i32.add (call $fieldItem (local.get $item)) (call $fieldItemLength (local.get $item)))))
+        (br_if $done (i32.or (i32.lt_u (local.get $parts) (i32.const 2)) (i32.gt_u (local.get $parts) (i32.const 4))))
+        (local.set $lengths (i32.const 0))
+        (local.set $color (i32.const 0))
+        (local.set $colorAfter (i32.const 0))
+        (local.set $blur (f64.const 0))
+        (local.set $part (i32.const 0))
+        (block $classified
+          (loop $tokens
+            (br_if $classified (i32.ge_u (local.get $part) (local.get $parts)))
+            (local.set $token (call $fieldPart (local.get $part)))
+            (local.set $tokenLength (call $fieldPartLength (local.get $part)))
+            (local.set $part (i32.add (local.get $part) (i32.const 1)))
+            (if (call $fieldShadowLength (local.get $token) (local.get $tokenLength))
+              (then
+                ;; The lengths are one run: a color between them ends it.
+                (br_if $done (i32.or (i32.ge_u (local.get $lengths) (i32.const 3)) (local.get $colorAfter)))
+                (if (i32.eqz (local.get $lengths)) (then (local.set $x (global.get $fieldValueA))))
+                (if (i32.eq (local.get $lengths) (i32.const 1)) (then (local.set $y (global.get $fieldValueA))))
+                (if (i32.eq (local.get $lengths) (i32.const 2))
+                  (then
+                    (br_if $done (i32.and (f64.lt (global.get $fieldValueA) (f64.const 0)) (i32.eqz (global.get $lengthCalculated))))
+                    (local.set $blur (f64.max (global.get $fieldValueA) (f64.const 0)))))
+                (local.set $lengths (i32.add (local.get $lengths) (i32.const 1)))
+                (br $tokens)))
+            (br_if $done (local.get $color))
+            (br_if $done (i32.eqz (call $colorSupportsValue (local.get $token) (local.get $tokenLength))))
+            (local.set $color (local.get $token))
+            (local.set $colorLength (local.get $tokenLength))
+            (local.set $colorAfter (i32.ne (local.get $lengths) (i32.const 0)))
+            (br $tokens)))
+        (br_if $done (i32.lt_u (local.get $lengths) (i32.const 2)))
+        (if (i32.eqz (local.get $color))
+          (then (local.set $color (i32.const 0x036e111a)) (local.set $colorLength (i32.const 12))))
+        (global.set $fieldValueC (local.get $blur))
+        (global.set $fieldValueD (f64.const 0))
+        (call $fieldEmit (i32.const 7) (i32.const 9) (local.get $x) (local.get $y)
+          (i32.const 0x036c8800) (i32.const 14) (local.get $item) (local.get $color) (local.get $colorLength) (local.get $index))
+        (local.set $item (i32.add (local.get $item) (i32.const 1)))
+        (br $items)))
+    (if (i32.lt_u (local.get $item) (local.get $count))
+      (then
+        (global.set $fieldSlotCount (local.get $first))
+        (call $fieldEmitSimple (i32.const 1) (local.get $index)))))
+
+  ;; A growing text in a transient block.
+  (global $textPaintText (mut i32) (i32.const 0))
+  (global $textPaintTextLength (mut i32) (i32.const 0))
+  (func $textPaintTextStart (param $capacity i32)
+    (global.set $textPaintText (call $allocateTransient (i32.add (local.get $capacity) (i32.const 8))))
+    (global.set $textPaintTextLength (i32.const 0)))
+  (func $textPaintTextWord (param $pointer i32) (param $length i32)
+    (if (global.get $textPaintTextLength)
+      (then
+        (i32.store8 (i32.add (global.get $textPaintText) (global.get $textPaintTextLength)) (i32.const 32))
+        (global.set $textPaintTextLength (i32.add (global.get $textPaintTextLength) (i32.const 1)))))
+    (memory.copy (i32.add (global.get $textPaintText) (global.get $textPaintTextLength)) (local.get $pointer) (local.get $length))
+    (global.set $textPaintTextLength (i32.add (global.get $textPaintTextLength) (local.get $length))))
+  (func $textPaintTextListWord (param $list i32) (param $index i32)
+    (local.set $list (call $textPaintWordAt (local.get $list) (local.get $index)))
+    (call $textPaintTextWord (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+
+  ;; ---- Parse ----
+
+  ;; The line keywords of text-decoration-line and the shorthand. The bits
+  ;; of $textPaintLines are the indices in this list.
+  (data (i32.const 0x036c8140) "\04none\09underline\08overline\0cline-through\05blink\0espelling-error\0dgrammar-error")
+  ;; Whether part $index adds a line keyword to $textPaintLines. A
+  ;; repeated keyword, none beside another keyword and spelling-error or
+  ;; grammar-error beside another keyword set $textPaintInvalid.
+  (global $textPaintLines (mut i32) (i32.const 0))
+  (global $textPaintInvalid (mut i32) (i32.const 0))
+  (func $textPaintLinePart (param $index i32) (result i32)
+    (local $word i32) (local $bit i32)
+    (local.set $word (call $textPaintWord (i32.const 0x036c8140) (i32.const 7)
+      (call $textPaintPart (local.get $index)) (call $textPaintPartLength (local.get $index))))
+    (if (i32.lt_s (local.get $word) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $bit (i32.shl (i32.const 1) (local.get $word)))
+    (if (i32.and (global.get $textPaintLines) (local.get $bit)) (then (global.set $textPaintInvalid (i32.const 1))))
+    (global.set $textPaintLines (i32.or (global.get $textPaintLines) (local.get $bit)))
+    ;; none (bit 0), spelling-error (bit 5) and grammar-error (bit 6) stand
+    ;; alone among the line keywords.
+    (if (i32.and
+          (i32.ne (i32.and (global.get $textPaintLines) (i32.const 0x61)) (i32.const 0))
+          (i32.ne (call $textPaintBitCount (global.get $textPaintLines)) (i32.const 1)))
+      (then (global.set $textPaintInvalid (i32.const 1))))
+    (i32.const 1))
+  (func $textPaintBitCount (param $bits i32) (result i32)
+    (i32.popcnt (local.get $bits)))
+  ;; The canonical text of $textPaintLines: underline, overline,
+  ;; line-through, blink in that order, a lone keyword as itself; none for
+  ;; no bit.
+  (func $textPaintLinesText
+    (local $index i32)
+    (call $textPaintTextStart (i32.const 48))
+    (if (i32.eqz (global.get $textPaintLines))
+      (then (call $textPaintTextListWord (i32.const 0x036c8140) (i32.const 0)) (return)))
+    (local.set $index (i32.const 0))
+    (block $done
+      (loop $words
+        (br_if $done (i32.ge_u (local.get $index) (i32.const 7)))
+        (if (i32.and (global.get $textPaintLines) (i32.shl (i32.const 1) (local.get $index)))
+          (then (call $textPaintTextListWord (i32.const 0x036c8140) (local.get $index))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $words))))
+
+  ;; A thickness or an offset part: 1 pixels, 2 a percentage, 3 pixels and
+  ;; a fraction, in $fieldValueA and $fieldValueB; 4 from-font (thickness
+  ;; only); 5 auto; 0 otherwise.
+  (func $textPaintLengthPart (param $pointer i32) (param $length i32) (param $fromFont i32) (result i32)
+    (local $kind i32)
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036aa771) (i32.const 4) (i32.const 1))
+      (then (return (i32.const 5))))
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036aa776) (i32.const 9) (i32.const 1))
+      (then (return (select (i32.const 4) (i32.const 0) (local.get $fromFont)))))
+    (local.set $kind (call $fieldLengthValue (local.get $pointer) (local.get $length) (i32.const 0)))
+    (if (i32.and (i32.ge_u (local.get $kind) (i32.const 1)) (i32.le_u (local.get $kind) (i32.const 3)))
+      (then (return (local.get $kind))))
+    (i32.const 0))
+
+  ;; Emits a thickness or offset part of kind $kind (textPaintLengthPart)
+  ;; into the field named [$field, $field + $fieldLength).
+  (func $textPaintEmitLength (param $kind i32) (param $field i32) (param $fieldLength i32) (param $index i32)
+    (if (i32.eq (local.get $kind) (i32.const 5))
+      (then
+        (call $fieldEmit (i32.const 6) (i32.const 0) (f64.const 0) (f64.const 0)
+          (local.get $field) (local.get $fieldLength) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $index))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then
+        (call $fieldEmitString (i32.const 2) (i32.const 4) (local.get $field) (local.get $fieldLength)
+          (i32.const 0) (i32.const 0x036aa776) (i32.const 9) (local.get $index))
+        (return)))
+    (call $fieldEmitValue (i32.const 2) (local.get $kind) (local.get $field) (local.get $fieldLength) (i32.const 0) (local.get $index)))
+
+  (func $textPaintEmitRemoval (param $field i32) (param $fieldLength i32) (param $index i32)
+    (call $fieldEmit (i32.const 6) (i32.const 0) (f64.const 0) (f64.const 0)
+      (local.get $field) (local.get $fieldLength) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $index)))
+
+  ;; paint-order (SVG 2, 13.6): normal, or each of fill, stroke and markers
+  ;; at most once; the missing ones follow in that order. Sets
+  ;; $textPaintText to Chrome's form: the first, then the second when it
+  ;; is not the first of the rest in that order; empty for normal.
+  (data (i32.const 0x036c8960) "\06normal\04fill\06stroke\07markers")
+  (func $textPaintPaintOrder (param $start i32) (param $end i32) (result i32)
+    (local $count i32) (local $index i32) (local $word i32) (local $seen i32) (local $first i32) (local $second i32)
+    (local $next i32)
+    (local.set $count (call $textPaintSplit (local.get $start) (local.get $end)))
+    (if (i32.or (i32.eqz (local.get $count)) (i32.gt_u (local.get $count) (i32.const 3))) (then (return (i32.const 0))))
+    (call $textPaintTextStart (i32.const 24))
+    (block $done
+      (loop $parts
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $word (call $textPaintWord (i32.const 0x036c8960) (i32.const 4)
+          (call $textPaintPart (local.get $index)) (call $textPaintPartLength (local.get $index))))
+        (if (i32.lt_s (local.get $word) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.eqz (local.get $word))
+          (then (return (i32.eq (local.get $count) (i32.const 1)))))
+        (if (i32.and (local.get $seen) (i32.shl (i32.const 1) (local.get $word))) (then (return (i32.const 0))))
+        (local.set $seen (i32.or (local.get $seen) (i32.shl (i32.const 1) (local.get $word))))
+        (if (i32.eqz (local.get $index)) (then (local.set $first (local.get $word))))
+        (if (i32.eq (local.get $index) (i32.const 1)) (then (local.set $second (local.get $word))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $parts)))
+    ;; The first of the rest in the order fill, stroke, markers.
+    (local.set $next (i32.const 1))
+    (loop $rest
+      (if (i32.eq (local.get $next) (local.get $first))
+        (then (local.set $next (i32.add (local.get $next) (i32.const 1))) (br $rest))))
+    (call $textPaintTextListWord (i32.const 0x036c8960) (local.get $first))
+    (if (i32.and (i32.ne (local.get $second) (i32.const 0)) (i32.ne (local.get $second) (local.get $next)))
+      (then (call $textPaintTextListWord (i32.const 0x036c8960) (local.get $second))))
+    (i32.const 1))
+
+  ;; The SVG paint order of the current record's store
+  ;; (layout.js LAYOUT_NODE_OFFSET_SVG_PAINT_ORDER): stroke before fill
+  ;; when the order puts stroke first, or markers then stroke.
+  (func $textPaintSvgPaintOrder (result i32)
+    (local $slot i32) (local $text i32) (local $length i32)
+    (local.set $slot (call $engineScalar (i32.const 0x036c8980) (i32.const 10)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 0))))
+    (local.set $text (call $engineSlotText (local.get $slot)))
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (if (i32.and (i32.ge_u (local.get $length) (i32.const 6))
+          (call $stringsEqual (local.get $text) (i32.const 6) (i32.const 0x036c896d) (i32.const 6)))
+      (then (return (global.get $ENGINE_SVG_PAINT_ORDER_STROKE_FIRST))))
+    (select (global.get $ENGINE_SVG_PAINT_ORDER_STROKE_FIRST) (i32.const 0)
+      (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x036c8990) (i32.const 14))))
+  (data (i32.const 0x036c8980) "paintOrder")
+  (data (i32.const 0x036c8990) "markers stroke")
+
+  ;; text-underline-position: auto, from-font, or under and left or right
+  ;; in either order (CSS Text Decoration 4, 4.2). Sets $textPaintText to
+  ;; the canonical text: under first; empty for auto.
+  (data (i32.const 0x036c81b0) "\04auto\09from-font\05under\04left\05right")
+  (func $textPaintUnderlinePosition (param $start i32) (param $end i32) (result i32)
+    (local $count i32) (local $index i32) (local $word i32) (local $under i32) (local $side i32)
+    (local.set $count (call $textPaintSplit (local.get $start) (local.get $end)))
+    (if (i32.or (i32.eqz (local.get $count)) (i32.gt_u (local.get $count) (i32.const 2))) (then (return (i32.const 0))))
+    (call $textPaintTextStart (i32.const 16))
+    (local.set $side (i32.const -1))
+    (block $done
+      (loop $parts
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $word (call $textPaintWord (i32.const 0x036c81b0) (i32.const 5)
+          (call $textPaintPart (local.get $index)) (call $textPaintPartLength (local.get $index))))
+        (if (i32.lt_s (local.get $word) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.le_u (local.get $word) (i32.const 1))
+          (then
+            (if (i32.ne (local.get $count) (i32.const 1)) (then (return (i32.const 0))))
+            (if (local.get $word) (then (call $textPaintTextListWord (i32.const 0x036c81b0) (i32.const 1))))
+            (return (i32.const 1))))
+        (if (i32.eq (local.get $word) (i32.const 2))
+          (then
+            (if (local.get $under) (then (return (i32.const 0))))
+            (local.set $under (i32.const 1)))
+          (else
+            (if (i32.ge_s (local.get $side) (i32.const 0)) (then (return (i32.const 0))))
+            (local.set $side (local.get $word))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $parts)))
+    (if (local.get $under) (then (call $textPaintTextListWord (i32.const 0x036c81b0) (i32.const 2))))
+    (if (i32.ge_s (local.get $side) (i32.const 0)) (then (call $textPaintTextListWord (i32.const 0x036c81b0) (local.get $side))))
+    (i32.const 1))
+
+  ;; text-emphasis-style tokens: none, a fill, a shape, or a string. The
+  ;; parse of parts [$from, $to) sets $textPaintEmphasisNone, the fill
+  ;; (1 filled, 2 open), the shape (1 dot to 5 sesame) and the string (its
+  ;; content between the quotes). Returns 0 for a repeated or conflicting
+  ;; token or a part that is none of them.
+  (data (i32.const 0x036c81e0) "\06filled\04open")
+  (data (i32.const 0x036c81f0) "\03dot\06circle\0ddouble-circle\08triangle\06sesame")
+  (global $textPaintEmphasisNone (mut i32) (i32.const 0))
+  (global $textPaintEmphasisFill (mut i32) (i32.const 0))
+  (global $textPaintEmphasisShape (mut i32) (i32.const 0))
+  (global $textPaintEmphasisString (mut i32) (i32.const 0))
+  (global $textPaintEmphasisStringLength (mut i32) (i32.const -1))
+  (func $textPaintEmphasisReset
+    (global.set $textPaintEmphasisNone (i32.const 0))
+    (global.set $textPaintEmphasisFill (i32.const 0))
+    (global.set $textPaintEmphasisShape (i32.const 0))
+    (global.set $textPaintEmphasisStringLength (i32.const -1)))
+  ;; Whether part $index is an emphasis style token; adds it. A conflict
+  ;; sets $textPaintInvalid.
+  (func $textPaintEmphasisPart (param $index i32) (result i32)
+    (local $pointer i32) (local $length i32) (local $word i32) (local $quote i32)
+    (local.set $pointer (call $textPaintPart (local.get $index)))
+    (local.set $length (call $textPaintPartLength (local.get $index)))
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03602920) (i32.const 4) (i32.const 1))
+      (then
+        (if (i32.or (global.get $textPaintEmphasisNone)
+              (i32.or (i32.or (global.get $textPaintEmphasisFill) (global.get $textPaintEmphasisShape))
+                (i32.ge_s (global.get $textPaintEmphasisStringLength) (i32.const 0))))
+          (then (global.set $textPaintInvalid (i32.const 1))))
+        (global.set $textPaintEmphasisNone (i32.const 1))
+        (return (i32.const 1))))
+    (if (i32.ge_u (local.get $length) (i32.const 2))
+      (then
+        (local.set $quote (i32.load8_u (local.get $pointer)))
+        (if (i32.and
+              (i32.or (i32.eq (local.get $quote) (i32.const 34)) (i32.eq (local.get $quote) (i32.const 39)))
+              (i32.eq (i32.load8_u (i32.sub (i32.add (local.get $pointer) (local.get $length)) (i32.const 1))) (local.get $quote)))
+          (then
+            (if (i32.or (global.get $textPaintEmphasisNone)
+                  (i32.or (i32.or (global.get $textPaintEmphasisFill) (global.get $textPaintEmphasisShape))
+                    (i32.ge_s (global.get $textPaintEmphasisStringLength) (i32.const 0))))
+              (then (global.set $textPaintInvalid (i32.const 1))))
+            (global.set $textPaintEmphasisString (i32.add (local.get $pointer) (i32.const 1)))
+            (global.set $textPaintEmphasisStringLength (i32.sub (local.get $length) (i32.const 2)))
+            (return (i32.const 1))))))
+    (local.set $word (call $textPaintWord (i32.const 0x036c81e0) (i32.const 2) (local.get $pointer) (local.get $length)))
+    (if (i32.ge_s (local.get $word) (i32.const 0))
+      (then
+        (if (i32.or (i32.or (global.get $textPaintEmphasisNone) (global.get $textPaintEmphasisFill))
+              (i32.ge_s (global.get $textPaintEmphasisStringLength) (i32.const 0)))
+          (then (global.set $textPaintInvalid (i32.const 1))))
+        (global.set $textPaintEmphasisFill (i32.add (local.get $word) (i32.const 1)))
+        (return (i32.const 1))))
+    (local.set $word (call $textPaintWord (i32.const 0x036c81f0) (i32.const 5) (local.get $pointer) (local.get $length)))
+    (if (i32.ge_s (local.get $word) (i32.const 0))
+      (then
+        (if (i32.or (i32.or (global.get $textPaintEmphasisNone) (global.get $textPaintEmphasisShape))
+              (i32.ge_s (global.get $textPaintEmphasisStringLength) (i32.const 0)))
+          (then (global.set $textPaintInvalid (i32.const 1))))
+        (global.set $textPaintEmphasisShape (i32.add (local.get $word) (i32.const 1)))
+        (return (i32.const 1))))
+    (i32.const 0))
+  ;; The emphasis style in $textPaintText: the specified form ($specified
+  ;; 1: the fill as authored, then the shape) or the computed form (filled
+  ;; is not written, and a missing shape computes to circle in a horizontal
+  ;; writing mode and sesame in a vertical one, CSS Text Decoration 3,
+  ;; 3.1). A string keeps its content between double quotes.
+  (func $textPaintEmphasisText (param $specified i32)
+    (call $textPaintTextStart (i32.add (select (global.get $textPaintEmphasisStringLength) (i32.const 0)
+      (i32.gt_s (global.get $textPaintEmphasisStringLength) (i32.const 0))) (i32.const 32)))
+    (if (global.get $textPaintEmphasisNone)
+      (then (call $textPaintTextWord (i32.const 0x03602920) (i32.const 4)) (return)))
+    (if (i32.ge_s (global.get $textPaintEmphasisStringLength) (i32.const 0))
+      (then
+        (i32.store8 (global.get $textPaintText) (i32.const 34))
+        (memory.copy (i32.add (global.get $textPaintText) (i32.const 1)) (global.get $textPaintEmphasisString) (global.get $textPaintEmphasisStringLength))
+        (i32.store8 (i32.add (i32.add (global.get $textPaintText) (i32.const 1)) (global.get $textPaintEmphasisStringLength)) (i32.const 34))
+        (global.set $textPaintTextLength (i32.add (global.get $textPaintEmphasisStringLength) (i32.const 2)))
+        (return)))
+    (if (local.get $specified)
+      (then
+        (if (global.get $textPaintEmphasisFill)
+          (then (call $textPaintTextListWord (i32.const 0x036c81e0) (i32.sub (global.get $textPaintEmphasisFill) (i32.const 1)))))
+        (if (global.get $textPaintEmphasisShape)
+          (then (call $textPaintTextListWord (i32.const 0x036c81f0) (i32.sub (global.get $textPaintEmphasisShape) (i32.const 1)))))
+        (return)))
+    (if (i32.eq (global.get $textPaintEmphasisFill) (i32.const 2))
+      (then (call $textPaintTextListWord (i32.const 0x036c81e0) (i32.const 1))))
+    (call $textPaintTextListWord (i32.const 0x036c81f0)
+      (select (i32.sub (global.get $textPaintEmphasisShape) (i32.const 1))
+        (select (i32.const 4) (i32.const 1) (global.get $fieldWritingMode))
+        (global.get $textPaintEmphasisShape))))
+
+  ;; text-emphasis-position: over or under, and left or right, in either
+  ;; order. Sets $textPaintText to its serialization, the specified and the
+  ;; computed form alike: over or under, then left; right, the default
+  ;; side, is not written (WPT css/css-text-decor/parsing/
+  ;; text-emphasis-position-valid.html: "right under" is "under").
+  (data (i32.const 0x036c8220) "\04over\05under\05right\04left")
+  (func $textPaintEmphasisPosition (param $start i32) (param $end i32) (result i32)
+    (local $count i32) (local $index i32) (local $word i32) (local $vertical i32) (local $side i32)
+    (local.set $count (call $textPaintSplit (local.get $start) (local.get $end)))
+    (if (i32.or (i32.eqz (local.get $count)) (i32.gt_u (local.get $count) (i32.const 2))) (then (return (i32.const 0))))
+    (local.set $vertical (i32.const -1))
+    (local.set $side (i32.const -1))
+    (block $done
+      (loop $parts
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $word (call $textPaintWord (i32.const 0x036c8220) (i32.const 4)
+          (call $textPaintPart (local.get $index)) (call $textPaintPartLength (local.get $index))))
+        (if (i32.lt_s (local.get $word) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.le_u (local.get $word) (i32.const 1))
+          (then
+            (if (i32.ge_s (local.get $vertical) (i32.const 0)) (then (return (i32.const 0))))
+            (local.set $vertical (local.get $word)))
+          (else
+            (if (i32.ge_s (local.get $side) (i32.const 0)) (then (return (i32.const 0))))
+            (local.set $side (local.get $word))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $parts)))
+    (if (i32.lt_s (local.get $vertical) (i32.const 0)) (then (return (i32.const 0))))
+    (call $textPaintTextStart (i32.const 16))
+    (call $textPaintTextListWord (i32.const 0x036c8220) (local.get $vertical))
+    (if (i32.eq (local.get $side) (i32.const 3))
+      (then (call $textPaintTextListWord (i32.const 0x036c8220) (local.get $side))))
+    (i32.const 1))
+
+  ;; Field names written by the shorthands.
+  (data (i32.const 0x036c8020) "textDecorationThickness")
+  (data (i32.const 0x036c8040) "textDecorationStyle")
+  (data (i32.const 0x036c8060) "textEmphasisStyle")
+  (data (i32.const 0x036c8080) "textEmphasisColor")
+
+  ;; The field slots of a declaration of kinds 90 to 96 ($field is the
+  ;; entry's length-prefixed field).
+  (func $textPaintFieldResolve
+    (param $index i32) (param $kind i32) (param $field i32) (param $valuePointer i32) (param $valueLength i32)
+    (local $start i32) (local $end i32) (local $count i32) (local $part i32) (local $partIndex i32)
+    (local $thickness i32) (local $style i32) (local $color i32) (local $colorLength i32) (local $lengthKind i32)
+    (local $fieldPointer i32) (local $fieldLength i32) (local $a f64) (local $b f64)
+    (local.set $fieldPointer (i32.add (local.get $field) (i32.const 1)))
+    (local.set $fieldLength (i32.load8_u (local.get $field)))
+    (local.set $start (call $fieldTrimmedStart (local.get $valuePointer) (local.get $valueLength)))
+    (local.set $end (call $fieldTrimmedEnd (local.get $valuePointer) (local.get $valueLength)))
+    ;; paint-order (kind 98): normal is the initial value.
+    (if (i32.eq (local.get $kind) (i32.const 98))
+      (then
+        (if (i32.eqz (call $textPaintPaintOrder (local.get $start) (local.get $end)))
+          (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+        (if (i32.eqz (global.get $textPaintTextLength))
+          (then (call $textPaintEmitRemoval (local.get $fieldPointer) (local.get $fieldLength) (local.get $index)) (return)))
+        (call $fieldEmitString (i32.const 2) (i32.const 4) (local.get $fieldPointer) (local.get $fieldLength)
+          (i32.const 0) (global.get $textPaintText) (global.get $textPaintTextLength) (local.get $index))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 97))
+      (then (call $textPaintShadowResolve (local.get $index) (local.get $start) (local.get $end)) (return)))
+    ;; text-decoration-thickness and text-underline-offset.
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 91)) (i32.eq (local.get $kind) (i32.const 92)))
+      (then
+        (local.set $lengthKind (call $textPaintLengthPart (local.get $start) (i32.sub (local.get $end) (local.get $start))
+          (i32.eq (local.get $kind) (i32.const 91))))
+        (if (i32.eqz (local.get $lengthKind)) (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+        (call $textPaintEmitLength (local.get $lengthKind) (local.get $fieldPointer) (local.get $fieldLength) (local.get $index))
+        (return)))
+    ;; text-underline-position.
+    (if (i32.eq (local.get $kind) (i32.const 93))
+      (then
+        (if (i32.eqz (call $textPaintUnderlinePosition (local.get $start) (local.get $end)))
+          (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+        (if (i32.eqz (global.get $textPaintTextLength))
+          (then (call $textPaintEmitRemoval (local.get $fieldPointer) (local.get $fieldLength) (local.get $index)) (return)))
+        (call $fieldEmitString (i32.const 2) (i32.const 4) (local.get $fieldPointer) (local.get $fieldLength)
+          (i32.const 0) (global.get $textPaintText) (global.get $textPaintTextLength) (local.get $index))
+        (return)))
+    ;; text-emphasis-position.
+    (if (i32.eq (local.get $kind) (i32.const 95))
+      (then
+        (if (i32.eqz (call $textPaintEmphasisPosition (local.get $start) (local.get $end)))
+          (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+        (if (call $stringsEqual (global.get $textPaintText) (global.get $textPaintTextLength) (i32.const 0x036c8221) (i32.const 4))
+          (then (call $textPaintEmitRemoval (local.get $fieldPointer) (local.get $fieldLength) (local.get $index)) (return)))
+        (call $fieldEmitString (i32.const 2) (i32.const 4) (local.get $fieldPointer) (local.get $fieldLength)
+          (i32.const 0) (global.get $textPaintText) (global.get $textPaintTextLength) (local.get $index))
+        (return)))
+    (local.set $count (call $textPaintSplit (local.get $start) (local.get $end)))
+    (if (i32.eqz (local.get $count)) (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+    (global.set $textPaintInvalid (i32.const 0))
+    ;; text-emphasis-style.
+    (if (i32.eq (local.get $kind) (i32.const 94))
+      (then
+        (call $textPaintEmphasisReset)
+        (block $parsed
+          (loop $parts
+            (br_if $parsed (i32.ge_u (local.get $partIndex) (local.get $count)))
+            (if (i32.eqz (call $textPaintEmphasisPart (local.get $partIndex)))
+              (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+            (local.set $partIndex (i32.add (local.get $partIndex) (i32.const 1)))
+            (br $parts)))
+        (if (global.get $textPaintInvalid) (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+        (call $textPaintEmitEmphasisStyle (local.get $fieldPointer) (local.get $fieldLength) (local.get $index))
+        (return)))
+    ;; The text-emphasis shorthand: a style and a color in either order.
+    (if (i32.eq (local.get $kind) (i32.const 96))
+      (then
+        (call $textPaintEmphasisReset)
+        (local.set $color (i32.const 0))
+        (block $parsed
+          (loop $parts
+            (br_if $parsed (i32.ge_u (local.get $partIndex) (local.get $count)))
+            (block $classified
+              (br_if $classified (call $textPaintEmphasisPart (local.get $partIndex)))
+              (if (i32.or (local.get $color)
+                    (i32.eqz (call $colorSupportsValue (call $textPaintPart (local.get $partIndex)) (call $textPaintPartLength (local.get $partIndex)))))
+                (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+              (local.set $color (call $textPaintPart (local.get $partIndex)))
+              (local.set $colorLength (call $textPaintPartLength (local.get $partIndex))))
+            (local.set $partIndex (i32.add (local.get $partIndex) (i32.const 1)))
+            (br $parts)))
+        (if (global.get $textPaintInvalid) (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+        (if (i32.or (i32.or (global.get $textPaintEmphasisNone) (i32.or (global.get $textPaintEmphasisFill) (global.get $textPaintEmphasisShape)))
+              (i32.ge_s (global.get $textPaintEmphasisStringLength) (i32.const 0)))
+          (then (call $textPaintEmitEmphasisStyle (i32.const 0x036c8060) (i32.const 17) (local.get $index)))
+          (else (call $textPaintEmitRemoval (i32.const 0x036c8060) (i32.const 17) (local.get $index))))
+        (if (local.get $color)
+          (then (call $fieldEmitString (i32.const 2) (i32.const 6) (i32.const 0x036c8080) (i32.const 17)
+            (i32.const 0) (local.get $color) (local.get $colorLength) (local.get $index)))
+          (else (call $textPaintEmitRemoval (i32.const 0x036c8080) (i32.const 17) (local.get $index))))
+        (return)))
+    ;; The text-decoration shorthand (kind 90): lines, a thickness, a style
+    ;; and a color in any order, each at most once (CSS Text Decoration 4,
+    ;; 2.6). It sets all four longhands; a missing one takes its initial
+    ;; value.
+    (global.set $textPaintLines (i32.const 0))
+    (local.set $style (i32.const -1))
+    (block $parsed
+      (loop $parts
+        (br_if $parsed (i32.ge_u (local.get $partIndex) (local.get $count)))
+        (local.set $part (call $textPaintPart (local.get $partIndex)))
+        (block $classified
+          (br_if $classified (call $textPaintLinePart (local.get $partIndex)))
+          (local.set $lengthKind (call $textPaintWord (i32.const 0x036aa750) (i32.const 5)
+            (local.get $part) (call $textPaintPartLength (local.get $partIndex))))
+          (if (i32.ge_s (local.get $lengthKind) (i32.const 0))
+            (then
+              (if (i32.ge_s (local.get $style) (i32.const 0)) (then (global.set $textPaintInvalid (i32.const 1))))
+              (local.set $style (local.get $lengthKind))
+              (br $classified)))
+          (local.set $lengthKind (call $textPaintLengthPart (local.get $part) (call $textPaintPartLength (local.get $partIndex)) (i32.const 1)))
+          (if (local.get $lengthKind)
+            (then
+              (if (local.get $thickness) (then (global.set $textPaintInvalid (i32.const 1))))
+              (local.set $thickness (local.get $lengthKind))
+              (local.set $a (global.get $fieldValueA))
+              (local.set $b (global.get $fieldValueB))
+              (br $classified)))
+          (if (i32.or (local.get $color)
+                (i32.eqz (call $colorSupportsValue (local.get $part) (call $textPaintPartLength (local.get $partIndex)))))
+            (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+          (local.set $color (local.get $part))
+          (local.set $colorLength (call $textPaintPartLength (local.get $partIndex))))
+        (local.set $partIndex (i32.add (local.get $partIndex) (i32.const 1)))
+        (br $parts)))
+    (if (global.get $textPaintInvalid) (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+    (call $textPaintLinesText)
+    (call $fieldEmitString (i32.const 2) (i32.const 4) (i32.const 0x03607430) (i32.const 14)
+      (i32.const 0) (global.get $textPaintText) (global.get $textPaintTextLength) (local.get $index))
+    (global.set $fieldValueA (local.get $a))
+    (global.set $fieldValueB (local.get $b))
+    (call $textPaintEmitLength (select (local.get $thickness) (i32.const 5) (local.get $thickness))
+      (i32.const 0x036c8020) (i32.const 23) (local.get $index))
+    (if (i32.ge_s (local.get $style) (i32.const 0))
+      (then
+        (local.set $part (call $textPaintWordAt (i32.const 0x036aa750) (local.get $style)))
+        (call $fieldEmitString (i32.const 2) (i32.const 4) (i32.const 0x036c8040) (i32.const 19)
+          (i32.const 0) (i32.add (local.get $part) (i32.const 1)) (i32.load8_u (local.get $part)) (local.get $index)))
+      (else (call $textPaintEmitRemoval (i32.const 0x036c8040) (i32.const 19) (local.get $index))))
+    (if (local.get $color)
+      (then (call $fieldEmitString (i32.const 2) (i32.const 6) (i32.const 0x036e1c00) (i32.const 19)
+        (i32.const 0) (local.get $color) (local.get $colorLength) (local.get $index)))
+      (else (call $textPaintEmitRemoval (i32.const 0x036e1c00) (i32.const 19) (local.get $index)))))
+
+  ;; Emits the parsed emphasis style into the field: its computed text, or
+  ;; a removal for none.
+  (func $textPaintEmitEmphasisStyle (param $field i32) (param $fieldLength i32) (param $index i32)
+    (if (global.get $textPaintEmphasisNone)
+      (then (call $textPaintEmitRemoval (local.get $field) (local.get $fieldLength) (local.get $index)) (return)))
+    (call $textPaintEmphasisText (i32.const 0))
+    (call $fieldEmitString (i32.const 2) (i32.const 4) (local.get $field) (local.get $fieldLength)
+      (i32.const 0) (global.get $textPaintText) (global.get $textPaintTextLength) (local.get $index)))
+
+  ;; ---- Specified values ----
+
+  (data (i32.const 0x036c80a0) "textUnderlineOffset")
+  (data (i32.const 0x036c80c0) "textUnderlinePosition")
+  (data (i32.const 0x036c8100) "textEmphasisPosition")
+  (data (i32.const 0x036c8120) "textEmphasis")
+  ;; stroke-dasharray in Chrome's specified form: none, or each length and
+  ;; number separated by a comma and a space; a number stays a number, a
+  ;; length takes its canonical form. Returns 0 for a value the generic
+  ;; serializer keeps (a function).
+  (func $textPaintDashArraySpecified (param $start i32) (param $end i32) (result i32)
+    (local $cursor i32) (local $tokenEnd i32) (local $byte i32) (local $written i32)
+    (call $specifiedStart (i32.add (i32.mul (i32.sub (local.get $end) (local.get $start)) (i32.const 2)) (i32.const 8)))
+    (if (call $selectorStringEqual (local.get $start) (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03602920) (i32.const 4) (i32.const 1))
+      (then (call $specifiedAppend (i32.const 0x03602920) (i32.const 4)) (return (i32.const 1))))
+    (local.set $cursor (local.get $start))
+    (block $done (loop $tokens
+      ;; Separators: white space and commas.
+      (block $skipped (loop $skip
+        (br_if $skipped (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $cursor)))
+        (br_if $skipped (i32.eqz (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.le_u (local.get $byte) (i32.const 32)))))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br $skip)))
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $tokenEnd (local.get $cursor))
+      (block $ended (loop $token
+        (br_if $ended (i32.ge_u (local.get $tokenEnd) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $tokenEnd)))
+        (br_if $ended (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.le_u (local.get $byte) (i32.const 32))))
+        ;; A function keeps its authored text.
+        (if (i32.eq (local.get $byte) (i32.const 40)) (then (return (i32.const 0))))
+        (local.set $tokenEnd (i32.add (local.get $tokenEnd) (i32.const 1)))
+        (br $token)))
+      (if (local.get $written) (then (call $specifiedAppend (i32.const 0x036ac045) (i32.const 2))))
+      (if (call $fieldIsNumberText (local.get $cursor) (i32.sub (local.get $tokenEnd) (local.get $cursor)))
+        (then (call $specifiedNumber (call $fieldParseFloat (local.get $cursor) (i32.sub (local.get $tokenEnd) (local.get $cursor)))))
+        (else (call $specifiedAppendLength (local.get $cursor) (i32.sub (local.get $tokenEnd) (local.get $cursor)))))
+      (local.set $written (i32.const 1))
+      (local.set $cursor (local.get $tokenEnd))
+      (br $tokens)))
+    (i32.const 1))
+
+  ;; Whether the property named [$name, $name + $nameLength) is a text paint
+  ;; property whose specified form this file writes. The form is in
+  ;; $specifiedPointer; $textPaintSpecifiedValid is 0 when the value is
+  ;; invalid. The field parse has already accepted the value.
+  (global $textPaintSpecifiedValid (mut i32) (i32.const 0))
+  (func $textPaintSpecified (param $name i32) (param $nameLength i32) (param $text i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $kind i32) (local $count i32) (local $index i32)
+    (global.set $textPaintSpecifiedValid (i32.const 1))
+    (local.set $start (call $fieldTrimmedStart (local.get $text) (local.get $length)))
+    (local.set $end (call $fieldTrimmedEnd (local.get $text) (local.get $length)))
+    ;; stroke-width and stroke-dashoffset keep a plain number as a number
+    ;; (SVG 2: a number is user units).
+    (if (i32.or
+          (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x03607e60) (i32.const 11))
+          (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036018c0) (i32.const 16)))
+      (then
+        (if (call $fieldIsNumberText (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+          (then
+            (call $specifiedStart (i32.const 32))
+            (call $specifiedNumber (call $fieldParseFloat (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+            (return (i32.const 1))))
+        (return (i32.const 0))))
+    ;; stroke-dasharray: none, or its lengths and numbers separated by a
+    ;; comma and a space.
+    (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036018b0) (i32.const 15))
+      (then (return (call $textPaintDashArraySpecified (local.get $start) (local.get $end)))))
+    ;; paint-order in its shortest form.
+    (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c8980) (i32.const 10))
+      (then
+        (global.set $textPaintSpecifiedValid (call $textPaintPaintOrder (local.get $start) (local.get $end)))
+        (call $specifiedStart (i32.const 24))
+        (if (global.get $textPaintTextLength)
+          (then (call $specifiedAppend (global.get $textPaintText) (global.get $textPaintTextLength)))
+          (else (call $specifiedAppend (i32.const 0x036c8961) (i32.const 6))))
+        (return (i32.const 1))))
+    ;; text-shadow: each shadow its color, then its lengths, as box-shadow.
+    (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c8811) (i32.const 10))
+      (then (call $specifiedBoxShadowText (local.get $start) (i32.sub (local.get $end) (local.get $start))) (return (i32.const 1))))
+    (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x03607430) (i32.const 14))
+      (then (call $textPaintDecorationSpecified (local.get $start) (local.get $end)) (return (i32.const 1))))
+    (if (i32.or
+          (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c8020) (i32.const 23))
+          (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c80a0) (i32.const 19)))
+      (then
+        (local.set $kind (call $textPaintLengthPart (local.get $start) (i32.sub (local.get $end) (local.get $start)) (i32.const 1)))
+        (call $specifiedStart (i32.sub (local.get $end) (local.get $start)))
+        (if (i32.eq (local.get $kind) (i32.const 5)) (then (call $specifiedAppend (i32.const 0x036aa771) (i32.const 4)) (return (i32.const 1))))
+        (if (i32.eq (local.get $kind) (i32.const 4)) (then (call $specifiedAppend (i32.const 0x036aa776) (i32.const 9)) (return (i32.const 1))))
+        ;; Pixels and a percentage serialize as Chrome writes them: the
+        ;; percentage first.
+        (if (i32.eq (local.get $kind) (i32.const 3))
+          (then
+            (call $specifiedAppend (i32.const 0x036ac00d) (i32.const 5))
+            (call $specifiedNumber (f64.mul (global.get $fieldValueB) (f64.const 100)))
+            (call $specifiedByte (i32.const 37))
+            (call $specifiedByte (i32.const 32))
+            (call $specifiedByte (select (i32.const 45) (i32.const 43) (f64.lt (global.get $fieldValueA) (f64.const 0))))
+            (call $specifiedByte (i32.const 32))
+            (call $specifiedNumber (f64.abs (global.get $fieldValueA)))
+            (call $specifiedAppend (i32.const 0x036ac0db) (i32.const 2))
+            (call $specifiedByte (i32.const 41))
+            (return (i32.const 1))))
+        (call $specifiedAppendLength (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+        (return (i32.const 1))))
+    (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c80c0) (i32.const 21))
+      (then
+        (global.set $textPaintSpecifiedValid (call $textPaintUnderlinePosition (local.get $start) (local.get $end)))
+        (call $specifiedStart (i32.const 16))
+        (if (global.get $textPaintTextLength)
+          (then (call $specifiedAppend (global.get $textPaintText) (global.get $textPaintTextLength)))
+          (else (call $specifiedAppend (i32.const 0x036aa771) (i32.const 4))))
+        (return (i32.const 1))))
+    (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c8100) (i32.const 20))
+      (then
+        (global.set $textPaintSpecifiedValid (call $textPaintEmphasisPosition (local.get $start) (local.get $end)))
+        (call $specifiedStart (i32.const 16))
+        (call $specifiedAppend (global.get $textPaintText) (global.get $textPaintTextLength))
+        (return (i32.const 1))))
+    (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c8080) (i32.const 17))
+      (then
+        (global.set $textPaintSpecifiedValid (call $specifiedColor (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+        (return (i32.const 1))))
+    (if (i32.eqz (i32.or
+          (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c8060) (i32.const 17))
+          (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036c8120) (i32.const 12))))
+      (then (return (i32.const 0))))
+    ;; text-emphasis-style, and the text-emphasis shorthand of a rule: the
+    ;; style, then the color.
+    (local.set $count (call $textPaintSplit (local.get $start) (local.get $end)))
+    (call $textPaintEmphasisReset)
+    (global.set $textPaintInvalid (i32.const 0))
+    (local.set $kind (i32.const 0))
+    (block $parsed
+      (loop $parts
+        (br_if $parsed (i32.ge_u (local.get $index) (local.get $count)))
+        (if (i32.eqz (call $textPaintEmphasisPart (local.get $index)))
+          (then (local.set $kind (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $parts)))
+    (call $specifiedStart (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 32)))
+    (if (i32.or (i32.or (global.get $textPaintEmphasisNone) (i32.or (global.get $textPaintEmphasisFill) (global.get $textPaintEmphasisShape)))
+          (i32.ge_s (global.get $textPaintEmphasisStringLength) (i32.const 0)))
+      (then
+        (call $textPaintEmphasisText (i32.const 1))
+        (call $specifiedAppend (global.get $textPaintText) (global.get $textPaintTextLength))))
+    ;; $kind is one more than the index of the color part, 0 without one.
+    (if (local.get $kind)
+      (then
+        (local.set $start (call $specifiedColorCopy
+          (call $textPaintPart (i32.sub (local.get $kind) (i32.const 1))) (call $textPaintPartLength (i32.sub (local.get $kind) (i32.const 1)))))
+        (if (global.get $specifiedLength) (then (call $specifiedByte (i32.const 32))))
+        (call $specifiedAppend (local.get $start) (global.get $specifiedColorLength))))
+    (i32.const 1))
+
+  ;; A text-decoration value of a rule in Chrome's specified form: the
+  ;; lines unless none, then the thickness, the style and the color that
+  ;; are not their initial values (auto, solid, currentcolor); none when
+  ;; nothing remains.
+  (func $textPaintDecorationSpecified (param $start i32) (param $end i32)
+    (local $count i32) (local $index i32) (local $part i32) (local $partLength i32) (local $kind i32)
+    (local $thickness i32) (local $thicknessLength i32) (local $style i32) (local $color i32) (local $colorLength i32)
+    (local.set $count (call $textPaintSplit (local.get $start) (local.get $end)))
+    (global.set $textPaintLines (i32.const 0))
+    (global.set $textPaintInvalid (i32.const 0))
+    (local.set $style (i32.const -1))
+    (block $parsed
+      (loop $parts
+        (br_if $parsed (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $part (call $textPaintPart (local.get $index)))
+        (local.set $partLength (call $textPaintPartLength (local.get $index)))
+        (block $classified
+          (br_if $classified (call $textPaintLinePart (local.get $index)))
+          (local.set $kind (call $textPaintWord (i32.const 0x036aa750) (i32.const 5) (local.get $part) (local.get $partLength)))
+          (if (i32.ge_s (local.get $kind) (i32.const 0)) (then (local.set $style (local.get $kind)) (br $classified)))
+          (local.set $kind (call $textPaintLengthPart (local.get $part) (local.get $partLength) (i32.const 1)))
+          (if (local.get $kind)
+            (then
+              (if (i32.ne (local.get $kind) (i32.const 5))
+                (then (local.set $thickness (local.get $part)) (local.set $thicknessLength (local.get $partLength))))
+              (br $classified)))
+          (local.set $color (local.get $part))
+          (local.set $colorLength (local.get $partLength)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $parts)))
+    (if (local.get $color)
+      (then
+        (local.set $color (call $specifiedColorCopy (local.get $color) (local.get $colorLength)))
+        (local.set $colorLength (global.get $specifiedColorLength))
+        (if (call $stringsEqual (local.get $color) (local.get $colorLength) (i32.const 0x036ac02d) (i32.const 12))
+          (then (local.set $colorLength (i32.const 0))))))
+    (call $specifiedStart (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 64)))
+    (if (i32.and (global.get $textPaintLines) (i32.const 0x7e))
+      (then
+        (call $textPaintLinesText)
+        (call $specifiedAppend (global.get $textPaintText) (global.get $textPaintTextLength))))
+    (if (local.get $thicknessLength)
+      (then
+        (if (global.get $specifiedLength) (then (call $specifiedByte (i32.const 32))))
+        (if (call $selectorStringEqual (local.get $thickness) (local.get $thicknessLength) (i32.const 0x036aa776) (i32.const 9) (i32.const 1))
+          (then (call $specifiedAppend (i32.const 0x036aa776) (i32.const 9)))
+          (else (call $specifiedAppendLength (local.get $thickness) (local.get $thicknessLength))))))
+    (if (i32.gt_s (local.get $style) (i32.const 0))
+      (then
+        (if (global.get $specifiedLength) (then (call $specifiedByte (i32.const 32))))
+        (local.set $part (call $textPaintWordAt (i32.const 0x036aa750) (local.get $style)))
+        (call $specifiedAppend (i32.add (local.get $part) (i32.const 1)) (i32.load8_u (local.get $part)))))
+    (if (local.get $colorLength)
+      (then
+        (if (global.get $specifiedLength) (then (call $specifiedByte (i32.const 32))))
+        (call $specifiedAppend (local.get $color) (local.get $colorLength))))
+    (if (i32.eqz (global.get $specifiedLength)) (then (call $specifiedAppend (i32.const 0x03602920) (i32.const 4)))))
+
+  ;; ---- The CSSOM shorthands (specified.watpart kinds 20 and 21) ----
+
+  ;; text-decoration sets its line, thickness, style and color; text-emphasis
+  ;; its style and color. Walked after the main table (0x036f07e0).
+  (data (i32.const 0x036c8400)
+    "\0etextDecoration\14\04\12textDecorationLine\17textDecorationThickness\13textDecorationStyle\13textDecorationColor"
+    "\0ctextEmphasis\15\02\11textEmphasisStyle\11textEmphasisColor"
+    "\00")
+
+  ;; Expands a text-decoration (kind 20) or text-emphasis (kind 21) value
+  ;; into its member values. A member the value does not set is initial,
+  ;; as Chrome sets an omitted longhand.
+  (func $textPaintShorthandExpand (param $entry i32) (param $kind i32) (param $parts i32) (param $count i32) (result i32)
+    (local $index i32) (local $part i32) (local $partLength i32) (local $assigned i32) (local $word i32)
+    (local $style i32) (local $styleLength i32)
+    (global.set $textPaintParts (local.get $parts))
+    (global.set $textPaintPartCount (local.get $count))
+    (global.set $textPaintInvalid (i32.const 0))
+    (if (i32.eq (local.get $kind) (i32.const 21))
+      (then
+        (call $textPaintEmphasisReset)
+        (call $shorthandSetValue (i32.const 0) (i32.const 0x03600f00) (i32.const 7))
+        (call $shorthandSetValue (i32.const 1) (i32.const 0x03600f00) (i32.const 7))
+        (local.set $style (call $allocateTransient (i32.add (call $textPaintPartsLength) (i32.const 1))))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (local.set $part (call $textPaintPart (local.get $index)))
+          (local.set $partLength (call $textPaintPartLength (local.get $index)))
+          (if (call $textPaintEmphasisPart (local.get $index))
+            (then
+              (if (local.get $styleLength)
+                (then
+                  (i32.store8 (i32.add (local.get $style) (local.get $styleLength)) (i32.const 32))
+                  (local.set $styleLength (i32.add (local.get $styleLength) (i32.const 1)))))
+              (memory.copy (i32.add (local.get $style) (local.get $styleLength)) (local.get $part) (local.get $partLength))
+              (local.set $styleLength (i32.add (local.get $styleLength) (local.get $partLength))))
+            (else
+              (if (i32.and (local.get $assigned) (i32.const 2)) (then (return (i32.const 0))))
+              (if (i32.eqz (call $shorthandAccept (local.get $entry) (i32.const 1) (local.get $part) (local.get $partLength)))
+                (then (return (i32.const 0))))
+              (local.set $assigned (i32.or (local.get $assigned) (i32.const 2)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $each)))
+        (if (global.get $textPaintInvalid) (then (return (i32.const 0))))
+        (if (local.get $styleLength)
+          (then (return (call $shorthandAccept (local.get $entry) (i32.const 0) (local.get $style) (local.get $styleLength)))))
+        (return (i32.const 1))))
+    (global.set $textPaintLines (i32.const 0))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $part (call $textPaintPart (local.get $index)))
+      (local.set $partLength (call $textPaintPartLength (local.get $index)))
+      (block $classified
+        (br_if $classified (call $textPaintLinePart (local.get $index)))
+        (local.set $word (i32.const 2))
+        (if (i32.lt_s (call $textPaintWord (i32.const 0x036aa750) (i32.const 5) (local.get $part) (local.get $partLength)) (i32.const 0))
+          (then
+            (local.set $word (i32.const 3))
+            (if (call $textPaintLengthPart (local.get $part) (local.get $partLength) (i32.const 1))
+              (then (local.set $word (i32.const 1))))))
+        (if (i32.and (local.get $assigned) (i32.shl (i32.const 1) (local.get $word))) (then (return (i32.const 0))))
+        (if (i32.eqz (call $shorthandAccept (local.get $entry) (local.get $word) (local.get $part) (local.get $partLength)))
+          (then (return (i32.const 0))))
+        (local.set $assigned (i32.or (local.get $assigned) (i32.shl (i32.const 1) (local.get $word)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (global.get $textPaintInvalid) (then (return (i32.const 0))))
+    (local.set $word (i32.const 1))
+    (block $initial (loop $members
+      (br_if $initial (i32.gt_u (local.get $word) (i32.const 3)))
+      (if (i32.eqz (i32.and (local.get $assigned) (i32.shl (i32.const 1) (local.get $word))))
+        (then (call $shorthandSetValue (local.get $word) (i32.const 0x03600f00) (i32.const 7))))
+      (local.set $word (i32.add (local.get $word) (i32.const 1)))
+      (br $members)))
+    (if (i32.eqz (global.get $textPaintLines))
+      (then (call $shorthandSetValue (i32.const 0) (i32.const 0x03600f00) (i32.const 7)) (return (i32.const 1))))
+    (call $textPaintLinesText)
+    (call $shorthandAccept (local.get $entry) (i32.const 0) (global.get $textPaintText) (global.get $textPaintTextLength)))
+  ;; The summed length of the parts and their separators.
+  (func $textPaintPartsLength (result i32)
+    (local $index i32) (local $length i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (global.get $textPaintPartCount)))
+      (local.set $length (i32.add (local.get $length) (i32.add (call $textPaintPartLength (local.get $index)) (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.get $length))
+
+  ;; Serializes the member values of a text-decoration (kind 20) or
+  ;; text-emphasis (kind 21) shorthand into $specifiedPointer, as Chrome
+  ;; does: a CSS-wide keyword that every member has; else each member that
+  ;; the shorthand set (an initial member is one it left out), and for
+  ;; text-decoration only the members that are not their initial values,
+  ;; none when nothing remains. Returns 0 when another CSS-wide keyword
+  ;; stands beside values.
+  (func $textPaintShorthandSerialize (param $kind i32) (result i32)
+    (local $members i32) (local $index i32) (local $keywords i32) (local $initials i32)
+    (local.set $members (select (i32.const 2) (i32.const 4) (i32.eq (local.get $kind) (i32.const 21))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $members)))
+      (if (call $specifiedCssWideKeyword (call $shorthandValuePointer (local.get $index)) (call $shorthandValueLength (local.get $index)))
+        (then
+          (local.set $keywords (i32.add (local.get $keywords) (i32.const 1)))
+          (if (call $shorthandValueIs (local.get $index) (i32.const 0x03600f00) (i32.const 7))
+            (then (local.set $initials (i32.add (local.get $initials) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (call $specifiedStart (i32.const 64))
+    (if (i32.eq (local.get $keywords) (local.get $members))
+      (then
+        (local.set $index (i32.const 1))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $index) (local.get $members)))
+          (if (i32.eqz (call $shorthandValuesEqual (local.get $index) (i32.const 0))) (then (return (i32.const 0))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $each)))
+        (call $shorthandAppendValue (i32.const 0))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $keywords) (local.get $initials)) (then (return (i32.const 0))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $members)))
+      (if (i32.eqz (i32.or
+            (call $shorthandValueIs (local.get $index) (i32.const 0x03600f00) (i32.const 7))
+            (i32.and (i32.eq (local.get $kind) (i32.const 20)) (call $textPaintDecorationInitial (local.get $index)))))
+        (then
+          (if (global.get $specifiedLength) (then (call $specifiedByte (i32.const 32))))
+          (call $shorthandAppendValue (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (i32.eqz (global.get $specifiedLength)) (then (call $specifiedAppend (i32.const 0x03602920) (i32.const 4))))
+    (i32.const 1))
+  ;; Whether text-decoration member $index holds its initial value: none,
+  ;; auto, solid or currentcolor.
+  (func $textPaintDecorationInitial (param $index i32) (result i32)
+    (local $pointer i32) (local $length i32)
+    (local.set $pointer (call $shorthandValuePointer (local.get $index)))
+    (local.set $length (call $shorthandValueLength (local.get $index)))
+    (if (i32.eqz (local.get $index)) (then (return (call $stringsEqual (local.get $pointer) (local.get $length) (i32.const 0x03602920) (i32.const 4)))))
+    (if (i32.eq (local.get $index) (i32.const 1)) (then (return (call $stringsEqual (local.get $pointer) (local.get $length) (i32.const 0x036aa771) (i32.const 4)))))
+    (if (i32.eq (local.get $index) (i32.const 2)) (then (return (call $stringsEqual (local.get $pointer) (local.get $length) (i32.const 0x036aa751) (i32.const 5)))))
+    (call $stringsEqual (local.get $pointer) (local.get $length) (i32.const 0x036ac02d) (i32.const 12)))
+
+  ;; ---- Computed read-back (computed-readback.watpart) ----
+
+  ;; Descriptors $textPaintReadbackFirst onward, at table offset
+  ;; $textPaintReadbackOffset, 36 bytes each: textDecorationStyle,
+  ;; textDecorationThickness, textUnderlineOffset, textUnderlinePosition,
+  ;; textDecorationSkipInk, textEmphasisStyle, textEmphasisColor and
+  ;; textEmphasisPosition, which the computed declaration enumerates, then
+  ;; the text-emphasis shorthand, which it does not. Their names and
+  ;; initial values follow the descriptors.
+  (global $textPaintReadbackFirst i32 (i32.const 247))
+  (global $textPaintReadbackOffset i32 (i32.const 13600))
+  (global $textPaintReadbackCount i32 (i32.const 11))
+  (global $textPaintReadbackSize i32 (i32.const 608))
+  (data (i32.const 0x036c8300)
+    "textDecorationStyletextDecorationThicknesstextUnderlineOffsettextUnderlinePosition"
+    "textDecorationSkipInktextEmphasisStyletextEmphasisColortextEmphasisPositiontextShadow"
+    "paintOrdertextEmphasissolidautoovernonenormal")
+  ;; Name offset and length, mode, unit, default offset and length of each
+  ;; descriptor (default offsets past 7000 are in the readback table; 7700
+  ;; is its currentcolor; smaller ones are in the names block), as i32s.
+  (data (i32.const 0x036c8a00)
+    "\00\00\00\00\13\00\00\00\00\00\00\00\00\00\00\00\bd\00\00\00\05\00\00\00"
+    "\13\00\00\00\17\00\00\00\00\00\00\00\01\00\00\00\c2\00\00\00\04\00\00\00"
+    "\2a\00\00\00\13\00\00\00\00\00\00\00\01\00\00\00\c2\00\00\00\04\00\00\00"
+    "\3d\00\00\00\15\00\00\00\00\00\00\00\00\00\00\00\c2\00\00\00\04\00\00\00"
+    "\52\00\00\00\15\00\00\00\00\00\00\00\00\00\00\00\c2\00\00\00\04\00\00\00"
+    "\67\00\00\00\11\00\00\00\00\00\00\00\00\00\00\00\ca\00\00\00\04\00\00\00"
+    "\78\00\00\00\11\00\00\00\03\00\00\00\01\00\00\00\14\1e\00\00\0c\00\00\00"
+    "\89\00\00\00\14\00\00\00\00\00\00\00\00\00\00\00\c6\00\00\00\04\00\00\00"
+    "\9d\00\00\00\0a\00\00\00\5c\00\00\00\00\00\00\00\ca\00\00\00\04\00\00\00"
+    "\a7\00\00\00\0a\00\00\00\00\00\00\00\00\00\00\00\ce\00\00\00\06\00\00\00"
+    "\b1\00\00\00\0c\00\00\00\5b\00\00\00\00\00\00\00\ca\00\00\00\04\00\00\00")
+  ;; The computed text-shadow (mode 92): none, or each shadow's color, then
+  ;; its offsets and blur in pixels, as Chrome writes them.
+  (func $textPaintShadowReadback (param $store i32)
+    (local $entry i32) (local $arena i32) (local $slot i32) (local $index i32) (local $component i32)
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x036c8800) (i32.const 14)))
+    (if (i32.or (i32.eqz (local.get $entry))
+          (i32.or (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (i32.eqz (i32.load offset=28 (local.get $entry)))))
+      (then (call $serializeEmit (i32.const 0x03602920) (i32.const 4)) (return)))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (block $done (loop $shadows
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $entry))))
+      (if (local.get $index) (then (call $serializeEmitByte (i32.const 44)) (call $serializeEmitByte (i32.const 32))))
+      (local.set $slot (i32.add (i32.add (local.get $arena) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))) (i32.const 4)))
+      ;; A color outside the legacy forms keeps Chrome's text after its
+      ;; 32 bytes of components (fields.watpart $fieldResolveSlotColor).
+      (if (i32.gt_u (i32.load offset=56 (local.get $slot)) (i32.const 32))
+        (then (call $serializeEmit (i32.add (local.get $arena) (i32.add (i32.load offset=52 (local.get $slot)) (i32.const 32)))
+          (i32.sub (i32.load offset=56 (local.get $slot)) (i32.const 32))))
+        (else (call $readbackColor (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))))))
+      (local.set $component (i32.const 0))
+      (block $lengthsDone (loop $lengths
+        (br_if $lengthsDone (i32.ge_u (local.get $component) (i32.const 3)))
+        (call $serializeEmitByte (i32.const 32))
+        (call $readbackPixels (f64.load (i32.add (local.get $slot) (i32.add (i32.const 8) (i32.mul (local.get $component) (i32.const 8))))))
+        (local.set $component (i32.add (local.get $component) (i32.const 1)))
+        (br $lengths)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $shadows))))
+
+  (func $textPaintReadbackInit (param $table i32)
+    (local $index i32) (local $row i32) (local $descriptor i32) (local $names i32) (local $default i32)
+    (local.set $names (i32.add (global.get $textPaintReadbackOffset) (i32.mul (global.get $textPaintReadbackCount) (i32.const 36))))
+    (memory.copy (i32.add (local.get $table) (local.get $names)) (i32.const 0x036c8300) (i32.const 212))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (global.get $textPaintReadbackCount)))
+      (local.set $row (i32.add (i32.const 0x036c8a00) (i32.mul (local.get $index) (i32.const 24))))
+      (local.set $descriptor (i32.add (local.get $table)
+        (i32.add (global.get $textPaintReadbackOffset) (i32.mul (local.get $index) (i32.const 36)))))
+      (memory.fill (local.get $descriptor) (i32.const 0) (i32.const 36))
+      (local.set $default (i32.load offset=16 (local.get $row)))
+      (if (i32.lt_u (local.get $default) (i32.const 7000))
+        (then (local.set $default (i32.add (local.get $names) (local.get $default)))))
+      (call $readbackShorthandDescriptor (local.get $descriptor)
+        (i32.add (local.get $names) (i32.load (local.get $row))) (i32.load offset=4 (local.get $row))
+        (i32.load offset=8 (local.get $row)) (i32.const 0)
+        (local.get $default) (i32.load offset=20 (local.get $row)))
+      (i32.store offset=32 (local.get $descriptor) (i32.load offset=12 (local.get $row)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+  (func $textPaintReadbackDescriptor (param $index i32) (result i32)
+    (i32.add (global.get $readbackTable)
+      (i32.add (global.get $textPaintReadbackOffset)
+        (i32.mul (i32.sub (local.get $index) (global.get $textPaintReadbackFirst)) (i32.const 36)))))
+
+  ;; The computed value of a store field slot named [$name, $name +
+  ;; $length), or 0.
+  (func $textPaintSlot (param $store i32) (param $name i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $storeFind (local.get $store) (local.get $name) (local.get $length)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 1)) (then (return (i32.const 0))))
+    (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+  ;; Whether a slot is a string equal to the text.
+  (func $textPaintSlotIs (param $arena i32) (param $slot i32) (param $text i32) (param $length i32) (result i32)
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 0))))
+    (call $selectorStringEqual (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))) (i32.load offset=56 (local.get $slot))
+      (local.get $text) (local.get $length) (i32.const 1)))
+
+  ;; ---- Emphasis marks of a text record ----
+  ;; The mark character of each shape, filled then open (CSS Text
+  ;; Decoration 3, 3.1): dot, circle, double-circle, triangle, sesame.
+  (data (i32.const 0x036c8c00)
+    "\22\20\00\00\e6\25\00\00\cf\25\00\00\cb\25\00\00\c9\25\00\00"
+    "\ce\25\00\00\b2\25\00\00\b3\25\00\00\45\fe\00\00\46\fe\00\00")
+  ;; Writes the text record's emphasis mark (layout.js
+  ;; LAYOUT_NODE_OFFSET_TEXT_EMPHASIS_*), from the text's computed
+  ;; text-emphasis-style, -position and -color: the mark's character (the
+  ;; character of the shape and fill, or the first character of a string;
+  ;; 0 for none), the side, and the color (the text's color for
+  ;; currentcolor). Gives the engine the General_Category P table
+  ;; (scene-text.watpart), which decides the characters that take a mark.
+  (func $textEmphasisWrite
+    (local $store i32) (local $arena i32) (local $slot i32) (local $text i32) (local $length i32)
+    (local $open i32) (local $shape i32) (local $codePoint i32) (local $flags i32) (local $component i32)
+    (local $color i32)
+    (local.set $store (call $engineStore))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036c8060) (i32.const 17)))
+    (if (i32.eqz (local.get $slot)) (then (return)))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return)))
+    (local.set $text (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))))
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (if (i32.eqz (local.get $length)) (then (return)))
+    (if (i32.eq (i32.load8_u (local.get $text)) (i32.const 34))
+      (then
+        ;; A string: its first character; an empty string has no mark.
+        (if (i32.le_u (local.get $length) (i32.const 2)) (then (return)))
+        (local.set $codePoint (call $cssUnicodeRead (i32.add (local.get $text) (i32.const 1))
+          (i32.add (local.get $text) (i32.sub (local.get $length) (i32.const 1))))))
+      (else
+        ;; The computed form: open or nothing, then the shape.
+        (if (i32.gt_u (local.get $length) (i32.const 5))
+          (then
+            (if (call $selectorStringEqual (local.get $text) (i32.const 4) (i32.const 0x036c81e8) (i32.const 4) (i32.const 1))
+              (then
+                (local.set $open (i32.const 1))
+                (local.set $text (i32.add (local.get $text) (i32.const 5)))
+                (local.set $length (i32.sub (local.get $length) (i32.const 5)))))))
+        (local.set $shape (call $textPaintWord (i32.const 0x036c81f0) (i32.const 5) (local.get $text) (local.get $length)))
+        (if (i32.lt_s (local.get $shape) (i32.const 0)) (then (return)))
+        (local.set $codePoint (i32.load (i32.add (i32.const 0x036c8c00)
+          (i32.shl (i32.add (i32.shl (local.get $shape) (i32.const 1)) (local.get $open)) (i32.const 2)))))))
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_EMPHASIS_MARK) (local.get $codePoint))
+    ;; The side: the computed position starts with under for under.
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036c8100) (i32.const 20)))
+    (if (local.get $slot)
+      (then
+        (if (i32.and (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 4))
+              (i32.ge_u (i32.load offset=56 (local.get $slot)) (i32.const 5)))
+          (then
+            (if (call $selectorStringEqual (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))) (i32.const 5)
+                  (i32.const 0x036c8226) (i32.const 5) (i32.const 1))
+              (then (local.set $flags (global.get $ENGINE_TEXT_EMPHASIS_UNDER))))))))
+    ;; The color: a resolved color other than currentcolor, as RGBA8.
+    (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_TEXT_EMPHASIS_CURRENT_COLOR)))
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036c8080) (i32.const 17)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 17)))
+      (then
+        (if (i32.eqz (call $stringsEqual (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))) (i32.load offset=56 (local.get $slot))
+              (i32.const 0x036e111a) (i32.const 12)))
+          (then
+            (local.set $flags (i32.xor (local.get $flags) (global.get $ENGINE_TEXT_EMPHASIS_CURRENT_COLOR)))
+            (block $done (loop $components
+              (br_if $done (i32.ge_u (local.get $component) (i32.const 4)))
+              (local.set $color (i32.or (local.get $color)
+                (i32.shl (i32.trunc_sat_f64_u (f64.nearest (f64.mul
+                  (f64.min (f64.const 1) (f64.max (f64.const 0)
+                    (f64.load offset=8 (i32.add (local.get $slot) (i32.shl (local.get $component) (i32.const 3))))))
+                  (f64.const 255))))
+                  (i32.shl (local.get $component) (i32.const 3)))))
+              (local.set $component (i32.add (local.get $component) (i32.const 1)))
+              (br $components)))))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_EMPHASIS_FLAGS) (local.get $flags))
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_EMPHASIS_COLOR) (local.get $color))
+    (call $sceneUnicodeEnsure)
+    (global.set $renderer_engine_emphasisPunctuationTable
+      (i32.add (global.get $sceneUnicodeBase) (global.get $scenePunctuationOffset)))
+    (global.set $renderer_engine_emphasisPunctuationCount (global.get $scenePunctuationCount)))
+  (global $textPaintWritten (mut i32) (i32.const 0))
+  (func $textPaintSeparate
+    (if (global.get $textPaintWritten) (then (call $serializeEmitByte (i32.const 32))))
+    (global.set $textPaintWritten (i32.const 1)))
+
+  ;; The computed text-decoration (mode 32): the lines unless none, the
+  ;; thickness unless auto, the style unless solid and the color unless
+  ;; currentcolor; none when nothing remains.
+  (func $textPaintDecorationReadback (param $store i32) (param $arena i32)
+    (local $slot i32)
+    (global.set $textPaintWritten (i32.const 0))
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x03607430) (i32.const 14)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0))
+          (i32.eqz (call $textPaintSlotIs (local.get $arena) (local.get $slot) (i32.const 0x03602920) (i32.const 4))))
+      (then
+        (call $textPaintSeparate)
+        (call $readbackSlot (local.get $arena) (local.get $slot) (i32.const 0) (i32.const 0))))
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036c8020) (i32.const 23)))
+    (if (local.get $slot)
+      (then
+        (call $textPaintSeparate)
+        (call $readbackSlot (local.get $arena) (local.get $slot) (i32.const 1) (i32.const 0))))
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036c8040) (i32.const 19)))
+    (if (i32.and (i32.ne (local.get $slot) (i32.const 0))
+          (i32.eqz (call $textPaintSlotIs (local.get $arena) (local.get $slot) (i32.const 0x036aa751) (i32.const 5))))
+      (then
+        (call $textPaintSeparate)
+        (call $readbackSlot (local.get $arena) (local.get $slot) (i32.const 0) (i32.const 0))))
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036e1c00) (i32.const 19)))
+    (if (local.get $slot)
+      (then
+        (if (i32.eqz (i32.and (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 17))
+              (call $stringsEqual (i32.add (local.get $arena) (i32.load offset=52 (local.get $slot))) (i32.load offset=56 (local.get $slot))
+                (i32.const 0x036e111a) (i32.const 12))))
+          (then
+            (call $textPaintSeparate)
+            (call $readbackSlot (local.get $arena) (local.get $slot) (i32.const 0) (i32.const 1))))))
+    (if (i32.eqz (global.get $textPaintWritten))
+      (then (call $serializeEmit (i32.const 0x03602920) (i32.const 4)))))
+
+  ;; The computed text-emphasis (mode 91): the style, none when absent,
+  ;; then the color.
+  (func $textPaintEmphasisReadback (param $record i32) (param $store i32) (param $arena i32)
+    (local $slot i32)
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036c8060) (i32.const 17)))
+    (if (local.get $slot)
+      (then (call $readbackSlot (local.get $arena) (local.get $slot) (i32.const 0) (i32.const 0)))
+      (else (call $serializeEmit (i32.const 0x03602920) (i32.const 4))))
+    (call $serializeEmitByte (i32.const 32))
+    (local.set $slot (call $textPaintSlot (local.get $store) (i32.const 0x036c8080) (i32.const 17)))
+    (if (local.get $slot)
+      (then (call $readbackSlot (local.get $arena) (local.get $slot) (i32.const 0) (i32.const 1)))
+      (else (call $readbackColor (i32.add (local.get $record) (i32.const 40))))))

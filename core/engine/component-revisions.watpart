@@ -1,0 +1,1579 @@
+  ;; Retained component instances, the serialized steps that change them,
+  ;; and the revisions that the steps publish
+  ;; (docs/design/component-rendering.md#retained-transitions).
+  ;;
+  ;; A step is a transition (the caller's applicator mutates the live
+  ;; instance) or a reset (the host replaces the instance from its source).
+  ;; The core keeps one queue of steps for each instance and gives the host
+  ;; one step at a time (revision_step_next). The host runs the step and
+  ;; reports what happened; the core decides whether the step publishes a
+  ;; revision, fails, or was cancelled, and which step runs next. The core
+  ;; reads no parameter values: the applicator is caller JavaScript.
+  ;;
+  ;; A handle is an i64: the core identity in the high 32 bits, the record
+  ;; kind in bits 28 to 31, and the serial in bits 0 to 27. A handle of
+  ;; another core, of another kind, or of a record that ended throws.
+
+  ;; Handle kinds.
+  (global $REVISION_HANDLE_INSTANCE i32 (i32.const 1))
+  (global $REVISION_HANDLE_STEP i32 (i32.const 2))
+  (global $REVISION_HANDLE_REVISION i32 (i32.const 3))
+  ;; Kinds 4 to 6 are the native projections (native-projections.watpart).
+  (global $REVISION_HANDLE_SELECTION i32 (i32.const 7))
+  (global $REVISION_HANDLE_OBSERVATION i32 (i32.const 8))
+  (global $REVISION_HANDLE_PLACEMENT i32 (i32.const 9))
+  (global $REVISION_SERIAL_LIMIT i32 (i32.const 0x0fffffff))
+  ;; Limits and the observable default of the settlement limit.
+  (global $REVISION_QUEUE_LIMIT i32 (i32.const 4096))
+  (global $REVISION_SETTLEMENT_DEFAULT_MILLISECONDS i32 (i32.const 10000))
+  (global $REVISION_SETTLEMENT_MAXIMUM_MILLISECONDS i32 (i32.const 600000))
+  ;; The outcomes of the last finished steps of the core, so that a late
+  ;; settlement of a cancelled step publishes nothing without an error.
+  (global $REVISION_FINISHED_RING_COUNT i32 (i32.const 64))
+  (global $REVISION_OUTCOME_PUBLISHED i32 (i32.const 1))
+  (global $REVISION_OUTCOME_FAILED i32 (i32.const 2))
+  (global $REVISION_OUTCOME_CANCELLED i32 (i32.const 3))
+  ;; The results of revision_step_applied and revision_step_settle: 0, the
+  ;; step publishes nothing now; PUBLISHED, the revision record is in the
+  ;; output; FAILED, the finish list is in the output.
+  (global $REVISION_REPORT_PUBLISHED i32 (i32.const 1))
+  (global $REVISION_REPORT_FAILED i32 (i32.const 2))
+  ;; Step kinds.
+  (global $REVISION_STEP_TRANSITION i32 (i32.const 1))
+  (global $REVISION_STEP_RESET i32 (i32.const 2))
+  ;; Step states. A step in APPLYING runs its applicator or its reset now.
+  ;; DEFERRED: the applicator asked for settlement and still runs.
+  ;; SETTLED: it asked and settled before it returned. AWAITING: it
+  ;; returned and waits for its settlement.
+  (global $REVISION_STEP_QUEUED i32 (i32.const 1))
+  (global $REVISION_STEP_APPLYING i32 (i32.const 2))
+  (global $REVISION_STEP_DEFERRED i32 (i32.const 3))
+  (global $REVISION_STEP_SETTLED i32 (i32.const 4))
+  (global $REVISION_STEP_AWAITING i32 (i32.const 5))
+  ;; Failure causes. The host reports APPLICATOR and SETTLEMENT; the core
+  ;; decides the others.
+  (global $REVISION_CAUSE_APPLICATOR i32 (i32.const 1))
+  (global $REVISION_CAUSE_PROMISE i32 (i32.const 2))
+  (global $REVISION_CAUSE_SETTLEMENT i32 (i32.const 3))
+  (global $REVISION_CAUSE_TIMEOUT i32 (i32.const 4))
+  (global $REVISION_CAUSE_CANCELLED i32 (i32.const 5))
+  (global $REVISION_CAUSE_DISPOSED i32 (i32.const 6))
+  (global $REVISION_CAUSE_RESET_FAILED i32 (i32.const 7))
+  ;; Instance states. A FAILED instance lost its state in a failed reset
+  ;; and accepts only disposal.
+  (global $REVISION_INSTANCE_LIVE i32 (i32.const 1))
+  (global $REVISION_INSTANCE_FAILED i32 (i32.const 2))
+
+  ;; Instance record.
+  (global $REVISION_INSTANCE_SIZE i32 (i32.const 44))
+  (global $REVISION_INSTANCE_NEXT i32 (i32.const 0))
+  (global $REVISION_INSTANCE_SERIAL i32 (i32.const 4))
+  (global $REVISION_INSTANCE_STATE i32 (i32.const 8))
+  (global $REVISION_INSTANCE_PUBLISHED i32 (i32.const 12))
+  (global $REVISION_INSTANCE_ORDINAL i32 (i32.const 16))
+  (global $REVISION_INSTANCE_RESETS i32 (i32.const 20))
+  (global $REVISION_INSTANCE_SINCE_RESET i32 (i32.const 24))
+  (global $REVISION_INSTANCE_ACTIVE i32 (i32.const 28))
+  (global $REVISION_INSTANCE_QUEUE_HEAD i32 (i32.const 32))
+  (global $REVISION_INSTANCE_QUEUE_TAIL i32 (i32.const 36))
+  (global $REVISION_INSTANCE_QUEUED i32 (i32.const 40))
+  ;; Step record.
+  (global $REVISION_STEP_SIZE i32 (i32.const 20))
+  (global $REVISION_STEP_NEXT i32 (i32.const 0))
+  (global $REVISION_STEP_SERIAL i32 (i32.const 4))
+  (global $REVISION_STEP_KIND i32 (i32.const 8))
+  (global $REVISION_STEP_STATE i32 (i32.const 12))
+  (global $REVISION_STEP_LIMIT i32 (i32.const 16))
+
+  ;; The published-revision record that a publication and
+  ;; revision_instance_describe write to the output registers: the
+  ;; revision handle, the instance serial, the ordinal of the revision in
+  ;; its instance (the mount publishes ordinal 1), the reset count, and
+  ;; the transitions since the last reset or the mount.
+  (global $REVISION_RECORD_SIZE i32 (i32.const 24))
+  (global $REVISION_RECORD_HANDLE i32 (i32.const 0))
+  (global $REVISION_RECORD_INSTANCE i32 (i32.const 8))
+  (global $REVISION_RECORD_ORDINAL i32 (i32.const 12))
+  (global $REVISION_RECORD_RESETS i32 (i32.const 16))
+  (global $REVISION_RECORD_SINCE_RESET i32 (i32.const 20))
+  ;; The finish list that an operation which ends steps without a
+  ;; publication writes to the output registers: a header, then one entry
+  ;; for each step that it ended. revision_step_message takes the header
+  ;; and one entry and writes the failure message.
+  (global $REVISION_FINISH_HEADER_SIZE i32 (i32.const 16))
+  (global $REVISION_FINISH_INSTANCE i32 (i32.const 0))
+  (global $REVISION_FINISH_ORDINAL i32 (i32.const 4))
+  (global $REVISION_FINISH_COUNT i32 (i32.const 8))
+  (global $REVISION_FINISH_ENTRY_SIZE i32 (i32.const 24))
+  (global $REVISION_FINISH_STEP i32 (i32.const 0))
+  (global $REVISION_FINISH_KIND i32 (i32.const 8))
+  (global $REVISION_FINISH_CAUSE i32 (i32.const 12))
+  (global $REVISION_FINISH_LIMIT i32 (i32.const 16))
+
+  (global $revisionCoreIdentity (mut i32) (i32.const 0))
+  (global $revisionInstances (mut i32) (i32.const 0))
+  (global $revisionNextSerial (mut i32) (i32.const 1))
+  (global $revisionNextRevision (mut i32) (i32.const 1))
+  (global $revisionFinished (mut i32) (i32.const 0))
+  (global $revisionFinishedCursor (mut i32) (i32.const 0))
+  (global $revisionWriter (mut i32) (i32.const 0))
+
+  ;; Message text, NUL-terminated, one string for each 0x100 bytes.
+  (data (i32.const 0x036a6000) "The handle belongs to another Sandom runtime: handle core \00")
+  (data (i32.const 0x036a6100) ", this core \00")
+  (data (i32.const 0x036a6200) "The handle names another record kind: expected kind \00")
+  (data (i32.const 0x036a6300) ", observed kind \00")
+  (data (i32.const 0x036a6400) "Component instance \00")
+  (data (i32.const 0x036a6500) " is disposed or unknown.\00")
+  (data (i32.const 0x036a6600) " lost its state in a failed reset; it accepts only dispose().\00")
+  (data (i32.const 0x036a6700) " has \00")
+  (data (i32.const 0x036a6800) " queued steps; the limit is \00")
+  (data (i32.const 0x036a6900) "The settlement limit is \00")
+  (data (i32.const 0x036a6a00) " ms; it must be from 1 to \00")
+  (data (i32.const 0x036a6b00) " ms.\00")
+  (data (i32.const 0x036a6c00) "The core issued \00")
+  (data (i32.const 0x036a6d00) " serials; the limit is \00")
+  (data (i32.const 0x036a6e00) "Step \00")
+  (data (i32.const 0x036a6f00) " is not the running step of component instance \00")
+  (data (i32.const 0x036a7000) " cannot defer its settlement: it is not in its applicator, or it deferred already.\00")
+  (data (i32.const 0x036a7100) " was settled again, or settled without deferSettlement(); a step settles once.\00")
+  (data (i32.const 0x036a7200) "Revision \00")
+  (data (i32.const 0x036a7300) " is stale: component instance \00")
+  (data (i32.const 0x036a8d00) " publishes revision \00")
+  (data (i32.const 0x036a7400) "The host has not named the core identity; it calls revision_core_identify first.\00")
+  (data (i32.const 0x036a7500) " was never published: this core published \00")
+  (data (i32.const 0x036a7600) " revisions.\00")
+  (data (i32.const 0x036a7700) ".\00")
+  (data (i32.const 0x036a7800) "The core identity is \00")
+  (data (i32.const 0x036a7900) "; it cannot change to \00")
+  (data (i32.const 0x036a7a00) "The revision records need \00")
+  (data (i32.const 0x036a7b00) " bytes, and the allocator refused them.\00")
+  (data (i32.const 0x036a7c00) "Transition \00")
+  (data (i32.const 0x036a7d00) "Reset \00")
+  (data (i32.const 0x036a7e00) " of component instance \00")
+  (data (i32.const 0x036a7f00) " failed in its applicator\00")
+  (data (i32.const 0x036a8000) " returned a Promise from its applicator; call context.deferSettlement() and settle() when the update completes\00")
+  (data (i32.const 0x036a8100) " failed during its settlement\00")
+  (data (i32.const 0x036a8200) " did not settle within \00")
+  (data (i32.const 0x036a8300) " ms\00")
+  (data (i32.const 0x036a8400) " was cancelled\00")
+  (data (i32.const 0x036a8500) " was cancelled because the instance was disposed.\00")
+  (data (i32.const 0x036a8600) " was cancelled because a reset of the instance failed.\00")
+  (data (i32.const 0x036a8700) "; revision \00")
+  (data (i32.const 0x036a8800) " stays published.\00")
+  (data (i32.const 0x036a8900) " failed; the instance lost its state and accepts only dispose().\00")
+  (data (i32.const 0x036a8a00) "The step cause \00")
+  (data (i32.const 0x036a8b00) " is not a cause that the host reports.\00")
+
+  ;; Message writer: appends text and decimals in transient memory.
+  (func $revisionWriteStart
+    (global.set $revisionWriter (call $allocateTransient (i32.const 512))))
+  (func $revisionWriteText (param $text i32)
+    (local $byte i32)
+    (block $end (loop $copy
+      (local.set $byte (i32.load8_u (local.get $text)))
+      (br_if $end (i32.eqz (local.get $byte)))
+      (i32.store8 (global.get $revisionWriter) (local.get $byte))
+      (global.set $revisionWriter (i32.add (global.get $revisionWriter) (i32.const 1)))
+      (local.set $text (i32.add (local.get $text) (i32.const 1)))
+      (br $copy))))
+  ;; An unsigned decimal of a u32.
+  (func $revisionWriteNumber (param $value i32)
+    (local $digits i64) (local $count i32) (local $remaining i64) (local $index i32)
+    (local.set $remaining (i64.extend_i32_u (local.get $value)))
+    (loop $count
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $remaining (i64.div_u (local.get $remaining) (i64.const 10)))
+      (br_if $count (i64.ne (local.get $remaining) (i64.const 0))))
+    (local.set $remaining (i64.extend_i32_u (local.get $value)))
+    (local.set $index (local.get $count))
+    (loop $write
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (i32.store8 (i32.add (global.get $revisionWriter) (local.get $index))
+        (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $remaining) (i64.const 10)))))
+      (local.set $remaining (i64.div_u (local.get $remaining) (i64.const 10)))
+      (br_if $write (i32.gt_u (local.get $index) (i32.const 0))))
+    (global.set $revisionWriter (i32.add (global.get $revisionWriter) (local.get $count))))
+  ;; Text, a number, text: the common shape of the messages.
+  (func $revisionWriteTriple (param $before i32) (param $value i32) (param $after i32)
+    (call $revisionWriteText (local.get $before))
+    (call $revisionWriteNumber (local.get $value))
+    (call $revisionWriteText (local.get $after)))
+  ;; Ends the message as the error of the operation. The host reads it
+  ;; with statusRaw, so the message is complete as written.
+  (func $revisionFail (param $kind i32) (param $start i32)
+    (call $setError (local.get $kind) (local.get $start)
+      (i32.sub (global.get $revisionWriter) (local.get $start)) (i32.const 0) (i32.const 0)))
+
+  (func $revisionErrorTwo (param $kind i32)
+    (param $first i32) (param $a i32) (param $second i32) (param $b i32) (param $last i32)
+    (local $start i32)
+    (call $revisionWriteStart)
+    (local.set $start (global.get $revisionWriter))
+    (call $revisionWriteTriple (local.get $first) (local.get $a) (local.get $second))
+    (call $revisionWriteNumber (local.get $b))
+    (call $revisionWriteText (local.get $last))
+    (call $revisionFail (local.get $kind) (local.get $start)))
+  (func $revisionErrorOne (param $kind i32) (param $first i32) (param $a i32) (param $last i32)
+    (local $start i32)
+    (call $revisionWriteStart)
+    (local.set $start (global.get $revisionWriter))
+    (call $revisionWriteTriple (local.get $first) (local.get $a) (local.get $last))
+    (call $revisionFail (local.get $kind) (local.get $start)))
+
+  (func $revisionAllocate (param $bytes i32) (result i32)
+    (local $pointer i32)
+    (local.set $pointer (call $tryAllocate (local.get $bytes)))
+    (if (i32.eqz (local.get $pointer))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_LIMIT_EXCEEDED)
+          (i32.const 0x036a7a00) (local.get $bytes) (i32.const 0x036a7b00))
+        (return (i32.const 0))))
+    (memory.fill (local.get $pointer) (i32.const 0) (local.get $bytes))
+    (local.get $pointer))
+
+  ;; The next instance or step serial; -1 with the error set at the limit.
+  (func $revisionSerial (result i32)
+    (local $serial i32)
+    (local.set $serial (global.get $revisionNextSerial))
+    (if (i32.gt_u (local.get $serial) (global.get $REVISION_SERIAL_LIMIT))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_LIMIT_EXCEEDED)
+          (i32.const 0x036a6c00) (local.get $serial) (i32.const 0x036a6d00)
+          (global.get $REVISION_SERIAL_LIMIT) (i32.const 0x036a7700))
+        (return (i32.const -1))))
+    (global.set $revisionNextSerial (i32.add (local.get $serial) (i32.const 1)))
+    (local.get $serial))
+
+  (func $revisionHandle (param $kind i32) (param $serial i32) (result i64)
+    (i64.or
+      (i64.shl (i64.extend_i32_u (global.get $revisionCoreIdentity)) (i64.const 32))
+      (i64.extend_i32_u
+        (i32.or (i32.shl (local.get $kind) (i32.const 28)) (local.get $serial)))))
+
+  ;; The serial of a handle of `kind`; -1 with the error set.
+  (func $revisionDecode (param $handle i64) (param $kind i32) (result i32)
+    (local $core i32) (local $observed i32)
+    (local.set $core (i32.wrap_i64 (i64.shr_u (local.get $handle) (i64.const 32))))
+    (if (i32.or (i32.eqz (global.get $revisionCoreIdentity))
+          (i32.ne (local.get $core) (global.get $revisionCoreIdentity)))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_INVALID_HANDLE)
+          (i32.const 0x036a6000) (local.get $core) (i32.const 0x036a6100)
+          (global.get $revisionCoreIdentity) (i32.const 0x036a7700))
+        (return (i32.const -1))))
+    (local.set $observed (i32.shr_u (i32.wrap_i64 (local.get $handle)) (i32.const 28)))
+    (if (i32.ne (local.get $observed) (local.get $kind))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_INVALID_HANDLE)
+          (i32.const 0x036a6200) (local.get $kind) (i32.const 0x036a6300)
+          (local.get $observed) (i32.const 0x036a7700))
+        (return (i32.const -1))))
+    (i32.and (i32.wrap_i64 (local.get $handle)) (global.get $REVISION_SERIAL_LIMIT)))
+
+  (func $revisionInstanceFind (param $serial i32) (result i32)
+    (local $instance i32)
+    (local.set $instance (global.get $revisionInstances))
+    (block $missing (loop $walk
+      (br_if $missing (i32.eqz (local.get $instance)))
+      (if (i32.eq (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)) (local.get $serial))
+        (then (return (local.get $instance))))
+      (local.set $instance (i32.load offset=$REVISION_INSTANCE_NEXT (local.get $instance)))
+      (br $walk)))
+    (i32.const 0))
+
+  ;; The record of a live or failed instance handle; 0 with the error set.
+  (func $revisionInstanceRequire (param $handle i64) (result i32)
+    (local $serial i32) (local $instance i32)
+    (local.set $serial (call $revisionDecode (local.get $handle) (global.get $REVISION_HANDLE_INSTANCE)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $instance (call $revisionInstanceFind (local.get $serial)))
+    (if (i32.eqz (local.get $instance))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+          (i32.const 0x036a6400) (local.get $serial) (i32.const 0x036a6500))
+        (return (i32.const 0))))
+    (local.get $instance))
+
+  ;; As $revisionInstanceRequire, and the instance must be live.
+  (func $revisionInstanceRequireLive (param $handle i64) (result i32)
+    (local $instance i32)
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load offset=$REVISION_INSTANCE_STATE (local.get $instance)) (global.get $REVISION_INSTANCE_FAILED))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+          (i32.const 0x036a6400) (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance))
+          (i32.const 0x036a6600))
+        (return (i32.const 0))))
+    (local.get $instance))
+
+  ;; The running step of `instance` that `handle` names; 0 with the error
+  ;; set. A step that finished as cancelled gives 0 without an error and
+  ;; sets $revisionStepCancelled, so a late report publishes nothing.
+  (global $revisionStepCancelled (mut i32) (i32.const 0))
+  (func $revisionActiveStep (param $instance i32) (param $handle i64) (result i32)
+    (local $serial i32) (local $step i32)
+    (global.set $revisionStepCancelled (i32.const 0))
+    (local.set $serial (call $revisionDecode (local.get $handle) (global.get $REVISION_HANDLE_STEP)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)))
+    (if (i32.and (i32.ne (local.get $step) (i32.const 0))
+          (i32.eq (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (local.get $serial)))
+      (then (return (local.get $step))))
+    (if (i32.eq (call $revisionFinishedOutcome (local.get $serial)) (global.get $REVISION_OUTCOME_CANCELLED))
+      (then
+        (global.set $revisionStepCancelled (i32.const 1))
+        (return (i32.const 0))))
+    (call $revisionErrorTwo (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+      (i32.const 0x036a6e00) (local.get $serial) (i32.const 0x036a6f00)
+      (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)) (i32.const 0x036a7700))
+    (i32.const 0))
+
+  ;; The finished-step ring: 8-byte entries {serial, outcome}.
+  (func $revisionFinishedRecord (param $serial i32) (param $outcome i32)
+    (local $entry i32)
+    (if (i32.eqz (global.get $revisionFinished))
+      (then
+        (global.set $revisionFinished
+          (call $tryAllocate (i32.mul (global.get $REVISION_FINISHED_RING_COUNT) (i32.const 8))))
+        ;; Without the ring a late settlement of a cancelled step throws
+        ;; as a second settlement; nothing publishes either way.
+        (if (i32.eqz (global.get $revisionFinished)) (then (return)))
+        (memory.fill (global.get $revisionFinished) (i32.const 0)
+          (i32.mul (global.get $REVISION_FINISHED_RING_COUNT) (i32.const 8)))))
+    (local.set $entry (i32.add (global.get $revisionFinished)
+      (i32.mul (global.get $revisionFinishedCursor) (i32.const 8))))
+    (i32.store (local.get $entry) (local.get $serial))
+    (i32.store offset=4 (local.get $entry) (local.get $outcome))
+    (global.set $revisionFinishedCursor
+      (i32.rem_u (i32.add (global.get $revisionFinishedCursor) (i32.const 1))
+        (global.get $REVISION_FINISHED_RING_COUNT))))
+  (func $revisionFinishedOutcome (param $serial i32) (result i32)
+    (local $index i32) (local $entry i32)
+    (if (i32.eqz (global.get $revisionFinished)) (then (return (i32.const 0))))
+    (block $done (loop $walk
+      (br_if $done (i32.ge_u (local.get $index) (global.get $REVISION_FINISHED_RING_COUNT)))
+      (local.set $entry (i32.add (global.get $revisionFinished) (i32.mul (local.get $index) (i32.const 8))))
+      (if (i32.eq (i32.load (local.get $entry)) (local.get $serial))
+        (then (return (i32.load offset=4 (local.get $entry)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $walk)))
+    (i32.const 0))
+
+  ;; Writes the published-revision record of `instance` to the output.
+  (func $revisionDescribe (param $instance i32)
+    (local $record i32)
+    (local.set $record (call $allocateTransient (global.get $REVISION_RECORD_SIZE)))
+    (i64.store offset=$REVISION_RECORD_HANDLE (local.get $record)
+      (call $revisionHandle (global.get $REVISION_HANDLE_REVISION)
+        (i32.load offset=$REVISION_INSTANCE_PUBLISHED (local.get $instance))))
+    (i32.store offset=$REVISION_RECORD_INSTANCE (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+    (i32.store offset=$REVISION_RECORD_ORDINAL (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_ORDINAL (local.get $instance)))
+    (i32.store offset=$REVISION_RECORD_RESETS (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_RESETS (local.get $instance)))
+    (i32.store offset=$REVISION_RECORD_SINCE_RESET (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_SINCE_RESET (local.get $instance)))
+    (call $setStringOutput (local.get $record) (global.get $REVISION_RECORD_SIZE)))
+
+  ;; Publishes the next revision of `instance`; 0 with the error set when
+  ;; the revision serials are exhausted.
+  (func $revisionPublishRevision (param $instance i32) (result i32)
+    (local $serial i32)
+    (local.set $serial (global.get $revisionNextRevision))
+    (if (i32.gt_u (local.get $serial) (global.get $REVISION_SERIAL_LIMIT))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_LIMIT_EXCEEDED)
+          (i32.const 0x036a6c00) (local.get $serial) (i32.const 0x036a6d00)
+          (global.get $REVISION_SERIAL_LIMIT) (i32.const 0x036a7700))
+        (return (i32.const 0))))
+    (global.set $revisionNextRevision (i32.add (local.get $serial) (i32.const 1)))
+    (i32.store offset=$REVISION_INSTANCE_PUBLISHED (local.get $instance) (local.get $serial))
+    (i32.store offset=$REVISION_INSTANCE_ORDINAL (local.get $instance)
+      (i32.add (i32.load offset=$REVISION_INSTANCE_ORDINAL (local.get $instance)) (i32.const 1)))
+    (i32.const 1))
+
+  ;; Ends the running step with `outcome` and frees it.
+  (func $revisionStepEnd (param $instance i32) (param $step i32) (param $outcome i32)
+    (call $revisionFinishedRecord (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (local.get $outcome))
+    (if (i32.eq (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)) (local.get $step))
+      (then (i32.store offset=$REVISION_INSTANCE_ACTIVE (local.get $instance) (i32.const 0))))
+    (call $free (local.get $step)))
+
+  ;; Publishes the revision of the running step: 1 with the record in the
+  ;; output, 0 with the error set.
+  (func $revisionStepPublish (param $instance i32) (param $step i32) (result i32)
+    (if (i32.eqz (call $revisionPublishRevision (local.get $instance))) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load offset=$REVISION_STEP_KIND (local.get $step)) (global.get $REVISION_STEP_RESET))
+      (then
+        (i32.store offset=$REVISION_INSTANCE_RESETS (local.get $instance)
+          (i32.add (i32.load offset=$REVISION_INSTANCE_RESETS (local.get $instance)) (i32.const 1)))
+        (i32.store offset=$REVISION_INSTANCE_SINCE_RESET (local.get $instance) (i32.const 0)))
+      (else
+        (i32.store offset=$REVISION_INSTANCE_SINCE_RESET (local.get $instance)
+          (i32.add (i32.load offset=$REVISION_INSTANCE_SINCE_RESET (local.get $instance)) (i32.const 1)))))
+    (call $revisionStepEnd (local.get $instance) (local.get $step) (global.get $REVISION_OUTCOME_PUBLISHED))
+    (call $revisionDescribe (local.get $instance))
+    (global.get $REVISION_REPORT_PUBLISHED))
+
+  ;; The finish list under construction: its header pointer.
+  (global $revisionFinishList (mut i32) (i32.const 0))
+  (func $revisionFinishStart (param $instance i32) (param $capacity i32)
+    (global.set $revisionFinishList
+      (call $allocateTransient
+        (i32.add (global.get $REVISION_FINISH_HEADER_SIZE)
+          (i32.mul (local.get $capacity) (global.get $REVISION_FINISH_ENTRY_SIZE)))))
+    (i32.store offset=$REVISION_FINISH_INSTANCE (global.get $revisionFinishList)
+      (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+    (i32.store offset=$REVISION_FINISH_ORDINAL (global.get $revisionFinishList)
+      (i32.load offset=$REVISION_INSTANCE_ORDINAL (local.get $instance)))
+    (i32.store offset=$REVISION_FINISH_COUNT (global.get $revisionFinishList) (i32.const 0)))
+  (func $revisionFinishAdd (param $step i32) (param $cause i32)
+    (local $count i32) (local $entry i32)
+    (local.set $count (i32.load offset=$REVISION_FINISH_COUNT (global.get $revisionFinishList)))
+    (local.set $entry
+      (i32.add (i32.add (global.get $revisionFinishList) (global.get $REVISION_FINISH_HEADER_SIZE))
+        (i32.mul (local.get $count) (global.get $REVISION_FINISH_ENTRY_SIZE))))
+    (i64.store offset=$REVISION_FINISH_STEP (local.get $entry)
+      (call $revisionHandle (global.get $REVISION_HANDLE_STEP) (i32.load offset=$REVISION_STEP_SERIAL (local.get $step))))
+    (i32.store offset=$REVISION_FINISH_KIND (local.get $entry) (i32.load offset=$REVISION_STEP_KIND (local.get $step)))
+    (i32.store offset=$REVISION_FINISH_CAUSE (local.get $entry) (local.get $cause))
+    (i32.store offset=$REVISION_FINISH_LIMIT (local.get $entry) (i32.load offset=$REVISION_STEP_LIMIT (local.get $step)))
+    (i32.store offset=$REVISION_FINISH_COUNT (global.get $revisionFinishList) (i32.add (local.get $count) (i32.const 1))))
+  (func $revisionFinishOutput (result i32)
+    (local $count i32)
+    (local.set $count (i32.load offset=$REVISION_FINISH_COUNT (global.get $revisionFinishList)))
+    (call $setStringOutput (global.get $revisionFinishList)
+      (i32.add (global.get $REVISION_FINISH_HEADER_SIZE)
+        (i32.mul (local.get $count) (global.get $REVISION_FINISH_ENTRY_SIZE))))
+    (local.get $count))
+
+  ;; Ends every step of `instance`, the running one first, then the queue
+  ;; in order, each with `cause`, into the finish list.
+  (func $revisionCancelAll (param $instance i32) (param $cause i32)
+    (local $step i32) (local $next i32)
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)))
+    (if (local.get $step)
+      (then
+        (call $revisionFinishAdd (local.get $step) (local.get $cause))
+        (call $revisionStepEnd (local.get $instance) (local.get $step) (global.get $REVISION_OUTCOME_CANCELLED))))
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_QUEUE_HEAD (local.get $instance)))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $step)))
+      (local.set $next (i32.load offset=$REVISION_STEP_NEXT (local.get $step)))
+      (call $revisionFinishAdd (local.get $step) (local.get $cause))
+      (call $revisionFinishedRecord (i32.load offset=$REVISION_STEP_SERIAL (local.get $step))
+        (global.get $REVISION_OUTCOME_CANCELLED))
+      (call $free (local.get $step))
+      (local.set $step (local.get $next))
+      (br $walk)))
+    (i32.store offset=$REVISION_INSTANCE_QUEUE_HEAD (local.get $instance) (i32.const 0))
+    (i32.store offset=$REVISION_INSTANCE_QUEUE_TAIL (local.get $instance) (i32.const 0))
+    (i32.store offset=$REVISION_INSTANCE_QUEUED (local.get $instance) (i32.const 0)))
+
+  (func $revisionPendingCount (param $instance i32) (result i32)
+    (i32.add (i32.load offset=$REVISION_INSTANCE_QUEUED (local.get $instance))
+      (i32.ne (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)) (i32.const 0))))
+
+  ;; The core identity: 0 until the host names it.
+  (func (export "revision_core_identity") (result i32)
+    (call $beginOperation)
+    (global.get $revisionCoreIdentity))
+
+  ;; The host names the identity of this core once, with a nonzero value
+  ;; that no other core of the process holds (a random u32). It puts the
+  ;; identity in each handle, so a handle of another runtime throws.
+  (func (export "revision_core_identify") (param $identity i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (local.get $identity))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_RANGE)
+          (i32.const 0x036a7800) (global.get $revisionCoreIdentity) (i32.const 0x036a7900)
+          (local.get $identity) (i32.const 0x036a7700))
+        (return (i32.const 0))))
+    (if (i32.and (i32.ne (global.get $revisionCoreIdentity) (i32.const 0))
+          (i32.ne (global.get $revisionCoreIdentity) (local.get $identity)))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+          (i32.const 0x036a7800) (global.get $revisionCoreIdentity) (i32.const 0x036a7900)
+          (local.get $identity) (i32.const 0x036a7700))
+        (return (i32.const 0))))
+    (global.set $revisionCoreIdentity (local.get $identity))
+    (i32.const 1))
+
+  ;; A retained instance after its mount: it publishes revision ordinal 1,
+  ;; whose record is in the output. Returns the instance handle.
+  (func (export "revision_instance_create") (result i64)
+    (local $serial i32) (local $instance i32)
+    (call $beginOperation)
+    (if (i32.eqz (global.get $revisionCoreIdentity))
+      (then
+        (call $revisionWriteStart)
+        (local.set $serial (global.get $revisionWriter))
+        (call $revisionWriteText (i32.const 0x036a7400))
+        (call $revisionFail (global.get $ERROR_KIND_INVALID_STATE_COMPLETE) (local.get $serial))
+        (return (i64.const 0))))
+    (local.set $serial (call $revisionSerial))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i64.const 0))))
+    (local.set $instance (call $revisionAllocate (global.get $REVISION_INSTANCE_SIZE)))
+    (if (i32.eqz (local.get $instance)) (then (return (i64.const 0))))
+    (i32.store offset=$REVISION_INSTANCE_SERIAL (local.get $instance) (local.get $serial))
+    (i32.store offset=$REVISION_INSTANCE_STATE (local.get $instance) (global.get $REVISION_INSTANCE_LIVE))
+    (if (i32.eqz (call $revisionPublishRevision (local.get $instance)))
+      (then (call $free (local.get $instance)) (return (i64.const 0))))
+    (i32.store offset=$REVISION_INSTANCE_NEXT (local.get $instance) (global.get $revisionInstances))
+    (global.set $revisionInstances (local.get $instance))
+    (call $revisionDescribe (local.get $instance))
+    (call $revisionHandle (global.get $REVISION_HANDLE_INSTANCE) (local.get $serial)))
+
+  ;; Writes the record of the published revision of an instance.
+  (func (export "revision_instance_describe") (param $handle i64) (result i32)
+    (local $instance i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (call $revisionDescribe (local.get $instance))
+    (i32.const 1))
+
+  ;; Queues a step of `kind` on a live instance. `limit` is the settlement
+  ;; limit in milliseconds; 0 takes the default. Returns the step handle.
+  (func (export "revision_step_enqueue")
+    (param $handle i64) (param $kind i32) (param $limit i32) (result i64)
+    (local $instance i32) (local $serial i32) (local $step i32) (local $tail i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i64.const 0))))
+    (if (i32.and (i32.ne (local.get $kind) (global.get $REVISION_STEP_TRANSITION))
+          (i32.ne (local.get $kind) (global.get $REVISION_STEP_RESET)))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_INVALID_HANDLE)
+          (i32.const 0x036a6200) (global.get $REVISION_STEP_TRANSITION) (i32.const 0x036a6300)
+          (local.get $kind) (i32.const 0x036a7700))
+        (return (i64.const 0))))
+    (if (i32.eqz (local.get $limit))
+      (then (local.set $limit (global.get $REVISION_SETTLEMENT_DEFAULT_MILLISECONDS))))
+    (if (i32.or (i32.lt_s (local.get $limit) (i32.const 1))
+          (i32.gt_s (local.get $limit) (global.get $REVISION_SETTLEMENT_MAXIMUM_MILLISECONDS)))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_RANGE)
+          (i32.const 0x036a6900) (local.get $limit) (i32.const 0x036a6a00)
+          (global.get $REVISION_SETTLEMENT_MAXIMUM_MILLISECONDS) (i32.const 0x036a6b00))
+        (return (i64.const 0))))
+    (if (i32.ge_u (i32.load offset=$REVISION_INSTANCE_QUEUED (local.get $instance)) (global.get $REVISION_QUEUE_LIMIT))
+      (then
+        (call $revisionWriteStart)
+        (local.set $tail (global.get $revisionWriter))
+        (call $revisionWriteTriple (i32.const 0x036a6400)
+          (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)) (i32.const 0x036a6700))
+        (call $revisionWriteNumber (i32.load offset=$REVISION_INSTANCE_QUEUED (local.get $instance)))
+        (call $revisionWriteText (i32.const 0x036a6800))
+        (call $revisionWriteNumber (global.get $REVISION_QUEUE_LIMIT))
+        (call $revisionWriteText (i32.const 0x036a7700))
+        (call $revisionFail (global.get $ERROR_KIND_LIMIT_EXCEEDED) (local.get $tail))
+        (return (i64.const 0))))
+    (local.set $serial (call $revisionSerial))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i64.const 0))))
+    (local.set $step (call $revisionAllocate (global.get $REVISION_STEP_SIZE)))
+    (if (i32.eqz (local.get $step)) (then (return (i64.const 0))))
+    (i32.store offset=$REVISION_STEP_SERIAL (local.get $step) (local.get $serial))
+    (i32.store offset=$REVISION_STEP_KIND (local.get $step) (local.get $kind))
+    (i32.store offset=$REVISION_STEP_STATE (local.get $step) (global.get $REVISION_STEP_QUEUED))
+    (i32.store offset=$REVISION_STEP_LIMIT (local.get $step) (local.get $limit))
+    (local.set $tail (i32.load offset=$REVISION_INSTANCE_QUEUE_TAIL (local.get $instance)))
+    (if (local.get $tail)
+      (then (i32.store offset=$REVISION_STEP_NEXT (local.get $tail) (local.get $step)))
+      (else (i32.store offset=$REVISION_INSTANCE_QUEUE_HEAD (local.get $instance) (local.get $step))))
+    (i32.store offset=$REVISION_INSTANCE_QUEUE_TAIL (local.get $instance) (local.get $step))
+    (i32.store offset=$REVISION_INSTANCE_QUEUED (local.get $instance)
+      (i32.add (i32.load offset=$REVISION_INSTANCE_QUEUED (local.get $instance)) (i32.const 1)))
+    (call $revisionHandle (global.get $REVISION_HANDLE_STEP) (local.get $serial)))
+
+  ;; The step that the host runs now: the head of the queue, which becomes
+  ;; the running step. 0 while a step runs or when the queue is empty; a
+  ;; failed instance has an empty queue, because its failure cancelled it.
+  (func (export "revision_step_next") (param $handle i64) (result i64)
+    (local $instance i32) (local $step i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i64.const 0))))
+    (if (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)) (then (return (i64.const 0))))
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_QUEUE_HEAD (local.get $instance)))
+    (if (i32.eqz (local.get $step)) (then (return (i64.const 0))))
+    (i32.store offset=$REVISION_INSTANCE_QUEUE_HEAD (local.get $instance)
+      (i32.load offset=$REVISION_STEP_NEXT (local.get $step)))
+    (if (i32.eqz (i32.load offset=$REVISION_STEP_NEXT (local.get $step)))
+      (then (i32.store offset=$REVISION_INSTANCE_QUEUE_TAIL (local.get $instance) (i32.const 0))))
+    (i32.store offset=$REVISION_INSTANCE_QUEUED (local.get $instance)
+      (i32.sub (i32.load offset=$REVISION_INSTANCE_QUEUED (local.get $instance)) (i32.const 1)))
+    (i32.store offset=$REVISION_STEP_NEXT (local.get $step) (i32.const 0))
+    (i32.store offset=$REVISION_STEP_STATE (local.get $step) (global.get $REVISION_STEP_APPLYING))
+    (i32.store offset=$REVISION_INSTANCE_ACTIVE (local.get $instance) (local.get $step))
+    (call $revisionHandle (global.get $REVISION_HANDLE_STEP)
+      (i32.load offset=$REVISION_STEP_SERIAL (local.get $step))))
+
+  ;; The applicator asks for settlement. Returns the settlement limit in
+  ;; milliseconds; the host starts its timer when the applicator returns.
+  (func (export "revision_step_defer") (param $handle i64) (param $stepHandle i64) (result i32)
+    (local $instance i32) (local $step i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $step (call $revisionActiveStep (local.get $instance) (local.get $stepHandle)))
+    (if (i32.eqz (local.get $step)) (then (return (i32.const 0))))
+    (if (i32.or (i32.ne (i32.load offset=$REVISION_STEP_STATE (local.get $step)) (global.get $REVISION_STEP_APPLYING))
+          (i32.ne (i32.load offset=$REVISION_STEP_KIND (local.get $step)) (global.get $REVISION_STEP_TRANSITION)))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+          (i32.const 0x036a6e00) (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (i32.const 0x036a7000))
+        (return (i32.const 0))))
+    (i32.store offset=$REVISION_STEP_STATE (local.get $step) (global.get $REVISION_STEP_DEFERRED))
+    (i32.load offset=$REVISION_STEP_LIMIT (local.get $step)))
+
+  ;; The applicator or the reset returned; `returnedPromise` is 1 when the
+  ;; applicator returned a thenable. A thenable signals nothing, so the
+  ;; step fails: its applicator must ask for settlement instead.
+  ;; 2: the step failed (finish list in the output). 1: the step
+  ;; published, and its record is in the output. 0: the step waits for its
+  ;; settlement, or it was cancelled while it ran.
+  (func (export "revision_step_applied")
+    (param $handle i64) (param $stepHandle i64) (param $returnedPromise i32) (result i32)
+    (local $instance i32) (local $step i32) (local $state i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $step (call $revisionActiveStep (local.get $instance) (local.get $stepHandle)))
+    (if (i32.eqz (local.get $step)) (then (return (i32.const 0))))
+    (local.set $state (i32.load offset=$REVISION_STEP_STATE (local.get $step)))
+    (if (i32.and (i32.ne (local.get $returnedPromise) (i32.const 0))
+          (i32.ne (local.get $state) (global.get $REVISION_STEP_AWAITING)))
+      (then
+        (drop (call $revisionStepFailWith (local.get $instance) (local.get $step)
+          (global.get $REVISION_CAUSE_PROMISE)))
+        (return (global.get $REVISION_REPORT_FAILED))))
+    (if (i32.eq (local.get $state) (global.get $REVISION_STEP_DEFERRED))
+      (then
+        (i32.store offset=$REVISION_STEP_STATE (local.get $step) (global.get $REVISION_STEP_AWAITING))
+        (return (i32.const 0))))
+    (if (i32.or (i32.eq (local.get $state) (global.get $REVISION_STEP_APPLYING))
+          (i32.eq (local.get $state) (global.get $REVISION_STEP_SETTLED)))
+      (then
+        (if (i32.eq (i32.load offset=$REVISION_STEP_KIND (local.get $step)) (global.get $REVISION_STEP_RESET))
+          (then (i32.store offset=$REVISION_INSTANCE_STATE (local.get $instance) (global.get $REVISION_INSTANCE_LIVE))))
+        (return (call $revisionStepPublish (local.get $instance) (local.get $step)))))
+    (call $revisionErrorTwo (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+      (i32.const 0x036a6e00) (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (i32.const 0x036a6f00)
+      (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)) (i32.const 0x036a7700))
+    (i32.const 0))
+
+  ;; The settlement handle was called. 1: the step published (record in
+  ;; the output). 0: the applicator still runs and publishes when it
+  ;; returns, or the step was cancelled and publishes nothing.
+  (func (export "revision_step_settle") (param $handle i64) (param $stepHandle i64) (result i32)
+    (local $instance i32) (local $step i32) (local $state i32) (local $serial i32)
+    (call $beginOperation)
+    (local.set $serial (call $revisionDecode (local.get $stepHandle) (global.get $REVISION_HANDLE_STEP)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    ;; A settlement after disposal or after cancellation publishes nothing.
+    (if (i32.eq (call $revisionFinishedOutcome (local.get $serial)) (global.get $REVISION_OUTCOME_CANCELLED))
+      (then (return (i32.const 0))))
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)))
+    (if (i32.or (i32.eqz (local.get $step))
+          (i32.ne (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (local.get $serial)))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+          (i32.const 0x036a6e00) (local.get $serial) (i32.const 0x036a7100))
+        (return (i32.const 0))))
+    (local.set $state (i32.load offset=$REVISION_STEP_STATE (local.get $step)))
+    (if (i32.eq (local.get $state) (global.get $REVISION_STEP_DEFERRED))
+      (then
+        (i32.store offset=$REVISION_STEP_STATE (local.get $step) (global.get $REVISION_STEP_SETTLED))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $state) (global.get $REVISION_STEP_AWAITING))
+      (then (return (call $revisionStepPublish (local.get $instance) (local.get $step)))))
+    (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+      (i32.const 0x036a6e00) (local.get $serial) (i32.const 0x036a7100))
+    (i32.const 0))
+
+  ;; Ends the running step as failed with `cause`. A failed reset leaves
+  ;; the instance without live state: it fails and cancels every queued
+  ;; step. Returns the count of ended steps; the finish list is in the
+  ;; output.
+  (func $revisionStepFailWith (param $instance i32) (param $step i32) (param $cause i32) (result i32)
+    (call $revisionFinishStart (local.get $instance)
+      (i32.add (i32.const 1) (i32.load offset=$REVISION_INSTANCE_QUEUED (local.get $instance))))
+    (call $revisionFinishAdd (local.get $step) (local.get $cause))
+    (if (i32.eq (i32.load offset=$REVISION_STEP_KIND (local.get $step)) (global.get $REVISION_STEP_RESET))
+      (then
+        (call $revisionStepEnd (local.get $instance) (local.get $step) (global.get $REVISION_OUTCOME_FAILED))
+        (i32.store offset=$REVISION_INSTANCE_STATE (local.get $instance) (global.get $REVISION_INSTANCE_FAILED))
+        (call $revisionCancelAll (local.get $instance) (global.get $REVISION_CAUSE_RESET_FAILED)))
+      (else
+        (call $revisionStepEnd (local.get $instance) (local.get $step) (global.get $REVISION_OUTCOME_FAILED))))
+    (call $revisionFinishOutput))
+
+  ;; The host reports that the running step threw: its applicator or its
+  ;; reset (CAUSE_APPLICATOR), or its settlement reported an error
+  ;; (CAUSE_SETTLEMENT). The step publishes nothing, and the live state
+  ;; stays as the step left it. Returns the count of ended steps; the
+  ;; finish list is in the output. 0: the step ended already as cancelled.
+  (func (export "revision_step_fail") (param $handle i64) (param $stepHandle i64) (param $cause i32) (result i32)
+    (local $instance i32) (local $step i32)
+    (call $beginOperation)
+    (if (i32.and (i32.ne (local.get $cause) (global.get $REVISION_CAUSE_APPLICATOR))
+          (i32.ne (local.get $cause) (global.get $REVISION_CAUSE_SETTLEMENT)))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_RANGE)
+          (i32.const 0x036a8a00) (local.get $cause) (i32.const 0x036a8b00))
+        (return (i32.const 0))))
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $step (call $revisionActiveStep (local.get $instance) (local.get $stepHandle)))
+    (if (i32.eqz (local.get $step)) (then (return (i32.const 0))))
+    (call $revisionStepFailWith (local.get $instance) (local.get $step) (local.get $cause)))
+
+  ;; The settlement timer of the running step fired. 1: the step was still
+  ;; waiting and fails (finish list in the output). 0: it ended already.
+  (func (export "revision_step_timeout") (param $handle i64) (param $stepHandle i64) (result i32)
+    (local $instance i32) (local $step i32) (local $serial i32)
+    (call $beginOperation)
+    (local.set $serial (call $revisionDecode (local.get $stepHandle) (global.get $REVISION_HANDLE_STEP)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $instance (call $revisionInstanceFind
+      (call $revisionDecode (local.get $handle) (global.get $REVISION_HANDLE_INSTANCE))))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)))
+    (if (i32.or (i32.eqz (local.get $step))
+          (i32.ne (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (local.get $serial)))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=$REVISION_STEP_STATE (local.get $step)) (global.get $REVISION_STEP_AWAITING))
+      (then (return (i32.const 0))))
+    (call $revisionFinishStart (local.get $instance) (i32.const 1))
+    (call $revisionFinishAdd (local.get $step) (global.get $REVISION_CAUSE_TIMEOUT))
+    (call $revisionStepEnd (local.get $instance) (local.get $step) (global.get $REVISION_OUTCOME_FAILED))
+    (call $revisionFinishOutput))
+
+  ;; Cancels a queued or running step of the instance. 1: the step ended
+  ;; (finish list in the output); a later settlement publishes nothing.
+  ;; 0: the step ended already.
+  (func (export "revision_step_cancel") (param $handle i64) (param $stepHandle i64) (result i32)
+    (local $instance i32) (local $serial i32) (local $step i32) (local $previous i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $serial (call $revisionDecode (local.get $stepHandle) (global.get $REVISION_HANDLE_STEP)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (call $revisionFinishStart (local.get $instance) (i32.const 1))
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_ACTIVE (local.get $instance)))
+    (if (i32.and (i32.ne (local.get $step) (i32.const 0))
+          (i32.eq (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (local.get $serial)))
+      (then
+        (call $revisionFinishAdd (local.get $step) (global.get $REVISION_CAUSE_CANCELLED))
+        (call $revisionStepEnd (local.get $instance) (local.get $step) (global.get $REVISION_OUTCOME_CANCELLED))
+        (return (call $revisionFinishOutput))))
+    (local.set $step (i32.load offset=$REVISION_INSTANCE_QUEUE_HEAD (local.get $instance)))
+    (block $missing (loop $walk
+      (br_if $missing (i32.eqz (local.get $step)))
+      (if (i32.eq (i32.load offset=$REVISION_STEP_SERIAL (local.get $step)) (local.get $serial))
+        (then
+          (if (local.get $previous)
+            (then (i32.store offset=$REVISION_STEP_NEXT (local.get $previous)
+              (i32.load offset=$REVISION_STEP_NEXT (local.get $step))))
+            (else (i32.store offset=$REVISION_INSTANCE_QUEUE_HEAD (local.get $instance)
+              (i32.load offset=$REVISION_STEP_NEXT (local.get $step)))))
+          (if (i32.eq (i32.load offset=$REVISION_INSTANCE_QUEUE_TAIL (local.get $instance)) (local.get $step))
+            (then (i32.store offset=$REVISION_INSTANCE_QUEUE_TAIL (local.get $instance) (local.get $previous))))
+          (i32.store offset=$REVISION_INSTANCE_QUEUED (local.get $instance)
+            (i32.sub (i32.load offset=$REVISION_INSTANCE_QUEUED (local.get $instance)) (i32.const 1)))
+          (call $revisionFinishAdd (local.get $step) (global.get $REVISION_CAUSE_CANCELLED))
+          (call $revisionFinishedRecord (local.get $serial) (global.get $REVISION_OUTCOME_CANCELLED))
+          (call $free (local.get $step))
+          (return (call $revisionFinishOutput))))
+      (local.set $previous (local.get $step))
+      (local.set $step (i32.load offset=$REVISION_STEP_NEXT (local.get $step)))
+      (br $walk)))
+    (i32.const 0))
+
+  ;; Disposes the instance: every running and queued step ends as
+  ;; cancelled (finish list in the output), and the instance record ends.
+  ;; Returns the count of ended steps. A second disposal throws, because
+  ;; the instance is unknown.
+  (func (export "revision_instance_dispose") (param $handle i64) (result i32)
+    (local $instance i32) (local $previous i32) (local $walk i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (call $revisionFinishStart (local.get $instance) (call $revisionPendingCount (local.get $instance)))
+    (call $revisionCancelAll (local.get $instance) (global.get $REVISION_CAUSE_DISPOSED))
+    (call $observationEndInstance (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+    (local.set $walk (global.get $revisionInstances))
+    (block $done (loop $find
+      (br_if $done (i32.eqz (local.get $walk)))
+      (if (i32.eq (local.get $walk) (local.get $instance))
+        (then
+          (if (local.get $previous)
+            (then (i32.store offset=$REVISION_INSTANCE_NEXT (local.get $previous)
+              (i32.load offset=$REVISION_INSTANCE_NEXT (local.get $instance))))
+            (else (global.set $revisionInstances
+              (i32.load offset=$REVISION_INSTANCE_NEXT (local.get $instance)))))
+          (br $done)))
+      (local.set $previous (local.get $walk))
+      (local.set $walk (i32.load offset=$REVISION_INSTANCE_NEXT (local.get $walk)))
+      (br $find)))
+    (call $free (local.get $instance))
+    (call $revisionFinishOutput))
+
+  ;; The serial of a revision handle that this core published; 0 with the
+  ;; error set.
+  (func $revisionPublishedSerial (param $revision i64) (result i32)
+    (local $serial i32)
+    (local.set $serial (call $revisionDecode (local.get $revision) (global.get $REVISION_HANDLE_REVISION)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (local.get $serial)) (i32.ge_u (local.get $serial) (global.get $revisionNextRevision)))
+      (then
+        (call $revisionErrorTwo (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+          (i32.const 0x036a7200) (local.get $serial) (i32.const 0x036a7500)
+          (i32.sub (global.get $revisionNextRevision) (i32.const 1)) (i32.const 0x036a7600))
+        (return (i32.const 0))))
+    (local.get $serial))
+
+  ;; 1 when revision `serial` is the published revision of `instance`; 0
+  ;; with the error naming the published one.
+  (func $revisionCurrent (param $instance i32) (param $serial i32) (result i32)
+    (local $start i32)
+    (if (i32.eq (i32.load offset=$REVISION_INSTANCE_PUBLISHED (local.get $instance)) (local.get $serial))
+      (then (return (i32.const 1))))
+    (call $revisionWriteStart)
+    (local.set $start (global.get $revisionWriter))
+    (call $revisionWriteTriple (i32.const 0x036a7200) (local.get $serial) (i32.const 0x036a7300))
+    (call $revisionWriteNumber (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+    (call $revisionWriteText (i32.const 0x036a8d00))
+    (call $revisionWriteNumber (i32.load offset=$REVISION_INSTANCE_PUBLISHED (local.get $instance)))
+    (call $revisionWriteText (i32.const 0x036a7700))
+    (call $revisionFail (global.get $ERROR_KIND_INVALID_STATE_COMPLETE) (local.get $start))
+    (i32.const 0))
+
+  ;; Requires `revision` to be the published revision of the live
+  ;; instance `handle`. Returns 1; a foreign, never published, or stale
+  ;; revision throws, and so does a disposed or failed instance.
+  (func (export "revision_require_current") (param $handle i64) (param $revision i64) (result i32)
+    (local $serial i32) (local $instance i32)
+    (call $beginOperation)
+    (local.set $serial (call $revisionPublishedSerial (local.get $revision)))
+    (if (i32.eqz (local.get $serial)) (then (return (i32.const 0))))
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (call $revisionCurrent (local.get $instance) (local.get $serial)))
+
+  ;; Writes the failure message of one finish-list entry to the output:
+  ;; the step kind and serial, the instance, the cause, and for a step
+  ;; that leaves the instance live, the revision that stays published.
+  (func (export "revision_step_message")
+    (param $instance i32) (param $ordinal i32) (param $handle i64) (param $kind i32)
+    (param $cause i32) (param $limit i32) (result i32)
+    (local $start i32) (local $step i32)
+    (call $beginOperation)
+    (local.set $step (call $revisionDecode (local.get $handle) (global.get $REVISION_HANDLE_STEP)))
+    (if (i32.lt_s (local.get $step) (i32.const 0)) (then (return (i32.const 0))))
+    (call $revisionWriteStart)
+    (local.set $start (global.get $revisionWriter))
+    (call $revisionWriteText
+      (select (i32.const 0x036a7d00) (i32.const 0x036a7c00)
+        (i32.eq (local.get $kind) (global.get $REVISION_STEP_RESET))))
+    (call $revisionWriteNumber (local.get $step))
+    (call $revisionWriteText (i32.const 0x036a7e00))
+    (call $revisionWriteNumber (local.get $instance))
+    (block $stays
+      (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_DISPOSED))
+        (then (call $revisionWriteText (i32.const 0x036a8500)) (br $stays)))
+      (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_RESET_FAILED))
+        (then (call $revisionWriteText (i32.const 0x036a8600)) (br $stays)))
+      (if (i32.eq (local.get $kind) (global.get $REVISION_STEP_RESET))
+        (then
+          (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_CANCELLED))
+            (then (call $revisionWriteText (i32.const 0x036a8400)) (call $revisionWriteText (i32.const 0x036a7700)))
+            (else (call $revisionWriteText (i32.const 0x036a8900))))
+          (br $stays)))
+      (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_APPLICATOR))
+        (then (call $revisionWriteText (i32.const 0x036a7f00))))
+      (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_PROMISE))
+        (then (call $revisionWriteText (i32.const 0x036a8000))))
+      (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_SETTLEMENT))
+        (then (call $revisionWriteText (i32.const 0x036a8100))))
+      (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_TIMEOUT))
+        (then (call $revisionWriteTriple (i32.const 0x036a8200) (local.get $limit) (i32.const 0x036a8300))))
+      (if (i32.eq (local.get $cause) (global.get $REVISION_CAUSE_CANCELLED))
+        (then (call $revisionWriteText (i32.const 0x036a8400))))
+      (call $revisionWriteTriple (i32.const 0x036a8700) (local.get $ordinal) (i32.const 0x036a8800)))
+    (call $setStringOutput (local.get $start) (i32.sub (global.get $revisionWriter) (local.get $start)))
+    (i32.const 1))
+
+  ;; ---- Observation of a published revision
+  ;;
+  ;; A selection names what to observe in one instance: the document, or
+  ;; the subtree of one node (its DOM core handle). An observation is one
+  ;; requested projection of a published revision: its kind, selection,
+  ;; and environment. The host runs the request in the instance's ordered
+  ;; operations; the core checks that the revision is still published when
+  ;; the request starts and when its artifact is captured, and writes the
+  ;; provenance of the artifact. An observation ends when it is captured
+  ;; or fails; a selection lives until the host releases it or the
+  ;; instance ends.
+  ;;
+  ;; A placement names how to raster one selection: the layout environment
+  ;; and density, the world rectangle in document CSS pixels (NaN for the
+  ;; selection's border box), the backdrop color, and the offset of the
+  ;; raster in a shared target. A raster observation names a placement and
+  ;; ends with the device size of its raster
+  ;; (revision_observation_rastered). A placement lives until the host
+  ;; releases it or the instance ends.
+
+  (global $SELECTION_DOCUMENT i32 (i32.const 1))
+  (global $SELECTION_SUBTREE i32 (i32.const 2))
+  ;; A layer selection holds the paint group index in SELECTION_NODE. Only a
+  ;; raster observes it.
+  (global $SELECTION_LAYER i32 (i32.const 3))
+  (global $SELECTION_SIZE i32 (i32.const 24))
+  (global $SELECTION_NEXT i32 (i32.const 0))
+  (global $SELECTION_SERIAL i32 (i32.const 4))
+  (global $SELECTION_INSTANCE i32 (i32.const 8))
+  (global $SELECTION_KIND i32 (i32.const 12))
+  (global $SELECTION_NODE i32 (i32.const 16))
+
+  (global $OBSERVATION_STRUCTURE i32 (i32.const 1))
+  (global $OBSERVATION_METRICS i32 (i32.const 2))
+  (global $OBSERVATION_PAINT i32 (i32.const 3))
+  (global $OBSERVATION_RASTER i32 (i32.const 4))
+  ;; Observation kinds 1 to 3 capture projection kinds 4 to 6.
+  (global $OBSERVATION_PROJECTION_OFFSET i32 (i32.const 3))
+  (global $OBSERVATION_REQUESTED i32 (i32.const 1))
+  (global $OBSERVATION_RUNNING i32 (i32.const 2))
+  (global $OBSERVATION_SIZE i32 (i32.const 56))
+  (global $OBSERVATION_NEXT i32 (i32.const 0))
+  (global $OBSERVATION_SERIAL i32 (i32.const 4))
+  (global $OBSERVATION_INSTANCE i32 (i32.const 8))
+  (global $OBSERVATION_SELECTION i32 (i32.const 12))
+  (global $OBSERVATION_KIND i32 (i32.const 16))
+  (global $OBSERVATION_REVISION i32 (i32.const 20))
+  (global $OBSERVATION_WIDTH i32 (i32.const 24))
+  (global $OBSERVATION_HEIGHT i32 (i32.const 32))
+  (global $OBSERVATION_DEVICE_SCALE i32 (i32.const 40))
+  (global $OBSERVATION_STATE i32 (i32.const 48))
+  ;; The serial of a raster observation's placement, 0 for another kind.
+  (global $OBSERVATION_PLACEMENT i32 (i32.const 52))
+
+  (global $PLACEMENT_SIZE i32 (i32.const 112))
+  (global $PLACEMENT_NEXT i32 (i32.const 0))
+  (global $PLACEMENT_SERIAL i32 (i32.const 4))
+  (global $PLACEMENT_INSTANCE i32 (i32.const 8))
+  (global $PLACEMENT_SELECTION i32 (i32.const 12))
+  (global $PLACEMENT_OFFSET_X i32 (i32.const 16))
+  (global $PLACEMENT_OFFSET_Y i32 (i32.const 20))
+  (global $PLACEMENT_WIDTH i32 (i32.const 24))
+  (global $PLACEMENT_HEIGHT i32 (i32.const 32))
+  (global $PLACEMENT_DEVICE_SCALE i32 (i32.const 40))
+  (global $PLACEMENT_X i32 (i32.const 48))
+  (global $PLACEMENT_Y i32 (i32.const 56))
+  (global $PLACEMENT_RECTANGLE_WIDTH i32 (i32.const 64))
+  (global $PLACEMENT_RECTANGLE_HEIGHT i32 (i32.const 72))
+  (global $PLACEMENT_RED i32 (i32.const 80))
+  (global $PLACEMENT_GREEN i32 (i32.const 88))
+  (global $PLACEMENT_BLUE i32 (i32.const 96))
+  (global $PLACEMENT_ALPHA i32 (i32.const 104))
+
+  ;; The provenance of a captured artifact, in the output. A raster adds
+  ;; its placement and its device size.
+  (global $PROVENANCE_SIZE i32 (i32.const 112))
+  (global $PROVENANCE_OBSERVATION i32 (i32.const 0))
+  (global $PROVENANCE_REVISION i32 (i32.const 8))
+  (global $PROVENANCE_ARTIFACT i32 (i32.const 16))
+  (global $PROVENANCE_SELECTION i32 (i32.const 24))
+  (global $PROVENANCE_NODE i32 (i32.const 32))
+  (global $PROVENANCE_INSTANCE i32 (i32.const 40))
+  (global $PROVENANCE_KIND i32 (i32.const 44))
+  (global $PROVENANCE_ORDINAL i32 (i32.const 48))
+  (global $PROVENANCE_RESETS i32 (i32.const 52))
+  (global $PROVENANCE_SINCE_RESET i32 (i32.const 56))
+  (global $PROVENANCE_SELECTION_KIND i32 (i32.const 60))
+  (global $PROVENANCE_WIDTH i32 (i32.const 64))
+  (global $PROVENANCE_HEIGHT i32 (i32.const 72))
+  (global $PROVENANCE_DEVICE_SCALE i32 (i32.const 80))
+  ;; How the instance reached the revision: the mount, transitions on the
+  ;; retained instance, or a reset with no transition after it.
+  (global $PROVENANCE_TRAVERSAL i32 (i32.const 88))
+  (global $TRAVERSAL_MOUNT i32 (i32.const 1))
+  (global $TRAVERSAL_RETAINED i32 (i32.const 2))
+  (global $TRAVERSAL_RESET i32 (i32.const 3))
+  (global $PROVENANCE_PLACEMENT i32 (i32.const 96))
+  (global $PROVENANCE_RASTER_WIDTH i32 (i32.const 104))
+  (global $PROVENANCE_RASTER_HEIGHT i32 (i32.const 108))
+
+  (global $observationSelections (mut i32) (i32.const 0))
+  (global $observationRequests (mut i32) (i32.const 0))
+  (global $observationPlacements (mut i32) (i32.const 0))
+
+  (data (i32.const 0x036ac580) "Placement \00")
+  (data (i32.const 0x036ac600) "A placement needs a finite positive width, height, and device scale; a world rectangle of finite position and positive size, or none; backdrop components from 0 to 1; and offsets from 0. The value \00")
+  (data (i32.const 0x036ac700) " is outside these bounds.\00")
+  (data (i32.const 0x036ac780) " is a raster observation; it ends with revision_observation_rastered.\00")
+  (data (i32.const 0x036ac800) " is not a raster observation.\00")
+  (data (i32.const 0x036ac880) "A raster observation needs a raster of positive device width and height.\00")
+  (data (i32.const 0x036ac900) "A layer selection names a paint group index from 0 to 2147483647.\00")
+  (data (i32.const 0x036ac980) "A layer selection is observed only by a raster.\00")
+
+  (data (i32.const 0x036ab600) "Selection \00")
+  (data (i32.const 0x036ab680) " is released or unknown.\00")
+  (data (i32.const 0x036ab700) " belongs to component instance \00")
+  (data (i32.const 0x036ab780) ", not to component instance \00")
+  (data (i32.const 0x036ab800) "Selection kind \00")
+  (data (i32.const 0x036ab880) " is unknown; the kinds are 1 (document), 2 (subtree), and 3 (layer).\00")
+  (data (i32.const 0x036ab900) "A subtree selection names one node, and a document selection names none.\00")
+  (data (i32.const 0x036ab980) "Observation kind \00")
+  (data (i32.const 0x036aba00) " is unknown; the kinds are 1 (structure), 2 (metrics), and 3 (paint).\00")
+  (data (i32.const 0x036aba80) "The observation environment needs a finite positive width, height, and device scale; it has width \00")
+  (data (i32.const 0x036abb00) ", height \00")
+  (data (i32.const 0x036abb80) ", device scale \00")
+  (data (i32.const 0x036abc00) "Observation \00")
+  (data (i32.const 0x036abc80) " captured an artifact of kind \00")
+  (data (i32.const 0x036abd00) "; it needs kind \00")
+  (data (i32.const 0x036abd80) " is not waiting for its capture.\00")
+
+  (func $observationWriteDouble (param $value f64)
+    (local $text i32) (local $length i32)
+    (local.set $text (call $cssNumberText (local.get $value)))
+    (local.set $length (global.get $cssNumberTextLength))
+    (memory.copy (global.get $revisionWriter) (local.get $text) (local.get $length))
+    (global.set $revisionWriter (i32.add (global.get $revisionWriter) (local.get $length))))
+
+  (func $observationValid (param $value f64) (result i32)
+    (i32.and (f64.gt (local.get $value) (f64.const 0))
+      (f64.lt (local.get $value) (f64.const inf))))
+
+  ;; The selection that `handle` names; 0 with the error set.
+  (func $observationSelectionRequire (param $handle i64) (result i32)
+    (local $serial i32) (local $selection i32)
+    (local.set $serial (call $revisionDecode (local.get $handle) (global.get $REVISION_HANDLE_SELECTION)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $selection (global.get $observationSelections))
+    (block $missing (loop $walk
+      (br_if $missing (i32.eqz (local.get $selection)))
+      (if (i32.eq (i32.load offset=$SELECTION_SERIAL (local.get $selection)) (local.get $serial))
+        (then (return (local.get $selection))))
+      (local.set $selection (i32.load offset=$SELECTION_NEXT (local.get $selection)))
+      (br $walk)))
+    (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+      (i32.const 0x036ab600) (local.get $serial) (i32.const 0x036ab680))
+    (i32.const 0))
+
+  ;; The observation of `instance` that `handle` names; 0 with the error set.
+  (func $observationRequire (param $instance i32) (param $handle i64) (result i32)
+    (local $serial i32) (local $observation i32)
+    (local.set $serial (call $revisionDecode (local.get $handle) (global.get $REVISION_HANDLE_OBSERVATION)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $observation (global.get $observationRequests))
+    (block $missing (loop $walk
+      (br_if $missing (i32.eqz (local.get $observation)))
+      (if (i32.and
+            (i32.eq (i32.load offset=$OBSERVATION_SERIAL (local.get $observation)) (local.get $serial))
+            (i32.eq (i32.load offset=$OBSERVATION_INSTANCE (local.get $observation))
+              (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance))))
+        (then (return (local.get $observation))))
+      (local.set $observation (i32.load offset=$OBSERVATION_NEXT (local.get $observation)))
+      (br $walk)))
+    (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+      (i32.const 0x036abc00) (local.get $serial) (i32.const 0x036ab680))
+    (i32.const 0))
+
+  ;; The head of the selection list (0), the observation list (1), or the
+  ;; placement list (2).
+  (func $observationListHead (param $list i32) (result i32)
+    (if (result i32) (i32.eq (local.get $list) (i32.const 2))
+      (then (global.get $observationPlacements))
+      (else (select (global.get $observationRequests) (global.get $observationSelections) (local.get $list)))))
+
+  (func $observationListSetHead (param $list i32) (param $record i32)
+    (if (i32.eq (local.get $list) (i32.const 2))
+      (then (global.set $observationPlacements (local.get $record)))
+      (else
+        (if (local.get $list)
+          (then (global.set $observationRequests (local.get $record)))
+          (else (global.set $observationSelections (local.get $record)))))))
+
+  ;; Removes `record` from list `list` (see $observationListHead) and frees
+  ;; it. NEXT is at 0 in every record.
+  (func $observationListUnlink (param $list i32) (param $record i32)
+    (local $walk i32) (local $previous i32)
+    (local.set $walk (call $observationListHead (local.get $list)))
+    (block $done (loop $find
+      (br_if $done (i32.eqz (local.get $walk)))
+      (if (i32.eq (local.get $walk) (local.get $record))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (i32.load (local.get $record))))
+            (else (call $observationListSetHead (local.get $list) (i32.load (local.get $record)))))
+          (br $done)))
+      (local.set $previous (local.get $walk))
+      (local.set $walk (i32.load (local.get $walk)))
+      (br $find)))
+    (call $free (local.get $record)))
+
+  ;; Ends every selection, observation, and placement of instance `serial`.
+  (func $observationEndInstance (param $serial i32)
+    (local $record i32) (local $next i32) (local $list i32)
+    (loop $lists
+      (local.set $record (call $observationListHead (local.get $list)))
+      (block $done (loop $walk
+        (br_if $done (i32.eqz (local.get $record)))
+        (local.set $next (i32.load (local.get $record)))
+        ;; SELECTION_INSTANCE, OBSERVATION_INSTANCE, and PLACEMENT_INSTANCE
+        ;; are all at 8.
+        (if (i32.eq (i32.load offset=8 (local.get $record)) (local.get $serial))
+          (then (call $observationListUnlink (local.get $list) (local.get $record))))
+        (local.set $record (local.get $next))
+        (br $walk)))
+      (local.set $list (i32.add (local.get $list) (i32.const 1)))
+      (br_if $lists (i32.lt_u (local.get $list) (i32.const 3)))))
+
+  ;; Makes a selection of the live instance `handle`: the document (node 0),
+  ;; the subtree of one node, or one paint group (its index in `node`).
+  ;; Returns its handle; 0 with the error set.
+  (func (export "revision_selection_create") (param $handle i64) (param $kind i32) (param $node i64) (result i64)
+    (local $instance i32) (local $serial i32) (local $selection i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i64.const 0))))
+    (if (i32.and (i32.ne (local.get $kind) (global.get $SELECTION_LAYER))
+          (i32.and (i32.ne (local.get $kind) (global.get $SELECTION_DOCUMENT))
+            (i32.ne (local.get $kind) (global.get $SELECTION_SUBTREE))))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_RANGE)
+          (i32.const 0x036ab800) (local.get $kind) (i32.const 0x036ab880))
+        (return (i64.const 0))))
+    (if (i32.eq (local.get $kind) (global.get $SELECTION_LAYER))
+      (then
+        (if (i32.or (i64.lt_s (local.get $node) (i64.const 0)) (i64.gt_s (local.get $node) (i64.const 0x7fffffff)))
+          (then
+            (call $revisionWriteStart)
+            (local.set $serial (global.get $revisionWriter))
+            (call $revisionWriteText (i32.const 0x036ac900))
+            (call $revisionFail (global.get $ERROR_KIND_RANGE) (local.get $serial))
+            (return (i64.const 0)))))
+      (else
+        (if (i32.ne (i32.eq (local.get $kind) (global.get $SELECTION_SUBTREE))
+              (i64.ne (local.get $node) (i64.const 0)))
+          (then
+            (call $revisionWriteStart)
+            (local.set $serial (global.get $revisionWriter))
+            (call $revisionWriteText (i32.const 0x036ab900))
+            (call $revisionFail (global.get $ERROR_KIND_INVALID_ARGUMENT) (local.get $serial))
+            (return (i64.const 0))))))
+    (local.set $serial (call $revisionSerial))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i64.const 0))))
+    (local.set $selection (call $revisionAllocate (global.get $SELECTION_SIZE)))
+    (if (i32.eqz (local.get $selection)) (then (return (i64.const 0))))
+    (i32.store offset=$SELECTION_SERIAL (local.get $selection) (local.get $serial))
+    (i32.store offset=$SELECTION_INSTANCE (local.get $selection)
+      (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+    (i32.store offset=$SELECTION_KIND (local.get $selection) (local.get $kind))
+    (i64.store offset=$SELECTION_NODE (local.get $selection) (local.get $node))
+    (i32.store offset=$SELECTION_NEXT (local.get $selection) (global.get $observationSelections))
+    (global.set $observationSelections (local.get $selection))
+    (call $revisionHandle (global.get $REVISION_HANDLE_SELECTION) (local.get $serial)))
+
+  ;; Ends a selection. Returns 1; an unknown selection throws.
+  (func (export "revision_selection_release") (param $handle i64) (result i32)
+    (local $selection i32)
+    (call $beginOperation)
+    (local.set $selection (call $observationSelectionRequire (local.get $handle)))
+    (if (i32.eqz (local.get $selection)) (then (return (i32.const 0))))
+    (call $observationListUnlink (i32.const 0) (local.get $selection))
+    (i32.const 1))
+
+  ;; Stores one requested observation and returns its handle; 0 with the
+  ;; error set. `placement` is the serial of a raster observation's
+  ;; placement, 0 for another kind.
+  (func $observationStore
+    (param $instance i32) (param $revisionSerial i32) (param $selectionSerial i32) (param $kind i32)
+    (param $width f64) (param $height f64) (param $deviceScale f64) (param $placement i32) (result i64)
+    (local $serial i32) (local $observation i32)
+    (local.set $serial (call $revisionSerial))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i64.const 0))))
+    (local.set $observation (call $revisionAllocate (global.get $OBSERVATION_SIZE)))
+    (if (i32.eqz (local.get $observation)) (then (return (i64.const 0))))
+    (i32.store offset=$OBSERVATION_SERIAL (local.get $observation) (local.get $serial))
+    (i32.store offset=$OBSERVATION_INSTANCE (local.get $observation)
+      (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+    (i32.store offset=$OBSERVATION_SELECTION (local.get $observation) (local.get $selectionSerial))
+    (i32.store offset=$OBSERVATION_KIND (local.get $observation) (local.get $kind))
+    (i32.store offset=$OBSERVATION_REVISION (local.get $observation) (local.get $revisionSerial))
+    (f64.store offset=$OBSERVATION_WIDTH (local.get $observation) (local.get $width))
+    (f64.store offset=$OBSERVATION_HEIGHT (local.get $observation) (local.get $height))
+    (f64.store offset=$OBSERVATION_DEVICE_SCALE (local.get $observation) (local.get $deviceScale))
+    (i32.store offset=$OBSERVATION_STATE (local.get $observation) (global.get $OBSERVATION_REQUESTED))
+    (i32.store offset=$OBSERVATION_PLACEMENT (local.get $observation) (local.get $placement))
+    (i32.store offset=$OBSERVATION_NEXT (local.get $observation) (global.get $observationRequests))
+    (global.set $observationRequests (local.get $observation))
+    (call $revisionHandle (global.get $REVISION_HANDLE_OBSERVATION) (local.get $serial)))
+
+  ;; The placement that `handle` names; 0 with the error set.
+  (func $observationPlacementRequire (param $handle i64) (result i32)
+    (local $serial i32) (local $placement i32)
+    (local.set $serial (call $revisionDecode (local.get $handle) (global.get $REVISION_HANDLE_PLACEMENT)))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $placement (global.get $observationPlacements))
+    (block $missing (loop $walk
+      (br_if $missing (i32.eqz (local.get $placement)))
+      (if (i32.eq (i32.load offset=$PLACEMENT_SERIAL (local.get $placement)) (local.get $serial))
+        (then (return (local.get $placement))))
+      (local.set $placement (i32.load offset=$PLACEMENT_NEXT (local.get $placement)))
+      (br $walk)))
+    (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+      (i32.const 0x036ac580) (local.get $serial) (i32.const 0x036ab680))
+    (i32.const 0))
+
+  ;; Sets the range error that names a placement value outside its bounds
+  ;; and returns 0.
+  (func $placementRefuse (param $value f64) (result i32)
+    (local $start i32)
+    (call $revisionWriteStart)
+    (local.set $start (global.get $revisionWriter))
+    (call $revisionWriteText (i32.const 0x036ac600))
+    (call $observationWriteDouble (local.get $value))
+    (call $revisionWriteText (i32.const 0x036ac700))
+    (call $revisionFail (global.get $ERROR_KIND_RANGE) (local.get $start))
+    (i32.const 0))
+
+  (func $placementUnit (param $value f64) (result i32)
+    (i32.and (f64.ge (local.get $value) (f64.const 0)) (f64.le (local.get $value) (f64.const 1))))
+
+  ;; Makes a placement of the selection `selectionHandle`. A world
+  ;; rectangle of four NaN values names the selection's border box.
+  ;; Returns its handle; 0 with the error set.
+  (func (export "revision_placement_create")
+    (param $selectionHandle i64) (param $width f64) (param $height f64) (param $deviceScale f64)
+    (param $x f64) (param $y f64) (param $rectangleWidth f64) (param $rectangleHeight f64)
+    (param $red f64) (param $green f64) (param $blue f64) (param $alpha f64)
+    (param $offsetX i32) (param $offsetY i32) (result i64)
+    (local $selection i32) (local $serial i32) (local $placement i32) (local $border i32)
+    (call $beginOperation)
+    (local.set $selection (call $observationSelectionRequire (local.get $selectionHandle)))
+    (if (i32.eqz (local.get $selection)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $observationValid (local.get $width))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $width))))))
+    (if (i32.eqz (call $observationValid (local.get $height))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $height))))))
+    (if (i32.eqz (call $observationValid (local.get $deviceScale))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $deviceScale))))))
+    (local.set $border (i32.and
+      (i32.and (f64.ne (local.get $x) (local.get $x)) (f64.ne (local.get $y) (local.get $y)))
+      (i32.and (f64.ne (local.get $rectangleWidth) (local.get $rectangleWidth))
+        (f64.ne (local.get $rectangleHeight) (local.get $rectangleHeight)))))
+    (if (i32.eqz (local.get $border))
+      (then
+        (if (i32.eqz (f64.lt (f64.abs (local.get $x)) (f64.const inf))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $x))))))
+        (if (i32.eqz (f64.lt (f64.abs (local.get $y)) (f64.const inf))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $y))))))
+        (if (i32.eqz (call $observationValid (local.get $rectangleWidth))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $rectangleWidth))))))
+        (if (i32.eqz (call $observationValid (local.get $rectangleHeight))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $rectangleHeight))))))))
+    (if (i32.eqz (call $placementUnit (local.get $red))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $red))))))
+    (if (i32.eqz (call $placementUnit (local.get $green))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $green))))))
+    (if (i32.eqz (call $placementUnit (local.get $blue))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $blue))))))
+    (if (i32.eqz (call $placementUnit (local.get $alpha))) (then (return (i64.extend_i32_u (call $placementRefuse (local.get $alpha))))))
+    (if (i32.lt_s (local.get $offsetX) (i32.const 0)) (then (return (i64.extend_i32_u (call $placementRefuse (f64.convert_i32_s (local.get $offsetX)))))))
+    (if (i32.lt_s (local.get $offsetY) (i32.const 0)) (then (return (i64.extend_i32_u (call $placementRefuse (f64.convert_i32_s (local.get $offsetY)))))))
+    (local.set $serial (call $revisionSerial))
+    (if (i32.lt_s (local.get $serial) (i32.const 0)) (then (return (i64.const 0))))
+    (local.set $placement (call $revisionAllocate (global.get $PLACEMENT_SIZE)))
+    (if (i32.eqz (local.get $placement)) (then (return (i64.const 0))))
+    (i32.store offset=$PLACEMENT_SERIAL (local.get $placement) (local.get $serial))
+    (i32.store offset=$PLACEMENT_INSTANCE (local.get $placement) (i32.load offset=$SELECTION_INSTANCE (local.get $selection)))
+    (i32.store offset=$PLACEMENT_SELECTION (local.get $placement) (i32.load offset=$SELECTION_SERIAL (local.get $selection)))
+    (i32.store offset=$PLACEMENT_OFFSET_X (local.get $placement) (local.get $offsetX))
+    (i32.store offset=$PLACEMENT_OFFSET_Y (local.get $placement) (local.get $offsetY))
+    (f64.store offset=$PLACEMENT_WIDTH (local.get $placement) (local.get $width))
+    (f64.store offset=$PLACEMENT_HEIGHT (local.get $placement) (local.get $height))
+    (f64.store offset=$PLACEMENT_DEVICE_SCALE (local.get $placement) (local.get $deviceScale))
+    (f64.store offset=$PLACEMENT_X (local.get $placement) (local.get $x))
+    (f64.store offset=$PLACEMENT_Y (local.get $placement) (local.get $y))
+    (f64.store offset=$PLACEMENT_RECTANGLE_WIDTH (local.get $placement) (local.get $rectangleWidth))
+    (f64.store offset=$PLACEMENT_RECTANGLE_HEIGHT (local.get $placement) (local.get $rectangleHeight))
+    (f64.store offset=$PLACEMENT_RED (local.get $placement) (local.get $red))
+    (f64.store offset=$PLACEMENT_GREEN (local.get $placement) (local.get $green))
+    (f64.store offset=$PLACEMENT_BLUE (local.get $placement) (local.get $blue))
+    (f64.store offset=$PLACEMENT_ALPHA (local.get $placement) (local.get $alpha))
+    (i32.store offset=$PLACEMENT_NEXT (local.get $placement) (global.get $observationPlacements))
+    (global.set $observationPlacements (local.get $placement))
+    (call $revisionHandle (global.get $REVISION_HANDLE_PLACEMENT) (local.get $serial)))
+
+  ;; Ends a placement. Returns 1; an unknown placement throws.
+  (func (export "revision_placement_release") (param $handle i64) (result i32)
+    (local $placement i32)
+    (call $beginOperation)
+    (local.set $placement (call $observationPlacementRequire (local.get $handle)))
+    (if (i32.eqz (local.get $placement)) (then (return (i32.const 0))))
+    (call $observationListUnlink (i32.const 2) (local.get $placement))
+    (i32.const 1))
+
+  ;; Requests a raster of the published revision `revision` of the live
+  ;; instance `handle` at placement `placementHandle`. Returns its handle;
+  ;; 0 with the error set.
+  (func (export "revision_observation_request_raster")
+    (param $handle i64) (param $revision i64) (param $placementHandle i64) (result i64)
+    (local $instance i32) (local $placement i32) (local $revisionSerial i32) (local $start i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i64.const 0))))
+    (local.set $revisionSerial (call $revisionPublishedSerial (local.get $revision)))
+    (if (i32.eqz (local.get $revisionSerial)) (then (return (i64.const 0))))
+    (local.set $placement (call $observationPlacementRequire (local.get $placementHandle)))
+    (if (i32.eqz (local.get $placement)) (then (return (i64.const 0))))
+    (if (i32.ne (i32.load offset=$PLACEMENT_INSTANCE (local.get $placement))
+          (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+      (then
+        (call $revisionWriteStart)
+        (local.set $start (global.get $revisionWriter))
+        (call $revisionWriteTriple (i32.const 0x036ac580)
+          (i32.load offset=$PLACEMENT_SERIAL (local.get $placement)) (i32.const 0x036ab700))
+        (call $revisionWriteNumber (i32.load offset=$PLACEMENT_INSTANCE (local.get $placement)))
+        (call $revisionWriteText (i32.const 0x036ab780))
+        (call $revisionWriteNumber (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+        (call $revisionWriteText (i32.const 0x036a7700))
+        (call $revisionFail (global.get $ERROR_KIND_INVALID_ARGUMENT) (local.get $start))
+        (return (i64.const 0))))
+    ;; The placement's selection must still exist.
+    (if (i32.eqz (call $observationSelectionRequire
+          (call $revisionHandle (global.get $REVISION_HANDLE_SELECTION)
+            (i32.load offset=$PLACEMENT_SELECTION (local.get $placement)))))
+      (then (return (i64.const 0))))
+    (call $observationStore (local.get $instance) (local.get $revisionSerial)
+      (i32.load offset=$PLACEMENT_SELECTION (local.get $placement)) (global.get $OBSERVATION_RASTER)
+      (f64.load offset=$PLACEMENT_WIDTH (local.get $placement))
+      (f64.load offset=$PLACEMENT_HEIGHT (local.get $placement))
+      (f64.load offset=$PLACEMENT_DEVICE_SCALE (local.get $placement))
+      (i32.load offset=$PLACEMENT_SERIAL (local.get $placement))))
+
+  ;; Requests one observation of the published revision `revision` of the
+  ;; live instance `handle`. Returns its handle; 0 with the error set. The
+  ;; revision must still be published when the request starts.
+  (func (export "revision_observation_request")
+    (param $handle i64) (param $revision i64) (param $selectionHandle i64) (param $kind i32)
+    (param $width f64) (param $height f64) (param $deviceScale f64) (result i64)
+    (local $instance i32) (local $selection i32) (local $serial i32) (local $observation i32)
+    (local $revisionSerial i32) (local $start i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i64.const 0))))
+    (local.set $revisionSerial (call $revisionPublishedSerial (local.get $revision)))
+    (if (i32.eqz (local.get $revisionSerial)) (then (return (i64.const 0))))
+    (local.set $selection (call $observationSelectionRequire (local.get $selectionHandle)))
+    (if (i32.eqz (local.get $selection)) (then (return (i64.const 0))))
+    (if (i32.ne (i32.load offset=$SELECTION_INSTANCE (local.get $selection))
+          (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+      (then
+        (call $revisionWriteStart)
+        (local.set $start (global.get $revisionWriter))
+        (call $revisionWriteTriple (i32.const 0x036ab600)
+          (i32.load offset=$SELECTION_SERIAL (local.get $selection)) (i32.const 0x036ab700))
+        (call $revisionWriteNumber (i32.load offset=$SELECTION_INSTANCE (local.get $selection)))
+        (call $revisionWriteText (i32.const 0x036ab780))
+        (call $revisionWriteNumber (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+        (call $revisionWriteText (i32.const 0x036a7700))
+        (call $revisionFail (global.get $ERROR_KIND_INVALID_ARGUMENT) (local.get $start))
+        (return (i64.const 0))))
+    (if (i32.eq (i32.load offset=$SELECTION_KIND (local.get $selection)) (global.get $SELECTION_LAYER))
+      (then
+        (call $revisionWriteStart)
+        (local.set $start (global.get $revisionWriter))
+        (call $revisionWriteText (i32.const 0x036ac980))
+        (call $revisionFail (global.get $ERROR_KIND_INVALID_ARGUMENT) (local.get $start))
+        (return (i64.const 0))))
+    (if (i32.or (i32.lt_s (local.get $kind) (global.get $OBSERVATION_STRUCTURE))
+          (i32.gt_s (local.get $kind) (global.get $OBSERVATION_PAINT)))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_RANGE)
+          (i32.const 0x036ab980) (local.get $kind) (i32.const 0x036aba00))
+        (return (i64.const 0))))
+    (if (i32.eqz (i32.and (call $observationValid (local.get $width))
+          (i32.and (call $observationValid (local.get $height)) (call $observationValid (local.get $deviceScale)))))
+      (then
+        (call $revisionWriteStart)
+        (local.set $start (global.get $revisionWriter))
+        (call $revisionWriteText (i32.const 0x036aba80))
+        (call $observationWriteDouble (local.get $width))
+        (call $revisionWriteText (i32.const 0x036abb00))
+        (call $observationWriteDouble (local.get $height))
+        (call $revisionWriteText (i32.const 0x036abb80))
+        (call $observationWriteDouble (local.get $deviceScale))
+        (call $revisionWriteText (i32.const 0x036a7700))
+        (call $revisionFail (global.get $ERROR_KIND_RANGE) (local.get $start))
+        (return (i64.const 0))))
+    (call $observationStore (local.get $instance) (local.get $revisionSerial)
+      (i32.load offset=$SELECTION_SERIAL (local.get $selection)) (local.get $kind)
+      (local.get $width) (local.get $height) (local.get $deviceScale) (i32.const 0)))
+
+  ;; Starts an observation in the instance's ordered operations: its
+  ;; revision must still be published. Returns 1; otherwise the observation
+  ;; ends and the error names the revision that is published.
+  (func (export "revision_observation_begin") (param $handle i64) (param $observationHandle i64) (result i32)
+    (local $instance i32) (local $observation i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $observation (call $observationRequire (local.get $instance) (local.get $observationHandle)))
+    (if (i32.eqz (local.get $observation)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $revisionCurrent (local.get $instance) (i32.load offset=$OBSERVATION_REVISION (local.get $observation))))
+      (then
+        (call $observationListUnlink (i32.const 1) (local.get $observation))
+        (return (i32.const 0))))
+    (i32.store offset=$OBSERVATION_STATE (local.get $observation) (global.get $OBSERVATION_RUNNING))
+    (i32.const 1))
+
+  ;; 1 when `observation` is running; otherwise 0 with the error set.
+  (func $observationRunning (param $observation i32) (result i32)
+    (if (i32.ne (i32.load offset=$OBSERVATION_STATE (local.get $observation)) (global.get $OBSERVATION_RUNNING))
+      (then
+        (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)
+          (i32.const 0x036abc00) (i32.load offset=$OBSERVATION_SERIAL (local.get $observation)) (i32.const 0x036abd80))
+        (return (i32.const 0))))
+    (i32.const 1))
+
+  ;; Writes the provenance of a capture of `observation` to the output and
+  ;; returns 1; 0 with the error set when its revision is no longer
+  ;; published or its selection ended. `placement` and the raster size are
+  ;; 0 for a capture of another kind than raster.
+  (func $observationProvenance
+    (param $instance i32) (param $observation i32) (param $observationHandle i64) (param $artifact i64)
+    (param $placement i64) (param $rasterWidth i32) (param $rasterHeight i32) (result i32)
+    (local $selection i32) (local $record i32)
+    (if (i32.eqz (call $revisionCurrent (local.get $instance)
+          (i32.load offset=$OBSERVATION_REVISION (local.get $observation))))
+      (then (return (i32.const 0))))
+    (local.set $selection (call $observationSelectionRequire
+      (call $revisionHandle (global.get $REVISION_HANDLE_SELECTION)
+        (i32.load offset=$OBSERVATION_SELECTION (local.get $observation)))))
+    (if (i32.eqz (local.get $selection)) (then (return (i32.const 0))))
+    (local.set $record (call $allocateTransient (global.get $PROVENANCE_SIZE)))
+    (i64.store offset=$PROVENANCE_OBSERVATION (local.get $record) (local.get $observationHandle))
+    (i64.store offset=$PROVENANCE_REVISION (local.get $record)
+      (call $revisionHandle (global.get $REVISION_HANDLE_REVISION)
+        (i32.load offset=$OBSERVATION_REVISION (local.get $observation))))
+    (i64.store offset=$PROVENANCE_ARTIFACT (local.get $record) (local.get $artifact))
+    (i64.store offset=$PROVENANCE_SELECTION (local.get $record)
+      (call $revisionHandle (global.get $REVISION_HANDLE_SELECTION)
+        (i32.load offset=$SELECTION_SERIAL (local.get $selection))))
+    (i64.store offset=$PROVENANCE_NODE (local.get $record) (i64.load offset=$SELECTION_NODE (local.get $selection)))
+    (i32.store offset=$PROVENANCE_INSTANCE (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_SERIAL (local.get $instance)))
+    (i32.store offset=$PROVENANCE_KIND (local.get $record) (i32.load offset=$OBSERVATION_KIND (local.get $observation)))
+    (i32.store offset=$PROVENANCE_ORDINAL (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_ORDINAL (local.get $instance)))
+    (i32.store offset=$PROVENANCE_RESETS (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_RESETS (local.get $instance)))
+    (i32.store offset=$PROVENANCE_SINCE_RESET (local.get $record)
+      (i32.load offset=$REVISION_INSTANCE_SINCE_RESET (local.get $instance)))
+    (i32.store offset=$PROVENANCE_SELECTION_KIND (local.get $record) (i32.load offset=$SELECTION_KIND (local.get $selection)))
+    (f64.store offset=$PROVENANCE_WIDTH (local.get $record) (f64.load offset=$OBSERVATION_WIDTH (local.get $observation)))
+    (f64.store offset=$PROVENANCE_HEIGHT (local.get $record) (f64.load offset=$OBSERVATION_HEIGHT (local.get $observation)))
+    (f64.store offset=$PROVENANCE_DEVICE_SCALE (local.get $record)
+      (f64.load offset=$OBSERVATION_DEVICE_SCALE (local.get $observation)))
+    (i32.store offset=$PROVENANCE_TRAVERSAL (local.get $record)
+      (if (result i32) (i32.load offset=$REVISION_INSTANCE_SINCE_RESET (local.get $instance))
+        (then (global.get $TRAVERSAL_RETAINED))
+        (else (select (global.get $TRAVERSAL_RESET) (global.get $TRAVERSAL_MOUNT)
+          (i32.load offset=$REVISION_INSTANCE_RESETS (local.get $instance))))))
+    (i64.store offset=$PROVENANCE_PLACEMENT (local.get $record) (local.get $placement))
+    (i32.store offset=$PROVENANCE_RASTER_WIDTH (local.get $record) (local.get $rasterWidth))
+    (i32.store offset=$PROVENANCE_RASTER_HEIGHT (local.get $record) (local.get $rasterHeight))
+    (call $setStringOutput (local.get $record) (global.get $PROVENANCE_SIZE))
+    (i32.const 1))
+
+  ;; Records the artifact that a running observation captured, writes its
+  ;; provenance to the output, and ends the observation. Returns 1; a
+  ;; raster observation, an artifact of another kind, a released artifact,
+  ;; or a revision that is no longer published throws, and the observation
+  ;; ends.
+  (func (export "revision_observation_captured") (param $handle i64) (param $observationHandle i64) (param $artifact i64) (result i32)
+    (local $instance i32) (local $observation i32) (local $expected i32) (local $observed i32)
+    (local $start i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $observation (call $observationRequire (local.get $instance) (local.get $observationHandle)))
+    (if (i32.eqz (local.get $observation)) (then (return (i32.const 0))))
+    (block $failed
+      (br_if $failed (i32.eqz (call $observationRunning (local.get $observation))))
+      (if (i32.eq (i32.load offset=$OBSERVATION_KIND (local.get $observation)) (global.get $OBSERVATION_RASTER))
+        (then
+          (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_ARGUMENT)
+            (i32.const 0x036abc00) (i32.load offset=$OBSERVATION_SERIAL (local.get $observation)) (i32.const 0x036ac780))
+          (br $failed)))
+      (local.set $expected
+        (i32.add (i32.load offset=$OBSERVATION_KIND (local.get $observation)) (global.get $OBSERVATION_PROJECTION_OFFSET)))
+      (local.set $observed (i32.shr_u (i32.wrap_i64 (local.get $artifact)) (i32.const 28)))
+      (if (i32.ne (local.get $observed) (local.get $expected))
+        (then
+          (call $revisionWriteStart)
+          (local.set $start (global.get $revisionWriter))
+          (call $revisionWriteTriple (i32.const 0x036abc00)
+            (i32.load offset=$OBSERVATION_SERIAL (local.get $observation)) (i32.const 0x036abc80))
+          (call $revisionWriteNumber (local.get $observed))
+          (call $revisionWriteText (i32.const 0x036abd00))
+          (call $revisionWriteNumber (local.get $expected))
+          (call $revisionWriteText (i32.const 0x036a7700))
+          (call $revisionFail (global.get $ERROR_KIND_INVALID_ARGUMENT) (local.get $start))
+          (br $failed)))
+      (br_if $failed (i32.eqz (call $projectionFind (local.get $artifact) (local.get $expected))))
+      (br_if $failed (i32.eqz (call $observationProvenance (local.get $instance) (local.get $observation)
+        (local.get $observationHandle) (local.get $artifact) (i64.const 0) (i32.const 0) (i32.const 0))))
+      (call $observationListUnlink (i32.const 1) (local.get $observation))
+      (return (i32.const 1)))
+    (call $observationListUnlink (i32.const 1) (local.get $observation))
+    (i32.const 0))
+
+  ;; Records that a running raster observation rastered its placement at
+  ;; `width` x `height` device pixels, writes its provenance to the output,
+  ;; and ends the observation. Returns 1; an observation of another kind, an
+  ;; empty raster, a placement that ended, or a revision that is no longer
+  ;; published throws, and the observation ends.
+  (func (export "revision_observation_rastered")
+    (param $handle i64) (param $observationHandle i64) (param $width i32) (param $height i32) (result i32)
+    (local $instance i32) (local $observation i32) (local $placement i64) (local $start i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequireLive (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $observation (call $observationRequire (local.get $instance) (local.get $observationHandle)))
+    (if (i32.eqz (local.get $observation)) (then (return (i32.const 0))))
+    (block $failed
+      (br_if $failed (i32.eqz (call $observationRunning (local.get $observation))))
+      (if (i32.ne (i32.load offset=$OBSERVATION_KIND (local.get $observation)) (global.get $OBSERVATION_RASTER))
+        (then
+          (call $revisionErrorOne (global.get $ERROR_KIND_INVALID_ARGUMENT)
+            (i32.const 0x036abc00) (i32.load offset=$OBSERVATION_SERIAL (local.get $observation)) (i32.const 0x036ac800))
+          (br $failed)))
+      (if (i32.or (i32.le_s (local.get $width) (i32.const 0)) (i32.le_s (local.get $height) (i32.const 0)))
+        (then
+          (call $revisionWriteStart)
+          (local.set $start (global.get $revisionWriter))
+          (call $revisionWriteText (i32.const 0x036ac880))
+          (call $revisionFail (global.get $ERROR_KIND_RANGE) (local.get $start))
+          (br $failed)))
+      (local.set $placement (call $revisionHandle (global.get $REVISION_HANDLE_PLACEMENT)
+        (i32.load offset=$OBSERVATION_PLACEMENT (local.get $observation))))
+      (br_if $failed (i32.eqz (call $observationPlacementRequire (local.get $placement))))
+      (br_if $failed (i32.eqz (call $observationProvenance (local.get $instance) (local.get $observation)
+        (local.get $observationHandle) (i64.const 0) (local.get $placement) (local.get $width) (local.get $height))))
+      (call $observationListUnlink (i32.const 1) (local.get $observation))
+      (return (i32.const 1)))
+    (call $observationListUnlink (i32.const 1) (local.get $observation))
+    (i32.const 0))
+
+  ;; Ends an observation whose capture failed in the host. Returns 1; an
+  ;; unknown observation throws.
+  (func (export "revision_observation_fail") (param $handle i64) (param $observationHandle i64) (result i32)
+    (local $instance i32) (local $observation i32)
+    (call $beginOperation)
+    (local.set $instance (call $revisionInstanceRequire (local.get $handle)))
+    (if (i32.eqz (local.get $instance)) (then (return (i32.const 0))))
+    (local.set $observation (call $observationRequire (local.get $instance) (local.get $observationHandle)))
+    (if (i32.eqz (local.get $observation)) (then (return (i32.const 0))))
+    (call $observationListUnlink (i32.const 1) (local.get $observation))
+    (i32.const 1))

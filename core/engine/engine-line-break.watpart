@@ -1,0 +1,1222 @@
+  ;; Line break opportunities (UAX #14) as Chrome finds them
+  ;; (design/inline-layout.md, "Chrome record").
+  ;;
+  ;; Blink asks two sources. Between two characters in U+0021..U+00FF it uses
+  ;; its own pair table: Blink's ASCII table between two ASCII characters,
+  ;; else the ICU result for the two characters alone. For any other pair it
+  ;; asks the ICU line break iterator over the whole text of the inline
+  ;; formatting context. Before both, it breaks after a run of spaces and
+  ;; never before a space; word-break: break-all adds breaks from Blink's
+  ;; break-all class table, and word-break: keep-all removes breaks between
+  ;; letters and numbers. line-break: anywhere breaks between any two
+  ;; grapheme clusters. $lineBreakIcu evaluates the ICU rule sets: UAX #14
+  ;; rules LB2 to LB31 of Unicode 17 as ICU's line.txt writes them, with the
+  ;; tailorings of line_normal, line_loose, and the _cj sets as rule bits.
+  ;;
+  ;; $buildInlineItems calls $lineBreakPrepareInlineContent before it walks
+  ;; an IFC. That pass collects the IFC's content in tree order: one position
+  ;; per UTF-8 byte of each text node and one per atomic inline (U+FFFC).
+  ;; Inline box boundaries add nothing. It then finds the opportunity before
+  ;; each character, with the rules of the text node that holds the
+  ;; character before it. An atomic inline allows a break on both sides, as
+  ;; Blink's LineBreaker::CanBreakAfter and CanBreakAfterAtomicInline do.
+  ;; $shapeTextRun gives the last glyph of a cluster BREAK_AFTER when an
+  ;; opportunity falls inside the cluster or at its end. A text node outside
+  ;; any IFC is its own content.
+  ;;
+  ;; Content scratch for n positions ($lineBreakContent, $lineBreakLength):
+  ;;   0    u32 per position: the code point that starts there
+  ;;   4n   i32 per position: the position whose class a combining mark
+  ;;        takes (LB9), the position itself for any other character, -1
+  ;;        for a combining mark that takes AL (LB10)
+  ;;   8n   u8 per position: Line_Break class, $LB_CONTINUATION for a UTF-8
+  ;;        continuation byte
+  ;;   9n   u8 per position: $LB_FLAG_* bits and the category group
+  ;;   10n  u16 per position: the style of its node ($LB_STYLE_*)
+  ;;   12n  u8 per position: the opportunity before it ($LB_PROHIBITED,
+  ;;        $LB_ALLOWED, or $LB_MANDATORY)
+  (global $LB_BK i32 (i32.const 0))
+  (global $LB_CR i32 (i32.const 1))
+  (global $LB_LF i32 (i32.const 2))
+  (global $LB_CM i32 (i32.const 3))
+  (global $LB_NL i32 (i32.const 4))
+  (global $LB_SG i32 (i32.const 5))
+  (global $LB_WJ i32 (i32.const 6))
+  (global $LB_ZW i32 (i32.const 7))
+  (global $LB_GL i32 (i32.const 8))
+  (global $LB_SP i32 (i32.const 9))
+  (global $LB_ZWJ i32 (i32.const 10))
+  (global $LB_B2 i32 (i32.const 11))
+  (global $LB_BA i32 (i32.const 12))
+  (global $LB_BB i32 (i32.const 13))
+  (global $LB_HY i32 (i32.const 14))
+  (global $LB_CB i32 (i32.const 15))
+  (global $LB_CL i32 (i32.const 16))
+  (global $LB_CP i32 (i32.const 17))
+  (global $LB_EX i32 (i32.const 18))
+  (global $LB_IN i32 (i32.const 19))
+  (global $LB_NS i32 (i32.const 20))
+  (global $LB_OP i32 (i32.const 21))
+  (global $LB_QU i32 (i32.const 22))
+  (global $LB_IS i32 (i32.const 23))
+  (global $LB_NU i32 (i32.const 24))
+  (global $LB_PO i32 (i32.const 25))
+  (global $LB_PR i32 (i32.const 26))
+  (global $LB_SY i32 (i32.const 27))
+  (global $LB_AI i32 (i32.const 28))
+  (global $LB_AK i32 (i32.const 29))
+  (global $LB_AL i32 (i32.const 30))
+  (global $LB_AP i32 (i32.const 31))
+  (global $LB_AS i32 (i32.const 32))
+  (global $LB_CJ i32 (i32.const 33))
+  (global $LB_EB i32 (i32.const 34))
+  (global $LB_EM i32 (i32.const 35))
+  (global $LB_H2 i32 (i32.const 36))
+  (global $LB_H3 i32 (i32.const 37))
+  (global $LB_HL i32 (i32.const 38))
+  (global $LB_HH i32 (i32.const 39))
+  (global $LB_ID i32 (i32.const 40))
+  (global $LB_JL i32 (i32.const 41))
+  (global $LB_JV i32 (i32.const 42))
+  (global $LB_JT i32 (i32.const 43))
+  (global $LB_RI i32 (i32.const 44))
+  (global $LB_SA i32 (i32.const 45))
+  (global $LB_VF i32 (i32.const 46))
+  (global $LB_VI i32 (i32.const 47))
+  (global $LB_XX i32 (i32.const 48))
+  ;; A character an ICU tailoring takes out of NS or EX: no rule names it.
+  (global $LB_OTHER i32 (i32.const 49))
+  ;; line_loose_cj's suffixes and prefixes with East_Asian_Width A, F, or W.
+  (global $LB_POX i32 (i32.const 50))
+  (global $LB_PRX i32 (i32.const 51))
+  (global $LB_CONTINUATION i32 (i32.const 0xFF))
+
+  (global $LB_FLAG_EAST_ASIAN i32 (i32.const 0x01))
+  (global $LB_FLAG_PICTOGRAPHIC_UNASSIGNED i32 (i32.const 0x02))
+  (global $LB_CATEGORY_SHIFT i32 (i32.const 2))
+  (global $LB_CATEGORY_LETTER_OR_NUMBER i32 (i32.const 1))
+  (global $LB_CATEGORY_SPACING_OR_NONSPACING_MARK i32 (i32.const 2))
+  (global $LB_CATEGORY_ENCLOSING_MARK i32 (i32.const 3))
+  (global $LB_CATEGORY_INITIAL_PUNCTUATION i32 (i32.const 4))
+  (global $LB_CATEGORY_FINAL_PUNCTUATION i32 (i32.const 5))
+
+  ;; The ICU rule set, bits 0-5 of a style. line_normal is 0; line (strict)
+  ;; is CJ_AS_NS; line_cj adds QUOTE_CJ; line_normal_cj is QUOTE_CJ with
+  ;; NSX 1; line_loose is NSX 2 with LOOSE_IN; line_loose_cj is QUOTE_CJ
+  ;; with NSX 3, LOOSE_IN, and LOOSE_CJ.
+  (global $LB_RULES_CJ_AS_NS i32 (i32.const 0x01))
+  ;; U+201C is OP and U+201D is CL.
+  (global $LB_RULES_QUOTE_CJ i32 (i32.const 0x02))
+  ;; The set of NS characters that are OTHER ($lineBreakNonstarterTailored).
+  (global $LB_RULES_NSX_SHIFT i32 (i32.const 2))
+  (global $LB_RULES_NSX_MASK i32 (i32.const 0x0C))
+  ;; A break between two IN characters.
+  (global $LB_RULES_LOOSE_IN i32 (i32.const 0x10))
+  ;; U+FF01 and U+FF1F are OTHER, POX and PRX characters leave PO and PR,
+  ;; and a break between ID and HH.
+  (global $LB_RULES_LOOSE_CJ i32 (i32.const 0x20))
+  (global $LB_RULES_MASK i32 (i32.const 0x3F))
+  ;; word-break and line-break of the node, bits 6-9 of a style.
+  (global $LB_STYLE_BREAK_ALL i32 (i32.const 0x40))
+  (global $LB_STYLE_KEEP_ALL i32 (i32.const 0x80))
+  (global $LB_STYLE_LOOSE i32 (i32.const 0x100))
+  (global $LB_STYLE_ANYWHERE i32 (i32.const 0x200))
+  ;; The style of an atomic inline's position.
+  (global $LB_STYLE_ATOMIC i32 (i32.const 0xFFFF))
+
+  (global $LB_PROHIBITED i32 (i32.const 0))
+  (global $LB_ALLOWED i32 (i32.const 1))
+  (global $LB_MANDATORY i32 (i32.const 2))
+
+  (global $lineBreakContent (mut i32) (i32.const 0))
+  (global $lineBreakLength (mut i32) (i32.const 0))
+  ;; The next position to write while collecting, then the next one
+  ;; $walkInlineSubtree takes.
+  (global $lineBreakCursor (mut i32) (i32.const 0))
+  (global $lineBreakWrite (mut i32) (i32.const 0))
+  ;; Nonzero while an IFC's content is prepared: $shapeTextRun then takes
+  ;; the opportunities of each text node from it.
+  (global $lineBreakInlineContent (mut i32) (i32.const 0))
+  ;; The position of the first byte of the text node $shapeTextRun shapes.
+  (global $lineBreakShapePosition (mut i32) (i32.const 0))
+  ;; Two positions for the ICU result of one pair of characters alone.
+  (global $lineBreakPairContent (mut i32) (i32.const 0))
+
+  ;; --- Properties ---
+
+  ;; The class run of a code point: its $LB_* class in bits 0-5 and its
+  ;; flags in bits 6-10.
+  (func $lineBreakRun (param $codePoint i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32)
+    (call $lineBreakDataEnsure)
+    (local.set $high (i32.sub (global.get $LINE_BREAK_RUN_COUNT) (i32.const 1)))
+    (block $found (loop $search
+      (br_if $found (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (i32.add (local.get $low) (local.get $high)) (i32.const 1)) (i32.const 1)))
+      (if (i32.le_u
+            (i32.shr_u (i32.load (i32.add (global.get $lineBreakDataBase) (i32.shl (local.get $middle) (i32.const 2))))
+              (i32.const 11))
+            (local.get $codePoint))
+        (then (local.set $low (local.get $middle)))
+        (else (local.set $high (i32.sub (local.get $middle) (i32.const 1)))))
+      (br $search)))
+    (i32.and
+      (i32.load (i32.add (global.get $lineBreakDataBase) (i32.shl (local.get $low) (i32.const 2))))
+      (i32.const 0x7FF)))
+
+  (func $lbBit (param $class i32) (result i64)
+    (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $class))))
+
+  (func $lbIn (param $class i32) (param $mask i64) (result i32)
+    (i64.ne (i64.and (call $lbBit (local.get $class)) (local.get $mask)) (i64.const 0)))
+
+  (func $lbCategory (param $flags i32) (result i32)
+    (i32.and (i32.shr_u (local.get $flags) (global.get $LB_CATEGORY_SHIFT)) (i32.const 7)))
+
+  ;; The NS characters a rule set's NSX value makes OTHER: line_normal_cj
+  ;; (1) U+301C and U+30A0; line_loose (2) the iteration marks; line_loose_cj
+  ;; (3) both, and the centered punctuation U+203C, U+2047..U+2049, U+30FB,
+  ;; U+FF1A, U+FF1B, and U+FF65.
+  (func $lineBreakNonstarterTailored (param $codePoint i32) (param $set i32) (result i32)
+    (local $wave i32) (local $iteration i32) (local $centered i32)
+    (local.set $wave (i32.or (i32.eq (local.get $codePoint) (i32.const 0x301C)) (i32.eq (local.get $codePoint) (i32.const 0x30A0))))
+    (local.set $iteration (i32.or
+      (i32.or (i32.eq (local.get $codePoint) (i32.const 0x3005)) (i32.eq (local.get $codePoint) (i32.const 0x303B)))
+      (i32.or
+        (i32.or (i32.eq (local.get $codePoint) (i32.const 0x309D)) (i32.eq (local.get $codePoint) (i32.const 0x309E)))
+        (i32.or (i32.eq (local.get $codePoint) (i32.const 0x30FD)) (i32.eq (local.get $codePoint) (i32.const 0x30FE))))))
+    (local.set $centered (i32.or
+      (i32.or (i32.eq (local.get $codePoint) (i32.const 0x203C))
+        (i32.and (i32.ge_u (local.get $codePoint) (i32.const 0x2047)) (i32.le_u (local.get $codePoint) (i32.const 0x2049))))
+      (i32.or
+        (i32.or (i32.eq (local.get $codePoint) (i32.const 0x30FB)) (i32.eq (local.get $codePoint) (i32.const 0xFF65)))
+        (i32.or (i32.eq (local.get $codePoint) (i32.const 0xFF1A)) (i32.eq (local.get $codePoint) (i32.const 0xFF1B))))))
+    (if (i32.eq (local.get $set) (i32.const 1)) (then (return (local.get $wave))))
+    (if (i32.eq (local.get $set) (i32.const 2)) (then (return (local.get $iteration))))
+    (if (i32.eq (local.get $set) (i32.const 3))
+      (then (return (i32.or (i32.or (local.get $wave) (local.get $iteration)) (local.get $centered)))))
+    (i32.const 0))
+
+  ;; LB1 with the tailoring of a rule set: the class the rules see.
+  (func $lineBreakResolve (param $codePoint i32) (param $raw i32) (param $flags i32) (param $rules i32) (result i32)
+    (if (i32.and (local.get $rules) (global.get $LB_RULES_QUOTE_CJ))
+      (then
+        (if (i32.eq (local.get $codePoint) (i32.const 0x201C)) (then (return (global.get $LB_OP))))
+        (if (i32.eq (local.get $codePoint) (i32.const 0x201D)) (then (return (global.get $LB_CL))))))
+    (if (call $lineBreakNonstarterTailored (local.get $codePoint)
+          (i32.shr_u (i32.and (local.get $rules) (global.get $LB_RULES_NSX_MASK)) (global.get $LB_RULES_NSX_SHIFT)))
+      (then (return (global.get $LB_OTHER))))
+    (if (i32.and (local.get $rules) (global.get $LB_RULES_LOOSE_CJ))
+      (then
+        (if (i32.or (i32.eq (local.get $codePoint) (i32.const 0xFF01)) (i32.eq (local.get $codePoint) (i32.const 0xFF1F)))
+          (then (return (global.get $LB_OTHER))))
+        (if (i32.or
+              (i32.or
+                (i32.or (i32.eq (local.get $codePoint) (i32.const 0x00B0)) (i32.eq (local.get $codePoint) (i32.const 0x2030)))
+                (i32.or (i32.eq (local.get $codePoint) (i32.const 0x2032)) (i32.eq (local.get $codePoint) (i32.const 0x2033))))
+              (i32.or
+                (i32.or
+                  (i32.or (i32.eq (local.get $codePoint) (i32.const 0x2035)) (i32.eq (local.get $codePoint) (i32.const 0x2103)))
+                  (i32.or (i32.eq (local.get $codePoint) (i32.const 0x2109)) (i32.eq (local.get $codePoint) (i32.const 0xFE6A))))
+                (i32.or (i32.eq (local.get $codePoint) (i32.const 0xFF05)) (i32.eq (local.get $codePoint) (i32.const 0xFFE0)))))
+          (then (return (global.get $LB_POX))))
+        (if (i32.or
+              (i32.or
+                (i32.or (i32.eq (local.get $codePoint) (i32.const 0x00A4)) (i32.eq (local.get $codePoint) (i32.const 0x00B1)))
+                (i32.or (i32.eq (local.get $codePoint) (i32.const 0x20AC)) (i32.eq (local.get $codePoint) (i32.const 0x2116))))
+              (i32.or
+                (i32.or (i32.eq (local.get $codePoint) (i32.const 0xFE69)) (i32.eq (local.get $codePoint) (i32.const 0xFF04)))
+                (i32.or
+                  (i32.eq (local.get $codePoint) (i32.const 0xFFE1))
+                  (i32.or (i32.eq (local.get $codePoint) (i32.const 0xFFE5)) (i32.eq (local.get $codePoint) (i32.const 0xFFE6))))))
+          (then (return (global.get $LB_PRX))))))
+    (if (i32.or (i32.or (i32.eq (local.get $raw) (global.get $LB_AI)) (i32.eq (local.get $raw) (global.get $LB_SG)))
+          (i32.eq (local.get $raw) (global.get $LB_XX)))
+      (then (return (global.get $LB_AL))))
+    (if (i32.eq (local.get $raw) (global.get $LB_SA))
+      (then (return (select (global.get $LB_CM) (global.get $LB_AL)
+        (i32.eq (call $lbCategory (local.get $flags)) (global.get $LB_CATEGORY_SPACING_OR_NONSPACING_MARK))))))
+    (if (i32.eq (local.get $raw) (global.get $LB_CJ))
+      (then (return (select (global.get $LB_NS) (global.get $LB_ID)
+        (i32.and (local.get $rules) (global.get $LB_RULES_CJ_AS_NS))))))
+    (local.get $raw))
+
+  ;; --- Content access ---
+
+  (func $lbCodePoint (param $position i32) (result i32)
+    (i32.load (i32.add (global.get $lineBreakContent) (i32.shl (local.get $position) (i32.const 2)))))
+
+  (func $lbBase (param $position i32) (result i32)
+    (i32.load (i32.add (global.get $lineBreakContent)
+      (i32.shl (i32.add (global.get $lineBreakLength) (local.get $position)) (i32.const 2)))))
+
+  (func $lbRaw (param $position i32) (result i32)
+    (i32.load8_u (i32.add (global.get $lineBreakContent)
+      (i32.add (i32.shl (global.get $lineBreakLength) (i32.const 3)) (local.get $position)))))
+
+  (func $lbFlags (param $position i32) (result i32)
+    (i32.load8_u (i32.add (global.get $lineBreakContent)
+      (i32.add (i32.mul (global.get $lineBreakLength) (i32.const 9)) (local.get $position)))))
+
+  (func $lbStyle (param $position i32) (result i32)
+    (i32.load16_u (i32.add (global.get $lineBreakContent)
+      (i32.add (i32.mul (global.get $lineBreakLength) (i32.const 10)) (i32.shl (local.get $position) (i32.const 1))))))
+
+  (func $lbOutputPtr (param $position i32) (result i32)
+    (i32.add (global.get $lineBreakContent)
+      (i32.add (i32.mul (global.get $lineBreakLength) (i32.const 12)) (local.get $position))))
+
+  ;; The class a position's own character resolves to.
+  (func $lbClass (param $position i32) (param $rules i32) (result i32)
+    (call $lineBreakResolve (call $lbCodePoint (local.get $position)) (call $lbRaw (local.get $position))
+      (call $lbFlags (local.get $position)) (local.get $rules)))
+
+  ;; The start of the character before $position, or -1.
+  (func $lbPrevious (param $position i32) (result i32)
+    (block $done (loop $back
+      (local.set $position (i32.sub (local.get $position) (i32.const 1)))
+      (br_if $done (i32.lt_s (local.get $position) (i32.const 0)))
+      (br_if $back (i32.eq (call $lbRaw (local.get $position)) (global.get $LB_CONTINUATION)))))
+    (local.get $position))
+
+  ;; Whether the character at $position is in a leader or after one: a
+  ;; U+FDD0 or U+FDD1 comes before it. The content after a leader stays on
+  ;; the leader's line (CSS Generated Content 3 §5.3), and a leader is
+  ;; generated content, so the text after it is the rest of its
+  ;; pseudo-element's. Only text with a leader ($lineBreakHasLeader) looks
+  ;; back.
+  (func $lineBreakInLeader (param $position i32) (result i32)
+    (local $codePoint i32)
+    (if (i32.eqz (global.get $lineBreakHasLeader)) (then (return (i32.const 0))))
+    (block $done (loop $back
+      (br_if $done (i32.lt_s (local.get $position) (i32.const 0)))
+      (local.set $codePoint (call $lbCodePoint (local.get $position)))
+      (if (i32.or (i32.eq (local.get $codePoint) (i32.const 0xFDD0)) (i32.eq (local.get $codePoint) (i32.const 0xFDD1)))
+        (then (return (i32.const 1))))
+      (local.set $position (call $lbPrevious (local.get $position)))
+      (br $back)))
+    (i32.const 0))
+  (global $lineBreakHasLeader (mut i32) (i32.const 0))
+
+  ;; The start of the character after the one at $position, or -1.
+  (func $lbNext (param $position i32) (result i32)
+    (block $done (loop $forward
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (if (i32.ge_u (local.get $position) (global.get $lineBreakLength)) (then (return (i32.const -1))))
+      (br_if $forward (i32.eq (call $lbRaw (local.get $position)) (global.get $LB_CONTINUATION)))))
+    (local.get $position))
+
+  ;; Whether a combining mark at $position joins the character before it.
+  (func $lbAttached (param $position i32) (result i32)
+    (local $base i32)
+    (local.set $base (call $lbBase (local.get $position)))
+    (i32.and (i32.ge_s (local.get $base) (i32.const 0)) (i32.ne (local.get $base) (local.get $position))))
+
+  ;; The first position of the unit (a character and the combining marks
+  ;; that join it, LB9) that holds $position.
+  (func $lbUnit (param $position i32) (result i32)
+    (local $base i32)
+    (local.set $base (call $lbBase (local.get $position)))
+    (select (local.get $base) (local.get $position) (i32.ge_s (local.get $base) (i32.const 0))))
+
+  ;; The first position of the unit before the unit at $unit, or -1.
+  (func $lbUnitBefore (param $unit i32) (result i32)
+    (local $previous i32)
+    (local.set $previous (call $lbPrevious (local.get $unit)))
+    (if (i32.lt_s (local.get $previous) (i32.const 0)) (then (return (i32.const -1))))
+    (call $lbUnit (local.get $previous)))
+
+  ;; The first position of the unit after the one at $position, or -1.
+  (func $lbUnitAfter (param $position i32) (result i32)
+    (block $done (loop $forward
+      (local.set $position (call $lbNext (local.get $position)))
+      (br_if $done (i32.lt_s (local.get $position) (i32.const 0)))
+      (br_if $forward (call $lbAttached (local.get $position)))))
+    (local.get $position))
+
+  ;; The class of the unit at $unit after LB9 and LB10.
+  (func $lbUnitClass (param $unit i32) (param $rules i32) (result i32)
+    (if (i32.lt_s (call $lbBase (local.get $unit)) (i32.const 0)) (then (return (global.get $LB_AL))))
+    (call $lbClass (local.get $unit) (local.get $rules)))
+
+  ;; Whether the unit at $unit is East Asian (East_Asian_Width F, W, or H).
+  (func $lbUnitEastAsian (param $unit i32) (result i32)
+    (i32.and (call $lbFlags (local.get $unit)) (global.get $LB_FLAG_EAST_ASIAN)))
+
+  ;; The unit before $unit and the spaces before it skipped: -1 at the start.
+  (func $lbUnitBeforeSpaces (param $unit i32) (param $rules i32) (result i32)
+    (block $done (loop $back
+      (br_if $done (i32.lt_s (local.get $unit) (i32.const 0)))
+      (br_if $done (i32.ne (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_SP)))
+      (local.set $unit (call $lbUnitBefore (local.get $unit)))
+      (br $back)))
+    (local.get $unit))
+
+  ;; LB28a: AK, AS, or U+25CC DOTTED CIRCLE (with or without AS).
+  (func $lbAksara (param $unit i32) (param $rules i32) (param $withStart i32) (result i32)
+    (local $class i32)
+    (if (i32.lt_s (local.get $unit) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $class (call $lbUnitClass (local.get $unit) (local.get $rules)))
+    (i32.or
+      (i32.or (i32.eq (local.get $class) (global.get $LB_AK)) (i32.eq (call $lbCodePoint (local.get $unit)) (i32.const 0x25CC)))
+      (i32.and (local.get $withStart) (i32.eq (local.get $class) (global.get $LB_AS)))))
+
+  ;; --- The ICU rules ---
+
+  ;; The ICU opportunity before the character at $position (a start of a
+  ;; character, not the first) with rule set $rules.
+  (func $lineBreakIcu (param $position i32) (param $rules i32) (result i32)
+    (local $previous i32) (local $before i32) (local $a i32) (local $b i32) (local $unit i32)
+    (local $class i32) (local $count i32) (local $next i32)
+    (local.set $previous (call $lbPrevious (local.get $position)))
+    (local.set $before (call $lbUnit (local.get $previous)))
+    (local.set $a (call $lbUnitClass (local.get $before) (local.get $rules)))
+    (local.set $b (call $lbClass (local.get $position) (local.get $rules)))
+    ;; LB4, LB5
+    (if (i32.eq (local.get $a) (global.get $LB_BK)) (then (return (global.get $LB_MANDATORY))))
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_CR)) (i32.eq (local.get $b) (global.get $LB_LF)))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (call $lbIn (local.get $a) (i64.or (call $lbBit (global.get $LB_CR))
+          (i64.or (call $lbBit (global.get $LB_LF)) (call $lbBit (global.get $LB_NL)))))
+      (then (return (global.get $LB_MANDATORY))))
+    ;; LB6
+    (if (call $lbIn (local.get $b) (i64.or (i64.or (call $lbBit (global.get $LB_BK)) (call $lbBit (global.get $LB_CR)))
+          (i64.or (call $lbBit (global.get $LB_LF)) (call $lbBit (global.get $LB_NL)))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB7
+    (if (i32.or (i32.eq (local.get $b) (global.get $LB_SP)) (i32.eq (local.get $b) (global.get $LB_ZW)))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB8: ZW SP* ÷
+    (local.set $unit (local.get $previous))
+    (block $spaces (loop $back
+      (br_if $spaces (i32.lt_s (local.get $unit) (i32.const 0)))
+      (br_if $spaces (i32.ne (call $lbClass (local.get $unit) (local.get $rules)) (global.get $LB_SP)))
+      (local.set $unit (call $lbPrevious (local.get $unit)))
+      (br $back)))
+    (if (i32.ge_s (local.get $unit) (i32.const 0))
+      (then (if (i32.eq (call $lbClass (local.get $unit) (local.get $rules)) (global.get $LB_ZW))
+        (then (return (global.get $LB_ALLOWED))))))
+    ;; LB8a: ZWJ ×
+    (if (i32.eq (call $lbClass (local.get $previous) (local.get $rules)) (global.get $LB_ZWJ))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB9
+    (if (call $lbAttached (local.get $position)) (then (return (global.get $LB_PROHIBITED))))
+    ;; LB10
+    (local.set $b (call $lbUnitClass (local.get $position) (local.get $rules)))
+    ;; LB11
+    (if (i32.or (i32.eq (local.get $b) (global.get $LB_WJ)) (i32.eq (local.get $a) (global.get $LB_WJ)))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB12
+    (if (i32.eq (local.get $a) (global.get $LB_GL)) (then (return (global.get $LB_PROHIBITED))))
+    ;; LB12a, with ICU's BA: [^SP BA HY HH] × GL
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_GL))
+          (i32.eqz (call $lbIn (local.get $a) (i64.or (i64.or (call $lbBit (global.get $LB_SP)) (call $lbBit (global.get $LB_BA)))
+            (i64.or (call $lbBit (global.get $LB_HY)) (call $lbBit (global.get $LB_HH)))))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB13
+    (if (call $lbIn (local.get $b) (i64.or (i64.or (call $lbBit (global.get $LB_CL)) (call $lbBit (global.get $LB_CP)))
+          (i64.or (call $lbBit (global.get $LB_EX)) (call $lbBit (global.get $LB_SY)))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB14: OP SP* ×
+    (local.set $unit (call $lbUnitBeforeSpaces (local.get $before) (local.get $rules)))
+    (if (i32.ge_s (local.get $unit) (i32.const 0))
+      (then (if (i32.eq (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_OP))
+        (then (return (global.get $LB_PROHIBITED))))))
+    ;; LB15a: (sot | BK CR LF NL OP QU GL SP ZW) [\p{Pi}&QU] SP* ×
+    (if (i32.ge_s (local.get $unit) (i32.const 0))
+      (then
+        (if (i32.and
+              (i32.eq (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_QU))
+              (i32.eq (call $lbCategory (call $lbFlags (local.get $unit))) (global.get $LB_CATEGORY_INITIAL_PUNCTUATION)))
+          (then
+            (local.set $unit (call $lbUnitBefore (local.get $unit)))
+            (if (i32.lt_s (local.get $unit) (i32.const 0)) (then (return (global.get $LB_PROHIBITED))))
+            (if (call $lbIn (call $lbUnitClass (local.get $unit) (local.get $rules))
+                  (i64.or
+                    (i64.or
+                      (i64.or (call $lbBit (global.get $LB_BK)) (call $lbBit (global.get $LB_CR)))
+                      (i64.or (call $lbBit (global.get $LB_LF)) (call $lbBit (global.get $LB_NL))))
+                    (i64.or
+                      (i64.or (call $lbBit (global.get $LB_OP)) (call $lbBit (global.get $LB_QU)))
+                      (i64.or (call $lbBit (global.get $LB_GL))
+                        (i64.or (call $lbBit (global.get $LB_SP)) (call $lbBit (global.get $LB_ZW)))))))
+              (then (return (global.get $LB_PROHIBITED))))))))
+    ;; LB15b: × [\p{Pf}&QU] (SP GL WJ CL QU CP EX IS SY BK CR LF NL ZW | eot)
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_QU))
+          (i32.eq (call $lbCategory (call $lbFlags (local.get $position))) (global.get $LB_CATEGORY_FINAL_PUNCTUATION)))
+      (then
+        (local.set $next (call $lbUnitAfter (local.get $position)))
+        (if (i32.lt_s (local.get $next) (i32.const 0)) (then (return (global.get $LB_PROHIBITED))))
+        (if (call $lbIn (call $lbUnitClass (local.get $next) (local.get $rules))
+              (i64.or
+                (i64.or
+                  (i64.or (i64.or (call $lbBit (global.get $LB_SP)) (call $lbBit (global.get $LB_GL)))
+                    (i64.or (call $lbBit (global.get $LB_WJ)) (call $lbBit (global.get $LB_CL))))
+                  (i64.or (i64.or (call $lbBit (global.get $LB_QU)) (call $lbBit (global.get $LB_CP)))
+                    (i64.or (call $lbBit (global.get $LB_EX)) (call $lbBit (global.get $LB_IS)))))
+                (i64.or
+                  (i64.or (i64.or (call $lbBit (global.get $LB_SY)) (call $lbBit (global.get $LB_BK)))
+                    (i64.or (call $lbBit (global.get $LB_CR)) (call $lbBit (global.get $LB_LF))))
+                  (i64.or (call $lbBit (global.get $LB_NL)) (call $lbBit (global.get $LB_ZW))))))
+          (then (return (global.get $LB_PROHIBITED))))))
+    ;; LB15c: SP ÷ IS NU
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_SP)) (i32.eq (local.get $b) (global.get $LB_IS)))
+      (then
+        (local.set $next (call $lbUnitAfter (local.get $position)))
+        (if (i32.ge_s (local.get $next) (i32.const 0))
+          (then (if (i32.eq (call $lbUnitClass (local.get $next) (local.get $rules)) (global.get $LB_NU))
+            (then (return (global.get $LB_ALLOWED))))))))
+    ;; LB15d
+    (if (i32.eq (local.get $b) (global.get $LB_IS)) (then (return (global.get $LB_PROHIBITED))))
+    ;; LB16: (CL | CP) SP* × NS
+    (local.set $unit (call $lbUnitBeforeSpaces (local.get $before) (local.get $rules)))
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_NS)) (i32.ge_s (local.get $unit) (i32.const 0)))
+      (then
+        (local.set $class (call $lbUnitClass (local.get $unit) (local.get $rules)))
+        (if (i32.or (i32.eq (local.get $class) (global.get $LB_CL)) (i32.eq (local.get $class) (global.get $LB_CP)))
+          (then (return (global.get $LB_PROHIBITED))))))
+    ;; LB17: B2 SP* × B2
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_B2)) (i32.ge_s (local.get $unit) (i32.const 0)))
+      (then (if (i32.eq (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_B2))
+        (then (return (global.get $LB_PROHIBITED))))))
+    ;; LB18
+    (if (i32.eq (local.get $a) (global.get $LB_SP)) (then (return (global.get $LB_ALLOWED))))
+    ;; LB19
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_QU))
+          (i32.ne (call $lbCategory (call $lbFlags (local.get $position))) (global.get $LB_CATEGORY_INITIAL_PUNCTUATION)))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_QU))
+          (i32.ne (call $lbCategory (call $lbFlags (local.get $before))) (global.get $LB_CATEGORY_FINAL_PUNCTUATION)))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB19a
+    (if (i32.eq (local.get $b) (global.get $LB_QU))
+      (then
+        (if (i32.eqz (call $lbUnitEastAsian (local.get $before))) (then (return (global.get $LB_PROHIBITED))))
+        (local.set $next (call $lbUnitAfter (local.get $position)))
+        (if (i32.lt_s (local.get $next) (i32.const 0)) (then (return (global.get $LB_PROHIBITED))))
+        (if (i32.eqz (call $lbUnitEastAsian (local.get $next))) (then (return (global.get $LB_PROHIBITED))))))
+    (if (i32.eq (local.get $a) (global.get $LB_QU))
+      (then
+        (if (i32.eqz (call $lbUnitEastAsian (local.get $position))) (then (return (global.get $LB_PROHIBITED))))
+        (local.set $unit (call $lbUnitBefore (local.get $before)))
+        (if (i32.lt_s (local.get $unit) (i32.const 0)) (then (return (global.get $LB_PROHIBITED))))
+        (if (i32.eqz (call $lbUnitEastAsian (local.get $unit))) (then (return (global.get $LB_PROHIBITED))))))
+    ;; LB20
+    (if (i32.or (i32.eq (local.get $b) (global.get $LB_CB)) (i32.eq (local.get $a) (global.get $LB_CB)))
+      (then (return (global.get $LB_ALLOWED))))
+    ;; LB20a: (sot | BK CR LF NL SP ZW CB GL) (HY | HH) × (AL | HL)
+    (if (i32.and
+          (i32.or (i32.eq (local.get $a) (global.get $LB_HY)) (i32.eq (local.get $a) (global.get $LB_HH)))
+          (i32.or (i32.eq (local.get $b) (global.get $LB_AL)) (i32.eq (local.get $b) (global.get $LB_HL))))
+      (then
+        (local.set $unit (call $lbUnitBefore (local.get $before)))
+        (if (i32.lt_s (local.get $unit) (i32.const 0)) (then (return (global.get $LB_PROHIBITED))))
+        (if (call $lbIn (call $lbUnitClass (local.get $unit) (local.get $rules))
+              (i64.or
+                (i64.or
+                  (i64.or (call $lbBit (global.get $LB_BK)) (call $lbBit (global.get $LB_CR)))
+                  (i64.or (call $lbBit (global.get $LB_LF)) (call $lbBit (global.get $LB_NL))))
+                (i64.or
+                  (i64.or (call $lbBit (global.get $LB_SP)) (call $lbBit (global.get $LB_ZW)))
+                  (i64.or (call $lbBit (global.get $LB_CB)) (call $lbBit (global.get $LB_GL))))))
+          (then (return (global.get $LB_PROHIBITED))))))
+    ;; LB21, with line_loose_cj's break between ID and HH
+    (if (call $lbIn (local.get $b) (i64.or (i64.or (call $lbBit (global.get $LB_BA)) (call $lbBit (global.get $LB_HY)))
+          (call $lbBit (global.get $LB_NS))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_HH))
+          (i32.eqz (i32.and
+            (i32.ne (i32.and (local.get $rules) (global.get $LB_RULES_LOOSE_CJ)) (i32.const 0))
+            (i32.eq (local.get $a) (global.get $LB_ID)))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.eq (local.get $a) (global.get $LB_BB)) (then (return (global.get $LB_PROHIBITED))))
+    ;; LB21a: HL (HY | HH) × [^HL]
+    (if (i32.and
+          (i32.or (i32.eq (local.get $a) (global.get $LB_HY)) (i32.eq (local.get $a) (global.get $LB_HH)))
+          (i32.ne (local.get $b) (global.get $LB_HL)))
+      (then
+        (local.set $unit (call $lbUnitBefore (local.get $before)))
+        (if (i32.ge_s (local.get $unit) (i32.const 0))
+          (then (if (i32.eq (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_HL))
+            (then (return (global.get $LB_PROHIBITED))))))))
+    ;; LB21b
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_SY)) (i32.eq (local.get $b) (global.get $LB_HL)))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB22, with line_loose's break between two IN
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_IN))
+          (i32.eqz (i32.and
+            (i32.ne (i32.and (local.get $rules) (global.get $LB_RULES_LOOSE_IN)) (i32.const 0))
+            (i32.eq (local.get $a) (global.get $LB_IN)))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB23
+    (if (i32.and
+          (i32.or (i32.eq (local.get $a) (global.get $LB_AL)) (i32.eq (local.get $a) (global.get $LB_HL)))
+          (i32.eq (local.get $b) (global.get $LB_NU)))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_NU))
+          (i32.or (i32.eq (local.get $b) (global.get $LB_AL)) (i32.eq (local.get $b) (global.get $LB_HL))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB23a
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_PR))
+          (call $lbIn (local.get $b) (i64.or (call $lbBit (global.get $LB_ID))
+            (i64.or (call $lbBit (global.get $LB_EB)) (call $lbBit (global.get $LB_EM))))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_PO))
+          (call $lbIn (local.get $a) (i64.or (call $lbBit (global.get $LB_ID))
+            (i64.or (call $lbBit (global.get $LB_EB)) (call $lbBit (global.get $LB_EM))))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB24, with line_loose_cj's POX
+    (if (i32.and
+          (call $lbIn (local.get $a) (i64.or (call $lbBit (global.get $LB_PR))
+            (i64.or (call $lbBit (global.get $LB_PO)) (call $lbBit (global.get $LB_POX)))))
+          (i32.or (i32.eq (local.get $b) (global.get $LB_AL)) (i32.eq (local.get $b) (global.get $LB_HL))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and
+          (i32.or (i32.eq (local.get $a) (global.get $LB_AL)) (i32.eq (local.get $a) (global.get $LB_HL)))
+          (call $lbIn (local.get $b) (i64.or (call $lbBit (global.get $LB_PR))
+            (i64.or (call $lbBit (global.get $LB_PO)) (call $lbBit (global.get $LB_POX))))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB25: NU (SY | IS)* (CL | CP)? × (PO | PR), with line_loose_cj's PRX
+    (if (call $lbIn (local.get $b) (i64.or (call $lbBit (global.get $LB_PO))
+          (i64.or (call $lbBit (global.get $LB_PR)) (call $lbBit (global.get $LB_PRX)))))
+      (then
+        (local.set $unit (local.get $before))
+        (local.set $class (local.get $a))
+        (if (i32.or (i32.eq (local.get $class) (global.get $LB_CL)) (i32.eq (local.get $class) (global.get $LB_CP)))
+          (then (local.set $unit (call $lbUnitBefore (local.get $unit)))))
+        (block $numbers (loop $back
+          (br_if $numbers (i32.lt_s (local.get $unit) (i32.const 0)))
+          (local.set $class (call $lbUnitClass (local.get $unit) (local.get $rules)))
+          (br_if $numbers (i32.and (i32.ne (local.get $class) (global.get $LB_SY)) (i32.ne (local.get $class) (global.get $LB_IS))))
+          (local.set $unit (call $lbUnitBefore (local.get $unit)))
+          (br $back)))
+        (if (i32.ge_s (local.get $unit) (i32.const 0))
+          (then (if (i32.eq (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_NU))
+            (then (return (global.get $LB_PROHIBITED))))))))
+    ;; (PO | PR) × (OP IS? )? NU, with line_loose_cj's POX
+    (if (call $lbIn (local.get $a) (i64.or (call $lbBit (global.get $LB_PO))
+          (i64.or (call $lbBit (global.get $LB_PR)) (call $lbBit (global.get $LB_POX)))))
+      (then
+        (if (i32.eq (local.get $b) (global.get $LB_NU)) (then (return (global.get $LB_PROHIBITED))))
+        (if (i32.eq (local.get $b) (global.get $LB_OP))
+          (then
+            (local.set $next (call $lbUnitAfter (local.get $position)))
+            (if (i32.ge_s (local.get $next) (i32.const 0))
+              (then (if (i32.eq (call $lbUnitClass (local.get $next) (local.get $rules)) (global.get $LB_IS))
+                (then (local.set $next (call $lbUnitAfter (local.get $next)))))))
+            (if (i32.ge_s (local.get $next) (i32.const 0))
+              (then (if (i32.eq (call $lbUnitClass (local.get $next) (local.get $rules)) (global.get $LB_NU))
+                (then (return (global.get $LB_PROHIBITED))))))))))
+    ;; (HY | IS) × NU
+    (if (i32.and (i32.or (i32.eq (local.get $a) (global.get $LB_HY)) (i32.eq (local.get $a) (global.get $LB_IS)))
+          (i32.eq (local.get $b) (global.get $LB_NU)))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; NU (SY | IS)* × NU
+    (if (i32.eq (local.get $b) (global.get $LB_NU))
+      (then
+        (local.set $unit (local.get $before))
+        (block $numbers (loop $back
+          (br_if $numbers (i32.lt_s (local.get $unit) (i32.const 0)))
+          (local.set $class (call $lbUnitClass (local.get $unit) (local.get $rules)))
+          (br_if $numbers (i32.and (i32.ne (local.get $class) (global.get $LB_SY)) (i32.ne (local.get $class) (global.get $LB_IS))))
+          (local.set $unit (call $lbUnitBefore (local.get $unit)))
+          (br $back)))
+        (if (i32.ge_s (local.get $unit) (i32.const 0))
+          (then (if (i32.eq (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_NU))
+            (then (return (global.get $LB_PROHIBITED))))))))
+    ;; LB26
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_JL))
+          (call $lbIn (local.get $b) (i64.or (i64.or (call $lbBit (global.get $LB_JL)) (call $lbBit (global.get $LB_JV)))
+            (i64.or (call $lbBit (global.get $LB_H2)) (call $lbBit (global.get $LB_H3))))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.or (i32.eq (local.get $a) (global.get $LB_JV)) (i32.eq (local.get $a) (global.get $LB_H2)))
+          (i32.or (i32.eq (local.get $b) (global.get $LB_JV)) (i32.eq (local.get $b) (global.get $LB_JT))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.or (i32.eq (local.get $a) (global.get $LB_JT)) (i32.eq (local.get $a) (global.get $LB_H3)))
+          (i32.eq (local.get $b) (global.get $LB_JT)))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB27
+    (if (i32.and
+          (call $lbIn (local.get $a) (i64.or (i64.or (call $lbBit (global.get $LB_JL)) (call $lbBit (global.get $LB_JV)))
+            (i64.or (call $lbBit (global.get $LB_JT)) (i64.or (call $lbBit (global.get $LB_H2)) (call $lbBit (global.get $LB_H3))))))
+          (i32.eq (local.get $b) (global.get $LB_PO)))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_PR))
+          (call $lbIn (local.get $b) (i64.or (i64.or (call $lbBit (global.get $LB_JL)) (call $lbBit (global.get $LB_JV)))
+            (i64.or (call $lbBit (global.get $LB_JT)) (i64.or (call $lbBit (global.get $LB_H2)) (call $lbBit (global.get $LB_H3)))))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB28
+    (if (i32.and
+          (i32.or (i32.eq (local.get $a) (global.get $LB_AL)) (i32.eq (local.get $a) (global.get $LB_HL)))
+          (i32.or (i32.eq (local.get $b) (global.get $LB_AL)) (i32.eq (local.get $b) (global.get $LB_HL))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB28a
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_AP)) (call $lbAksara (local.get $position) (local.get $rules) (i32.const 1)))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (call $lbAksara (local.get $before) (local.get $rules) (i32.const 1))
+          (i32.or (i32.eq (local.get $b) (global.get $LB_VF)) (i32.eq (local.get $b) (global.get $LB_VI))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_VI)) (call $lbAksara (local.get $position) (local.get $rules) (i32.const 0)))
+      (then (if (call $lbAksara (call $lbUnitBefore (local.get $before)) (local.get $rules) (i32.const 1))
+        (then (return (global.get $LB_PROHIBITED))))))
+    (if (i32.and (call $lbAksara (local.get $before) (local.get $rules) (i32.const 1))
+          (call $lbAksara (local.get $position) (local.get $rules) (i32.const 1)))
+      (then
+        (local.set $next (call $lbUnitAfter (local.get $position)))
+        (if (i32.ge_s (local.get $next) (i32.const 0))
+          (then (if (i32.eq (call $lbUnitClass (local.get $next) (local.get $rules)) (global.get $LB_VF))
+            (then (return (global.get $LB_PROHIBITED))))))))
+    ;; LB29
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_IS))
+          (i32.or (i32.eq (local.get $b) (global.get $LB_AL)) (i32.eq (local.get $b) (global.get $LB_HL))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB30
+    (if (i32.and
+          (i32.and
+            (call $lbIn (local.get $a) (i64.or (call $lbBit (global.get $LB_AL))
+              (i64.or (call $lbBit (global.get $LB_HL)) (call $lbBit (global.get $LB_NU)))))
+            (i32.eq (local.get $b) (global.get $LB_OP)))
+          (i32.eqz (call $lbUnitEastAsian (local.get $position))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.and
+          (i32.and (i32.eq (local.get $a) (global.get $LB_CP)) (i32.eqz (call $lbUnitEastAsian (local.get $before))))
+          (call $lbIn (local.get $b) (i64.or (call $lbBit (global.get $LB_AL))
+            (i64.or (call $lbBit (global.get $LB_HL)) (call $lbBit (global.get $LB_NU))))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB30a: an odd number of RI before the break
+    (if (i32.and (i32.eq (local.get $a) (global.get $LB_RI)) (i32.eq (local.get $b) (global.get $LB_RI)))
+      (then
+        (local.set $unit (local.get $before))
+        (block $indicators (loop $back
+          (br_if $indicators (i32.lt_s (local.get $unit) (i32.const 0)))
+          (br_if $indicators (i32.ne (call $lbUnitClass (local.get $unit) (local.get $rules)) (global.get $LB_RI)))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (local.set $unit (call $lbUnitBefore (local.get $unit)))
+          (br $back)))
+        (if (i32.and (local.get $count) (i32.const 1)) (then (return (global.get $LB_PROHIBITED))))))
+    ;; LB30b
+    (if (i32.and (i32.eq (local.get $b) (global.get $LB_EM))
+          (i32.or (i32.eq (local.get $a) (global.get $LB_EB))
+            (i32.ne (i32.and (call $lbFlags (local.get $before)) (global.get $LB_FLAG_PICTOGRAPHIC_UNASSIGNED)) (i32.const 0))))
+      (then (return (global.get $LB_PROHIBITED))))
+    ;; LB31
+    (global.get $LB_ALLOWED))
+
+  ;; --- Blink ---
+
+  ;; The ICU result of line_normal for $first and $second alone: Blink's
+  ;; fast table for a pair in U+0021..U+00FF that is not two ASCII
+  ;; characters (LineBreakData::FillFromIcu).
+  (func $lineBreakIcuPair (param $first i32) (param $second i32) (result i32)
+    (local $content i32) (local $length i32) (local $result i32) (local $run i32)
+    (if (i32.eqz (global.get $lineBreakPairContent))
+      (then
+        (global.set $lineBreakPairContent (call $hb_malloc (i32.const 26)))
+        ;; The allocator reports exhaustion with a null pointer.
+        (if (i32.eqz (global.get $lineBreakPairContent)) (then (unreachable)))))
+    (local.set $content (global.get $lineBreakContent))
+    (local.set $length (global.get $lineBreakLength))
+    (global.set $lineBreakContent (global.get $lineBreakPairContent))
+    (global.set $lineBreakLength (i32.const 2))
+    (i32.store (global.get $lineBreakContent) (local.get $first))
+    (i32.store offset=4 (global.get $lineBreakContent) (local.get $second))
+    (local.set $run (call $lineBreakRun (local.get $first)))
+    (i32.store8 offset=16 (global.get $lineBreakContent) (i32.and (local.get $run) (i32.const 0x3F)))
+    (i32.store8 offset=18 (global.get $lineBreakContent) (i32.shr_u (local.get $run) (i32.const 6)))
+    (local.set $run (call $lineBreakRun (local.get $second)))
+    (i32.store8 offset=17 (global.get $lineBreakContent) (i32.and (local.get $run) (i32.const 0x3F)))
+    (i32.store8 offset=19 (global.get $lineBreakContent) (i32.shr_u (local.get $run) (i32.const 6)))
+    (call $lineBreakResolveBases)
+    (local.set $result (call $lineBreakIcu (i32.const 1) (i32.const 0)))
+    (global.set $lineBreakContent (local.get $content))
+    (global.set $lineBreakLength (local.get $length))
+    (local.get $result))
+
+  ;; Blink's fast pair result: 0 no break, 1 break, 2 unknown (ask ICU).
+  ;; $beforeLast is the character before $last, 0 at the start.
+  (func $lineBreakBlinkFast (param $beforeLast i32) (param $last i32) (param $current i32) (result i32)
+    (local $row i32)
+    (if (i32.or (i32.lt_u (local.get $last) (i32.const 0x21)) (i32.lt_u (local.get $current) (i32.const 0x21)))
+      (then (return (i32.const 0))))
+    (if (i32.eq (local.get $last) (i32.const 0x2D))
+      (then
+        (if (i32.gt_u (local.get $current) (i32.const 0x7F)) (then (return (i32.const 2))))
+        ;; A break between "-" and a digit only after a letter or digit.
+        (if (i32.and (i32.ge_u (local.get $current) (i32.const 0x30)) (i32.le_u (local.get $current) (i32.const 0x39)))
+          (then (return
+            (i32.or
+              (i32.and (i32.ge_u (local.get $beforeLast) (i32.const 0x30)) (i32.le_u (local.get $beforeLast) (i32.const 0x39)))
+              (i32.or
+                (i32.and (i32.ge_u (local.get $beforeLast) (i32.const 0x41)) (i32.le_u (local.get $beforeLast) (i32.const 0x5A)))
+                (i32.and (i32.ge_u (local.get $beforeLast) (i32.const 0x61)) (i32.le_u (local.get $beforeLast) (i32.const 0x7A))))))))))
+    (if (i32.or (i32.gt_u (local.get $last) (i32.const 0xFF)) (i32.gt_u (local.get $current) (i32.const 0xFF)))
+      (then (return (i32.const 2))))
+    (if (i32.and (i32.le_u (local.get $last) (i32.const 0x7F)) (i32.le_u (local.get $current) (i32.const 0x7F)))
+      (then
+        (call $lineBreakDataEnsure)
+        (local.set $row (i32.add (i32.add (global.get $lineBreakDataBase) (global.get $LINE_BREAK_ASCII_OFFSET))
+          (i32.mul (i32.sub (local.get $last) (i32.const 0x21)) (i32.const 12))))
+        (return (i32.and
+          (i32.shr_u
+            (i32.load8_u (i32.add (local.get $row) (i32.shr_u (i32.sub (local.get $current) (i32.const 0x21)) (i32.const 3))))
+            (i32.and (i32.sub (local.get $current) (i32.const 0x21)) (i32.const 7)))
+          (i32.const 1)))))
+    (i32.ne (call $lineBreakIcuPair (local.get $last) (local.get $current)) (global.get $LB_PROHIBITED)))
+
+  ;; The Line_Break class Blink's break-all table reads for a code point:
+  ;; ICU's own class, with "+" as AL.
+  (func $lineBreakBreakAllClass (param $codePoint i32) (result i32)
+    (if (i32.eq (local.get $codePoint) (i32.const 0x2B)) (then (return (global.get $LB_AL))))
+    (i32.and (call $lineBreakRun (local.get $codePoint)) (i32.const 0x3F)))
+
+  ;; Blink's ShouldKeepAfterKeepAll: no break between two letters or
+  ;; numbers outside SA; a mark takes the character before it.
+  (func $lineBreakKeepAll (param $beforeLast i32) (param $last i32) (param $current i32) (result i32)
+    (local $run i32) (local $category i32)
+    (local.set $run (call $lineBreakRun (local.get $last)))
+    (local.set $category (call $lbCategory (i32.shr_u (local.get $run) (i32.const 6))))
+    (if (i32.or (i32.eq (local.get $category) (global.get $LB_CATEGORY_SPACING_OR_NONSPACING_MARK))
+          (i32.eq (local.get $category) (global.get $LB_CATEGORY_ENCLOSING_MARK)))
+      (then (local.set $run (call $lineBreakRun (local.get $beforeLast)))))
+    (if (i32.or
+          (i32.ne (call $lbCategory (i32.shr_u (local.get $run) (i32.const 6))) (global.get $LB_CATEGORY_LETTER_OR_NUMBER))
+          (i32.eq (i32.and (local.get $run) (i32.const 0x3F)) (global.get $LB_SA)))
+      (then (return (i32.const 0))))
+    (local.set $run (call $lineBreakRun (local.get $current)))
+    (i32.and
+      (i32.eq (call $lbCategory (i32.shr_u (local.get $run) (i32.const 6))) (global.get $LB_CATEGORY_LETTER_OR_NUMBER))
+      (i32.ne (i32.and (local.get $run) (i32.const 0x3F)) (global.get $LB_SA))))
+
+  ;; The opportunity before the character at $position (a start of a
+  ;; character, not the first) as Blink's LazyLineBreakIterator finds it,
+  ;; with the style of the node that holds the character before it.
+  (func $lineBreakDecide (param $position i32) (result i32)
+    (local $previous i32) (local $style i32) (local $last i32) (local $current i32) (local $beforeLast i32)
+    (local $fast i32) (local $unit i32) (local $lastClass i32) (local $class i32)
+    (local.set $previous (call $lbPrevious (local.get $position)))
+    (local.set $style (call $lbStyle (local.get $previous)))
+    (if (i32.or (i32.eq (local.get $style) (global.get $LB_STYLE_ATOMIC))
+          (i32.eq (call $lbStyle (local.get $position)) (global.get $LB_STYLE_ATOMIC)))
+      (then (return (global.get $LB_ALLOWED))))
+    (local.set $last (call $lbCodePoint (local.get $previous)))
+    (local.set $current (call $lbCodePoint (local.get $position)))
+    ;; A leader (U+FDD0, its string, U+FDD1; CSS Generated Content 3 §5.2)
+    ;; may start a line, and stays whole and on the line of the content
+    ;; after it.
+    (if (i32.eq (local.get $current) (i32.const 0xFDD0)) (then (return (global.get $LB_ALLOWED))))
+    (if (call $lineBreakInLeader (local.get $previous)) (then (return (global.get $LB_PROHIBITED))))
+    ;; Each space allows a break after it; Blink breaks after a run of
+    ;; spaces and Sandom keeps a break after each space it hangs or wraps.
+    (if (i32.eq (local.get $last) (i32.const 0x20)) (then (return (global.get $LB_ALLOWED))))
+    (if (i32.or (i32.eq (local.get $current) (i32.const 0x20))
+          (i32.or (i32.eq (local.get $current) (i32.const 0x09)) (i32.eq (local.get $current) (i32.const 0x0A))))
+      (then (return (global.get $LB_PROHIBITED))))
+    (if (i32.or (i32.eq (local.get $last) (i32.const 0x09)) (i32.eq (local.get $last) (i32.const 0x0A)))
+      (then (return (global.get $LB_ALLOWED))))
+    ;; Sandom draws no hyphen at a soft hyphen, so it breaks there as Blink
+    ;; does with hyphens: none: never.
+    (if (i32.eq (local.get $last) (i32.const 0xAD)) (then (return (global.get $LB_PROHIBITED))))
+    ;; line-break: anywhere: between any two units (LB9).
+    (if (i32.and (local.get $style) (global.get $LB_STYLE_ANYWHERE))
+      (then
+        (if (call $lbAttached (local.get $position)) (then (return (global.get $LB_PROHIBITED))))
+        (if (i32.eq (call $lbRaw (local.get $previous)) (global.get $LB_ZWJ)) (then (return (global.get $LB_PROHIBITED))))
+        (return (global.get $LB_ALLOWED))))
+    (local.set $unit (call $lbPrevious (local.get $previous)))
+    (if (i32.ge_s (local.get $unit) (i32.const 0)) (then (local.set $beforeLast (call $lbCodePoint (local.get $unit)))))
+    (local.set $fast (call $lineBreakBlinkFast (local.get $beforeLast) (local.get $last) (local.get $current)))
+    (if (i32.eq (local.get $fast) (i32.const 1)) (then (return (global.get $LB_ALLOWED))))
+    (if (i32.and (local.get $style) (global.get $LB_STYLE_BREAK_ALL))
+      (then
+        ;; The class of the last character before the position that is not
+        ;; CM.
+        (local.set $unit (local.get $previous))
+        (local.set $lastClass (call $lineBreakBreakAllClass (local.get $last)))
+        (block $found (loop $back
+          (br_if $found (i32.ne (local.get $lastClass) (global.get $LB_CM)))
+          (local.set $unit (call $lbPrevious (local.get $unit)))
+          (br_if $found (i32.lt_s (local.get $unit) (i32.const 0)))
+          (local.set $lastClass (call $lineBreakBreakAllClass (call $lbCodePoint (local.get $unit))))
+          (br $back)))
+        (if (i32.and
+              (i32.and (local.get $style) (global.get $LB_STYLE_LOOSE))
+              (i32.and
+                (i32.or (i32.eq (local.get $current) (i32.const 0x2010)) (i32.eq (local.get $current) (i32.const 0x2013)))
+                (call $lbIn (local.get $lastClass) (i64.or (i64.or (call $lbBit (global.get $LB_NU)) (call $lbBit (global.get $LB_AL)))
+                  (i64.or (call $lbBit (global.get $LB_SA)) (call $lbBit (global.get $LB_ID)))))))
+          (then (return (global.get $LB_ALLOWED))))
+        (local.set $class (call $lineBreakBreakAllClass (local.get $current)))
+        (call $lineBreakDataEnsure)
+        (if (i32.and
+              (i64.ne
+                (i64.and
+                  (i64.load (i32.add (i32.add (global.get $lineBreakDataBase) (global.get $LINE_BREAK_BREAK_ALL_OFFSET))
+                    (i32.shl (local.get $lastClass) (i32.const 3))))
+                  (call $lbBit (local.get $class)))
+                (i64.const 0))
+              ;; LB21 keeps BA, except U+007C and in loose line breaking.
+              (i32.or (i32.ne (local.get $class) (global.get $LB_BA))
+                (i32.or (i32.eq (local.get $current) (i32.const 0x7C))
+                  (i32.ne (i32.and (local.get $style) (global.get $LB_STYLE_LOOSE)) (i32.const 0)))))
+          (then (return (global.get $LB_ALLOWED))))))
+    (if (i32.and (local.get $style) (global.get $LB_STYLE_KEEP_ALL))
+      (then (if (call $lineBreakKeepAll (local.get $beforeLast) (local.get $last) (local.get $current))
+        (then (return (global.get $LB_PROHIBITED))))))
+    (if (i32.eqz (local.get $fast)) (then (return (global.get $LB_PROHIBITED))))
+    (call $lineBreakIcu (local.get $position) (i32.and (local.get $style) (global.get $LB_RULES_MASK))))
+
+  ;; --- Collection and resolution ---
+
+  ;; The primary subtag of a LANGUAGE_TABLE entry: 1 ja, 2 zh, 3 ko, 0 any
+  ;; other language.
+  (func $lineBreakLanguage (param $index i32) (result i32)
+    (local $entry i32) (local $length i32) (local $tag i32)
+    (local.set $entry (i32.add (global.get $LANGUAGE_TABLE_BASE)
+      (i32.mul (local.get $index) (global.get $LANGUAGE_TABLE_ENTRY_SIZE))))
+    (local.set $length (i32.load8_u (local.get $entry)))
+    (if (i32.lt_u (local.get $length) (i32.const 2)) (then (return (i32.const 0))))
+    ;; The primary subtag ends at the tag end or at a "-" or "_".
+    (if (i32.gt_u (local.get $length) (i32.const 2))
+      (then (if (i32.and
+            (i32.ne (i32.load8_u (i32.add (local.get $entry) (i32.const 3))) (i32.const 0x2D))
+            (i32.ne (i32.load8_u (i32.add (local.get $entry) (i32.const 3))) (i32.const 0x5F)))
+        (then (return (i32.const 0))))))
+    (local.set $tag (i32.load16_u (i32.add (local.get $entry) (i32.const 1))))
+    (if (i32.eq (local.get $tag) (i32.const 0x616A)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $tag) (i32.const 0x687A)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $tag) (i32.const 0x6F6B)) (then (return (i32.const 3))))
+    (i32.const 0))
+
+  ;; The style of a text node's characters: the ICU rule set that its
+  ;; line-break and content language select (see the plan's Chrome record),
+  ;; and its word-break and line-break bits. Without a language, Blink gives
+  ;; ICU no locale and the rule set is line_normal for every strictness.
+  (func $lineBreakNodeStyle (param $nodePtr i32) (result i32)
+    (local $value i32) (local $strictness i32) (local $language i32) (local $style i32)
+    (local.set $value (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LINE_BREAK))))
+    (local.set $strictness (i32.and (local.get $value) (global.get $LINE_BREAK_STRICTNESS_MASK)))
+    (local.set $language (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE))))
+    (if (local.get $language)
+      (then
+        (local.set $language (call $lineBreakLanguage (local.get $language)))
+        ;; Rule sets: line 0x01, line_cj 0x03, line_normal_cj 0x06,
+        ;; line_loose 0x18, line_loose_cj 0x3E; line_normal is 0.
+        (if (i32.eq (local.get $strictness) (global.get $LINE_BREAK_STRICT))
+          (then (local.set $style (select (i32.const 0x03) (i32.const 0x01)
+            (i32.eq (local.get $language) (i32.const 3))))))
+        (if (i32.eq (local.get $strictness) (global.get $LINE_BREAK_NORMAL))
+          (then (if (local.get $language) (then (local.set $style (i32.const 0x06))))))
+        (if (i32.eq (local.get $strictness) (global.get $LINE_BREAK_LOOSE))
+          (then (local.set $style (select (i32.const 0x3E) (i32.const 0x18) (local.get $language)))))
+        (if (i32.and (i32.eq (local.get $strictness) (global.get $LINE_BREAK_AUTO))
+              (i32.eq (local.get $language) (i32.const 2)))
+          (then (local.set $style (i32.const 0x06))))))
+    (if (i32.eq (local.get $strictness) (global.get $LINE_BREAK_LOOSE))
+      (then (local.set $style (i32.or (local.get $style) (global.get $LB_STYLE_LOOSE)))))
+    (if (i32.eq (local.get $strictness) (global.get $LINE_BREAK_ANYWHERE))
+      (then (local.set $style (i32.or (local.get $style) (global.get $LB_STYLE_ANYWHERE)))))
+    (if (i32.and (local.get $value) (global.get $WORD_BREAK_BREAK_ALL))
+      (then (local.set $style (i32.or (local.get $style) (global.get $LB_STYLE_BREAK_ALL)))))
+    (if (i32.and (local.get $value) (global.get $WORD_BREAK_KEEP_ALL))
+      (then (local.set $style (i32.or (local.get $style) (global.get $LB_STYLE_KEEP_ALL)))))
+    (local.get $style))
+
+  (func $lineBreakEmit (param $pointer i32) (param $style i32)
+    (local $position i32) (local $codePoint i32) (local $run i32)
+    (if (global.get $lineBreakWrite)
+      (then
+        (local.set $position (global.get $lineBreakCursor))
+        (i32.store16 (i32.add (global.get $lineBreakContent)
+          (i32.add (i32.mul (global.get $lineBreakLength) (i32.const 10)) (i32.shl (local.get $position) (i32.const 1))))
+          (local.get $style))
+        (i32.store8 (call $lbOutputPtr (local.get $position)) (global.get $LB_PROHIBITED))
+        (if (i32.and (i32.ne (local.get $pointer) (i32.const 0))
+              (i32.eq (i32.and (i32.load8_u (local.get $pointer)) (i32.const 0xC0)) (i32.const 0x80)))
+          (then
+            (i32.store8 (i32.add (global.get $lineBreakContent)
+              (i32.add (i32.shl (global.get $lineBreakLength) (i32.const 3)) (local.get $position)))
+              (global.get $LB_CONTINUATION)))
+          (else
+            ;; An atomic inline is U+FFFC, as in Blink's text content.
+            (local.set $codePoint (i32.const 0xFFFC))
+            (if (local.get $pointer) (then (local.set $codePoint (call $bidiUtf8CodePoint (local.get $pointer)))))
+            (local.set $run (call $lineBreakRun (local.get $codePoint)))
+            (if (i32.eq (local.get $codePoint) (i32.const 0xFDD0)) (then (global.set $lineBreakHasLeader (i32.const 1))))
+            (i32.store (i32.add (global.get $lineBreakContent) (i32.shl (local.get $position) (i32.const 2)))
+              (local.get $codePoint))
+            (i32.store8 (i32.add (global.get $lineBreakContent)
+              (i32.add (i32.shl (global.get $lineBreakLength) (i32.const 3)) (local.get $position)))
+              (i32.and (local.get $run) (i32.const 0x3F)))
+            (i32.store8 (i32.add (global.get $lineBreakContent)
+              (i32.add (i32.mul (global.get $lineBreakLength) (i32.const 9)) (local.get $position)))
+              (i32.shr_u (local.get $run) (i32.const 6)))))))
+    (global.set $lineBreakCursor (i32.add (global.get $lineBreakCursor) (i32.const 1))))
+
+  (func $lineBreakCollectText (param $nodeIndex i32)
+    (local $runPtr i32) (local $source i32) (local $end i32) (local $style i32)
+    (local.set $runPtr (call $textRunPtrOf (local.get $nodeIndex)))
+    (local.set $source (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (local.set $end (i32.add (local.get $source) (call $bidiTextLength (local.get $runPtr))))
+    (if (i32.eqz (global.get $lineBreakWrite))
+      (then
+        (global.set $lineBreakCursor (i32.add (global.get $lineBreakCursor) (i32.sub (local.get $end) (local.get $source))))
+        (return)))
+    (local.set $style (call $lineBreakNodeStyle (call $nodePtrOf (local.get $nodeIndex))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $source) (local.get $end)))
+      (call $lineBreakEmit (local.get $source) (local.get $style))
+      (local.set $source (i32.add (local.get $source) (i32.const 1)))
+      (br $bytes))))
+
+  ;; Collects a node the way $walkInlineSubtree places it: a text as the
+  ;; walk reads it ($inlineWalkNode).
+  (func $lineBreakCollectNode (param $nodeIndex i32)
+    (local $nodePtr i32) (local $childCount i32) (local $firstChild i32) (local $childIndex i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (call $inlineOutOfLineNode (local.get $nodePtr)) (then (return)))
+    (if (call $inlineAtomicNode (local.get $nodePtr))
+      (then
+        (call $lineBreakEmit (i32.const 0) (global.get $LB_STYLE_ATOMIC))
+        (return)))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+      (then
+        (call $lineBreakCollectText (call $inlineWalkNode (local.get $nodeIndex)))
+        (return)))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (local.get $childCount)
+      (then
+        (local.set $firstChild (call $nodeFirstChildIdx (local.get $nodePtr)))
+        (block $done (loop $children
+          (br_if $done (i32.ge_u (local.get $childIndex) (local.get $childCount)))
+          (call $lineBreakCollectNode (i32.add (local.get $firstChild) (local.get $childIndex)))
+          (local.set $childIndex (i32.add (local.get $childIndex) (i32.const 1)))
+          (br $children))))))
+
+  (func $lineBreakAllocate (param $length i32)
+    (global.set $lineBreakLength (local.get $length))
+    (global.set $lineBreakContent (call $hb_malloc (i32.mul (local.get $length) (i32.const 13))))
+    ;; The allocator reports exhaustion with a null pointer.
+    (if (i32.eqz (global.get $lineBreakContent)) (then (unreachable)))
+    (global.set $lineBreakCursor (i32.const 0))
+    (global.set $lineBreakHasLeader (i32.const 0))
+    (global.set $lineBreakWrite (i32.const 1)))
+
+  ;; LB9 and LB10: the position each combining mark takes its class from.
+  (func $lineBreakResolveBases
+    (local $position i32) (local $previous i32) (local $base i32) (local $class i32) (local $mark i32)
+    (local.set $previous (i32.const -1))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $position) (global.get $lineBreakLength)))
+      (local.set $class (call $lbRaw (local.get $position)))
+      (if (i32.ne (local.get $class) (global.get $LB_CONTINUATION))
+        (then
+          (local.set $mark (i32.or
+            (i32.or (i32.eq (local.get $class) (global.get $LB_CM)) (i32.eq (local.get $class) (global.get $LB_ZWJ)))
+            (i32.and (i32.eq (local.get $class) (global.get $LB_SA))
+              (i32.eq (call $lbCategory (call $lbFlags (local.get $position))) (global.get $LB_CATEGORY_SPACING_OR_NONSPACING_MARK)))))
+          (local.set $base (local.get $position))
+          (if (local.get $mark)
+            (then
+              (local.set $base (i32.const -1))
+              (if (i32.ge_s (local.get $previous) (i32.const 0))
+                (then
+                  (local.set $base (call $lbBase (local.get $previous)))
+                  (if (i32.ge_s (local.get $base) (i32.const 0))
+                    (then (if (call $lbIn (call $lbRaw (local.get $base))
+                          (i64.or
+                            (i64.or (i64.or (call $lbBit (global.get $LB_BK)) (call $lbBit (global.get $LB_CR)))
+                              (i64.or (call $lbBit (global.get $LB_LF)) (call $lbBit (global.get $LB_NL))))
+                            (i64.or (call $lbBit (global.get $LB_SP)) (call $lbBit (global.get $LB_ZW)))))
+                      (then (local.set $base (i32.const -1))))))))))
+          (i32.store (i32.add (global.get $lineBreakContent)
+            (i32.shl (i32.add (global.get $lineBreakLength) (local.get $position)) (i32.const 2)))
+            (local.get $base))
+          (local.set $previous (local.get $position))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $positions))))
+
+  ;; The opportunity before every character but the first.
+  (func $lineBreakResolveContent
+    (local $position i32)
+    (global.set $lineBreakWrite (i32.const 0))
+    (call $lineBreakResolveBases)
+    (local.set $position (call $lbNext (i32.const 0)))
+    (block $done (loop $positions
+      (br_if $done (i32.lt_s (local.get $position) (i32.const 0)))
+      (i32.store8 (call $lbOutputPtr (local.get $position)) (call $lineBreakDecide (local.get $position)))
+      (local.set $position (call $lbNext (local.get $position)))
+      (br $positions))))
+
+  ;; Collects and resolves an IFC's content before $buildInlineItems walks
+  ;; it.
+  (func $lineBreakPrepareInlineContent (param $rootIndex i32)
+    (local $rootPtr i32) (local $childCount i32) (local $firstChild i32) (local $childIndex i32) (local $pass i32)
+    (local.set $rootPtr (call $nodePtrOf (local.get $rootIndex)))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $rootPtr) (global.get $NODE_CHILD_COUNT))))
+    (if (local.get $childCount)
+      (then (local.set $firstChild (call $nodeFirstChildIdx (local.get $rootPtr)))))
+    (global.set $lineBreakWrite (i32.const 0))
+    (global.set $lineBreakInlineContent (i32.const 1))
+    ;; Pass 0 counts the positions; pass 1 writes them.
+    (loop $passes
+      (global.set $lineBreakCursor (i32.const 0))
+      (local.set $childIndex (i32.const 0))
+      (block $done (loop $children
+        (br_if $done (i32.ge_u (local.get $childIndex) (local.get $childCount)))
+        (call $lineBreakCollectNode (i32.add (local.get $firstChild) (local.get $childIndex)))
+        (local.set $childIndex (i32.add (local.get $childIndex) (i32.const 1)))
+        (br $children)))
+      (if (i32.eqz (local.get $pass))
+        (then
+          (if (i32.eqz (global.get $lineBreakCursor)) (then (return)))
+          (call $lineBreakAllocate (global.get $lineBreakCursor))
+          (local.set $pass (i32.const 1))
+          (br $passes))))
+    ;; Both passes walk the same tree.
+    (if (i32.ne (global.get $lineBreakCursor) (global.get $lineBreakLength)) (then (unreachable)))
+    (call $lineBreakResolveContent)
+    (global.set $lineBreakCursor (i32.const 0)))
+
+  ;; The atomic inline $walkInlineSubtree places next.
+  (func $lineBreakTakeAtomic
+    (if (i32.eqz (global.get $lineBreakContent)) (then (return)))
+    ;; The walk meets the atomic inline the collection placed here.
+    (if (if (result i32) (i32.ge_u (global.get $lineBreakCursor) (global.get $lineBreakLength))
+          (then (i32.const 1))
+          (else (i32.ne (call $lbStyle (global.get $lineBreakCursor)) (global.get $LB_STYLE_ATOMIC))))
+      (then (unreachable)))
+    (global.set $lineBreakCursor (i32.add (global.get $lineBreakCursor) (i32.const 1))))
+
+  ;; Points $lineBreakShapePosition at the text node $walkInlineSubtree
+  ;; shapes next.
+  (func $lineBreakTakeText (param $runPtr i32)
+    (local $length i32)
+    (local.set $length (call $bidiTextLength (local.get $runPtr)))
+    (global.set $lineBreakShapePosition (global.get $lineBreakCursor))
+    (if (i32.eqz (local.get $length)) (then (return)))
+    ;; The walk meets the text node the collection placed here.
+    (if (i32.gt_u (i32.add (global.get $lineBreakCursor) (local.get $length)) (global.get $lineBreakLength))
+      (then (unreachable)))
+    (global.set $lineBreakCursor (i32.add (global.get $lineBreakCursor) (local.get $length))))
+
+  ;; Releases the content after $buildInlineItems' walk, which took every
+  ;; position.
+  (func $lineBreakFinishInlineContent
+    (if (global.get $lineBreakContent)
+      (then
+        (if (i32.ne (global.get $lineBreakCursor) (global.get $lineBreakLength)) (then (unreachable)))
+        (call $hb_free (global.get $lineBreakContent))))
+    (global.set $lineBreakContent (i32.const 0))
+    (global.set $lineBreakLength (i32.const 0))
+    (global.set $lineBreakCursor (i32.const 0))
+    (global.set $lineBreakInlineContent (i32.const 0)))
+
+  ;; The opportunity at byte $offset of the text node being shaped, which
+  ;; is $length bytes long: before the character that starts there, or, at
+  ;; $length, before the content that follows the node.
+  (func $lineBreakOpportunityAt (param $offset i32) (param $length i32) (result i32)
+    (local $position i32)
+    (local.set $position (i32.add (global.get $lineBreakShapePosition) (local.get $offset)))
+    (if (i32.ge_u (local.get $position) (global.get $lineBreakLength)) (then (return (global.get $LB_PROHIBITED))))
+    (i32.load8_u (call $lbOutputPtr (local.get $position))))
+
+  ;; Sets the break flags of a text node's glyphs, in logical order, from
+  ;; its opportunities. Outside an IFC the node's own text is the content.
+  (func $lineBreakApplyFlags (param $nodePtr i32) (param $runPtr i32) (param $glyphOffset i32) (param $glyphCount i32)
+    (local $textOffset i32) (local $textLength i32) (local $contentLength i32) (local $standalone i32)
+    (local $poolPtr i32) (local $i i32) (local $cluster i32) (local $nextCluster i32) (local $offset i32)
+    (local $flags i32) (local $behavior i32) (local $srcByte i32) (local $isSpace i32) (local $source i32)
+    (local.set $textOffset (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (local.set $textLength (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_LENGTH))))
+    (local.set $contentLength (call $bidiTextLength (local.get $runPtr)))
+    (local.set $behavior (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_BEHAVIOR))))
+    (local.set $standalone (i32.eqz (global.get $lineBreakInlineContent)))
+    (if (i32.and (local.get $standalone) (i32.ne (local.get $contentLength) (i32.const 0)))
+      (then
+        (call $lineBreakAllocate (local.get $contentLength))
+        (local.set $source (local.get $textOffset))
+        (local.set $flags (call $lineBreakNodeStyle (local.get $nodePtr)))
+        (block $done (loop $bytes
+          (br_if $done (i32.ge_u (local.get $source) (i32.add (local.get $textOffset) (local.get $contentLength))))
+          (call $lineBreakEmit (local.get $source) (local.get $flags))
+          (local.set $source (i32.add (local.get $source) (i32.const 1)))
+          (br $bytes)))
+        (call $lineBreakResolveContent)
+        (global.set $lineBreakShapePosition (i32.const 0))))
+    (local.set $poolPtr (local.get $glyphOffset))
+    (block $fdone (loop $floop
+      (br_if $fdone (i32.ge_u (local.get $i) (local.get $glyphCount)))
+      (local.set $cluster (i32.load (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))
+      (local.set $nextCluster (local.get $textLength))
+      (if (i32.lt_u (i32.add (local.get $i) (i32.const 1)) (local.get $glyphCount))
+        (then
+          (local.set $nextCluster (i32.load (i32.add
+            (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_ENTRY_SIZE))
+            (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))))
+      (local.set $flags (i32.const 0))
+      (local.set $isSpace (i32.const 0))
+      (local.set $srcByte (i32.const 0))
+      ;; The cluster's source bytes inside the content: a space, the
+      ;; opportunities after its first byte, and the one at its end.
+      (if (i32.lt_u (local.get $cluster) (local.get $contentLength))
+        (then
+          (local.set $offset (local.get $cluster))
+          (block $sdone (loop $sloop
+            (br_if $sdone (i32.ge_u (local.get $offset) (local.get $nextCluster)))
+            (local.set $srcByte (i32.load8_u (i32.add (local.get $textOffset) (local.get $offset))))
+            (if (i32.eq (local.get $srcByte) (i32.const 0x20)) (then (local.set $isSpace (i32.const 1))))
+            (local.set $offset (i32.add (local.get $offset) (i32.const 1)))
+            (if (i32.le_u (local.get $offset) (local.get $contentLength))
+              (then (if (i32.ne (call $lineBreakOpportunityAt (local.get $offset) (local.get $contentLength)) (global.get $LB_PROHIBITED))
+                (then (local.set $flags (global.get $SHAPED_GLYPH_FLAG_BREAK_AFTER))))))
+            (br $sloop)))))
+      ;; A space breaks after it even at the end of the content, and a
+      ;; collapsible one hangs at a line end.
+      (if (local.get $isSpace)
+        (then
+          (local.set $flags (i32.or (global.get $SHAPED_GLYPH_FLAG_BREAK_AFTER) (global.get $SHAPED_GLYPH_FLAG_SPACE)))
+          (if (i32.eqz (i32.and (local.get $behavior) (global.get $TEXT_BEHAVIOR_PRESERVE_SPACES)))
+            (then (local.set $flags (i32.or (local.get $flags) (global.get $SHAPED_GLYPH_FLAG_HANGING)))))))
+      ;; Preserve-mode line feeds are zero-width forced breaks.
+      (if (i32.or (i32.eq (local.get $srcByte) (i32.const 0x0A))
+                  (i32.eq (local.get $srcByte) (i32.const 0x0D)))
+        (then
+          (i32.store (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)) (i32.const 0))
+          (local.set $flags (i32.or
+            (global.get $SHAPED_GLYPH_FLAG_BREAK_AFTER)
+            (global.get $SHAPED_GLYPH_FLAG_FORCED_BREAK)))))
+      ;; overflow-wrap: anywhere and break-word split a word only when its
+      ;; line has no other break opportunity, as Chrome does; anywhere
+      ;; also counts these breaks for min-content. Emergency wrapping is
+      ;; cluster-safe: only the last glyph before a different source
+      ;; cluster receives one.
+      (if (i32.and
+            (i32.ne (i32.and (local.get $behavior)
+              (i32.or (global.get $TEXT_BEHAVIOR_BREAK_ANYWHERE) (global.get $TEXT_BEHAVIOR_BREAK_WORD))) (i32.const 0))
+            (i32.or
+              (i32.ge_u (i32.add (local.get $i) (i32.const 1)) (local.get $glyphCount))
+              (i32.ne (local.get $cluster) (local.get $nextCluster))))
+        (then
+          (local.set $flags (i32.or (local.get $flags) (global.get $SHAPED_GLYPH_FLAG_EMERGENCY_BREAK)))
+          (if (i32.and (local.get $behavior) (global.get $TEXT_BEHAVIOR_BREAK_ANYWHERE))
+            (then (local.set $flags (i32.or (local.get $flags) (global.get $SHAPED_GLYPH_FLAG_MIN_CONTENT_BREAK)))))))
+      (if (i32.and (local.get $behavior) (global.get $TEXT_BEHAVIOR_NOWRAP))
+        (then (local.set $flags (i32.and (local.get $flags)
+          (i32.xor (i32.or (i32.or (global.get $SHAPED_GLYPH_FLAG_BREAK_AFTER) (global.get $SHAPED_GLYPH_FLAG_EMERGENCY_BREAK))
+            (global.get $SHAPED_GLYPH_FLAG_MIN_CONTENT_BREAK)) (i32.const 0xFFFF))))))
+      ;; The level byte and the Han kerning state (FLAG_HALT) stay.
+      (i32.store16 (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_OFFSET_FLAGS))
+        (i32.or (local.get $flags)
+          (i32.and (i32.load16_u (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+            (i32.or (i32.const 0xFF00) (global.get $SHAPED_GLYPH_FLAG_HALT)))))
+      (i32.store (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_END))
+        (local.get $nextCluster))
+      (local.set $poolPtr (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $floop)))
+    (if (i32.and (local.get $standalone) (i32.ne (global.get $lineBreakContent) (i32.const 0)))
+      (then
+        (call $hb_free (global.get $lineBreakContent))
+        (global.set $lineBreakContent (i32.const 0))
+        (global.set $lineBreakLength (i32.const 0))
+        (global.set $lineBreakCursor (i32.const 0)))))

@@ -24,8 +24,10 @@ const runtimeProvidesNodeModules = globalThis.Deno !== undefined ||
 // misparses the same await inside a ternary expression as CommonJS and fails
 // the import (verified on Node 24.4).
 let nodeFileSystemPromises = null;
+let nodeFileSystem = null;
 if (runtimeProvidesNodeModules) {
   nodeFileSystemPromises = await import("node:fs/promises");
+  nodeFileSystem = await import("node:fs");
 }
 
 // True when the runtime reads package files from a file system (Deno, Node,
@@ -104,4 +106,57 @@ export async function readPackageAsset(source) {
     throw new Error(`Package asset ${url.href} returned HTTP ${response.status}`);
   }
   return new Uint8Array(await response.arrayBuffer());
+}
+
+// Reads one program asset synchronously, for a worker that must finish
+// evaluating its modules before its event loop runs: a message posted to the
+// worker before then would find no handler. A browser worker reads it with a
+// synchronous request, which a worker (unlike a page) may make.
+export function readPackageAssetSync(source) {
+  const url = programLocator(source);
+  if (url.protocol === "file:") {
+    if (!hasFileSystem) {
+      throw new Error(`Package asset ${url.href} needs a file system; this runtime has none`);
+    }
+    return toUint8Array(nodeFileSystem.readFileSync(url));
+  }
+  const request = new XMLHttpRequest();
+  request.open("GET", url.href, false);
+  request.overrideMimeType("text/plain; charset=x-user-defined");
+  request.send();
+  if (request.status !== 200) {
+    throw new Error(`Package asset ${url.href} returned HTTP ${request.status}`);
+  }
+  // A synchronous request cannot ask for an ArrayBuffer; each character of the
+  // x-user-defined text holds one byte in its low eight bits.
+  const text = request.responseText;
+  const bytes = new Uint8Array(text.length);
+  for (let index = 0; index < text.length; index++) bytes[index] = text.charCodeAt(index) & 0xff;
+  return bytes;
+}
+
+// Compiles one program WebAssembly module of the Sandom package or its
+// library set. A browser compiles it while it streams, so the compiled code
+// can stay in the browser's cache: the response needs the type
+// application/wasm. A runtime with a file system reads the file.
+// `transformBytes(bytes)`, when given, changes the bytes before they compile.
+export async function compilePackageModule(source, { transformBytes = null } = {}) {
+  const url = programLocator(source);
+  if (url.protocol === "file:" || transformBytes !== null) {
+    const bytes = await readPackageAsset(url);
+    return WebAssembly.compile(transformBytes === null ? bytes : transformBytes(bytes));
+  }
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Package asset ${url.href} returned HTTP ${response.status}`);
+  }
+  try {
+    return await WebAssembly.compileStreaming(response);
+  } catch (cause) {
+    throw new Error(
+      `Package asset ${url.href} (Content-Type ${response.headers.get("content-type")}) did not compile; ` +
+        "a server must send a WebAssembly module as application/wasm",
+      { cause },
+    );
+  }
 }

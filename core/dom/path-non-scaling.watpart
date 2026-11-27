@@ -1,0 +1,290 @@
+  ;; Non-scaling strokes without device coverage. A core whose frames
+  ;; another core draws takes no device coverage (path-device-coverage.watpart,
+  ;; $svgPathDeviceCoverage 0), and the other core draws every path from its
+  ;; field. A non-scaling stroke (vector-effect: non-scaling-stroke) then
+  ;; draws as an ordinary stroke of its centerline mapped into the host
+  ;; space: SVG 2 § 13.8.3 strokes it there, with its width, dashes and
+  ;; phase in host pixels.
+  ;;
+  ;; Request collection rewrites each CMD_SVG_PATH of a non-scaling stroke
+  ;; entry before anything else reads it. The derived path text is the
+  ;; centerline under M = L · S, where S places the entry's centerline
+  ;; bounds on the command's rectangle and L is the command's linear part
+  ;; (identity without a transform), so its units are local CSS px with the
+  ;; linear part applied. The derived entry is a stroke (kind 1) with the
+  ;; base entry's width, cap, join, miter limit, dashes and phase. The
+  ;; command then names the derived entry with
+  ;; CMD_SVG_PATH_FLAG_ENTRY_BOUNDS: the raster plan draws the entry at its
+  ;; own bounds. Its linear part becomes the identity and its translation
+  ;; stays. Its rectangle becomes the bounds of the old rectangle under L,
+  ;; which sizes the field for the draw's screen size. The rewrite keeps the
+  ;; command's size, and a command with ENTRY_BOUNDS is not rewritten
+  ;; again.
+  ;;
+  ;; A gradient's geometry lies in the command's local box, which the
+  ;; rewrite replaces: a non-scaling stroke with a gradient paint is an
+  ;; error on a serving core.
+  ;;
+  ;; Cache rows ($SVG_PATH_NON_SCALING_ROW_SIZE bytes): the base entry's
+  ;; held word u32, M as a, b, c, d, e, f f32, and the derived entry's held
+  ;; word u32. A row whose derived word is no longer current serves the
+  ;; next miss. The derived entry lives while a frame draws it
+  ;; ($svgPathMarkUsed on the rewritten command, path-collection.watpart).
+
+  (data (i32.const 0x036afe50) "gradient non-scaling stroke needs device draw")
+
+  (global $SVG_PATH_NON_SCALING_ROW_SIZE i32 (i32.const 32))
+  (global $svgPathNonScalingRows (mut i32) (i32.const 0))
+  (global $svgPathNonScalingCount (mut i32) (i32.const 0))
+  (global $svgPathNonScalingCapacity (mut i32) (i32.const 0))
+  ;; Whether the path parse callbacks (svg-path-bounds.watpart) write the
+  ;; path they receive into $svgPathText.
+  (global $svgPathTextCapture (mut i32) (i32.const 0))
+
+  ;; The capture branch of the path parse callbacks: each writes its
+  ;; command, under the parse's affine, to $svgPathText.
+  (func $svgPathCaptureMove (param $x f64) (param $y f64)
+    (call $svgPathTextPoint (i32.const 77) (local.get $x) (local.get $y)))
+  (func $svgPathCaptureLine (param $x f64) (param $y f64)
+    (call $svgPathTextPoint (i32.const 76) (local.get $x) (local.get $y)))
+  (func $svgPathCaptureQuadratic (param $controlX f64) (param $controlY f64) (param $x f64) (param $y f64)
+    (call $svgPathTextCommand (i32.const 81))
+    (call $svgPathTextValue (local.get $controlX)) (call $svgPathTextValue (local.get $controlY))
+    (call $svgPathTextValue (local.get $x)) (call $svgPathTextValue (local.get $y)))
+  (func $svgPathCaptureCubic (param $firstX f64) (param $firstY f64) (param $secondX f64) (param $secondY f64)
+    (param $x f64) (param $y f64)
+    (call $svgPathTextCommand (i32.const 67))
+    (call $svgPathTextValue (local.get $firstX)) (call $svgPathTextValue (local.get $firstY))
+    (call $svgPathTextValue (local.get $secondX)) (call $svgPathTextValue (local.get $secondY))
+    (call $svgPathTextValue (local.get $x)) (call $svgPathTextValue (local.get $y)))
+  (func $svgPathCaptureClose
+    (call $svgPathTextCommand (i32.const 90)))
+  ;; An elliptical arc (center, axis vectors A and B, start angle, sweep)
+  ;; as cubic Béziers of at most a quarter turn each: the image of a unit
+  ;; circle's quarter-turn cubics under the arc's affine. The last point is
+  ;; the arc's end ($x, $y) exactly.
+  (func $svgPathCaptureArc
+    (param $centerX f64) (param $centerY f64) (param $axisAX f64) (param $axisAY f64) (param $axisBX f64) (param $axisBY f64)
+    (param $start f64) (param $sweep f64) (param $x f64) (param $y f64)
+    (local $count i32) (local $index i32) (local $step f64) (local $handle f64)
+    (local $from f64) (local $to f64) (local $cosineFrom f64) (local $sineFrom f64) (local $cosineTo f64) (local $sineTo f64)
+    (local $endX f64) (local $endY f64)
+    (local.set $count (i32.trunc_sat_f64_u (f64.ceil (f64.div (f64.abs (local.get $sweep)) (f64.const 1.5707963267948966)))))
+    (if (i32.eqz (local.get $count)) (then (call $svgPathCaptureLine (local.get $x) (local.get $y)) (return)))
+    (local.set $step (f64.div (local.get $sweep) (f64.convert_i32_u (local.get $count))))
+    ;; 4/3 tan(step / 4)
+    (local.set $handle (f64.mul (f64.const 1.3333333333333333)
+      (f64.div (call $svgPathSine (f64.mul (local.get $step) (f64.const 0.25)))
+        (call $svgPathCosine (f64.mul (local.get $step) (f64.const 0.25))))))
+    (block $done (loop $segments
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $from (f64.add (local.get $start) (f64.mul (local.get $step) (f64.convert_i32_u (local.get $index)))))
+      (local.set $to (f64.add (local.get $from) (local.get $step)))
+      (local.set $cosineFrom (call $svgPathCosine (local.get $from)))
+      (local.set $sineFrom (call $svgPathSine (local.get $from)))
+      (local.set $cosineTo (call $svgPathCosine (local.get $to)))
+      (local.set $sineTo (call $svgPathSine (local.get $to)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (if (i32.eq (local.get $index) (local.get $count))
+        (then (local.set $endX (local.get $x)) (local.set $endY (local.get $y)))
+        (else
+          (local.set $endX (f64.add (local.get $centerX)
+            (f64.add (f64.mul (local.get $axisAX) (local.get $cosineTo)) (f64.mul (local.get $axisBX) (local.get $sineTo)))))
+          (local.set $endY (f64.add (local.get $centerY)
+            (f64.add (f64.mul (local.get $axisAY) (local.get $cosineTo)) (f64.mul (local.get $axisBY) (local.get $sineTo)))))))
+      ;; Control points: the start point plus handle × the tangent
+      ;; (−A sin + B cos) there, and the end point minus handle × its
+      ;; tangent.
+      (call $svgPathCaptureCubic
+        (f64.add (f64.add (local.get $centerX)
+            (f64.add (f64.mul (local.get $axisAX) (local.get $cosineFrom)) (f64.mul (local.get $axisBX) (local.get $sineFrom))))
+          (f64.mul (local.get $handle)
+            (f64.sub (f64.mul (local.get $axisBX) (local.get $cosineFrom)) (f64.mul (local.get $axisAX) (local.get $sineFrom)))))
+        (f64.add (f64.add (local.get $centerY)
+            (f64.add (f64.mul (local.get $axisAY) (local.get $cosineFrom)) (f64.mul (local.get $axisBY) (local.get $sineFrom))))
+          (f64.mul (local.get $handle)
+            (f64.sub (f64.mul (local.get $axisBY) (local.get $cosineFrom)) (f64.mul (local.get $axisAY) (local.get $sineFrom)))))
+        (f64.sub (f64.add (local.get $centerX)
+            (f64.add (f64.mul (local.get $axisAX) (local.get $cosineTo)) (f64.mul (local.get $axisBX) (local.get $sineTo))))
+          (f64.mul (local.get $handle)
+            (f64.sub (f64.mul (local.get $axisBX) (local.get $cosineTo)) (f64.mul (local.get $axisAX) (local.get $sineTo)))))
+        (f64.sub (f64.add (local.get $centerY)
+            (f64.add (f64.mul (local.get $axisAY) (local.get $cosineTo)) (f64.mul (local.get $axisBY) (local.get $sineTo))))
+          (f64.mul (local.get $handle)
+            (f64.sub (f64.mul (local.get $axisBY) (local.get $cosineTo)) (f64.mul (local.get $axisAY) (local.get $sineTo)))))
+        (local.get $endX) (local.get $endY))
+      (br $segments))))
+
+  ;; The derived stroke entry of non-scaling stroke entry $base under the
+  ;; affine (a, b, c, d, e, f): a stroke of the base's centerline under it.
+  ;; -1 with the error.
+  (func $svgPathNonScalingDerive (param $base i32)
+    (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64) (result i32)
+    (local $entry i32) (local $request i32) (local $dashes i32) (local $dashCount i32) (local $index i32) (local $derived i32)
+    (local.set $entry (call $svgPathEntry (local.get $base)))
+    (global.set $svgPathTextLength (i32.const 0))
+    (global.set $verbBase (i32.load (local.get $entry)))
+    (global.set $svgPathTextCapture (i32.const 1))
+    (local.set $index (call $parsePath (i32.load offset=4 (local.get $entry))
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $e) (local.get $f) (f64.const 0.01)))
+    (global.set $svgPathTextCapture (i32.const 0))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then
+      (call $setError (i32.const 9) (i32.const 0x036af900) (i32.const 46)
+        (call $pathErrorOffsetRead) (i32.load offset=4 (local.get $entry)))
+      (return (i32.const -1))))
+    ;; The base's stroke as a request; its dashes as f64.
+    (local.set $dashCount (i32.load offset=36 (local.get $entry)))
+    (local.set $request (call $allocate (global.get $EngineSvgRequest_SIZE)))
+    (memory.fill (local.get $request) (i32.const 0) (global.get $EngineSvgRequest_SIZE))
+    (local.set $dashes (call $allocate (select (i32.shl (local.get $dashCount) (i32.const 3)) (i32.const 8) (local.get $dashCount))))
+    (local.set $index (i32.const 0))
+    (block $converted (loop $convert
+      (br_if $converted (i32.ge_u (local.get $index) (local.get $dashCount)))
+      (f64.store (i32.add (local.get $dashes) (i32.shl (local.get $index) (i32.const 3)))
+        (f64.promote_f32 (f32.load (i32.add (i32.load offset=32 (local.get $entry)) (i32.shl (local.get $index) (i32.const 2))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $convert)))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule)) (i32.load offset=8 (local.get $entry)))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_strokePresent)) (i32.const 1))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_width)) (f64.promote_f32 (f32.load offset=16 (local.get $entry))))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_cap)) (i32.load offset=20 (local.get $entry)))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_join)) (i32.load offset=24 (local.get $entry)))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_miterLimit)) (f64.promote_f32 (f32.load offset=28 (local.get $entry))))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashArray)) (local.get $dashes))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashCount)) (local.get $dashCount))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashPhase)) (f64.promote_f32 (f32.load offset=40 (local.get $entry))))
+    (local.set $derived (call $svgPathEntryFor (global.get $svgPathText) (global.get $svgPathTextLength) (local.get $request) (i32.const 1)))
+    (call $free (local.get $dashes))
+    (call $free (local.get $request))
+    (local.get $derived))
+
+  ;; Rewrites CMD_SVG_PATH $command of a non-scaling stroke entry into a
+  ;; draw of its derived stroke entry (see the header). Returns 1, 0 when
+  ;; the command is not such a draw, or -1 with the error.
+  (func $svgPathNonScalingRewrite (param $command i32) (result i32)
+    (local $flags i32) (local $base i32) (local $entry i32) (local $baseWord i32) (local $row i32) (local $end i32)
+    (local $la f64) (local $lb f64) (local $lc f64) (local $ld f64)
+    (local $x f64) (local $y f64) (local $width f64) (local $height f64)
+    (local $boundsWidth f64) (local $boundsHeight f64) (local $scaleX f64) (local $scaleY f64)
+    (local $translateX f64) (local $translateY f64)
+    (local $a f32) (local $b f32) (local $c f32) (local $d f32) (local $e f32) (local $f f32)
+    (local $derived i32) (local $free i32) (local $grown i32)
+    (local $cornerX f64) (local $cornerY f64) (local $lowX f64) (local $lowY f64) (local $highX f64) (local $highY f64)
+    (local $corner i32)
+    (if (global.get $svgPathDeviceCoverage) (then (return (i32.const 0))))
+    (local.set $flags (i32.load8_u offset=1 (local.get $command)))
+    (local.set $base (i32.load16_u offset=2 (local.get $command)))
+    (if (i32.or (i32.and (local.get $flags) (i32.const 12)) (i32.ge_u (local.get $base) (global.get $svgPathEntryCount)))
+      (then (return (i32.const 0))))
+    (local.set $entry (call $svgPathEntry (local.get $base)))
+    (if (i32.ne (i32.load offset=12 (local.get $entry)) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=44 (local.get $entry))) (then (return (i32.const 0))))
+    (if (i32.and (local.get $flags) (i32.const 2)) (then
+      (call $setError (i32.const 9) (i32.const 0x036afe50) (i32.const 45) (local.get $base) (i32.const 0))
+      (return (i32.const -1))))
+    ;; S: the centerline bounds onto the command's rectangle (CSS px); an
+    ;; axis without extent keeps scale 1.
+    (local.set $x (f64.promote_f32 (f32.load offset=4 (local.get $command))))
+    (local.set $y (f64.promote_f32 (f32.load offset=8 (local.get $command))))
+    (local.set $width (f64.promote_f32 (f32.load offset=12 (local.get $command))))
+    (local.set $height (f64.promote_f32 (f32.load offset=16 (local.get $command))))
+    (local.set $boundsWidth (f64.sub (f64.load offset=64 (local.get $entry)) (f64.load offset=48 (local.get $entry))))
+    (local.set $boundsHeight (f64.sub (f64.load offset=72 (local.get $entry)) (f64.load offset=56 (local.get $entry))))
+    (local.set $scaleX (f64.const 1)) (local.set $scaleY (f64.const 1))
+    (if (f64.gt (local.get $boundsWidth) (f64.const 0.000001))
+      (then (local.set $scaleX (f64.div (local.get $width) (local.get $boundsWidth)))))
+    (if (f64.gt (local.get $boundsHeight) (f64.const 0.000001))
+      (then (local.set $scaleY (f64.div (local.get $height) (local.get $boundsHeight)))))
+    (local.set $translateX (f64.sub (local.get $x) (f64.mul (local.get $scaleX) (f64.load offset=48 (local.get $entry)))))
+    (local.set $translateY (f64.sub (local.get $y) (f64.mul (local.get $scaleY) (f64.load offset=56 (local.get $entry)))))
+    ;; L: the command's linear part.
+    (local.set $la (f64.const 1)) (local.set $ld (f64.const 1))
+    (if (i32.and (local.get $flags) (i32.const 1)) (then
+      (local.set $la (f64.promote_f32 (f32.load offset=36 (local.get $command))))
+      (local.set $lb (f64.promote_f32 (f32.load offset=40 (local.get $command))))
+      (local.set $lc (f64.promote_f32 (f32.load offset=44 (local.get $command))))
+      (local.set $ld (f64.promote_f32 (f32.load offset=48 (local.get $command))))))
+    ;; M = L · S, in f32 as the cache keys it.
+    (local.set $a (f32.demote_f64 (f64.mul (local.get $la) (local.get $scaleX))))
+    (local.set $b (f32.demote_f64 (f64.mul (local.get $lb) (local.get $scaleX))))
+    (local.set $c (f32.demote_f64 (f64.mul (local.get $lc) (local.get $scaleY))))
+    (local.set $d (f32.demote_f64 (f64.mul (local.get $ld) (local.get $scaleY))))
+    (local.set $e (f32.demote_f64 (f64.add (f64.mul (local.get $la) (local.get $translateX)) (f64.mul (local.get $lc) (local.get $translateY)))))
+    (local.set $f (f32.demote_f64 (f64.add (f64.mul (local.get $lb) (local.get $translateX)) (f64.mul (local.get $ld) (local.get $translateY)))))
+    (local.set $baseWord (call $svgPathHeldWord (local.get $base)))
+    (local.set $derived (i32.const -1))
+    (local.set $free (i32.const 0))
+    (local.set $row (global.get $svgPathNonScalingRows))
+    (local.set $end (i32.add (local.get $row) (i32.mul (global.get $svgPathNonScalingCount) (global.get $SVG_PATH_NON_SCALING_ROW_SIZE))))
+    (block $found (loop $rows
+      (br_if $found (i32.ge_u (local.get $row) (local.get $end)))
+      (if (call $svgPathHeldCurrent (i32.load offset=28 (local.get $row)))
+        (then
+          (if (i32.and
+                (i32.and (i32.eq (i32.load (local.get $row)) (local.get $baseWord))
+                  (i32.and (i32.eq (i32.load offset=4 (local.get $row)) (i32.reinterpret_f32 (local.get $a)))
+                    (i32.eq (i32.load offset=8 (local.get $row)) (i32.reinterpret_f32 (local.get $b)))))
+                (i32.and
+                  (i32.and (i32.eq (i32.load offset=12 (local.get $row)) (i32.reinterpret_f32 (local.get $c)))
+                    (i32.eq (i32.load offset=16 (local.get $row)) (i32.reinterpret_f32 (local.get $d))))
+                  (i32.and (i32.eq (i32.load offset=20 (local.get $row)) (i32.reinterpret_f32 (local.get $e)))
+                    (i32.eq (i32.load offset=24 (local.get $row)) (i32.reinterpret_f32 (local.get $f))))))
+            (then
+              (local.set $derived (call $svgPathHeldIndex (i32.load offset=28 (local.get $row))))
+              (br $found))))
+        (else (if (i32.eqz (local.get $free)) (then (local.set $free (local.get $row))))))
+      (local.set $row (i32.add (local.get $row) (global.get $SVG_PATH_NON_SCALING_ROW_SIZE)))
+      (br $rows)))
+    (if (i32.lt_s (local.get $derived) (i32.const 0)) (then
+      (local.set $derived (call $svgPathNonScalingDerive (local.get $base)
+        (f64.promote_f32 (local.get $a)) (f64.promote_f32 (local.get $b)) (f64.promote_f32 (local.get $c))
+        (f64.promote_f32 (local.get $d)) (f64.promote_f32 (local.get $e)) (f64.promote_f32 (local.get $f))))
+      (if (i32.lt_s (local.get $derived) (i32.const 0)) (then (return (i32.const -1))))
+      (if (i32.eqz (local.get $free)) (then
+        (if (i32.eq (global.get $svgPathNonScalingCount) (global.get $svgPathNonScalingCapacity)) (then
+          (global.set $svgPathNonScalingCapacity (select (i32.const 16)
+            (i32.shl (global.get $svgPathNonScalingCapacity) (i32.const 1)) (i32.eqz (global.get $svgPathNonScalingCapacity))))
+          (local.set $grown (call $allocate (i32.mul (global.get $svgPathNonScalingCapacity) (global.get $SVG_PATH_NON_SCALING_ROW_SIZE))))
+          (memory.copy (local.get $grown) (global.get $svgPathNonScalingRows)
+            (i32.mul (global.get $svgPathNonScalingCount) (global.get $SVG_PATH_NON_SCALING_ROW_SIZE)))
+          (call $free (global.get $svgPathNonScalingRows))
+          (global.set $svgPathNonScalingRows (local.get $grown))))
+        (local.set $free (i32.add (global.get $svgPathNonScalingRows)
+          (i32.mul (global.get $svgPathNonScalingCount) (global.get $SVG_PATH_NON_SCALING_ROW_SIZE))))
+        (global.set $svgPathNonScalingCount (i32.add (global.get $svgPathNonScalingCount) (i32.const 1)))))
+      (i32.store (local.get $free) (local.get $baseWord))
+      (f32.store offset=4 (local.get $free) (local.get $a))
+      (f32.store offset=8 (local.get $free) (local.get $b))
+      (f32.store offset=12 (local.get $free) (local.get $c))
+      (f32.store offset=16 (local.get $free) (local.get $d))
+      (f32.store offset=20 (local.get $free) (local.get $e))
+      (f32.store offset=24 (local.get $free) (local.get $f))
+      (i32.store offset=28 (local.get $free) (call $svgPathHeldWord (local.get $derived)))))
+    ;; The rectangle under L: the bounds of its four corners.
+    (local.set $lowX (f64.const inf)) (local.set $lowY (f64.const inf))
+    (local.set $highX (f64.const -inf)) (local.set $highY (f64.const -inf))
+    (block $cornersDone (loop $corners
+      (br_if $cornersDone (i32.ge_u (local.get $corner) (i32.const 4)))
+      (local.set $cornerX (f64.add (local.get $x) (select (local.get $width) (f64.const 0) (i32.and (local.get $corner) (i32.const 1)))))
+      (local.set $cornerY (f64.add (local.get $y) (select (local.get $height) (f64.const 0) (i32.shr_u (local.get $corner) (i32.const 1)))))
+      (local.set $translateX (f64.add (f64.mul (local.get $la) (local.get $cornerX)) (f64.mul (local.get $lc) (local.get $cornerY))))
+      (local.set $translateY (f64.add (f64.mul (local.get $lb) (local.get $cornerX)) (f64.mul (local.get $ld) (local.get $cornerY))))
+      (local.set $lowX (f64.min (local.get $lowX) (local.get $translateX)))
+      (local.set $lowY (f64.min (local.get $lowY) (local.get $translateY)))
+      (local.set $highX (f64.max (local.get $highX) (local.get $translateX)))
+      (local.set $highY (f64.max (local.get $highY) (local.get $translateY)))
+      (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+      (br $corners)))
+    (i32.store16 offset=2 (local.get $command) (local.get $derived))
+    (i32.store8 offset=1 (local.get $command) (i32.or (local.get $flags) (i32.const 8)))
+    (f32.store offset=4 (local.get $command) (f32.demote_f64 (local.get $lowX)))
+    (f32.store offset=8 (local.get $command) (f32.demote_f64 (local.get $lowY)))
+    (f32.store offset=12 (local.get $command) (f32.demote_f64 (f64.sub (local.get $highX) (local.get $lowX))))
+    (f32.store offset=16 (local.get $command) (f32.demote_f64 (f64.sub (local.get $highY) (local.get $lowY))))
+    (if (i32.and (local.get $flags) (i32.const 1)) (then
+      (f32.store offset=36 (local.get $command) (f32.const 1))
+      (f32.store offset=40 (local.get $command) (f32.const 0))
+      (f32.store offset=44 (local.get $command) (f32.const 0))
+      (f32.store offset=48 (local.get $command) (f32.const 1))))
+    (call $svgPathMarkUsed (local.get $derived))
+    (i32.const 1))

@@ -1,0 +1,217 @@
+  ;; The Chrome oracle's font smoothing: Chrome on macOS thickens glyphs
+  ;; with CoreGraphics font smoothing, Sandom draws the exact outline, so
+  ;; the oracle turns the thickening off in every document it renders
+  ;; ("antialiased"). "platform" keeps Chrome's default and needs a private
+  ;; oracle. Texts: zero-terminated pieces, by index (output_oracle_text): 0 the
+  ;; rule, 1 and 2 the style element around it, 3 the new-document script
+  ;; that adopts it, 4 and 5 the option errors, 6 and 7 the modes, 8 the
+  ;; protocol method that sets document content, 9 to 11 the screenshot
+  ;; size error.
+  (data (i32.const 0x036eeac0)
+    "*, *::before, *::after { -webkit-font-smoothing: antialiased !important; }\00"
+    "<style data-sandom-oracle>\00"
+    "</style>\00"
+    "(() => {\n  const sheet = new CSSStyleSheet();\n  sheet.replaceSync(\"*, *::before, *::after { -webkit-font-smoothing: antialiased !important; }\");\n  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];\n})();\00"
+    "openOracle: fontSmoothing must be \"antialiased\" or \"platform\", got \00"
+    "openOracle: fontSmoothing \"platform\" needs a private oracle (shared: false); shared oracle tabs render antialiased text\00"
+    "antialiased\00" "platform\00" "Page.setDocumentContent\00"
+    "Oracle PNG dimensions changed during decode: \00" "x\00" " -> \00")
+
+  (func $oraclePiece (param $index i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.const 0x036eeac0))
+    (block $found (loop $pieces
+      (br_if $found (i32.eqz (local.get $index)))
+      (loop $text
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br_if $text (i32.load8_u (i32.sub (local.get $at) (i32.const 1)))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $pieces)))
+    (local.get $at))
+
+  (func $oraclePieceLength (param $piece i32) (result i32)
+    (local $length i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.eqz (i32.load8_u (i32.add (local.get $piece) (local.get $length)))))
+      (local.set $length (i32.add (local.get $length) (i32.const 1)))
+      (br $bytes)))
+    (local.get $length))
+
+  (func $oracleIs (param $text i32) (param $length i32) (param $index i32) (result i32)
+    (local $piece i32)
+    (local.set $piece (call $oraclePiece (local.get $index)))
+    (call $stringsEqual (local.get $text) (local.get $length) (local.get $piece) (call $oraclePieceLength (local.get $piece))))
+
+  (func (export "output_oracle_text") (param $index i32) (result i32)
+    (local $piece i32)
+    (call $beginOperation)
+    (local.set $piece (call $oraclePiece (local.get $index)))
+    (call $setStringOutput (local.get $piece) (call $oraclePieceLength (local.get $piece)))
+    (i32.const 1))
+
+  (func $oracleAppendPiece (param $at i32) (param $index i32) (result i32)
+    (local $piece i32) (local $length i32)
+    (local.set $piece (call $oraclePiece (local.get $index)))
+    (local.set $length (call $oraclePieceLength (local.get $piece)))
+    (memory.copy (local.get $at) (local.get $piece) (local.get $length))
+    (i32.add (local.get $at) (local.get $length)))
+
+  (func $oracleAppendNumber (param $at i32) (param $value f64) (result i32)
+    (local $text i32)
+    (local.set $text (call $cssNumberText (local.get $value)))
+    (memory.copy (local.get $at) (local.get $text) (global.get $cssNumberTextLength))
+    (i32.add (local.get $at) (global.get $cssNumberTextLength)))
+
+  ;; Checks that a decoded screenshot keeps the oracle's dimensions; Error
+  ;; 18 names both sizes otherwise.
+  (func (export "output_oracle_screenshot_check") (param $width f64) (param $height f64)
+    (param $decodedWidth f64) (param $decodedHeight f64) (result i32)
+    (local $message i32) (local $at i32)
+    (call $beginOperation)
+    (if (i32.and (f64.eq (local.get $width) (local.get $decodedWidth)) (f64.eq (local.get $height) (local.get $decodedHeight)))
+      (then (return (i32.const 1))))
+    (local.set $message (call $allocateTransient (i32.const 256)))
+    (local.set $at (call $oracleAppendPiece (local.get $message) (i32.const 9)))
+    (local.set $at (call $oracleAppendNumber (local.get $at) (local.get $width)))
+    (local.set $at (call $oracleAppendPiece (local.get $at) (i32.const 10)))
+    (local.set $at (call $oracleAppendNumber (local.get $at) (local.get $height)))
+    (local.set $at (call $oracleAppendPiece (local.get $at) (i32.const 11)))
+    (local.set $at (call $oracleAppendNumber (local.get $at) (local.get $decodedWidth)))
+    (local.set $at (call $oracleAppendPiece (local.get $at) (i32.const 10)))
+    (local.set $at (call $oracleAppendNumber (local.get $at) (local.get $decodedHeight)))
+    (call $setError (i32.const 18) (local.get $message) (i32.sub (local.get $at) (local.get $message)) (i32.const 0) (i32.const 0))
+    (i32.const 0))
+
+  ;; The output_oracle_text pieces the host reads: the rule and the
+  ;; new-document script that adopts it.
+  (global $ORACLE_TEXT_RULE i32 (i32.const 0))
+  (global $ORACLE_TEXT_SCRIPT i32 (i32.const 3))
+  ;; The font smoothing mode: ORACLE_SMOOTHING_ANTIALIASED or
+  ;; ORACLE_SMOOTHING_PLATFORM. RangeError 14 for another mode (naming its
+  ;; JSON text) or for platform on a shared oracle.
+  (global $ORACLE_SMOOTHING_ANTIALIASED i32 (i32.const 0))
+  (global $ORACLE_SMOOTHING_PLATFORM i32 (i32.const 1))
+  (func (export "output_oracle_font_smoothing") (param $mode i32) (param $modeLength i32)
+    (param $modeJson i32) (param $modeJsonLength i32) (param $shared i32) (result i32)
+    (local $piece i32) (local $length i32) (local $message i32)
+    (call $beginOperation)
+    (if (call $oracleIs (local.get $mode) (local.get $modeLength) (i32.const 6))
+      (then (return (global.get $ORACLE_SMOOTHING_ANTIALIASED))))
+    (if (i32.eqz (call $oracleIs (local.get $mode) (local.get $modeLength) (i32.const 7)))
+      (then
+        (local.set $piece (call $oraclePiece (i32.const 4)))
+        (local.set $length (call $oraclePieceLength (local.get $piece)))
+        (local.set $message (call $allocateTransient (i32.add (local.get $length) (local.get $modeJsonLength))))
+        (memory.copy (local.get $message) (local.get $piece) (local.get $length))
+        (memory.copy (i32.add (local.get $message) (local.get $length)) (local.get $modeJson) (local.get $modeJsonLength))
+        (call $setError (i32.const 14) (local.get $message) (i32.add (local.get $length) (local.get $modeJsonLength)) (i32.const 0) (i32.const 0))
+        (return (i32.const -1))))
+    (if (local.get $shared)
+      (then
+        (local.set $piece (call $oraclePiece (i32.const 5)))
+        (call $setError (i32.const 14) (local.get $piece) (call $oraclePieceLength (local.get $piece)) (i32.const 0) (i32.const 0))
+        (return (i32.const -1))))
+    (global.get $ORACLE_SMOOTHING_PLATFORM))
+
+  ;; Whether a protocol method sets document content, whose HTML then
+  ;; carries the rule itself (no new-document script runs for it).
+  (func (export "output_oracle_rewrites_document") (param $method i32) (param $length i32) (result i32)
+    (call $oracleIs (local.get $method) (local.get $length) (i32.const 8)))
+
+  ;; The byte length of the UTF-8 white space code point at $at (an
+  ;; ECMAScript \s: tab, line feed, vertical tab, form feed, carriage
+  ;; return, space, no-break space, U+1680, U+2000 to U+200A, U+2028,
+  ;; U+2029, U+202F, U+205F, U+3000, U+FEFF), or 0.
+  (func $oracleSpace (param $at i32) (param $end i32) (result i32)
+    (local $byte i32) (local $second i32) (local $third i32)
+    (local.set $byte (i32.load8_u (local.get $at)))
+    (if (i32.or (i32.eq (local.get $byte) (i32.const 0x20))
+          (i32.and (i32.ge_u (local.get $byte) (i32.const 0x09)) (i32.le_u (local.get $byte) (i32.const 0x0d))))
+      (then (return (i32.const 1))))
+    (if (i32.and (i32.eq (local.get $byte) (i32.const 0xc2)) (i32.lt_u (i32.add (local.get $at) (i32.const 1)) (local.get $end)))
+      (then (return (select (i32.const 2) (i32.const 0) (i32.eq (i32.load8_u offset=1 (local.get $at)) (i32.const 0xa0))))))
+    (if (i32.ge_u (i32.add (local.get $at) (i32.const 2)) (local.get $end)) (then (return (i32.const 0))))
+    (local.set $second (i32.load8_u offset=1 (local.get $at)))
+    (local.set $third (i32.load8_u offset=2 (local.get $at)))
+    ;; U+1680: e1 9a 80.
+    (if (i32.and (i32.eq (local.get $byte) (i32.const 0xe1))
+          (i32.and (i32.eq (local.get $second) (i32.const 0x9a)) (i32.eq (local.get $third) (i32.const 0x80))))
+      (then (return (i32.const 3))))
+    ;; U+2000 to U+200A, U+2028, U+2029, U+202F: e2 80 xx; U+205F: e2 81 9f.
+    (if (i32.eq (local.get $byte) (i32.const 0xe2))
+      (then
+        (if (i32.and (i32.eq (local.get $second) (i32.const 0x80))
+              (i32.or (i32.or (i32.and (i32.ge_u (local.get $third) (i32.const 0x80)) (i32.le_u (local.get $third) (i32.const 0x8a)))
+                  (i32.or (i32.eq (local.get $third) (i32.const 0xa8)) (i32.eq (local.get $third) (i32.const 0xa9))))
+                (i32.eq (local.get $third) (i32.const 0xaf))))
+          (then (return (i32.const 3))))
+        (if (i32.and (i32.eq (local.get $second) (i32.const 0x81)) (i32.eq (local.get $third) (i32.const 0x9f)))
+          (then (return (i32.const 3))))))
+    ;; U+3000: e3 80 80; U+FEFF: ef bb bf.
+    (if (i32.and (i32.eq (local.get $byte) (i32.const 0xe3))
+          (i32.and (i32.eq (local.get $second) (i32.const 0x80)) (i32.eq (local.get $third) (i32.const 0x80))))
+      (then (return (i32.const 3))))
+    (if (i32.and (i32.eq (local.get $byte) (i32.const 0xef))
+          (i32.and (i32.eq (local.get $second) (i32.const 0xbb)) (i32.eq (local.get $third) (i32.const 0xbf))))
+      (then (return (i32.const 3))))
+    (i32.const 0))
+
+  ;; The byte length of a leading doctype (/^\s*<!doctype[^>]*>/i), or 0.
+  (func $oracleDoctype (param $html i32) (param $length i32) (result i32)
+    (local $at i32) (local $end i32) (local $space i32) (local $index i32) (local $byte i32)
+    (local.set $at (local.get $html))
+    (local.set $end (i32.add (local.get $html) (local.get $length)))
+    (block $spaced (loop $spaces
+      (br_if $spaced (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $space (call $oracleSpace (local.get $at) (local.get $end)))
+      (br_if $spaced (i32.eqz (local.get $space)))
+      (local.set $at (i32.add (local.get $at) (local.get $space)))
+      (br $spaces)))
+    (if (i32.gt_u (i32.add (local.get $at) (i32.const 9)) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load16_u (local.get $at)) (i32.const 0x213c)) (then (return (i32.const 0))))
+    ;; "doctype", ASCII letters in either case.
+    (block $matched (loop $letters
+      (br_if $matched (i32.ge_u (local.get $index) (i32.const 7)))
+      (local.set $byte (i32.or (i32.load8_u (i32.add (i32.add (local.get $at) (i32.const 2)) (local.get $index))) (i32.const 0x20)))
+      (if (i32.ne (local.get $byte)
+            (i32.load8_u (i32.add (call $oracleDoctypeWord) (local.get $index))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $letters)))
+    (local.set $at (i32.add (local.get $at) (i32.const 9)))
+    (block $closed (loop $body
+      (if (i32.ge_u (local.get $at) (local.get $end)) (then (return (i32.const 0))))
+      (br_if $closed (i32.eq (i32.load8_u (local.get $at)) (i32.const 0x3e)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $body)))
+    (i32.sub (i32.add (local.get $at) (i32.const 1)) (local.get $html)))
+
+  (data (i32.const 0x036eeef0) "doctype")
+  (func $oracleDoctypeWord (result i32) (i32.const 0x036eeef0))
+
+  ;; The HTML with the rule's style element after a leading doctype, so
+  ;; the document keeps its standards mode.
+  (func (export "output_oracle_with_font_smoothing") (param $html i32) (param $length i32) (result i32)
+    (local $doctype i32) (local $open i32) (local $openLength i32) (local $rule i32) (local $ruleLength i32)
+    (local $close i32) (local $closeLength i32) (local $output i32) (local $at i32) (local $size i32)
+    (call $beginOperation)
+    (local.set $doctype (call $oracleDoctype (local.get $html) (local.get $length)))
+    (local.set $rule (call $oraclePiece (i32.const 0)))
+    (local.set $ruleLength (call $oraclePieceLength (local.get $rule)))
+    (local.set $open (call $oraclePiece (i32.const 1)))
+    (local.set $openLength (call $oraclePieceLength (local.get $open)))
+    (local.set $close (call $oraclePiece (i32.const 2)))
+    (local.set $closeLength (call $oraclePieceLength (local.get $close)))
+    (local.set $size (i32.add (local.get $length) (i32.add (local.get $ruleLength) (i32.add (local.get $openLength) (local.get $closeLength)))))
+    (local.set $output (call $allocateTransient (local.get $size)))
+    (memory.copy (local.get $output) (local.get $html) (local.get $doctype))
+    (local.set $at (i32.add (local.get $output) (local.get $doctype)))
+    (memory.copy (local.get $at) (local.get $open) (local.get $openLength))
+    (local.set $at (i32.add (local.get $at) (local.get $openLength)))
+    (memory.copy (local.get $at) (local.get $rule) (local.get $ruleLength))
+    (local.set $at (i32.add (local.get $at) (local.get $ruleLength)))
+    (memory.copy (local.get $at) (local.get $close) (local.get $closeLength))
+    (local.set $at (i32.add (local.get $at) (local.get $closeLength)))
+    (memory.copy (local.get $at) (i32.add (local.get $html) (local.get $doctype)) (i32.sub (local.get $length) (local.get $doctype)))
+    (call $setStringOutput (local.get $output) (local.get $size))
+    (i32.const 1))

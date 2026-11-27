@@ -90,6 +90,13 @@ export class DocumentTimers {
     return !this.released && (this.state() & TIMER_PENDING) !== 0;
   }
 
+  // The document time at which the earliest pending timeout is due, or
+  // Infinity (frame_timers_next_timeout_due). Intervals never end, so they
+  // do not count.
+  get nextTimeoutTime() {
+    return this.released ? Infinity : core.status("frame_timers_next_timeout_due", this.handle);
+  }
+
   // The timer table's state (frame_timers_state); `now`, when given, also
   // asks whether the next pending timer is due.
   state(now = -Infinity) {

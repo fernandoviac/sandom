@@ -1,0 +1,314 @@
+  ;; ==========================================================================
+  ;; text-align: justify (CSS Text 3 §7.1, §7.3 text-align-last, §7.4
+  ;; text-justify), after Blink's ApplyJustification
+  ;; (justification_utils.cc), ShapeResultSpacing::ExpansionSetup and
+  ;; JustificationContext::CheckOpportunity (justification_opportunity.cc).
+  ;;
+  ;; A justified line distributes its free space, in Blink's 16.16 fixed
+  ;; point, over the justification opportunities of its text up to the end
+  ;; of its visible content: each opportunity takes the free space divided
+  ;; by their count (truncated), and the last one takes what remains. There
+  ;; is no opportunity before the first character of the line, and the one
+  ;; after its last character is dropped. The share of an opportunity after
+  ;; a character goes to the advance of the character's last glyph (the edge
+  ;; map's JUSTIFY, part of the glyph's text advance); the share of one
+  ;; before a character goes to the advance of the glyph before it, which
+  ;; puts every glyph where Blink's leading offset puts it.
+  ;; ==========================================================================
+
+  ;; Character classes of engine-justification-data.watpart.
+  (global $JUSTIFY_CLASS_OTHER i32 (i32.const 0))
+  (global $JUSTIFY_CLASS_CJK i32 (i32.const 1))
+  (global $JUSTIFY_CLASS_CURSIVE i32 (i32.const 2))
+  (global $JUSTIFY_CLASS_IGNORABLE i32 (i32.const 3))
+  ;; The kinds of character JustificationContext tells apart.
+  (global $JUSTIFY_TYPE_NORMAL i32 (i32.const 0))
+  (global $JUSTIFY_TYPE_ATOMIC i32 (i32.const 1))
+  (global $JUSTIFY_TYPE_CURSIVE i32 (i32.const 2))
+  ;; JustificationContext: whether the previous character had an
+  ;; opportunity after it, and its kind.
+  (global $justifyAfterOpportunity (mut i32) (i32.const 1))
+  (global $justifyPreviousType (mut i32) (i32.const 0))
+  ;; ShapeResultSpacing while a line applies its expansion: the
+  ;; opportunities left, the expansion left and the share of one
+  ;; opportunity, both in 1/65536 px.
+  (global $justifyOpportunitiesLeft (mut i32) (i32.const 0))
+  (global $justifyExpansionLeft (mut i64) (i64.const 0))
+  (global $justifyPerOpportunity (mut i64) (i64.const 0))
+
+  ;; The $JUSTIFY_CLASS_* of $scalar.
+  (func $justificationClass (param $scalar i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32) (local $run i32)
+    (call $justificationDataEnsure)
+    (local.set $high (global.get $JUSTIFICATION_RUN_COUNT))
+    ;; The last run whose first code point is at or before $scalar.
+    (block $found (loop $search
+      (br_if $found (i32.ge_u (i32.add (local.get $low) (i32.const 1)) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $run (i32.load (i32.add (global.get $justificationDataBase) (i32.shl (local.get $middle) (i32.const 2)))))
+      (if (i32.le_u (i32.shr_u (local.get $run) (i32.const 2)) (local.get $scalar))
+        (then (local.set $low (local.get $middle)))
+        (else (local.set $high (local.get $middle))))
+      (br $search)))
+    (i32.and
+      (i32.load (i32.add (global.get $justificationDataBase) (i32.shl (local.get $low) (i32.const 2))))
+      (i32.const 3)))
+
+  ;; Character::TreatAsSpace.
+  (func $justifyTreatAsSpace (param $scalar i32) (result i32)
+    (i32.or
+      (i32.or (i32.eq (local.get $scalar) (i32.const 0x20)) (i32.eq (local.get $scalar) (i32.const 0x09)))
+      (i32.or (i32.eq (local.get $scalar) (i32.const 0x0A)) (i32.eq (local.get $scalar) (i32.const 0xA0)))))
+
+  ;; JustificationContext::CheckOpportunity for $scalar of kind $type with
+  ;; text-justify $method (TEXT_JUSTIFY_*): bit 0 set for an opportunity
+  ;; before the character, bit 1 for one after it.
+  (func $justifyCheckOpportunity (param $method i32) (param $scalar i32) (param $type i32) (result i32)
+    (local $class i32) (local $previousType i32) (local $before i32)
+    (local.set $class (call $justificationClass (local.get $scalar)))
+    (if (i32.eq (local.get $class) (global.get $JUSTIFY_CLASS_IGNORABLE)) (then (return (i32.const 0))))
+    (if (i32.and (i32.eq (local.get $type) (global.get $JUSTIFY_TYPE_NORMAL))
+          (i32.eq (local.get $class) (global.get $JUSTIFY_CLASS_CURSIVE)))
+      (then (local.set $type (global.get $JUSTIFY_TYPE_CURSIVE))))
+    (local.set $previousType (global.get $justifyPreviousType))
+    (global.set $justifyPreviousType (local.get $type))
+    (if (i32.eq (local.get $method) (global.get $TEXT_JUSTIFY_NONE))
+      (then
+        (global.set $justifyAfterOpportunity (i32.const 0))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $method) (global.get $TEXT_JUSTIFY_INTER_CHARACTER))
+      (then
+        (if (i32.ne (local.get $type) (global.get $JUSTIFY_TYPE_NORMAL))
+          (then
+            ;; An atomic inline or a cursive character expands before it
+            ;; after a character of another kind, never after it.
+            (local.set $before (i32.and (i32.eqz (global.get $justifyAfterOpportunity))
+              (i32.ne (local.get $previousType) (local.get $type))))
+            (global.set $justifyAfterOpportunity (i32.const 0))
+            (return (local.get $before))))
+        (local.set $before (i32.eqz (global.get $justifyAfterOpportunity)))
+        (global.set $justifyAfterOpportunity (i32.const 1))
+        (return (i32.or (local.get $before) (i32.const 2)))))
+    (if (call $justifyTreatAsSpace (local.get $scalar))
+      (then
+        (global.set $justifyAfterOpportunity (i32.const 1))
+        (return (i32.const 2))))
+    ;; inter-word: only spaces. auto: also around each CJK ideograph or
+    ;; symbol, before it only when the character before has none after it.
+    (if (i32.or (i32.eq (local.get $method) (global.get $TEXT_JUSTIFY_INTER_WORD))
+          (i32.ne (local.get $class) (global.get $JUSTIFY_CLASS_CJK)))
+      (then
+        (global.set $justifyAfterOpportunity (i32.const 0))
+        (return (i32.const 0))))
+    (local.set $before (i32.eqz (global.get $justifyAfterOpportunity)))
+    (global.set $justifyAfterOpportunity (i32.const 1))
+    (i32.or (local.get $before) (i32.const 2)))
+
+  ;; The opportunities of virtual glyph $index of an IFC whose glyphs end
+  ;; at $end (as $justifyCheckOpportunity), or -1 when the glyph is not a
+  ;; character of the line's text: a collapsed glyph, or a glyph that a
+  ;; later glyph of its cluster follows.
+  (func $justifyGlyphOpportunity (param $mapBase i32) (param $index i32) (param $end i32) (result i32)
+    (local $itemPtr i32) (local $nodePtr i32) (local $glyph i32) (local $next i32) (local $runPtr i32)
+    (local.set $itemPtr (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+      (i32.mul (call $vGlyphItemIndex (local.get $mapBase) (local.get $index)) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+    (local.set $nodePtr (call $nodePtrOf (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_KIND))) (global.get $INLINE_ITEM_KIND_ATOMIC))
+      (then (return (call $justifyCheckOpportunity
+        (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_JUSTIFICATION))) (global.get $TEXT_JUSTIFY_MASK))
+        (i32.const 0xFFFC) (global.get $JUSTIFY_TYPE_ATOMIC)))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_KIND))) (global.get $INLINE_ITEM_KIND_TEXT))
+      (then (return (i32.const -1))))
+    (local.set $glyph (call $vGlyphPtr (local.get $mapBase) (local.get $index)))
+    (if (i32.and (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+          (global.get $SHAPED_GLYPH_FLAG_COLLAPSED))
+      (then (return (i32.const -1))))
+    ;; Blink expands at the last glyph of each cluster.
+    (local.set $next (i32.add (local.get $index) (i32.const 1)))
+    (if (i32.lt_u (local.get $next) (local.get $end))
+      (then
+        (if (call $vGlyphSameItem (local.get $mapBase) (local.get $index) (local.get $next))
+          (then
+            (if (i32.eq
+                  (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START)))
+                  (i32.load (i32.add (call $vGlyphPtr (local.get $mapBase) (local.get $next))
+                    (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))
+              (then (return (i32.const -1))))))))
+    (local.set $runPtr (call $textRunPtrOf (i32.load (i32.add (local.get $itemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+    (call $justifyCheckOpportunity
+      (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_JUSTIFICATION))) (global.get $TEXT_JUSTIFY_MASK))
+      (call $bidiUtf8CodePoint (i32.add
+        (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET)))
+        (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START)))))
+      (global.get $JUSTIFY_TYPE_NORMAL)))
+
+  ;; ShapeResultSpacing::NextExpansion, in 1/65536 px; 0 once the
+  ;; opportunities are spent.
+  (func $justifyNextExpansion (result i64)
+    (local $remaining i64)
+    (if (i32.eqz (global.get $justifyOpportunitiesLeft)) (then (return (i64.const 0))))
+    (global.set $justifyOpportunitiesLeft (i32.sub (global.get $justifyOpportunitiesLeft) (i32.const 1)))
+    (if (i32.eqz (global.get $justifyOpportunitiesLeft))
+      (then
+        (local.set $remaining (global.get $justifyExpansionLeft))
+        (global.set $justifyExpansionLeft (i64.const 0))
+        (return (local.get $remaining))))
+    (global.set $justifyExpansionLeft (i64.sub (global.get $justifyExpansionLeft) (global.get $justifyPerOpportunity)))
+    (global.get $justifyPerOpportunity))
+
+  ;; Adds $units (1/65536 px) to the justification of virtual glyph $index.
+  (func $justifyAdd (param $mapBase i32) (param $index i32) (param $units i64)
+    (local $edgePtr i32)
+    (if (i64.eqz (local.get $units)) (then (return)))
+    (local.set $edgePtr (call $vGlyphEdgePtr (local.get $mapBase) (local.get $index)))
+    (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_JUSTIFY))
+      (f32.add
+        (f32.load (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_JUSTIFY)))
+        (f32.div (f32.convert_i64_s (local.get $units)) (f32.const 65536)))))
+
+  ;; Whether virtual glyph $index is a text glyph whose cluster starts with
+  ;; a hanging space (Blink's IsHangingSpace: U+0020 and the other Zs
+  ;; separators but U+00A0) or a tab, which Blink makes a control item.
+  (func $vGlyphHangingSpace (param $mapBase i32) (param $index i32) (result i32)
+    (local $glyph i32) (local $scalar i32) (local $runPtr i32)
+    (if (i32.ne (call $vGlyphItemKind (local.get $mapBase) (local.get $index)) (global.get $INLINE_ITEM_KIND_TEXT))
+      (then (return (i32.const 0))))
+    (local.set $glyph (call $vGlyphPtr (local.get $mapBase) (local.get $index)))
+    (local.set $runPtr (call $textRunPtrOf (i32.load (i32.add
+      (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul (call $vGlyphItemIndex (local.get $mapBase) (local.get $index)) (global.get $INLINE_ITEM_ENTRY_SIZE)))
+      (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+    (local.set $scalar (call $bidiUtf8CodePoint (i32.add
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET)))
+      (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))))
+    (i32.or
+      (i32.or
+        (i32.or (i32.eq (local.get $scalar) (i32.const 0x20)) (i32.eq (local.get $scalar) (i32.const 0x09)))
+        (i32.or (i32.eq (local.get $scalar) (i32.const 0x1680)) (i32.eq (local.get $scalar) (i32.const 0x3000))))
+      (i32.or
+        (i32.and (i32.ge_u (local.get $scalar) (i32.const 0x2000)) (i32.le_u (local.get $scalar) (i32.const 0x200A)))
+        (i32.or (i32.eq (local.get $scalar) (i32.const 0x202F)) (i32.eq (local.get $scalar) (i32.const 0x205F))))))
+
+  ;; The end of the visible content of the line of virtual glyphs [$start,
+  ;; $end) (LineInfo::EndOffsetForJustify): before the trailing spaces,
+  ;; tabs and other space separators, which hang, a forced break, and the
+  ;; spaces that collapsed.
+  (func $inlineJustifyEnd (param $mapBase i32) (param $start i32) (param $end i32) (result i32)
+    (local $index i32)
+    (block $trimmed (loop $trim
+      (br_if $trimmed (i32.le_u (local.get $end) (local.get $start)))
+      (local.set $index (i32.sub (local.get $end) (i32.const 1)))
+      (br_if $trimmed (i32.ne (call $vGlyphItemKind (local.get $mapBase) (local.get $index)) (global.get $INLINE_ITEM_KIND_TEXT)))
+      (if (i32.eqz (i32.and (i32.load16_u (i32.add (call $vGlyphPtr (local.get $mapBase) (local.get $index))
+              (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+            (i32.or (global.get $SHAPED_GLYPH_FLAG_FORCED_BREAK) (global.get $SHAPED_GLYPH_FLAG_COLLAPSED))))
+        (then (br_if $trimmed (i32.eqz (call $vGlyphHangingSpace (local.get $mapBase) (local.get $index))))))
+      (local.set $end (local.get $index))
+      (br $trim)))
+    (local.get $end))
+
+  ;; Justifies the line of virtual glyphs [$start, $end) of an IFC, $end
+  ;; the end of its visible content ($inlineJustifyEnd): distributes
+  ;; $spaceLu LayoutUnits of free space over its opportunities. Returns 1
+  ;; when it did, 0 when the line has no opportunity (Blink then aligns it
+  ;; to its start).
+  (func $inlineJustifyLine (param $mapBase i32) (param $start i32) (param $end i32) (param $spaceLu i32) (result i32)
+    (local $index i32) (local $opportunity i32) (local $count i32) (local $previous i32)
+    (if (i32.le_s (local.get $spaceLu) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.le_u (local.get $end) (local.get $start)) (then (return (i32.const 0))))
+    ;; ExpansionSetup: no opportunity before the first character, none
+    ;; after the last.
+    (global.set $justifyAfterOpportunity (i32.const 1))
+    (global.set $justifyPreviousType (global.get $JUSTIFY_TYPE_NORMAL))
+    (local.set $index (local.get $start))
+    (block $counted (loop $count
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $opportunity (call $justifyGlyphOpportunity (local.get $mapBase) (local.get $index) (local.get $end)))
+      (if (i32.ge_s (local.get $opportunity) (i32.const 0))
+        (then (local.set $count (i32.add (local.get $count)
+          (i32.add (i32.and (local.get $opportunity) (i32.const 1)) (i32.shr_u (local.get $opportunity) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $count)))
+    (if (i32.and (global.get $justifyAfterOpportunity) (i32.gt_u (local.get $count) (i32.const 0)))
+      (then (local.set $count (i32.sub (local.get $count) (i32.const 1)))))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (global.set $justifyOpportunitiesLeft (local.get $count))
+    (global.set $justifyExpansionLeft
+      (i64.div_s (i64.shl (i64.extend_i32_s (local.get $spaceLu)) (i64.const 16))
+        (i64.extend_i32_s (global.get $LAYOUT_UNIT))))
+    (global.set $justifyPerOpportunity
+      (i64.div_s (global.get $justifyExpansionLeft) (i64.extend_i32_u (local.get $count))))
+    ;; ShapeResult::ApplyExpansion over the same characters.
+    (global.set $justifyAfterOpportunity (i32.const 1))
+    (global.set $justifyPreviousType (global.get $JUSTIFY_TYPE_NORMAL))
+    (local.set $previous (i32.const -1))
+    (local.set $index (local.get $start))
+    (block $applied (loop $apply
+      (br_if $applied (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $opportunity (call $justifyGlyphOpportunity (local.get $mapBase) (local.get $index) (local.get $end)))
+      (if (i32.ge_s (local.get $opportunity) (i32.const 0))
+        (then
+          (if (i32.and (local.get $opportunity) (i32.const 1))
+            (then
+              ;; A first character has none before it; the guard keeps the
+              ;; share on the line regardless.
+              (call $justifyAdd (local.get $mapBase)
+                (select (local.get $previous) (local.get $index) (i32.ge_s (local.get $previous) (i32.const 0)))
+                (call $justifyNextExpansion))))
+          (if (i32.and (local.get $opportunity) (i32.const 2))
+            (then (call $justifyAdd (local.get $mapBase) (local.get $index) (call $justifyNextExpansion))))
+          (local.set $previous (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $apply)))
+    (i32.const 1))
+
+  ;; The sum, in px, of the inline sizes Blink gives the line's items: each
+  ;; text item's glyph advances ceiled to a LayoutUnit (SnappedWidth), plus
+  ;; inline box edges and atomic inlines as they are, over [$start, $end).
+  ;; Blink splits a text item where the bidi level changes, so a run of
+  ;; another level ceils on its own, as the fragments of a visual-order
+  ;; line do ($bidiLayoutLine): the "." that ends a left-to-right sentence
+  ;; in a right-to-left paragraph is an item of level 1.
+  (func $inlineLineSnappedWidth (param $mapBase i32) (param $start i32) (param $end i32) (result f32)
+    (local $index i32) (local $width f32) (local $text f32) (local $advance f32)
+    (local.set $index (local.get $start))
+    (block $done (loop $sum
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $width (f32.add (local.get $width) (call $vGlyphAdvancePx (local.get $mapBase) (local.get $index))))
+      (if (i32.eq (call $vGlyphItemKind (local.get $mapBase) (local.get $index)) (global.get $INLINE_ITEM_KIND_TEXT))
+        (then
+          (local.set $advance (call $vGlyphTextAdvancePx (local.get $mapBase) (local.get $index)))
+          (local.set $width (f32.sub (local.get $width) (local.get $advance)))
+          (local.set $text (f32.add (local.get $text) (local.get $advance)))
+          (if (if (result i32) (call $vGlyphContinuesItem (local.get $mapBase) (local.get $index) (local.get $end))
+                (then (i32.ne (call $bidiGlyphLevel (local.get $mapBase) (local.get $index))
+                  (call $bidiGlyphLevel (local.get $mapBase) (i32.add (local.get $index) (i32.const 1)))))
+                (else (i32.const 1)))
+            (then
+              (local.set $width (f32.add (local.get $width)
+                (call $luToPx (call $pxToLuCeil (f32.max (local.get $text) (f32.const 0))))))
+              (local.set $text (f32.const 0))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sum)))
+    (local.get $width))
+
+  ;; Whether the line of an IFC that ends before virtual glyph $end aligns
+  ;; by text-align-last: the last line ($final), a line that ends in a
+  ;; forced break, and a line before a block-level item.
+  (func $inlineLineLast (param $mapBase i32) (param $end i32) (param $final i32) (result i32)
+    (if (local.get $final) (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $end)) (then (return (i32.const 0))))
+    (i32.or
+      (call $vGlyphForcedBreak (local.get $mapBase) (i32.sub (local.get $end) (i32.const 1)))
+      (call $vGlyphBlockLevel (local.get $mapBase) (local.get $end))))
+
+  ;; Whether an IFC root justifies a line: text-align: justify for an
+  ;; ordinary line, text-align-last: justify for a $last one.
+  (func $inlineLineJustifies (param $rootNodePtr i32) (param $last i32) (result i32)
+    (local $bits i32)
+    (local.set $bits (i32.load8_u (i32.add (local.get $rootNodePtr) (global.get $NODE_TEXT_JUSTIFICATION))))
+    (if (result i32) (local.get $last)
+      (then (i32.eq
+        (i32.and (local.get $bits) (i32.or (global.get $TEXT_ALIGN_LAST_SET) (global.get $TEXT_ALIGN_LAST_JUSTIFY)))
+        (i32.or (global.get $TEXT_ALIGN_LAST_SET) (global.get $TEXT_ALIGN_LAST_JUSTIFY))))
+      (else (i32.ne (i32.and (local.get $bits) (global.get $TEXT_ALIGN_JUSTIFY)) (i32.const 0)))))

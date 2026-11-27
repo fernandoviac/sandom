@@ -1,0 +1,732 @@
+  ;; Selection.toString outside a text control, as Chrome gives it
+  ;; (DOMSelection::toString): the visible selection's range, its
+  ;; boundaries made canonical (VisibleSelection), serialized by Blink's
+  ;; TextIterator. Text is the rendered text: white space collapses as
+  ;; CSS Text 3 4.1 does, text-transform applies, and invisible text
+  ;; gives nothing. A br gives a line feed. A block that the iterator
+  ;; enters after it emitted text gives a line feed before it; a block
+  ;; that it leaves after it emitted text gives a line feed when a later
+  ;; node has a box, and a p a second one. A table cell after another cell
+  ;; gives a tab. Form controls and replaced elements give nothing, and
+  ;; the children of a control, of a replaced element and of an element
+  ;; that skips its contents are not visited. Floats, positioned boxes, the
+  ;; body, table cells, option, optgroup and rt give no line feeds.
+  (data (i32.const 0x036e5140) "bodyrtoptionoptgroupselectmeterprogressfieldsetlegendoutputobjectembediframevideoaudio")
+
+  ;; The kinds of an element for the selection text: no box (or an
+  ;; ancestor skips its contents), display: contents, an inline box, a
+  ;; block-level box, an atomic inline-level box.
+  (global $SELECTION_TEXT_SKIP i32 (i32.const 0))
+  (global $SELECTION_TEXT_CONTENTS i32 (i32.const 1))
+  (global $SELECTION_TEXT_INLINE i32 (i32.const 2))
+  (global $SELECTION_TEXT_BLOCK i32 (i32.const 3))
+  (global $SELECTION_TEXT_ATOMIC i32 (i32.const 4))
+
+  ;; The canonical range (node indices, UTF-16 offsets), the position a
+  ;; candidate search found, and the iterator state: whether it emitted
+  ;; text, its last byte, and whether it handled a text node.
+  (global $selectionTextStart (mut i32) (i32.const 0))
+  (global $selectionTextStartOffset (mut i32) (i32.const 0))
+  (global $selectionTextEnd (mut i32) (i32.const 0))
+  (global $selectionTextEndOffset (mut i32) (i32.const 0))
+  (global $selectionTextFound (mut i32) (i32.const 0))
+  (global $selectionTextFoundOffset (mut i32) (i32.const 0))
+  (global $selectionTextEmitted (mut i32) (i32.const 0))
+  (global $selectionTextLast (mut i32) (i32.const 0))
+  (global $selectionTextHandledText (mut i32) (i32.const 0))
+
+  (func $selectionTextTag (param $node i32) (param $offset i32) (param $length i32) (result i32)
+    (call $sceneTagIs (local.get $node) (i32.add (i32.const 0x036e5140) (local.get $offset)) (local.get $length)))
+  (func $selectionTextType (param $index i32) (result i32)
+    (i32.load (call $selectionNode (local.get $index))))
+  (func $selectionTextCharacterData (param $index i32) (result i32)
+    (local $type i32)
+    (local.set $type (call $selectionTextType (local.get $index)))
+    (i32.or (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 4)))
+      (i32.or (i32.eq (local.get $type) (i32.const 7)) (i32.eq (local.get $type) (i32.const 8)))))
+  (func $selectionTextHtmlTag (param $index i32) (result i32)
+    (call $sceneTagIndex (call $selectionNode (local.get $index)) (i32.const 0x03605c10)))
+  (func $selectionTextState (param $index i32) (param $flags i32) (result i32)
+    (i32.ne (i32.and (call $elementRenderedState (local.get $index)) (local.get $flags)) (i32.const 0)))
+
+  ;; The kind of element $index.
+  (func $selectionTextKind (param $index i32) (result i32)
+    (local $node i32) (local $state i32) (local $svg i32) (local $display i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (local.set $state (call $elementRenderedState (local.get $index)))
+    (if (i32.and (local.get $state) (i32.or (global.get $RENDERED_STATE_NO_BOX) (global.get $RENDERED_STATE_ANCESTOR_SKIPS)))
+      (then (return (global.get $SELECTION_TEXT_SKIP))))
+    (if (i32.and (local.get $state) (global.get $RENDERED_STATE_CONTENTS))
+      (then (return (global.get $SELECTION_TEXT_CONTENTS))))
+    (local.set $svg (call $sceneSvgTag (local.get $node)))
+    (if (i32.ne (local.get $svg) (i32.const -1))
+      (then
+        (if (i32.eqz (local.get $svg)) (then (return (global.get $SELECTION_TEXT_ATOMIC))))
+        (if (i32.eq (local.get $svg) (i32.const 9)) (then (return (global.get $SELECTION_TEXT_BLOCK))))
+        (if (i32.or (i32.eq (local.get $svg) (i32.const -2)) (i32.ge_s (local.get $svg) (i32.const 10)))
+          (then (return (global.get $SELECTION_TEXT_SKIP))))
+        (return (global.get $SELECTION_TEXT_INLINE))))
+    (local.set $display (call $sceneBoxDisplay (local.get $index) (local.get $node)))
+    (if (i32.eqz (local.get $display)) (then (return (global.get $SELECTION_TEXT_SKIP))))
+    (if (i32.or (i32.eq (local.get $display) (i32.const 2)) (i32.eq (local.get $display) (i32.const 22)))
+      (then (return (global.get $SELECTION_TEXT_INLINE))))
+    (if (i32.or (i32.or (i32.or (i32.eq (local.get $display) (i32.const 3)) (i32.eq (local.get $display) (i32.const 5)))
+          (i32.or (i32.eq (local.get $display) (i32.const 7)) (i32.eq (local.get $display) (i32.const 16))))
+        (i32.or (i32.or (i32.eq (local.get $display) (i32.const 20)) (i32.eq (local.get $display) (i32.const 21)))
+          (i32.eq (local.get $display) (i32.const 24))))
+      (then (return (global.get $SELECTION_TEXT_ATOMIC))))
+    (global.get $SELECTION_TEXT_BLOCK))
+
+  ;; The box display of HTML element $index (-1 for an SVG element).
+  (func $selectionTextDisplay (param $index i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.ne (call $sceneSvgTag (local.get $node)) (i32.const -1)) (then (return (i32.const -1))))
+    (call $sceneBoxDisplay (local.get $index) (local.get $node)))
+
+  ;; Whether the children of element $index are not rendered: it skips its
+  ;; contents, it has replaced content, or it is a form control that
+  ;; paints its own content (input, textarea, select, meter, progress).
+  (func $selectionTextChildrenHidden (param $index i32) (result i32)
+    (local $node i32) (local $tag i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (call $selectionTextState (local.get $index) (global.get $RENDERED_STATE_SKIPS_CONTENTS)) (then (return (i32.const 1))))
+    (if (call $sceneReplacedContent (local.get $node)) (then (return (i32.const 1))))
+    (local.set $tag (call $selectionTextHtmlTag (local.get $index)))
+    (if (i32.or (i32.eq (local.get $tag) (i32.const 11)) (i32.eq (local.get $tag) (i32.const 12))) (then (return (i32.const 1))))
+    (i32.or (call $selectionTextTag (local.get $node) (i32.const 20) (i32.const 6))
+      (i32.or (call $selectionTextTag (local.get $node) (i32.const 26) (i32.const 5))
+        (call $selectionTextTag (local.get $node) (i32.const 31) (i32.const 8)))))
+
+  ;; Whether TextIterator handles element $index as a replaced element: an
+  ;; image, embedded content, a form control, legend, meter or progress.
+  (func $selectionTextReplaced (param $index i32) (result i32)
+    (local $node i32) (local $tag i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (local.set $tag (call $selectionTextHtmlTag (local.get $index)))
+    (if (i32.or (i32.or (i32.eq (local.get $tag) (i32.const 10)) (i32.eq (local.get $tag) (i32.const 11)))
+          (i32.or (i32.eq (local.get $tag) (i32.const 12)) (i32.eq (local.get $tag) (i32.const 14))))
+      (then (return (i32.const 1))))
+    (i32.or
+      (i32.or
+        (i32.or (call $selectionTextTag (local.get $node) (i32.const 20) (i32.const 6))
+          (call $selectionTextTag (local.get $node) (i32.const 26) (i32.const 5)))
+        (i32.or (call $selectionTextTag (local.get $node) (i32.const 31) (i32.const 8))
+          (call $selectionTextTag (local.get $node) (i32.const 39) (i32.const 8))))
+      (i32.or
+        (i32.or
+          (i32.or (call $selectionTextTag (local.get $node) (i32.const 47) (i32.const 6))
+            (call $selectionTextTag (local.get $node) (i32.const 53) (i32.const 6)))
+          (i32.or (call $selectionTextTag (local.get $node) (i32.const 59) (i32.const 6))
+            (call $selectionTextTag (local.get $node) (i32.const 65) (i32.const 5))))
+        (i32.or (call $selectionTextTag (local.get $node) (i32.const 70) (i32.const 6))
+          (i32.or (call $selectionTextTag (local.get $node) (i32.const 76) (i32.const 5))
+            (call $selectionTextTag (local.get $node) (i32.const 81) (i32.const 5)))))))
+
+  (func $selectionTextOutOfFlow (param $index i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (i32.or (call $scenePositionedOutOfFlow (local.get $node)) (call $sceneFloats (local.get $node))))
+
+  ;; The white-space handling of the text in element $node: 0 collapses
+  ;; spaces and line feeds, 1 collapses spaces and keeps line feeds
+  ;; (pre-line), 2 keeps all.
+  (func $selectionTextMode (param $node i32) (result i32)
+    (local $whiteSpace i32)
+    (call $renderedTextStyle (local.get $node))
+    (drop)
+    (local.set $whiteSpace)
+    (if (i32.eq (local.get $whiteSpace) (i32.const 4)) (then (return (i32.const 1))))
+    (if (i32.or (i32.or (i32.eq (local.get $whiteSpace) (i32.const 2)) (i32.eq (local.get $whiteSpace) (i32.const 3)))
+          (i32.eq (local.get $whiteSpace) (i32.const 5)))
+      (then (return (i32.const 2))))
+    (i32.const 0))
+  ;; Whether $byte is a collapsible space in white-space handling $mode.
+  (func $selectionTextSpace (param $byte i32) (param $mode i32) (result i32)
+    (if (i32.eq (local.get $mode) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $byte) (i32.const 10)) (then (return (i32.eqz (local.get $mode)))))
+    (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+      (i32.or (i32.eq (local.get $byte) (i32.const 13)) (i32.eq (local.get $byte) (i32.const 12)))))
+
+  ;; The flat-tree parent element of text $index, or 0.
+  (func $selectionTextParent (param $index i32) (result i32)
+    (local $parent i32)
+    (local.set $parent (call $slotFlatTreeParentIndex (local.get $index)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (if (i32.ne (call $selectionTextType (local.get $parent)) (i32.const 1)) (then (return (i32.const 0))))
+    (local.get $parent))
+
+  ;; Whether text $index has a box (Blink's Text::TextLayoutObjectIsNeeded):
+  ;; its parent renders its children, and it has content, keeps its white
+  ;; space, or follows inline-level content in a container that keeps
+  ;; white space children.
+  (func $selectionTextBox (param $index i32) (result i32)
+    (local $parent i32) (local $node i32) (local $kind i32) (local $display i32) (local $previous i32)
+    (local.set $parent (call $selectionTextParent (local.get $index)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (local.set $kind (call $selectionTextKind (local.get $parent)))
+    (if (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_SKIP)) (then (return (i32.const 0))))
+    (if (call $selectionTextChildrenHidden (local.get $parent)) (then (return (i32.const 0))))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.eqz (i32.load offset=80 (local.get $node))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneTextBlank (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))))
+      (then (return (i32.const 1))))
+    (if (call $selectionTextMode (call $selectionNode (local.get $parent))) (then (return (i32.const 1))))
+    (local.set $display (call $selectionTextDisplay (local.get $parent)))
+    (if (i32.or (call $sceneIsFlexOrGrid (local.get $display))
+          (i32.or (i32.and (i32.ge_s (local.get $display) (i32.const 10)) (i32.le_s (local.get $display) (i32.const 14)))
+            (i32.eq (local.get $display) (i32.const 16))))
+      (then (return (i32.const 0))))
+    (local.set $previous (i32.load offset=28 (local.get $node)))
+    (block $found (loop $siblings
+      (br_if $found (i32.eqz (local.get $previous)))
+      (if (i32.eq (call $selectionTextType (local.get $previous)) (i32.const 3))
+        (then (return (i32.eqz (call $sceneTextBlank
+          (i32.load offset=76 (call $selectionNode (local.get $previous))) (i32.load offset=80 (call $selectionNode (local.get $previous))))))))
+      (if (i32.eq (call $selectionTextType (local.get $previous)) (i32.const 1))
+        (then
+          (if (i32.and (i32.ne (call $selectionTextKind (local.get $previous)) (global.get $SELECTION_TEXT_SKIP))
+                (i32.eqz (call $selectionTextOutOfFlow (local.get $previous))))
+            (then
+              (if (i32.eq (call $selectionTextHtmlTag (local.get $previous)) (i32.const 13)) (then (return (i32.const 0))))
+              (local.set $kind (call $selectionTextKind (local.get $previous)))
+              (return (i32.or (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_INLINE))
+                (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_ATOMIC))))))))
+      (local.set $previous (i32.load offset=28 (call $selectionNode (local.get $previous))))
+      (br $siblings)))
+    (i32.eq (call $selectionTextKind (local.get $parent)) (global.get $SELECTION_TEXT_INLINE)))
+
+  ;; Whether node $index has a box.
+  (func $selectionTextHasBox (param $index i32) (result i32)
+    (local $type i32) (local $kind i32)
+    (local.set $type (call $selectionTextType (local.get $index)))
+    (if (i32.eq (local.get $type) (i32.const 3)) (then (return (call $selectionTextBox (local.get $index)))))
+    (if (i32.ne (local.get $type) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $kind (call $selectionTextKind (local.get $index)))
+    (i32.and (i32.ne (local.get $kind) (global.get $SELECTION_TEXT_SKIP)) (i32.ne (local.get $kind) (global.get $SELECTION_TEXT_CONTENTS))))
+
+  ;; What the line holds at the end ($tail 1) or the start ($tail 0) of
+  ;; node $index for white-space collapsing: 0 nothing, 1 content that a
+  ;; collapsible space beside it does not collapse against (text other
+  ;; than collapsible spaces, an atomic inline), 2 a collapsible space or
+  ;; a line break (a block, a br, a preserved line feed).
+  (func $selectionTextEdge (param $index i32) (param $tail i32) (result i32)
+    (local $type i32) (local $node i32) (local $data i32) (local $length i32) (local $mode i32)
+    (local $position i32) (local $byte i32) (local $kind i32) (local $child i32) (local $result i32)
+    (local.set $type (call $selectionTextType (local.get $index)))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then
+        (if (i32.eqz (call $selectionTextBox (local.get $index))) (then (return (i32.const 0))))
+        (local.set $mode (call $selectionTextMode (call $selectionNode (call $selectionTextParent (local.get $index)))))
+        (local.set $data (i32.load offset=76 (local.get $node)))
+        (local.set $length (i32.load offset=80 (local.get $node)))
+        (if (i32.eq (local.get $mode) (i32.const 2)) (then (return (i32.const 1))))
+        (if (local.get $tail)
+          (then
+            (local.set $byte (i32.load8_u (i32.sub (i32.add (local.get $data) (local.get $length)) (i32.const 1))))
+            (if (i32.or (i32.eq (local.get $byte) (i32.const 10)) (call $selectionTextSpace (local.get $byte) (local.get $mode)))
+              (then (return (i32.const 2))))
+            (return (i32.const 1))))
+        (block $done (loop $bytes
+          (br_if $done (i32.ge_u (local.get $position) (local.get $length)))
+          (local.set $byte (i32.load8_u (i32.add (local.get $data) (local.get $position))))
+          (if (i32.eq (local.get $byte) (i32.const 10)) (then (if (i32.eq (local.get $mode) (i32.const 1)) (then (return (i32.const 2))))))
+          (if (i32.eqz (call $selectionTextSpace (local.get $byte) (local.get $mode))) (then (return (i32.const 1))))
+          (local.set $position (i32.add (local.get $position) (i32.const 1)))
+          (br $bytes)))
+        (return (i32.const 0))))
+    (if (i32.ne (local.get $type) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $kind (call $selectionTextKind (local.get $index)))
+    (if (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_SKIP)) (then (return (i32.const 0))))
+    (if (call $selectionTextOutOfFlow (local.get $index)) (then (return (i32.const 0))))
+    (if (i32.eq (call $selectionTextHtmlTag (local.get $index)) (i32.const 13)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_BLOCK)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_ATOMIC)) (then (return (i32.const 1))))
+    (if (call $selectionTextChildrenHidden (local.get $index)) (then (return (i32.const 0))))
+    (local.set $child (select (i32.load offset=24 (local.get $node)) (i32.load offset=20 (local.get $node)) (local.get $tail)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (local.set $result (call $selectionTextEdge (local.get $child) (local.get $tail)))
+      (if (local.get $result) (then (return (local.get $result))))
+      (local.set $child (select
+        (i32.load offset=28 (call $selectionNode (local.get $child)))
+        (i32.load offset=32 (call $selectionNode (local.get $child)))
+        (local.get $tail)))
+      (br $children)))
+    (i32.const 0))
+
+  ;; What the line holds before ($before 1) or after ($before 0) node
+  ;; $index, through its siblings and inline ancestors, as
+  ;; $selectionTextEdge gives it; a line ends at the edge of a block or an
+  ;; atomic inline (2).
+  (func $selectionTextBeside (param $index i32) (param $before i32) (result i32)
+    (local $sibling i32) (local $result i32) (local $parent i32) (local $kind i32)
+    (loop $up
+      (local.set $sibling (select
+        (i32.load offset=28 (call $selectionNode (local.get $index)))
+        (i32.load offset=32 (call $selectionNode (local.get $index)))
+        (local.get $before)))
+      (block $done (loop $siblings
+        (br_if $done (i32.eqz (local.get $sibling)))
+        (local.set $result (call $selectionTextEdge (local.get $sibling) (local.get $before)))
+        (if (local.get $result) (then (return (local.get $result))))
+        (local.set $sibling (select
+          (i32.load offset=28 (call $selectionNode (local.get $sibling)))
+          (i32.load offset=32 (call $selectionNode (local.get $sibling)))
+          (local.get $before)))
+        (br $siblings)))
+      (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $index))))
+      (if (i32.eqz (local.get $parent)) (then (return (i32.const 2))))
+      (if (i32.ne (call $selectionTextType (local.get $parent)) (i32.const 1)) (then (return (i32.const 2))))
+      (local.set $kind (call $selectionTextKind (local.get $parent)))
+      (if (i32.and (i32.ne (local.get $kind) (global.get $SELECTION_TEXT_INLINE)) (i32.ne (local.get $kind) (global.get $SELECTION_TEXT_CONTENTS)))
+        (then (return (i32.const 2))))
+      (local.set $index (local.get $parent))
+      (br $up))
+    (i32.const 2))
+
+  ;; Whether the collapsible space at byte $position of text $index
+  ;; renders: the content before it on the line is not a collapsible space
+  ;; or the line start, and content that is not a collapsible space
+  ;; follows it on the line.
+  (func $selectionTextSpaceRenders (param $index i32) (param $position i32) (param $mode i32) (result i32)
+    (local $node i32) (local $data i32) (local $length i32) (local $byte i32) (local $cursor i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (local.set $data (i32.load offset=76 (local.get $node)))
+    (local.set $length (i32.load offset=80 (local.get $node)))
+    (if (local.get $position)
+      (then
+        (local.set $byte (i32.load8_u (i32.add (local.get $data) (i32.sub (local.get $position) (i32.const 1)))))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 10)) (call $selectionTextSpace (local.get $byte) (local.get $mode)))
+          (then (return (i32.const 0)))))
+      (else (if (i32.ne (call $selectionTextBeside (local.get $index) (i32.const 1)) (i32.const 1)) (then (return (i32.const 0))))))
+    (local.set $cursor (i32.add (local.get $position) (i32.const 1)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $data) (local.get $cursor))))
+      (if (i32.eqz (call $selectionTextSpace (local.get $byte) (local.get $mode)))
+        (then (return (i32.ne (local.get $byte) (i32.const 10)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (i32.eq (call $selectionTextBeside (local.get $index) (i32.const 0)) (i32.const 1)))
+
+  ;; Whether text $index renders a character, visibly: a caret position.
+  (func $selectionTextRendered (param $index i32) (result i32)
+    (local $node i32) (local $data i32) (local $length i32) (local $mode i32) (local $position i32) (local $byte i32)
+    (if (i32.eqz (call $selectionTextBox (local.get $index))) (then (return (i32.const 0))))
+    (if (call $selectionTextState (call $selectionTextParent (local.get $index)) (global.get $RENDERED_STATE_INVISIBLE))
+      (then (return (i32.const 0))))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (local.set $data (i32.load offset=76 (local.get $node)))
+    (local.set $length (i32.load offset=80 (local.get $node)))
+    (local.set $mode (call $selectionTextMode (call $selectionNode (call $selectionTextParent (local.get $index)))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $position) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $data) (local.get $position))))
+      (if (i32.eqz (call $selectionTextSpace (local.get $byte) (local.get $mode))) (then (return (i32.const 1))))
+      ;; The first space of a run renders when any of it does.
+      (if (i32.or (i32.eqz (local.get $position))
+            (i32.eqz (call $selectionTextSpace (i32.load8_u (i32.add (local.get $data) (i32.sub (local.get $position) (i32.const 1)))) (local.get $mode))))
+        (then (if (call $selectionTextSpaceRenders (local.get $index) (local.get $position) (local.get $mode)) (then (return (i32.const 1))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 0))
+
+  (func $selectionTextChildAt (param $index i32) (param $offset i32) (result i32)
+    (local $child i32)
+    (local.set $child (i32.load offset=20 (call $selectionNode (local.get $index))))
+    (block $done (loop $children
+      (br_if $done (i32.or (i32.eqz (local.get $child)) (i32.eqz (local.get $offset))))
+      (local.set $child (i32.load offset=32 (call $selectionNode (local.get $child))))
+      (local.set $offset (i32.sub (local.get $offset) (i32.const 1)))
+      (br $children)))
+    (local.get $child))
+  (func $selectionTextNextSkipping (param $index i32) (result i32)
+    (local $next i32)
+    (loop $up
+      (local.set $next (i32.load offset=32 (call $selectionNode (local.get $index))))
+      (if (local.get $next) (then (return (local.get $next))))
+      (local.set $index (i32.load offset=16 (call $selectionNode (local.get $index))))
+      (br_if $up (local.get $index)))
+    (i32.const 0))
+  (func $selectionTextFind (param $index i32) (param $offset i32) (result i32)
+    (global.set $selectionTextFound (local.get $index))
+    (global.set $selectionTextFoundOffset (local.get $offset))
+    (i32.const 1))
+
+  ;; A caret position before ($forward 0) or after ($forward 1) the
+  ;; boundary ($index, $offset) of an element: the nearest rendered text,
+  ;; atomic replaced element or br (before it only). Without $cross the
+  ;; search stops at the edge of a block or at a br before the boundary
+  ;; (Blink's MostBackwardCaretPosition and MostForwardCaretPosition).
+  ;; 1 with the position in $selectionTextFound, else 0.
+  (func $selectionTextCandidate (param $index i32) (param $offset i32) (param $forward i32) (param $cross i32) (result i32)
+    (local $node i32) (local $entering i32) (local $kind i32) (local $next i32) (local $parent i32)
+    (if (local.get $forward)
+      (then (local.set $node (call $selectionTextChildAt (local.get $index) (local.get $offset))))
+      (else (if (local.get $offset)
+        (then (local.set $node (call $selectionTextChildAt (local.get $index) (i32.sub (local.get $offset) (i32.const 1))))))))
+    (local.set $entering (i32.const 1))
+    (if (i32.eqz (local.get $node)) (then (local.set $node (local.get $index)) (local.set $entering (i32.const 0))))
+    (loop $walk
+      (block $move
+        (if (local.get $entering)
+          (then
+            (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $node))))
+            (if (i32.eq (call $selectionTextType (local.get $node)) (i32.const 3))
+              (then
+                (br_if $move (i32.eqz (call $selectionTextRendered (local.get $node))))
+                (return (call $selectionTextFind (local.get $node)
+                  (select (i32.const 0) (call $selectionLength (call $selectionNode (local.get $node))) (local.get $forward))))))
+            (br_if $move (i32.ne (call $selectionTextType (local.get $node)) (i32.const 1)))
+            (local.set $kind (call $selectionTextKind (local.get $node)))
+            (br_if $move (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_SKIP)))
+            ;; The positions before and after a table are caret positions.
+            (if (call $selectionTextTable (local.get $node))
+              (then (return (call $selectionTextFind (local.get $parent)
+                (i32.add (call $selectionChildIndex (local.get $node)) (i32.sub (i32.const 1) (local.get $forward)))))))
+            (if (i32.eq (call $selectionTextHtmlTag (local.get $node)) (i32.const 13))
+              (then
+                (if (i32.or (local.get $forward) (local.get $cross))
+                  (then (return (call $selectionTextFind (local.get $parent) (call $selectionChildIndex (local.get $node))))))
+                (return (i32.const 0))))
+            (if (i32.and (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_BLOCK)) (i32.eqz (local.get $cross)))
+              (then (return (i32.const 0))))
+            (if (call $selectionTextChildrenHidden (local.get $node))
+              (then
+                (br_if $move (i32.ne (local.get $kind) (global.get $SELECTION_TEXT_ATOMIC)))
+                (br_if $move (call $selectionTextState (local.get $node) (global.get $RENDERED_STATE_INVISIBLE)))
+                (return (call $selectionTextFind (local.get $parent)
+                  (i32.add (call $selectionChildIndex (local.get $node)) (i32.sub (i32.const 1) (local.get $forward)))))))
+            (local.set $next (select
+              (i32.load offset=20 (call $selectionNode (local.get $node)))
+              (i32.load offset=24 (call $selectionNode (local.get $node)))
+              (local.get $forward)))
+            (br_if $move (i32.eqz (local.get $next)))
+            (local.set $node (local.get $next))
+            (br $walk))
+          (else
+            (if (i32.ne (call $selectionTextType (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+            (if (i32.and (i32.eqz (local.get $cross))
+                  (i32.eq (call $selectionTextKind (local.get $node)) (global.get $SELECTION_TEXT_BLOCK)))
+              (then (return (i32.const 0)))))))
+      (local.set $next (select
+        (i32.load offset=32 (call $selectionNode (local.get $node)))
+        (i32.load offset=28 (call $selectionNode (local.get $node)))
+        (local.get $forward)))
+      (if (local.get $next)
+        (then (local.set $node (local.get $next)) (local.set $entering (i32.const 1)))
+        (else
+          (local.set $node (i32.load offset=16 (call $selectionNode (local.get $node))))
+          (local.set $entering (i32.const 0))
+          (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))))
+      (br $walk))
+    (i32.const 0))
+
+  ;; The canonical position of boundary ($index, $offset) (Blink's
+  ;; CanonicalPosition) in $selectionTextFound: a position in character
+  ;; data stays; else the caret position before it in its block, else the
+  ;; one after it in its block, else the next or previous one in the
+  ;; document, the one in the boundary's block first.
+  (func $selectionTextCanonical (param $index i32) (param $offset i32)
+    (local $next i32) (local $nextOffset i32) (local $previous i32) (local $previousOffset i32) (local $block i32)
+    (if (call $selectionTextCharacterData (local.get $index))
+      (then (drop (call $selectionTextFind (local.get $index) (local.get $offset))) (return)))
+    (if (call $selectionTextCandidate (local.get $index) (local.get $offset) (i32.const 0) (i32.const 0)) (then (return)))
+    (if (call $selectionTextCandidate (local.get $index) (local.get $offset) (i32.const 1) (i32.const 0)) (then (return)))
+    (if (call $selectionTextCandidate (local.get $index) (local.get $offset) (i32.const 1) (i32.const 1))
+      (then (local.set $next (global.get $selectionTextFound)) (local.set $nextOffset (global.get $selectionTextFoundOffset))))
+    (if (call $selectionTextCandidate (local.get $index) (local.get $offset) (i32.const 0) (i32.const 1))
+      (then (local.set $previous (global.get $selectionTextFound)) (local.set $previousOffset (global.get $selectionTextFoundOffset))))
+    (local.set $block (local.get $index))
+    (block $found (loop $up
+      (br_if $found (i32.eqz (local.get $block)))
+      (if (i32.eq (call $selectionTextType (local.get $block)) (i32.const 1))
+        (then (br_if $found (i32.eq (call $selectionTextKind (local.get $block)) (global.get $SELECTION_TEXT_BLOCK)))))
+      (local.set $block (i32.load offset=16 (call $selectionNode (local.get $block))))
+      (br $up)))
+    (if (i32.and (i32.ne (local.get $next) (i32.const 0))
+          (i32.or (i32.eqz (local.get $block)) (call $liveInclusiveAncestor (local.get $block) (local.get $next))))
+      (then (drop (call $selectionTextFind (local.get $next) (local.get $nextOffset))) (return)))
+    (if (i32.and (i32.ne (local.get $previous) (i32.const 0))
+          (i32.or (i32.eqz (local.get $block)) (call $liveInclusiveAncestor (local.get $block) (local.get $previous))))
+      (then (drop (call $selectionTextFind (local.get $previous) (local.get $previousOffset))) (return)))
+    (if (local.get $next) (then (drop (call $selectionTextFind (local.get $next) (local.get $nextOffset))) (return)))
+    (if (local.get $previous) (then (drop (call $selectionTextFind (local.get $previous) (local.get $previousOffset))) (return)))
+    (drop (call $selectionTextFind (local.get $index) (local.get $offset))))
+
+  (func $selectionTextEmit (param $pointer i32) (param $length i32)
+    (if (i32.eqz (local.get $length)) (then (return)))
+    (call $serializeEmit (local.get $pointer) (local.get $length))
+    (global.set $selectionTextEmitted (i32.const 1))
+    (global.set $selectionTextLast (i32.load8_u (i32.sub (i32.add (local.get $pointer) (local.get $length)) (i32.const 1)))))
+  (func $selectionTextEmitByte (param $byte i32)
+    (call $serializeEmitByte (local.get $byte))
+    (global.set $selectionTextEmitted (i32.const 1))
+    (global.set $selectionTextLast (local.get $byte)))
+
+  ;; TextIterator's text of text node $index: its rendered characters in
+  ;; the range, text-transform applied. A boundary inside a surrogate pair
+  ;; keeps the code unit of the pair that is in the range (DOM: the range
+  ;; holds code units), as WTF-8.
+  (func $selectionTextOfNode (param $index i32)
+    (local $node i32) (local $parent i32) (local $data i32) (local $length i32) (local $mode i32) (local $transform i32)
+    (local $from i32) (local $to i32) (local $output i32) (local $written i32) (local $position i32) (local $units i32)
+    (local $byte i32) (local $width i32) (local $text i32) (local $point i32) (local $split i32)
+    (global.set $selectionTextHandledText (i32.const 1))
+    (local.set $parent (call $selectionTextParent (local.get $index)))
+    (if (call $selectionTextState (local.get $parent) (global.get $RENDERED_STATE_INVISIBLE)) (then (return)))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (local.set $data (i32.load offset=76 (local.get $node)))
+    (local.set $length (i32.load offset=80 (local.get $node)))
+    (local.set $mode (call $selectionTextMode (call $selectionNode (local.get $parent))))
+    (call $renderedTextStyle (call $selectionNode (local.get $parent)))
+    (local.set $transform)
+    (drop)
+    (local.set $to (i32.const 0x7fffffff))
+    (if (i32.eq (local.get $index) (global.get $selectionTextStart)) (then (local.set $from (global.get $selectionTextStartOffset))))
+    (if (i32.eq (local.get $index) (global.get $selectionTextEnd)) (then (local.set $to (global.get $selectionTextEndOffset))))
+    (local.set $output (call $allocateTransient (select (local.get $length) (i32.const 1) (local.get $length))))
+    (block $done (loop $characters
+      (br_if $done (i32.ge_u (local.get $position) (local.get $length)))
+      (br_if $done (i32.ge_u (local.get $units) (local.get $to)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $data) (local.get $position))))
+      (local.set $width (select (i32.const 1)
+        (select (i32.const 2) (select (i32.const 3) (i32.const 4) (i32.lt_u (local.get $byte) (i32.const 240))) (i32.lt_u (local.get $byte) (i32.const 224)))
+        (i32.lt_u (local.get $byte) (i32.const 128))))
+      ;; $split: 1 when the range starts at the low surrogate of this pair,
+      ;; 2 when it ends before its low surrogate.
+      (local.set $split (i32.const 0))
+      (if (i32.eq (local.get $width) (i32.const 4))
+        (then
+          (if (i32.eq (i32.add (local.get $units) (i32.const 1)) (local.get $from))
+            (then (local.set $split (i32.const 1)))
+            (else (if (i32.and (i32.ge_u (local.get $units) (local.get $from))
+                    (i32.eq (i32.add (local.get $units) (i32.const 1)) (local.get $to)))
+              (then (local.set $split (i32.const 2))))))))
+      (if (i32.or (i32.ge_u (local.get $units) (local.get $from)) (i32.ne (local.get $split) (i32.const 0)))
+        (then
+          (if (i32.and (i32.eq (local.get $mode) (i32.const 1)) (i32.eq (local.get $byte) (i32.const 10)))
+            (then
+              (i32.store8 (i32.add (local.get $output) (local.get $written)) (i32.const 10))
+              (local.set $written (i32.add (local.get $written) (i32.const 1))))
+            (else
+              (if (call $selectionTextSpace (local.get $byte) (local.get $mode))
+                (then
+                  (if (call $selectionTextSpaceRenders (local.get $index) (local.get $position) (local.get $mode))
+                    (then
+                      (i32.store8 (i32.add (local.get $output) (local.get $written)) (i32.const 32))
+                      (local.set $written (i32.add (local.get $written) (i32.const 1))))))
+                (else
+                  (if (local.get $split)
+                    (then
+                      (local.set $point (i32.sub (i32.or (i32.or
+                        (i32.shl (i32.and (local.get $byte) (i32.const 7)) (i32.const 18))
+                        (i32.shl (i32.and (i32.load8_u offset=1 (i32.add (local.get $data) (local.get $position))) (i32.const 63)) (i32.const 12)))
+                        (i32.or
+                          (i32.shl (i32.and (i32.load8_u offset=2 (i32.add (local.get $data) (local.get $position))) (i32.const 63)) (i32.const 6))
+                          (i32.and (i32.load8_u offset=3 (i32.add (local.get $data) (local.get $position))) (i32.const 63))))
+                        (i32.const 0x10000)))
+                      (call $wtf8WriteSurrogate (i32.add (local.get $output) (local.get $written))
+                        (select
+                          (i32.or (i32.const 0xDC00) (i32.and (local.get $point) (i32.const 0x3FF)))
+                          (i32.or (i32.const 0xD800) (i32.shr_u (local.get $point) (i32.const 10)))
+                          (i32.eq (local.get $split) (i32.const 1))))
+                      (local.set $written (i32.add (local.get $written) (i32.const 3))))
+                    (else
+                      (memory.copy (i32.add (local.get $output) (local.get $written)) (i32.add (local.get $data) (local.get $position)) (local.get $width))
+                      (local.set $written (i32.add (local.get $written) (local.get $width)))))))))))
+      (local.set $units (i32.add (local.get $units) (select (i32.const 2) (i32.const 1) (i32.eq (local.get $width) (i32.const 4)))))
+      (local.set $position (i32.add (local.get $position) (local.get $width)))
+      (br $characters)))
+    (local.set $text (local.get $output))
+    (if (i32.and (i32.ge_s (local.get $transform) (i32.const 1)) (i32.le_s (local.get $transform) (i32.const 4)))
+      (then
+        (local.set $text (call $sceneTransformText (local.get $output) (local.get $written) (local.get $transform)))
+        (local.set $written (global.get $sceneTextLength))))
+    (call $selectionTextEmit (local.get $text) (local.get $written)))
+
+  ;; Whether element $index gives line feeds before and after it (Blink's
+  ;; ShouldEmitNewlinesBeforeAndAfterNode).
+  (func $selectionTextNewlines (param $index i32) (result i32)
+    (local $node i32)
+    (if (i32.ne (call $selectionTextType (local.get $index)) (i32.const 1)) (then (return (i32.const 0))))
+    (if (i32.ne (call $selectionTextKind (local.get $index)) (global.get $SELECTION_TEXT_BLOCK)) (then (return (i32.const 0))))
+    (if (call $selectionTextOutOfFlow (local.get $index)) (then (return (i32.const 0))))
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.or (i32.or (call $selectionTextTag (local.get $node) (i32.const 0) (i32.const 4))
+          (call $selectionTextTag (local.get $node) (i32.const 4) (i32.const 2)))
+        (i32.or (call $selectionTextTag (local.get $node) (i32.const 6) (i32.const 6))
+          (call $selectionTextTag (local.get $node) (i32.const 12) (i32.const 8))))
+      (then (return (i32.const 0))))
+    (i32.ne (call $selectionTextDisplay (local.get $index)) (i32.const 15)))
+  (func $selectionTextCell (param $index i32) (result i32)
+    (i32.and (i32.eq (call $selectionTextType (local.get $index)) (i32.const 1))
+      (i32.eq (call $selectionTextDisplay (local.get $index)) (i32.const 15))))
+  (func $selectionTextTable (param $index i32) (result i32)
+    (local $display i32)
+    (if (i32.ne (call $selectionTextType (local.get $index)) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $display (call $selectionTextDisplay (local.get $index)))
+    (i32.or (i32.eq (local.get $display) (i32.const 10)) (i32.eq (local.get $display) (i32.const 16))))
+  (func $selectionTextInlineTable (param $index i32) (result i32)
+    (i32.and (i32.eq (call $selectionTextType (local.get $index)) (i32.const 1))
+      (i32.eq (call $selectionTextDisplay (local.get $index)) (i32.const 16))))
+
+  ;; Whether the iterator shows the position of element $index that it
+  ;; enters (Blink's ShouldRepresentNodeOffsetZero).
+  (func $selectionTextShows (param $index i32) (result i32)
+    (if (i32.eq (global.get $selectionTextLast) (i32.const 10)) (then (return (i32.const 0))))
+    (if (global.get $selectionTextEmitted) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $index) (global.get $selectionTextStart)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $liveInclusiveAncestor (global.get $selectionTextStart) (local.get $index))) (then (return (i32.const 1))))
+    (if (i32.eqz (global.get $selectionTextStartOffset)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $selectionTextHasBox (local.get $index))) (then (return (i32.const 0))))
+    (i32.eqz (call $selectionTextState (local.get $index) (global.get $RENDERED_STATE_INVISIBLE))))
+
+  ;; The iterator enters element $index (RepresentNodeOffsetZero): a tab
+  ;; before a cell after another cell, a line feed before a block, a space
+  ;; before an inline table.
+  (func $selectionTextEnter (param $index i32)
+    (local $previous i32)
+    (if (call $selectionTextCell (local.get $index))
+      (then
+        (local.set $previous (i32.load offset=28 (call $selectionNode (local.get $index))))
+        (block $found (loop $siblings
+          (br_if $found (i32.eqz (local.get $previous)))
+          (br_if $found (call $selectionTextCell (local.get $previous)))
+          (local.set $previous (i32.load offset=28 (call $selectionNode (local.get $previous))))
+          (br $siblings)))
+        (if (i32.and (i32.ne (local.get $previous) (i32.const 0)) (call $selectionTextShows (local.get $index)))
+          (then (call $selectionTextEmitByte (i32.const 9))))
+        (return)))
+    (if (call $selectionTextNewlines (local.get $index))
+      (then
+        (if (call $selectionTextShows (local.get $index)) (then (call $selectionTextEmitByte (i32.const 10))))
+        (return)))
+    (if (call $selectionTextInlineTable (local.get $index))
+      (then (if (call $selectionTextShows (local.get $index)) (then (call $selectionTextEmitByte (i32.const 32)))))))
+
+  ;; The iterator leaves element $index (ExitNode): after emitted text, a
+  ;; block that a node with a box follows gives a line feed, and a p a
+  ;; second one; an inline table gives a space.
+  (func $selectionTextExit (param $index i32)
+    (local $next i32) (local $paragraph i32)
+    (if (i32.eqz (global.get $selectionTextEmitted)) (then (return)))
+    (if (i32.and (global.get $selectionTextHandledText) (call $selectionTextNewlines (local.get $index)))
+      (then
+        (local.set $next (local.get $index))
+        (block $none (loop $following
+          (local.set $next (call $selectionTextNextSkipping (local.get $next)))
+          (br_if $none (i32.eqz (local.get $next)))
+          (if (call $selectionTextHasBox (local.get $next))
+            (then
+              (local.set $paragraph (call $sceneTagIs (call $selectionNode (local.get $index)) (i32.const 0x036cd412) (i32.const 1)))
+              (if (i32.ne (global.get $selectionTextLast) (i32.const 10))
+                (then
+                  (call $selectionTextEmitByte (i32.const 10))
+                  (if (local.get $paragraph) (then (call $selectionTextEmitByte (i32.const 10)))))
+                (else (if (local.get $paragraph) (then (call $selectionTextEmitByte (i32.const 10))))))
+              (return)))
+          (br $following)))
+        (return)))
+    (if (call $selectionTextInlineTable (local.get $index)) (then (call $selectionTextEmitByte (i32.const 32)))))
+
+  ;; One pass of TextIterator over the canonical range, emitting through
+  ;; the serialize emitter.
+  (func $selectionTextRun
+    (local $node i32) (local $skip i32) (local $next i32) (local $parent i32)
+    (local $endChild i32) (local $pastEnd i32) (local $type i32) (local $kind i32)
+    (global.set $selectionTextEmitted (i32.const 0))
+    (global.set $selectionTextLast (i32.const 0))
+    (global.set $selectionTextHandledText (i32.const 0))
+    (if (call $selectionTextCharacterData (global.get $selectionTextStart))
+      (then (local.set $node (global.get $selectionTextStart)))
+      (else
+        (local.set $node (call $selectionTextChildAt (global.get $selectionTextStart) (global.get $selectionTextStartOffset)))
+        (if (i32.eqz (local.get $node))
+          (then (local.set $node (select (call $selectionTextNextSkipping (global.get $selectionTextStart)) (global.get $selectionTextStart)
+            (global.get $selectionTextStartOffset)))))))
+    (if (i32.eqz (call $selectionTextCharacterData (global.get $selectionTextEnd)))
+      (then
+        (if (global.get $selectionTextEndOffset)
+          (then (local.set $endChild (call $selectionTextChildAt (global.get $selectionTextEnd) (i32.sub (global.get $selectionTextEndOffset) (i32.const 1))))))
+        (local.set $pastEnd (call $selectionTextChildAt (global.get $selectionTextEnd) (global.get $selectionTextEndOffset)))))
+    (if (i32.eqz (local.get $pastEnd)) (then (local.set $pastEnd (call $selectionTextNextSkipping (global.get $selectionTextEnd)))))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $node)))
+      (br_if $done (i32.eq (local.get $node) (local.get $pastEnd)))
+      (local.set $skip (i32.const 0))
+      (local.set $type (call $selectionTextType (local.get $node)))
+      (if (i32.eq (local.get $type) (i32.const 3))
+        (then (if (call $selectionTextBox (local.get $node)) (then (call $selectionTextOfNode (local.get $node)))))
+        (else
+          (if (i32.eq (local.get $type) (i32.const 1))
+            (then
+              (local.set $kind (call $selectionTextKind (local.get $node)))
+              (if (i32.or (i32.eq (local.get $kind) (global.get $SELECTION_TEXT_SKIP))
+                    (call $selectionTextState (local.get $node) (global.get $RENDERED_STATE_SKIPS_CONTENTS)))
+                (then (local.set $skip (i32.const 1)))
+                (else
+                  (if (i32.ne (local.get $kind) (global.get $SELECTION_TEXT_CONTENTS))
+                    (then
+                      (if (call $selectionTextReplaced (local.get $node))
+                        (then
+                          (if (i32.eqz (call $selectionTextState (local.get $node) (global.get $RENDERED_STATE_INVISIBLE)))
+                            (then (global.set $selectionTextEmitted (i32.const 1)) (global.set $selectionTextLast (i32.const 0)))))
+                        (else
+                          (if (i32.eq (call $selectionTextHtmlTag (local.get $node)) (i32.const 13))
+                            (then (call $selectionTextEmitByte (i32.const 10)))
+                            (else (call $selectionTextEnter (local.get $node))))))
+                      (local.set $skip (call $selectionTextChildrenHidden (local.get $node))))))))
+            (else (local.set $skip (i32.const 1))))))
+      (local.set $next (select (i32.const 0) (i32.load offset=20 (call $selectionNode (local.get $node))) (local.get $skip)))
+      (if (i32.eqz (local.get $next))
+        (then
+          (local.set $next (i32.load offset=32 (call $selectionNode (local.get $node))))
+          (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $node))))
+          (block $climbed (loop $climb
+            (br_if $climbed (i32.or (i32.ne (local.get $next) (i32.const 0)) (i32.eqz (local.get $parent))))
+            (br_if $done (i32.eq (local.get $node) (local.get $endChild)))
+            (br_if $done (i32.and (i32.ne (global.get $selectionTextEnd) (local.get $parent))
+              (call $liveInclusiveAncestor (local.get $parent) (global.get $selectionTextEnd))))
+            (local.set $node (local.get $parent))
+            (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $node))))
+            (if (call $selectionTextHasBox (local.get $node)) (then (call $selectionTextExit (local.get $node))))
+            (local.set $next (i32.load offset=32 (call $selectionNode (local.get $node))))
+            (br $climb)))))
+      (local.set $node (local.get $next))
+      (br $nodes))))
+
+  ;; The text of Selection $entry outside a text control, in standard
+  ;; output.
+  (func $selectionRenderedText (param $entry i32)
+    (local $range i32) (local $start i32) (local $startOffset i32) (local $end i32) (local $endOffset i32)
+    (local $count i32) (local $order i32)
+    (call $setStringOutput (i32.const 0) (i32.const 0))
+    (local.set $range (call $selectionOrdered (local.get $entry)))
+    (if (i32.eqz (local.get $range)) (then (return)))
+    (call $selectionTextCanonical (i32.wrap_i64 (i64.load (local.get $range))) (i32.trunc_f64_u (f64.load offset=8 (local.get $range))))
+    (local.set $start (global.get $selectionTextFound))
+    (local.set $startOffset (global.get $selectionTextFoundOffset))
+    (call $selectionTextCanonical (i32.wrap_i64 (i64.load offset=16 (local.get $range))) (i32.trunc_f64_u (f64.load offset=24 (local.get $range))))
+    (local.set $end (global.get $selectionTextFound))
+    (local.set $endOffset (global.get $selectionTextFoundOffset))
+    (local.set $order (call $selectionCompare (local.get $start) (f64.convert_i32_u (local.get $startOffset))
+      (local.get $end) (f64.convert_i32_u (local.get $endOffset))))
+    (if (i32.eqz (local.get $order)) (then (return)))
+    (if (i32.gt_s (local.get $order) (i32.const 0))
+      (then
+        (global.set $selectionTextStart (local.get $end)) (global.set $selectionTextStartOffset (local.get $endOffset))
+        (global.set $selectionTextEnd (local.get $start)) (global.set $selectionTextEndOffset (local.get $startOffset)))
+      (else
+        (global.set $selectionTextStart (local.get $start)) (global.set $selectionTextStartOffset (local.get $startOffset))
+        (global.set $selectionTextEnd (local.get $end)) (global.set $selectionTextEndOffset (local.get $endOffset))))
+    (global.set $serializeWriting (i32.const 0)) (global.set $serializeCursor (i32.const 0))
+    (call $selectionTextRun)
+    (local.set $count (global.get $serializeCursor))
+    (global.set $serializeBuffer (call $allocateTransient (select (local.get $count) (i32.const 1) (local.get $count))))
+    (global.set $serializeWriting (i32.const 1)) (global.set $serializeCursor (i32.const 0))
+    (call $selectionTextRun)
+    (global.set $serializeWriting (i32.const 0))
+    (call $setStringOutput (global.get $serializeBuffer) (local.get $count)))

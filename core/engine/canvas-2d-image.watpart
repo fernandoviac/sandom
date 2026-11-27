@@ -1,0 +1,274 @@
+  ;; ============================================================== drawImage
+  ;;
+  ;; drawImage() records one image command (kind 5) with Chrome's geometry,
+  ;; computed in single precision as Blink and Skia compute it, because a
+  ;; nearest sample at a texel boundary and an 8-bit bilinear weight depend
+  ;; on the last bit of the texel coordinate:
+  ;;
+  ;;   Blink drawImage: the rectangles as float (ClampTo<float>), the source
+  ;;     clipped to the image and the destination in proportion
+  ;;     (ClipRectsToImageRect);
+  ;;   Blink ShouldDrawImageAntialiased: a draw under a transform that keeps
+  ;;     rectangles axis-aligned and that covers a device pixel in each axis
+  ;;     is not antialiased;
+  ;;   Graphite snap_src_and_dst_rect_to_pixels: such a draw rounds its
+  ;;     device rectangle to pixels, and the source moves with it;
+  ;;   Graphite drawEdgeAAImageSet: the source is clipped to the image again
+  ;;     and the destination shrinks with it; the image's local matrix maps
+  ;;     the source to the destination (SkMatrix::RectToRect).
+  ;;
+  ;; Record: 16 the destination (left, top, right, bottom) in user space,
+  ;; 32..47 the transform, 64 the inverse local matrix (scale x, scale y,
+  ;; translate x, translate y) that maps user space to texels, 12 the paint
+  ;; alpha (globalAlpha quantized to 8 bits, as Chrome measures), 88 the
+  ;; sampling: 0 nearest, 1 bilinear, 2 Mitchell bicubic. Chrome samples a
+  ;; canvas source bilinear at every imageSmoothingQuality, except that
+  ;; "high" samples bicubic (B = C = 1/3) where the image scales up in both
+  ;; axes (measured on the pinned Chrome: device scale above 1 in x and in
+  ;; y, through the transform and the destination); patterns are bilinear
+  ;; at every quality.
+
+  ;; ClampTo<float>.
+  (func $toFloat (param $value f64) (result f32)
+    (f32.demote_f64 (f64.min (f64.max (local.get $value) (f64.const -3.4028234663852886e38))
+      (f64.const 3.4028234663852886e38))))
+
+  ;; The transform as Skia keeps it (float).
+  (func $ctmFloat (param $offset i32) (result f32)
+    (f32.demote_f64 (f64.load (i32.add (global.get $CURRENT) (local.get $offset)))))
+
+  ;; Whether Chrome draws a destination of size $width by $height without
+  ;; antialiasing (Blink ShouldDrawImageAntialiased).
+  (func $imageSnaps (param $width f32) (param $height f32) (result i32)
+    (local $a f32) (local $b f32) (local $c f32) (local $d f32) (local $across f32) (local $down f32)
+    (local.set $a (call $ctmFloat (i32.const 0)))
+    (local.set $b (call $ctmFloat (i32.const 8)))
+    (local.set $c (call $ctmFloat (i32.const 16)))
+    (local.set $d (call $ctmFloat (i32.const 24)))
+    (if (i32.and (f32.eq (local.get $b) (f32.const 0)) (f32.eq (local.get $c) (f32.const 0)))
+      (then (local.set $across (local.get $a)) (local.set $down (local.get $d)))
+      (else
+        (if (i32.eqz (i32.and (f32.eq (local.get $a) (f32.const 0)) (f32.eq (local.get $d) (f32.const 0))))
+          (then (return (i32.const 0))))
+        (local.set $across (local.get $b))
+        (local.set $down (local.get $c))))
+    (i32.and
+      (f32.ge (f32.mul (local.get $width) (f32.abs (local.get $across))) (f32.const 1))
+      (f32.ge (f32.mul (local.get $height) (f32.abs (local.get $down))) (f32.const 1))))
+
+  ;; SkRect::round of a device coordinate.
+  (func $roundPixel (param $value f32) (result f32)
+    (f32.floor (f32.add (local.get $value) (f32.const 0.5))))
+
+  ;; The destination and source of the open image command.
+  (global $imageLeft (mut f32) (f32.const 0))
+  (global $imageTop (mut f32) (f32.const 0))
+  (global $imageRight (mut f32) (f32.const 0))
+  (global $imageBottom (mut f32) (f32.const 0))
+
+  ;; Rounds the destination [$left, $right] x [$top, $bottom] in device
+  ;; space to pixels and maps it back to user space as Graphite's Transform
+  ;; does (snap_rect_to_pixels), into the image globals.
+  (func $snapImageRect (param $left f32) (param $top f32) (param $right f32) (param $bottom f32)
+    (local $a f32) (local $b f32) (local $c f32) (local $d f32) (local $e f32) (local $f f32)
+    (local $x0 f32) (local $y0 f32) (local $x1 f32) (local $y1 f32) (local $ix f32) (local $iy f32)
+    (local.set $a (call $ctmFloat (i32.const 0)))
+    (local.set $b (call $ctmFloat (i32.const 8)))
+    (local.set $c (call $ctmFloat (i32.const 16)))
+    (local.set $d (call $ctmFloat (i32.const 24)))
+    (local.set $e (call $ctmFloat (i32.const 32)))
+    (local.set $f (call $ctmFloat (i32.const 40)))
+    (if (i32.and (f32.eq (local.get $b) (f32.const 0)) (f32.eq (local.get $c) (f32.const 0)))
+      (then
+        ;; A scale and translate.
+        (local.set $x0 (call $roundPixel (f32.add (f32.mul (local.get $left) (local.get $a)) (local.get $e))))
+        (local.set $x1 (call $roundPixel (f32.add (f32.mul (local.get $right) (local.get $a)) (local.get $e))))
+        (local.set $y0 (call $roundPixel (f32.add (f32.mul (local.get $top) (local.get $d)) (local.get $f))))
+        (local.set $y1 (call $roundPixel (f32.add (f32.mul (local.get $bottom) (local.get $d)) (local.get $f))))
+        (local.set $ix (f32.div (f32.const 1) (local.get $a)))
+        (local.set $iy (f32.div (f32.const 1) (local.get $d)))
+        (local.set $left (f32.add (f32.mul (local.get $x0) (local.get $ix)) (f32.mul (f32.neg (local.get $ix)) (local.get $e))))
+        (local.set $right (f32.add (f32.mul (local.get $x1) (local.get $ix)) (f32.mul (f32.neg (local.get $ix)) (local.get $e))))
+        (local.set $top (f32.add (f32.mul (local.get $y0) (local.get $iy)) (f32.mul (f32.neg (local.get $iy)) (local.get $f))))
+        (local.set $bottom (f32.add (f32.mul (local.get $y1) (local.get $iy)) (f32.mul (f32.neg (local.get $iy)) (local.get $f)))))
+      (else
+        ;; A quarter turn: device x from user y, device y from user x.
+        (local.set $x0 (call $roundPixel (f32.add (f32.mul (local.get $top) (local.get $c)) (local.get $e))))
+        (local.set $x1 (call $roundPixel (f32.add (f32.mul (local.get $bottom) (local.get $c)) (local.get $e))))
+        (local.set $y0 (call $roundPixel (f32.add (f32.mul (local.get $left) (local.get $b)) (local.get $f))))
+        (local.set $y1 (call $roundPixel (f32.add (f32.mul (local.get $right) (local.get $b)) (local.get $f))))
+        (local.set $ix (f32.div (f32.const 1) (local.get $c)))
+        (local.set $iy (f32.div (f32.const 1) (local.get $b)))
+        (local.set $left (f32.add (f32.mul (local.get $y0) (local.get $iy)) (f32.mul (f32.neg (local.get $iy)) (local.get $f))))
+        (local.set $right (f32.add (f32.mul (local.get $y1) (local.get $iy)) (f32.mul (f32.neg (local.get $iy)) (local.get $f))))
+        (local.set $top (f32.add (f32.mul (local.get $x0) (local.get $ix)) (f32.mul (f32.neg (local.get $ix)) (local.get $e))))
+        (local.set $bottom (f32.add (f32.mul (local.get $x1) (local.get $ix)) (f32.mul (f32.neg (local.get $ix)) (local.get $e))))))
+    (global.set $imageLeft (f32.min (local.get $left) (local.get $right)))
+    (global.set $imageRight (f32.max (local.get $left) (local.get $right)))
+    (global.set $imageTop (f32.min (local.get $top) (local.get $bottom)))
+    (global.set $imageBottom (f32.max (local.get $top) (local.get $bottom))))
+
+  ;; The source color space conversion of the draw_image call (record
+  ;; offset 92) or a pattern (word 3): the shader samples the source in its
+  ;; own color space and converts the sample, as Skia filters an image
+  ;; before its color space transform.
+  (global $SOURCE_CONVERSION_NONE i32 (i32.const 0))
+  (global $SOURCE_CONVERSION_SRGB_TO_DISPLAY_P3 i32 (i32.const 1))
+  (global $SOURCE_CONVERSION_DISPLAY_P3_TO_SRGB i32 (i32.const 2))
+  (global $imageConversion (mut i32) (i32.const 0))
+
+  ;; The conversion of a source drawn into a canvas ($canvasDisplayP3: 1
+  ;; Display P3, 0 sRGB): none for a decoded image ($decodedImage; it is
+  ;; uploaded in the canvas's color space already) or a source in the
+  ;; canvas's space ($sourceDisplayP3; a canvas, a bitmap or image data).
+  (func (export "source_conversion") (param $decodedImage i32) (param $sourceDisplayP3 i32) (param $canvasDisplayP3 i32) (result i32)
+    (if (i32.or (local.get $decodedImage) (i32.eq (local.get $sourceDisplayP3) (local.get $canvasDisplayP3)))
+      (then (return (global.get $SOURCE_CONVERSION_NONE))))
+    (select (global.get $SOURCE_CONVERSION_DISPLAY_P3_TO_SRGB) (global.get $SOURCE_CONVERSION_SRGB_TO_DISPLAY_P3)
+      (local.get $sourceDisplayP3)))
+
+  ;; drawImage (HTML "drawImage" steps 3 to 7).
+  (func $drawImage (param $source i32) (param $imageWidth f64) (param $imageHeight f64)
+    (param $sx f64) (param $sy f64) (param $sw f64) (param $sh f64)
+    (param $dx f64) (param $dy f64) (param $dw f64) (param $dh f64) (result i32)
+    (local $record i32)
+    (local $fsx f32) (local $fsy f32) (local $fsw f32) (local $fsh f32)
+    (local $fdx f32) (local $fdy f32) (local $fdw f32) (local $fdh f32)
+    (local $width f32) (local $height f32) (local $kx f32) (local $ky f32) (local $ox f32) (local $oy f32)
+    (local $l f32) (local $t f32) (local $r f32) (local $b f32)
+    (local $sL f32) (local $sT f32) (local $sR f32) (local $sB f32)
+    (local $dL f32) (local $dT f32) (local $dR f32) (local $dB f32)
+    (local $mx f32) (local $my f32) (local $mtx f32) (local $mty f32)
+    (if (i32.eqz (i32.and
+          (call $allFinite (local.get $sx) (local.get $sy) (local.get $sw) (local.get $sh) (local.get $dx) (local.get $dy))
+          (i32.and (call $finite (local.get $dw)) (call $finite (local.get $dh)))))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.or (f64.eq (local.get $sw) (f64.const 0)) (f64.eq (local.get $sh) (f64.const 0)))
+          (i32.or (f64.eq (local.get $dw) (f64.const 0)) (f64.eq (local.get $dh) (f64.const 0))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $invertible)) (then (return (i32.const 0))))
+    ;; Blink AdjustRectForCanvas, in double.
+    (if (f64.lt (local.get $sw) (f64.const 0))
+      (then (local.set $sx (f64.add (local.get $sx) (local.get $sw))) (local.set $sw (f64.neg (local.get $sw)))))
+    (if (f64.lt (local.get $sh) (f64.const 0))
+      (then (local.set $sy (f64.add (local.get $sy) (local.get $sh))) (local.set $sh (f64.neg (local.get $sh)))))
+    (if (f64.lt (local.get $dw) (f64.const 0))
+      (then (local.set $dx (f64.add (local.get $dx) (local.get $dw))) (local.set $dw (f64.neg (local.get $dw)))))
+    (if (f64.lt (local.get $dh) (f64.const 0))
+      (then (local.set $dy (f64.add (local.get $dy) (local.get $dh))) (local.set $dh (f64.neg (local.get $dh)))))
+    (local.set $fsx (call $toFloat (local.get $sx)))
+    (local.set $fsy (call $toFloat (local.get $sy)))
+    (local.set $fsw (call $toFloat (local.get $sw)))
+    (local.set $fsh (call $toFloat (local.get $sh)))
+    (local.set $fdx (call $toFloat (local.get $dx)))
+    (local.set $fdy (call $toFloat (local.get $dy)))
+    (local.set $fdw (call $toFloat (local.get $dw)))
+    (local.set $fdh (call $toFloat (local.get $dh)))
+    (local.set $width (f32.demote_f64 (local.get $imageWidth)))
+    (local.set $height (f32.demote_f64 (local.get $imageHeight)))
+    ;; Blink ClipRectsToImageRect (gfx::RectF).
+    (if (i32.eqz (i32.and
+          (i32.and (f32.ge (local.get $fsx) (f32.const 0)) (f32.ge (local.get $fsy) (f32.const 0)))
+          (i32.and (f32.le (f32.add (local.get $fsx) (local.get $fsw)) (local.get $width))
+            (f32.le (f32.add (local.get $fsy) (local.get $fsh)) (local.get $height)))))
+      (then
+        (local.set $kx (f32.div (local.get $fdw) (local.get $fsw)))
+        (local.set $ky (f32.div (local.get $fdh) (local.get $fsh)))
+        (local.set $ox (f32.sub (local.get $fdx) (f32.mul (local.get $fsx) (local.get $kx))))
+        (local.set $oy (f32.sub (local.get $fdy) (f32.mul (local.get $fsy) (local.get $ky))))
+        (local.set $l (f32.max (local.get $fsx) (f32.const 0)))
+        (local.set $t (f32.max (local.get $fsy) (f32.const 0)))
+        (local.set $r (f32.min (f32.add (local.get $fsx) (local.get $fsw)) (local.get $width)))
+        (local.set $b (f32.min (f32.add (local.get $fsy) (local.get $fsh)) (local.get $height)))
+        (if (i32.or (f32.ge (local.get $l) (local.get $r)) (f32.ge (local.get $t) (local.get $b)))
+          (then (return (i32.const 0))))
+        (local.set $fsx (local.get $l))
+        (local.set $fsy (local.get $t))
+        (local.set $fsw (f32.sub (local.get $r) (local.get $l)))
+        (local.set $fsh (f32.sub (local.get $b) (local.get $t)))
+        (local.set $fdx (f32.add (f32.mul (local.get $fsx) (local.get $kx)) (local.get $ox)))
+        (local.set $fdy (f32.add (f32.mul (local.get $fsy) (local.get $ky)) (local.get $oy)))
+        (local.set $fdw (f32.mul (local.get $fsw) (local.get $kx)))
+        (local.set $fdh (f32.mul (local.get $fsh) (local.get $ky)))))
+    (if (i32.or (f32.le (local.get $fsw) (f32.const 0)) (f32.le (local.get $fsh) (f32.const 0)))
+      (then (return (i32.const 0))))
+    ;; The SkRects of the draw.
+    (local.set $sL (local.get $fsx))
+    (local.set $sT (local.get $fsy))
+    (local.set $sR (f32.add (local.get $fsx) (local.get $fsw)))
+    (local.set $sB (f32.add (local.get $fsy) (local.get $fsh)))
+    (local.set $dL (local.get $fdx))
+    (local.set $dT (local.get $fdy))
+    (local.set $dR (f32.add (local.get $fdx) (local.get $fdw)))
+    (local.set $dB (f32.add (local.get $fdy) (local.get $fdh)))
+    (if (call $imageSnaps (local.get $fdw) (local.get $fdh))
+      (then
+        ;; The source from the destination (SkMatrix::RectToRect).
+        (local.set $mx (f32.div (f32.sub (local.get $sR) (local.get $sL)) (f32.sub (local.get $dR) (local.get $dL))))
+        (local.set $my (f32.div (f32.sub (local.get $sB) (local.get $sT)) (f32.sub (local.get $dB) (local.get $dT))))
+        (local.set $mtx (f32.sub (local.get $sL) (f32.mul (local.get $dL) (local.get $mx))))
+        (local.set $mty (f32.sub (local.get $sT) (f32.mul (local.get $dT) (local.get $my))))
+        (call $snapImageRect (local.get $dL) (local.get $dT) (local.get $dR) (local.get $dB))
+        (local.set $dL (global.get $imageLeft))
+        (local.set $dT (global.get $imageTop))
+        (local.set $dR (global.get $imageRight))
+        (local.set $dB (global.get $imageBottom))
+        (local.set $sL (f32.add (f32.mul (local.get $dL) (local.get $mx)) (local.get $mtx)))
+        (local.set $sR (f32.add (f32.mul (local.get $dR) (local.get $mx)) (local.get $mtx)))
+        (local.set $sT (f32.add (f32.mul (local.get $dT) (local.get $my)) (local.get $mty)))
+        (local.set $sB (f32.add (f32.mul (local.get $dB) (local.get $my)) (local.get $mty)))))
+    (if (i32.or (f32.le (local.get $dR) (local.get $dL)) (f32.le (local.get $dB) (local.get $dT)))
+      (then (return (i32.const 0))))
+    ;; The local matrix maps the source to the destination.
+    (local.set $mx (f32.div (f32.sub (local.get $dR) (local.get $dL)) (f32.sub (local.get $sR) (local.get $sL))))
+    (local.set $my (f32.div (f32.sub (local.get $dB) (local.get $dT)) (f32.sub (local.get $sB) (local.get $sT))))
+    (local.set $mtx (f32.sub (local.get $dL) (f32.mul (local.get $sL) (local.get $mx))))
+    (local.set $mty (f32.sub (local.get $dT) (f32.mul (local.get $sT) (local.get $my))))
+    (if (i32.eqz (i32.and
+          (i32.and (f32.ge (local.get $sL) (f32.const 0)) (f32.ge (local.get $sT) (f32.const 0)))
+          (i32.and (f32.le (local.get $sR) (local.get $width)) (f32.le (local.get $sB) (local.get $height)))))
+      (then
+        (local.set $sL (f32.max (local.get $sL) (f32.const 0)))
+        (local.set $sT (f32.max (local.get $sT) (f32.const 0)))
+        (local.set $sR (f32.min (local.get $sR) (local.get $width)))
+        (local.set $sB (f32.min (local.get $sB) (local.get $height)))
+        (if (i32.or (f32.ge (local.get $sL) (local.get $sR)) (f32.ge (local.get $sT) (local.get $sB)))
+          (then (return (i32.const 0))))
+        (local.set $dL (f32.add (f32.mul (local.get $sL) (local.get $mx)) (local.get $mtx)))
+        (local.set $dR (f32.add (f32.mul (local.get $sR) (local.get $mx)) (local.get $mtx)))
+        (local.set $dT (f32.add (f32.mul (local.get $sT) (local.get $my)) (local.get $mty)))
+        (local.set $dB (f32.add (f32.mul (local.get $sB) (local.get $my)) (local.get $mty)))))
+    (local.set $record (call $reserveDraw))
+    (if (i32.le_s (local.get $record) (i32.const 0)) (then (return (local.get $record))))
+    (i32.store offset=0 (local.get $record) (i32.const 5))
+    (i32.store offset=4 (local.get $record) (local.get $source))
+    (i32.store offset=92 (local.get $record) (global.get $imageConversion))
+    (f32.store offset=12 (local.get $record)
+      (f32.div (f32.convert_i32_u (call $alpha8 (f64.load offset=48 (global.get $CURRENT)))) (f32.const 255)))
+    (f32.store offset=16 (local.get $record) (local.get $dL))
+    (f32.store offset=20 (local.get $record) (local.get $dT))
+    (f32.store offset=24 (local.get $record) (local.get $dR))
+    (f32.store offset=28 (local.get $record) (local.get $dB))
+    (call $storeTransform (local.get $record))
+    (if (i32.and (i32.load offset=1444 (global.get $CURRENT))
+          (i32.eq (i32.load offset=1448 (global.get $CURRENT)) (i32.const 2)))
+      (then
+        (if (i32.and
+              (f64.gt (f64.mul (call $columnLength (i32.const 0)) (f64.promote_f32 (local.get $mx))) (f64.const 1))
+              (f64.gt (f64.mul (call $columnLength (i32.const 16)) (f64.promote_f32 (local.get $my))) (f64.const 1)))
+          (then (i32.store offset=100 (local.get $record) (i32.const 2))))))
+    ;; The inverse local matrix (SkMatrix::invert of a scale and translate).
+    (local.set $mx (f32.div (f32.const 1) (local.get $mx)))
+    (local.set $my (f32.div (f32.const 1) (local.get $my)))
+    (f32.store offset=64 (local.get $record) (local.get $mx))
+    (f32.store offset=68 (local.get $record) (local.get $my))
+    (f32.store offset=72 (local.get $record) (f32.mul (f32.neg (local.get $mtx)) (local.get $mx)))
+    (f32.store offset=76 (local.get $record) (f32.mul (f32.neg (local.get $mty)) (local.get $my)))
+    (i32.const 1))
+
+  ;; The length of a column of the transform: x at $offset 0, y at 16.
+  (func $columnLength (param $offset i32) (result f64)
+    (local $u f64) (local $v f64)
+    (local.set $u (f64.load (i32.add (global.get $CURRENT) (local.get $offset))))
+    (local.set $v (f64.load offset=8 (i32.add (global.get $CURRENT) (local.get $offset))))
+    (f64.sqrt (f64.add (f64.mul (local.get $u) (local.get $u)) (f64.mul (local.get $v) (local.get $v)))))

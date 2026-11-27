@@ -302,8 +302,9 @@ export function buildGeometry({ root, boxes, publication, viewport, viewportInde
   const revisions = sourceRevisions ? { ...sourceRevisions, presentation: revision } : null;
   const tail = scrollbarTail;
   const snapshot = boxSnapshotFor(boxes, core);
-  // The document element with a live surface is the viewport's client.
-  const viewportClient = document.documentElement === root && Boolean(root._renderSurface);
+  // The document element laid out in the viewport is the viewport's
+  // client, whether a surface presents it or not.
+  const viewportClient = document.documentElement === root && (Boolean(root._renderSurface) || (viewportIndex ?? -1) >= 0);
   let handle;
   try {
     handle = buildAnsweringFontFamilies(document, revisions, tail, (pointer) =>
@@ -481,19 +482,6 @@ export function geometryCaretPosition(core, handle, x, y) {
   const node = view.getBigUint64(GEOMETRY.GEOMETRY_CARET_POSITION_NODE, true);
   const offset = view.getFloat64(GEOMETRY.GEOMETRY_CARET_POSITION_OFFSET, true);
   return { node: core.wrapperFor(node), offset };
-}
-
-// The nodes at a viewport point, topmost first, the root element last
-// (geometry_hits_test). The handles are copied out before any wrapper is
-// made, since making one can run another core operation.
-export function geometryHits(core, handle, x, y) {
-  const count = core.status("geometry_hits_test", handle, x, y);
-  // Without a node at the point the operation produces no output.
-  if (count === 0) return [];
-  const view = core.output("geometry_hits_test");
-  const handles = [];
-  for (let index = 0; index < count; index++) handles.push(view.getBigUint64(index * BigUint64Array.BYTES_PER_ELEMENT, true));
-  return handles.map((node) => core.wrapperFor(node));
 }
 
 const noSelectionRectangles = Object.freeze([]);

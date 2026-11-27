@@ -1,0 +1,303 @@
+  ;; The tracks one animation controller holds in its engine, kind 87.
+  ;; Payload: u32 capacity@40, u32 entries@44 (allocated), u32 held
+  ;; count@48, u32 delivery batch@52 (the innermost; 0 without one).
+  ;; Entry (24 bytes) per engine track slot: i64 identity@0 (0 when the
+  ;; slot is not held), i64 animation ID@8, u32 track generation@16.
+  ;; A track identity (kind 33) outlives the reuse of its engine slot:
+  ;; reports@40; the owner in its common header is the animation ID, or
+  ;; zero for a direct scene track (then the identity is its stable ID).
+  ;; Delivery batch (allocated): u32 enclosing batch@0, u32 count@4, i64
+  ;; identities@8. The events of one settle are delivered as one batch; a
+  ;; track that host code ends during a delivery leaves every batch being
+  ;; delivered, so its later events in them are not delivered. Batches nest:
+  ;; host code that a delivery runs can settle again.
+  (data (i32.const 0x036e3700) "The engine declared track ")
+  (data (i32.const 0x036e3720) ", which this controller still holds")
+  (data (i32.const 0x036e3750) "The engine ended track ")
+  (data (i32.const 0x036e3770) ", which this controller does not hold")
+  (data (i32.const 0x036e37a0) "The engine queued ")
+  (data (i32.const 0x036e37c0) " for track ")
+  (data (i32.const 0x036e37d0) "No delivery batch is open")
+
+  ;; Sets error kind 18 with the message $head, the engine event type name
+  ;; of $type when it is not -1, $middle, the decimal $slot and $tail.
+  (func $animationTrackTableError (param $head i32) (param $headLength i32) (param $type i32)
+    (param $middle i32) (param $middleLength i32) (param $slot i32) (param $tail i32) (param $tailLength i32)
+    (local $name i32) (local $nameLength i32) (local $message i32) (local $cursor i32)
+    (if (i32.ge_s (local.get $type) (i32.const 1))
+      (then
+        (local.set $name (call $animationListEntry (i32.load (i32.const 0x036ff598))
+          (i32.sub (local.get $type) (i32.const 1))))
+        (local.set $nameLength (i32.load8_u (local.get $name)))
+        (local.set $name (i32.add (local.get $name) (i32.const 1)))))
+    (local.set $message (call $allocateTransient (i32.add (i32.add (i32.add (local.get $headLength) (local.get $nameLength))
+      (i32.add (local.get $middleLength) (local.get $tailLength))) (i32.const 10))))
+    (local.set $cursor (local.get $message))
+    (memory.copy (local.get $cursor) (local.get $head) (local.get $headLength))
+    (local.set $cursor (i32.add (local.get $cursor) (local.get $headLength)))
+    (memory.copy (local.get $cursor) (local.get $name) (local.get $nameLength))
+    (local.set $cursor (i32.add (local.get $cursor) (local.get $nameLength)))
+    (memory.copy (local.get $cursor) (local.get $middle) (local.get $middleLength))
+    (local.set $cursor (i32.add (local.get $cursor) (local.get $middleLength)))
+    (local.set $cursor (i32.add (local.get $cursor) (call $cascadeWriteDecimal (local.get $cursor) (local.get $slot))))
+    (memory.copy (local.get $cursor) (local.get $tail) (local.get $tailLength))
+    (local.set $cursor (i32.add (local.get $cursor) (local.get $tailLength)))
+    (call $setError (i32.const 18) (local.get $message) (i32.sub (local.get $cursor) (local.get $message))
+      (local.get $slot) (i32.const 0)))
+
+  ;; The entry of $slot, or 0 when the slot lies beyond the table.
+  (func $animationTrackEntry (param $table i32) (param $slot i32) (result i32)
+    (if (i32.ge_u (local.get $slot) (i32.load offset=40 (local.get $table))) (then (return (i32.const 0))))
+    (i32.add (i32.load offset=44 (local.get $table)) (i32.mul (local.get $slot) (i32.const 24))))
+
+  ;; The held entry of $slot, or 0 when the controller does not hold it.
+  (func $animationTrackHeld (param $table i32) (param $slot i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $animationTrackEntry (local.get $table) (local.get $slot)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i64.eqz (i64.load (local.get $entry))) (then (return (i32.const 0))))
+    (local.get $entry))
+
+  (func (export "animation_tracks_create") (result i64)
+    (call $beginOperation)
+    (call $continuationCreate (i32.const 87) (i64.const 0) (i32.const 16)))
+
+  ;; Records that the controller holds engine track $slot: a new track
+  ;; identity whose owner is $animationId. The track carries $animationId
+  ;; as its animation ID, or its identity when $animationId is 0, and
+  ;; $generation as its track generation, or 1 when $generation is 0.
+  (func $animationTracksBindOperation (export "animation_tracks_bind") (param $handle i64) (param $slot i32) (param $animationId i64)
+    (param $generation i32) (result i64)
+    (local $table i32) (local $entry i32) (local $capacity i32) (local $entries i32) (local $identity i64)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i64.const 0))))
+    (if (call $animationTrackHeld (local.get $table) (local.get $slot))
+      (then
+        (call $animationTrackTableError (i32.const 0x036e3700) (i32.const 26) (i32.const -1)
+          (i32.const 0) (i32.const 0) (local.get $slot) (i32.const 0x036e3720) (i32.const 35))
+        (return (i64.const 0))))
+    (if (i32.ge_u (local.get $slot) (i32.load offset=40 (local.get $table)))
+      (then
+        (local.set $capacity (i32.load offset=40 (local.get $table)))
+        (if (i32.eqz (local.get $capacity)) (then (local.set $capacity (i32.const 64))))
+        (block $sized (loop $grow
+          (br_if $sized (i32.lt_u (local.get $slot) (local.get $capacity)))
+          (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+          (br $grow)))
+        (local.set $entries (call $allocate (i32.mul (local.get $capacity) (i32.const 24))))
+        (memory.fill (local.get $entries) (i32.const 0) (i32.mul (local.get $capacity) (i32.const 24)))
+        (memory.copy (local.get $entries) (i32.load offset=44 (local.get $table))
+          (i32.mul (i32.load offset=40 (local.get $table)) (i32.const 24)))
+        (call $free (i32.load offset=44 (local.get $table)))
+        (i32.store offset=40 (local.get $table) (local.get $capacity))
+        (i32.store offset=44 (local.get $table) (local.get $entries))))
+    (local.set $identity (call $continuationCreate (i32.const 33) (local.get $animationId) (i32.const 8)))
+    (if (i64.eqz (local.get $identity)) (then (return (i64.const 0))))
+    (local.set $entry (call $animationTrackEntry (local.get $table) (local.get $slot)))
+    (i64.store (local.get $entry) (local.get $identity))
+    (i64.store offset=8 (local.get $entry)
+      (select (local.get $identity) (local.get $animationId) (i64.eqz (local.get $animationId))))
+    (i32.store offset=16 (local.get $entry)
+      (select (i32.const 1) (local.get $generation) (i32.eqz (local.get $generation))))
+    (i32.store offset=48 (local.get $table) (i32.add (i32.load offset=48 (local.get $table)) (i32.const 1)))
+    (local.get $identity))
+
+  ;; The identity, animation ID and track generation of a held slot; 0 for
+  ;; a slot the controller does not hold.
+  (func $animationTracksIdentityOperation (export "animation_tracks_identity") (param $handle i64) (param $slot i32) (result i64)
+    (local $table i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i64.const 0))))
+    (local.set $entry (call $animationTrackHeld (local.get $table) (local.get $slot)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (i64.load (local.get $entry)))
+  (func (export "animation_tracks_animation_id") (param $handle i64) (param $slot i32) (result i64)
+    (local $table i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i64.const 0))))
+    (local.set $entry (call $animationTrackHeld (local.get $table) (local.get $slot)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (i64.load offset=8 (local.get $entry)))
+  (func (export "animation_tracks_generation") (param $handle i64) (param $slot i32) (result i32)
+    (local $table i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0))))
+    (local.set $entry (call $animationTrackHeld (local.get $table) (local.get $slot)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (i32.load offset=16 (local.get $entry)))
+
+  ;; The held slots in ascending order. Output: u32 slots; result: count.
+  (func (export "animation_tracks_slots") (param $handle i64) (result i32)
+    (local $table i32) (local $out i32) (local $slot i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.shl (i32.add (i32.load offset=48 (local.get $table)) (i32.const 1)) (i32.const 2))))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $slot) (i32.load offset=40 (local.get $table))))
+      (if (call $animationTrackHeld (local.get $table) (local.get $slot))
+        (then
+          (i32.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 2))) (local.get $slot))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $slots)))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.shl (local.get $count) (i32.const 2)))
+    (local.get $count))
+
+  (func (export "animation_tracks_count") (param $handle i64) (result i32)
+    (local $table i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0))))
+    (i32.load offset=48 (local.get $table)))
+
+  ;; Lets go of held $entry: its identity leaves every batch being
+  ;; delivered and is released.
+  (func $animationTrackUnbind (param $table i32) (param $entry i32)
+    (local $identity i64) (local $batch i32) (local $index i32) (local $record i32)
+    (local.set $identity (i64.load (local.get $entry)))
+    (local.set $batch (i32.load offset=52 (local.get $table)))
+    (block $batchesDone (loop $batches
+      (br_if $batchesDone (i32.eqz (local.get $batch)))
+      (local.set $index (i32.const 0))
+      (block $done (loop $identities
+        (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $batch))))
+        (if (i64.eq (i64.load offset=8 (i32.add (local.get $batch) (i32.shl (local.get $index) (i32.const 3))))
+              (local.get $identity))
+          (then (i64.store offset=8 (i32.add (local.get $batch) (i32.shl (local.get $index) (i32.const 3))) (i64.const 0))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $identities)))
+      (local.set $batch (i32.load (local.get $batch)))
+      (br $batches)))
+    (local.set $record (call $continuationRequire (local.get $identity) (i32.const 33)))
+    (if (local.get $record) (then (call $continuationRelease (local.get $record))))
+    (memory.fill (local.get $entry) (i32.const 0) (i32.const 24))
+    (i32.store offset=48 (local.get $table) (i32.sub (i32.load offset=48 (local.get $table)) (i32.const 1))))
+
+  ;; Takes what one engine operation queued. $events lists $eventCount
+  ;; TRACK_EVENT records (u32 slot, u32 engine event type); $ended lists the
+  ;; $endedCount u32 slots of the tracks the engine ended and freed. Every
+  ;; event must name a held track (checked before any track is let go),
+  ;; and every ended track must be held. The ended tracks are let go. With
+  ;; $deliver, the events open a delivery batch (animation_tracks_batch_end
+  ;; closes it), which includes the events of the ended tracks.
+  ;; Output: a TRACK_SETTLED record per event (i64 identity, i64 animation
+  ;; ID, u32 track generation); then per ended track its i64 identity.
+  ;; Result: 1.
+  (global $TRACK_EVENT_SIZE i32 (i32.const 8))
+  (global $TRACK_EVENT_SLOT i32 (i32.const 0))
+  (global $TRACK_EVENT_TYPE i32 (i32.const 4))
+  (global $TRACK_SETTLED_SIZE i32 (i32.const 24))
+  (global $TRACK_SETTLED_IDENTITY i32 (i32.const 0))
+  (global $TRACK_SETTLED_ANIMATION i32 (i32.const 8))
+  (global $TRACK_SETTLED_GENERATION i32 (i32.const 16))
+  (global $TRACK_ENDED_SIZE i32 (i32.const 8))
+  (func $animationTracksSettleOperation (export "animation_tracks_settle") (param $handle i64) (param $events i32) (param $eventCount i32)
+    (param $ended i32) (param $endedCount i32) (param $deliver i32) (result i32)
+    (local $table i32) (local $out i32) (local $index i32) (local $entry i32) (local $slot i32)
+    (local $row i32) (local $batch i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient (i32.add (i32.mul (local.get $eventCount) (global.get $TRACK_SETTLED_SIZE))
+      (i32.add (i32.mul (local.get $endedCount) (global.get $TRACK_ENDED_SIZE)) (i32.const 8)))))
+    (block $eventsDone (loop $eventRows
+      (br_if $eventsDone (i32.ge_u (local.get $index) (local.get $eventCount)))
+      (local.set $slot (i32.load offset=$TRACK_EVENT_SLOT (i32.add (local.get $events) (i32.mul (local.get $index) (global.get $TRACK_EVENT_SIZE)))))
+      (local.set $entry (call $animationTrackHeld (local.get $table) (local.get $slot)))
+      (if (i32.eqz (local.get $entry))
+        (then
+          (call $animationTrackTableError (i32.const 0x036e37a0) (i32.const 18)
+            (i32.load offset=$TRACK_EVENT_TYPE (i32.add (local.get $events) (i32.mul (local.get $index) (global.get $TRACK_EVENT_SIZE))))
+            (i32.const 0x036e37c0) (i32.const 11) (local.get $slot) (i32.const 0x036e3770) (i32.const 37))
+          (return (i32.const 0))))
+      (local.set $row (i32.add (local.get $out) (i32.mul (local.get $index) (global.get $TRACK_SETTLED_SIZE))))
+      (i64.store offset=$TRACK_SETTLED_IDENTITY (local.get $row) (i64.load (local.get $entry)))
+      (i64.store offset=$TRACK_SETTLED_ANIMATION (local.get $row) (i64.load offset=8 (local.get $entry)))
+      (i64.store offset=$TRACK_SETTLED_GENERATION (local.get $row) (i64.extend_i32_u (i32.load offset=16 (local.get $entry))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $eventRows)))
+    (local.set $index (i32.const 0))
+    (block $endedDone (loop $endedRows
+      (br_if $endedDone (i32.ge_u (local.get $index) (local.get $endedCount)))
+      (local.set $slot (i32.load (i32.add (local.get $ended) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $entry (call $animationTrackHeld (local.get $table) (local.get $slot)))
+      (if (i32.eqz (local.get $entry))
+        (then
+          (call $animationTrackTableError (i32.const 0x036e3750) (i32.const 23) (i32.const -1)
+            (i32.const 0) (i32.const 0) (local.get $slot) (i32.const 0x036e3770) (i32.const 37))
+          (return (i32.const 0))))
+      (i64.store (i32.add (i32.add (local.get $out) (i32.mul (local.get $eventCount) (global.get $TRACK_SETTLED_SIZE)))
+        (i32.mul (local.get $index) (global.get $TRACK_ENDED_SIZE))) (i64.load (local.get $entry)))
+      (call $animationTrackUnbind (local.get $table) (local.get $entry))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $endedRows)))
+    (if (local.get $deliver)
+      (then
+        (local.set $batch (call $allocate (i32.add (i32.shl (local.get $eventCount) (i32.const 3)) (i32.const 8))))
+        (i32.store (local.get $batch) (i32.load offset=52 (local.get $table)))
+        (i32.store offset=4 (local.get $batch) (local.get $eventCount))
+        (local.set $index (i32.const 0))
+        (block $batchDone (loop $batchRows
+          (br_if $batchDone (i32.ge_u (local.get $index) (local.get $eventCount)))
+          (i64.store offset=8 (i32.add (local.get $batch) (i32.shl (local.get $index) (i32.const 3)))
+            (i64.load offset=$TRACK_SETTLED_IDENTITY (i32.add (local.get $out) (i32.mul (local.get $index) (global.get $TRACK_SETTLED_SIZE)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $batchRows)))
+        (i32.store offset=52 (local.get $table) (local.get $batch))))
+    (global.set $outputPointer (local.get $out))
+    (global.set $outputLength (i32.add (i32.mul (local.get $eventCount) (global.get $TRACK_SETTLED_SIZE))
+      (i32.mul (local.get $endedCount) (global.get $TRACK_ENDED_SIZE))))
+    (i32.const 1))
+
+  ;; Whether event $index of the innermost delivery batch is still to be
+  ;; delivered: no host code has ended its track since the batch opened.
+  (func (export "animation_tracks_batch_live") (param $handle i64) (param $index i32) (result i32)
+    (local $table i32) (local $batch i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0))))
+    (local.set $batch (i32.load offset=52 (local.get $table)))
+    (if (i32.or (i32.eqz (local.get $batch)) (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $batch))))
+      (then (call $setError (i32.const 18) (i32.const 0x036e37d0) (i32.const 25) (local.get $index) (i32.const 0))
+        (return (i32.const 0))))
+    (i64.ne (i64.load offset=8 (i32.add (local.get $batch) (i32.shl (local.get $index) (i32.const 3)))) (i64.const 0)))
+
+  ;; Closes the innermost delivery batch.
+  (func $animationTracksBatchEndOperation (export "animation_tracks_batch_end") (param $handle i64)
+    (local $table i32) (local $batch i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return)))
+    (local.set $batch (i32.load offset=52 (local.get $table)))
+    (if (i32.eqz (local.get $batch))
+      (then (call $setError (i32.const 18) (i32.const 0x036e37d0) (i32.const 25) (i32.const 0) (i32.const 0)) (return)))
+    (i32.store offset=52 (local.get $table) (i32.load (local.get $batch)))
+    (call $free (local.get $batch)))
+
+  ;; Releases the table, the identities of the tracks it still holds and
+  ;; its open batches.
+  (func (export "animation_tracks_release") (param $handle i64)
+    (local $table i32) (local $slot i32) (local $entry i32) (local $batch i32)
+    (call $beginOperation)
+    (local.set $table (call $continuationRequire (local.get $handle) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return)))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $slot) (i32.load offset=40 (local.get $table))))
+      (local.set $entry (call $animationTrackHeld (local.get $table) (local.get $slot)))
+      (if (local.get $entry) (then (call $animationTrackUnbind (local.get $table) (local.get $entry))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $slots)))
+    (block $batchesDone (loop $batches
+      (local.set $batch (i32.load offset=52 (local.get $table)))
+      (br_if $batchesDone (i32.eqz (local.get $batch)))
+      (i32.store offset=52 (local.get $table) (i32.load (local.get $batch)))
+      (call $free (local.get $batch))
+      (br $batches)))
+    (call $free (i32.load offset=44 (local.get $table)))
+    (call $continuationRelease (local.get $table)))

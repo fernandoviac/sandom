@@ -1,0 +1,764 @@
+  ;; XML serialization shares only the HTML serializer's byte emitters and
+  ;; two-pass output buffer. Tree traversal, names, and escaping are XML-only:
+  ;; no void elements, raw text, template contents, or namespace fixups.
+  (func $xmlSerializeSupported (param $type i32) (result i32)
+    (i32.or
+      (i32.or
+        (i32.eq (local.get $type) (i32.const 1))
+        (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 4))))
+      (i32.and (i32.ge_u (local.get $type) (i32.const 7)) (i32.le_u (local.get $type) (i32.const 11)))))
+
+  (func $xmlSerializeTypeError (param $type i32)
+    (call $setError
+      (i32.const 1) (i32.const 0x036a4100) (i32.const 25)
+      (local.get $type) (i32.const 0)))
+
+  ;; UTF-8 bytes other than the ASCII escape characters pass through intact.
+  ;; Flush unchanged runs together rather than copying one byte at a time.
+  (func $xmlSerializeEscaped
+    (param $pointer i32) (param $length i32) (param $attribute i32)
+    (local $index i32)
+    (local $runStart i32)
+    (local $byte i32)
+    (local $replacement i32)
+    (local $replacementLength i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (local.set $replacement (i32.const 0))
+        (if (i32.eq (local.get $byte) (i32.const 38))
+          (then
+            (local.set $replacement (i32.const 0x036a4000))
+            (local.set $replacementLength (i32.const 5))))
+        (if (i32.eq (local.get $byte) (i32.const 60))
+          (then
+            (local.set $replacement (i32.const 0x036a4008))
+            (local.set $replacementLength (i32.const 4))))
+        (if (i32.eq (local.get $byte) (i32.const 62))
+          (then
+            (local.set $replacement (i32.const 0x036a4010))
+            (local.set $replacementLength (i32.const 4))))
+        (if (local.get $attribute)
+          (then
+            (if (i32.eq (local.get $byte) (i32.const 34))
+              (then
+                (local.set $replacement (i32.const 0x036a4018))
+                (local.set $replacementLength (i32.const 6))))
+            (if (i32.eq (local.get $byte) (i32.const 9))
+              (then
+                (local.set $replacement (i32.const 0x036a4020))
+                (local.set $replacementLength (i32.const 4))))
+            (if (i32.eq (local.get $byte) (i32.const 10))
+              (then
+                (local.set $replacement (i32.const 0x036a4028))
+                (local.set $replacementLength (i32.const 5))))
+            (if (i32.eq (local.get $byte) (i32.const 13))
+              (then
+                (local.set $replacement (i32.const 0x036a4030))
+                (local.set $replacementLength (i32.const 5))))))
+        (if (local.get $replacement)
+          (then
+            (call $serializeEmit
+              (i32.add (local.get $pointer) (local.get $runStart))
+              (i32.sub (local.get $index) (local.get $runStart)))
+            (call $serializeEmit (local.get $replacement) (local.get $replacementLength))
+            (local.set $runStart (i32.add (local.get $index) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (call $serializeEmit
+      (i32.add (local.get $pointer) (local.get $runStart))
+      (i32.sub (local.get $length) (local.get $runStart))))
+
+  (func $xmlSerializeAttributes (param $node i32)
+    (local $attribute i32)
+    (local.set $attribute (i32.load offset=84 (local.get $node)))
+    (block $done
+      (loop $attributes
+        (br_if $done (i32.eqz (local.get $attribute)))
+        (call $serializeEmitByte (i32.const 32))
+        ;; Attribute names are stored qualified, in insertion order.
+        (call $serializeEmit
+          (i32.load offset=4 (local.get $attribute)) (i32.load offset=8 (local.get $attribute)))
+        (call $serializeEmitByte (i32.const 61))
+        (call $serializeEmitByte (i32.const 34))
+        (call $xmlSerializeEscaped
+          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (i32.const 1))
+        (call $serializeEmitByte (i32.const 34))
+        (local.set $attribute (i32.load (local.get $attribute)))
+        (br $attributes))))
+
+  ;; Emit a complete leaf, or the opening tag of a nonempty element.
+  (func $xmlSerializeNodeStart (param $node i32)
+    (local $type i32)
+    (local.set $type (i32.load (local.get $node)))
+    (if (i32.eq (local.get $type) (i32.const 1))
+      (then
+        (call $serializeEmitByte (i32.const 60))
+        ;; nodeName, not localName: XML records retain the qualified name.
+        (call $serializeEmit
+          (i32.load offset=44 (local.get $node)) (i32.load offset=48 (local.get $node)))
+        (call $xmlSerializeAttributes (local.get $node))
+        (if (i32.eqz (i32.load offset=20 (local.get $node)))
+          (then (call $serializeEmitByte (i32.const 47))))
+        (call $serializeEmitByte (i32.const 62))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then
+        (call $xmlSerializeEscaped
+          (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))
+          (i32.const 0))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 4))
+      (then
+        (call $serializeEmit (i32.const 0x036a4060) (i32.const 9))
+        (call $serializeEmit
+          (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)))
+        (call $serializeEmit (i32.const 0x036a4070) (i32.const 3))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 7))
+      (then
+        (call $serializeEmit (i32.const 0x036a4078) (i32.const 2))
+        (call $serializeEmit
+          (i32.load offset=44 (local.get $node)) (i32.load offset=48 (local.get $node)))
+        (if (i32.load offset=80 (local.get $node))
+          (then
+            (call $serializeEmitByte (i32.const 32))
+            (call $serializeEmit
+              (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)))))
+        (call $serializeEmit (i32.const 0x036a4080) (i32.const 2))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 8))
+      (then
+        (call $serializeEmit (i32.const 0x036a4048) (i32.const 4))
+        (call $serializeEmit
+          (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)))
+        (call $serializeEmit (i32.const 0x036a4050) (i32.const 3))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 10))
+      (then
+        (call $serializeEmit (i32.const 0x036a4090) (i32.const 10))
+        (call $serializeEmit
+          (i32.load offset=44 (local.get $node)) (i32.load offset=48 (local.get $node)))
+        (if (i32.load offset=104 (local.get $node))
+          (then
+            (call $serializeEmit (i32.const 0x036a40a0) (i32.const 9))
+            (call $serializeEmit
+              (i32.load offset=100 (local.get $node)) (i32.load offset=104 (local.get $node)))
+            (call $serializeEmitByte (i32.const 34))))
+        ;; Preserve the binding's existing system identifier syntax, even
+        ;; without a public identifier; do not introduce a SYSTEM keyword.
+        (if (i32.load offset=112 (local.get $node))
+          (then
+            (call $serializeEmitByte (i32.const 32))
+            (call $serializeEmitByte (i32.const 34))
+            (call $serializeEmit
+              (i32.load offset=108 (local.get $node)) (i32.load offset=112 (local.get $node)))
+            (call $serializeEmitByte (i32.const 34))))
+        (call $serializeEmitByte (i32.const 62))
+        (return)))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 9)) (i32.eq (local.get $type) (i32.const 11)))
+      (then (return)))
+    (call $xmlSerializeTypeError (local.get $type)))
+
+  ;; Parent/sibling links provide a stack-free depth-first traversal. The
+  ;; root boundary prevents an attached node's siblings from leaking into
+  ;; outer serialization, and excludes the root's tags for children output.
+  (func $xmlSerializeTree (param $root i32) (param $outer i32)
+    (local $node i32)
+    (local $index i32)
+    (local.set $node (local.get $root))
+    (if (i32.eqz (local.get $outer))
+      (then
+        (local.set $index (i32.load offset=20 (local.get $root)))
+        (if (i32.eqz (local.get $index)) (then (return)))
+        (local.set $node (i32.load (call $slotPointer (local.get $index))))))
+    (loop $enter
+      (call $xmlSerializeNodeStart (local.get $node))
+      (if (global.get $errorKind) (then (return)))
+      (local.set $index (i32.load offset=20 (local.get $node)))
+      (if (local.get $index)
+        (then
+          (local.set $node (i32.load (call $slotPointer (local.get $index))))
+          (br $enter)))
+      (loop $leave
+        (if (i32.eq (local.get $node) (local.get $root)) (then (return)))
+        (local.set $index (i32.load offset=32 (local.get $node)))
+        (if (local.get $index)
+          (then
+            (local.set $node (i32.load (call $slotPointer (local.get $index))))
+            (br $enter)))
+        (local.set $node (i32.load (call $slotPointer (i32.load offset=16 (local.get $node)))))
+        (if (i32.and (i32.eq (local.get $node) (local.get $root)) (i32.eqz (local.get $outer)))
+          (then (return)))
+        ;; We ascend only from a child, so this element is nonempty.
+        (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+          (then
+            (call $serializeEmit (i32.const 0x036a4040) (i32.const 2))
+            (call $serializeEmit
+              (i32.load offset=44 (local.get $node)) (i32.load offset=48 (local.get $node)))
+            (call $serializeEmitByte (i32.const 62))))
+        (br $leave))))
+
+  (func $xmlSerializeRun (param $node i32) (param $outer i32) (result i32)
+    (local $length i32)
+    (if (i32.eqz (call $xmlSerializeSupported (i32.load (local.get $node))))
+      (then
+        (call $xmlSerializeTypeError (i32.load (local.get $node)))
+        (return (i32.const 0))))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (call $xmlSerializeTree (local.get $node) (local.get $outer))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (local.set $length (global.get $serializeCursor))
+    (if (i32.eqz (local.get $length))
+      (then
+        (call $setStringOutput (i32.const 0) (i32.const 0))
+        (return (i32.const 1))))
+    (global.set $serializeBuffer (call $allocateTransient (local.get $length)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (call $xmlSerializeTree (local.get $node) (local.get $outer))
+    (call $setStringOutput (global.get $serializeBuffer) (local.get $length))
+    (i32.const 1))
+
+  (func $xmlSerializeNode (export "xml_serialize_node") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (call $xmlSerializeRun (local.get $node) (i32.const 1)))
+
+  (func $xmlSerializeChildren (export "xml_serialize_children") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (call $xmlSerializeRun (local.get $node) (i32.const 0)))
+
+  ;; XMLSerializer.serializeToString (DOM Parsing and Serialization, "XML
+  ;; serialization" with the require well-formed flag false). The
+  ;; specification is followed where Chrome differs from it: an element
+  ;; prefix "xmlns" is kept without a declaration; an attribute keeps its
+  ;; prefix when the local prefixes map of its element does not contain the
+  ;; prefix; a doctype identifier that contains a double quote is in single
+  ;; quotes. Two steps follow the resolutions proposed in open issues of the
+  ;; specification:
+  ;; - an element without a prefix in the namespace of its own default
+  ;;   namespace declaration gets no candidate prefix (w3c/DOM-Parsing#52);
+  ;; - "generate a prefix" skips each prefix that the map has for any
+  ;;   namespace (w3c/DOM-Parsing#44).
+  ;; The namespace prefix map is a stack of (namespace, prefix) entries of
+  ;; 16 bytes: namespace pointer and length, prefix pointer and length. A
+  ;; namespace or prefix of length 0 is null. The entries of an element
+  ;; stay until its end tag. The local prefixes map of the element whose
+  ;; start tag is written has entries of the same form.
+  (global $xsMap (mut i32) (i32.const 0))
+  (global $xsMapCount (mut i32) (i32.const 0))
+  (global $xsLocal (mut i32) (i32.const 0))
+  (global $xsLocalCount (mut i32) (i32.const 0))
+  (global $xsArena (mut i32) (i32.const 0))
+  (global $xsArenaCursor (mut i32) (i32.const 0))
+  (global $xsPrefixIndex (mut i32) (i32.const 0))
+  (global $xsFoundPointer (mut i32) (i32.const 0))
+  (global $xsFoundLength (mut i32) (i32.const 0))
+  (global $xsDefaultPointer (mut i32) (i32.const 0))
+  (global $xsDefaultLength (mut i32) (i32.const 0))
+
+  (func $xsMapAdd (param $prefix i32) (param $prefixLength i32) (param $namespace i32) (param $namespaceLength i32)
+    (local $entry i32)
+    (local.set $entry (i32.add (global.get $xsMap) (i32.shl (global.get $xsMapCount) (i32.const 4))))
+    (i32.store (local.get $entry) (local.get $namespace))
+    (i32.store offset=4 (local.get $entry) (local.get $namespaceLength))
+    (i32.store offset=8 (local.get $entry) (local.get $prefix))
+    (i32.store offset=12 (local.get $entry) (local.get $prefixLength))
+    (global.set $xsMapCount (i32.add (global.get $xsMapCount) (i32.const 1))))
+
+  (func $xsLocalAdd (param $prefix i32) (param $prefixLength i32) (param $namespace i32) (param $namespaceLength i32)
+    (local $entry i32)
+    (local.set $entry (i32.add (global.get $xsLocal) (i32.shl (global.get $xsLocalCount) (i32.const 4))))
+    (i32.store (local.get $entry) (local.get $namespace))
+    (i32.store offset=4 (local.get $entry) (local.get $namespaceLength))
+    (i32.store offset=8 (local.get $entry) (local.get $prefix))
+    (i32.store offset=12 (local.get $entry) (local.get $prefixLength))
+    (global.set $xsLocalCount (i32.add (global.get $xsLocalCount) (i32.const 1))))
+
+  ;; The entry of the local prefixes map for $prefix, or 0.
+  (func $xsLocalFind (param $prefix i32) (param $prefixLength i32) (result i32)
+    (local $entry i32) (local $end i32)
+    (local.set $entry (global.get $xsLocal))
+    (local.set $end (i32.add (local.get $entry) (i32.shl (global.get $xsLocalCount) (i32.const 4))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (local.get $end)))
+      (if (call $stringsEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry))
+            (local.get $prefix) (local.get $prefixLength))
+        (then (return (local.get $entry))))
+      (local.set $entry (i32.add (local.get $entry) (i32.const 16)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; "Retrieve a preferred prefix string": the prefix $preferred when the map
+  ;; has it for the namespace, else the last prefix of the namespace. 1 with
+  ;; the prefix in $xsFoundPointer and $xsFoundLength, 0 for none.
+  (func $xsRetrieve (param $preferred i32) (param $preferredLength i32)
+      (param $namespace i32) (param $namespaceLength i32) (result i32)
+    (local $entry i32) (local $end i32) (local $last i32)
+    (local.set $entry (global.get $xsMap))
+    (local.set $end (i32.add (local.get $entry) (i32.shl (global.get $xsMapCount) (i32.const 4))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (local.get $end)))
+      (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+            (local.get $namespace) (local.get $namespaceLength))
+        (then
+          (local.set $last (local.get $entry))
+          (if (i32.and (i32.ne (local.get $preferredLength) (i32.const 0))
+                (call $stringsEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry))
+                  (local.get $preferred) (local.get $preferredLength)))
+            (then (br $done)))))
+      (local.set $entry (i32.add (local.get $entry) (i32.const 16)))
+      (br $entries)))
+    (if (i32.eqz (local.get $last)) (then (return (i32.const 0))))
+    (global.set $xsFoundPointer (i32.load offset=8 (local.get $last)))
+    (global.set $xsFoundLength (i32.load offset=12 (local.get $last)))
+    (i32.const 1))
+
+  ;; Whether the map has the prefix for the namespace, or (namespace -1) for
+  ;; any namespace.
+  (func $xsMapFound (param $prefix i32) (param $prefixLength i32)
+      (param $namespace i32) (param $namespaceLength i32) (result i32)
+    (local $entry i32) (local $end i32)
+    (local.set $entry (global.get $xsMap))
+    (local.set $end (i32.add (local.get $entry) (i32.shl (global.get $xsMapCount) (i32.const 4))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (local.get $end)))
+      (if (i32.and
+            (call $stringsEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry))
+              (local.get $prefix) (local.get $prefixLength))
+            (i32.or (i32.eq (local.get $namespaceLength) (i32.const -1))
+              (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+                (local.get $namespace) (local.get $namespaceLength))))
+        (then (return (i32.const 1))))
+      (local.set $entry (i32.add (local.get $entry) (i32.const 16)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; "Generate a prefix": "ns" and the prefix index, past each prefix with a
+  ;; binding in the map, as w3c/DOM-Parsing#44 proposes. The prefix is in
+  ;; $xsFoundPointer and $xsFoundLength, and the map has it for the
+  ;; namespace.
+  (func $xsGenerate (param $namespace i32) (param $namespaceLength i32)
+    (local $pointer i32) (local $length i32) (local $number i32) (local $digits i32)
+    (local.set $pointer (global.get $xsArenaCursor))
+    (loop $candidates
+      (i32.store16 (local.get $pointer) (i32.const 0x736e))
+      (local.set $digits (i32.const 1))
+      (local.set $number (global.get $xsPrefixIndex))
+      (block $counted (loop $count
+        (br_if $counted (i32.lt_u (local.get $number) (i32.const 10)))
+        (local.set $number (i32.div_u (local.get $number) (i32.const 10)))
+        (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+        (br $count)))
+      (local.set $length (i32.add (local.get $digits) (i32.const 2)))
+      (local.set $number (global.get $xsPrefixIndex))
+      (loop $write
+        (local.set $digits (i32.sub (local.get $digits) (i32.const 1)))
+        (i32.store8 (i32.add (i32.add (local.get $pointer) (i32.const 2)) (local.get $digits))
+          (i32.add (i32.const 48) (i32.rem_u (local.get $number) (i32.const 10))))
+        (local.set $number (i32.div_u (local.get $number) (i32.const 10)))
+        (br_if $write (local.get $digits)))
+      (global.set $xsPrefixIndex (i32.add (global.get $xsPrefixIndex) (i32.const 1)))
+      (br_if $candidates (call $xsMapFound (local.get $pointer) (local.get $length) (i32.const 0) (i32.const -1))))
+    (global.set $xsArenaCursor (i32.add (local.get $pointer) (local.get $length)))
+    (call $xsMapAdd (local.get $pointer) (local.get $length) (local.get $namespace) (local.get $namespaceLength))
+    (global.set $xsFoundPointer (local.get $pointer))
+    (global.set $xsFoundLength (local.get $length)))
+
+  ;; "Recording the namespace information" of the attributes of $node: 1
+  ;; when a default namespace declaration exists, with its value in
+  ;; $xsDefaultPointer and $xsDefaultLength.
+  (func $xsRecord (param $node i32) (result i32)
+    (local $attribute i32) (local $present i32)
+    (local.set $attribute (i32.load offset=84 (local.get $node)))
+    (block $done (loop $attributes
+      (br_if $done (i32.eqz (local.get $attribute)))
+      (if (call $stringsEqual (i32.load offset=12 (local.get $attribute)) (i32.load offset=16 (local.get $attribute))
+            (i32.const 0x036a0180) (i32.const 29))
+        (then
+          (if (i32.eqz (i32.load offset=32 (local.get $attribute)))
+            (then
+              (local.set $present (i32.const 1))
+              (global.set $xsDefaultPointer (i32.load offset=36 (local.get $attribute)))
+              (global.set $xsDefaultLength (i32.load offset=40 (local.get $attribute))))
+            (else
+              (if (i32.eqz (i32.or
+                    (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+                      (i32.const 0x036a0140) (i32.const 36))
+                    (call $xsMapFound
+                      (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+                      (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))
+                (then
+                  (call $xsMapAdd
+                    (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+                    (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))
+                  (call $xsLocalAdd
+                    (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+                    (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))))))
+      (local.set $attribute (i32.load (local.get $attribute)))
+      (br $attributes)))
+    (local.get $present))
+
+  ;; ` xmlns:prefix="namespace"`, or ` xmlns="namespace"` for a null prefix.
+  (func $xsEmitDeclaration (param $prefix i32) (param $prefixLength i32)
+      (param $namespace i32) (param $namespaceLength i32)
+    (if (local.get $prefixLength)
+      (then
+        (call $serializeEmit (i32.const 0x036a4130) (i32.const 7))
+        (call $serializeEmit (local.get $prefix) (local.get $prefixLength))
+        (call $serializeEmit (i32.const 0x036a4126) (i32.const 2)))
+      (else (call $serializeEmit (i32.const 0x036a4120) (i32.const 8))))
+    (call $xmlSerializeEscaped (local.get $namespace) (local.get $namespaceLength) (i32.const 1))
+    (call $serializeEmitByte (i32.const 34)))
+
+  ;; "The XML serialization of the attributes" of $node.
+  (func $xsAttributes (param $node i32) (param $ignoreDefault i32)
+    (local $attribute i32) (local $namespace i32) (local $namespaceLength i32)
+    (local $prefix i32) (local $prefixLength i32) (local $candidate i32) (local $candidateLength i32)
+    (local $local i32)
+    (local.set $attribute (i32.load offset=84 (local.get $node)))
+    (block $done (loop $attributes
+      (br_if $done (i32.eqz (local.get $attribute)))
+      (block $next
+        (local.set $namespace (i32.load offset=12 (local.get $attribute)))
+        (local.set $namespaceLength (i32.load offset=16 (local.get $attribute)))
+        (local.set $prefix (i32.load offset=28 (local.get $attribute)))
+        (local.set $prefixLength (i32.load offset=32 (local.get $attribute)))
+        (local.set $candidateLength (i32.const 0))
+        (if (local.get $namespaceLength)
+          (then
+            (if (call $xsRetrieve (local.get $prefix) (local.get $prefixLength)
+                  (local.get $namespace) (local.get $namespaceLength))
+              (then
+                (local.set $candidate (global.get $xsFoundPointer))
+                (local.set $candidateLength (global.get $xsFoundLength))))
+            (if (call $stringsEqual (local.get $namespace) (local.get $namespaceLength) (i32.const 0x036a0180) (i32.const 29))
+              (then
+                (br_if $next (call $stringsEqual
+                  (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+                  (i32.const 0x036a0140) (i32.const 36)))
+                (br_if $next (i32.and (i32.eqz (local.get $prefixLength)) (local.get $ignoreDefault)))
+                (if (local.get $prefixLength)
+                  (then
+                    (local.set $local (call $xsLocalFind
+                      (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))))
+                    (br_if $next (i32.and
+                      (i32.or (i32.eqz (local.get $local))
+                        (i32.eqz (call $stringsEqual (i32.load (local.get $local)) (i32.load offset=4 (local.get $local))
+                          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))
+                      (call $xsMapFound
+                        (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute))
+                        (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)))))))
+                (if (call $stringsEqual (local.get $prefix) (local.get $prefixLength) (i32.const 0x036a0124) (i32.const 5))
+                  (then
+                    (local.set $candidate (i32.const 0x036a0124))
+                    (local.set $candidateLength (i32.const 5)))))
+              (else
+                (if (i32.eqz (local.get $candidateLength))
+                  (then
+                    (if (i32.and (i32.ne (local.get $prefixLength) (i32.const 0))
+                          (i32.eqz (call $xsLocalFind (local.get $prefix) (local.get $prefixLength))))
+                      (then
+                        (local.set $candidate (local.get $prefix))
+                        (local.set $candidateLength (local.get $prefixLength)))
+                      (else
+                        (call $xsGenerate (local.get $namespace) (local.get $namespaceLength))
+                        (local.set $candidate (global.get $xsFoundPointer))
+                        (local.set $candidateLength (global.get $xsFoundLength))))
+                    (call $xsMapAdd (local.get $candidate) (local.get $candidateLength)
+                      (local.get $namespace) (local.get $namespaceLength))
+                    (call $xsLocalAdd (local.get $candidate) (local.get $candidateLength)
+                      (local.get $namespace) (local.get $namespaceLength))
+                    (call $xsEmitDeclaration (local.get $candidate) (local.get $candidateLength)
+                      (local.get $namespace) (local.get $namespaceLength))))))))
+        (call $serializeEmitByte (i32.const 32))
+        (if (local.get $candidateLength)
+          (then
+            (call $serializeEmit (local.get $candidate) (local.get $candidateLength))
+            (call $serializeEmitByte (i32.const 58))))
+        (call $serializeEmit (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute)))
+        (call $serializeEmit (i32.const 0x036a4126) (i32.const 2))
+        (call $xmlSerializeEscaped
+          (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 1))
+        (call $serializeEmitByte (i32.const 34)))
+      (local.set $attribute (i32.load (local.get $attribute)))
+      (br $attributes))))
+
+  (func $xsChildren (param $index i32) (param $namespace i32) (param $namespaceLength i32)
+    (local $node i32)
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $node (i32.load (call $slotPointer (local.get $index))))
+      (call $xsNode (local.get $node) (local.get $namespace) (local.get $namespaceLength))
+      (local.set $index (i32.load offset=32 (local.get $node)))
+      (br $children))))
+
+  ;; "XML serializing an Element node" with the context namespace
+  ;; $inherited.
+  (func $xsElement (param $node i32) (param $inherited i32) (param $inheritedLength i32)
+    (local $mark i32) (local $present i32) (local $default i32) (local $defaultLength i32)
+    (local $namespace i32) (local $namespaceLength i32) (local $prefix i32) (local $prefixLength i32)
+    (local $qualified i32) (local $qualifiedLength i32) (local $ignoreDefault i32)
+    (local $declarePrefix i32) (local $declareDefault i32) (local $html i32) (local $content i32)
+    (local.set $mark (global.get $xsMapCount))
+    (global.set $xsLocalCount (i32.const 0))
+    (local.set $present (call $xsRecord (local.get $node)))
+    (local.set $default (global.get $xsDefaultPointer))
+    (local.set $defaultLength (global.get $xsDefaultLength))
+    (local.set $namespace (i32.load offset=60 (local.get $node)))
+    (local.set $namespaceLength (i32.load offset=64 (local.get $node)))
+    (if (call $stringsEqual (local.get $namespace) (local.get $namespaceLength)
+          (local.get $inherited) (local.get $inheritedLength))
+      (then
+        (local.set $ignoreDefault (local.get $present))
+        (if (call $stringsEqual (local.get $namespace) (local.get $namespaceLength) (i32.const 0x036a0140) (i32.const 36))
+          (then
+            (local.set $qualified (i32.const 0x036a0120))
+            (local.set $qualifiedLength (i32.const 3)))))
+      (else
+        (local.set $prefix (i32.load offset=68 (local.get $node)))
+        (local.set $prefixLength (i32.load offset=72 (local.get $node)))
+        ;; No candidate prefix for an element without a prefix in the
+        ;; namespace of its own default namespace declaration
+        ;; (w3c/DOM-Parsing#52).
+        (if (if (result i32) (i32.and (i32.eqz (local.get $prefixLength)) (local.get $present))
+              (then (i32.eqz (call $stringsEqual (local.get $namespace) (local.get $namespaceLength)
+                (local.get $default) (local.get $defaultLength))))
+              (else (i32.const 1)))
+          (then
+            (if (call $xsRetrieve (local.get $prefix) (local.get $prefixLength)
+                  (local.get $namespace) (local.get $namespaceLength))
+              (then
+                (local.set $qualified (global.get $xsFoundPointer))
+                (local.set $qualifiedLength (global.get $xsFoundLength))))))
+        (if (call $stringsEqual (local.get $prefix) (local.get $prefixLength) (i32.const 0x036a0124) (i32.const 5))
+          (then
+            (local.set $qualified (local.get $prefix))
+            (local.set $qualifiedLength (local.get $prefixLength))))
+        (if (local.get $qualifiedLength)
+          (then
+            (if (i32.and (local.get $present)
+                  (i32.eqz (call $stringsEqual (local.get $default) (local.get $defaultLength)
+                    (i32.const 0x036a0140) (i32.const 36))))
+              (then
+                (local.set $inherited (local.get $default))
+                (local.set $inheritedLength (local.get $defaultLength)))))
+          (else
+            (if (local.get $prefixLength)
+              (then
+                (if (call $xsLocalFind (local.get $prefix) (local.get $prefixLength))
+                  (then
+                    (call $xsGenerate (local.get $namespace) (local.get $namespaceLength))
+                    (local.set $prefix (global.get $xsFoundPointer))
+                    (local.set $prefixLength (global.get $xsFoundLength))))
+                (call $xsMapAdd (local.get $prefix) (local.get $prefixLength)
+                  (local.get $namespace) (local.get $namespaceLength))
+                (local.set $qualified (local.get $prefix))
+                (local.set $qualifiedLength (local.get $prefixLength))
+                (local.set $declarePrefix (i32.const 1))
+                (if (local.get $present)
+                  (then
+                    (local.set $inherited (local.get $default))
+                    (local.set $inheritedLength (local.get $defaultLength)))))
+              (else
+                (if (i32.or (i32.eqz (local.get $present))
+                      (i32.eqz (call $stringsEqual (local.get $default) (local.get $defaultLength)
+                        (local.get $namespace) (local.get $namespaceLength))))
+                  (then
+                    (local.set $ignoreDefault (i32.const 1))
+                    (local.set $declareDefault (i32.const 1))))
+                (local.set $inherited (local.get $namespace))
+                (local.set $inheritedLength (local.get $namespaceLength))))))))
+    (call $serializeEmitByte (i32.const 60))
+    (if (local.get $qualifiedLength)
+      (then
+        (call $serializeEmit (local.get $qualified) (local.get $qualifiedLength))
+        (call $serializeEmitByte (i32.const 58))))
+    (call $serializeEmit (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)))
+    (if (local.get $declarePrefix)
+      (then (call $xsEmitDeclaration (local.get $prefix) (local.get $prefixLength)
+        (local.get $namespace) (local.get $namespaceLength))))
+    (if (local.get $declareDefault)
+      (then (call $xsEmitDeclaration (i32.const 0) (i32.const 0)
+        (local.get $namespace) (local.get $namespaceLength))))
+    (call $xsAttributes (local.get $node) (local.get $ignoreDefault))
+    (local.set $html (call $serializeIsHtmlElement (local.get $node)))
+    (if (i32.eqz (i32.load offset=20 (local.get $node)))
+      (then
+        (if (call $serializeIsVoid (local.get $node))
+          (then
+            (call $serializeEmit (i32.const 0x036a4138) (i32.const 3))
+            (global.set $xsMapCount (local.get $mark))
+            (return)))
+        (if (i32.eqz (local.get $html))
+          (then
+            (call $serializeEmit (i32.const 0x036a4139) (i32.const 2))
+            (global.set $xsMapCount (local.get $mark))
+            (return)))))
+    (call $serializeEmitByte (i32.const 62))
+    (local.set $content (i32.const 0))
+    (if (i32.and (local.get $html)
+          (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+            (i32.const 0x03600620) (i32.const 8)))
+      (then (local.set $content (i32.load offset=132 (local.get $node)))))
+    (if (local.get $content)
+      (then
+        (call $xsChildren (i32.load offset=20 (i32.load (call $slotPointer (local.get $content))))
+          (local.get $inherited) (local.get $inheritedLength)))
+      (else
+        (call $xsChildren (i32.load offset=20 (local.get $node)) (local.get $inherited) (local.get $inheritedLength))))
+    (call $serializeEmit (i32.const 0x036a4040) (i32.const 2))
+    (if (local.get $qualifiedLength)
+      (then
+        (call $serializeEmit (local.get $qualified) (local.get $qualifiedLength))
+        (call $serializeEmitByte (i32.const 58))))
+    (call $serializeEmit (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)))
+    (call $serializeEmitByte (i32.const 62))
+    (global.set $xsMapCount (local.get $mark)))
+
+  (func $xsNode (param $node i32) (param $namespace i32) (param $namespaceLength i32)
+    (local $type i32) (local $attribute i32)
+    (local.set $type (i32.load (local.get $node)))
+    (if (i32.eq (local.get $type) (i32.const 1))
+      (then (call $xsElement (local.get $node) (local.get $namespace) (local.get $namespaceLength)) (return)))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 9)) (i32.eq (local.get $type) (i32.const 11)))
+      (then (call $xsChildren (i32.load offset=20 (local.get $node)) (local.get $namespace) (local.get $namespaceLength)) (return)))
+    (if (i32.eq (local.get $type) (i32.const 2))
+      (then
+        (local.set $attribute (i32.load offset=232 (local.get $node)))
+        (if (local.get $attribute)
+          (then (call $xmlSerializeEscaped
+            (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 1)))
+          (else (call $xmlSerializeEscaped
+            (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)) (i32.const 1))))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 7))
+      (then
+        (call $serializeEmit (i32.const 0x036a4078) (i32.const 2))
+        (call $serializeEmit (i32.load offset=44 (local.get $node)) (i32.load offset=48 (local.get $node)))
+        (call $serializeEmitByte (i32.const 32))
+        (call $serializeEmit (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)))
+        (call $serializeEmit (i32.const 0x036a4080) (i32.const 2))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 10))
+      (then
+        (call $serializeEmit (i32.const 0x036a4090) (i32.const 10))
+        (call $serializeEmit (i32.load offset=44 (local.get $node)) (i32.load offset=48 (local.get $node)))
+        (if (i32.load offset=104 (local.get $node))
+          (then
+            (call $serializeEmit (i32.const 0x036a40a0) (i32.const 8))
+            (call $xsEmitId (i32.load offset=100 (local.get $node)) (i32.load offset=104 (local.get $node))))
+          (else
+            (if (i32.load offset=112 (local.get $node))
+              (then (call $serializeEmit (i32.const 0x036a4140) (i32.const 7))))))
+        (if (i32.load offset=112 (local.get $node))
+          (then
+            (call $serializeEmitByte (i32.const 32))
+            (call $xsEmitId (i32.load offset=108 (local.get $node)) (i32.load offset=112 (local.get $node)))))
+        (call $serializeEmitByte (i32.const 62))
+        (return)))
+    ;; Text, CDATA sections and comments.
+    (call $xmlSerializeNodeStart (local.get $node)))
+
+  ;; "The serialization of the ID": in single quotes when the identifier
+  ;; contains a double quote, else in double quotes.
+  (func $xsEmitId (param $pointer i32) (param $length i32)
+    (local $index i32) (local $quote i32)
+    (local.set $quote (i32.const 34))
+    (block $done (loop $characters
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 34))
+        (then (local.set $quote (i32.const 39)) (br $done)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $characters)))
+    (call $serializeEmitByte (local.get $quote))
+    (call $serializeEmit (local.get $pointer) (local.get $length))
+    (call $serializeEmitByte (local.get $quote)))
+
+  ;; Two for each element and attribute in the tree of $node, template
+  ;; contents included: the bound of the map entries and generated prefixes.
+  (func $xsCount (param $node i32) (result i32)
+    (local $count i32) (local $attribute i32) (local $index i32) (local $content i32)
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1))
+      (then (local.set $count (i32.const 0)))
+      (else
+        (local.set $count (i32.const 2))
+        (local.set $attribute (i32.load offset=84 (local.get $node)))
+        (block $done (loop $attributes
+          (br_if $done (i32.eqz (local.get $attribute)))
+          (local.set $count (i32.add (local.get $count) (i32.const 2)))
+          (local.set $attribute (i32.load (local.get $attribute)))
+          (br $attributes)))
+        (local.set $content (i32.load offset=132 (local.get $node)))
+        (if (local.get $content)
+          (then (local.set $count (i32.add (local.get $count)
+            (call $xsCount (i32.load (call $slotPointer (local.get $content))))))))))
+    (local.set $index (i32.load offset=20 (local.get $node)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $count (i32.add (local.get $count) (call $xsCount (i32.load (call $slotPointer (local.get $index))))))
+      (local.set $index (i32.load offset=32 (i32.load (call $slotPointer (local.get $index)))))
+      (br $children)))
+    (local.get $count))
+
+  (func $xsPass (param $node i32)
+    (global.set $serializeCursor (i32.const 0))
+    (global.set $xsArenaCursor (global.get $xsArena))
+    (global.set $xsPrefixIndex (i32.const 1))
+    ;; The map starts with the XML namespace and the prefix "xml".
+    (global.set $xsMapCount (i32.const 0))
+    (call $xsMapAdd (i32.const 0x036a0120) (i32.const 3) (i32.const 0x036a0140) (i32.const 36))
+    (call $xsNode (local.get $node) (i32.const 0) (i32.const 0)))
+
+  (func (export "xml_serialize_to_string") (param $handle i64) (result i32)
+    (local $node i32) (local $count i32) (local $length i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $count (i32.add (call $xsCount (local.get $node)) (i32.const 1)))
+    (global.set $xsMap (call $allocateTransient (i32.shl (local.get $count) (i32.const 4))))
+    (global.set $xsLocal (call $allocateTransient (i32.shl (local.get $count) (i32.const 4))))
+    (global.set $xsArena (call $allocateTransient (i32.mul (local.get $count) (i32.const 12))))
+    (global.set $serializeWriting (i32.const 0))
+    (call $xsPass (local.get $node))
+    (local.set $length (global.get $serializeCursor))
+    (if (i32.eqz (local.get $length))
+      (then
+        (call $setStringOutput (i32.const 0) (i32.const 0))
+        (return (i32.const 1))))
+    (global.set $serializeBuffer (call $allocateTransient (local.get $length)))
+    (global.set $serializeWriting (i32.const 1))
+    (call $xsPass (local.get $node))
+    (call $setStringOutput (global.get $serializeBuffer) (local.get $length))
+    (i32.const 1))
+
+  (data (i32.const 0x036a4000) "&amp;")
+  (data (i32.const 0x036a4008) "&lt;")
+  (data (i32.const 0x036a4010) "&gt;")
+  (data (i32.const 0x036a4018) "&quot;")
+  (data (i32.const 0x036a4020) "&#9;")
+  (data (i32.const 0x036a4028) "&#10;")
+  (data (i32.const 0x036a4030) "&#13;")
+  (data (i32.const 0x036a4040) "</")
+  (data (i32.const 0x036a4048) "<!--")
+  (data (i32.const 0x036a4050) "-->")
+  (data (i32.const 0x036a4060) "<![CDATA[")
+  (data (i32.const 0x036a4070) "]]>")
+  (data (i32.const 0x036a4078) "<?")
+  (data (i32.const 0x036a4080) "?>")
+  (data (i32.const 0x036a4090) "<!DOCTYPE ")
+  (data (i32.const 0x036a40a0) " PUBLIC ")
+  (data (i32.const 0x036a4100) "unsupported XML node type")
+  (data (i32.const 0x036a4120) " xmlns=\"")
+  (data (i32.const 0x036a4130) " xmlns:")
+  (data (i32.const 0x036a4138) " />")
+  (data (i32.const 0x036a4140) " SYSTEM")

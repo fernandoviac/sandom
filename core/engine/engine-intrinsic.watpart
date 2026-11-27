@@ -1,0 +1,2566 @@
+  ;; ==========================================================================
+  ;; Intrinsic-size pass (Slice 4)
+  ;;
+  ;; Computes each node's min-content and max-content BORDER-BOX inline (width)
+  ;; size, bottom-up, with NO available space — the LayoutNG measure pass. The
+  ;; layout pass and flex read these (width:min-content / max-content, and later
+  ;; flex-basis:auto). Box-structure only for now: text contributes nothing yet
+  ;; (Slice 6 fills that in — a text run's min-content is its widest unbreakable
+  ;; word, max-content the whole run). So pre-text, min == max for fixed boxes,
+  ;; and an auto box's intrinsic content width = the widest in-flow child's
+  ;; intrinsic margin-box width.
+  ;;
+  ;; Rules (matching Chrome, verified by the oracle):
+  ;;   width:<length>   → content min = max = the length (honoring box-sizing).
+  ;;   width:<percent>  → contributes 0 content intrinsic (percentages resolve
+  ;;                      against a basis the intrinsic pass doesn't have).
+  ;;   width:auto       → content min/max = max over in-flow children of
+  ;;                      (child intrinsic border-box width + child h-margins).
+  ;;   then add own padding+border for the border-box, and clamp to min/max-width.
+  ;;
+  ;; Absolute/relative out-of-flow children do not contribute to the parent's
+  ;; intrinsic size (abs is out of flow; relative keeps its in-flow contribution
+  ;; — handled by including relative, excluding absolute).
+  ;; ==========================================================================
+  ;; Returns the subtree's MAX changedGen (this node's own + all descendants'),
+  ;; so the parent can fold it into its own subtree-max for its cache check.
+  ;; I5: IFC roots do not generically recurse into inline descendants because
+  ;; text min/max is one stream scan. Atomic descendants are the exception:
+  ;; their ordinary block/replaced intrinsic size must exist before that scan.
+  ;; Max NODE_CHANGED_GEN across a node's whole subtree (own gen included).
+  ;; IFC-root intrinsic caching needs the full inline subtree's max because
+  ;; $computeIntrinsic never recurses into inline descendants (their min/max
+  ;; is a segment scan across the item stream, not per-child caching) — so
+  ;; without this fold a text or atomic descendant's change is invisible to
+  ;; the root's INTRINSIC_VALID_GEN cache check and the stale min/max stand
+  ;; forever (found via an inline-block date segment that kept its old
+  ;; shrink-to-fit width after its text child changed).
+  (func $subtreeMaxChangedGenOf (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $gen i32) (local $childCount i32)
+    (local $firstChild i32) (local $ci i32) (local $childGen i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $gen (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_CHANGED_GEN))))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (local.get $childCount)
+      (then
+        (local.set $firstChild (call $nodeFirstChildIdx (local.get $nodePtr)))
+        (local.set $ci (i32.const 0))
+        (block $done (loop $loop
+          (br_if $done (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (local.set $childGen (call $subtreeMaxChangedGenOf
+            (i32.add (local.get $firstChild) (local.get $ci))))
+          (if (i32.gt_u (local.get $childGen) (local.get $gen))
+            (then (local.set $gen (local.get $childGen))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $loop)))))
+    (local.get $gen))
+
+  (func $computeInlineAtomicIntrinsicSubtree (param $nodeIndex i32)
+    (local $nodePtr i32) (local $display i32) (local $childCount i32)
+    (local $firstChild i32) (local $childIndex i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $display (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    ;; An out-of-flow box contributes nothing to the line, but the root's
+    ;; pass 2 sizes it from its own intrinsic sizes; a float contributes
+    ;; its own beside the lines.
+    (if (i32.or
+          (i32.or
+            (call $inlineOutOfLineNode (local.get $nodePtr))
+            (call $inlineBlockLevelNode (local.get $nodePtr)))
+          (i32.or
+            (call $isAtomicInlineContainerDisplay (local.get $display))
+            (i32.or
+              (i32.eq (local.get $display) (global.get $DISPLAY_IMAGE))
+              (i32.eq (local.get $display) (global.get $DISPLAY_SVG_ROOT)))))
+      (then
+        (drop (call $computeIntrinsic (local.get $nodeIndex))))
+      (else
+        (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+        (if (local.get $childCount)
+          (then
+            (local.set $firstChild (call $nodeFirstChildIdx (local.get $nodePtr)))
+            (local.set $childIndex (i32.const 0))
+            (block $done (loop $loop
+              (br_if $done (i32.ge_u (local.get $childIndex) (local.get $childCount)))
+              (call $computeInlineAtomicIntrinsicSubtree
+                (i32.add (local.get $firstChild) (local.get $childIndex)))
+              (local.set $childIndex (i32.add (local.get $childIndex) (i32.const 1)))
+              (br $loop))))))))
+
+  (func $computeIntrinsic (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $intrPtr i32)
+    (local $imageEntry i32)
+    (local $widthTag i32) (local $boxSizing i32)
+    (local $pl f32) (local $pr f32) (local $bl f32) (local $br f32) (local $edgesX f32)
+    (local $childCount i32) (local $firstChild i32) (local $ci i32) (local $childPtr i32) (local $childIdx i32)
+    (local $childMin f32) (local $childMax f32) (local $childMargins f32)
+    (local $contentMin f32) (local $contentMax f32)
+    (local $w f32)
+    (local $subtreeMaxGen i32) (local $childGen i32)
+    ;; Flex-row intrinsic sizing (nested flex container as an item).
+    (local $isFlexRow i32) (local $isWrap i32) (local $colGap f32) (local $inFlowCount i32)
+    (local $cEdgesMain f32) (local $cBasisTag i32) (local $cGrow f32) (local $cShrink f32)
+    (local $cBase f32) (local $cHyp f32) (local $cIndefinite i32)
+    (local $itemMinC f32) (local $itemMaxC f32) (local $largestOuterMin f32)
+    ;; Flex-COLUMN-WRAP intrinsic sizing (multiline column container). The
+    ;; actual line-breaking lives in $columnWrapMaxContent (shared with
+    ;; $layoutFlex's layout-time re-measurement) — this function only needs
+    ;; to compute the BUDGET (this node's own resolved height) and call it.
+    (local $isFlexColumn i32) (local $colWrapBudget f32) (local $heightTagI i32)
+    (local $pt f32) (local $pb f32) (local $bt f32) (local $bb f32) (local $edgesY f32)
+    ;; design/inline-layout.md: IFC-root segment scan (see its own branch).
+    (local $iMapBase i32) (local $iGlyphCount i32) (local $ii i32)
+    (local $savedInlineEdgeBasis f32)
+    (local $iWordAdvance f32) (local $iRunAdvance f32) (local $iMinContent f32)
+    (local $iMaxLine f32) (local $iTrailing f32) (local $iShapePrefix f32) (local $iText f32)
+    (local $iItemPtr i32) (local $iItemNodePtr i32) (local $iScale f32) (local $iAdv f32)
+    (local $iIndent f32)
+    ;; ::first-line: the root's box, the variant stream's items and glyphs,
+    ;; the pass (0 min-content, 1 max-content), and the glyph that leaves
+    ;; the variant stream and the one it continues at.
+    (local $iFirstLine i32) (local $iVariantItems i32) (local $iVariantGlyphs i32) (local $iPass i32)
+    (local $iSkipFrom i32) (local $iSkipTo i32)
+    ;; Floats of an IFC (Blink's FloatsMaxSize): the next FLOAT item, the
+    ;; IFC's item span and glyph-map index base, the float sizes of the
+    ;; current group and the largest finished group of the line, the type
+    ;; of the line's last float, and one float's node and contributions.
+    (local $iFloatCursor i32) (local $iItemOffset i32) (local $iItemCount i32) (local $iMapIndexBase i32)
+    (local $iFloatSum f32) (local $iFloatGroup f32) (local $iFloatType i32)
+    (local $iFloatNode i32) (local $iFloatClear i32) (local $iFloatMin f32) (local $iFloatMax f32)
+    ;; The pool cursors and the IFC root's item-stream fields before the
+    ;; scan's own item stream, restored after the scan.
+    (local $savedItemCursor i32) (local $savedGlyphMapCursor i32)
+    (local $savedItemOffset i32) (local $savedItemCount i32) (local $savedItemGlyphMapBase i32)
+    (local $savedItemGlyphMapCount i32) (local $savedItemStreamPass i32) (local $itemRunPtr i32)
+    ;; F1 float-line trackers (Blink ComputeMinMaxSizes float handling).
+    (local $fltL f32) (local $fltR f32) (local $fltSz f32)
+    (local $chFloat i32) (local $chNewFC i32) (local $chClear i32)
+    (local $maxContrib f32) (local $insL f32) (local $insR f32)
+    (local $cmLf f32) (local $cmRf f32)
+    ;; Grid container intrinsic sizing: whether this node is one, and the
+    ;; max-height tag of its content height.
+    (local $isGrid i32) (local $gridMaximumHeightTag i32) (local $gridRowSpace f32) (local $gridRowFills i32)
+    ;; Size containment on the inline axis (contain: size, inline-size,
+    ;; strict, content-visibility: hidden; CSS Containment 2 §3.2, 3 §2):
+    ;; the box's intrinsic inline sizes are those of the box without
+    ;; contents. A grid keeps its explicit tracks and gaps, a multi-column
+    ;; container its columns; a replaced element has no natural size.
+    (local $sizeContainedInline i32)
+    ;; Table intrinsic column constraint collection.
+    (local $tableDisplay i32) (local $tableScratch i32)
+    (local $tableOccupancy i32) (local $tableAssignments i32)
+    (local $tableColumnMinimums i32) (local $tableColumnMaximums i32)
+    (local $tableColumnFlags i32) (local $tableColumnPercentages i32)
+    (local $tableRowStarts i32) (local $tableRowNodes i32)
+    (local $tableSectionIndex i32) (local $tableSectionPtr i32)
+    (local $tableSectionFirst i32) (local $tableSectionCount i32)
+    (local $tableSectionDisplay i32) (local $tableRowIndex i32)
+    (local $tableColumns i32) (local $tableCandidateColumns i32)
+    (local $tableRowOrdinal i32) (local $tableSpacing f32)
+    (local $tablePercentageTotal f32) (local $tableNonPercentageMaximum f32)
+    (local $tablePercentageRequired f32) (local $tableColumnMaximum f32)
+    (local $tableColumnPercentage f32) (local $tableFixedConstrained i32)
+    (local $tableCaptionIntrinsicPtr i32)
+    (local $suppressTablePercentagesForChildren i32)
+    (local $tableCellExtent i32)
+    (local $tableSectionPhase i32) (local $tableVisualSectionDisplay i32)
+    (local $contentMaxLayout f32)
+    ;; Multi-column flow: its spanners' largest sizes, the column count and
+    ;; gap of a container's column arithmetic, and whether this node and
+    ;; its children are in a container's flow.
+    (local $isMulticolumn i32) (local $spannerMin f32) (local $spannerMax f32)
+    (local $multicolumnCount f32) (local $multicolumnGapExtra f32)
+    (local $inColumnFlow i32) (local $skipsSpanners i32) (local $columnFlow i32) (local $stamp i32)
+
+    (local.set $nodePtr (i32.add (global.get $LAYOUT_BUFFER_BASE)
+      (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE))))
+    (local.set $intrPtr (call $intrinsicPtrOf (local.get $nodeIndex)))
+    (local.set $sizeContainedInline (i32.ne (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SIZE_CONTAINMENT)))
+      (global.get $SIZE_CONTAINMENT_INLINE)) (i32.const 0)))
+    (local.set $widthTag  (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG))))
+    (local.set $boxSizing (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BOX_SIZING))))
+    (local.set $pl (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_LEFT)))
+    (local.set $pr (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_RIGHT)))
+    (local.set $bl (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT))))
+    (local.set $br (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT))))
+    (local.set $edgesX (f32.add (f32.add (local.get $pl) (local.get $pr)) (f32.add (local.get $bl) (local.get $br))))
+    (local.set $pt (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_TOP)))
+    (local.set $pb (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_BOTTOM)))
+    (local.set $bt (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_TOP))))
+    (local.set $bb (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_BOTTOM))))
+    (local.set $edgesY (f32.add (f32.add (local.get $pt) (local.get $pb)) (f32.add (local.get $bt) (local.get $bb))))
+    (local.set $contentMaxLayout (f32.const -1))
+    (local.set $isMulticolumn (call $isMulticolumnContainer (local.get $nodePtr)
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))))
+    ;; A child of a multi-column container, or of a spanning ancestor in
+    ;; its flow, may be a spanner. As in Blink's
+    ;; BlockLayoutAlgorithm::ComputeMinMaxSizes, a spanning ancestor in the
+    ;; flow leaves its spanner children out, and the container adds the
+    ;; spanners of its whole flow ($intrinsicSpannerSizes). The caller's
+    ;; $intrinsicColumnFlow tells whether this node is in a flow; until
+    ;; this function returns it tells whether this node's children are.
+    (local.set $inColumnFlow (global.get $intrinsicColumnFlow))
+    (local.set $skipsSpanners (i32.and (local.get $inColumnFlow)
+      (call $multicolumnSpannerAncestor (local.get $nodeIndex))))
+    (local.set $columnFlow (i32.or (local.get $isMulticolumn) (local.get $skipsSpanners)))
+    (global.set $intrinsicColumnFlow (local.get $columnFlow))
+
+    ;; Subtree max changedGen starts with this node's own.
+    (local.set $subtreeMaxGen (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_CHANGED_GEN))))
+
+    ;; Recurse children first (bottom-up), folding each child's subtree-max gen.
+    (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (local.set $contentMin (f32.const 0))
+    (local.set $contentMax (f32.const 0))
+    ;; Is this a flex ROW container? Its children lay out side-by-side, so the
+    ;; intrinsic inline size SUMS item contributions (block flow takes the max).
+    ;; Column flex uses the block max rule (items stack in the inline axis) —
+    ;; UNLESS it also wraps with a DEFINITE main-axis (height) budget, in which
+    ;; case items break into multiple lines/columns and the intrinsic width is
+    ;; the SUM of each line's own width, not one global max. Port of Blink
+    ;; FlexLayoutAlgorithm::ComputeMinMaxSizeOfRowContainer (row) and
+    ;; ComputeMinMaxSizeOfMultilineColumnContainer (column+wrap+definite budget).
+    (local.set $isFlexRow (i32.and
+      (call $isFlexContainerDisplay
+        (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+      (i32.le_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FLEX_DIRECTION))) (global.get $FLEX_ROW_REVERSE))))
+    (local.set $isWrap (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FLEX_WRAP))) (i32.const 1)))
+    (local.set $colGap (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_COLUMN_GAP)))
+    (local.set $inFlowCount (i32.const 0))
+    (local.set $largestOuterMin (f32.const 0))
+    ;; Column-wrap budget: the container's own DEFINITE main-axis (height)
+    ;; extent that items wrap against — an explicit height, else an explicit
+    ;; max-height, else indefinite (-1: no wrap benefit, every item fits on
+    ;; one line, degenerates to the ordinary block-max rule below). Mirrors
+    ;; Blink's MainAxisContentExtent: an indefinite column falls back to
+    ;; max-height, and if THAT'S also indefinite the budget is unbounded
+    ;; (LayoutUnit::Max() — i.e. no real wrapping occurs).
+    (local.set $isFlexColumn (i32.and
+      (call $isFlexContainerDisplay
+        (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+      (i32.eqz (local.get $isFlexRow))))
+    (local.set $colWrapBudget (f32.const -1))
+    (if (i32.and (local.get $isFlexColumn) (local.get $isWrap))
+      (then
+        (local.set $heightTagI (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))))
+        (if (call $lengthPairIsDefinite (local.get $heightTagI)
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (i32.const 0))
+          (then
+            (local.set $colWrapBudget (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))))
+            (if (i32.eq (local.get $boxSizing) (i32.const 1))
+              (then (local.set $colWrapBudget (f32.sub (local.get $colWrapBudget) (local.get $edgesY)))))
+            (if (f32.lt (local.get $colWrapBudget) (f32.const 0)) (then (local.set $colWrapBudget (f32.const 0)))))
+          (else
+            (local.set $heightTagI (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))))
+            (if (call $lengthPairIsDefinite (local.get $heightTagI)
+                  (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT))) (i32.const 0))
+              (then
+                (local.set $colWrapBudget (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT))))
+                (if (i32.eq (local.get $boxSizing) (i32.const 1))
+                  (then (local.set $colWrapBudget (f32.sub (local.get $colWrapBudget) (local.get $edgesY)))))
+                (if (f32.lt (local.get $colWrapBudget) (f32.const 0)) (then (local.set $colWrapBudget (f32.const 0))))))))
+        ;; The wrap budget is the EFFECTIVE resolved height, not the raw
+        ;; specified one — Blink's MainAxisContentExtent calls
+        ;; ComputeBlockSizeForFragment (a full resolve including min/max-height
+        ;; clamps), not just the style value. A min-height ABOVE the specified
+        ;; height (or the max-height fallback) still clamps the wrap budget
+        ;; up: an item with height:88 but minHeight:108 wraps against 108, not
+        ;; 88 (this container's own min/max, not the item's — same axis, this
+        ;; node's height being resolved for ITS OWN wrap-line budget).
+        (if (f32.ge (local.get $colWrapBudget) (f32.const 0))
+          (then (local.set $colWrapBudget (call $clampSize (local.get $colWrapBudget)
+            (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG)))
+            (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT)))
+            (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT)))
+            (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG)))
+            (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT)))
+            (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
+            (f32.const 0) (local.get $boxSizing) (local.get $edgesY) (local.get $colWrapBudget)))))))
+    ;; IFC root: the generic per-child recursion below is skipped, so the
+    ;; descendant gens never reach $subtreeMaxGen through it. Fold the
+    ;; whole inline subtree's max changedGen here instead so the cache
+    ;; check sees a changed text/inline/atomic descendant — see
+    ;; $subtreeMaxChangedGenOf's own comment.
+    (if (i32.and
+          (i32.gt_u (local.get $childCount) (i32.const 0))
+          (i32.ne (i32.and
+            (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS)))
+            (global.get $FLAG_IS_INLINE_CTX)) (i32.const 0)))
+      (then
+        (local.set $childGen (call $subtreeMaxChangedGenOf (local.get $nodeIndex)))
+        (if (i32.gt_u (local.get $childGen) (local.get $subtreeMaxGen))
+          (then (local.set $subtreeMaxGen (local.get $childGen))))))
+
+    ;; design/inline-layout.md: an IFC root's children (DISPLAY_TEXT/
+    ;; DISPLAY_INLINE items) are NEVER individually recursed into here —
+    ;; each would get a standalone min/max cached via $computeIntrinsic
+    ;; (wrong: inline content's min/max is a SEGMENT scan across the
+    ;; whole item stream, not per-child) and folded via the unrelated
+    ;; "block flow: max of children" rule below. This early-exit must
+    ;; come BEFORE the generic loop even STARTS (unlike $layoutBlock's
+    ;; own dispatch, which can check-then-skip a whole sibling branch —
+    ;; this function has no such branch shape; see "Corrected control-
+    ;; flow picture" in the plan for why).
+    (if (i32.and
+          (i32.gt_u (local.get $childCount) (i32.const 0))
+          (i32.eqz (i32.and
+            (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS)))
+            (global.get $FLAG_IS_INLINE_CTX))))
+      (then
+        (local.set $suppressTablePercentagesForChildren
+          (i32.or
+            (call $isFlexContainerDisplay
+              (i32.load8_u
+                (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+            (i32.eq
+              (i32.load8_u
+                (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))
+              (global.get $DISPLAY_TABLE_CELL))))
+        (if (local.get $suppressTablePercentagesForChildren)
+          (then
+            (global.set $intrinsicTablePercentageSuppressionDepth
+              (i32.add
+                (global.get $intrinsicTablePercentageSuppressionDepth)
+                (i32.const 1)))))
+        (local.set $firstChild (i32.div_u
+          (i32.sub (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_OFFSET)))
+                   (global.get $LAYOUT_BUFFER_BASE))
+          (global.get $NODE_SIZE)))
+        (local.set $ci (i32.const 0))
+        (block $cdone (loop $cloop
+          (br_if $cdone (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (local.set $childIdx (i32.add (local.get $firstChild) (local.get $ci)))
+          (local.set $childGen (call $computeIntrinsic (local.get $childIdx)))
+          (if (i32.gt_u (local.get $childGen) (local.get $subtreeMaxGen))
+            (then (local.set $subtreeMaxGen (local.get $childGen))))
+          (local.set $childPtr (i32.add (global.get $LAYOUT_BUFFER_BASE)
+            (i32.mul (local.get $childIdx) (global.get $NODE_SIZE))))
+          ;; A spanner sits outside the columns: the container adds its
+          ;; size after the column arithmetic below.
+          (if (i32.and (local.get $columnFlow) (call $multicolumnIsSpanner (local.get $childPtr)))
+            (then
+              (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+              (br $cloop)))
+          ;; In-flow children only (exclude absolute/fixed, outside list
+          ;; markers and display: none, which generates no box and so no
+          ;; flex item and no gap).
+          (if (i32.and (i32.lt_u (call $flowPosition (local.get $childPtr)) (global.get $POS_ABSOLUTE))
+                (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_NONE)))
+            (then
+              (local.set $childMin (call $luToPx (i32.load (i32.add
+                (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MIN)))))
+              (local.set $childMax (call $luToPx (i32.load (i32.add
+                (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MAX)))))
+              ;; Add the child's horizontal (main-axis) margins (auto → 0 here).
+              (local.set $childMargins (f32.add
+                (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_LEFT))
+                (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_RIGHT))))
+              (if (local.get $isFlexRow)
+                (then
+                  ;; --- Flex ROW item contribution (Blink
+                  ;; ComputeMinMaxSizeOfRowContainer). Each item contributes a
+                  ;; min and max sized by whether it "can't move" off its flex
+                  ;; base: an item with grow==0 can't grow past its base, and
+                  ;; shrink==0 can't shrink below it, so when the content
+                  ;; contribution would cross the base in the frozen direction,
+                  ;; the item's contribution is its HYPOTHETICAL size (base
+                  ;; clamped to min/max) instead of the raw content size —
+                  ;; unless the used flex-basis is indefinite (content-derived),
+                  ;; in which case the content contribution stands.
+                  (local.set $cEdgesMain (f32.add
+                    (f32.add (f32.load (i32.add (local.get $childPtr) (global.get $NODE_BORDER_LEFT)))
+                             (f32.load (i32.add (local.get $childPtr) (global.get $NODE_BORDER_RIGHT))))
+                    (f32.add (call $usedFixedLength (local.get $childPtr) (global.get $NODE_PAD_LEFT))
+                             (call $usedFixedLength (local.get $childPtr) (global.get $NODE_PAD_RIGHT)))))
+                  (local.set $cBasisTag (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_FLEX_BASIS_TAG))))
+                  (local.set $cGrow (f32.load (i32.add (local.get $childPtr) (global.get $NODE_FLEX_GROW))))
+                  (local.set $cShrink (f32.load (i32.add (local.get $childPtr) (global.get $NODE_FLEX_SHRINK))))
+                  ;; flex base (border-box). mainSize=0: percentage flex-basis is
+                  ;; indefinite during intrinsic sizing → contributes 0 (same as
+                  ;; percent width). isRow=1.
+                  (local.set $cBase (call $flexBaseMain (local.get $childIdx) (local.get $childPtr)
+                    (i32.const 1) (local.get $cBasisTag) (f32.const 0) (local.get $cEdgesMain)
+                    (f32.const -1)))   ;; measuredMain: column-only, n/a on this row path
+                  ;; hypothetical = base clamped to used min/max main.
+                  (local.set $cHyp (local.get $cBase))
+                  (local.set $w (call $flexMaxMain (local.get $childPtr) (i32.const 1) (local.get $cEdgesMain)))
+                  (if (i32.and (f32.ge (local.get $w) (f32.const 0)) (f32.gt (local.get $cHyp) (local.get $w)))
+                    (then (local.set $cHyp (local.get $w))))
+                  (local.set $w (call $flexMinMain (local.get $childIdx) (local.get $childPtr)
+                    (i32.const 1) (local.get $cEdgesMain) (local.get $cBase)
+                    (f32.const -1)))
+                  (if (f32.lt (local.get $cHyp) (local.get $w)) (then (local.set $cHyp (local.get $w))))
+                  ;; used flex-basis indefinite? basis auto AND width auto → yes;
+                  ;; basis percent → yes (no definite container); else no.
+                  (local.set $cIndefinite (i32.or
+                    (i32.eq (local.get $cBasisTag) (global.get $TAG_PERCENT))
+                    (i32.and (i32.eq (local.get $cBasisTag) (global.get $TAG_AUTO))
+                             (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG))) (global.get $TAG_AUTO)))))
+                  ;; min contribution.
+                  (if (i32.and
+                        (i32.or (i32.and (f32.gt (local.get $childMin) (local.get $cBase)) (f32.eq (local.get $cGrow) (f32.const 0)))
+                                (i32.and (f32.lt (local.get $childMin) (local.get $cBase)) (f32.eq (local.get $cShrink) (f32.const 0))))
+                        (i32.eqz (local.get $cIndefinite)))
+                    (then (local.set $itemMinC (local.get $cHyp)))
+                    (else (local.set $itemMinC (local.get $childMin))))
+                  ;; max contribution.
+                  (if (i32.and
+                        (i32.or (i32.and (f32.gt (local.get $childMax) (local.get $cBase)) (f32.eq (local.get $cGrow) (f32.const 0)))
+                                (i32.and (f32.lt (local.get $childMax) (local.get $cBase)) (f32.eq (local.get $cShrink) (f32.const 0))))
+                        (i32.eqz (local.get $cIndefinite)))
+                    (then (local.set $itemMaxC (local.get $cHyp)))
+                    (else (local.set $itemMaxC (local.get $childMax))))
+                  ;; Accumulate the (single) line: sum contributions + margins.
+                  (local.set $contentMin (f32.add (local.get $contentMin) (f32.add (local.get $itemMinC) (local.get $childMargins))))
+                  (local.set $contentMax (f32.add (local.get $contentMax) (f32.add (local.get $itemMaxC) (local.get $childMargins))))
+                  ;; Track the largest single-item outer min (wrap min-content).
+                  (local.set $largestOuterMin (call $fmax (local.get $largestOuterMin)
+                    (f32.add (local.get $itemMinC) (local.get $childMargins))))
+                  (local.set $inFlowCount (i32.add (local.get $inFlowCount) (i32.const 1))))
+                (else
+                  ;; Block flow (and column flex): children stack in the inline
+                  ;; axis → take the MAX child contribution for both. A
+                  ;; child's contribution honors its own fixed min/max-width.
+                  (local.set $childMin (call $intrinsicContributionPx (local.get $childIdx) (global.get $INTRINSIC_MIN)))
+                  (local.set $childMax (call $intrinsicContributionPx (local.get $childIdx) (global.get $INTRINSIC_MAX)))
+                  ;;
+                  ;; F1 floats (port of Blink BlockLayoutAlgorithm::
+                  ;; ComputeMinMaxSizes' float handling): consecutive floats
+                  ;; conceptually share one "line", so a float's max-content
+                  ;; contribution is the SUM of the line's accumulated
+                  ;; left+right float sizes; clear on a float/new-FC closes
+                  ;; the matching side first (flushing the closed line's sum
+                  ;; into max); a new-FC child sits beside the line's floats
+                  ;; (per-side inset = max(floatSide, margin) for positive
+                  ;; margins, additive for negative); any non-float child
+                  ;; closes the line entirely. min-content is untouched —
+                  ;; it assumes every float sits on its own line. All of it
+                  ;; is gated off for flex-column containers (float has no
+                  ;; effect on flex items).
+                  (local.set $chFloat (i32.and
+                    (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_FLOAT))) (i32.const 0))
+                    (i32.eqz (local.get $isFlexColumn))))
+                  (local.set $chNewFC (call $establishesIndependentFormattingContext (local.get $childPtr)))
+                  (if (i32.and (i32.or (local.get $chFloat) (local.get $chNewFC))
+                               (i32.eqz (local.get $isFlexColumn)))
+                    (then
+                      (local.set $chClear (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_CLEAR))))
+                      (if (i32.ne (local.get $chClear) (i32.const 0))
+                        (then (local.set $contentMax (call $fmax (local.get $contentMax)
+                          (f32.add (local.get $fltL) (local.get $fltR))))))
+                      (if (i32.or (i32.eq (local.get $chClear) (global.get $CLEAR_BOTH))
+                                  (i32.eq (local.get $chClear) (global.get $CLEAR_LEFT)))
+                        (then (local.set $fltL (f32.const 0))))
+                      (if (i32.or (i32.eq (local.get $chClear) (global.get $CLEAR_BOTH))
+                                  (i32.eq (local.get $chClear) (global.get $CLEAR_RIGHT)))
+                        (then (local.set $fltR (f32.const 0))))))
+                  (if (local.get $chFloat)
+                    (then
+                      ;; Float: joins the line; contribution = the line's sum.
+                      (local.set $fltSz (f32.add (local.get $childMax) (local.get $childMargins)))
+                      (if (f32.gt (local.get $fltSz) (f32.const 0))
+                        (then
+                          (if (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_FLOAT))) (global.get $FLOAT_LEFT))
+                            (then (local.set $fltL (f32.add (local.get $fltL) (local.get $fltSz))))
+                            (else (local.set $fltR (f32.add (local.get $fltR) (local.get $fltSz)))))))
+                      (local.set $maxContrib (f32.add (local.get $fltL) (local.get $fltR))))
+                    (else
+                      (if (i32.and (local.get $chNewFC) (i32.eqz (local.get $isFlexColumn)))
+                        (then
+                          ;; New-FC child beside the line's floats.
+                          (local.set $cmLf (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_LEFT)))
+                          (local.set $cmRf (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_RIGHT)))
+                          (local.set $insL (if (result f32) (f32.gt (local.get $cmLf) (f32.const 0))
+                            (then (call $fmax (local.get $fltL) (local.get $cmLf)))
+                            (else (f32.add (local.get $fltL) (local.get $cmLf)))))
+                          (local.set $insR (if (result f32) (f32.gt (local.get $cmRf) (f32.const 0))
+                            (then (call $fmax (local.get $fltR) (local.get $cmRf)))
+                            (else (f32.add (local.get $fltR) (local.get $cmRf)))))
+                          (local.set $maxContrib (f32.add (local.get $childMax)
+                            (f32.add (local.get $insL) (local.get $insR)))))
+                        (else
+                          ;; Ordinary in-flow child.
+                          (local.set $maxContrib (f32.add (local.get $childMax) (local.get $childMargins)))))))
+                  (local.set $contentMax (call $fmax (local.get $contentMax) (local.get $maxContrib)))
+                  (local.set $contentMin (call $fmax (local.get $contentMin)
+                    (f32.add (local.get $childMin) (local.get $childMargins))))
+                  ;; Anything that isn't a float closes the line.
+                  (if (i32.eqz (local.get $chFloat))
+                    (then (local.set $fltL (f32.const 0)) (local.set $fltR (f32.const 0))))))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $cloop)))
+        (if (local.get $suppressTablePercentagesForChildren)
+          (then
+            (global.set $intrinsicTablePercentageSuppressionDepth
+              (i32.sub
+                (global.get $intrinsicTablePercentageSuppressionDepth)
+                (i32.const 1)))))
+        ;; Flex row: add gaps between in-flow items, then apply the wrap rule.
+        (if (local.get $isFlexRow)
+          (then
+            (if (i32.gt_u (local.get $inFlowCount) (i32.const 1))
+              (then
+                (local.set $w (f32.mul (local.get $colGap)
+                  (f32.convert_i32_s (i32.sub (local.get $inFlowCount) (i32.const 1)))))
+                (local.set $contentMin (f32.add (local.get $contentMin) (local.get $w)))
+                (local.set $contentMax (f32.add (local.get $contentMax) (local.get $w)))))
+            ;; Wrapping row: each item may be on its own line, so min-content is
+            ;; the largest single item's outer min (Blink line 2911).
+            (if (local.get $isWrap)
+              (then (local.set $contentMin (local.get $largestOuterMin))))))
+        ;; Flex COLUMN + wrap with a DEFINITE main-axis (height) budget: max-
+        ;; content is the sum of each wrapped line's own width + gaps between
+        ;; lines (Blink ComputeMinMaxSizeOfMultilineColumnContainer). This
+        ;; budget may still be WRONG (e.g. if the container's real height
+        ;; comes from flex-grow at ITS OWN parent, unknowable pre-layout) —
+        ;; $layoutFlex's $xrloop re-measures with the TRUE resolved height
+        ;; once layout knows it, via the same $columnWrapMaxContent helper.
+        ;; contentMin stays the block-max rule's result from the loop above
+        ;; (already the largest single child's own min).
+        (if (i32.and (local.get $isFlexColumn) (f32.ge (local.get $colWrapBudget) (f32.const 0)))
+          (then (local.set $contentMax (call $columnWrapMaxContent (local.get $nodeIndex) (local.get $colWrapBudget)))))))
+
+    ;; CACHE CHECK: the stored min/max are valid iff they were computed at a
+    ;; generation >= the subtree's max changedGen (and ever computed: validGen!=0),
+    ;; with the spanners left out exactly when this node leaves them out now
+    ;; (bit 31 of the stamp): a change of an ancestor alone moves a node in
+    ;; or out of a multi-column flow.
+    ;; If so, skip recompute entirely — the stored values stand. (See PLAN.)
+    (local.set $stamp (i32.load (i32.add (local.get $intrPtr) (global.get $INTRINSIC_VALID_GEN))))
+    (if (i32.and
+          (i32.and (i32.ne (local.get $stamp) (i32.const 0))
+            (i32.eq (i32.shr_u (local.get $stamp) (i32.const 31)) (local.get $skipsSpanners)))
+          (i32.ge_u (i32.and (local.get $stamp) (i32.const 0x7FFFFFFF))
+                    (local.get $subtreeMaxGen)))
+      (then
+        (global.set $intrinsicColumnFlow (local.get $inColumnFlow))
+        (return (local.get $subtreeMaxGen))))
+
+    ;; Cache miss → recompute. Count it.
+    (global.set $intrinsicComputeCount (i32.add (global.get $intrinsicComputeCount) (i32.const 1)))
+
+    ;; A grid container's min-content and max-content inline sizes are its
+    ;; columns' sizes under a min-content and a max-content constraint,
+    ;; gutters included (css-grid-2 §12.3): the placement and track sizing
+    ;; of layout ($layoutGridContent) in its intrinsic-sizes mode. The
+    ;; rows that column flow fills are those of a definite height within
+    ;; min-height and max-height; without a definite height, those that
+    ;; fill the max-height or the min-height ($gridRowRepeatSpace).
+    (local.set $isGrid
+      (call $isGridContainerDisplay
+        (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))))
+    (if (local.get $isGrid)
+      (then
+        (local.set $heightTagI (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))))
+        (local.set $w (f32.const 0))
+        (if (call $lengthPairIsDefinite (local.get $heightTagI)
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (i32.const 0))
+          (then
+            (local.set $w (call $resolveLengthPair (local.get $heightTagI)
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (f32.const 0)))
+            (if (i32.eq (local.get $boxSizing) (i32.const 1))
+              (then (local.set $w (f32.sub (local.get $w) (local.get $edgesY)))))
+            (local.set $w (call $fmax (local.get $w) (f32.const 0)))))
+        (local.set $heightTagI (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG))))
+        (local.set $gridMaximumHeightTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))))
+        (local.set $w (call $clampSize (local.get $w)
+          (select (local.get $heightTagI) (global.get $TAG_AUTO) (call $lengthPairIsDefinite (local.get $heightTagI)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT))) (i32.const 0)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT)))
+          (select (local.get $gridMaximumHeightTag) (global.get $TAG_AUTO) (call $lengthPairIsDefinite (local.get $gridMaximumHeightTag)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT))) (i32.const 0)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
+          (f32.const 0) (local.get $boxSizing) (local.get $edgesY) (local.get $w)))
+        (if (call $lengthPairIsDefinite (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)))
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (i32.const 0))
+          (then
+            (local.set $gridRowSpace (local.get $w))
+            (local.set $gridRowFills (i32.const 0)))
+          (else
+            (call $gridRowRepeatSpace (local.get $nodePtr) (i32.const 0) (f32.const 0) (local.get $boxSizing) (local.get $edgesY))
+            (local.set $gridRowFills)
+            (local.set $gridRowSpace)))
+        (call $layoutGridContent (local.get $nodeIndex) (local.get $firstChild)
+          (select (i32.const 0) (local.get $childCount) (local.get $sizeContainedInline))
+          (f32.const 0) (f32.const 0) (f32.const 0) (i32.const 0) (local.get $w) (i32.const 1)
+          (local.get $gridRowSpace) (local.get $gridRowFills))
+        (local.set $contentMin (call $luToPx (global.get $gridIntrinsicMinimumLu)))
+        (local.set $contentMax (call $luToPx (global.get $gridIntrinsicMaximumLu)))))
+
+    ;; A table's intrinsic inline size is the sum of its column constraints,
+    ;; not the widest row/cell descendant. Reuse the same rowspan-aware slot
+    ;; assignment and colspan deficit distribution as used layout.
+    (local.set $tableDisplay
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    (if (i32.or
+          (i32.eq (local.get $tableDisplay) (global.get $DISPLAY_TABLE))
+          (i32.eq (local.get $tableDisplay) (global.get $DISPLAY_INLINE_TABLE)))
+      (then
+        (global.set $tableDepth (i32.add (global.get $tableDepth) (i32.const 1)))
+        (local.set $tableScratch (call $tableScratchBegin (local.get $nodeIndex)
+          (i32.sub (global.get $tableDepth) (i32.const 1))))
+        (local.set $tableOccupancy (local.get $tableScratch))
+        (local.set $tableAssignments (i32.add (local.get $tableScratch) (global.get $tableSliceAssignments)))
+        (local.set $tableColumnMinimums (i32.add (local.get $tableScratch) (global.get $tableSliceColumnSizes)))
+        (local.set $tableColumnMaximums (i32.add (local.get $tableScratch) (global.get $tableSliceColumnPositions)))
+        (local.set $tableRowStarts (i32.add (local.get $tableScratch) (global.get $tableSliceRowStarts)))
+        (local.set $tableRowNodes (i32.add (local.get $tableScratch) (global.get $tableSliceRowNodes)))
+        (local.set $tableColumnFlags (i32.add (local.get $tableScratch) (global.get $tableSliceColumnFlags)))
+        (local.set $tableColumnPercentages (i32.add (local.get $tableScratch) (global.get $tableSliceColumnPercentages)))
+        (local.set $tableFixedConstrained
+          (i32.and
+            (i32.load8_u
+              (i32.add (local.get $nodePtr) (global.get $NODE_TABLE_LAYOUT)))
+            (i32.ne
+              (i32.load8_u
+                (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG)))
+              (global.get $TAG_AUTO))))
+        (local.set $tableColumns (call $tableCollectColumnConstraints
+          (local.get $firstChild) (local.get $childCount)
+          (local.get $tableAssignments)
+          (local.get $tableOccupancy)
+          (local.get $tableColumnMinimums) (local.get $tableColumnMaximums)
+          (local.get $tableColumnFlags) (local.get $tableColumnPercentages)
+          (f32.const 0) (i32.const 1)))
+        ;; Row assignment follows CSS VISUAL section order (header groups,
+        ;; then row groups, then footer groups) — the same phase walk the
+        ;; layout pass uses. Blink's TableGroupedChildren iterates sections
+        ;; visually, so "first row" for the fixed-layout policy (mode 3) is
+        ;; the visually-first row, not the first row in source order (a
+        ;; footer authored before the header must not seed the fixed grid).
+        (local.set $tableSectionPhase (i32.const 0))
+        (block $tableIntrinsicPhasesDone (loop $tableIntrinsicPhases
+          (br_if $tableIntrinsicPhasesDone
+            (i32.ge_u (local.get $tableSectionPhase) (i32.const 3)))
+          (local.set $tableVisualSectionDisplay
+            (if (result i32) (i32.eqz (local.get $tableSectionPhase))
+              (then (global.get $DISPLAY_TABLE_HEADER_GROUP))
+              (else
+                (if (result i32) (i32.eq (local.get $tableSectionPhase) (i32.const 1))
+                  (then (global.get $DISPLAY_TABLE_ROW_GROUP))
+                  (else (global.get $DISPLAY_TABLE_FOOTER_GROUP))))))
+          (local.set $ci (i32.const 0))
+          (block $tableIntrinsicSectionsDone (loop $tableIntrinsicSections
+            (br_if $tableIntrinsicSectionsDone (i32.ge_u (local.get $ci) (local.get $childCount)))
+            (local.set $tableSectionIndex (i32.add (local.get $firstChild) (local.get $ci)))
+            (local.set $tableSectionPtr (call $nodePtrOf (local.get $tableSectionIndex)))
+            (local.set $tableSectionDisplay
+              (i32.load8_u (i32.add (local.get $tableSectionPtr) (global.get $NODE_DISPLAY))))
+            ;; Validate every direct child once, on the first phase.
+            (if (i32.and
+                  (i32.eqz (local.get $tableSectionPhase))
+                  (i32.and
+                    (i32.ne (local.get $tableSectionDisplay) (global.get $DISPLAY_TABLE_CAPTION))
+                    (i32.and
+                      (i32.ne (local.get $tableSectionDisplay) (global.get $DISPLAY_TABLE_COLUMN))
+                      (i32.and
+                        (i32.ne (local.get $tableSectionDisplay) (global.get $DISPLAY_TABLE_COLUMN_GROUP))
+                        (i32.and
+                          (i32.ne (local.get $tableSectionDisplay) (global.get $DISPLAY_TABLE_ROW_GROUP))
+                          (i32.and
+                            (i32.ne (local.get $tableSectionDisplay) (global.get $DISPLAY_TABLE_HEADER_GROUP))
+                            (i32.ne (local.get $tableSectionDisplay) (global.get $DISPLAY_TABLE_FOOTER_GROUP))))))))
+              (then (call $trapTableStructure (i32.const 30) (local.get $nodeIndex) (local.get $tableSectionIndex))))
+            (if (i32.eq (local.get $tableSectionDisplay) (local.get $tableVisualSectionDisplay))
+              (then
+                (local.set $tableSectionFirst (call $nodeFirstChildIdx (local.get $tableSectionPtr)))
+                (local.set $tableSectionCount
+                  (i32.load16_u (i32.add (local.get $tableSectionPtr) (global.get $NODE_CHILD_COUNT))))
+                (local.set $tableRowIndex (i32.const 0))
+                (block $tableIntrinsicRowsDone (loop $tableIntrinsicRows
+                  (br_if $tableIntrinsicRowsDone
+                    (i32.ge_u (local.get $tableRowIndex) (local.get $tableSectionCount)))
+                  (local.set $tableCandidateColumns (call $tableAssignRow
+                    (i32.add (local.get $tableSectionFirst) (local.get $tableRowIndex))
+                    (local.get $tableRowOrdinal)
+                    (i32.sub (local.get $tableSectionCount) (local.get $tableRowIndex))
+                    (local.get $tableOccupancy) (local.get $tableAssignments)
+                    (local.get $tableColumnMinimums) (local.get $tableColumnMaximums)
+                    (local.get $tableColumnFlags) (local.get $tableColumnPercentages)
+                    (local.get $tableRowStarts) (local.get $tableRowNodes)
+                    (f32.const 0)
+                    (if (result i32)
+                      (local.get $tableFixedConstrained)
+                      (then
+                        (if (result i32)
+                          (i32.eqz (local.get $tableRowOrdinal))
+                          (then (i32.const 3))
+                          (else (i32.const 0))))
+                      (else (i32.const 1)))
+                    (if (result f32)
+                      (i32.load8_u
+                        (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_COLLAPSE)))
+                      (then (f32.const 0))
+                      (else
+                        (f32.load
+                          (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_SPACING_X)))))))
+                  (if (i32.gt_u (local.get $tableCandidateColumns) (local.get $tableColumns))
+                    (then (local.set $tableColumns (local.get $tableCandidateColumns))))
+                  (if (i32.gt_u (local.get $tableCandidateColumns) (local.get $tableCellExtent))
+                    (then (local.set $tableCellExtent (local.get $tableCandidateColumns))))
+                  (local.set $tableRowOrdinal
+                    (i32.add (local.get $tableRowOrdinal) (i32.const 1)))
+                  (local.set $tableRowIndex
+                    (i32.add (local.get $tableRowIndex) (i32.const 1)))
+                  (br $tableIntrinsicRows)))))
+            (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+            (br $tableIntrinsicSections)))
+          (local.set $tableSectionPhase
+            (i32.add (local.get $tableSectionPhase) (i32.const 1)))
+          (br $tableIntrinsicPhases)))
+        (if (i32.eqz (local.get $tableFixedConstrained))
+          (then
+            (local.set $tableColumns
+              (call $tableTrimMergeableColumns
+                (local.get $tableColumns) (local.get $tableCellExtent)
+                (local.get $tableColumnFlags)))
+            (call $tableDistributeAutomaticColspans
+              (local.get $firstChild) (local.get $childCount)
+              (local.get $tableColumns)
+              (i32.add (local.get $tableScratch) (global.get $tableSliceBacklog)) (local.get $tableAssignments)
+              (local.get $tableColumnMinimums)
+              (local.get $tableColumnMaximums)
+              (local.get $tableColumnFlags)
+              (local.get $tableColumnPercentages)
+              (if (result f32)
+                    (i32.load8_u
+                      (i32.add
+                        (local.get $nodePtr)
+                        (global.get $NODE_BORDER_COLLAPSE)))
+                (then (f32.const 0))
+                (else
+                  (f32.load
+                    (i32.add
+                      (local.get $nodePtr)
+                      (global.get $NODE_BORDER_SPACING_X))))))
+            (call $tableClampColumnPercentages
+              (local.get $tableColumns)
+              (local.get $tableColumnFlags)
+              (local.get $tableColumnPercentages))))
+        (local.set $contentMin (f32.const 0))
+        (local.set $contentMax (f32.const 0))
+        (local.set $tablePercentageTotal (f32.const 0))
+        (local.set $tableNonPercentageMaximum (f32.const 0))
+        (local.set $tablePercentageRequired (f32.const 0))
+        (local.set $ci (i32.const 0))
+        (block $tableIntrinsicColumnsDone (loop $tableIntrinsicColumns
+          (br_if $tableIntrinsicColumnsDone (i32.ge_u (local.get $ci) (local.get $tableColumns)))
+          ;; Blink ComputeGridInlineMinMax: in fixed layout, a FIXED column's
+          ;; minimum contribution is its maximum (constrained, no percent,
+          ;; positive max — Column::IsFixed); every other fixed-layout column
+          ;; contributes ZERO minimum, because Blink's fixed-layout cell
+          ;; constraints never consult content (CreateCellInlineConstraint
+          ;; leaves resolved_min at 0 when is_fixed_layout) while sandom's
+          ;; shared mode-1 collection stores content minimums. Auto layout
+          ;; contributes the collected minimum.
+          (local.set $tableColumnMaximum
+            (f32.load
+              (i32.add
+                (local.get $tableColumnMaximums)
+                (i32.mul (local.get $ci) (i32.const 4)))))
+          (local.set $contentMin (f32.add (local.get $contentMin)
+            (if (result f32) (local.get $tableFixedConstrained)
+              (then
+                (if (result f32)
+                      (i32.and
+                        (i32.eq
+                          (i32.and
+                            (i32.load8_u
+                              (i32.add (local.get $tableColumnFlags) (local.get $ci)))
+                            (i32.const 3))
+                          (i32.const 1))
+                        (f32.gt (local.get $tableColumnMaximum) (f32.const 0)))
+                  (then (local.get $tableColumnMaximum))
+                  (else (f32.const 0))))
+              (else
+                (f32.load (i32.add (local.get $tableColumnMinimums)
+                  (i32.mul (local.get $ci) (i32.const 4))))))))
+          (local.set $contentMax
+            (f32.add (local.get $contentMax) (local.get $tableColumnMaximum)))
+          (local.set $tableColumnPercentage
+            (if (result f32)
+                  (i32.and
+                    (i32.load8_u
+                      (i32.add (local.get $tableColumnFlags) (local.get $ci)))
+                    (i32.const 2))
+              (then
+                (f32.load
+                  (i32.add
+                    (local.get $tableColumnPercentages)
+                    (i32.mul (local.get $ci) (i32.const 4)))))
+              (else (f32.const 0))))
+          ;; A percent column clamped to 0% counts into the non-percentage
+          ;; maximum (Blink's `column.percent && *column.percent > 0`).
+          (if
+            (f32.gt (local.get $tableColumnPercentage) (f32.const 0))
+            (then
+              (local.set $tablePercentageTotal
+                (f32.add
+                  (local.get $tablePercentageTotal)
+                  (local.get $tableColumnPercentage)))
+              (local.set $tablePercentageRequired
+                (call $fmax
+                  (local.get $tablePercentageRequired)
+                  (call $luToPx
+                    (call $pxToLuFloor
+                      (f32.div
+                        (local.get $tableColumnMaximum)
+                        (f32.div
+                          (local.get $tableColumnPercentage)
+                          (f32.const 100))))))))
+            (else
+              (local.set $tableNonPercentageMaximum
+                (f32.add
+                  (local.get $tableNonPercentageMaximum)
+                  (local.get $tableColumnMaximum)))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $tableIntrinsicColumns)))
+        ;; A percentage column's non-percentage minimum requires enough table
+        ;; width to occupy its declared fraction. Non-percentage columns share
+        ;; only the fraction left after all percentage columns. Both constraints
+        ;; apply; summing every column and dividing that sum by the remainder
+        ;; double-counts content belonging to percentage columns.
+        ;; The amplified maximum always feeds the LAYOUT-pass record (Blink's
+        ;; AllowColumnPercentages(is_layout_pass=true)); the CONTRIBUTION max
+        ;; ($contentMax) takes it only outside a flex container or table cell.
+        (local.set $contentMaxLayout
+          (call $fmax
+            (local.get $contentMax)
+            (local.get $tablePercentageRequired)))
+        (if
+          (i32.and
+            (f32.gt (local.get $tablePercentageTotal) (f32.const 0))
+            (f32.lt (local.get $tablePercentageTotal) (f32.const 100)))
+          (then
+            (local.set $contentMaxLayout
+              (call $fmax
+                (local.get $contentMaxLayout)
+                (call $luToPx
+                  (call $pxToLuFloor
+                    (f32.div
+                      (local.get $tableNonPercentageMaximum)
+                      (f32.sub
+                        (f32.const 1)
+                        (f32.div
+                          (local.get $tablePercentageTotal)
+                          (f32.const 100))))))))))
+        (if
+          (i32.and
+            (f32.ge (local.get $tablePercentageTotal) (f32.const 100))
+            (f32.gt
+              (local.get $tableNonPercentageMaximum)
+              (f32.const 0)))
+          (then
+            ;; Blink's kTableMaxInlineSize: a 100% percentage aggregate
+            ;; leaves no finite room for non-percentage columns, so an auto
+            ;; table shrink-to-fits against its available inline size.
+            (local.set $contentMaxLayout
+              (call $fmax
+                (local.get $contentMaxLayout)
+                (f32.const 33500000)))))
+        (if (i32.eqz (global.get $intrinsicTablePercentageSuppressionDepth))
+          (then (local.set $contentMax (local.get $contentMaxLayout))))
+        ;; Fixed layout with a non-auto width derives tracks from column and
+        ;; first-row declarations, not cell content — the collected records
+        ;; already hold ONLY declared widths (unconstrained cells contribute
+        ;; zero), so the shared totals above are Blink's
+        ;; ComputeGridInlineMinMax for the fixed case too: a FIXED column's
+        ;; minimum is its maximum, percent tracks contribute no minimum, and
+        ;; the percent-width max override below reports the infinite
+        ;; max-content.
+        ;; Border spacing exists only between (and around) NON-mergeable
+        ;; columns in auto layout (Blink ComputeUndistributableTableSpace).
+        (local.set $tableCandidateColumns
+          (if (result i32) (local.get $tableFixedConstrained)
+            (then (local.get $tableColumns))
+            (else
+              (call $tableNonMergeableCount
+                (local.get $tableColumns) (local.get $tableColumnFlags)))))
+        ;; A zero-column separate-border table still contributes its TWO
+        ;; outer spacing bands to min/max-content (Chrome: an empty nested
+        ;; table widens its cell by 2*spacing while its own used width and
+        ;; geometry stay zero — fuzz seed 13942's shape).
+        (local.set $tableSpacing
+          (if (result f32)
+            (i32.load8_u
+              (i32.add
+                (local.get $nodePtr)
+                (global.get $NODE_BORDER_COLLAPSE)))
+            (then (f32.const 0))
+            (else
+              (f32.mul
+                (f32.load
+                  (i32.add
+                    (local.get $nodePtr)
+                    (global.get $NODE_BORDER_SPACING_X)))
+                (f32.convert_i32_u
+                  (if (result i32) (i32.eqz (local.get $tableCandidateColumns))
+                    (then (i32.const 2))
+                    (else
+                      (i32.add (local.get $tableCandidateColumns) (i32.const 1)))))))))
+        (local.set $contentMin (f32.add (local.get $contentMin) (local.get $tableSpacing)))
+        (local.set $contentMax (f32.add (local.get $contentMax) (local.get $tableSpacing)))
+        (local.set $contentMaxLayout
+          (f32.add (local.get $contentMaxLayout) (local.get $tableSpacing)))
+        ;; Captions participate in the wrapper's intrinsic inline size. They do
+        ;; not become columns, but the grid must widen to the widest caption.
+        ;; The wrapper is as wide as the table's border box, so a caption
+        ;; floors the content at its own size less the table's edges.
+        (local.set $ci (i32.const 0))
+        (block $tableIntrinsicCaptionsDone (loop $tableIntrinsicCaptions
+          (br_if $tableIntrinsicCaptionsDone
+            (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (local.set $childIdx
+            (i32.add (local.get $firstChild) (local.get $ci)))
+          (local.set $childPtr (call $nodePtrOf (local.get $childIdx)))
+          (if (i32.eq
+                (i32.load8_u
+                  (i32.add (local.get $childPtr) (global.get $NODE_DISPLAY)))
+                (global.get $DISPLAY_TABLE_CAPTION))
+            (then
+              (drop (call $computeIntrinsic (local.get $childIdx)))
+              (local.set $tableCaptionIntrinsicPtr
+                (call $intrinsicPtrOf (local.get $childIdx)))
+              (local.set $contentMin
+                (call $fmax
+                  (local.get $contentMin)
+                  (f32.sub
+                    (call $luToPx
+                      (i32.load
+                        (i32.add
+                          (local.get $tableCaptionIntrinsicPtr)
+                          (global.get $INTRINSIC_MIN))))
+                    (local.get $edgesX))))
+              (local.set $contentMax
+                (call $fmax
+                  (local.get $contentMax)
+                  (f32.sub
+                    (call $luToPx
+                      (i32.load
+                        (i32.add
+                          (local.get $tableCaptionIntrinsicPtr)
+                          (global.get $INTRINSIC_MAX))))
+                    (local.get $edgesX))))
+              (local.set $contentMaxLayout
+                (call $fmax
+                  (local.get $contentMaxLayout)
+                  (f32.sub
+                    (call $luToPx
+                      (i32.load
+                        (i32.add
+                          (local.get $tableCaptionIntrinsicPtr)
+                          (global.get $INTRINSIC_MAX))))
+                    (local.get $edgesX))))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $tableIntrinsicCaptions)))
+        ;; Blink TableLayoutAlgorithm::ComputeMinMaxSizes: a fixed-layout
+        ;; table whose style inline size is a PERCENT reports an effectively
+        ;; infinite max-content (kTableMaxInlineSize = 1,000,000px,
+        ;; border-box). Fixed layout fills whatever inline size it is handed,
+        ;; so its max-content contribution must never constrain the container:
+        ;; a cell holding one becomes max-content-infinite, the outer auto
+        ;; table inherits that through its column maxima, and a flex/grid/
+        ;; shrink-to-fit host resolves the item to the full available width.
+        (if (i32.and
+              (i32.load8_u
+                (i32.add (local.get $nodePtr) (global.get $NODE_TABLE_LAYOUT)))
+              (i32.eq (local.get $widthTag) (global.get $TAG_PERCENT)))
+          (then
+            (local.set $contentMax
+              (f32.sub (f32.const 1000000) (local.get $edgesX)))
+            (local.set $contentMaxLayout (local.get $contentMax))))
+        (global.set $tableDepth (i32.sub (global.get $tableDepth) (i32.const 1)))))
+
+    ;; DISPLAY_TEXT leaf: content min/max come from the shaped run, not from
+    ;; children (childCount is always 0 for text). $shapeTextRun drives
+    ;; hb_shape (or reuses the cached glyph-pool span on a TEXT_RUN_VALID_GEN
+    ;; hit) and returns the run's min-content (widest unbreakable word) and
+    ;; max-content (whole run, one line) in px via scratch globals — this is
+    ;; the "pre-text min==max" gap flagged at this function's top comment.
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+      (then
+        (call $bidiShapeTextLeaf (local.get $nodeIndex))
+        (local.set $contentMin (global.get $textShapeMinContent))
+        (local.set $contentMax (global.get $textShapeMaxContent))
+        ;; A text leaf that lays itself out ($layoutText) indents its first
+        ;; line: its first word and its width take the indent.
+        (local.set $iIndent (call $textIndentForLine (local.get $nodePtr) (f32.const 0) (i32.const 1) (i32.const 0)))
+        (if (f32.ne (local.get $iIndent) (f32.const 0))
+          (then
+            (local.set $contentMax (f32.add (local.get $contentMax) (local.get $iIndent)))
+            (local.set $contentMin (call $fmax (global.get $textShapeRestMinContent)
+              (f32.add (global.get $textShapeFirstWord) (local.get $iIndent))))))))
+
+    ;; design/inline-layout.md: an IFC ROOT's content min/max come from a
+    ;; SEGMENT scan across the whole item stream (min-content = widest
+    ;; unbreakable segment, possibly spanning an item boundary — a word
+    ;; split by a <b> tag is ONE segment; max-content = the stream's total
+    ;; advance, forced breaks only). The scan builds its own item stream
+    ;; and reads it only here: afterwards the item and glyph-map cursors
+    ;; and the root's ITEM_OFFSET/ITEM_COUNT/ITEM_GLYPH_MAP_BASE return to
+    ;; their values before it, so the pools hold one stream per IFC and
+    ;; layout, as $textPoolsEnsure sizes them. Ported from $shapeTextRun's
+    ;; own min/max scan (see its comments for the HANGING-space/hyphen
+    ;; segment rules), operating on virtual indices instead of one run's
+    ;; own glyph span.
+    (if (i32.ne (i32.and
+          (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS)))
+          (global.get $FLAG_IS_INLINE_CTX)) (i32.const 0))
+      (then
+        (local.set $ci (i32.const 0))
+        (local.set $firstChild (call $nodeFirstChildIdx (local.get $nodePtr)))
+        (block $atomicIntrinsicDone (loop $atomicIntrinsicLoop
+          (br_if $atomicIntrinsicDone (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (call $computeInlineAtomicIntrinsicSubtree
+            (i32.add (local.get $firstChild) (local.get $ci)))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $atomicIntrinsicLoop)))
+        ;; A percentage margin or padding of an inline box or an atomic
+        ;; inline counts as 0 here, as Blink's ComputeMinMaxSizes.
+        (local.set $savedInlineEdgeBasis (global.get $inlineEdgeBasis))
+        (global.set $inlineEdgeBasis (f32.const 0))
+        (local.set $savedItemCursor (global.get $inlineItemCursor))
+        (local.set $savedGlyphMapCursor (global.get $inlineGlyphMapCursor))
+        (local.set $itemRunPtr (call $textRunPtrOf (local.get $nodeIndex)))
+        (local.set $savedItemOffset (i32.load (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_OFFSET))))
+        (local.set $savedItemCount (i32.load (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_COUNT))))
+        (local.set $savedItemGlyphMapBase (i32.load (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_BASE))))
+        (local.set $savedItemGlyphMapCount (i32.load (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_COUNT))))
+        (local.set $savedItemStreamPass (i32.load (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_STREAM_PASS))))
+        (call $buildInlineItems (local.get $nodeIndex))
+        (local.set $iMapBase (i32.load (i32.add
+          (call $textRunPtrOf (local.get $nodeIndex)) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_BASE))))
+        (local.set $iGlyphCount (i32.div_u
+          (i32.sub (global.get $inlineGlyphMapCursor) (local.get $iMapBase))
+          (global.get $INLINE_GLYPH_MAP_ENTRY_SIZE)))
+        (local.set $iItemOffset (i32.load (i32.add
+          (call $textRunPtrOf (local.get $nodeIndex)) (global.get $TEXT_RUN_OFFSET_ITEM_OFFSET))))
+        (local.set $iItemCount (i32.load (i32.add
+          (call $textRunPtrOf (local.get $nodeIndex)) (global.get $TEXT_RUN_OFFSET_ITEM_COUNT))))
+        (local.set $iMapIndexBase (i32.div_u
+          (i32.sub (local.get $iMapBase) (global.get $INLINE_GLYPH_MAP_BASE))
+          (global.get $INLINE_GLYPH_MAP_ENTRY_SIZE)))
+        ;; ::first-line (engine-layout.watpart $buildInlineItems): the first
+        ;; line's content measures in the variant stream and the rest in
+        ;; the original one. The min-content pass leaves the variant stream
+        ;; after its first word, the max-content pass after its first
+        ;; forced break; each continues the original stream from the glyph
+        ;; that place maps to ($firstLineResumeGlyph).
+        (local.set $iFirstLine (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_FIRST_LINE))))
+        (if (local.get $iFirstLine)
+          (then
+            (local.set $iVariantItems (i32.load (i32.add (call $textRunPtrOf (local.get $iFirstLine))
+              (global.get $TEXT_RUN_OFFSET_FIRST_LINE_ITEM_COUNT))))
+            (local.set $iVariantGlyphs (i32.load (i32.add (call $textRunPtrOf (local.get $iFirstLine))
+              (global.get $TEXT_RUN_OFFSET_FIRST_LINE_GLYPH_COUNT))))))
+        (local.set $iPass (i32.const 0))
+        (loop $iPasses
+        (local.set $ii (i32.const 0))
+        (local.set $iWordAdvance (f32.const 0)) (local.set $iRunAdvance (f32.const 0)) (local.set $iMinContent (f32.const 0))
+        (local.set $iShapePrefix (f32.const 0))
+        (local.set $iMaxLine (f32.const 0))
+        (local.set $iTrailing (f32.const 0))
+        (local.set $iFloatSum (f32.const 0)) (local.set $iFloatGroup (f32.const 0)) (local.set $iFloatType (i32.const 0))
+        (local.set $iFloatCursor (call $inlineNextFloat (local.get $iItemOffset) (local.get $iItemCount) (i32.const 0)))
+        (local.set $iSkipFrom (i32.const -1))
+        (if (local.get $iFirstLine)
+          (then
+            (local.set $iSkipFrom (local.get $iVariantGlyphs))
+            (if (local.get $iPass)
+              (then
+                (local.set $iSkipTo (call $firstVirtualForcedBreakEnd (local.get $iMapBase) (i32.const 0) (local.get $iVariantGlyphs)))
+                (if (local.get $iSkipTo) (then (local.set $iSkipFrom (local.get $iSkipTo)))))
+              (else
+                (local.set $iSkipTo (i32.const 0))
+                (block $firstWord (loop $words
+                  (br_if $firstWord (i32.ge_u (local.get $iSkipTo) (local.get $iVariantGlyphs)))
+                  (if (call $vGlyphMinContentBreak (local.get $iMapBase) (local.get $iSkipTo) (local.get $iVariantGlyphs))
+                    (then
+                      (local.set $iSkipFrom (i32.add (local.get $iSkipTo) (i32.const 1)))
+                      (br $firstWord)))
+                  (local.set $iSkipTo (i32.add (local.get $iSkipTo) (i32.const 1)))
+                  (br $words)))))
+            (local.set $iSkipTo (local.get $iGlyphCount))
+            (if (i32.lt_u (local.get $iSkipFrom) (local.get $iVariantGlyphs))
+              (then (local.set $iSkipTo (call $firstLineResumeGlyph (local.get $iMapBase) (local.get $iVariantItems)
+                (local.get $iVariantGlyphs) (local.get $iGlyphCount) (local.get $iSkipFrom)))))))
+        ;; text-indent (engine-layout.watpart $textIndentForLine): an
+        ;; indented line starts at its indent, so its first word and its
+        ;; width take it. A percentage resolves to 0, as Blink's
+        ;; ComputeMinMaxSizes does. Lines after a soft wrap are no lines
+        ;; here.
+        (if (local.get $iGlyphCount)
+          (then
+            (local.set $iIndent (call $textIndentForLine (local.get $nodePtr) (f32.const 0) (i32.const 1) (i32.const 0)))
+            (local.set $iWordAdvance (local.get $iIndent))
+            (local.set $iRunAdvance (local.get $iIndent))))
+        (block $imdone (loop $imloop
+          ;; Leaving the first line's variant stream: the original
+          ;; stream continues with the float the variant cursor stood at.
+          (if (i32.eq (local.get $ii) (local.get $iSkipFrom))
+            (then
+              (local.set $ii (local.get $iSkipTo))
+              (local.set $iSkipFrom (i32.const -1))
+              (local.set $iFloatCursor (i32.add (local.get $iVariantItems)
+                (call $firstLineOriginalCursor (local.get $iFloatCursor) (local.get $iVariantItems) (local.get $iItemCount))))))
+          ;; The floats at the boundary before glyph $ii (Blink's
+          ;; ComputeContentSize): each float's min-content contribution
+          ;; with its margins bounds the min-content; its max-content
+          ;; contribution, margins included and floored at 0, adds to its
+          ;; line's max-content (FloatsMaxSize). A float that clears the
+          ;; side of the line's float before it starts a new group, and the
+          ;; line takes its largest group.
+          (block $floatsDone (loop $floats
+            (br_if $floatsDone (i32.ge_u (local.get $iFloatCursor) (local.get $iItemCount)))
+            (br_if $floatsDone (i32.ne
+              (call $inlineItemBoundary (local.get $iItemOffset) (local.get $iFloatCursor) (local.get $iMapIndexBase))
+              (local.get $ii)))
+            (local.set $iFloatNode (call $inlineItemNode (local.get $iItemOffset) (local.get $iFloatCursor)))
+            (local.set $iItemNodePtr (call $nodePtrOf (local.get $iFloatNode)))
+            (local.set $iAdv (f32.add
+              (call $intrinsicMargin (local.get $iItemNodePtr) (global.get $NODE_MARGIN_LEFT))
+              (call $intrinsicMargin (local.get $iItemNodePtr) (global.get $NODE_MARGIN_RIGHT))))
+            (local.set $iFloatMin (f32.add (local.get $iAdv)
+              (call $intrinsicContributionPx (local.get $iFloatNode) (global.get $INTRINSIC_MIN))))
+            (local.set $iFloatMax (call $fmax (f32.const 0) (f32.add (local.get $iAdv)
+              (call $intrinsicContributionPx (local.get $iFloatNode) (global.get $INTRINSIC_MAX)))))
+            (local.set $iMinContent (call $fmax (local.get $iMinContent) (local.get $iFloatMin)))
+            (local.set $iFloatClear (i32.load8_u (i32.add (local.get $iItemNodePtr) (global.get $NODE_CLEAR))))
+            (if (i32.or
+                  (i32.and (i32.eq (local.get $iFloatType) (global.get $FLOAT_LEFT))
+                    (i32.or (i32.eq (local.get $iFloatClear) (global.get $CLEAR_LEFT)) (i32.eq (local.get $iFloatClear) (global.get $CLEAR_BOTH))))
+                  (i32.and (i32.eq (local.get $iFloatType) (global.get $FLOAT_RIGHT))
+                    (i32.or (i32.eq (local.get $iFloatClear) (global.get $CLEAR_RIGHT)) (i32.eq (local.get $iFloatClear) (global.get $CLEAR_BOTH)))))
+              (then
+                (local.set $iFloatGroup (call $fmax (local.get $iFloatGroup) (local.get $iFloatSum)))
+                (local.set $iFloatSum (f32.const 0))))
+            (local.set $iFloatSum (f32.add (local.get $iFloatSum) (local.get $iFloatMax)))
+            (local.set $iFloatType (i32.load8_u (i32.add (local.get $iItemNodePtr) (global.get $NODE_FLOAT))))
+            (local.set $iFloatCursor (call $inlineNextFloat (local.get $iItemOffset) (local.get $iItemCount)
+              (i32.add (local.get $iFloatCursor) (i32.const 1))))
+            (br $floats)))
+          (br_if $imdone (i32.ge_u (local.get $ii) (local.get $iGlyphCount)))
+          ;; Scale is per-item's own font (I1's own constraint — same
+          ;; size/family across items — makes this a single shared scale
+          ;; in practice, but resolved per-glyph's own item for
+          ;; correctness rather than assuming it).
+          (local.set $iItemPtr (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+            (i32.mul (call $vGlyphItemIndex (local.get $iMapBase) (local.get $ii)) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+          (local.set $iItemNodePtr (call $nodePtrOf (i32.load (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))
+          (local.set $iScale (f32.div (call $usedFontSize (local.get $iItemNodePtr))
+            (f32.convert_i32_u (i32.load (i32.add (call $fontTablePtrFor (local.get $iItemNodePtr)) (global.get $FONT_TABLE_OFFSET_UPEM))))))
+          ;; ATOMIC entries: $vGlyphAdvancePx reads the atomic's computed
+          ;; BOX_WIDTH, which is 0 here (the intrinsic pass runs before
+          ;; any layout). Use the atomic subtree's own intrinsic sizes
+          ;; (just computed by $computeInlineAtomicIntrinsicSubtree):
+          ;; MIN feeds the unbreakable-segment accumulator, MAX feeds the
+          ;; whole-run advance — an inline-block contributes its
+          ;; min-content to the container's min and max-content to its
+          ;; max (Blink ComputeMinMaxSizes). Margins and the nested
+          ;; inline edge map apply to both.
+          (if (i32.eq
+                (i32.load8_u (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_KIND)))
+                (global.get $INLINE_ITEM_KIND_ATOMIC))
+            (then
+              (local.set $iAdv (f32.add
+                (f32.add
+                  (f32.load (i32.add (call $vGlyphEdgePtr (local.get $iMapBase) (local.get $ii)) (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE)))
+                  (f32.load (i32.add (call $vGlyphEdgePtr (local.get $iMapBase) (local.get $ii)) (global.get $INLINE_EDGE_MAP_OFFSET_AFTER))))
+                (f32.add
+                  (f32.load (i32.add (local.get $iItemNodePtr) (global.get $NODE_MARGIN_LEFT)))
+                  (f32.load (i32.add (local.get $iItemNodePtr) (global.get $NODE_MARGIN_RIGHT))))))
+              (local.set $iWordAdvance (f32.add (local.get $iWordAdvance)
+                (f32.add (local.get $iAdv) (call $intrinsicContributionPx
+                  (i32.load (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))
+                  (global.get $INTRINSIC_MIN)))))
+              (local.set $iRunAdvance (f32.add (local.get $iRunAdvance)
+                (f32.add (local.get $iAdv) (call $intrinsicContributionPx
+                  (i32.load (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))
+                  (global.get $INTRINSIC_MAX)))))
+              (local.set $iTrailing (f32.const 0)))
+            (else
+              ;; A text glyph measures between the ceil'd LayoutUnit
+              ;; positions of its ShapeResult (ShapeResult::CachedWidth, as
+              ;; LineBreaker::HandleTextForFastMinContent measures words).
+              ;; Every text item owns its ShapeResult, as in
+              ;; $layoutInlineItems' position pre-pass. Inline box edges
+              ;; stay outside the correction.
+              ;; A preserved tab advances to its next tab stop from its
+              ;; place on the line (engine-layout.watpart $inlinePositions).
+              (if (call $vGlyphTab (local.get $iMapBase) (local.get $ii))
+                (then (call $vGlyphSetTabStop (local.get $iMapBase) (local.get $ii)
+                  (f32.add (local.get $iRunAdvance)
+                    (f32.load (i32.add (call $vGlyphEdgePtr (local.get $iMapBase) (local.get $ii)) (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE)))))))
+              (local.set $iAdv (call $vGlyphAdvancePx (local.get $iMapBase) (local.get $ii)))
+              (if (i32.eq
+                    (call $vGlyphItemKind (local.get $iMapBase) (local.get $ii))
+                    (global.get $INLINE_ITEM_KIND_TEXT))
+                (then
+                  (local.set $iText (call $vGlyphTextAdvancePx (local.get $iMapBase) (local.get $ii)))
+                  (local.set $iAdv (f32.add
+                    (f32.sub (local.get $iAdv) (local.get $iText))
+                    (call $cachedWidthPx
+                      (local.get $iShapePrefix)
+                      (f32.add (local.get $iShapePrefix) (local.get $iText)))))
+                  (local.set $iShapePrefix (f32.add (local.get $iShapePrefix) (local.get $iText)))
+                  ;; Blink also splits a text item where the bidi level
+                  ;; changes ($inlineLineSnappedWidth).
+                  (if (if (result i32) (call $vGlyphContinuesItem (local.get $iMapBase) (local.get $ii) (local.get $iGlyphCount))
+                        (then (i32.ne (call $bidiGlyphLevel (local.get $iMapBase) (local.get $ii))
+                          (call $bidiGlyphLevel (local.get $iMapBase) (i32.add (local.get $ii) (i32.const 1)))))
+                        (else (i32.const 1)))
+                    (then (local.set $iShapePrefix (f32.const 0))))))
+              (local.set $iWordAdvance (f32.add (local.get $iWordAdvance) (local.get $iAdv)))
+              (local.set $iRunAdvance  (f32.add (local.get $iRunAdvance)  (local.get $iAdv)))
+              ;; Collapsible spaces at a line's end hang (CSS Text 3 §4.1.3)
+              ;; and add nothing to its max-content width.
+              (local.set $iTrailing
+                (if (result f32) (call $vGlyphHanging (local.get $iMapBase) (local.get $ii))
+                  (then (f32.add (local.get $iTrailing) (local.get $iAdv)))
+                  (else (f32.const 0))))))
+          (if (call $vGlyphMinContentBreak (local.get $iMapBase) (local.get $ii) (local.get $iGlyphCount))
+            (then
+              (local.set $iMinContent (call $fmax (local.get $iMinContent)
+                (if (result f32) (call $vGlyphHanging (local.get $iMapBase) (local.get $ii))
+                  (then (f32.sub (local.get $iWordAdvance) (local.get $iAdv)))
+                  (else (local.get $iWordAdvance)))))
+              (local.set $iWordAdvance (f32.const 0))))
+          ;; A FORCED break (preserve-mode "\n", <br>) ends the line even
+          ;; for max-content: the stream's max-content is the widest
+          ;; LINE, not the total advance (the scan's own top comment —
+          ;; "forced breaks only" — now that <br> is a real inline
+          ;; forced break, this branch is load-bearing).
+          (if (i32.and
+                (i32.ne
+                  (i32.load8_u (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_KIND)))
+                  (global.get $INLINE_ITEM_KIND_ATOMIC))
+                (i32.ne (i32.and
+                  (call $vGlyphFlags (local.get $iMapBase) (local.get $ii))
+                  (global.get $SHAPED_GLYPH_FLAG_FORCED_BREAK)) (i32.const 0)))
+            (then
+              (local.set $iMaxLine (call $fmax (local.get $iMaxLine)
+                (f32.add (f32.sub (local.get $iRunAdvance) (local.get $iTrailing))
+                  (call $fmax (local.get $iFloatGroup) (local.get $iFloatSum)))))
+              (local.set $iFloatSum (f32.const 0))
+              (local.set $iFloatGroup (f32.const 0))
+              (local.set $iFloatType (i32.const 0))
+              ;; The line after the forced break takes its text-indent.
+              (local.set $iIndent (call $textIndentForLine (local.get $nodePtr) (f32.const 0) (i32.const 0) (i32.const 1)))
+              (local.set $iRunAdvance (local.get $iIndent))
+              (local.set $iWordAdvance (f32.add (local.get $iWordAdvance) (local.get $iIndent)))
+              (local.set $iTrailing (f32.const 0))))
+          (local.set $ii (i32.add (local.get $ii) (i32.const 1)))
+          (br $imloop)))
+        (local.set $iMinContent (call $fmax (local.get $iMinContent) (local.get $iWordAdvance)))
+        (if (i32.eqz (local.get $iPass)) (then (local.set $contentMin (local.get $iMinContent))))
+        (local.set $contentMax (call $fmax (local.get $iMaxLine)
+          (f32.add (f32.sub (local.get $iRunAdvance) (local.get $iTrailing))
+            (call $fmax (local.get $iFloatGroup) (local.get $iFloatSum)))))
+        ;; With a first line, the min-content pass is followed by the
+        ;; max-content one.
+        (if (i32.and (i32.ne (local.get $iFirstLine) (i32.const 0)) (i32.eqz (local.get $iPass)))
+          (then (local.set $iPass (i32.const 1)) (br $iPasses))))
+        (global.set $inlineItemCursor (local.get $savedItemCursor))
+        (global.set $inlineGlyphMapCursor (local.get $savedGlyphMapCursor))
+        (i32.store (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_OFFSET)) (local.get $savedItemOffset))
+        (i32.store (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_COUNT)) (local.get $savedItemCount))
+        (i32.store (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_BASE)) (local.get $savedItemGlyphMapBase))
+        (i32.store (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_COUNT)) (local.get $savedItemGlyphMapCount))
+        (i32.store (i32.add (local.get $itemRunPtr) (global.get $TEXT_RUN_OFFSET_ITEM_STREAM_PASS)) (local.get $savedItemStreamPass))
+        (global.set $inlineEdgeBasis (local.get $savedInlineEdgeBasis))))
+    ;; Size containment: the contents give nothing (see $sizeContainedInline;
+    ;; the children's own intrinsic sizes above stay computed: they still
+    ;; lay out). A grid's sizes above come from its tracks alone.
+    (if (i32.and (local.get $sizeContainedInline) (i32.eqz (local.get $isGrid)))
+      (then
+        (local.set $contentMin (f32.const 0))
+        (local.set $contentMax (f32.const 0))
+        (local.set $contentMaxLayout (f32.const -1))))
+
+    ;; Replaced raster content does not reflow. Its min-content and
+    ;; max-content contributions both use its intrinsic width. The image
+    ;; index identifies this content independently from CSS display.
+    (if (i32.and (i32.eqz (local.get $sizeContainedInline)) (i32.and
+          (i32.ne
+            (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))
+            (global.get $DISPLAY_SVG_SHAPE))
+          (i32.ne
+            (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_IMAGE_INDEX)))
+            (i32.const 0xFFFF))))
+      (then
+        ;; IMAGE_TABLE stores the raw decoded PNG pixel size (1x), registered
+        ;; ONCE per source image and never re-registered per deviceScale —
+        ;; scale it to physical px here like every other length reaching this
+        ;; point (scaleNode in render-scene.js already prescaled box geometry
+        ;; before layout; without this multiply, auto-sized/objectFit:none
+        ;; images render at half size on deviceScale=2 — found via gallery
+        ;; visual inspection, fixed 2026-07-08).
+        (local.set $contentMin (f32.mul (f32.convert_i32_u (i32.load (i32.add
+          (i32.add (global.get $IMAGE_TABLE_BASE)
+            (i32.mul (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_IMAGE_INDEX))) (global.get $IMAGE_TABLE_ENTRY_SIZE)))
+          (global.get $IMAGE_TABLE_OFFSET_WIDTH)))) (f32.convert_i32_s (global.get $deviceScale))))
+        (local.set $contentMax (local.get $contentMin))
+        ;; A definite height, within length min-height and max-height, gives
+        ;; an auto width through the natural ratio (CSS Sizing 4 §5.1): the
+        ;; max-content size is the automatic size (CSS Sizing 3 §5.1), so
+        ;; both contributions take it. A percentage or content keyword bound
+        ;; keeps the natural width.
+        (if (i32.and
+              (i32.and
+                (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG))) (global.get $TAG_AUTO))
+                (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))) (global.get $TAG_LENGTH)))
+              (i32.and
+                (i32.le_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG))) (global.get $TAG_LENGTH))
+                (i32.le_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))) (global.get $TAG_LENGTH))))
+          (then
+            (local.set $imageEntry (i32.add (global.get $IMAGE_TABLE_BASE)
+              (i32.mul (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_IMAGE_INDEX))) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
+            (if (i32.and
+                  (i32.ne (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_WIDTH))) (i32.const 0))
+                  (i32.ne (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_HEIGHT))) (i32.const 0)))
+              (then
+                (local.set $contentMin (f32.div
+                  (f32.mul
+                    (call $clampSize
+                      (call $fmax (f32.const 0)
+                        (f32.sub (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
+                          (select (local.get $edgesY) (f32.const 0) (i32.eq (local.get $boxSizing) (i32.const 1)))))
+                      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG)))
+                      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT)))
+                      (f32.const 0)
+                      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG)))
+                      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT)))
+                      (f32.const 0)
+                      (f32.const 0) (local.get $boxSizing) (local.get $edgesY) (f32.const 0))
+                    (f32.convert_i32_u (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_WIDTH)))))
+                  (f32.convert_i32_u (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_HEIGHT))))))
+                (local.set $contentMax (local.get $contentMin))))))))
+
+    ;; Nested svg root (design/svg-rendering.md): a replaced element, same
+    ;; never-shrinks-below-intrinsic contribution as DISPLAY_IMAGE. Intrinsic
+    ;; width is the viewBox width if present, else the UA default of 300.
+    ;; An outer svg root is default-object content (FLAG_DEFAULT_OBJECT_SIZE
+    ;; below). design/svg-rendering.md invariant 2: viewBox is SCENE INPUT —
+    ;; scaleNode (JS) pre-scales it like every other length field, so this
+    ;; branch must NOT multiply again (double-scale). Only the UA-default 300
+    ;; fallback is an ENGINE-side constant JS cannot pre-scale, so it alone
+    ;; still needs the deviceScale multiply here (same treatment as
+    ;; IMAGE_TABLE's decoded-px dims, which are also engine-side values —
+    ;; see the IMAGE_TABLE comment near NODE_IMAGE_INDEX's contentMin/Max
+    ;; site above for the image case).
+    (if (i32.and (i32.eqz (local.get $sizeContainedInline)) (i32.and
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_SVG_ROOT))
+          (i32.eqz (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_DEFAULT_OBJECT_SIZE)))))
+      (then
+        (local.set $contentMin
+          (if (result f32) (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_HAS_VIEW_BOX)))
+            (then (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_VIEW_BOX_WIDTH))))
+            (else (f32.mul (f32.const 300) (f32.convert_i32_s (global.get $deviceScale))))))
+        (local.set $contentMax (local.get $contentMin))))
+    ;; A text control's content never sizes it: min- and max-content are both
+    ;; its cols- or size-derived intrinsic width. With field-sizing: content
+    ;; (CSS UI 4 §5.1, HTML §15.5.6) its content does: a text field's one
+    ;; line, so both are the content's max-content width; a textarea's
+    ;; content as it wraps.
+    (if (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_TEXT_CONTROL))
+      (then
+        (if (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FIELD_SIZING_CONTENT)))
+          (then
+            (if (f32.eq (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_ROWS))) (f32.const 0))
+              (then (local.set $contentMin (local.get $contentMax)))))
+          (else
+            (local.set $contentMin (call $textControlIntrinsicWidth (local.get $nodePtr)))
+            (local.set $contentMax (local.get $contentMin))))))
+    ;; Replaced content without natural dimensions contributes the width an
+    ;; auto width takes ($defaultObjectWidth); its children never size it.
+    (if (i32.and (i32.eqz (local.get $sizeContainedInline))
+          (i32.ne (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_DEFAULT_OBJECT_SIZE)) (i32.const 0)))
+      (then
+        (local.set $contentMin (call $defaultObjectWidth (local.get $nodePtr) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))
+        (local.set $contentMax (local.get $contentMin))))
+    ;; A select (FLAG_SELECT) is as wide as its widest option label (a
+    ;; menulist's label boxes' or a list box's rows' widest line) rounded up
+    ;; to a whole CSS pixel, and never narrower (Blink's MenuListSelectType
+    ;; options width).
+    (if (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_SELECT))
+      (then
+        (local.set $contentMax (f32.mul
+          (f32.ceil (f32.div (local.get $contentMax) (f32.convert_i32_s (global.get $deviceScale))))
+          (f32.convert_i32_s (global.get $deviceScale))))
+        (local.set $contentMin (local.get $contentMax))
+        (if (f32.ge (local.get $contentMaxLayout) (f32.const 0))
+          (then (local.set $contentMaxLayout (local.get $contentMax))))))
+    ;; A multi-column container's content sizes come from its columns
+    ;; (Blink ColumnLayoutAlgorithm::ComputeMinMaxSizes, after the withdrawn
+    ;; css-sizing-3 multicol intrinsic rules): a non-auto column-width caps
+    ;; min-content and floors max-content; max-content counts every column
+    ;; and gap, min-content only when column-width is auto; an auto
+    ;; column-count counts one column, and a percentage gap resolves against
+    ;; zero. Spanners at any depth of the flow sit outside the columns and
+    ;; add their own sizes.
+    (if (local.get $isMulticolumn)
+      (then
+        (local.set $w (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_COLUMN_WIDTH))))
+        (local.set $multicolumnCount (f32.convert_i32_u
+          (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_COLUMN_COUNT)))))
+        (if (f32.lt (local.get $multicolumnCount) (f32.const 1)) (then (local.set $multicolumnCount (f32.const 1))))
+        (local.set $multicolumnGapExtra (f32.mul (call $multicolumnGap (local.get $nodePtr) (f32.const 0))
+          (f32.sub (local.get $multicolumnCount) (f32.const 1))))
+        (if (f32.gt (local.get $w) (f32.const 0))
+          (then
+            (local.set $contentMin (call $fmin (local.get $contentMin) (local.get $w)))
+            (local.set $contentMax (call $fmax (call $fmax (local.get $contentMax) (local.get $w)) (local.get $contentMin))))
+          (else
+            (local.set $contentMin (f32.add (f32.mul (local.get $contentMin) (local.get $multicolumnCount))
+              (local.get $multicolumnGapExtra)))))
+        (local.set $contentMax (f32.add (f32.mul (local.get $contentMax) (local.get $multicolumnCount))
+          (local.get $multicolumnGapExtra)))
+        (call $intrinsicSpannerSizes (local.get $nodeIndex))
+        (local.set $spannerMax) (local.set $spannerMin)
+        (local.set $contentMin (call $fmax (local.get $contentMin) (local.get $spannerMin)))
+        (local.set $contentMax (call $fmax (local.get $contentMax) (local.get $spannerMax)))))
+    ;; A math box's min- and max-content sizes are the width math layout
+    ;; gives it; an mtd's content is an anonymous mrow (engine-math.watpart).
+    (if (call $mathLaysOutChildren (local.get $nodeIndex)
+          (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+      (then
+        (local.set $contentMax (call $mathMeasure (local.get $nodeIndex)
+          (call $nodeFirstChildIdx (local.get $nodePtr)) (local.get $childCount) (i32.const 0)))
+        (local.set $contentMin (local.get $contentMax))
+        (local.set $contentMaxLayout (f32.const -1))))
+    (if (i32.and (i32.gt_u (local.get $childCount) (i32.const 0))
+          (i32.eq (call $mathTablePart (local.get $nodeIndex)) (global.get $MATH_KIND_CELL)))
+      (then
+        (local.set $contentMax (call $mathMeasure (local.get $nodeIndex)
+          (call $nodeFirstChildIdx (local.get $nodePtr)) (local.get $childCount) (i32.const 1)))
+        (local.set $contentMin (local.get $contentMax))
+        (local.set $contentMaxLayout (f32.const -1))))
+    ;; The box's own intrinsic sizes come from its contents alone; its
+    ;; preferred width below only makes its contributions (CSS Sizing 3 §5.1).
+    (i32.store (i32.add (local.get $intrPtr) (global.get $INTRINSIC_OWN_MIN))
+      (call $pxToLuCeil (f32.add (local.get $contentMin) (local.get $edgesX))))
+    (i32.store (i32.add (local.get $intrPtr) (global.get $INTRINSIC_OWN_MAX))
+      (call $pxToLuCeil (f32.add (local.get $contentMax) (local.get $edgesX))))
+    ;; An explicit length width overrides the content intrinsic (the box doesn't
+    ;; shrink/grow below/above its set width). A percentage remains cyclic in
+    ;; an intrinsic-size query and therefore contributes its content size; the
+    ;; containing algorithm resolves the percentage once its own size is known.
+    (if
+      (i32.and
+        (call $lengthPairIsDefinite (local.get $widthTag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_PERCENT))) (i32.const 0))
+        (i32.ne
+          (i32.load8_u
+            (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))
+          (global.get $DISPLAY_TABLE_CELL)))
+      (then
+        (local.set $w (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH))))
+        ;; border-box sizing: width includes padding+border → content = w - edges.
+        (if (i32.eq (local.get $boxSizing) (i32.const 1))
+          (then (local.set $w (f32.sub (local.get $w) (local.get $edgesX)))))
+        (if (f32.lt (local.get $w) (f32.const 0)) (then (local.set $w (f32.const 0))))
+        ;; A TABLE's specified width is a preferred MINIMUM: the used width is
+        ;; max(specified, grid min), and its min/max-content contribution pins
+        ;; to that used width (Blink resolves the style size, then Encompasses
+        ;; the grid minimum). Floor the override at the already-computed
+        ;; content min (the grid minimum) instead of replacing it.
+        (if (i32.or
+              (i32.eq
+                (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))
+                (global.get $DISPLAY_TABLE))
+              (i32.eq
+                (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))
+                (global.get $DISPLAY_INLINE_TABLE)))
+          (then (local.set $w (call $fmax (local.get $w) (local.get $contentMin)))))
+        (local.set $contentMin (local.get $w))
+        (local.set $contentMax (local.get $w))
+        (if (f32.ge (local.get $contentMaxLayout) (f32.const 0))
+          (then (local.set $contentMaxLayout (local.get $w))))))
+    ;; NOTE: min-width/max-width are deliberately NOT folded into the stored
+    ;; intrinsic min/max here. Per CSS Sizing, min-content/max-content are
+    ;; properties of the box's CONTENT alone; min/max-width are separate
+    ;; constraints applied by whoever RESOLVES a used size against them.
+    ;; $layoutBlock's own width:min-content/max-content path re-clamps via
+    ;; $clampSize right after reading this buffer, so block layout is
+    ;; unaffected either way. But flex-basis:auto (row items, $flexBaseMain)
+    ;; reads this SAME buffer directly as the used flex-basis — and per spec,
+    ;; flex-basis and the automatic minimum (§4.5, already correctly handled
+    ;; by $flexMinMain) are resolved INDEPENDENTLY; min-width must not also be
+    ;; baked into the basis, or it's double-applied AND (worse) it distorts
+    ;; the free-space split among sibling flex items during §9.7 grow/shrink
+    ;; even when the min never ends up binding on the final result. Verified
+    ;; against Chrome: a row-flex item with min-width and flexGrow competing
+    ;; against a sibling grew asymmetrically vs Chrome until this was removed
+    ;; (Slice 5.2 nested-flex fuzz Tree #172 — a nested column-flex item with
+    ;; minWidth:140 whose own max-content was 69: baking min-width in made its
+    ;; basis 140 instead of 69, starving its sibling's share of free space).
+
+    ;; Store the border-box contributions (content + own padding+border), as
+    ;; LU, and stamp validGen = the current generation, with bit 31 set when
+    ;; this node left its spanners out, so future runs can cache-hit.
+    (i32.store (i32.add (local.get $intrPtr) (global.get $INTRINSIC_MIN))
+      ;; CEIL to LU, not round-nearest: Blink's intrinsic inline sizes for
+      ;; text content go through ShapeResult::SnappedWidth =
+      ;; LayoutUnit::FromFloatCeil. For pure box trees every contribution is
+      ;; already LU-exact (sums of LU-grid lengths), so ceil == round there —
+      ;; but a text run's float width ceils UP, and rounding it down instead
+      ;; shifted a flex base by 1 LU and every grow/shrink result with it
+      ;; (6G mechanism case: two text items sharing a row).
+      (call $pxToLuCeil (f32.add (local.get $contentMin) (local.get $edgesX))))
+    (i32.store (i32.add (local.get $intrPtr) (global.get $INTRINSIC_MAX))
+      (call $pxToLuCeil (f32.add (local.get $contentMax) (local.get $edgesX))))
+    (i32.store (i32.add (local.get $intrPtr) (global.get $INTRINSIC_LAYOUT_MAX))
+      (call $pxToLuCeil
+        (f32.add
+          (if (result f32) (f32.ge (local.get $contentMaxLayout) (f32.const 0))
+            (then (local.get $contentMaxLayout))
+            (else (local.get $contentMax)))
+          (local.get $edgesX))))
+    (i32.store (i32.add (local.get $intrPtr) (global.get $INTRINSIC_VALID_GEN))
+      (i32.or (i32.load (i32.add (global.get $HEADER_BASE) (global.get $HEADER_GENERATION)))
+        (i32.shl (local.get $skipsSpanners) (i32.const 31))))
+    (global.set $intrinsicColumnFlow (local.get $inColumnFlow))
+    (local.get $subtreeMaxGen))
+
+  ;; The largest min-content and max-content contributions (px) of the
+  ;; spanners in a multi-column container's flow: its spanner children and
+  ;; the spanners of its spanning ancestors at any depth, as Blink's
+  ;; ColumnLayoutAlgorithm::ComputeSpannersMinMaxSizes. A contribution is
+  ;; the spanner's border box, without its margins, as in Blink. The
+  ;; intrinsic pass computes every spanner before its container.
+  (func $intrinsicSpannerSizes (param $parentIndex i32) (result f32 f32)
+    (local $parentPtr i32) (local $childCount i32) (local $firstChild i32) (local $ci i32)
+    (local $childIndex i32) (local $minimum f32) (local $maximum f32)
+    (local $nestedMin f32) (local $nestedMax f32)
+    (local.set $parentPtr (call $nodePtrOf (local.get $parentIndex)))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $parentPtr) (global.get $NODE_CHILD_COUNT))))
+    (if (i32.eqz (local.get $childCount)) (then (return (f32.const 0) (f32.const 0))))
+    (local.set $firstChild (call $nodeFirstChildIdx (local.get $parentPtr)))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $childCount)))
+      (local.set $childIndex (i32.add (local.get $firstChild) (local.get $ci)))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (if (call $multicolumnIsSpanner (call $nodePtrOf (local.get $childIndex)))
+        (then
+          (local.set $minimum (call $fmax (local.get $minimum)
+            (call $intrinsicContributionPx (local.get $childIndex) (global.get $INTRINSIC_MIN))))
+          (local.set $maximum (call $fmax (local.get $maximum)
+            (call $intrinsicContributionPx (local.get $childIndex) (global.get $INTRINSIC_MAX))))
+          (br $children)))
+      (br_if $children (i32.eqz (call $multicolumnSpannerAncestor (local.get $childIndex))))
+      (call $intrinsicSpannerSizes (local.get $childIndex))
+      (local.set $nestedMax) (local.set $nestedMin)
+      (local.set $minimum (call $fmax (local.get $minimum) (local.get $nestedMin)))
+      (local.set $maximum (call $fmax (local.get $maximum) (local.get $nestedMax)))
+      (br $children)))
+    (local.get $minimum) (local.get $maximum))
+
+  ;; A margin for intrinsic purposes: auto margins contribute 0 (no available
+  ;; space to distribute during measurement); percent margins also contribute 0
+  ;; (no basis). Plain px margins contribute their value.
+  (func $intrinsicMargin (param $nodePtr i32) (param $fieldOff i32) (result f32)
+    (f32.load (i32.add (local.get $nodePtr) (local.get $fieldOff))))
+
+  ;; A box's min-content or max-content CONTRIBUTION in px: its stored
+  ;; border-box intrinsic size ($field: INTRINSIC_MIN or INTRINSIC_MAX)
+  ;; clamped by its min-width and max-width (CSS Sizing 3 §5.1). A content
+  ;; keyword bound is the box's own content size ($intrinsicKeywordBoundPx);
+  ;; a percentage bound has no basis in an intrinsic query and does not
+  ;; clamp.
+  (func $intrinsicContributionPx (param $nodeIndex i32) (param $field i32) (result f32)
+    (local $nodePtr i32) (local $size f32) (local $edges f32) (local $bound f32)
+    (local $boxSizing i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $size (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $nodeIndex)) (local.get $field)))))
+    (local.set $boxSizing (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BOX_SIZING))))
+    (local.set $edges (f32.add
+      (f32.add (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_LEFT))
+        (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_RIGHT)))
+      (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT)))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT))))))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_W_TAG))) (global.get $TAG_LENGTH))
+      (then
+        (local.set $bound (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH))))
+        (if (i32.ne (local.get $boxSizing) (i32.const 1)) (then (local.set $bound (f32.add (local.get $bound) (local.get $edges)))))
+        (if (f32.gt (local.get $size) (local.get $bound)) (then (local.set $size (call $fmax (local.get $bound) (local.get $edges)))))))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_W_TAG))) (global.get $TAG_LENGTH))
+      (then
+        (local.set $bound (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH))))
+        (if (i32.ne (local.get $boxSizing) (i32.const 1)) (then (local.set $bound (f32.add (local.get $bound) (local.get $edges)))))
+        (if (f32.lt (local.get $size) (local.get $bound)) (then (local.set $size (local.get $bound))))))
+    (local.set $bound (call $intrinsicKeywordBoundPx (local.get $nodeIndex) (local.get $field)
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_W_TAG)))))
+    (if (f32.ge (local.get $bound) (f32.const 0))
+      (then (if (f32.gt (local.get $size) (local.get $bound)) (then (local.set $size (local.get $bound))))))
+    (local.set $bound (call $intrinsicKeywordBoundPx (local.get $nodeIndex) (local.get $field)
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_W_TAG)))))
+    (if (f32.gt (local.get $size) (local.get $bound)) (then (return (local.get $size))))
+    (call $fmax (local.get $size) (local.get $bound)))
+
+  ;; The border-box width in px that a min-content, max-content or
+  ;; fit-content bound (tag $tag) gives in the $field contribution of a box,
+  ;; or -1 for another tag. fit-content is min-content in a min-content
+  ;; contribution and max-content in a max-content one (CSS Sizing 3 §5.1).
+  (func $intrinsicKeywordBoundPx (param $nodeIndex i32) (param $field i32) (param $tag i32) (result f32)
+    (local $own i32)
+    (local.set $own (call $intrinsicPtrOf (local.get $nodeIndex)))
+    (if (i32.eq (local.get $tag) (global.get $TAG_MIN_CONTENT))
+      (then (return (call $luToPx (i32.load (i32.add (local.get $own) (global.get $INTRINSIC_OWN_MIN)))))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_MAX_CONTENT))
+      (then (return (call $luToPx (i32.load (i32.add (local.get $own) (global.get $INTRINSIC_OWN_MAX)))))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_FIT_CONTENT))
+      (then (return (call $luToPx (i32.load (i32.add (local.get $own)
+        (select (global.get $INTRINSIC_OWN_MIN) (global.get $INTRINSIC_OWN_MAX)
+          (i32.eq (local.get $field) (global.get $INTRINSIC_MIN)))))))))
+    (f32.const -1))
+
+  ;; Column-wrap max-content width, given an ALREADY-RESOLVED main-axis
+  ;; (height) budget. Factored out of $computeIntrinsic's column-wrap branch
+  ;; so BOTH call sites share one line-breaking implementation:
+  ;;   1. $computeIntrinsic (pre-layout pass): budget = this node's own
+  ;;      style-derived height/max-height, clamped by its own min/max-height.
+  ;;      This can be WRONG if the node's real height later comes from
+  ;;      flex-grow at ITS OWN parent level (not knowable pre-layout — same
+  ;;      limitation Blink has; ComputeMinMaxSizeOfMultilineColumnContainer
+  ;;      returns depends_on_block_constraints=true for exactly this reason).
+  ;;   2. $layoutFlex's non-stretch auto-cross resolve ($xrloop, during actual
+  ;;      layout): budget = the item's TRUE flex-resolved main size (already
+  ;;      known at that point, via Pass B) — this is the CORRECT value and
+  ;;      the one Blink effectively uses once real layout selects it, so
+  ;;      calling this again here re-measures against reality and fixes the
+  ;;      Slice 5.2 fuzz cases where the intrinsic pre-pass guessed wrong
+  ;;      (grown/shrunk column-wrap item nested under another flex container).
+  ;; See Blink flex_layout_algorithm.cc ComputeMinMaxSizeOfMultilineColumnContainer.
+  (func $columnWrapMaxContent (param $nodeIndex i32) (param $budget f32) (result f32)
+    (local $nodePtr i32) (local $childCount i32) (local $firstChild i32)
+    (local $ci i32) (local $childIdx i32) (local $childPtr i32)
+    (local $rowGap f32) (local $colGap f32)
+    (local $cEdgesMain f32) (local $cBasisTag i32) (local $cBase f32) (local $cMarginMain f32)
+    (local $lineMain f32) (local $lineCross f32) (local $lines i32) (local $firstLineItem i32)
+    (local $contentMax f32) (local $w f32)
+    (local.set $nodePtr (i32.add (global.get $LAYOUT_BUFFER_BASE)
+      (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE))))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (local.set $contentMax (f32.const 0))
+    (if (i32.eqz (local.get $childCount)) (then (return (local.get $contentMax))))
+    (local.set $firstChild (i32.div_u
+      (i32.sub (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_OFFSET)))
+               (global.get $LAYOUT_BUFFER_BASE))
+      (global.get $NODE_SIZE)))
+    (local.set $rowGap (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_ROW_GAP)))
+    (local.set $colGap (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_COLUMN_GAP)))
+    (local.set $lineMain (f32.const 0))
+    (local.set $lineCross (f32.const 0))
+    (local.set $lines (i32.const 0))
+    (local.set $firstLineItem (i32.const 0))
+    (local.set $ci (i32.const 0))
+    (block $lbdone (loop $lbloop
+      (br_if $lbdone (i32.ge_u (local.get $ci) (local.get $childCount)))
+      (local.set $childIdx (i32.add (local.get $firstChild) (local.get $ci)))
+      (local.set $childPtr (i32.add (global.get $LAYOUT_BUFFER_BASE)
+        (i32.mul (local.get $childIdx) (global.get $NODE_SIZE))))
+      (if (i32.lt_u (call $flowPosition (local.get $childPtr))
+                    (global.get $POS_ABSOLUTE))
+        (then
+          (local.set $cEdgesMain (f32.add
+            (f32.add (f32.load (i32.add (local.get $childPtr) (global.get $NODE_BORDER_TOP)))
+                     (f32.load (i32.add (local.get $childPtr) (global.get $NODE_BORDER_BOTTOM))))
+            (f32.add (call $usedFixedLength (local.get $childPtr) (global.get $NODE_PAD_TOP))
+                     (call $usedFixedLength (local.get $childPtr) (global.get $NODE_PAD_BOTTOM)))))
+          (local.set $cBasisTag (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_FLEX_BASIS_TAG))))
+          ;; measuredMain -1: this estimator keeps the pre-6G edges fallback
+          ;; for auto-basis/auto-height items (a nested measure here would
+          ;; recurse inside the intrinsic pass; revisit if a column-wrap +
+          ;; text fuzz case ever diverges on it).
+          (local.set $cBase (call $flexBaseMain (local.get $childIdx) (local.get $childPtr)
+            (i32.const 0) (local.get $cBasisTag) (f32.const 0) (local.get $cEdgesMain)
+            (f32.const -1)))
+          (local.set $cMarginMain (f32.add
+            (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_TOP))
+            (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_BOTTOM))))
+          (local.set $cBase (f32.add (local.get $cBase) (local.get $cMarginMain)))
+          ;; Greedy break: if adding this item (plus the gap before it, if not
+          ;; first-on-line) would overflow the budget, close the current line.
+          (if (i32.and
+                (i32.gt_u (local.get $ci) (local.get $firstLineItem))
+                (f32.gt (f32.add (f32.add (local.get $lineMain) (local.get $rowGap)) (local.get $cBase))
+                        (local.get $budget)))
+            (then
+              (local.set $contentMax (f32.add (local.get $contentMax) (local.get $lineCross)))
+              (local.set $lines (i32.add (local.get $lines) (i32.const 1)))
+              (local.set $lineMain (f32.const 0))
+              (local.set $lineCross (f32.const 0))
+              (local.set $firstLineItem (local.get $ci))))
+          (if (i32.gt_u (local.get $ci) (local.get $firstLineItem))
+            (then (local.set $lineMain (f32.add (local.get $lineMain) (local.get $rowGap)))))
+          (local.set $lineMain (f32.add (local.get $lineMain) (local.get $cBase)))
+          ;; This item's cross-axis (width) contribution: its OWN max-content
+          ;; (border-box) + horizontal margins.
+          (local.set $w (f32.add
+            (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MAX))))
+            (f32.add (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_LEFT))
+                     (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_RIGHT)))))
+          (if (f32.gt (local.get $w) (local.get $lineCross)) (then (local.set $lineCross (local.get $w))))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $lbloop)))
+    ;; Close the final (in-progress) line.
+    (if (i32.gt_u (local.get $childCount) (local.get $firstLineItem))
+      (then
+        (local.set $contentMax (f32.add (local.get $contentMax) (local.get $lineCross)))
+        (local.set $lines (i32.add (local.get $lines) (i32.const 1)))))
+    ;; Gaps BETWEEN lines/columns: column-gap (cross axis for column flex).
+    (if (i32.gt_u (local.get $lines) (i32.const 1))
+      (then (local.set $contentMax (f32.add (local.get $contentMax)
+        (f32.mul (local.get $colGap) (f32.convert_i32_s (i32.sub (local.get $lines) (i32.const 1))))))))
+    (local.get $contentMax))
+
+  ;; --- Margin-set helpers (Slice 3 collapsing) ---
+  ;; A margin set is {posMax, negMin}; the resolved (collapsed) value is
+  ;; posMax + negMin. A plain margin m becomes {max(0,m), min(0,m)}. Collapsing
+  ;; two sets is {max(pa,pb), min(na,nb)}.
+  (func $marginPos (param $m f32) (result f32)
+    (if (result f32) (f32.gt (local.get $m) (f32.const 0)) (then (local.get $m)) (else (f32.const 0))))
+  (func $marginNeg (param $m f32) (result f32)
+    (if (result f32) (f32.lt (local.get $m) (f32.const 0)) (then (local.get $m)) (else (f32.const 0))))
+  (func $fmax (param $a f32) (param $b f32) (result f32)
+    (if (result f32) (f32.gt (local.get $a) (local.get $b)) (then (local.get $a)) (else (local.get $b))))
+  (func $fmin (param $a f32) (param $b f32) (result f32)
+    (if (result f32) (f32.lt (local.get $a) (local.get $b)) (then (local.get $a)) (else (local.get $b))))
+
+  ;; The advance of one character $codePoint (ASCII) in the node's primary
+  ;; face, in px at the node's size and variations, and its glyph id (0:
+  ;; the face has no glyph for it). With $styled, the node's font features
+  ;; shape it and its letter-spacing follows it, as Blink's text width of a
+  ;; one-character run; without, it is the face's glyph advance.
+  (func $textControlAdvance (param $nodePtr i32) (param $codePoint i32) (param $styled i32) (result f32 i32)
+    (local $fontPtr i32) (local $hbFont i32) (local $upem i32)
+    (local $textPtr i32) (local $buffer i32) (local $lenPtr i32)
+    (local $features i32) (local $featureCount i32)
+    (local $advance f32) (local $glyph i32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (local.set $hbFont (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))))
+    (local.set $upem (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM))))
+    ;; The node's optical size (CSS px), weight and width, as $shapeTextRun applies.
+    (call $fontApplyVariations (local.get $fontPtr)
+      (f32.div
+        (call $adjustedFontSize (local.get $nodePtr) (call $nodePrimaryFont (local.get $nodePtr)))
+        (f32.convert_i32_s (global.get $deviceScale)))
+      (i32.const 0) (call $nodeShapeContext (local.get $nodePtr)))
+    (if (local.get $styled)
+      (then
+        (local.set $featureCount (call $shapeFeaturesBuild (local.get $nodePtr)))
+        (local.set $features (global.get $shapeFeatures))))
+    (local.set $textPtr (call $hb_malloc (i32.const 1)))
+    (i32.store8 (local.get $textPtr) (local.get $codePoint))
+    (local.set $buffer (call $hb_buffer_create))
+    (call $hb_buffer_add_utf8 (local.get $buffer) (local.get $textPtr) (i32.const 1) (i32.const 0) (i32.const 1))
+    (call $hb_buffer_guess_segment_properties (local.get $buffer))
+    (call $hb_shape (local.get $hbFont) (local.get $buffer) (local.get $features) (local.get $featureCount))
+    (local.set $lenPtr (call $hb_malloc (i32.const 4)))
+    (local.set $advance (f32.mul
+      (f32.convert_i32_s (i32.load (call $hb_buffer_get_glyph_positions (local.get $buffer) (local.get $lenPtr))))
+      (f32.div (call $usedFontSize (local.get $nodePtr)) (f32.convert_i32_u (local.get $upem)))))
+    (local.set $glyph (i32.load (call $hb_buffer_get_glyph_infos (local.get $buffer) (local.get $lenPtr))))
+    (call $hb_free (local.get $lenPtr))
+    (call $hb_buffer_destroy (local.get $buffer))
+    (call $hb_free (local.get $textPtr))
+    (if (local.get $styled)
+      (then (local.set $advance (f32.add (local.get $advance)
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_LETTER_SPACING)))))))
+    (local.get $advance) (local.get $glyph))
+
+  ;; Blink's average character width of a text control
+  ;; (layout_text_control::GetAvgCharWidth), and whether it is the font's
+  ;; own average (HasValidAvgCharWidth). The font's average is, on the
+  ;; oracle's platform, the advance of "x", kept when its fraction is below
+  ;; one half and rounded up otherwise: max(width, roundf(width)). Blink
+  ;; does not trust it when the first family is one of
+  ;; kFontFamiliesWithInvalidCharWidth (the record's
+  ;; NODE_TEXT_CONTROL_INVALID_AVERAGE_FAMILY), or when it is more than 1.7
+  ;; times the advance of "0" (fonts that match it to CJK full-width
+  ;; characters; a face without "0" takes half an em for it). Then the
+  ;; average is the unrounded width of the text "0" in the node's style.
+  (func $textControlAverageCharWidth (param $nodePtr i32) (result f32 i32)
+    (local $average f32) (local $zero f32) (local $glyph i32)
+    (call $textControlAdvance (local.get $nodePtr) (i32.const 120) (i32.const 0))
+    (drop)
+    (local.set $average)
+    (call $textControlAdvance (local.get $nodePtr) (i32.const 48) (i32.const 0))
+    (local.set $glyph)
+    (local.set $zero)
+    (if (i32.eqz (local.get $glyph))
+      (then (local.set $zero (f32.mul (call $usedFontSize (local.get $nodePtr)) (f32.const 0.5)))))
+    (if (i32.and
+          (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_INVALID_AVERAGE_FAMILY))))
+          (i32.eqz (f32.gt (local.get $average) (f32.mul (local.get $zero) (f32.const 1.7)))))
+      (then
+        (return
+          (call $fmax (local.get $average) (f32.floor (f32.add (local.get $average) (f32.const 0.5))))
+          (i32.const 1))))
+    (call $textControlAdvance (local.get $nodePtr) (i32.const 48) (i32.const 1))
+    (drop)
+    (i32.const 0))
+
+  ;; <textarea> and text field intrinsic content width (FLAG_TEXT_CONTROL).
+  ;; A textarea (Blink's TextAreaIntrinsicInlineSize): ceil(average
+  ;; character width x cols) plus the record's inline scrollbar term. A text
+  ;; field, whose record has rows 0 (Blink's TextFieldIntrinsicInlineSize):
+  ;; ceil(average character width x size + max(0, maximum character width
+  ;; - average character width)), plus the record's inline term: a search
+  ;; field's gives back the padding it reserves for its clear button. The
+  ;; maximum character width is, on the oracle's platform, the font's
+  ;; ascent rounded to a whole pixel (SimpleFontData::PlatformInit), and 0
+  ;; when the average is not the font's own.
+  (func $textControlIntrinsicWidth (param $nodePtr i32) (result f32)
+    (local $average f32) (local $valid i32) (local $fontPtr i32) (local $ascent f32)
+    (call $textControlAverageCharWidth (local.get $nodePtr))
+    (local.set $valid)
+    (local.set $average)
+    (if (f32.gt (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_ROWS))) (f32.const 0))
+      (then
+        (return (f32.add
+          (f32.ceil (f32.mul (local.get $average)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_COLS)))))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_INLINE_SCROLLBAR)))))))
+    (if (local.get $valid)
+      (then
+        (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+        (local.set $ascent (call $fontMetricPx
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_ASCENDER)))
+          (f32.div (call $usedFontSize (local.get $nodePtr))
+            (f32.convert_i32_u (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM)))))))))
+    (call $fmax (f32.const 0) (f32.add
+      (f32.ceil (f32.add
+        (f32.mul (local.get $average)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_COLS))))
+        (call $fmax (f32.sub (local.get $ascent) (local.get $average)) (f32.const 0))))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_INLINE_SCROLLBAR))))))
+
+  ;; A textarea's intrinsic content height (Blink's TextAreaIntrinsicBlockSize):
+  ;; the used line height x rows plus the record's block scrollbar term.
+  (func $textareaIntrinsicHeight (param $nodePtr i32) (result f32)
+    (local $lineHeight f32)
+    (call $textLineMetrics (local.get $nodePtr))
+    (drop) (local.set $lineHeight) (drop) (drop)
+    (f32.add
+      (f32.mul (local.get $lineHeight)
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_ROWS))))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_CONTROL_BLOCK_SCROLLBAR)))))
+
+  ;; The height of one option row of a list box select under the
+  ;; user-agent option rule (core/dom/user-agent.css): an option is at
+  ;; least 1.2em tall with a normal line height, plus its 0.375em of block
+  ;; padding on each side. The normal line height is the select font's
+  ;; ascent, descent and line gap, each rounded as $textLineMetrics rounds
+  ;; them.
+  (func $listBoxRowHeight (param $nodePtr i32) (result f32)
+    (local $fontPtr i32) (local $fontSize f32) (local $scale f32) (local $normal f32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (local.set $fontSize (call $usedFontSize (local.get $nodePtr)))
+    (local.set $scale (f32.div (local.get $fontSize)
+      (f32.convert_i32_u (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM))))))
+    (local.set $normal (f32.add (f32.add
+      (call $fontMetricPx (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_ASCENDER))) (local.get $scale))
+      (call $textDescentPx (local.get $nodePtr)))
+      (call $fontMetricPx (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_LINE_GAP))) (local.get $scale))))
+    (f32.add (call $fmax (local.get $normal) (f32.mul (f32.const 1.2) (local.get $fontSize)))
+      (f32.mul (f32.const 0.75) (local.get $fontSize))))
+
+  ;; The box sizing a preferred aspect ratio relates (Blink's
+  ;; BoxSizingForAspectRatio): box-sizing for a ratio alone (ASPECT_RATIO_HAS
+  ;; 1), the content box for auto && <ratio> (2).
+  (func $aspectRatioBoxSizing (param $nodePtr i32) (param $boxSizing i32) (result i32)
+    (if (result i32) (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))) (i32.const 1))
+      (then (local.get $boxSizing))
+      (else (i32.const 0))))
+
+  ;; The content height that a content width gives through the node's
+  ;; preferred aspect ratio (Blink's BlockSizeFromAspectRatio), floored to
+  ;; the layout unit. A border-box ratio relates the border boxes.
+  (func $aspectRatioContentHeight
+    (param $nodePtr i32) (param $contentW f32) (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32)
+    (result f32)
+    (local $ratioWidth f32) (local $ratioHeight f32)
+    (local.set $ratioWidth (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_W))))
+    (local.set $ratioHeight (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_H))))
+    (if (result f32) (i32.eq (call $aspectRatioBoxSizing (local.get $nodePtr) (local.get $boxSizing)) (i32.const 1))
+      (then (call $fmax
+        (f32.sub
+          (call $ratioBlockSize (f32.add (local.get $contentW) (local.get $edgesX))
+            (local.get $ratioWidth) (local.get $ratioHeight))
+          (local.get $edgesY))
+        (f32.const 0)))
+      (else (call $ratioBlockSize (local.get $contentW) (local.get $ratioWidth) (local.get $ratioHeight)))))
+
+  ;; The content width that a content height gives through the node's
+  ;; preferred aspect ratio (Blink's InlineSizeFromAspectRatio), floored to
+  ;; the layout unit.
+  (func $aspectRatioContentWidth
+    (param $nodePtr i32) (param $contentH f32) (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32)
+    (result f32)
+    (local $ratioWidth f32) (local $ratioHeight f32)
+    (local.set $ratioWidth (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_W))))
+    (local.set $ratioHeight (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_H))))
+    (if (result f32) (i32.eq (call $aspectRatioBoxSizing (local.get $nodePtr) (local.get $boxSizing)) (i32.const 1))
+      (then (call $fmax
+        (f32.sub
+          (call $ratioInlineSize (f32.add (local.get $contentH) (local.get $edgesY))
+            (local.get $ratioWidth) (local.get $ratioHeight))
+          (local.get $edgesX))
+        (f32.const 0)))
+      (else (call $ratioInlineSize (local.get $contentH) (local.get $ratioWidth) (local.get $ratioHeight)))))
+
+  ;; Replaced content without natural dimensions (FLAG_DEFAULT_OBJECT_SIZE:
+  ;; video, iframe, embed, object; CSS 2.1 §10.3.2, css-images-3 §4.3).
+  ;; The content width an auto width takes: a length height through the
+  ;; preferred aspect ratio ($aspectRatioContentWidth), else the default
+  ;; object size's 300px.
+  (func $defaultObjectWidth (param $nodePtr i32) (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32) (result f32)
+    (local $contentH f32)
+    (if (i32.or
+          (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))))
+          (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))) (global.get $TAG_LENGTH)))
+      (then (return (f32.mul (f32.const 300) (f32.convert_i32_s (global.get $deviceScale))))))
+    (local.set $contentH (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))))
+    (if (i32.eq (local.get $boxSizing) (i32.const 1))
+      (then (local.set $contentH (call $fmax (f32.sub (local.get $contentH) (local.get $edgesY)) (f32.const 0)))))
+    (call $aspectRatioContentWidth (local.get $nodePtr) (local.get $contentH)
+      (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))
+
+  ;; Whether an auto width of default-object-size content fills the
+  ;; available space: with a preferred aspect ratio and no length height,
+  ;; the width is the stretch-fit size and the height follows from it.
+  (func $defaultObjectStretches (param $nodePtr i32) (result i32)
+    (i32.and
+      (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))) (i32.const 0))
+      (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))) (global.get $TAG_LENGTH))))
+
+  ;; A natural size of replaced content on the axis of $axisBit
+  ;; (SIZE_CONTAINMENT_INLINE or SIZE_CONTAINMENT_BLOCK): $natural, or 0
+  ;; when the box has size containment on that axis, which sizes it as if
+  ;; it had no natural dimensions (CSS Containment 2 §3.2).
+  (func $sizeContainedNatural (param $nodePtr i32) (param $axisBit i32) (param $natural f32) (result f32)
+    (select (f32.const 0) (local.get $natural)
+      (i32.ne (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SIZE_CONTAINMENT))) (local.get $axisBit))
+        (i32.const 0))))
+
+  ;; Replaced-box sizing (CSS 2.1 §10.3.2/§10.6.2 + css-sizing-4 §5.2's
+  ;; min/max-transfer-through-ratio table), shared by DISPLAY_IMAGE
+  ;; (Slice P5b) and the svg-root sizing. Runs BEFORE
+  ;; $layoutBlock's normal width/height resolution: pre-resolves an AUTO
+  ;; width/height into an explicit TAG_LENGTH value (content-box px, same
+  ;; convention $layoutBlock already expects from a literal length) when
+  ;; the node has a known intrinsic size, then returns — leaving
+  ;; $layoutBlock's own TAG_AUTO/TAG_LENGTH machinery completely
+  ;; untouched for a node whose width/height were already both explicit,
+  ;; and untouched for every non-replaced node (this function is never
+  ;; called for them at all).
+  ;;
+  ;; Precondition: caller has already confirmed this node has a usable
+  ;; intrinsic size (e.g. DISPLAY_IMAGE with NODE_IMAGE_INDEX != 0xFFFF)
+  ;; before calling — there's no "no intrinsic size, ratio only" case for
+  ;; a raster image (unlike SVG without width/height/viewBox), so that
+  ;; branch of the CSS algorithm isn't needed here; if a future caller
+  ;; (svg root) has an intrinsic RATIO but no intrinsic SIZE, extend this
+  ;; function rather than duplicating the ratio-transfer logic elsewhere.
+  ;;
+  ;; $cbWidth: containing-block content width, for resolving % width and
+  ;; as the min/max-width clamp basis (matches $layoutBlock's own
+  ;; clamp-basis convention — see $clampSize's call sites).
+  ;; $cbHeightDef/$cbHeight: whether the containing block's height is
+  ;; definite, and that height, against which a percentage height and
+  ;; min/max-height resolve (CSS 2 §10.5); a percentage height against an
+  ;; indefinite height behaves as auto.
+  ;;
+  ;; Returns the automatic content height: the height the box takes with
+  ;; an auto height at its width, without min/max-height, which is its
+  ;; min-content and max-content block size (CSS Sizing 3 §5.1) and so the
+  ;; bound of a content keyword min-height or max-height.
+  (func $resolveReplacedSize
+    (param $nodeIndex i32) (param $intrinsicW f32) (param $intrinsicH f32) (param $cbWidth f32)
+    (param $cbHeightDef i32) (param $cbHeight f32)
+    (result f32)
+    (local $nodePtr i32) (local $widthTag i32) (local $heightTag i32)
+    (local $ratioWidth f32) (local $ratioHeight f32) (local $preferredRatio i32)
+    (local $w f32) (local $h f32)
+    (local $minWTag i32) (local $minWVal f32) (local $maxWTag i32) (local $maxWVal f32)
+    (local $minHTag i32) (local $minHVal f32) (local $maxHTag i32) (local $maxHVal f32)
+    (local $clampedW f32) (local $widthFollows i32)
+    (local $automaticW f32) (local $automaticH f32)
+
+    (local.set $nodePtr (i32.add (global.get $LAYOUT_BUFFER_BASE)
+      (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE))))
+    (local.set $widthTag  (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG))))
+    (local.set $heightTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))))
+
+    ;; A min-content, max-content or fit-content size of a replaced
+    ;; element is its automatic size. Its intrinsic sizes are the size it
+    ;; takes with an auto preferred size, without a minimum or maximum in
+    ;; that axis (CSS Sizing 3 §5.1), and they are equal, so fit-content
+    ;; gives the same size; in the block axis the three keywords are the
+    ;; automatic size (§3.2). The auto branches below write both tags.
+    (if (call $sizeTagIsContentKeyword (local.get $widthTag))
+      (then (local.set $widthTag (global.get $TAG_AUTO))))
+    (if (call $sizeTagIsContentKeyword (local.get $heightTag))
+      (then (local.set $heightTag (global.get $TAG_AUTO))))
+    ;; A percentage height against a containing block of indefinite height
+    ;; behaves as auto (CSS 2 §10.5).
+    (if (i32.and
+          (i32.or (i32.eq (local.get $heightTag) (global.get $TAG_PERCENT))
+            (i32.eq (local.get $heightTag) (global.get $TAG_CALC_PAIR)))
+          (i32.eqz (call $lengthPairIsDefinite (local.get $heightTag)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT)))
+            (local.get $cbHeightDef))))
+      (then (local.set $heightTag (global.get $TAG_AUTO))))
+
+    ;; aspect-ratio: <ratio> (ASPECT_RATIO_HAS 1) replaces the natural
+    ;; ratio (CSS Sizing 4 §5.1); auto && <ratio> (2) yields to it, and this
+    ;; function only runs for content with a natural size. A size from the
+    ;; ratio floors to the layout unit ($ratioBlockSize, $ratioInlineSize).
+    (local.set $preferredRatio (i32.eq
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))) (i32.const 1)))
+    (if (local.get $preferredRatio)
+      (then
+        (local.set $ratioWidth (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_W))))
+        (local.set $ratioHeight (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_H)))))
+      (else
+        (local.set $ratioWidth (local.get $intrinsicW))
+        (local.set $ratioHeight (local.get $intrinsicH))))
+
+    (local.set $minWTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_W_TAG))))
+    (local.set $minWVal (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH))))
+    (local.set $maxWTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_W_TAG))))
+    (local.set $maxWVal (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH))))
+
+    ;; The automatic height: with an auto height, the width is the
+    ;; specified one, else the natural width, within min/max-width; the
+    ;; height follows from it through the ratio, except that the natural
+    ;; height stands with the natural width under the natural ratio (CSS 2
+    ;; §10.3.2, §10.6.2). A min-content, max-content or fit-content
+    ;; min/max-width bounds by the natural width, the box's own intrinsic
+    ;; inline size ($computeIntrinsic), here and below.
+    (local.set $automaticW
+      (if (result f32) (i32.eq (local.get $widthTag) (global.get $TAG_AUTO))
+        (then (local.get $intrinsicW))
+        (else (call $resolveLengthPair (local.get $widthTag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_PERCENT)))
+          (local.get $cbWidth)))))
+    (local.set $automaticW (call $clampSize (local.get $automaticW)
+      (local.get $minWTag) (local.get $minWVal)
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH_PERCENT)))
+      (local.get $maxWTag) (local.get $maxWVal)
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH_PERCENT)))
+      (local.get $cbWidth) (i32.const 0) (f32.const 0) (local.get $intrinsicW)))
+    (local.set $automaticH
+      (if (result f32)
+        (i32.and
+          (i32.or
+            (i32.or (i32.ne (local.get $widthTag) (global.get $TAG_AUTO)) (local.get $preferredRatio))
+            (f32.ne (local.get $automaticW) (local.get $intrinsicW)))
+          (i32.and (f32.gt (local.get $ratioWidth) (f32.const 0)) (f32.gt (local.get $ratioHeight) (f32.const 0))))
+        (then (call $ratioBlockSize (local.get $automaticW) (local.get $ratioWidth) (local.get $ratioHeight)))
+        (else (local.get $intrinsicH))))
+
+    ;; Both already explicit (a length, a percentage or a calc() pair) —
+    ;; nothing to derive from intrinsic size or ratio; leave both tags
+    ;; exactly as authored.
+    (if (i32.and
+          (i32.or (i32.or (i32.eq (local.get $widthTag) (global.get $TAG_LENGTH)) (i32.eq (local.get $widthTag) (global.get $TAG_PERCENT)))
+            (i32.eq (local.get $widthTag) (global.get $TAG_CALC_PAIR)))
+          (i32.or (i32.or (i32.eq (local.get $heightTag) (global.get $TAG_LENGTH)) (i32.eq (local.get $heightTag) (global.get $TAG_PERCENT)))
+            (i32.eq (local.get $heightTag) (global.get $TAG_CALC_PAIR))))
+      (then (return (local.get $automaticH))))
+
+    (if (i32.ne (local.get $widthTag) (global.get $TAG_AUTO))
+      (then
+        ;; width explicit, height auto → height = resolved-width / ratio.
+        (local.set $w (call $resolveLengthPair (local.get $widthTag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_PERCENT)))
+          (local.get $cbWidth)))
+        (local.set $h (call $ratioBlockSize (local.get $w) (local.get $ratioWidth) (local.get $ratioHeight)))
+        (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)) (global.get $TAG_LENGTH))
+        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (local.get $h)))
+      (else
+        (if (i32.ne (local.get $heightTag) (global.get $TAG_AUTO))
+          (then
+            ;; height explicit, width auto → width = resolved-height * ratio;
+            ;; a percentage height resolves against the containing block's
+            ;; definite height.
+            (local.set $h (call $resolveLengthPair (local.get $heightTag)
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT)))
+              (local.get $cbHeight)))
+            (local.set $w (call $ratioInlineSize (local.get $h) (local.get $ratioWidth) (local.get $ratioHeight)))
+            (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG)) (global.get $TAG_LENGTH))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (local.get $w))
+            (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)) (global.get $TAG_LENGTH))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (local.get $h))
+            (local.set $widthTag (global.get $TAG_LENGTH))
+            (local.set $widthFollows (i32.const 1)))
+          (else
+            ;; Both auto: the natural width (CSS 2 §10.3.2), and the natural
+            ;; height, or under a preferred aspect ratio the height that
+            ;; ratio gives that width (CSS Sizing 4 §5.1).
+            (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG)) (global.get $TAG_LENGTH))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (local.get $intrinsicW))
+            (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)) (global.get $TAG_LENGTH))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))
+              (if (result f32) (local.get $preferredRatio)
+                (then (call $ratioBlockSize (local.get $intrinsicW) (local.get $ratioWidth) (local.get $ratioHeight)))
+                (else (local.get $intrinsicH))))
+            (local.set $widthTag (global.get $TAG_LENGTH))
+            (local.set $widthFollows (i32.const 1))))))
+
+    ;; css-sizing-4 §5.2 min/max-transfer-through-ratio: clamp the width to
+    ;; min/max-width; an auto height then follows the CLAMPED width through
+    ;; the ratio, while a specified height stands (the ratio transfers only
+    ;; into an auto size). The both-explicit early-return above already
+    ;; skipped this entirely; the both-auto branch set widthTag=TAG_LENGTH
+    ;; too, and its clamped width gives the height as well.
+    (if (i32.eq (local.get $widthTag) (global.get $TAG_LENGTH))
+      (then
+        (local.set $clampedW (call $clampSize
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
+          (local.get $minWTag) (local.get $minWVal)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH_PERCENT)))
+          (local.get $maxWTag) (local.get $maxWVal)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH_PERCENT)))
+          (local.get $cbWidth) (i32.const 0) (f32.const 0)
+          (local.get $intrinsicW)))
+        (if (f32.ne (local.get $clampedW) (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH))))
+          (then
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (local.get $clampedW))
+            (if (i32.eq (local.get $heightTag) (global.get $TAG_AUTO))
+              (then
+                (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))
+                  (call $ratioBlockSize (local.get $clampedW) (local.get $ratioWidth) (local.get $ratioHeight)))))))))
+
+    ;; Height min/max clamp, against the containing block's height. A
+    ;; min-content, max-content or fit-content bound is the automatic
+    ;; height (CSS Sizing 3 §5.1), not the current one: a height of 0 with
+    ;; min-height: max-content takes the natural height. A percentage
+    ;; against an indefinite height leaves min-height 0 and max-height
+    ;; none (CSS 2 §10.7).
+    (local.set $minHTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG))))
+    (local.set $minHVal (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT))))
+    (local.set $maxHTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))))
+    (local.set $maxHVal (f32.load    (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT))))
+    (if (i32.eqz (i32.or (call $blockSizeTagStands (local.get $minHTag))
+          (call $lengthPairIsDefinite (local.get $minHTag)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT)))
+            (local.get $cbHeightDef))))
+      (then (local.set $minHTag (global.get $TAG_AUTO))))
+    (if (i32.eqz (i32.or (call $blockSizeTagStands (local.get $maxHTag))
+          (call $lengthPairIsDefinite (local.get $maxHTag)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
+            (local.get $cbHeightDef))))
+      (then (local.set $maxHTag (global.get $TAG_AUTO))))
+    (local.set $h (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))))
+    (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))
+      (call $clampSize
+        (local.get $h)
+        (local.get $minHTag) (local.get $minHVal)
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT)))
+        (local.get $maxHTag) (local.get $maxHVal)
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
+        (local.get $cbHeight) (i32.const 0) (f32.const 0)
+        (local.get $automaticH)))
+    ;; An auto width follows a height that its min/max changed through the
+    ;; ratio (CSS 2 §10.4, the constraint table for replaced elements),
+    ;; within its own min/max.
+    (if (i32.and
+          (i32.and (local.get $widthFollows)
+            (f32.ne (local.get $h) (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))))
+          (i32.and (f32.gt (local.get $ratioWidth) (f32.const 0)) (f32.gt (local.get $ratioHeight) (f32.const 0))))
+      (then
+        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH))
+          (call $clampSize
+            (f32.div (f32.mul (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))) (local.get $ratioWidth))
+              (local.get $ratioHeight))
+            (local.get $minWTag) (local.get $minWVal)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH_PERCENT)))
+            (local.get $maxWTag) (local.get $maxWVal)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH_PERCENT)))
+            (local.get $cbWidth) (i32.const 0) (f32.const 0)
+            (local.get $intrinsicW)))))
+    (local.get $automaticH))
+
+  ;; object-fit/object-position (P5b, css-images-3 §3): computes the
+  ;; "concrete object size" for $fitMode, positions it within the content
+  ;; box via object-position, then derives BOTH the dest sub-rect (for
+  ;; letterboxing — contain/none/scale-down can leave empty space the
+  ;; image doesn't cover, which is a SMALLER dest rect within the box, not
+  ;; a UV change) and the UV crop rect (for cover/none/scale-down, which
+  ;; can show only part of the source — a NARROWER UV rect, not a dest
+  ;; change). fill and cover always use the full box as dest; contain and
+  ;; none/scale-down-as-contain always use the full source as UV.
+  ;;
+  ;; Params: $boxW/$boxH (content box, px), $intrinsicW/$intrinsicH (source
+  ;; px), $fitMode (OBJECT_FIT_* enum), $posXTag/$posXVal/$posYTag/$posYVal
+  ;; (object-position, TAG_LENGTH px or TAG_PERCENT 0..100).
+  ;; Returns (destOffsetX, destOffsetY, destW, destH,   -- px, relative to box origin
+  ;;          uvX, uvY, uvW, uvH).                       -- 0..1 fraction of source
+  (func $computeObjectFitRect
+    (param $boxW f32) (param $boxH f32)
+    (param $intrinsicW f32) (param $intrinsicH f32)
+    (param $fitMode i32)
+    (param $posXTag i32) (param $posXVal f32) (param $posYTag i32) (param $posYVal f32)
+    (result f32 f32 f32 f32 f32 f32 f32 f32)
+    (local $ratio f32) (local $boxRatio f32)
+    (local $destW f32) (local $destH f32)
+    (local $scaleContain f32) (local $scaleCover f32)
+    (local $offsetX f32) (local $offsetY f32)
+    (local $uvX f32) (local $uvY f32) (local $uvW f32) (local $uvH f32)
+
+    (local.set $ratio (f32.div (local.get $intrinsicW) (local.get $intrinsicH)))
+    (local.set $boxRatio (f32.div (local.get $boxW) (local.get $boxH)))
+
+    (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_FILL))
+      (then
+        (local.set $destW (local.get $boxW)) (local.set $destH (local.get $boxH))
+        (local.set $uvX (f32.const 0)) (local.set $uvY (f32.const 0))
+        (local.set $uvW (f32.const 1)) (local.set $uvH (f32.const 1)))
+      (else
+        ;; contain: scale so the WHOLE image fits inside the box (the
+        ;; tighter-fitting axis determines the scale — narrower box ratio
+        ;; than the image means width is the constraint, else height is).
+        (local.set $scaleContain
+          (if (result f32) (f32.gt (local.get $boxRatio) (local.get $ratio))
+            (then (f32.div (local.get $boxH) (local.get $intrinsicH)))
+            (else (f32.div (local.get $boxW) (local.get $intrinsicW)))))
+        ;; cover: scale so the image fully COVERS the box (the opposite
+        ;; axis choice from contain).
+        (local.set $scaleCover
+          (if (result f32) (f32.gt (local.get $boxRatio) (local.get $ratio))
+            (then (f32.div (local.get $boxW) (local.get $intrinsicW)))
+            (else (f32.div (local.get $boxH) (local.get $intrinsicH)))))
+
+        (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_COVER))
+          (then
+            (local.set $destW (local.get $boxW)) (local.set $destH (local.get $boxH))
+            ;; UV crop: the box, expressed as a fraction of the SCALED source,
+            ;; converted back to source-fraction (0..1) by dividing by scale.
+            (local.set $uvW (f32.div (f32.div (local.get $boxW) (local.get $scaleCover)) (local.get $intrinsicW)))
+            (local.set $uvH (f32.div (f32.div (local.get $boxH) (local.get $scaleCover)) (local.get $intrinsicH)))
+            (local.set $uvX (f32.mul (f32.sub (f32.const 1) (local.get $uvW)) (call $objectPositionFraction (local.get $posXTag) (local.get $posXVal))))
+            (local.set $uvY (f32.mul (f32.sub (f32.const 1) (local.get $uvH)) (call $objectPositionFraction (local.get $posYTag) (local.get $posYVal)))))
+          (else
+            ;; none / contain / scale-down: full source (UV 0..1), concrete
+            ;; size may be smaller (or, for none with a too-big image,
+            ;; larger — cropped via UV below) than the box.
+            (local.set $uvX (f32.const 0)) (local.set $uvY (f32.const 0))
+            (local.set $uvW (f32.const 1)) (local.set $uvH (f32.const 1))
+            (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_CONTAIN))
+              (then
+                (local.set $destW (f32.mul (local.get $intrinsicW) (local.get $scaleContain)))
+                (local.set $destH (f32.mul (local.get $intrinsicH) (local.get $scaleContain))))
+              (else
+                ;; none, or scale-down when it resolves to none: natural
+                ;; size — but if that OVERFLOWS the box, crop via UV
+                ;; instead of letterboxing (the visible dest is clamped to
+                ;; the box; the source fraction actually shown shrinks).
+                (local.set $destW (local.get $intrinsicW)) (local.set $destH (local.get $intrinsicH))
+                (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_SCALE_DOWN))
+                  (then
+                    (if (f32.lt (local.get $scaleContain) (f32.const 1))
+                      (then
+                        (local.set $destW (f32.mul (local.get $intrinsicW) (local.get $scaleContain)))
+                        (local.set $destH (f32.mul (local.get $intrinsicH) (local.get $scaleContain)))))))
+                (if (f32.gt (local.get $destW) (local.get $boxW))
+                  (then
+                    (local.set $uvW (f32.div (local.get $boxW) (local.get $destW)))
+                    (local.set $uvX (f32.mul (f32.sub (f32.const 1) (local.get $uvW)) (call $objectPositionFraction (local.get $posXTag) (local.get $posXVal))))
+                    (local.set $destW (local.get $boxW))))
+                (if (f32.gt (local.get $destH) (local.get $boxH))
+                  (then
+                    (local.set $uvH (f32.div (local.get $boxH) (local.get $destH)))
+                    (local.set $uvY (f32.mul (f32.sub (f32.const 1) (local.get $uvH)) (call $objectPositionFraction (local.get $posYTag) (local.get $posYVal))))
+                    (local.set $destH (local.get $boxH))))))))))
+
+    ;; object-position places the (possibly smaller) dest rect within the
+    ;; box using leftover-space semantics: 0% = start edge, 100% = the
+    ;; dest's far edge touches the box's far edge, using (box - dest) as
+    ;; the percent basis (NOT the box size itself) — a length value is a
+    ;; plain offset from the start edge, not leftover-space-scaled.
+    (local.set $offsetX (call $resolveLength (local.get $posXTag) (local.get $posXVal) (f32.sub (local.get $boxW) (local.get $destW))))
+    (local.set $offsetY (call $resolveLength (local.get $posYTag) (local.get $posYVal) (f32.sub (local.get $boxH) (local.get $destH))))
+
+    (local.get $offsetX) (local.get $offsetY) (local.get $destW) (local.get $destH)
+    (local.get $uvX) (local.get $uvY) (local.get $uvW) (local.get $uvH))
+
+  ;; object-position tag/value -> 0..1 fraction (0%=0, 50%=0.5, 100%=1),
+  ;; used ONLY to place a UV crop window (cover / oversized none/scale-down)
+  ;; where a LENGTH value has no natural 0..1 meaning — Blink/css-images-3
+  ;; treat a length object-position as a fixed px offset for the DEST
+  ;; placement (see $computeObjectFitRect's offsetX/Y, which use
+  ;; $resolveLength directly) but the UV-crop window still needs a
+  ;; fraction; a length here falls back to 0 (start-aligned crop), which
+  ;; matches the common case (percent keywords/values) exactly and is a
+  ;; documented approximation for the length case, not a bug — the crop
+  ;; window's OWN position rarely matters visually once cover/none already
+  ;; forces full box coverage on at least one axis.
+  (func $objectPositionFraction (param $tag i32) (param $val f32) (result f32)
+    (if (result f32) (i32.eq (local.get $tag) (global.get $TAG_PERCENT))
+      (then (f32.div (local.get $val) (f32.const 100)))
+      (else (f32.const 0))))
+
+  ;; background-size resolution (css-backgrounds-3 §3.9). $areaW/$areaH is
+  ;; the background positioning area (border box, background-clip:
+  ;; border-box semantics from P2 — see P5c's own plan note). Returns
+  ;; (tileW, tileH) — the size of ONE background image tile, px.
+  ;;
+  ;; The four cases: explicit-both (percent resolves against the area,
+  ;; length is used directly); cover/contain (identical scale-selection
+  ;; math to $computeObjectFitRect's cover/contain branches — the "concrete
+  ;; size" a single tile takes when scaled to cover/fit the area);
+  ;; one-auto-one-explicit (the auto side derives from the source's own
+  ;; intrinsic ratio, exactly like object-fit's ratio-transfer); both-auto
+  ;; (use intrinsic size directly — a raster image always has one, unlike
+  ;; SVG without width/height, so there's no "no intrinsic size" fallback
+  ;; branch here). With $userSpace the area is an SVG reference box in
+  ;; floating-point user units, and lengths resolve unrounded
+  ;; ($resolveLayerLength).
+  (func $resolveBackgroundSize
+    (param $areaW f32) (param $areaH f32)
+    (param $intrinsicW f32) (param $intrinsicH f32)
+    (param $sizeWTag i32) (param $sizeWVal f32) (param $sizeHTag i32) (param $sizeHVal f32)
+    (param $userSpace i32)
+    (result f32 f32)
+    (local $ratio f32) (local $areaRatio f32)
+    (local $tileW f32) (local $tileH f32)
+    (local $scale f32)
+
+    (local.set $ratio (f32.div (local.get $intrinsicW) (local.get $intrinsicH)))
+    (local.set $areaRatio (f32.div (local.get $areaW) (local.get $areaH)))
+
+    (if (i32.or
+          (i32.eq (local.get $sizeWTag) (global.get $SIZE_TAG_COVER))
+          (i32.eq (local.get $sizeWTag) (global.get $SIZE_TAG_CONTAIN)))
+      (then
+        ;; cover/contain is a single-axis choice covering BOTH tile
+        ;; dimensions (sizeHTag is meaningless/ignored here, matching CSS:
+        ;; background-size:cover/contain is a single keyword, not a pair).
+        (local.set $scale
+          (if (result f32)
+            (i32.eq (local.get $sizeWTag) (global.get $SIZE_TAG_COVER))
+            (then
+              (if (result f32) (f32.gt (local.get $areaRatio) (local.get $ratio))
+                (then (f32.div (local.get $areaW) (local.get $intrinsicW)))
+                (else (f32.div (local.get $areaH) (local.get $intrinsicH)))))
+            (else
+              (if (result f32) (f32.gt (local.get $areaRatio) (local.get $ratio))
+                (then (f32.div (local.get $areaH) (local.get $intrinsicH)))
+                (else (f32.div (local.get $areaW) (local.get $intrinsicW)))))))
+        (local.set $tileW (f32.mul (local.get $intrinsicW) (local.get $scale)))
+        (local.set $tileH (f32.mul (local.get $intrinsicH) (local.get $scale))))
+      (else
+        (if (i32.and
+              (i32.eq (local.get $sizeWTag) (global.get $TAG_AUTO))
+              (i32.eq (local.get $sizeHTag) (global.get $TAG_AUTO)))
+          (then
+            (local.set $tileW (local.get $intrinsicW))
+            (local.set $tileH (local.get $intrinsicH)))
+          (else
+            (if (i32.eq (local.get $sizeWTag) (global.get $TAG_AUTO))
+              (then
+                (local.set $tileH (call $resolveLayerLength (local.get $sizeHTag) (local.get $sizeHVal) (local.get $areaH) (local.get $userSpace)))
+                (local.set $tileW (f32.mul (local.get $tileH) (local.get $ratio))))
+              (else
+                (if (i32.eq (local.get $sizeHTag) (global.get $TAG_AUTO))
+                  (then
+                    (local.set $tileW (call $resolveLayerLength (local.get $sizeWTag) (local.get $sizeWVal) (local.get $areaW) (local.get $userSpace)))
+                    (local.set $tileH (f32.div (local.get $tileW) (local.get $ratio))))
+                  (else
+                    (local.set $tileW (call $resolveLayerLength (local.get $sizeWTag) (local.get $sizeWVal) (local.get $areaW) (local.get $userSpace)))
+                    (local.set $tileH (call $resolveLayerLength (local.get $sizeHTag) (local.get $sizeHVal) (local.get $areaH) (local.get $userSpace)))))))))))
+
+    (local.get $tileW) (local.get $tileH))
+
+  ;; A background or mask layer length ($resolveLength's tags) against
+  ;; $basis. A CSS box rounds it to layout units as $resolveLength does;
+  ;; with $userSpace it is in floating-point SVG user units: a length is
+  ;; that many user units and a percentage is that part of $basis.
+  (func $resolveLayerLength (param $tag i32) (param $value f32) (param $basis f32) (param $userSpace i32) (result f32)
+    (if (i32.eqz (local.get $userSpace))
+      (then (return (call $resolveLength (local.get $tag) (local.get $value) (local.get $basis)))))
+    (if (result f32) (i32.eq (local.get $tag) (global.get $TAG_PERCENT))
+      (then (f32.mul (f32.div (local.get $value) (f32.const 100)) (local.get $basis)))
+      (else
+        (if (result f32) (i32.eq (local.get $tag) (global.get $TAG_LENGTH))
+          (then (local.get $value))
+          (else (call $resolveLength (local.get $tag) (local.get $value) (local.get $basis)))))))
+
+  ;; background-repeat + background-position (css-backgrounds-3 §3.8/
+  ;; §3.10). Computes, per axis: the number of visible tile instances
+  ;; (repeatCount, always >=1) and the origin (px, relative to the area's
+  ;; own origin) of the FIRST tile — the shader draws repeatCount tiles
+  ;; starting there, each offset by $effectiveTileSize (which differs from
+  ;; the raw tileW/H only for "round", which stretches tiles to fit an
+  ;; integer count with no remainder).
+  ;;
+  ;; no-repeat: exactly 1 tile, positioned by background-position's
+  ;; ordinary leftover-space placement (same semantics as object-position).
+  ;; repeat: enough tiles to cover the area from one edge, ANCHORED at the
+  ;; background-position offset — i.e. tiles extend in both directions
+  ;; from the positioned tile, covering the full area; the origin returned
+  ;; is the start of the first tile that meets the painting area, computed
+  ;; by $firstBackgroundTile.
+  ;; space: tiles at their natural size, spaced with equal gaps so the
+  ;; first and last tiles touch the area edges exactly (position is
+  ;; IGNORED on this axis per spec — "as if position is 0%") — needs at
+  ;; least 2 tiles to fit or it falls back to no-repeat's single-tile,
+  ;; centered placement (spec's explicit fallback rule).
+  ;; round: tiles stretched/shrunk so an integer count fits with NO gaps —
+  ;; effectiveTileSize != tileSize; position is used for the (now
+  ;; irrelevant, since round always starts flush) origin like no-repeat.
+  ;; Returns (originX, originY, effTileW, effTileH, countX, countY).
+  ;; Single-axis version of the algorithm described above — factored out
+  ;; so $resolveBackgroundRepeat just calls this twice (X then Y) instead
+  ;; of duplicating the 4-way repeat-mode cascade per axis.
+  ;; background-origin: all positions here are relative to the
+  ;; POSITIONING area's own origin ($area is its size), but the tiles
+  ;; must cover the PAINTING area (the background-clip box), which can
+  ;; extend past the positioning area on either side (default: origin
+  ;; padding-box inside clip border-box — the border strip must still
+  ;; be tiled). $paintLo/$paintHi are the painting area's span in this
+  ;; positioning-relative space ([0, area] whenever the two coincide).
+  ;; `repeat` and `space` extend coverage over the painting area; a
+  ;; no-repeat tile just sits at its position (whatever the clip then keeps
+  ;; is CSS-correct), and `round` scales whole tiles into the area.
+  ;; Returns (origin, effTileSize, count). For `space` the second result is
+  ;; the step from one tile to the next (the tile plus the gap); each tile
+  ;; keeps its size.
+  (func $resolveBackgroundRepeatAxis
+    (param $area f32) (param $tile f32) (param $repeat i32) (param $posOffset f32)
+    (param $paintLo f32) (param $paintHi f32)
+    (result f32 f32 i32)
+    (local $origin f32) (local $effTile f32) (local $count i32) (local $n i32)
+    ;; A tile with zero (or unresolved) extent paints nothing (CSS
+    ;; Backgrounds 3, background-size: an image of zero size is not drawn).
+    ;; Without this guard `repeat` walks back by zero forever and the
+    ;; count divides by zero.
+    (if (i32.eqz (f32.gt (local.get $tile) (f32.const 0)))
+      (then (return (local.get $posOffset) (local.get $tile) (i32.const 0))))
+    (if (i32.eq (local.get $repeat) (global.get $BG_REPEAT_REPEAT))
+      (then
+        ;; The first tile that meets the painting area, then the number of
+        ;; tiles from there that reach past its far edge.
+        (local.set $origin (call $firstBackgroundTile (local.get $posOffset) (local.get $tile) (local.get $paintLo)))
+        (local.set $count (call $backgroundTileCount (local.get $origin) (local.get $tile) (local.get $paintHi)))
+        (return (local.get $origin) (local.get $tile) (local.get $count))))
+
+    (if (i32.eq (local.get $repeat) (global.get $BG_REPEAT_SPACE))
+      (then
+        (local.set $n (i32.trunc_f32_s (f32.floor (f32.div (local.get $area) (local.get $tile)))))
+        ;; Fewer than two whole tiles fit: one tile, at background-position
+        ;; (CSS Backgrounds 3, background-repeat: space).
+        (if (i32.lt_s (local.get $n) (i32.const 2))
+          (then (return (local.get $posOffset) (local.get $tile) (i32.const 1))))
+        ;; The first and last whole tiles touch the edges of the area, the
+        ;; gaps between them are equal, and the same step continues over the
+        ;; painting area outside the positioning area.
+        (local.set $effTile
+          (f32.add (local.get $tile)
+            (f32.div (f32.sub (local.get $area) (f32.mul (local.get $tile) (f32.convert_i32_s (local.get $n))))
+              (f32.convert_i32_s (i32.sub (local.get $n) (i32.const 1))))))
+        (local.set $origin (call $firstBackgroundTile (f32.const 0) (local.get $effTile) (local.get $paintLo)))
+        (local.set $count (call $backgroundTileCount (local.get $origin) (local.get $effTile) (local.get $paintHi)))
+        (return (local.get $origin) (local.get $effTile) (local.get $count))))
+
+    (if (i32.eq (local.get $repeat) (global.get $BG_REPEAT_ROUND))
+      (then
+        (local.set $n (i32.trunc_f32_s (f32.nearest (f32.div (local.get $area) (local.get $tile)))))
+        (if (i32.lt_s (local.get $n) (i32.const 1)) (then (local.set $n (i32.const 1))))
+        (local.set $count (local.get $n))
+        (local.set $effTile (f32.div (local.get $area) (f32.convert_i32_s (local.get $n))))
+        (local.set $origin (f32.const 0))
+        (return (local.get $origin) (local.get $effTile) (local.get $count))))
+
+    ;; no-repeat.
+    (local.get $posOffset) (local.get $tile) (i32.const 1))
+
+  ;; The start of the first tile of a row of tiles at $anchor + k × $step
+  ;; (k any integer) that meets a painting area starting at $paintLo: the
+  ;; greatest such start at or before $paintLo. The f64 arithmetic keeps
+  ;; the result exact when $anchor is far from the area and $step is
+  ;; small, where a walk of f32 subtractions can fail to move the origin.
+  (func $firstBackgroundTile (param $anchor f32) (param $step f32) (param $paintLo f32) (result f32)
+    (local $anchor64 f64) (local $step64 f64)
+    (local.set $anchor64 (f64.promote_f32 (local.get $anchor)))
+    (local.set $step64 (f64.promote_f32 (local.get $step)))
+    (f32.demote_f64
+      (f64.sub (local.get $anchor64)
+        (f64.mul (local.get $step64)
+          (f64.ceil (f64.div (f64.sub (local.get $anchor64) (f64.promote_f32 (local.get $paintLo))) (local.get $step64)))))))
+
+  ;; The number of tiles of size $step from $origin that reach past
+  ;; $paintHi, saturated at the i32 range.
+  (func $backgroundTileCount (param $origin f32) (param $step f32) (param $paintHi f32) (result i32)
+    (i32.trunc_sat_f64_s
+      (f64.ceil (f64.div
+        (f64.promote_f32 (f32.sub (local.get $paintHi) (local.get $origin)))
+        (f64.promote_f32 (local.get $step))))))
+
+  ;; One background-position axis against its free space (area minus
+  ;; tile): a length, a percentage of the free space, or (TAG_CALC_PAIR) the
+  ;; length $value plus $percentage of the free space. $userSpace as for
+  ;; $resolveLayerLength.
+  (func $resolveBackgroundPositionAxis (param $tag i32) (param $value f32) (param $percentage f32)
+    (param $freeSpace f32) (param $userSpace i32) (result f32)
+    (if (i32.ne (local.get $tag) (global.get $TAG_CALC_PAIR))
+      (then (return (call $resolveLayerLength (local.get $tag) (local.get $value) (local.get $freeSpace) (local.get $userSpace)))))
+    (if (local.get $userSpace)
+      (then (return (call $lengthPairValue (local.get $value) (local.get $percentage) (local.get $freeSpace)))))
+    (call $resolveLengthPair (local.get $tag) (local.get $value) (local.get $percentage) (local.get $freeSpace)))
+
+  (func $resolveBackgroundRepeat
+    (param $areaW f32) (param $areaH f32)
+    (param $tileW f32) (param $tileH f32)
+    (param $repeatX i32) (param $repeatY i32)
+    (param $posXTag i32) (param $posXVal f32) (param $posXPercent f32)
+    (param $posYTag i32) (param $posYVal f32) (param $posYPercent f32)
+    (param $paintLoX f32) (param $paintHiX f32) (param $paintLoY f32) (param $paintHiY f32)
+    (param $userSpace i32)
+    (result f32 f32 f32 f32 i32 i32)
+    (local $originX f32) (local $originY f32)
+    (local $effTileW f32) (local $effTileH f32)
+    (local $countX i32) (local $countY i32)
+    (local $posOffsetX f32) (local $posOffsetY f32)
+
+    ;; Ordinary leftover-space position offset (used directly for
+    ;; no-repeat/round; used as the ANCHOR for repeat, ignored for space).
+    (local.set $posOffsetX (call $resolveBackgroundPositionAxis (local.get $posXTag) (local.get $posXVal) (local.get $posXPercent)
+      (f32.sub (local.get $areaW) (local.get $tileW)) (local.get $userSpace)))
+    (local.set $posOffsetY (call $resolveBackgroundPositionAxis (local.get $posYTag) (local.get $posYVal) (local.get $posYPercent)
+      (f32.sub (local.get $areaH) (local.get $tileH)) (local.get $userSpace)))
+
+    (call $resolveBackgroundRepeatAxis (local.get $areaW) (local.get $tileW) (local.get $repeatX) (local.get $posOffsetX)
+      (local.get $paintLoX) (local.get $paintHiX))
+    (local.set $countX) (local.set $effTileW) (local.set $originX)
+    (call $resolveBackgroundRepeatAxis (local.get $areaH) (local.get $tileH) (local.get $repeatY) (local.get $posOffsetY)
+      (local.get $paintLoY) (local.get $paintHiY))
+    (local.set $countY) (local.set $effTileH) (local.set $originY)
+
+    (local.get $originX) (local.get $originY) (local.get $effTileW) (local.get $effTileH)
+    (local.get $countX) (local.get $countY))
+
+  ;; Lay out one block box and its block children. Writes this node's computed
+  ;; box and recurses. Returns the node's MARGIN-BOX height in px (border-box
+  ;; height + vertical margins) so the parent can advance/sum.
+  ;;
+  ;; Params:
+  ;;   $nodeIndex  — index of this node (computed-box slot + node stride)
+  ;;   $cbX, $cbY  — content-box origin of the (normal-flow) containing block,
+  ;;                 i.e. where this box's margin edge starts in flow
+  ;;   $cbWidth    — containing block content width (px), always definite
+  ;;   $cbHeightDef — 1 if containing block height is definite, else 0
+  ;;   $cbHeight   — containing block content height (px) if definite
+  ;;   $absCbX/$absCbY/$absCbW/$absCbH — the ABSOLUTE containing block: the
+  ;;                 padding box (x,y,w,h px) of the nearest positioned ancestor,
+  ;;                 or the viewport at the root. An absolute box resolves width,
+  ;;                 height, and insets against this instead of the flow CB.

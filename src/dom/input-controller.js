@@ -2,6 +2,7 @@ import { createInputBindings } from "./dom-bindings.generated.js";
 import { createEvent, dispatchEvent as dispatchSandomEvent } from "./events.js";
 import { SDDataTransfer } from "./data-transfer.js";
 import { effectText, eventFlagsInit, executeInputRun, INPUT_OUTCOME, setSystemFocus } from "./input-activation.js";
+import { inputRunDriver } from "./input-run-driver.js";
 import { fieldMenuCommand, runFieldMenuCommand } from "./field-menu.js";
 import { eyedropperRequest, releaseEyedropperCapture, runEyedropper } from "./eyedropper.js";
 import { autofill, autofillFields, autofillSuggestions } from "./autofill.js";
@@ -32,6 +33,13 @@ const INPUT_SOURCE_BATCH = layoutConstant("INPUT_SOURCE_BATCH");
 const eventName = (code) => sharedDomCore.string("input_event_type", INPUT_SOURCE_BATCH, code);
 const inputTypeName = coreName("input_type_name");
 const pointerTypeName = coreName("input_pointer_type_name");
+// The value of a field that a pointer record of kind "DOWN", "MOVE" or "UP"
+// leaves out: the core's (input_pointer_default), which every host gives.
+const POINTER_DEFAULT_FIELDS = Object.freeze(Object.fromEntries(["BUTTON", "BUTTONS", "PRESSURE", "TYPE"]
+  .map((field) => [field, layoutConstant(`INPUT_POINTER_DEFAULT_${field}`)])));
+const pointerDefault = (kind, field) =>
+  sharedDomCore.exports.input_pointer_default(layoutConstant(`INPUT_KIND_POINTER_${kind}`), POINTER_DEFAULT_FIELDS[field]);
+const pointerTypeDefault = (kind) => pointerTypeName(pointerDefault(kind, "TYPE"));
 const stateFinalizer = typeof FinalizationRegistry === "function"
   ? new FinalizationRegistry(({ core, handle }) => core.status("input_state_release", handle))
   : null;
@@ -209,6 +217,9 @@ function encodeRecords(core, root, records) {
   return [pointer, length];
 }
 
+// The records whose target the bindings resolve at their run's begin.
+const KEYBOARD_TARGET_KINDS = new Set(["key-down", "key-up", "composition-start"]);
+
 function documentOf(root) {
   return root.nodeType === 9 ? root : root.ownerDocument;
 }
@@ -324,7 +335,10 @@ export function createInputController(layoutOptions, editingPlatform, document, 
   }
   // Executes run `run` over `records` (core/dom/input-run.watpart): the
   // core executes every default action; this host dispatches the events,
-  // runs the record hooks and applies the facade's effects.
+  // runs the record hooks and applies the facade's effects. A document
+  // with a run driver (src/dom/input-run-driver.js) gives the run to it,
+  // which dispatches the events; the run's answers are then unknown, and
+  // runOwned returns null.
   function runOwned(state, root, run, records, hooks = {}) {
     const core = state.core;
     const results = new Array(records.length);
@@ -336,7 +350,7 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     const menuCommands = [];
     const eyedropperRequests = [];
     const clipboardReads = [];
-    executeInputRun(core, run, {
+    const host = {
       batchEvent(notification) {
         const index = notification.record;
         let target;
@@ -415,14 +429,24 @@ export function createInputController(layoutOptions, editingPlatform, document, 
           throw new Error(`Unknown native input record hook ${notification.code}`);
         }
       },
-    });
-    // A context menu's chosen command is a host edit of its own, after the
-    // run that chose it ends (src/dom/field-menu.js).
-    for (const command of menuCommands) runFieldMenuCommand(runtime, root, command);
-    // So is the colour an eyedropper takes (src/dom/eyedropper.js).
-    for (const request of eyedropperRequests) runEyedropper(runtime, root, request);
-    releaseEyedropperCapture(core, documentOf(root));
-    for (const read of clipboardReads) readClipboard(state, root, read);
+    };
+    // The host's steps after the run ends.
+    const ended = () => {
+      // A context menu's chosen command is a host edit of its own, after
+      // the run that chose it ends (src/dom/field-menu.js).
+      for (const command of menuCommands) runFieldMenuCommand(runtime, root, command);
+      // So is the colour an eyedropper takes (src/dom/eyedropper.js).
+      for (const request of eyedropperRequests) runEyedropper(runtime, root, request);
+      releaseEyedropperCapture(core, documentOf(root));
+      for (const read of clipboardReads) readClipboard(state, root, read);
+    };
+    const driver = inputRunDriver(documentOf(root));
+    if (driver !== null) {
+      driver.start(run, { ...host, ended });
+      return null;
+    }
+    executeInputRun(core, run, host);
+    ended();
     return { results, scrollbarChanged, valueChanged, copiedText };
   }
   // Reads the document's host clipboard for clipboard read `operation` of
@@ -473,6 +497,20 @@ export function createInputController(layoutOptions, editingPlatform, document, 
           `deliver it through the backend's ${method}, or dispatchInteraction (src/dom/document-operations.js).`,
       );
     });
+    // Behind a run that a run driver steps, the batch waits and answers
+    // null (src/dom/input-run-driver.js).
+    const driver = inputRunDriver(documentOf(root));
+    if (driver?.busy()) {
+      driver.hold(() => dispatchBatch(root, records, hooks));
+      return null;
+    }
+    // A key or composition record with target null goes to the focused
+    // element, else the root, when its run begins.
+    for (const record of records) {
+      if (record.target === null && KEYBOARD_TARGET_KINDS.has(record.kind)) {
+        record.target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root;
+      }
+    }
     // A pointer on a page of a paged surface that the frame does not show
     // (a selection dragged past the page's edge): the batch runs against
     // the paged geometry of the pages its points are on, as the geometry
@@ -512,7 +550,7 @@ export function createInputController(layoutOptions, editingPlatform, document, 
       localNow(rootDocument, rootDocument._clock ?? root._renderSurface?._clockForDocument()),
     );
     const run = state.core.status("input_run_begin", state.handle, snapshot?.geometryHandle ?? 0n, pointer, length, records.length, touchPanning);
-    const results = runOwned(state, root, run, records, hooks).results;
+    const results = runOwned(state, root, run, records, hooks)?.results ?? null;
     // The scrollbar under the pointer shows an overlay bar and holds it
     // shown (design/scrollbars.md, decision 2); a pointer that
     // goes down on a thumb presses it until the pointer goes up.
@@ -552,17 +590,25 @@ export function createInputController(layoutOptions, editingPlatform, document, 
       return state.core.status("input_pointer_has_capture", state.handle, element._coreHandle, pointerId) !== 0;
     },
   };
-  function one(root, record) { return dispatchBatch(root, [record])[0]; }
+  function one(root, record) { return dispatchBatch(root, [record])?.[0] ?? null; }
   // Host editing commands: 1 text edit (code = input type), 2 select all,
   // 3 clipboard (code 1 copy, 2 cut, 3 paste), 4 a command of execCommand
   // (code = editing_command_code). The engine owns every default; see
   // $inputEditPrepare.
   // `text` is a string, or the bytes of a file chooser's answer
   // (src/dom/file-list.js encodeFileNames).
+  // `target` null is the focused element, else `root`, when the run begins.
+  // Behind a run that a run driver steps, the edit waits and answers null.
   function edit(root, operation, target, command, code, text, record) {
     if (typeof text !== "string" && !(text instanceof Uint8Array)) {
       throw new TypeError(`${operation}: text must be a string or a Uint8Array, received ${typeof text}`);
     }
+    const driver = inputRunDriver(documentOf(root));
+    if (driver?.busy()) {
+      driver.hold(() => edit(root, operation, target, command, code, text, record));
+      return null;
+    }
+    target ??= root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root;
     if (typeof target?._coreHandle !== "bigint") throw new TypeError(`${operation}: target must be a Sandom node, received ${String(target)}`);
     const state = stateFor(root);
     state.root = root;
@@ -594,13 +640,13 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     wheel(root, x, y, deltaX, deltaY, deltaMode = 0, { shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
       return one(root, { kind: "wheel", x, y, deltaX, deltaY, deltaMode, shiftKey, altKey, ctrlKey, metaKey });
     },
-    keydown(root, key, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root, code = "", location = 0, repeat = false, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
+    keydown(root, key, { target = null, code = "", location = 0, repeat = false, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
       return one(root, { kind: "key-down", target, key, code, location, repeat, shiftKey, altKey, ctrlKey, metaKey });
     },
-    keyup(root, key, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root, code = "", location = 0, repeat = false, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
+    keyup(root, key, { target = null, code = "", location = 0, repeat = false, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
       return one(root, { kind: "key-up", target, key, code, location, repeat, shiftKey, altKey, ctrlKey, metaKey });
     },
-    compositionStart(root, text = "", { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
+    compositionStart(root, text = "", { target = null, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
       return one(root, { kind: "composition-start", target, text, shiftKey, altKey, ctrlKey, metaKey });
     },
     compositionUpdate(root, text, { shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
@@ -610,14 +656,18 @@ export function createInputController(layoutOptions, editingPlatform, document, 
       return one(root, { kind: "composition-end", text, cancelled, shiftKey, altKey, ctrlKey, metaKey });
     },
     accessibilityAction(root, target, action) { return one(root, { ...action, kind: "accessibility-action", target }); },
-    pointerDown(root, x, y, { pointerId = 1, pointerType = "touch", isPrimary = true, button = 0, buttons = 1, pressure = 0.5, tiltX = 0, tiltY = 0, twist = 0, width, height, tangentialPressure = 0, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false, timeMilliseconds } = {}) {
+    pointerDown(root, x, y, { pointerId = 1, pointerType = pointerTypeDefault("DOWN"), isPrimary = true,
+      button = pointerDefault("DOWN", "BUTTON"), buttons = pointerDefault("DOWN", "BUTTONS"),
+      pressure = pointerDefault("DOWN", "PRESSURE"), tiltX = 0, tiltY = 0, twist = 0, width, height, tangentialPressure = 0, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false, timeMilliseconds } = {}) {
       return one(root, { kind: "pointer-down", x, y, pointerId, pointerType, isPrimary, button, buttons, pressure, tiltX, tiltY, twist, width, height, tangentialPressure, shiftKey, altKey, ctrlKey, metaKey, timeMilliseconds });
     },
-    pointerMove(root, x, y, { pointerId = 1, pointerType = "touch", isPrimary = true, buttons = 1, pressure = 0.5, tiltX = 0, tiltY = 0, twist = 0, width, height, tangentialPressure = 0, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false, timeMilliseconds } = {}) {
-      return one(root, { kind: "pointer-move", x, y, pointerId, pointerType, isPrimary, button: -1, buttons, pressure, tiltX, tiltY, twist, width, height, tangentialPressure, shiftKey, altKey, ctrlKey, metaKey, timeMilliseconds });
+    pointerMove(root, x, y, { pointerId = 1, pointerType = pointerTypeDefault("MOVE"), isPrimary = true,
+      buttons = pointerDefault("MOVE", "BUTTONS"), pressure = pointerDefault("MOVE", "PRESSURE"), tiltX = 0, tiltY = 0, twist = 0, width, height, tangentialPressure = 0, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false, timeMilliseconds } = {}) {
+      return one(root, { kind: "pointer-move", x, y, pointerId, pointerType, isPrimary, button: pointerDefault("MOVE", "BUTTON"), buttons, pressure, tiltX, tiltY, twist, width, height, tangentialPressure, shiftKey, altKey, ctrlKey, metaKey, timeMilliseconds });
     },
-    pointerUp(root, x, y, { pointerId = 1, pointerType = "touch", isPrimary = true, button = 0, pressure = 0, tiltX = 0, tiltY = 0, twist = 0, width, height, tangentialPressure = 0, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false, timeMilliseconds } = {}) {
-      return one(root, { kind: "pointer-up", x, y, pointerId, pointerType, isPrimary, button, buttons: 0, pressure, tiltX, tiltY, twist, width, height, tangentialPressure, shiftKey, altKey, ctrlKey, metaKey, timeMilliseconds });
+    pointerUp(root, x, y, { pointerId = 1, pointerType = pointerTypeDefault("UP"), isPrimary = true,
+      button = pointerDefault("UP", "BUTTON"), pressure = pointerDefault("UP", "PRESSURE"), tiltX = 0, tiltY = 0, twist = 0, width, height, tangentialPressure = 0, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false, timeMilliseconds } = {}) {
+      return one(root, { kind: "pointer-up", x, y, pointerId, pointerType, isPrimary, button, buttons: pointerDefault("UP", "BUTTONS"), pressure, tiltX, tiltY, twist, width, height, tangentialPressure, shiftKey, altKey, ctrlKey, metaKey, timeMilliseconds });
     },
     pointerCancel(root, pointerId = 1) { return one(root, { kind: "pointer-cancel", pointerId }); },
     pointerLeave(root, pointerId = 1) { return one(root, { kind: "pointer-leave", pointerId }); },
@@ -627,7 +677,7 @@ export function createInputController(layoutOptions, editingPlatform, document, 
       const code = state.core.status("input_key_code", ...state.core.input(key));
       const run = adopt(state, root, () => state.core.status("input_pointer_scrollbar_key_begin", state.handle, snapshot.geometryHandle,
         element?._coreHandle ?? 0n, orientation === "vertical", code));
-      return runOwned(state, root, run, [{ kind: "scrollbar-key", key }]).scrollbarChanged;
+      return runOwned(state, root, run, [{ kind: "scrollbar-key", key }])?.scrollbarChanged ?? null;
     },
     // The held spin half of a number field (core/dom/input-number.watpart):
     // the milliseconds until its next step at `now`, 0 when it is due, or
@@ -647,44 +697,44 @@ export function createInputController(layoutOptions, editingPlatform, document, 
       runOwned(state, root, run, [{ kind: "spin-repeat" }]);
       return true;
     },
-    insertText(root, text, { inputType = "insertText", target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root } = {}) {
+    insertText(root, text, { inputType = "insertText", target = null } = {}) {
       const code = inputTypeCode("insertText", inputType, INPUT_TYPES_INSERT_TEXT);
-      return edit(root, "insertText", target, EDIT.TEXT, code, text, { kind: "text-edit", text }).valueChanged;
+      return edit(root, "insertText", target, EDIT.TEXT, code, text, { kind: "text-edit", text })?.valueChanged ?? null;
     },
-    deleteSelection(root, { inputType = "deleteContentBackward", target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root } = {}) {
+    deleteSelection(root, { inputType = "deleteContentBackward", target = null } = {}) {
       const code = inputTypeCode("deleteSelection", inputType, INPUT_TYPES_DELETE_SELECTION);
-      return edit(root, "deleteSelection", target, EDIT.TEXT, code, "", { kind: "text-edit", text: "" }).valueChanged;
+      return edit(root, "deleteSelection", target, EDIT.TEXT, code, "", { kind: "text-edit", text: "" })?.valueChanged ?? null;
     },
-    selectAll(root, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root } = {}) {
+    selectAll(root, { target = null } = {}) {
       edit(root, "selectAll", target, EDIT.SELECT_ALL, 0, "", { kind: "select-all" });
     },
     // Undo, or redo with `redo`, of the document's editing history, as the
     // keys run it.
-    history(root, redo, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root } = {}) {
+    history(root, redo, { target = null } = {}) {
       edit(root, redo ? "redo" : "undo", target, EDIT.HISTORY, redo ? 1 : 0, "", { kind: "text-edit", text: "" });
     },
     // A command of Document.execCommand (src/dom/editing-commands.js): the
     // core decides what it changes and fires its input event. copy and cut
     // (`clipboard`) take the DataTransfer of their clipboard event.
-    command(root, code, value, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root, clipboard = false } = {}) {
+    command(root, code, value, { target = null, clipboard = false } = {}) {
       edit(root, "execCommand", target, EDIT.COMMAND, code, value, { kind: "text-edit", text: value, clipboardData: clipboard ? new SDDataTransfer() : null });
     },
-    copy(root, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root } = {}) {
-      return edit(root, "copy", target, EDIT.CLIPBOARD, EDIT.COPY, "", { kind: "clipboard", clipboardData: new SDDataTransfer() }).copiedText;
+    copy(root, { target = null } = {}) {
+      return edit(root, "copy", target, EDIT.CLIPBOARD, EDIT.COPY, "", { kind: "clipboard", clipboardData: new SDDataTransfer() })?.copiedText ?? null;
     },
-    cut(root, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root } = {}) {
-      return edit(root, "cut", target, EDIT.CLIPBOARD, EDIT.CUT, "", { kind: "clipboard", clipboardData: new SDDataTransfer() }).copiedText;
+    cut(root, { target = null } = {}) {
+      return edit(root, "cut", target, EDIT.CLIPBOARD, EDIT.CUT, "", { kind: "clipboard", clipboardData: new SDDataTransfer() })?.copiedText ?? null;
     },
-    paste(root, text, { target = root.ownerDocument?._focusedElement ?? root.ownerDocument?.activeElement ?? root } = {}) {
+    paste(root, text, { target = null } = {}) {
       const clipboardData = new SDDataTransfer();
       if (typeof text === "string") clipboardData.setData("text/plain", text);
-      return edit(root, "paste", target, EDIT.CLIPBOARD, EDIT.PASTE, text, { kind: "clipboard", text, clipboardData }).valueChanged;
+      return edit(root, "paste", target, EDIT.CLIPBOARD, EDIT.PASTE, text, { kind: "clipboard", text, clipboardData })?.valueChanged ?? null;
     },
     // The host picker's answer for input `target`: `code` 1 a reply with
     // `value` (a string, or a file chooser's encoded names), 2 a cancel
     // (src/dom/host-picker.js).
     pickerAnswer(root, target, code, value) {
-      return edit(root, "picker answer", target, EDIT.PICKER, code, value, { kind: "picker-answer", value }).valueChanged;
+      return edit(root, "picker answer", target, EDIT.PICKER, code, value, { kind: "picker-answer", value })?.valueChanged ?? null;
     },
   };
   return { ...runtime, ...createInputBindings(runtime) };

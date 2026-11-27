@@ -1,0 +1,357 @@
+  ;; The images that the engine's last emission draws, for the frame that
+  ;; rasters it: each registered image a CMD_IMAGE draws with a nonempty
+  ;; rectangle, in the order of its first draw, with the concrete object
+  ;; size of its draw for an image without natural dimensions; and each
+  ;; color glyph bitmap slot a glyph bitmap command names.
+  ;;
+  ;; An image without natural dimensions rasters at the concrete size of its
+  ;; draw. The scan gives each concrete size (in whole CSS px, as the host's
+  ;; raster viewport) that the emission draws one image index: the image's
+  ;; own index for one size, a size variant of it (image-joins.watpart) for
+  ;; each further size. It writes that index into each CMD_IMAGE, so the
+  ;; image command and the raster plan read one resource for each index. An
+  ;; index keeps its size from scan to scan while a draw of that size stays:
+  ;; the commands of a retained emission that did not change keep their
+  ;; index, and only the commands that the emission wrote again change.
+  ;;
+  ;; Image rows (40 bytes): the image index (i32), the base image index
+  ;; (i32), the next row + 1 of the same base (i32, 0 for the last), the
+  ;; size key width and height (i32), then the concrete width and height
+  ;; (f64, NaN without a concrete size). The engine's image table holds at
+  ;; most IMAGE_TABLE_MAX_ENTRIES indices, so a scan has at most as many
+  ;; rows.
+  (global $drawnImageRows (mut i32) (i32.const 0))
+  (global $drawnImageCount (mut i32) (i32.const 0))
+  ;; Per base image index: its first row + 1 in this scan, or 0.
+  (global $drawnImageRowOf (mut i32) (i32.const 0))
+  ;; Per image index: the size key width and height (i32) of its last
+  ;; scan that drew it, 0 and 0 before one.
+  (global $drawnImageKeyOf (mut i32) (i32.const 0))
+  ;; Per image index: 1 once a row of this scan takes it.
+  (global $drawnImageClaimed (mut i32) (i32.const 0))
+  (global $drawnSlots (mut i32) (i32.const 0))
+  (global $drawnSlotCount (mut i32) (i32.const 0))
+  ;; Per slot: 1 once this scan lists it.
+  (global $drawnSlotSeen (mut i32) (i32.const 0))
+  (global $DRAWN_IMAGE_ROW_SIZE i32 (i32.const 40))
+  ;; The size key of a draw without a finite concrete size, and of every
+  ;; draw of an image with natural dimensions.
+  (global $DRAWN_KEY_NO_SIZE i32 (i32.const -1))
+  (global $DRAWN_KEY_NATURAL i32 (i32.const -2))
+
+  ;; The concrete object size in CSS px of the draw of an image without
+  ;; natural dimensions by the CMD_IMAGE at $command: the destination over
+  ;; the share of the image it samples. A border-image piece
+  ;; (CMD_IMAGE_FLAG_NO_PIXEL_SNAP) scales a slice to a border width, which
+  ;; does not give the size of the image: for an image with a natural ratio
+  ;; its concrete size has that ratio (CSS Backgrounds 3 §6.2 sizes it in the
+  ;; border image area), and the larger scale of the piece gives the
+  ;; resolution. NaN, NaN without a finite size.
+  (func $drawnConcreteSize (param $command i32) (param $ratio f64) (result f64 f64)
+    (local $scaleX f64) (local $scaleY f64) (local $width f64)
+    (local.set $scaleX (f64.div
+      (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_W))))
+      (f64.abs (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_UV_W)))))))
+    (local.set $scaleY (f64.div
+      (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_H))))
+      (f64.abs (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_UV_H)))))))
+    (if (i32.or
+          (f64.ne (f64.sub (local.get $scaleX) (local.get $scaleX)) (f64.const 0))
+          (f64.ne (f64.sub (local.get $scaleY) (local.get $scaleY)) (f64.const 0)))
+      (then (return (f64.const nan) (f64.const nan))))
+    (if (i32.or
+          (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_FLAGS)))
+            (global.get $renderer_engine_CMD_IMAGE_FLAG_NO_PIXEL_SNAP)))
+          (i32.eqz (f64.gt (local.get $ratio) (f64.const 0))))
+      (then (return (local.get $scaleX) (local.get $scaleY))))
+    (local.set $width (f64.max (local.get $scaleX) (f64.mul (local.get $scaleY) (local.get $ratio))))
+    (local.get $width) (f64.div (local.get $width) (local.get $ratio)))
+
+  ;; The image table entry of image index $index.
+  (func $drawnImageEntry (param $index i32) (result i32)
+    (i32.add (global.get $renderer_engine_IMAGE_TABLE_BASE)
+      (i32.mul (local.get $index) (global.get $renderer_engine_IMAGE_TABLE_ENTRY_SIZE))))
+
+  ;; The whole CSS px of a concrete length, at least 1: the length of the
+  ;; host's raster viewport.
+  (func $drawnKeyLength (param $length f64) (result i32)
+    (i32.trunc_sat_f64_u (f64.max (f64.const 1) (f64.ceil (local.get $length)))))
+
+  ;; The image command at $command when it draws a registered image with a
+  ;; nonempty rectangle: its base image index, size key and concrete size.
+  ;; -1 for the base when it draws no such image.
+  (func $drawnImageDraw (param $command i32) (result i32 i32 i32 f64 f64)
+    (local $index i32) (local $base i32) (local $entry i32) (local $width f64) (local $height f64)
+    (if (i32.ne (i32.load8_u (local.get $command)) (global.get $renderer_engine_CMD_IMAGE))
+      (then (return (i32.const -1) (i32.const 0) (i32.const 0) (f64.const nan) (f64.const nan))))
+    (local.set $index (i32.load16_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_INDEX))))
+    (if (i32.or
+          (i32.and (i32.load8_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_FLAGS)))
+            (global.get $renderer_engine_CMD_IMAGE_FLAG_GLYPH_BITMAP))
+          (i32.eqz (i32.and
+            (i32.and
+              (f32.gt (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_W))) (f32.const 0))
+              (f32.gt (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_H))) (f32.const 0)))
+            (i32.lt_u (local.get $index) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES)))))
+      (then (return (i32.const -1) (i32.const 0) (i32.const 0) (f64.const nan) (f64.const nan))))
+    (local.set $base (call $imageVariantBase (local.get $index)))
+    (local.set $entry (call $drawnImageEntry (local.get $base)))
+    (if (i32.eqz (i32.and (i32.load (i32.add (local.get $entry) (global.get $renderer_engine_IMAGE_TABLE_OFFSET_FLAGS)))
+          (global.get $renderer_engine_IMAGE_FLAG_DEFAULT_SIZED)))
+      (then (return (local.get $base) (global.get $DRAWN_KEY_NATURAL) (global.get $DRAWN_KEY_NATURAL)
+        (f64.const nan) (f64.const nan))))
+    (call $drawnConcreteSize (local.get $command)
+      (f64.promote_f32 (f32.load (i32.add (local.get $entry) (global.get $renderer_engine_IMAGE_TABLE_OFFSET_RATIO)))))
+    (local.set $height)
+    (local.set $width)
+    (if (f64.ne (local.get $width) (local.get $width))
+      (then (return (local.get $base) (global.get $DRAWN_KEY_NO_SIZE) (global.get $DRAWN_KEY_NO_SIZE)
+        (f64.const nan) (f64.const nan))))
+    (local.get $base) (call $drawnKeyLength (local.get $width)) (call $drawnKeyLength (local.get $height))
+    (local.get $width) (local.get $height))
+
+  ;; The row of this scan for base $base and size key $keyW by $keyH, or 0.
+  (func $drawnImageRow (param $base i32) (param $keyW i32) (param $keyH i32) (result i32)
+    (local $next i32) (local $row i32)
+    (local.set $next (i32.load (i32.add (global.get $drawnImageRowOf) (i32.shl (local.get $base) (i32.const 2)))))
+    (block $missing (loop $rows
+      (br_if $missing (i32.eqz (local.get $next)))
+      (local.set $row (i32.add (global.get $drawnImageRows)
+        (i32.mul (i32.sub (local.get $next) (i32.const 1)) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+      (if (i32.and (i32.eq (i32.load offset=12 (local.get $row)) (local.get $keyW))
+            (i32.eq (i32.load offset=16 (local.get $row)) (local.get $keyH)))
+        (then (return (local.get $row))))
+      (local.set $next (i32.load offset=8 (local.get $row)))
+      (br $rows)))
+    (i32.const 0))
+
+  ;; Gives the row at $row the image index $index of its base, which no
+  ;; other row of this scan takes, and keeps its size key with the index.
+  (func $drawnImageTake (param $row i32) (param $index i32)
+    (local $base i32)
+    (local.set $base (i32.load offset=4 (local.get $row)))
+    (i32.store (local.get $row) (local.get $index))
+    (i32.store8 (i32.add (global.get $drawnImageClaimed) (local.get $index)) (i32.const 1))
+    (i32.store (i32.add (global.get $drawnImageKeyOf) (i32.shl (local.get $index) (i32.const 3)))
+      (i32.load offset=12 (local.get $row)))
+    (i32.store offset=4 (i32.add (global.get $drawnImageKeyOf) (i32.shl (local.get $index) (i32.const 3)))
+      (i32.load offset=16 (local.get $row)))
+    ;; A variant has the entry of its base: the raster plan and the host
+    ;; read the image's sizing from it.
+    (if (i32.ne (local.get $index) (local.get $base))
+      (then (memory.copy (call $drawnImageEntry (local.get $index)) (call $drawnImageEntry (local.get $base))
+        (global.get $renderer_engine_IMAGE_TABLE_ENTRY_SIZE)))))
+
+  ;; Forgets the marks of the scan's rows: no row, no claimed index.
+  (func $drawnImageForget
+    (local $row i32) (local $entry i32)
+    (block $cleared (loop $rows
+      (br_if $cleared (i32.ge_u (local.get $row) (global.get $drawnImageCount)))
+      (local.set $entry (i32.add (global.get $drawnImageRows) (i32.mul (local.get $row) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+      (i32.store (i32.add (global.get $drawnImageRowOf) (i32.shl (i32.load offset=4 (local.get $entry)) (i32.const 2)))
+        (i32.const 0))
+      (if (i32.ge_s (i32.load (local.get $entry)) (i32.const 0))
+        (then (i32.store8 (i32.add (global.get $drawnImageClaimed) (i32.load (local.get $entry))) (i32.const 0))))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rows)))
+    (global.set $drawnImageCount (i32.const 0)))
+
+  ;; Scans the $bytes command bytes of the last emission and writes the
+  ;; index of each image draw's size into its command. Returns the number of
+  ;; image rows; frame_drawn_slot_count gives the number of slots.
+  ;; DRAWN_SCAN_UNKNOWN_COMMAND for an unknown or truncated command, at
+  ;; frame_drawn_failed_offset; DRAWN_SCAN_TABLE_FULL with the IMAGE_TABLE
+  ;; overflow error when the sizes need more indices than are free.
+  (global $DRAWN_SCAN_UNKNOWN_COMMAND i32 (i32.const -1))
+  (global $DRAWN_SCAN_TABLE_FULL i32 (i32.const -2))
+  (global $drawnFailedOffset (mut i32) (i32.const 0))
+  (func (export "frame_drawn_failed_offset") (result i32) (global.get $drawnFailedOffset))
+  (func (export "frame_drawn_scan") (param $bytes i32) (result i32)
+    (local $offset i32) (local $size i32) (local $command i32) (local $flags i32) (local $index i32)
+    (local $row i32) (local $entry i32) (local $width f64) (local $height f64) (local $slot i32)
+    (local $base i32) (local $keyW i32) (local $keyH i32) (local $next i32) (local $last i32)
+    (if (i32.eqz (global.get $drawnImageRows))
+      (then
+        (global.set $drawnImageRows (call $tryAllocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+        (global.set $drawnImageRowOf (call $tryAllocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4))))
+        (global.set $drawnImageKeyOf (call $tryAllocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 8))))
+        (global.set $drawnImageClaimed (call $tryAllocate (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES)))
+        (global.set $drawnSlots (call $tryAllocate (i32.mul
+          (i32.sub (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE))
+          (i32.const 4))))
+        (global.set $drawnSlotSeen (call $tryAllocate
+          (i32.sub (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE))))
+        (if (i32.or
+              (i32.or (i32.or (i32.eqz (global.get $drawnImageRows)) (i32.eqz (global.get $drawnImageRowOf)))
+                (i32.or (i32.eqz (global.get $drawnImageKeyOf)) (i32.eqz (global.get $drawnImageClaimed))))
+              (i32.or (i32.eqz (global.get $drawnSlots)) (i32.eqz (global.get $drawnSlotSeen))))
+          (then (unreachable)))
+        (memory.fill (global.get $drawnImageRowOf) (i32.const 0) (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4)))
+        (memory.fill (global.get $drawnImageKeyOf) (i32.const 0) (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 8)))
+        (memory.fill (global.get $drawnImageClaimed) (i32.const 0) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES))
+        (memory.fill (global.get $drawnSlotSeen) (i32.const 0)
+          (i32.sub (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE)))))
+    (call $drawnImageForget)
+    (local.set $row (i32.const 0))
+    (block $slotsCleared (loop $slots
+      (br_if $slotsCleared (i32.ge_u (local.get $row) (global.get $drawnSlotCount)))
+      (i32.store8 (i32.add (global.get $drawnSlotSeen) (i32.load (i32.add (global.get $drawnSlots) (i32.shl (local.get $row) (i32.const 2)))))
+        (i32.const 0))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $slots)))
+    (global.set $drawnSlotCount (i32.const 0))
+    ;; The rows: one for each base image and size key, in the order of the
+    ;; first draw, with the largest concrete size of the key by area.
+    (block $done (loop $commands
+      (br_if $done (i32.ge_u (local.get $offset) (local.get $bytes)))
+      (local.set $command (i32.add (global.get $renderer_engine_COMMAND_BUFFER_BASE) (local.get $offset)))
+      (local.set $size (call $renderer_engine_rasterCommandSize (local.get $command) (i32.sub (local.get $bytes) (local.get $offset))))
+      (if (i32.eqz (local.get $size))
+        (then (global.set $drawnFailedOffset (local.get $offset)) (return (global.get $DRAWN_SCAN_UNKNOWN_COMMAND))))
+      (if (i32.eq (i32.load8_u (local.get $command)) (global.get $renderer_engine_CMD_IMAGE))
+        (then
+          (local.set $flags (i32.load8_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_FLAGS))))
+          (local.set $index (i32.load16_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_INDEX))))
+          (if (i32.and (local.get $flags) (global.get $renderer_engine_CMD_IMAGE_FLAG_GLYPH_BITMAP))
+            (then
+              (if (i32.and (i32.ge_u (local.get $index) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE))
+                    (i32.lt_u (local.get $index) (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE)))
+                (then
+                  (local.set $slot (i32.sub (local.get $index) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE)))
+                  (if (i32.eqz (i32.load8_u (i32.add (global.get $drawnSlotSeen) (local.get $slot))))
+                    (then
+                      (i32.store8 (i32.add (global.get $drawnSlotSeen) (local.get $slot)) (i32.const 1))
+                      (i32.store (i32.add (global.get $drawnSlots) (i32.shl (global.get $drawnSlotCount) (i32.const 2))) (local.get $slot))
+                      (global.set $drawnSlotCount (i32.add (global.get $drawnSlotCount) (i32.const 1))))))))
+            (else
+              (call $drawnImageDraw (local.get $command))
+              (local.set $height) (local.set $width) (local.set $keyH) (local.set $keyW) (local.set $base)
+              (if (i32.ge_s (local.get $base) (i32.const 0))
+                (then
+                  (local.set $entry (call $drawnImageRow (local.get $base) (local.get $keyW) (local.get $keyH)))
+                  (if (i32.eqz (local.get $entry))
+                    (then
+                      (if (i32.ge_u (global.get $drawnImageCount) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES))
+                        (then
+                          (call $imageTableOverflow (i32.add (global.get $drawnImageCount) (i32.const 1)))
+                          (call $drawnImageForget)
+                          (return (global.get $DRAWN_SCAN_TABLE_FULL))))
+                      (local.set $entry (i32.add (global.get $drawnImageRows)
+                        (i32.mul (global.get $drawnImageCount) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+                      (global.set $drawnImageCount (i32.add (global.get $drawnImageCount) (i32.const 1)))
+                      (i32.store (local.get $entry) (i32.const -1))
+                      (i32.store offset=4 (local.get $entry) (local.get $base))
+                      (i32.store offset=8 (local.get $entry) (i32.const 0))
+                      (i32.store offset=12 (local.get $entry) (local.get $keyW))
+                      (i32.store offset=16 (local.get $entry) (local.get $keyH))
+                      (f64.store offset=24 (local.get $entry) (f64.const nan))
+                      (f64.store offset=32 (local.get $entry) (f64.const nan))
+                      ;; Append the row to its base's rows.
+                      (local.set $next (i32.load (i32.add (global.get $drawnImageRowOf) (i32.shl (local.get $base) (i32.const 2)))))
+                      (if (i32.eqz (local.get $next))
+                        (then (i32.store (i32.add (global.get $drawnImageRowOf) (i32.shl (local.get $base) (i32.const 2)))
+                          (global.get $drawnImageCount)))
+                        (else
+                          (block $end (loop $chain
+                            (local.set $last (i32.add (global.get $drawnImageRows)
+                              (i32.mul (i32.sub (local.get $next) (i32.const 1)) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+                            (local.set $next (i32.load offset=8 (local.get $last)))
+                            (br_if $end (i32.eqz (local.get $next)))
+                            (br $chain)))
+                          (i32.store offset=8 (local.get $last) (global.get $drawnImageCount))))))
+                  ;; The largest draw of the key by area; a first concrete
+                  ;; size replaces none.
+                  (if (i32.and
+                        (f64.eq (local.get $width) (local.get $width))
+                        (i32.or
+                          (f64.ne (f64.load offset=24 (local.get $entry)) (f64.load offset=24 (local.get $entry)))
+                          (f64.gt (f64.mul (local.get $width) (local.get $height))
+                            (f64.mul (f64.load offset=24 (local.get $entry)) (f64.load offset=32 (local.get $entry))))))
+                    (then
+                      (f64.store offset=24 (local.get $entry) (local.get $width))
+                      (f64.store offset=32 (local.get $entry) (local.get $height))))))))))
+      (local.set $offset (i32.add (local.get $offset) (local.get $size)))
+      (br $commands)))
+    ;; An image with natural dimensions has one row, which takes its index.
+    ;; A row of an image without natural dimensions takes the index of its
+    ;; base (the base or a variant) that had its size key in an earlier
+    ;; scan, when no other row of this scan took that index.
+    (local.set $row (i32.const 0))
+    (block $kept (loop $rows
+      (br_if $kept (i32.ge_u (local.get $row) (global.get $drawnImageCount)))
+      (local.set $entry (i32.add (global.get $drawnImageRows) (i32.mul (local.get $row) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+      (local.set $base (i32.load offset=4 (local.get $entry)))
+      (if (i32.eq (i32.load offset=12 (local.get $entry)) (global.get $DRAWN_KEY_NATURAL))
+        (then (call $drawnImageTake (local.get $entry) (local.get $base)))
+        (else
+          (local.set $index (local.get $base))
+          (block $found (loop $indices
+            (br_if $found (i32.lt_s (local.get $index) (i32.const 0)))
+            (if (i32.and
+                  (i32.eqz (i32.load8_u (i32.add (global.get $drawnImageClaimed) (local.get $index))))
+                  (i32.and
+                    (i32.eq (i32.load (i32.add (global.get $drawnImageKeyOf) (i32.shl (local.get $index) (i32.const 3))))
+                      (i32.load offset=12 (local.get $entry)))
+                    (i32.eq (i32.load offset=4 (i32.add (global.get $drawnImageKeyOf) (i32.shl (local.get $index) (i32.const 3))))
+                      (i32.load offset=16 (local.get $entry)))))
+              (then (call $drawnImageTake (local.get $entry) (local.get $index)) (br $found)))
+            (local.set $index (call $imageVariantNext (local.get $index) (local.get $base) (i32.const 0)))
+            (br $indices)))))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rows)))
+    ;; Every other row takes the first index of its base that no row of this
+    ;; scan took, the base first, else a new variant.
+    (local.set $row (i32.const 0))
+    (block $given (loop $rows
+      (br_if $given (i32.ge_u (local.get $row) (global.get $drawnImageCount)))
+      (local.set $entry (i32.add (global.get $drawnImageRows) (i32.mul (local.get $row) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+      (if (i32.lt_s (i32.load (local.get $entry)) (i32.const 0))
+        (then
+          (local.set $base (i32.load offset=4 (local.get $entry)))
+          (local.set $index (local.get $base))
+          (block $found (loop $indices
+            (if (i32.eqz (i32.load8_u (i32.add (global.get $drawnImageClaimed) (local.get $index))))
+              (then (call $drawnImageTake (local.get $entry) (local.get $index)) (br $found)))
+            (local.set $index (call $imageVariantNext (local.get $index) (local.get $base) (i32.const 1)))
+            (if (i32.lt_s (local.get $index) (i32.const 0))
+              (then (call $drawnImageForget) (return (global.get $DRAWN_SCAN_TABLE_FULL))))
+            (br $indices)))))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rows)))
+    ;; Each draw names the index of its row.
+    (local.set $offset (i32.const 0))
+    (block $written (loop $commands
+      (br_if $written (i32.ge_u (local.get $offset) (local.get $bytes)))
+      (local.set $command (i32.add (global.get $renderer_engine_COMMAND_BUFFER_BASE) (local.get $offset)))
+      (call $drawnImageDraw (local.get $command))
+      (drop) (drop) (local.set $keyH) (local.set $keyW) (local.set $base)
+      (if (i32.ge_s (local.get $base) (i32.const 0))
+        (then
+          (local.set $index (i32.load (call $drawnImageRow (local.get $base) (local.get $keyW) (local.get $keyH))))
+          (if (i32.ne (local.get $index)
+                (i32.load16_u (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_INDEX))))
+            (then (i32.store16 (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_INDEX))
+              (local.get $index))))))
+      (local.set $offset (i32.add (local.get $offset)
+        (call $renderer_engine_rasterCommandSize (local.get $command) (i32.sub (local.get $bytes) (local.get $offset)))))
+      (br $commands)))
+    (global.get $drawnImageCount))
+
+  (func (export "frame_drawn_image") (param $row i32) (result i32)
+    (if (i32.ge_u (local.get $row) (global.get $drawnImageCount)) (then (unreachable)))
+    (i32.load (i32.add (global.get $drawnImageRows) (i32.mul (local.get $row) (global.get $DRAWN_IMAGE_ROW_SIZE)))))
+  ;; The base image index of row $row: the image whose decode the index of
+  ;; the row draws.
+  (func (export "frame_drawn_image_base") (param $row i32) (result i32)
+    (if (i32.ge_u (local.get $row) (global.get $drawnImageCount)) (then (unreachable)))
+    (i32.load offset=4 (i32.add (global.get $drawnImageRows) (i32.mul (local.get $row) (global.get $DRAWN_IMAGE_ROW_SIZE)))))
+  ;; The concrete width ($axis 0) or height ($axis 1) of row $row, or NaN.
+  (func (export "frame_drawn_image_concrete") (param $row i32) (param $axis i32) (result f64)
+    (if (i32.or (i32.ge_u (local.get $row) (global.get $drawnImageCount)) (i32.gt_u (local.get $axis) (i32.const 1)))
+      (then (unreachable)))
+    (f64.load offset=24 (i32.add (i32.add (global.get $drawnImageRows) (i32.mul (local.get $row) (global.get $DRAWN_IMAGE_ROW_SIZE)))
+      (i32.shl (local.get $axis) (i32.const 3)))))
+  (func (export "frame_drawn_slot_count") (result i32) (global.get $drawnSlotCount))
+  (func (export "frame_drawn_slot") (param $row i32) (result i32)
+    (if (i32.ge_u (local.get $row) (global.get $drawnSlotCount)) (then (unreachable)))
+    (i32.load (i32.add (global.get $drawnSlots) (i32.shl (local.get $row) (i32.const 2)))))

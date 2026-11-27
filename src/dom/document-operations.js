@@ -102,7 +102,8 @@ export function documentLogBytes(document) {
 // The operation of a logged batch (one operation, a creation with its
 // RETURN) and its operands by the names of the opcode table: a node as its
 // durable identifier (null for none), a string, an index path as an array
-// of indices, a word as a number; a creation's result slot is omitted.
+// of indices, items as an array of strings and { node } identifiers, a word
+// as a number; a creation's result slot is omitted.
 export function decodeOperation(batch) {
   const view = new DataView(batch.buffer, batch.byteOffset, batch.byteLength);
   const handleCount = view.getUint32(DomBatchHeaderFields.handleCount, true);
@@ -128,6 +129,18 @@ export function decodeOperation(batch) {
     } else if (kind === "index-path") {
       const start = strings + view.getUint32(cursor, true);
       operands[name] = Array.from({ length: view.getUint32(cursor + 4, true) }, (_, step) => view.getUint32(start + step * 4, true));
+      cursor += 8;
+    } else if (kind === "items") {
+      const start = strings + view.getUint32(cursor, true);
+      operands[name] = Object.freeze(Array.from({ length: view.getUint32(cursor + 4, true) }, (_, step) => {
+        const item = start + step * 12;
+        if (view.getUint32(item, true) === 1) {
+          const text = strings + view.getUint32(item + 4, true);
+          return domStringCodec.decode(batch.subarray(text, text + view.getUint32(item + 8, true)));
+        }
+        const word = view.getUint32(item + 4, true);
+        return Object.freeze({ node: Number(view.getBigUint64(DomBatchHeaderSize + (word & 0x7fffffff) * 8, true)) });
+      }));
       cursor += 8;
     } else if (kind === "word") {
       operands[name] = view.getUint32(cursor, true);
@@ -292,9 +305,21 @@ export function applyDocumentOperations(document, batch, { origin }) {
   });
 }
 
+// Runs the operations of `batch` (a BatchEncoder) on `document` as a
+// change of the running script, in the document's current scope, as the
+// DOM methods' scalar operations run. A failed operation throws the
+// exception that its scalar operation throws (dom_batch_error); the
+// operations before it stay applied.
+export function runDocumentBatch(document, batch) {
+  const core = document._domCore;
+  for (const handle of runBatch(document, batch.encode(), { domException: true })) core.status("node_release", handle);
+}
+
 // Runs encoded batch `bytes` and returns the handles its RETURN operations
-// gave the host, each with its host reference.
-function runBatch(document, bytes) {
+// gave the host, each with its host reference. A failure throws an Error
+// that names the operation, or with `domException` the operation's own
+// exception.
+function runBatch(document, bytes, { domException = false } = {}) {
   const core = document._domCore;
   const registry = document._sandomFontRegistry ?? core.defaultFontRegistry;
   const pointer = core.status("dom_batch_input_allocate", bytes.byteLength);
@@ -350,6 +375,7 @@ function runBatch(document, bytes) {
       });
     }
     if (result.status === BATCH_FAILED) {
+      if (domException) core.status("dom_batch_error", handle);
       throw new Error(
         `Document operation ${result.operationIndex} (${OPCODE_NAMES.get(result.opcode) ?? result.opcode}) failed: ${result.diagnostic} (error kind ${result.errorKind})`,
       );
@@ -363,7 +389,8 @@ function runBatch(document, bytes) {
 // Runs normalized input record `record` on `backend`, the Sandom DOM of
 // `root`, as its input path: text-input, clipboard and system-focus by the
 // backend's methods, the other kinds as input records. Returns the
-// backend's result. A replay gives it as `interact`.
+// backend's result, or null behind a run that a run driver steps
+// (src/dom/input-run-driver.js). A replay gives it as `interact`.
 export function dispatchInteraction(backend, root, record, options) {
   switch (record.kind) {
     case "text-input":
@@ -374,7 +401,7 @@ export function dispatchInteraction(backend, root, record, options) {
     case "system-focus":
       return backend.systemFocus(root, record.focused);
     default:
-      return backend.dispatchInputRecords(root, [record], options)[0];
+      return backend.dispatchInputRecords(root, [record], options)?.[0] ?? null;
   }
 }
 

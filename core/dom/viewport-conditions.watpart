@@ -1,0 +1,221 @@
+  ;; Viewport conditions: the size comparisons of media queries and
+  ;; container queries that decide a document's style, each with its
+  ;; threshold and its result at the current viewport and container sizes.
+  ;; A size the document lays out at changes discretely only where one of
+  ;; them flips, so a host that sizes a render to its content probes the
+  ;; thresholds (sandshot's breakpoint sweep).
+  ;;
+  ;; viewport_conditions_begin starts a record and restyles the document;
+  ;; while it records, every container size comparison the cascade evaluates
+  ;; adds an entry ($conditionRecord). viewport_conditions_take then
+  ;; evaluates every media query list of the document's style sheets (each
+  ;; <style> and <link> sheet, its media attribute even when it does not
+  ;; match, every @media rule at any depth, the user-agent and adopted
+  ;; sheets), which adds the media comparisons, and hands the entries out.
+  ;; While recording, a media query list evaluates every branch and both
+  ;; comparisons of a two-sided range, so each threshold enters the record
+  ;; whatever the others give.
+  ;;
+  ;; An entry, 24 bytes: u8 source (1 the viewport, 2 a query container),
+  ;; u8 feature (1 width, 2 height, 3 inline-size, 4 block-size, 5
+  ;; aspect-ratio), u8 operator (1 <, 2 <=, 3 >, 4 >=, 5 =; the feature on
+  ;; the left), u8 result (1 true), u32 0, i64 the container's handle (0 for
+  ;; the viewport), f64 the threshold (CSS px; a ratio for aspect-ratio).
+  ;; Orientation is aspect-ratio against 1: portrait is <= 1, landscape > 1.
+  ;; The record keeps one entry for each source, feature, operator,
+  ;; container and threshold, with the result of its last evaluation.
+  (global $CONDITION_ENTRY_SIZE i32 (i32.const 24))
+  (global $conditionRecording (mut i32) (i32.const 0))
+  (global $conditionEntries (mut i32) (i32.const 0))
+  (global $conditionCount (mut i32) (i32.const 0))
+  (global $conditionCapacity (mut i32) (i32.const 0))
+  ;; The query container whose condition the cascade evaluates.
+  (global $conditionContainer (mut i64) (i64.const 0))
+
+  ;; Adds or updates the entry of one comparison while recording.
+  (func $conditionRecord (param $source i32) (param $feature i32) (param $operator i32)
+    (param $container i64) (param $value f64) (param $result i32)
+    (local $entry i32) (local $end i32) (local $grown i32)
+    (if (i32.eqz (global.get $conditionRecording)) (then (return)))
+    ;; A threshold that is not a number decides nothing.
+    (if (f64.ne (local.get $value) (local.get $value)) (then (return)))
+    (local.set $entry (global.get $conditionEntries))
+    (local.set $end (i32.add (local.get $entry) (i32.mul (global.get $conditionCount) (global.get $CONDITION_ENTRY_SIZE))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (local.get $end)))
+      (if (i32.and
+            (i32.and
+              (i32.eq (i32.load8_u (local.get $entry)) (local.get $source))
+              (i32.eq (i32.load8_u offset=1 (local.get $entry)) (local.get $feature)))
+            (i32.and
+              (i32.and
+                (i32.eq (i32.load8_u offset=2 (local.get $entry)) (local.get $operator))
+                (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $container)))
+              (i64.eq (i64.load offset=16 (local.get $entry)) (i64.reinterpret_f64 (local.get $value)))))
+        (then
+          (i32.store8 offset=3 (local.get $entry) (local.get $result))
+          (return)))
+      (local.set $entry (i32.add (local.get $entry) (global.get $CONDITION_ENTRY_SIZE)))
+      (br $entries)))
+    (if (i32.ge_u (global.get $conditionCount) (global.get $conditionCapacity))
+      (then
+        (global.set $conditionCapacity (select (i32.const 32) (i32.shl (global.get $conditionCapacity) (i32.const 1))
+          (i32.eqz (global.get $conditionCapacity))))
+        (local.set $grown (call $allocate (i32.mul (global.get $conditionCapacity) (global.get $CONDITION_ENTRY_SIZE))))
+        (if (global.get $conditionEntries)
+          (then
+            (memory.copy (local.get $grown) (global.get $conditionEntries)
+              (i32.mul (global.get $conditionCount) (global.get $CONDITION_ENTRY_SIZE)))
+            (call $free (global.get $conditionEntries))))
+        (global.set $conditionEntries (local.get $grown))))
+    (local.set $entry (i32.add (global.get $conditionEntries)
+      (i32.mul (global.get $conditionCount) (global.get $CONDITION_ENTRY_SIZE))))
+    (i32.store (local.get $entry) (i32.or (i32.or (local.get $source) (i32.shl (local.get $feature) (i32.const 8)))
+      (i32.or (i32.shl (local.get $operator) (i32.const 16)) (i32.shl (local.get $result) (i32.const 24)))))
+    (i32.store offset=4 (local.get $entry) (i32.const 0))
+    (i64.store offset=8 (local.get $entry) (local.get $container))
+    (f64.store offset=16 (local.get $entry) (local.get $value))
+    (global.set $conditionCount (i32.add (global.get $conditionCount) (i32.const 1))))
+
+  ;; The operator of a comparison written with its operands swapped.
+  (func $conditionFlip (param $operator i32) (result i32)
+    (if (i32.eq (local.get $operator) (i32.const 1)) (then (return (i32.const 3))))
+    (if (i32.eq (local.get $operator) (i32.const 2)) (then (return (i32.const 4))))
+    (if (i32.eq (local.get $operator) (i32.const 3)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $operator) (i32.const 4)) (then (return (i32.const 2))))
+    (local.get $operator))
+
+  ;; Records a viewport comparison of the media walk ($conditionMediaWalk)
+  ;; and returns its result: $feature on the left when $featureLeft, else
+  ;; on the right of $operator. Media evaluations outside the walk record
+  ;; nothing: the walk evaluates each media query list of the sheets once.
+  (global $conditionMediaWalk (mut i32) (i32.const 0))
+  (func $conditionViewport (param $feature i32) (param $featureLeft i32) (param $operator i32)
+    (param $value f64) (param $result i32) (result i32)
+    (if (i32.eqz (global.get $conditionMediaWalk)) (then (return (local.get $result))))
+    (call $conditionRecord (i32.const 1) (local.get $feature)
+      (select (local.get $operator) (call $conditionFlip (local.get $operator)) (local.get $featureLeft))
+      (i64.const 0) (local.get $value) (local.get $result))
+    (local.get $result))
+
+  ;; Evaluates every media query list of the rules from $rule on, at any
+  ;; depth, so that the record holds their comparisons.
+  (func $conditionRules (param $rule i32)
+    (block $done (loop $rules
+      (br_if $done (i32.eqz (local.get $rule)))
+      (if (i32.and (i32.eq (i32.load offset=4 (local.get $rule)) (i32.const 4))
+            (call $htmlEqualInsensitive (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule)) (i32.const 0x03600a70) (i32.const 5)))
+        (then (drop (call $mediaMatches (i32.load offset=16 (local.get $rule)) (i32.const 0) (i32.load offset=20 (local.get $rule))))))
+      (if (i32.load offset=36 (local.get $rule))
+        (then (call $conditionRules (i32.load offset=36 (local.get $rule)))))
+      (local.set $rule (i32.load (local.get $rule)))
+      (br $rules))))
+
+  ;; Evaluates the media of style sheet $sheet and of its rules.
+  (func $conditionSheet (param $sheet i32)
+    (if (i32.eqz (local.get $sheet)) (then (return)))
+    (drop (call $mediaMatches (i32.load offset=48 (local.get $sheet)) (i32.const 0) (i32.load offset=52 (local.get $sheet))))
+    (call $conditionRules (i32.load offset=8 (local.get $sheet))))
+
+  ;; Evaluates the media of the element at $index when it is a <style> or
+  ;; <link> element: its media attribute and its sheet, whether or not they
+  ;; match ($scopeElementSheet gates on them).
+  (func $conditionElement (param $index i32)
+    (local $node i32) (local $attribute i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return)))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x03605b20) (i32.const 5)))
+    (if (call $scopeIsStyleElement (local.get $node))
+      (then
+        (if (local.get $attribute)
+          (then (drop (call $mediaMatches (i32.load offset=36 (local.get $attribute)) (i32.const 0) (i32.load offset=40 (local.get $attribute))))))
+        (if (call $scopeStyleTypeAccepted (local.get $node))
+          (then (call $conditionSheet (call $scopeEnsureStyleSheet (local.get $index) (local.get $node)))))
+        (return)))
+    (if (i32.eqz (call $elementUsesHtmlNames (local.get $node))) (then (return)))
+    (if (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0x03605b08) (i32.const 4))
+      (then
+        (if (local.get $attribute)
+          (then (drop (call $mediaMatches (i32.load offset=36 (local.get $attribute)) (i32.const 0) (i32.load offset=40 (local.get $attribute))))))
+        (call $conditionSheet (call $scopeSheetOwnedBy (call $handleForIndex (local.get $index)))))))
+
+  ;; Evaluates the media of every sheet of the document at $documentIndex:
+  ;; its user-agent sheet, its <style> and <link> elements in tree order,
+  ;; and its adopted sheets.
+  (func $conditionDocument (param $documentIndex i32)
+    (local $record i32) (local $index i32) (local $node i32) (local $adopted i32) (local $count i32)
+    (local.set $record (call $scopeRootRecord (local.get $documentIndex)))
+    (call $conditionSheet (i32.load offset=36 (local.get $record)))
+    (local.set $index (i32.load offset=20 (call $scopeNode (local.get $documentIndex))))
+    (block $walked (loop $nodes
+      (br_if $walked (i32.eqz (local.get $index)))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (call $conditionElement (local.get $index))
+      ;; Preorder: first child, else next sibling, else the next sibling of
+      ;; the nearest ancestor below the document.
+      (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 1)) (i32.ne (i32.load offset=20 (local.get $node)) (i32.const 0)))
+        (then (local.set $index (i32.load offset=20 (local.get $node))))
+        (else
+          (block $advanced (loop $ascend
+            (if (i32.load offset=32 (local.get $node))
+              (then
+                (local.set $index (i32.load offset=32 (local.get $node)))
+                (br $advanced)))
+            (local.set $index (i32.load offset=16 (local.get $node)))
+            (if (i32.or (i32.eqz (local.get $index)) (i32.eq (local.get $index) (local.get $documentIndex)))
+              (then
+                (local.set $index (i32.const 0))
+                (br $advanced)))
+            (local.set $node (call $scopeNode (local.get $index)))
+            (br $ascend)))))
+      (br $nodes)))
+    (local.set $adopted (i32.load offset=16 (local.get $record)))
+    (local.set $count (i32.load offset=20 (local.get $record)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $sheets
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (call $conditionSheet (i32.load (i32.add (local.get $adopted) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sheets))))
+
+  ;; Starts a record of the conditions of the document of node $handle and
+  ;; restyles that document, so that its next style resolution evaluates
+  ;; every container condition. Returns 1, or 0 with an error for a node
+  ;; that is not live.
+  (func (export "viewport_conditions_begin") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (global.set $conditionCount (i32.const 0))
+    (global.set $conditionRecording (i32.const 1))
+    (call $computedBumpDocument (i32.wrap_i64 (local.get $handle)))
+    (i32.const 1))
+
+  ;; Ends the record that viewport_conditions_begin started for the document
+  ;; of node $handle: adds the comparisons of the document's media query
+  ;; lists and gives every entry as standard output. Returns the entry
+  ;; count, or 0 with an error for a node that is not live or a record that
+  ;; was not started.
+  (data (i32.const 0x036acd00) "viewport_conditions_take needs a record that viewport_conditions_begin started\00")
+  (func (export "viewport_conditions_take") (param $handle i64) (result i32)
+    (local $document i32) (local $out i32) (local $bytes i32) (local $count i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (if (i32.eqz (global.get $conditionRecording))
+      (then (call $setError (i32.const 9) (i32.const 0x036acd00) (i32.const 78) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $document (call $computedOwnerDocument (i32.wrap_i64 (local.get $handle))))
+    (if (local.get $document)
+      (then
+        (global.set $conditionMediaWalk (i32.const 1))
+        (call $conditionDocument (call $nodeIndexFromPointer (local.get $document)))
+        (global.set $conditionMediaWalk (i32.const 0))))
+    (global.set $conditionRecording (i32.const 0))
+    (local.set $count (global.get $conditionCount))
+    (local.set $bytes (i32.mul (local.get $count) (global.get $CONDITION_ENTRY_SIZE)))
+    (local.set $out (call $allocateTransient (local.get $bytes)))
+    (if (local.get $bytes) (then (memory.copy (local.get $out) (global.get $conditionEntries) (local.get $bytes))))
+    (if (global.get $conditionEntries) (then (call $free (global.get $conditionEntries))))
+    (global.set $conditionEntries (i32.const 0))
+    (global.set $conditionCount (i32.const 0))
+    (global.set $conditionCapacity (i32.const 0))
+    (call $setStringOutput (local.get $out) (local.get $bytes))
+    (local.get $count))

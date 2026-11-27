@@ -1,0 +1,133 @@
+  ;; The raster's dirty tile map: one byte per RASTER_TILE_SIDE device px
+  ;; tile of a $width x $height raster target, row by row; 1 repaints the
+  ;; tile. A mark past the map's $length bytes marks nothing.
+  (global $RASTER_TILE_SIDE i32 (i32.const 64))
+  (func $rasterTileSide (result f64) (f64.convert_i32_u (global.get $RASTER_TILE_SIDE)))
+  ;; The bytes of the tile map of a $width x $height raster target.
+  (func (export "frame_raster_tile_count") (param $width f64) (param $height f64) (result i32)
+    (i32.trunc_sat_f64_u (f64.mul (f64.ceil (f64.div (local.get $width) (call $rasterTileSide)))
+      (f64.ceil (f64.div (local.get $height) (call $rasterTileSide))))))
+
+  ;; Marks the tiles that the device px rectangle ($x, $y, $w, $h) covers.
+  ;; The raster rounds an edge to the device grid inside the pixel the edge
+  ;; cuts, so the right and bottom edges are exclusive.
+  (func $rasterTilesMark (param $tiles i32) (param $length i32) (param $width f64) (param $height f64)
+    (param $x f64) (param $y f64) (param $w f64) (param $h f64)
+    (local $columns f64) (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (local $row f64) (local $column f64) (local $index f64)
+    (if (i32.or (i32.eqz (f64.gt (local.get $w) (f64.const 0))) (i32.eqz (f64.gt (local.get $h) (f64.const 0))))
+      (then (return)))
+    (local.set $columns (f64.ceil (f64.div (local.get $width) (call $rasterTileSide))))
+    (local.set $left (f64.max (f64.const 0) (f64.floor (f64.div (local.get $x) (call $rasterTileSide)))))
+    (local.set $top (f64.max (f64.const 0) (f64.floor (f64.div (local.get $y) (call $rasterTileSide)))))
+    (local.set $right (f64.min (f64.sub (local.get $columns) (f64.const 1))
+      (f64.sub (f64.ceil (f64.div (f64.add (local.get $x) (local.get $w)) (call $rasterTileSide))) (f64.const 1))))
+    (local.set $bottom (f64.min (f64.sub (f64.ceil (f64.div (local.get $height) (call $rasterTileSide))) (f64.const 1))
+      (f64.sub (f64.ceil (f64.div (f64.add (local.get $y) (local.get $h)) (call $rasterTileSide))) (f64.const 1))))
+    (local.set $row (local.get $top))
+    (block $rowsDone (loop $rows
+      (br_if $rowsDone (i32.eqz (f64.le (local.get $row) (local.get $bottom))))
+      (local.set $column (local.get $left))
+      (block $columnsDone (loop $columnsLoop
+        (br_if $columnsDone (i32.eqz (f64.le (local.get $column) (local.get $right))))
+        (local.set $index (f64.add (f64.mul (local.get $row) (local.get $columns)) (local.get $column)))
+        (if (f64.lt (local.get $index) (f64.convert_i32_u (local.get $length)))
+          (then (i32.store8 (i32.add (local.get $tiles) (i32.trunc_f64_u (local.get $index))) (i32.const 1))))
+        (local.set $column (f64.add (local.get $column) (f64.const 1)))
+        (br $columnsLoop)))
+      (local.set $row (f64.add (local.get $row) (f64.const 1)))
+      (br $rows))))
+
+  ;; A copy of the borrowed tile map that also repaints the tiles of the
+  ;; engine's damage. With $merge, the engine's dirty map of the last
+  ;; emission: its bit grid has $engineTile device px tiles (writeTileGrid),
+  ;; a power-of-two multiple of 64, and each set bit marks every raster tile
+  ;; it spans. The engine's paint damage (a caret that moved, appeared or
+  ;; went) repaints in every frame mode: its CSS px rectangles take
+  ;; $deviceScale and the raster target's CSS px origin. Output: the map.
+  (func (export "frame_raster_tiles")
+    (param $input i32) (param $length i32) (param $width f64) (param $height f64)
+    (param $engineTile i32) (param $merge i32) (param $deviceScale f64) (param $originX f64) (param $originY f64)
+    (result i32)
+    (local $tiles i32) (local $engineColumns i32) (local $engineRows i32) (local $span i32)
+    (local $columns i32) (local $rows i32) (local $bit i32) (local $firstColumn i32) (local $firstRow i32)
+    (local $lastColumn i32) (local $lastRow i32) (local $row i32) (local $column i32) (local $index i32)
+    (local $damage i32) (local $count i32)
+    (call $beginOperation)
+    (local.set $tiles (call $allocateTransient (local.get $length)))
+    (if (i32.eqz (local.get $tiles)) (then (return (i32.const 0))))
+    (memory.copy (local.get $tiles) (local.get $input) (local.get $length))
+    (if (local.get $merge)
+      (then
+        (local.set $engineColumns (i32.trunc_sat_f64_u (f64.ceil (f64.div (local.get $width) (f64.convert_i32_u (local.get $engineTile))))))
+        (local.set $engineRows (i32.trunc_sat_f64_u (f64.ceil (f64.div (local.get $height) (f64.convert_i32_u (local.get $engineTile))))))
+        (local.set $span (i32.div_u (local.get $engineTile) (global.get $RASTER_TILE_SIDE)))
+        (local.set $columns (i32.trunc_sat_f64_u (f64.ceil (f64.div (local.get $width) (call $rasterTileSide)))))
+        (local.set $rows (i32.trunc_sat_f64_u (f64.ceil (f64.div (local.get $height) (call $rasterTileSide)))))
+        (block $bitsDone (loop $bits
+          (br_if $bitsDone (i32.ge_u (local.get $bit) (i32.mul (local.get $engineColumns) (local.get $engineRows))))
+          (if (i32.and (i32.load8_u (i32.add (call $renderer_engine_tileDirtyMapBase) (i32.shr_u (local.get $bit) (i32.const 3))))
+                (i32.shl (i32.const 1) (i32.and (local.get $bit) (i32.const 7))))
+            (then
+              (local.set $firstColumn (i32.mul (i32.rem_u (local.get $bit) (local.get $engineColumns)) (local.get $span)))
+              (local.set $firstRow (i32.mul (i32.div_u (local.get $bit) (local.get $engineColumns)) (local.get $span)))
+              (local.set $lastColumn (select (local.get $columns) (i32.add (local.get $firstColumn) (local.get $span))
+                (i32.lt_u (local.get $columns) (i32.add (local.get $firstColumn) (local.get $span)))))
+              (local.set $lastRow (select (local.get $rows) (i32.add (local.get $firstRow) (local.get $span))
+                (i32.lt_u (local.get $rows) (i32.add (local.get $firstRow) (local.get $span)))))
+              (local.set $row (local.get $firstRow))
+              (block $rowsDone (loop $rowsLoop
+                (br_if $rowsDone (i32.ge_u (local.get $row) (local.get $lastRow)))
+                (local.set $column (local.get $firstColumn))
+                (block $columnsDone (loop $columnsLoop
+                  (br_if $columnsDone (i32.ge_u (local.get $column) (local.get $lastColumn)))
+                  (local.set $index (i32.add (i32.mul (local.get $row) (local.get $columns)) (local.get $column)))
+                  (if (i32.lt_u (local.get $index) (local.get $length))
+                    (then (i32.store8 (i32.add (local.get $tiles) (local.get $index)) (i32.const 1))))
+                  (local.set $column (i32.add (local.get $column) (i32.const 1)))
+                  (br $columnsLoop)))
+                (local.set $row (i32.add (local.get $row) (i32.const 1)))
+                (br $rowsLoop)))))
+          (local.set $bit (i32.add (local.get $bit) (i32.const 1)))
+          (br $bits)))))
+    (local.set $count (call $renderer_engine_paintDamageRectangleCount))
+    (block $damageDone (loop $damageLoop
+      (br_if $damageDone (i32.ge_u (local.get $damage) (local.get $count)))
+      (call $rasterTilesMark (local.get $tiles) (local.get $length) (local.get $width) (local.get $height)
+        (f64.sub (f64.mul (f64.promote_f32 (call $renderer_engine_paintDamageRectangleValue (local.get $damage) (i32.const 0))) (local.get $deviceScale))
+          (f64.mul (local.get $originX) (local.get $deviceScale)))
+        (f64.sub (f64.mul (f64.promote_f32 (call $renderer_engine_paintDamageRectangleValue (local.get $damage) (i32.const 1))) (local.get $deviceScale))
+          (f64.mul (local.get $originY) (local.get $deviceScale)))
+        (f64.mul (f64.promote_f32 (call $renderer_engine_paintDamageRectangleValue (local.get $damage) (i32.const 2))) (local.get $deviceScale))
+        (f64.mul (f64.promote_f32 (call $renderer_engine_paintDamageRectangleValue (local.get $damage) (i32.const 3))) (local.get $deviceScale)))
+      (local.set $damage (i32.add (local.get $damage) (i32.const 1)))
+      (br $damageLoop)))
+    (global.set $outputPointer (local.get $tiles))
+    (global.set $outputLength (local.get $length))
+    (i32.const 1))
+
+  ;; A copy of the borrowed tile map that also repaints the $count CSS px
+  ;; rectangles (four f32 each: x, y, width, height) at $rectangles, in a
+  ;; raster target at CSS px origin ($originX, $originY). Output: the map.
+  (func (export "frame_raster_tiles_mark")
+    (param $input i32) (param $length i32) (param $width f64) (param $height f64)
+    (param $rectangles i32) (param $count i32) (param $deviceScale f64) (param $originX f64) (param $originY f64)
+    (result i32)
+    (local $tiles i32) (local $index i32) (local $rectangle i32)
+    (call $beginOperation)
+    (local.set $tiles (call $allocateTransient (local.get $length)))
+    (if (i32.eqz (local.get $tiles)) (then (return (i32.const 0))))
+    (memory.copy (local.get $tiles) (local.get $input) (local.get $length))
+    (block $done (loop $rectanglesLoop
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $rectangle (i32.add (local.get $rectangles) (i32.mul (local.get $index) (i32.const 16))))
+      (call $rasterTilesMark (local.get $tiles) (local.get $length) (local.get $width) (local.get $height)
+        (f64.mul (f64.sub (f64.promote_f32 (f32.load (local.get $rectangle))) (local.get $originX)) (local.get $deviceScale))
+        (f64.mul (f64.sub (f64.promote_f32 (f32.load offset=4 (local.get $rectangle))) (local.get $originY)) (local.get $deviceScale))
+        (f64.mul (f64.promote_f32 (f32.load offset=8 (local.get $rectangle))) (local.get $deviceScale))
+        (f64.mul (f64.promote_f32 (f32.load offset=12 (local.get $rectangle))) (local.get $deviceScale)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rectanglesLoop)))
+    (global.set $outputPointer (local.get $tiles))
+    (global.set $outputLength (local.get $length))
+    (i32.const 1))

@@ -1,0 +1,1265 @@
+;; Canvas 2D context state and command list (plans/dom/PLAN-canvas-2d.md,
+;; "Decisions"; docs/specifications/canvas-2d.md).
+;;
+;; One instance holds one CanvasRenderingContext2D: the current drawing
+;; state, the save stack, the current path, the clipping region and the
+;; recorded command list. The JavaScript facade validates and converts
+;; arguments and forwards them here. The command records, the geometry and
+;; the clip records are the instance data of the GPU rasterizer
+;; (src/dom/canvas-2d-raster.js), which reads them from this memory with no
+;; repacking. One more instance in each realm builds the paths of Path2D
+;; objects (src/dom/canvas-2d.js).
+;;
+;; Memory.
+;;   OUTPUT      0x0000  1 KiB   results that the facade reads
+;;   INPUT       0x0400  3968 B  values that the facade writes (style
+;;                               strings, dash lists)
+;;   CURRENT     0x1380  STATE   the current drawing state
+;;   PATHS       0x19A0  3 x 160 path slot headers (canvas-2d-path.watpart)
+;;   ARRAYS      0x1B80  16 x 16 growable array headers
+;;   FLATTENINGS 0x1C80  3 x 128 the flattening of each path slot
+;;                               (canvas-2d-path.watpart)
+;;   KEYWORDS    0x1E00  512 B   the composite operation names
+;;                               (canvas-2d-paint.watpart) and, at 0x1F80,
+;;                               "small-caps " (canvas-2d-text.watpart)
+;;   HEAP        0x2000          the save stack, the command list, the
+;;                               paths and the arrays
+;;
+;; The arrays are growable on a bump heap. An array that is the last
+;; allocation grows in place; another array moves to the top of the heap.
+;; A context reset returns the whole heap.
+;;
+;; Drawing state (STATE_SIZE 1552 bytes):
+;;   0 a, 8 b, 16 c, 24 d, 32 e, 40 f   transform (f64)
+;;   48 globalAlpha (f64)   56 lineWidth (f64)
+;;   64 fill, 68 stroke, 72 shadow      8-bit colors in the canvas's color
+;;                                      space, red in the low byte: the
+;;                                      colors that draws use
+;;   76 fill, 80 stroke, 84 shadow      text length of a color that keeps
+;;                                      its authored serialization, or 0
+;;   88 lineCap (i32: 0 butt, 1 round, 2 square)
+;;   92 lineJoin (i32: 0 miter, 1 round, 2 bevel)
+;;   96 fill, 352 stroke, 608 shadow    that text (256 bytes each)
+;;   864 miterLimit (f64)   872 lineDashOffset (f64)
+;;   880 dash count (i32)   884 clip mask (i32, 0 none)
+;;   888 clip left, 896 top, 904 right, 912 bottom (f64, device space)
+;;   920 dash list (64 f64)
+;;   1432 fill, 1436 stroke paint handle (i32, 0 the color; otherwise the
+;;        facade's handle of a CanvasGradient or CanvasPattern;
+;;        canvas-2d-paint.watpart)
+;;   1440 globalCompositeOperation (i32, the index in COMPOSITE_NAMES of
+;;        canvas-2d-paint.watpart)
+;;   1444 imageSmoothingEnabled (i32)   1448 imageSmoothingQuality (i32: 0
+;;        low, 1 medium, 2 high)   1452 filter handle (i32, 0 none)
+;;   1456 shadowOffsetX, 1464 shadowOffsetY, 1472 shadowBlur (f64)
+;;   1480 reserved (8 bytes)
+;;   1488 fill, 1492 stroke, 1496 shadow   the authored colors as 8-bit
+;;        sRGB, which the style getters serialize   1500 reserved
+;;   1504 fill, 1520 stroke, 1536 shadow   the colors that draws use
+;;        (f32 red, green, blue, alpha, straight, in the canvas's color
+;;        space; a legacy color's alpha has 8 bits, as in Chrome)
+;;
+;; Command record (COMMAND_SIZE 128 bytes; the WGSL struct Command):
+;;   0 kind (u32)   4 index (u32)   8 color (u32)   12 alpha (f32)
+;;   16 rect x, y, width, height (f32)
+;;   32 a, b, c, d (f32)   48 e, f (f32), 56 (f32), clip entry (u32)
+;;   64 source x, y, width, height (f32), or counts and parameters
+;;   80 paint (u32: 0 the color; otherwise 1 + the first vec4 of the
+;;      draw's paint block in PAINTS, canvas-2d-paint.watpart)
+;;   84 globalCompositeOperation (u32)
+;;   88 shadow color of a shadow record (canvas-2d-shadow.watpart)
+;;   92 a draw image's source color space conversion (u32: 0 none, 1 sRGB
+;;      into Display P3, 2 Display P3 into sRGB; canvas-2d-image.watpart)
+;;   96 a layer end's filter block (canvas-2d-filter.watpart)
+;;   100 a draw's image sampling (u32: 0 nearest, 1 bilinear, 2 bicubic;
+;;      canvas-2d-paint.watpart $stampDraw, canvas-2d-image.watpart)
+;;   104, 108 reserved
+;;   112 the straight color that the record paints (f32 red, green, blue,
+;;      alpha): the draw's style color, or a shadow record's shadow color
+;;
+;; Kinds: 1 analytic instance (Graphite's analytic rounded rectangle;
+;; index = its block in GEOMETRY), 3 clear (the same instance; also copy's
+;; clear of the clipping region, canvas-2d-composite.watpart),
+;; 4 put image data (rect in device pixels, index = payload),
+;; 5 draw image (canvas-2d-image.watpart: index = source, 16 the
+;; destination's left, top, right, bottom, 64 the inverse local matrix
+;; scale x, scale y, translate x, translate y), 6 path through 4x multisampling
+;; (canvas-2d-draw.watpart: 64 vertex count, 68 rule), 7 path through
+;; area coverage (64 edge count, 68 rule), 8 tessellated stroke
+;; (canvas-2d-tessellate.watpart: index = first patch, 56 maximum scale,
+;; 64 patch count, 68 edges for each patch, 72 stroke radius), 9 circular
+;; arc (canvas-2d-draw.watpart: index = its instance block), 10 layer
+;; begin and 11 layer end (canvas-2d-layer.watpart), 12 glyph run
+;; (canvas-2d-glyphs.watpart), 15 analytic blur (canvas-2d-shadow.watpart),
+;; 16 an opaque bitmap's alpha reset (canvas-2d-composite.watpart),
+;; 17 convex path wedges (canvas-2d-wedges.watpart: index = first patch,
+;; 64 patch count, 68 vertices of each instance).
+;;
+;; Results: 1 recorded, 0 nothing to record, -1 memory growth refused,
+;; -2 a value beyond a fixed capacity (a style text longer than 256 bytes,
+;; a dash list longer than 64 values).
+  ;; WebAssembly has no trigonometry. The facade supplies Math.
+  (import "math" "sin" (func $sin (param f64) (result f64)))
+  (import "math" "cos" (func $cos (param f64) (result f64)))
+  (import "math" "tan" (func $tan (param f64) (result f64)))
+  (import "math" "atan2" (func $atan2 (param f64) (param f64) (result f64)))
+  (import "math" "acos" (func $acos (param f64) (result f64)))
+  ;; Skia's OKLab conversion of gradient stops (canvas-2d-gradient.watpart).
+  (import "math" "cbrt" (func $cbrt (param f64) (result f64)))
+
+  (memory (export "memory") 1)
+
+  (global $OUTPUT i32 (i32.const 0x0000))
+  (global $INPUT i32 (i32.const 0x0400))
+  (global $INPUT_CAPACITY i32 (i32.const 0x0F80))
+  (global $CURRENT i32 (i32.const 0x1380))
+  (global $STATE_SIZE i32 (i32.const 1552))
+  (global $PATHS i32 (i32.const 0x19A0))
+  (global $ARRAYS i32 (i32.const 0x1B80))
+  (global $KEYWORDS i32 (i32.const 0x1E00))
+  (global $HEAP_START i32 (i32.const 0x2000))
+  (global $COMMAND_SIZE i32 (i32.const 128))
+  ;; Every command begins with its kind (u32).
+  (global $COMMAND_KIND i32 (i32.const 0))
+  (global $TEXT_CAPACITY i32 (i32.const 256))
+  (global $DASH_CAPACITY i32 (i32.const 64))
+  ;; The results of the exports that change the state or record a draw:
+  ;; RESULT_DONE (the state changed, or the draw recorded), 0 (nothing
+  ;; changed or drew), RESULT_FULL (memory growth refused) and
+  ;; RESULT_UNSUPPORTED (a value beyond a fixed capacity).
+  (global $RESULT_DONE i32 (i32.const 1))
+  (global $RESULT_FULL i32 (i32.const -1))
+  (global $RESULT_UNSUPPORTED i32 (i32.const -2))
+  ;; The style slots of set_style, paint_handle and style_text.
+  (global $STYLE_FILL i32 (i32.const 0))
+  (global $STYLE_STROKE i32 (i32.const 1))
+  (global $STYLE_SHADOW i32 (i32.const 2))
+
+  ;; Array headers: base (i32), capacity (elements), count (elements).
+  (global $GEOMETRY i32 (i32.const 0x1B80))        ;; vec2 f32, this flush
+  (global $CLIP_ENTRIES i32 (i32.const 0x1B90))    ;; 32 bytes, this flush
+  (global $MASKS i32 (i32.const 0x1BA0))           ;; 32 bytes, kept
+  (global $MASK_GEOMETRY i32 (i32.const 0x1BB0))   ;; vec2 f32, kept
+  ;; The element sizes of the arrays a host copies: a geometry vertex
+  ;; (vec2 f32) and a paint vec4 (f32); the current transform holds six
+  ;; f64 (a, b, c, d, e, f).
+  (global $GEOMETRY_VERTEX_SIZE i32 (i32.const 8))
+  (global $PAINT_VECTOR_SIZE i32 (i32.const 16))
+  (global $CURRENT_TRANSFORM_COUNT i32 (i32.const 6))
+  ;; 0x1BC0 and 0x1BD0 belong to canvas-2d-text.watpart; GRADIENT (0x1C70)
+  ;; to canvas-2d-gradient.watpart.
+  ;; MEASURE_SEGMENTS (0x1BE0), MEASURE_POINTS (0x1BF0) and DASH_SOURCE
+  ;; (0x1C40) belong to canvas-2d-dash.watpart; PAINTS (0x1C20) and
+  ;; PAINT_STAGE (0x1C50) to canvas-2d-paint.watpart; SHADOW_PATH (0x1C60)
+  ;; to canvas-2d-shadow.watpart.
+  (global $IMPORT i32 (i32.const 0x1C00))          ;; bytes
+  (global $MARKS i32 (i32.const 0x1C10))           ;; i32
+  (global $CHOP_POINTS i32 (i32.const 0x1C30))     ;; f32 x, y
+
+  (global $opaque (mut i32) (i32.const 0))
+  (global $heapTop (mut i32) (i32.const 0x2000))
+  (global $stackBase (mut i32) (i32.const 0))
+  (global $stackCapacity (mut i32) (i32.const 0))
+  (global $stackDepth (mut i32) (i32.const 0))
+  (global $commandBase (mut i32) (i32.const 0))
+  (global $commandCapacity (mut i32) (i32.const 0))
+  (global $commandCount (mut i32) (i32.const 0))
+  ;; The last putImageData region: source x, y, width, height, destination x, y.
+  (global $putSourceX (mut i32) (i32.const 0))
+  (global $putSourceY (mut i32) (i32.const 0))
+  (global $putWidth (mut i32) (i32.const 0))
+  (global $putHeight (mut i32) (i32.const 0))
+  (global $putDestinationX (mut i32) (i32.const 0))
+  (global $putDestinationY (mut i32) (i32.const 0))
+
+  ;; "lab(", "lch(", "oklab(", "oklch(", "color(" (also "color-mix(").
+  (data (i32.const 0x0380) "lab(lch(oklab(oklch(color(")
+
+  ;; ---------------------------------------------------------------- memory
+
+  (func $ensure (param $end i32) (result i32)
+    (local $needed i32) (local $current i32)
+    (local.set $needed (i32.shr_u (i32.add (local.get $end) (i32.const 65535)) (i32.const 16)))
+    (local.set $current (memory.size))
+    (if (i32.gt_u (local.get $needed) (local.get $current))
+      (then
+        (if (i32.eq (memory.grow (i32.sub (local.get $needed) (local.get $current))) (i32.const -1))
+          (then (return (i32.const 0))))))
+    (i32.const 1))
+
+  ;; Grows the array at $base (capacity $capacity elements of $size bytes)
+  ;; to hold at least one more element. Returns the new base, or 0.
+  (func $grow (param $base i32) (param $capacity i32) (param $size i32) (param $used i32) (result i32)
+    (local $newCapacity i32) (local $newBase i32)
+    (local.set $newCapacity
+      (select (i32.const 16) (i32.shl (local.get $capacity) (i32.const 1)) (i32.eqz (local.get $capacity))))
+    (if (i32.and (i32.ne (local.get $base) (i32.const 0))
+          (i32.eq (i32.add (local.get $base) (i32.mul (local.get $capacity) (local.get $size))) (global.get $heapTop)))
+      (then
+        (if (i32.eqz (call $ensure (i32.add (local.get $base) (i32.mul (local.get $newCapacity) (local.get $size)))))
+          (then (return (i32.const 0))))
+        (global.set $heapTop (i32.add (local.get $base) (i32.mul (local.get $newCapacity) (local.get $size))))
+        (return (local.get $base))))
+    (local.set $newBase (global.get $heapTop))
+    (if (i32.eqz (call $ensure (i32.add (local.get $newBase) (i32.mul (local.get $newCapacity) (local.get $size)))))
+      (then (return (i32.const 0))))
+    (if (local.get $base)
+      (then (memory.copy (local.get $newBase) (local.get $base) (i32.mul (local.get $used) (local.get $size)))))
+    (global.set $heapTop (i32.add (local.get $newBase) (i32.mul (local.get $newCapacity) (local.get $size))))
+    (local.get $newBase))
+
+  ;; Appends $n elements of $size bytes to the array whose header is at
+  ;; $header (base, capacity, count). Returns the address of the first new
+  ;; element, or 0 when memory cannot grow. The new elements are not
+  ;; cleared.
+  (func $reserve (param $header i32) (param $size i32) (param $n i32) (result i32)
+    (local $base i32) (local $capacity i32) (local $count i32) (local $newCapacity i32) (local $newBase i32)
+    (local.set $base (i32.load offset=0 (local.get $header)))
+    (local.set $capacity (i32.load offset=4 (local.get $header)))
+    (local.set $count (i32.load offset=8 (local.get $header)))
+    (if (i32.gt_u (i32.add (local.get $count) (local.get $n)) (local.get $capacity))
+      (then
+        (local.set $newCapacity
+          (select (i32.const 16) (i32.shl (local.get $capacity) (i32.const 1)) (i32.eqz (local.get $capacity))))
+        (block $enough (loop $double
+          (br_if $enough (i32.ge_u (local.get $newCapacity) (i32.add (local.get $count) (local.get $n))))
+          (if (i32.ge_u (local.get $newCapacity) (i32.const 0x08000000)) (then (return (i32.const 0))))
+          (local.set $newCapacity (i32.shl (local.get $newCapacity) (i32.const 1)))
+          (br $double)))
+        (if (i64.gt_u (i64.mul (i64.extend_i32_u (local.get $newCapacity)) (i64.extend_i32_u (local.get $size)))
+              (i64.const 0x40000000))
+          (then (return (i32.const 0))))
+        (if (i32.and (i32.ne (local.get $base) (i32.const 0))
+              (i32.eq (i32.add (local.get $base) (i32.mul (local.get $capacity) (local.get $size))) (global.get $heapTop)))
+          (then
+            (if (i32.eqz (call $ensure (i32.add (local.get $base) (i32.mul (local.get $newCapacity) (local.get $size)))))
+              (then (return (i32.const 0))))
+            (global.set $heapTop (i32.add (local.get $base) (i32.mul (local.get $newCapacity) (local.get $size)))))
+          (else
+            (local.set $newBase (global.get $heapTop))
+            (if (i32.eqz (call $ensure (i32.add (local.get $newBase) (i32.mul (local.get $newCapacity) (local.get $size)))))
+              (then (return (i32.const 0))))
+            (if (local.get $base)
+              (then (memory.copy (local.get $newBase) (local.get $base) (i32.mul (local.get $count) (local.get $size)))))
+            (global.set $heapTop (i32.add (local.get $newBase) (i32.mul (local.get $newCapacity) (local.get $size))))
+            (local.set $base (local.get $newBase))))
+        (i32.store offset=0 (local.get $header) (local.get $base))
+        (i32.store offset=4 (local.get $header) (local.get $newCapacity))))
+    (i32.store offset=8 (local.get $header) (i32.add (local.get $count) (local.get $n)))
+    (i32.add (local.get $base) (i32.mul (local.get $count) (local.get $size))))
+
+  (func $arrayBase (param $header i32) (result i32) (i32.load offset=0 (local.get $header)))
+  (func $arrayCount (param $header i32) (result i32) (i32.load offset=8 (local.get $header)))
+  (func $arraySetCount (param $header i32) (param $count i32) (i32.store offset=8 (local.get $header) (local.get $count)))
+
+  ;; ----------------------------------------------------------------- state
+
+  (func $stateInitialize (param $state i32)
+    (memory.fill (local.get $state) (i32.const 0) (global.get $STATE_SIZE))
+    (f64.store offset=0 (local.get $state) (f64.const 1))
+    (f64.store offset=24 (local.get $state) (f64.const 1))
+    (f64.store offset=48 (local.get $state) (f64.const 1))
+    (f64.store offset=56 (local.get $state) (f64.const 1))
+    (i32.store offset=64 (local.get $state) (i32.const 0xff000000))
+    (i32.store offset=68 (local.get $state) (i32.const 0xff000000))
+    (i32.store offset=1488 (local.get $state) (i32.const 0xff000000))
+    (i32.store offset=1492 (local.get $state) (i32.const 0xff000000))
+    (f32.store offset=1516 (local.get $state) (f32.const 1))
+    (f32.store offset=1532 (local.get $state) (f32.const 1))
+    (f64.store offset=864 (local.get $state) (f64.const 10))
+    (f64.store offset=888 (local.get $state) (f64.const -inf))
+    (f64.store offset=896 (local.get $state) (f64.const -inf))
+    (f64.store offset=904 (local.get $state) (f64.const inf))
+    (f64.store offset=912 (local.get $state) (f64.const inf))
+    (i32.store offset=1444 (local.get $state) (i32.const 1)))
+
+  (func (export "context_reset") (param $opaque i32)
+    (global.set $opaque (local.get $opaque))
+    (global.set $heapTop (global.get $HEAP_START))
+    (global.set $stackBase (i32.const 0))
+    (global.set $stackCapacity (i32.const 0))
+    (global.set $stackDepth (i32.const 0))
+    (global.set $commandBase (i32.const 0))
+    (global.set $commandCapacity (i32.const 0))
+    (global.set $commandCount (i32.const 0))
+    (memory.fill (global.get $PATHS) (i32.const 0) (i32.sub (global.get $KEYWORDS) (global.get $PATHS)))
+    (call $stateInitialize (global.get $CURRENT))
+    (call $clipEntriesReset))
+
+  ;; The text state (canvas-2d-text.watpart) is saved and restored with
+  ;; this state; a context reset clears its array header with the others.
+  (func (export "save") (result i32)
+    (local $base i32)
+    (if (i32.lt_s (call $textSave) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.eq (global.get $stackDepth) (global.get $stackCapacity))
+      (then
+        (local.set $base (call $grow (global.get $stackBase) (global.get $stackCapacity)
+          (global.get $STATE_SIZE) (global.get $stackDepth)))
+        (if (i32.eqz (local.get $base)) (then (call $textRestore) (return (i32.const -1))))
+        (global.set $stackCapacity
+          (select (i32.const 16) (i32.shl (global.get $stackCapacity) (i32.const 1))
+            (i32.eqz (global.get $stackCapacity))))
+        (global.set $stackBase (local.get $base))))
+    (memory.copy
+      (i32.add (global.get $stackBase) (i32.mul (global.get $stackDepth) (global.get $STATE_SIZE)))
+      (global.get $CURRENT) (global.get $STATE_SIZE))
+    (global.set $stackDepth (i32.add (global.get $stackDepth) (i32.const 1)))
+    (i32.const 1))
+
+  (func (export "restore") (result i32)
+    (if (i32.eqz (global.get $stackDepth)) (then (return (i32.const 0))))
+    (call $textRestore)
+    (global.set $stackDepth (i32.sub (global.get $stackDepth) (i32.const 1)))
+    (memory.copy (global.get $CURRENT)
+      (i32.add (global.get $stackBase) (i32.mul (global.get $stackDepth) (global.get $STATE_SIZE)))
+      (global.get $STATE_SIZE))
+    (i32.const 1))
+
+  (func (export "save_depth") (result i32) (global.get $stackDepth))
+
+  ;; ------------------------------------------------------------- transform
+
+  (func $finite (param $value f64) (result i32)
+    (f64.eq (f64.sub (local.get $value) (local.get $value)) (f64.const 0)))
+
+  (func $allFinite (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64) (result i32)
+    (i32.and
+      (i32.and (i32.and (call $finite (local.get $a)) (call $finite (local.get $b)))
+        (i32.and (call $finite (local.get $c)) (call $finite (local.get $d))))
+      (i32.and (call $finite (local.get $e)) (call $finite (local.get $f)))))
+
+  (func $setTransform (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (f64.store offset=0 (global.get $CURRENT) (local.get $a))
+    (f64.store offset=8 (global.get $CURRENT) (local.get $b))
+    (f64.store offset=16 (global.get $CURRENT) (local.get $c))
+    (f64.store offset=24 (global.get $CURRENT) (local.get $d))
+    (f64.store offset=32 (global.get $CURRENT) (local.get $e))
+    (f64.store offset=40 (global.get $CURRENT) (local.get $f)))
+
+  ;; current = current × [a c e; b d f; 0 0 1]
+  (func $transform (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (local $ca f64) (local $cb f64) (local $cc f64) (local $cd f64) (local $ce f64) (local $cf f64)
+    (if (i32.eqz (call $allFinite (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $e) (local.get $f)))
+      (then (return)))
+    (local.set $ca (f64.load offset=0 (global.get $CURRENT)))
+    (local.set $cb (f64.load offset=8 (global.get $CURRENT)))
+    (local.set $cc (f64.load offset=16 (global.get $CURRENT)))
+    (local.set $cd (f64.load offset=24 (global.get $CURRENT)))
+    (local.set $ce (f64.load offset=32 (global.get $CURRENT)))
+    (local.set $cf (f64.load offset=40 (global.get $CURRENT)))
+    (call $setTransform
+      (f64.add (f64.mul (local.get $ca) (local.get $a)) (f64.mul (local.get $cc) (local.get $b)))
+      (f64.add (f64.mul (local.get $cb) (local.get $a)) (f64.mul (local.get $cd) (local.get $b)))
+      (f64.add (f64.mul (local.get $ca) (local.get $c)) (f64.mul (local.get $cc) (local.get $d)))
+      (f64.add (f64.mul (local.get $cb) (local.get $c)) (f64.mul (local.get $cd) (local.get $d)))
+      (f64.add (f64.add (f64.mul (local.get $ca) (local.get $e)) (f64.mul (local.get $cc) (local.get $f))) (local.get $ce))
+      (f64.add (f64.add (f64.mul (local.get $cb) (local.get $e)) (f64.mul (local.get $cd) (local.get $f))) (local.get $cf))))
+
+  (func (export "set_transform") (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (if (i32.eqz (call $allFinite (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $e) (local.get $f)))
+      (then (return)))
+    (call $setTransform (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $e) (local.get $f)))
+
+  (func (export "reset_transform")
+    (call $setTransform (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 0)))
+
+  (func (export "transform") (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (call $transform (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $e) (local.get $f)))
+
+  (func (export "translate") (param $x f64) (param $y f64)
+    (call $transform (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (local.get $x) (local.get $y)))
+
+  (func (export "scale") (param $x f64) (param $y f64)
+    (call $transform (local.get $x) (f64.const 0) (f64.const 0) (local.get $y) (f64.const 0) (f64.const 0)))
+
+  ;; The cosine and sine come from the host's math imports.
+  (func (export "rotate") (param $angle f64)
+    (local $cosine f64) (local $sine f64)
+    (local.set $cosine (call $cos (local.get $angle)))
+    (local.set $sine (call $sin (local.get $angle)))
+    (call $transform (local.get $cosine) (local.get $sine)
+      (f64.neg (local.get $sine)) (local.get $cosine) (f64.const 0) (f64.const 0)))
+
+  (func (export "transform_pointer") (result i32) (global.get $CURRENT))
+
+  ;; A transform that maps no area draws nothing.
+  (func $invertible (result i32)
+    (local $determinant f64)
+    (local.set $determinant
+      (f64.sub
+        (f64.mul (f64.load offset=0 (global.get $CURRENT)) (f64.load offset=24 (global.get $CURRENT)))
+        (f64.mul (f64.load offset=8 (global.get $CURRENT)) (f64.load offset=16 (global.get $CURRENT)))))
+    (i32.and (f64.ne (local.get $determinant) (f64.const 0)) (call $finite (local.get $determinant))))
+
+  ;; ------------------------------------------------------------ attributes
+
+  (func (export "global_alpha") (result f64) (f64.load offset=48 (global.get $CURRENT)))
+  (func (export "set_global_alpha") (param $value f64)
+    (if (i32.and (call $finite (local.get $value))
+          (i32.and (f64.ge (local.get $value) (f64.const 0)) (f64.le (local.get $value) (f64.const 1))))
+      (then (f64.store offset=48 (global.get $CURRENT) (local.get $value)))))
+
+  (func (export "line_width") (result f64) (f64.load offset=56 (global.get $CURRENT)))
+  (func (export "set_line_width") (param $value f64)
+    (if (i32.and (call $finite (local.get $value)) (f64.gt (local.get $value) (f64.const 0)))
+      (then (f64.store offset=56 (global.get $CURRENT) (local.get $value)))))
+
+  ;; lineCap 0 butt, 1 round, 2 square; lineJoin 0 miter, 1 round, 2 bevel.
+  (func (export "line_cap") (result i32) (i32.load offset=88 (global.get $CURRENT)))
+  (func (export "set_line_cap") (param $value i32) (i32.store offset=88 (global.get $CURRENT) (local.get $value)))
+  (func (export "line_join") (result i32) (i32.load offset=92 (global.get $CURRENT)))
+  (func (export "set_line_join") (param $value i32) (i32.store offset=92 (global.get $CURRENT) (local.get $value)))
+
+  (func (export "miter_limit") (result f64) (f64.load offset=864 (global.get $CURRENT)))
+  (func (export "set_miter_limit") (param $value f64)
+    (if (i32.and (call $finite (local.get $value)) (f64.gt (local.get $value) (f64.const 0)))
+      (then (f64.store offset=864 (global.get $CURRENT) (local.get $value)))))
+
+  (func (export "line_dash_offset") (result f64) (f64.load offset=872 (global.get $CURRENT)))
+  (func (export "set_line_dash_offset") (param $value f64)
+    (if (call $finite (local.get $value))
+      (then (f64.store offset=872 (global.get $CURRENT) (local.get $value)))))
+
+  ;; setLineDash: the import buffer (import_buffer) holds $count f64
+  ;; values. A value that is negative, infinite or NaN ignores the call; an
+  ;; odd list repeats once (HTML "setLineDash"). Returns RESULT_DONE, 0 when
+  ;; ignored, or RESULT_UNSUPPORTED beyond DASH_CAPACITY with the length of
+  ;; the repeated list (i32) at OUTPUT.
+  (func (export "set_line_dash") (param $count i32) (result i32)
+    (local $index i32) (local $value f64) (local $total i32) (local $source i32)
+    (local.set $source (call $arrayBase (global.get $IMPORT)))
+    (block $valid (loop $check
+      (br_if $valid (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $value (f64.load (i32.add (local.get $source) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.or (i32.eqz (call $finite (local.get $value))) (f64.lt (local.get $value) (f64.const 0)))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $check)))
+    (local.set $total
+      (select (i32.shl (local.get $count) (i32.const 1)) (local.get $count) (i32.and (local.get $count) (i32.const 1))))
+    (if (i32.gt_u (local.get $total) (global.get $DASH_CAPACITY))
+      (then
+        (i32.store (global.get $OUTPUT) (local.get $total))
+        (return (global.get $RESULT_UNSUPPORTED))))
+    (memory.copy (i32.add (global.get $CURRENT) (i32.const 920)) (local.get $source) (i32.shl (local.get $count) (i32.const 3)))
+    (if (i32.ne (local.get $total) (local.get $count))
+      (then
+        (memory.copy (i32.add (i32.add (global.get $CURRENT) (i32.const 920)) (i32.shl (local.get $count) (i32.const 3)))
+          (local.get $source) (i32.shl (local.get $count) (i32.const 3)))))
+    (i32.store offset=880 (global.get $CURRENT) (local.get $total))
+    (global.get $RESULT_DONE))
+
+  (func (export "line_dash_count") (result i32) (i32.load offset=880 (global.get $CURRENT)))
+  (func (export "line_dash_pointer") (result i32) (i32.add (global.get $CURRENT) (i32.const 920)))
+
+  (func (export "input_pointer") (result i32) (global.get $INPUT))
+  (func (export "input_capacity") (result i32) (global.get $INPUT_CAPACITY))
+  (func (export "output_pointer") (result i32) (global.get $OUTPUT))
+
+  ;; One encoded sRGB component in [0, 1] (extended values clamp) to 8 bits,
+  ;; rounding half up as Chrome does: rgb(10.4 20.6 30.5) is #0a151f. The
+  ;; parser divides by 255, so 30.5 returns as 30.499999999999996 after the
+  ;; multiplication; the bias of 1e-9 restores the half.
+  (func $component8 (param $value f64) (result i32)
+    (local $scaled f64)
+    (local.set $scaled
+      (f64.floor (f64.add (f64.mul (local.get $value) (f64.const 255)) (f64.const 0.500000001))))
+    (if (i32.eqz (f64.ge (local.get $scaled) (f64.const 0))) (then (return (i32.const 0))))
+    (if (f64.gt (local.get $scaled) (f64.const 255)) (then (return (i32.const 255))))
+    (i32.trunc_f64_u (local.get $scaled)))
+
+  ;; Alpha to 8 bits in single precision, as Chrome stores a canvas color:
+  ;; 0.3 becomes 77, not 76.
+  (func $alpha8 (param $value f64) (result i32)
+    (local $scaled f32)
+    (local.set $scaled
+      (f32.floor (f32.add (f32.mul (f32.demote_f64 (local.get $value)) (f32.const 255)) (f32.const 0.5))))
+    (if (i32.eqz (f32.ge (local.get $scaled) (f32.const 0))) (then (return (i32.const 0))))
+    (if (f32.gt (local.get $scaled) (f32.const 255)) (then (return (i32.const 255))))
+    (i32.trunc_f32_u (local.get $scaled)))
+
+  (func $lower (param $byte i32) (result i32)
+    (select (i32.add (local.get $byte) (i32.const 32)) (local.get $byte)
+      (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 90)))))
+
+  (func $space (param $byte i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+      (i32.or (i32.eq (local.get $byte) (i32.const 10))
+        (i32.or (i32.eq (local.get $byte) (i32.const 12)) (i32.eq (local.get $byte) (i32.const 13))))))
+
+  ;; Whether INPUT[start, end) begins with the $length bytes at $prefix,
+  ;; ignoring ASCII case.
+  (func $startsWith (param $start i32) (param $end i32) (param $prefix i32) (param $length i32) (result i32)
+    (local $index i32)
+    (if (i32.gt_u (local.get $length) (i32.sub (local.get $end) (local.get $start))) (then (return (i32.const 0))))
+    (block $done (loop $scan
+      (br_if $done (i32.eq (local.get $index) (local.get $length)))
+      (if (i32.ne (call $lower (i32.load8_u (i32.add (local.get $start) (local.get $index))))
+            (i32.load8_u (i32.add (local.get $prefix) (local.get $index))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (i32.const 1))
+
+  ;; Sets a color: $which 0 fill, 1 stroke, 2 shadow. $r, $g, $b are the
+  ;; encoded sRGB components from the CSS color parser, which the getter
+  ;; serializes; $drawRed, $drawGreen, $drawBlue, $drawAlpha are the color
+  ;; that draws use, in the canvas's color space (equal for an sRGB
+  ;; canvas) at Chrome's precision (8 bits for a legacy color).
+  ;; INPUT holds the authored text ($textLength bytes). A color function
+  ;; outside the sRGB family keeps its trimmed, lowercase text as its
+  ;; serialization, as the DOM computed value does; every other color
+  ;; serializes from its 8-bit sRGB components.
+  (func $setStyle (export "set_style") (param $which i32) (param $r f64) (param $g f64) (param $b f64) (param $a f64)
+    (param $drawRed f64) (param $drawGreen f64) (param $drawBlue f64) (param $drawAlpha f64)
+    (param $textLength i32) (result i32)
+    (local $start i32) (local $end i32) (local $keep i32) (local $length i32) (local $index i32)
+    (local $text i32)
+    (local.set $start (global.get $INPUT))
+    (local.set $end (i32.add (global.get $INPUT) (local.get $textLength)))
+    (block $trimmed (loop $leading
+      (br_if $trimmed (i32.ge_u (local.get $start) (local.get $end)))
+      (br_if $trimmed (i32.eqz (call $space (i32.load8_u (local.get $start)))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $leading)))
+    (block $trimmedEnd (loop $trailing
+      (br_if $trimmedEnd (i32.ge_u (local.get $start) (local.get $end)))
+      (br_if $trimmedEnd (i32.eqz (call $space (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+      (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+      (br $trailing)))
+    (local.set $keep
+      (i32.or
+        (i32.or (call $startsWith (local.get $start) (local.get $end) (i32.const 0x0380) (i32.const 4))
+          (call $startsWith (local.get $start) (local.get $end) (i32.const 0x0384) (i32.const 4)))
+        (i32.or
+          (i32.or (call $startsWith (local.get $start) (local.get $end) (i32.const 0x0388) (i32.const 6))
+            (call $startsWith (local.get $start) (local.get $end) (i32.const 0x038e) (i32.const 6)))
+          (call $startsWith (local.get $start) (local.get $end) (i32.const 0x0394) (i32.const 5)))))
+    (if (local.get $keep)
+      (then
+        (local.set $length (i32.sub (local.get $end) (local.get $start)))
+        (if (i32.gt_u (local.get $length) (global.get $TEXT_CAPACITY)) (then (return (i32.const -2))))))
+    (i32.store offset=64
+      (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 2)))
+      (i32.or
+        (i32.or (call $component8 (local.get $drawRed)) (i32.shl (call $component8 (local.get $drawGreen)) (i32.const 8)))
+        (i32.or (i32.shl (call $component8 (local.get $drawBlue)) (i32.const 16))
+          (i32.shl (call $alpha8 (local.get $a)) (i32.const 24)))))
+    (i32.store offset=1488
+      (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 2)))
+      (i32.or
+        (i32.or (call $component8 (local.get $r)) (i32.shl (call $component8 (local.get $g)) (i32.const 8)))
+        (i32.or (i32.shl (call $component8 (local.get $b)) (i32.const 16))
+          (i32.shl (call $alpha8 (local.get $a)) (i32.const 24)))))
+    (call $storeColor (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 4)))
+      (f32.demote_f64 (local.get $drawRed)) (f32.demote_f64 (local.get $drawGreen))
+      (f32.demote_f64 (local.get $drawBlue)) (f32.demote_f64 (local.get $drawAlpha)))
+    ;; A color replaces a paint (canvas-2d-paint.watpart).
+    (if (i32.lt_u (local.get $which) (i32.const 2))
+      (then
+        (i32.store offset=1432
+          (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 2))) (i32.const 0))))
+    (i32.store offset=76
+      (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 2)))
+      (local.get $length))
+    (local.set $text
+      (i32.add (i32.add (global.get $CURRENT) (i32.const 96)) (i32.shl (local.get $which) (i32.const 8))))
+    (block $copied (loop $copy
+      (br_if $copied (i32.ge_u (local.get $index) (local.get $length)))
+      (i32.store8 (i32.add (local.get $text) (local.get $index))
+        (call $lower (i32.load8_u (i32.add (local.get $start) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $copy)))
+    (i32.const 1))
+
+  ;; The stroke state of Chrome 151's canvas focus ring (drawFocusIfNeeded,
+  ;; measured 2026-10-10): FOCUS_RING_WIDTH user units wide, butt caps,
+  ;; round joins, solid, opaque, without the filter (Chrome draws the ring
+  ;; straight onto the canvas), in the ring's color: the parsed color ($r,
+  ;; $g, $b, $a) and the color in the canvas's color space
+  ;; (canvas_focus_ring_color of the DOM core).
+  (global $FOCUS_RING_WIDTH f64 (f64.const 5))
+  (func (export "focus_ring_style") (param $r f64) (param $g f64) (param $b f64) (param $a f64)
+    (param $drawRed f64) (param $drawGreen f64) (param $drawBlue f64) (param $drawAlpha f64)
+    (f64.store offset=48 (global.get $CURRENT) (f64.const 1))
+    (f64.store offset=56 (global.get $CURRENT) (global.get $FOCUS_RING_WIDTH))
+    (i32.store offset=88 (global.get $CURRENT) (i32.const 0))
+    (i32.store offset=92 (global.get $CURRENT) (i32.const 1))
+    (i32.store offset=880 (global.get $CURRENT) (i32.const 0))
+    (i32.store offset=1452 (global.get $CURRENT) (i32.const 0))
+    (drop (call $setStyle (global.get $STYLE_STROKE) (local.get $r) (local.get $g) (local.get $b) (local.get $a)
+      (local.get $drawRed) (local.get $drawGreen) (local.get $drawBlue) (local.get $drawAlpha) (i32.const 0))))
+
+  (func (export "style_alpha") (param $which i32) (result i32)
+    (i32.shr_u
+      (i32.load offset=64 (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 2))))
+      (i32.const 24)))
+
+  (func $hexDigit (param $value i32) (result i32)
+    (select (i32.add (local.get $value) (i32.const 48)) (i32.add (local.get $value) (i32.const 87))
+      (i32.lt_u (local.get $value) (i32.const 10))))
+
+  ;; Writes $value (0 to 255) in decimal at $at; returns the next position.
+  (func $decimal (param $at i32) (param $value i32) (result i32)
+    (if (i32.ge_u (local.get $value) (i32.const 100))
+      (then
+        (i32.store8 (local.get $at) (i32.add (i32.div_u (local.get $value) (i32.const 100)) (i32.const 48)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+    (if (i32.ge_u (local.get $value) (i32.const 10))
+      (then
+        (i32.store8 (local.get $at)
+          (i32.add (i32.rem_u (i32.div_u (local.get $value) (i32.const 10)) (i32.const 10)) (i32.const 48)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+    (i32.store8 (local.get $at) (i32.add (i32.rem_u (local.get $value) (i32.const 10)) (i32.const 48)))
+    (i32.add (local.get $at) (i32.const 1)))
+
+  ;; Writes ", " at $at; returns the next position.
+  (func $separator (param $at i32) (result i32)
+    (i32.store8 (local.get $at) (i32.const 44))
+    (i32.store8 offset=1 (local.get $at) (i32.const 32))
+    (i32.add (local.get $at) (i32.const 2)))
+
+  ;; The alpha of a translucent color as Chrome serializes it: two decimals
+  ;; when they map back to the same byte (half up), otherwise three.
+  (func $alphaText (param $at i32) (param $alpha i32) (result i32)
+    (local $value i32) (local $digits i32) (local $scale i32)
+    (local.set $scale (i32.const 100))
+    (local.set $digits (i32.const 2))
+    (local.set $value
+      (i32.div_u (i32.add (i32.mul (local.get $alpha) (i32.const 200)) (i32.const 255)) (i32.const 510)))
+    (if (i32.ne
+          (i32.div_u (i32.add (i32.mul (local.get $value) (i32.const 510)) (i32.const 100)) (i32.const 200))
+          (local.get $alpha))
+      (then
+        (local.set $scale (i32.const 1000))
+        (local.set $digits (i32.const 3))
+        (local.set $value
+          (i32.div_u (i32.add (i32.mul (local.get $alpha) (i32.const 2000)) (i32.const 255)) (i32.const 510)))))
+    (if (i32.eqz (local.get $value))
+      (then (i32.store8 (local.get $at) (i32.const 48)) (return (i32.add (local.get $at) (i32.const 1)))))
+    (i32.store8 (local.get $at) (i32.const 48))
+    (i32.store8 offset=1 (local.get $at) (i32.const 46))
+    (local.set $at (i32.add (local.get $at) (i32.const 2)))
+    (block $done (loop $write
+      (br_if $done (i32.eqz (local.get $value)))
+      (local.set $scale (i32.div_u (local.get $scale) (i32.const 10)))
+      (i32.store8 (local.get $at) (i32.add (i32.div_u (local.get $value) (local.get $scale)) (i32.const 48)))
+      (local.set $value (i32.rem_u (local.get $value) (local.get $scale)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $write)))
+    (local.get $at))
+
+  ;; Serializes a color into OUTPUT; returns the length.
+  (func (export "style_text") (param $which i32) (result i32)
+    (local $color i32) (local $length i32) (local $at i32) (local $alpha i32)
+    (local.set $color (i32.load offset=1488 (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 2)))))
+    (local.set $length (i32.load offset=76 (i32.add (global.get $CURRENT) (i32.shl (local.get $which) (i32.const 2)))))
+    (if (local.get $length)
+      (then
+        (memory.copy (global.get $OUTPUT)
+          (i32.add (i32.add (global.get $CURRENT) (i32.const 96)) (i32.shl (local.get $which) (i32.const 8)))
+          (local.get $length))
+        (return (local.get $length))))
+    (local.set $alpha (i32.shr_u (local.get $color) (i32.const 24)))
+    (local.set $at (global.get $OUTPUT))
+    (if (i32.eq (local.get $alpha) (i32.const 255))
+      (then
+        (i32.store8 (local.get $at) (i32.const 35))
+        (i32.store8 offset=1 (local.get $at) (call $hexDigit (i32.and (i32.shr_u (local.get $color) (i32.const 4)) (i32.const 15))))
+        (i32.store8 offset=2 (local.get $at) (call $hexDigit (i32.and (local.get $color) (i32.const 15))))
+        (i32.store8 offset=3 (local.get $at) (call $hexDigit (i32.and (i32.shr_u (local.get $color) (i32.const 12)) (i32.const 15))))
+        (i32.store8 offset=4 (local.get $at) (call $hexDigit (i32.and (i32.shr_u (local.get $color) (i32.const 8)) (i32.const 15))))
+        (i32.store8 offset=5 (local.get $at) (call $hexDigit (i32.and (i32.shr_u (local.get $color) (i32.const 20)) (i32.const 15))))
+        (i32.store8 offset=6 (local.get $at) (call $hexDigit (i32.and (i32.shr_u (local.get $color) (i32.const 16)) (i32.const 15))))
+        (return (i32.const 7))))
+    ;; "rgba("
+    (i32.store (local.get $at) (i32.const 0x61626772))
+    (i32.store8 offset=4 (local.get $at) (i32.const 40))
+    (local.set $at (call $decimal (i32.add (local.get $at) (i32.const 5)) (i32.and (local.get $color) (i32.const 255))))
+    (local.set $at (call $decimal (call $separator (local.get $at))
+      (i32.and (i32.shr_u (local.get $color) (i32.const 8)) (i32.const 255))))
+    (local.set $at (call $decimal (call $separator (local.get $at))
+      (i32.and (i32.shr_u (local.get $color) (i32.const 16)) (i32.const 255))))
+    (local.set $at (call $alphaText (call $separator (local.get $at)) (local.get $alpha)))
+    (i32.store8 (local.get $at) (i32.const 41))
+    (i32.sub (i32.add (local.get $at) (i32.const 1)) (global.get $OUTPUT)))
+
+  ;; -------------------------------------------------------------- commands
+
+  (func $reserveCommand (result i32)
+    (local $base i32) (local $record i32)
+    (if (i32.eq (global.get $commandCount) (global.get $commandCapacity))
+      (then
+        (local.set $base (call $grow (global.get $commandBase) (global.get $commandCapacity)
+          (global.get $COMMAND_SIZE) (global.get $commandCount)))
+        (if (i32.eqz (local.get $base)) (then (return (i32.const 0))))
+        (global.set $commandCapacity
+          (select (i32.const 16) (i32.shl (global.get $commandCapacity) (i32.const 1))
+            (i32.eqz (global.get $commandCapacity))))
+        (global.set $commandBase (local.get $base))))
+    (local.set $record
+      (i32.add (global.get $commandBase) (i32.mul (global.get $commandCount) (global.get $COMMAND_SIZE))))
+    (memory.fill (local.get $record) (i32.const 0) (global.get $COMMAND_SIZE))
+    (global.set $commandCount (i32.add (global.get $commandCount) (i32.const 1)))
+    (local.get $record))
+
+  ;; A command that the clipping region applies to. Returns the record with
+  ;; its clip entry (canvas-2d-draw.watpart) and the paint and composite
+  ;; operation of the open draw (canvas-2d-paint.watpart), 0 when the
+  ;; clipping region is empty and the draw shows nothing, or -1 when memory
+  ;; cannot grow. A record inside a layer draws unclipped: Chrome clips a
+  ;; layer where it composites the layer (measured: a blurred layer is
+  ;; opaque at the edge of a rectangular clip, and a layer inside a
+  ;; circular clip has the edge coverage of a draw without a layer), so
+  ;; the layer end carries the clip entry (canvas-2d-layer.watpart).
+  (func $reserveDraw (result i32)
+    (local $clip i32) (local $record i32)
+    (local.set $clip (call $clipEntry))
+    (if (i32.eq (local.get $clip) (i32.const -2)) (then (return (i32.const 0))))
+    (if (i32.lt_s (local.get $clip) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.ge_s (global.get $layerOpen) (i32.const 0)) (then (local.set $clip (i32.const 0))))
+    (local.set $record (call $reserveCommand))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+    (i32.store offset=60 (local.get $record) (local.get $clip))
+    (if (i32.eqz (call $stampDraw (local.get $record))) (then (return (i32.const -1))))
+    (local.get $record))
+
+  (func $storeTransform (param $record i32)
+    (f32.store offset=32 (local.get $record) (f32.demote_f64 (f64.load offset=0 (global.get $CURRENT))))
+    (f32.store offset=36 (local.get $record) (f32.demote_f64 (f64.load offset=8 (global.get $CURRENT))))
+    (f32.store offset=40 (local.get $record) (f32.demote_f64 (f64.load offset=16 (global.get $CURRENT))))
+    (f32.store offset=44 (local.get $record) (f32.demote_f64 (f64.load offset=24 (global.get $CURRENT))))
+    (f32.store offset=48 (local.get $record) (f32.demote_f64 (f64.load offset=32 (global.get $CURRENT))))
+    (f32.store offset=52 (local.get $record) (f32.demote_f64 (f64.load offset=40 (global.get $CURRENT)))))
+
+  ;; The paint alpha of the open draw: its style color's alpha times
+  ;; globalAlpha, in single precision. Chrome does not quantize this
+  ;; product.
+  (func $paintAlpha (result f32)
+    (f32.mul
+      (f32.load offset=1516 (i32.add (global.get $CURRENT) (i32.shl (global.get $drawStyle) (i32.const 4))))
+      (f32.demote_f64 (f64.load offset=48 (global.get $CURRENT)))))
+
+  ;; ------------------------------------------------- analytic instances
+  ;;
+  ;; Rectangles, stroked rectangles, lines and circles draw as instances of
+  ;; Graphite's AnalyticRRectRenderStep (src/dom/canvas-2d-raster.js). The
+  ;; record (kind 1 fill, 3 clear) points at a block of 12 vec2 in GEOMETRY:
+  ;; xRadiiOrFlags (4), radiiOrQuadXs (4), ltrbOrQuadYs (4), the center,
+  ;; the center weight and the local AA radius, then the transform a to f.
+
+  ;; The smallest scale factor of a transform's linear part, in single
+  ;; precision (Graphite's Transform).
+  (func $minimumScale (param $a f64) (param $b f64) (param $c f64) (param $d f64) (result f64)
+    (local $sa f32) (local $sb f32) (local $sc f32) (local $sd f32) (local $s1 f32) (local $e f32) (local $f f32)
+    (local.set $sa (f32.demote_f64 (local.get $a)))
+    (local.set $sb (f32.demote_f64 (local.get $b)))
+    (local.set $sc (f32.demote_f64 (local.get $c)))
+    (local.set $sd (f32.demote_f64 (local.get $d)))
+    (if (i32.and (f32.eq (local.get $sb) (f32.const 0)) (f32.eq (local.get $sc) (f32.const 0)))
+      (then (return (f64.promote_f32 (f32.min (f32.abs (local.get $sa)) (f32.abs (local.get $sd)))))))
+    (if (i32.and (f32.eq (local.get $sa) (f32.const 0)) (f32.eq (local.get $sd) (f32.const 0)))
+      (then (return (f64.promote_f32 (f32.min (f32.abs (local.get $sc)) (f32.abs (local.get $sb)))))))
+    (local.set $s1 (f32.add (f32.add (f32.mul (local.get $sa) (local.get $sa)) (f32.mul (local.get $sc) (local.get $sc)))
+      (f32.add (f32.mul (local.get $sb) (local.get $sb)) (f32.mul (local.get $sd) (local.get $sd)))))
+    (local.set $e (f32.sub (f32.add (f32.mul (local.get $sa) (local.get $sa)) (f32.mul (local.get $sc) (local.get $sc)))
+      (f32.add (f32.mul (local.get $sb) (local.get $sb)) (f32.mul (local.get $sd) (local.get $sd)))))
+    (local.set $f (f32.add (f32.mul (local.get $sa) (local.get $sb)) (f32.mul (local.get $sc) (local.get $sd))))
+    (f64.promote_f32 (f32.sqrt (f32.mul (f32.const 0.5) (f32.sub (local.get $s1)
+      (f32.sqrt (f32.add (f32.mul (local.get $e) (local.get $e)) (f32.mul (f32.mul (f32.const 4) (local.get $f)) (local.get $f)))))))))
+
+  ;; The largest scale factor, in single precision (Graphite's Transform).
+  (func $maximumScale (param $a f64) (param $b f64) (param $c f64) (param $d f64) (result f32)
+    (local $sa f32) (local $sb f32) (local $sc f32) (local $sd f32) (local $s1 f32) (local $e f32) (local $f f32)
+    (local.set $sa (f32.demote_f64 (local.get $a)))
+    (local.set $sb (f32.demote_f64 (local.get $b)))
+    (local.set $sc (f32.demote_f64 (local.get $c)))
+    (local.set $sd (f32.demote_f64 (local.get $d)))
+    (if (i32.and (f32.eq (local.get $sb) (f32.const 0)) (f32.eq (local.get $sc) (f32.const 0)))
+      (then (return (f32.max (f32.abs (local.get $sa)) (f32.abs (local.get $sd))))))
+    (if (i32.and (f32.eq (local.get $sa) (f32.const 0)) (f32.eq (local.get $sd) (f32.const 0)))
+      (then (return (f32.max (f32.abs (local.get $sc)) (f32.abs (local.get $sb))))))
+    (local.set $s1 (f32.add (f32.add (f32.mul (local.get $sa) (local.get $sa)) (f32.mul (local.get $sc) (local.get $sc)))
+      (f32.add (f32.mul (local.get $sb) (local.get $sb)) (f32.mul (local.get $sd) (local.get $sd)))))
+    (local.set $e (f32.sub (f32.add (f32.mul (local.get $sa) (local.get $sa)) (f32.mul (local.get $sc) (local.get $sc)))
+      (f32.add (f32.mul (local.get $sb) (local.get $sb)) (f32.mul (local.get $sd) (local.get $sd)))))
+    (local.set $f (f32.add (f32.mul (local.get $sa) (local.get $sb)) (f32.mul (local.get $sc) (local.get $sd))))
+    (f32.sqrt (f32.mul (f32.const 0.5) (f32.add (local.get $s1)
+      (f32.sqrt (f32.add (f32.mul (local.get $e) (local.get $e)) (f32.mul (f32.mul (f32.const 4) (local.get $f)) (local.get $f))))))))
+
+  (func $localAARadius (param $a f64) (param $b f64) (param $c f64) (param $d f64) (result f64)
+    (f64.promote_f32 (f32.div (f32.const 1) (f32.demote_f64 (call $minimumScale (local.get $a) (local.get $b) (local.get $c) (local.get $d))))))
+
+  ;; Records one instance. Returns 1, 0 when the clip shows nothing, or -1.
+  (func $recordAnalytic (param $kind i32) (param $color i32)
+    (param $f0 f64) (param $f1 f64) (param $f2 f64) (param $f3 f64)
+    (param $r0 f64) (param $r1 f64) (param $r2 f64) (param $r3 f64)
+    (param $g0 f64) (param $g1 f64) (param $g2 f64) (param $g3 f64)
+    (param $cx f64) (param $cy f64) (param $centerWeight f64) (param $aaRadius f64)
+    (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64) (result i32)
+    (local $first i32) (local $block i32) (local $record i32)
+    (local.set $first (call $arrayCount (global.get $GEOMETRY)))
+    (local.set $block (call $reserve (global.get $GEOMETRY) (i32.const 8) (i32.const 12)))
+    (if (i32.eqz (local.get $block)) (then (return (i32.const -1))))
+    (local.set $record (call $reserveDraw))
+    (if (i32.le_s (local.get $record) (i32.const 0))
+      (then
+        (call $arraySetCount (global.get $GEOMETRY) (local.get $first))
+        (return (local.get $record))))
+    (f32.store offset=0 (local.get $block) (f32.demote_f64 (local.get $f0)))
+    (f32.store offset=4 (local.get $block) (f32.demote_f64 (local.get $f1)))
+    (f32.store offset=8 (local.get $block) (f32.demote_f64 (local.get $f2)))
+    (f32.store offset=12 (local.get $block) (f32.demote_f64 (local.get $f3)))
+    (f32.store offset=16 (local.get $block) (f32.demote_f64 (local.get $r0)))
+    (f32.store offset=20 (local.get $block) (f32.demote_f64 (local.get $r1)))
+    (f32.store offset=24 (local.get $block) (f32.demote_f64 (local.get $r2)))
+    (f32.store offset=28 (local.get $block) (f32.demote_f64 (local.get $r3)))
+    (f32.store offset=32 (local.get $block) (f32.demote_f64 (local.get $g0)))
+    (f32.store offset=36 (local.get $block) (f32.demote_f64 (local.get $g1)))
+    (f32.store offset=40 (local.get $block) (f32.demote_f64 (local.get $g2)))
+    (f32.store offset=44 (local.get $block) (f32.demote_f64 (local.get $g3)))
+    (f32.store offset=48 (local.get $block) (f32.demote_f64 (local.get $cx)))
+    (f32.store offset=52 (local.get $block) (f32.demote_f64 (local.get $cy)))
+    (f32.store offset=56 (local.get $block) (f32.demote_f64 (local.get $centerWeight)))
+    (f32.store offset=60 (local.get $block) (f32.demote_f64 (local.get $aaRadius)))
+    (f32.store offset=64 (local.get $block) (f32.demote_f64 (local.get $a)))
+    (f32.store offset=68 (local.get $block) (f32.demote_f64 (local.get $b)))
+    (f32.store offset=72 (local.get $block) (f32.demote_f64 (local.get $c)))
+    (f32.store offset=76 (local.get $block) (f32.demote_f64 (local.get $d)))
+    (f32.store offset=80 (local.get $block) (f32.demote_f64 (local.get $e)))
+    (f32.store offset=84 (local.get $block) (f32.demote_f64 (local.get $f)))
+    (f32.store offset=88 (local.get $block) (f32.const 0))
+    (f32.store offset=92 (local.get $block) (f32.const 0))
+    (i32.store offset=0 (local.get $record) (local.get $kind))
+    (i32.store offset=4 (local.get $record) (local.get $first))
+    (i32.store offset=8 (local.get $record) (local.get $color))
+    (f32.store offset=12 (local.get $record) (call $paintAlpha))
+    (i32.const 1))
+
+  ;; The join style of Graphite's StrokeStyle for a shape with 90-degree
+  ;; corners: round -1, bevel 0, miter 1 (bevel below a limit of sqrt 2, or
+  ;; for a shape with an empty side).
+  (func $cornerJoin (param $empty i32) (result f64)
+    (local $join i32)
+    (local.set $join (i32.load offset=92 (global.get $CURRENT)))
+    (if (i32.eq (local.get $join) (i32.const 1)) (then (return (f64.const -1))))
+    (if (i32.eq (local.get $join) (i32.const 2)) (then (return (f64.const 0))))
+    (if (i32.or (local.get $empty)
+          (f64.lt (f64.load offset=864 (global.get $CURRENT)) (f64.const 1.4142135381698608)))
+      (then (return (f64.const 0))))
+    (f64.const 1))
+
+  ;; A rectangle under the current transform: kind 1 fill or 3 clear with
+  ;; the color, or kind 2 stroke with half of $lineWidth.
+  (func $recordRect (param $kind i32) (param $x f64) (param $y f64) (param $width f64) (param $height f64)
+    (param $color i32) (param $lineWidth f64) (result i32)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64) (local $aa f64) (local $half f64)
+    (local $centerWeight f64) (local $inset f64) (local $a f64) (local $b f64) (local $c f64) (local $d f64)
+    (local.set $left (call $single (local.get $x)))
+    (local.set $top (call $single (local.get $y)))
+    (local.set $right (call $single (f64.add (local.get $left) (call $single (local.get $width)))))
+    (local.set $bottom (call $single (f64.add (local.get $top) (call $single (local.get $height)))))
+    (local.set $a (f64.load offset=0 (global.get $CURRENT)))
+    (local.set $b (f64.load offset=8 (global.get $CURRENT)))
+    (local.set $c (f64.load offset=16 (global.get $CURRENT)))
+    (local.set $d (f64.load offset=24 (global.get $CURRENT)))
+    (local.set $aa (call $localAARadius (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+    (local.set $width (f64.sub (local.get $right) (local.get $left)))
+    (local.set $height (f64.sub (local.get $bottom) (local.get $top)))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (local.set $half (call $single (f64.mul (local.get $lineWidth) (f64.const 0.5))))
+        (local.set $centerWeight (f64.const 0))
+        (local.set $inset (local.get $half))
+        (if (i32.and (f64.gt (local.get $half) (f64.const 0))
+              (i32.or (f64.le (f64.sub (local.get $width) (f64.mul (f64.const 2) (local.get $half))) (f64.const 0))
+                (f64.le (f64.sub (local.get $height) (f64.mul (f64.const 2) (local.get $half))) (f64.const 0))))
+          (then (local.set $centerWeight (f64.const 1)) (local.set $inset (f64.neg (local.get $half)))))
+        (if (i32.or (f64.le (local.get $width) (f64.mul (f64.const 2) (f64.add (local.get $inset) (local.get $aa))))
+              (f64.le (local.get $height) (f64.mul (f64.const 2) (f64.add (local.get $inset) (local.get $aa)))))
+          (then
+            (local.set $aa (f64.const -1))
+            (if (f64.eq (local.get $centerWeight) (f64.const 0)) (then (local.set $centerWeight (f64.const -1))))))
+        (return (call $recordAnalytic (i32.const 1) (local.get $color)
+          (f64.const -2) (f64.const 0) (local.get $half)
+          (call $cornerJoin (i32.or (f64.eq (local.get $width) (f64.const 0)) (f64.eq (local.get $height) (f64.const 0))))
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)
+          (local.get $left) (local.get $top) (local.get $right) (local.get $bottom)
+          (f64.mul (f64.add (local.get $left) (local.get $right)) (f64.const 0.5))
+          (f64.mul (f64.add (local.get $top) (local.get $bottom)) (f64.const 0.5))
+          (local.get $centerWeight) (local.get $aa)
+          (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+          (f64.load offset=32 (global.get $CURRENT)) (f64.load offset=40 (global.get $CURRENT))))))
+    (if (i32.or (f64.le (local.get $width) (f64.mul (f64.const 2) (local.get $aa)))
+          (f64.le (local.get $height) (f64.mul (f64.const 2) (local.get $aa))))
+      (then (local.set $aa (f64.const -1))))
+    (call $recordAnalytic (local.get $kind) (local.get $color)
+      (f64.const -1) (f64.const -1) (f64.const -1) (f64.const -1)
+      (local.get $left) (local.get $right) (local.get $right) (local.get $left)
+      (local.get $top) (local.get $top) (local.get $bottom) (local.get $bottom)
+      (f64.mul (f64.add (local.get $left) (local.get $right)) (f64.const 0.5))
+      (f64.mul (f64.add (local.get $top) (local.get $bottom)) (f64.const 0.5))
+      (f64.const 1) (local.get $aa)
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+      (f64.load offset=32 (global.get $CURRENT)) (f64.load offset=40 (global.get $CURRENT))))
+
+  ;; HTML "validate a rectangle": finite, not both sides zero.
+  (func $validRect (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (i32.eqz (i32.and (i32.and (call $finite (local.get $x)) (call $finite (local.get $y)))
+          (i32.and (call $finite (local.get $width)) (call $finite (local.get $height)))))
+      (then (return (i32.const 0))))
+    (if (i32.and (f64.eq (local.get $width) (f64.const 0)) (f64.eq (local.get $height) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (call $invertible))
+
+  (func $fillRect (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (i32.eqz (call $validRect (local.get $x) (local.get $y) (local.get $width) (local.get $height)))
+      (then (return (i32.const 0))))
+    (if (i32.or (f64.eq (local.get $width) (f64.const 0)) (f64.eq (local.get $height) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (if (f64.lt (local.get $width) (f64.const 0))
+      (then (local.set $x (f64.add (local.get $x) (local.get $width))) (local.set $width (f64.neg (local.get $width)))))
+    (if (f64.lt (local.get $height) (f64.const 0))
+      (then (local.set $y (f64.add (local.get $y) (local.get $height))) (local.set $height (f64.neg (local.get $height)))))
+    (call $recordRect (i32.const 1) (local.get $x) (local.get $y) (local.get $width) (local.get $height)
+      (i32.load offset=64 (global.get $CURRENT)) (f64.const 0)))
+
+  (func $clearRect (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (i32.eqz (call $validRect (local.get $x) (local.get $y) (local.get $width) (local.get $height)))
+      (then (return (i32.const 0))))
+    (if (i32.or (f64.eq (local.get $width) (f64.const 0)) (f64.eq (local.get $height) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (if (f64.lt (local.get $width) (f64.const 0))
+      (then (local.set $x (f64.add (local.get $x) (local.get $width))) (local.set $width (f64.neg (local.get $width)))))
+    (if (f64.lt (local.get $height) (f64.const 0))
+      (then (local.set $y (f64.add (local.get $y) (local.get $height))) (local.set $height (f64.neg (local.get $height)))))
+    (call $snapClearRect (local.get $x) (local.get $y) (local.get $width) (local.get $height)))
+
+  ;; clearRect() does not antialias: Blink's GetClearFlags leaves the
+  ;; flags' antialias off. Graphite emulates a non-antialiased rectangle
+  ;; under a transform that keeps rectangles rectangles (scale, translation,
+  ;; mirrors and quarter turns) by rounding each edge of its device
+  ;; rectangle to floor(v + 0.5) and drawing the local rectangle that maps
+  ;; to that (Device::drawRect, snap_rect_to_pixels); the draw is then
+  ;; pixel-aligned and has no coverage. When the local rectangle does not
+  ;; map back within 1/4096 of a pixel, and under every other transform,
+  ;; the rectangle draws antialiased. The device rectangle is
+  ;; Transform::mapRect in single precision: v * scale + translation.
+  (func $snapClearRect (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64)
+    (local $sx f64) (local $sy f64) (local $tx f64) (local $ty f64) (local $quarter i32)
+    (local $x0 f64) (local $x1 f64) (local $y0 f64) (local $y1 f64)
+    (local $u0 f64) (local $u1 f64) (local $v0 f64) (local $v1 f64)
+    (local.set $a (call $single (f64.load offset=0 (global.get $CURRENT))))
+    (local.set $b (call $single (f64.load offset=8 (global.get $CURRENT))))
+    (local.set $c (call $single (f64.load offset=16 (global.get $CURRENT))))
+    (local.set $d (call $single (f64.load offset=24 (global.get $CURRENT))))
+    (local.set $e (call $single (f64.load offset=32 (global.get $CURRENT))))
+    (local.set $f (call $single (f64.load offset=40 (global.get $CURRENT))))
+    (local.set $quarter (i32.and (f64.eq (local.get $a) (f64.const 0)) (f64.eq (local.get $d) (f64.const 0))))
+    (if (i32.eqz (i32.or (local.get $quarter)
+          (i32.and (f64.eq (local.get $b) (f64.const 0)) (f64.eq (local.get $c) (f64.const 0)))))
+      (then (return (call $recordRect (i32.const 3) (local.get $x) (local.get $y) (local.get $width)
+        (local.get $height) (i32.const 0) (f64.const 0)))))
+    (local.set $left (call $single (local.get $x)))
+    (local.set $top (call $single (local.get $y)))
+    (local.set $right (call $single (f64.add (local.get $left) (call $single (local.get $width)))))
+    (local.set $bottom (call $single (f64.add (local.get $top) (call $single (local.get $height)))))
+    ;; Device x from local x by a (or from local y by c for a quarter turn),
+    ;; device y from local y by d (or from local x by b).
+    (if (local.get $quarter)
+      (then
+        (local.set $sx (local.get $c)) (local.set $sy (local.get $b))
+        (local.set $u0 (local.get $top)) (local.set $u1 (local.get $bottom))
+        (local.set $v0 (local.get $left)) (local.set $v1 (local.get $right)))
+      (else
+        (local.set $sx (local.get $a)) (local.set $sy (local.get $d))
+        (local.set $u0 (local.get $left)) (local.set $u1 (local.get $right))
+        (local.set $v0 (local.get $top)) (local.set $v1 (local.get $bottom))))
+    (local.set $x0 (call $snapEdge (local.get $u0) (local.get $sx) (local.get $e)))
+    (local.set $x1 (call $snapEdge (local.get $u1) (local.get $sx) (local.get $e)))
+    (local.set $y0 (call $snapEdge (local.get $v0) (local.get $sy) (local.get $f)))
+    (local.set $y1 (call $snapEdge (local.get $v1) (local.get $sy) (local.get $f)))
+    (if (i32.or (f64.eq (local.get $x0) (local.get $x1)) (f64.eq (local.get $y0) (local.get $y1)))
+      (then (return (i32.const 0))))
+    ;; The local rectangle of the snapped edges, and its check.
+    (local.set $u0 (call $single (f64.div (f64.sub (local.get $x0) (local.get $e)) (local.get $sx))))
+    (local.set $u1 (call $single (f64.div (f64.sub (local.get $x1) (local.get $e)) (local.get $sx))))
+    (local.set $v0 (call $single (f64.div (f64.sub (local.get $y0) (local.get $f)) (local.get $sy))))
+    (local.set $v1 (call $single (f64.div (f64.sub (local.get $y1) (local.get $f)) (local.get $sy))))
+    (if (i32.or
+          (i32.or (call $offPixel (local.get $u0) (local.get $sx) (local.get $e) (local.get $x0))
+            (call $offPixel (local.get $u1) (local.get $sx) (local.get $e) (local.get $x1)))
+          (i32.or (call $offPixel (local.get $v0) (local.get $sy) (local.get $f) (local.get $y0))
+            (call $offPixel (local.get $v1) (local.get $sy) (local.get $f) (local.get $y1))))
+      (then (return (call $recordRect (i32.const 3) (local.get $x) (local.get $y) (local.get $width)
+        (local.get $height) (i32.const 0) (f64.const 0)))))
+    (if (local.get $quarter)
+      (then
+        (local.set $left (f64.min (local.get $v0) (local.get $v1))) (local.set $right (f64.max (local.get $v0) (local.get $v1)))
+        (local.set $top (f64.min (local.get $u0) (local.get $u1))) (local.set $bottom (f64.max (local.get $u0) (local.get $u1))))
+      (else
+        (local.set $left (f64.min (local.get $u0) (local.get $u1))) (local.set $right (f64.max (local.get $u0) (local.get $u1)))
+        (local.set $top (f64.min (local.get $v0) (local.get $v1))) (local.set $bottom (f64.max (local.get $v0) (local.get $v1)))))
+    (call $recordRect (i32.const 3) (local.get $left) (local.get $top)
+      (f64.sub (local.get $right) (local.get $left)) (f64.sub (local.get $bottom) (local.get $top))
+      (i32.const 0) (f64.const 0)))
+
+  ;; A device edge v * scale + translation in single precision, rounded as
+  ;; Graphite's Rect::round does: floor(v + 0.5).
+  (func $snapEdge (param $value f64) (param $scale f64) (param $translation f64) (result f64)
+    (f64.floor (call $single (f64.add (call $single (f64.add
+      (call $single (f64.mul (local.get $value) (local.get $scale))) (local.get $translation)))
+      (f64.const 0.5)))))
+
+  ;; Whether the local edge maps more than 1/4096 of a pixel off $device.
+  (func $offPixel (param $value f64) (param $scale f64) (param $translation f64) (param $device f64) (result i32)
+    (f64.gt (f64.abs (f64.sub (call $single (f64.add
+      (call $single (f64.mul (local.get $value) (local.get $scale))) (local.get $translation))) (local.get $device)))
+      (f64.const 0.000244140625)))
+
+  ;; strokeRect. A dashed stroke strokes the rectangle as a path
+  ;; (canvas-2d-draw.watpart).
+  (func $strokeRect (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (i32.eqz (call $validRect (local.get $x) (local.get $y) (local.get $width) (local.get $height)))
+      (then (return (i32.const 0))))
+    (if (call $dashActive)
+      (then (return (call $strokeRectAsPath (local.get $x) (local.get $y) (local.get $width) (local.get $height)))))
+    (call $strokeRectRecord (local.get $x) (local.get $y) (local.get $width) (local.get $height)))
+
+  ;; A rectangle stroke: Graphite's analytic stroked rectangle draws every
+  ;; case, a rectangle with an empty side and a line width that covers the
+  ;; inside included.
+  (func $strokeRectRecord (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (f64.lt (local.get $width) (f64.const 0))
+      (then (local.set $x (f64.add (local.get $x) (local.get $width))) (local.set $width (f64.neg (local.get $width)))))
+    (if (f64.lt (local.get $height) (f64.const 0))
+      (then (local.set $y (f64.add (local.get $y) (local.get $height))) (local.set $height (f64.neg (local.get $height)))))
+    (call $recordRect (i32.const 2) (local.get $x) (local.get $y) (local.get $width) (local.get $height)
+      (i32.load offset=68 (global.get $CURRENT)) (f64.load offset=56 (global.get $CURRENT))))
+
+  ;; ------------------------------------------------------ origin-clean
+  ;;
+  ;; The bitmap's origin-clean flag (HTML): a draw of a source that is not
+  ;; origin-clean, a tainting pattern or a filter that taints clears it; a
+  ;; new bitmap (a width or height assignment) sets it again. reset() and
+  ;; transferToImageBitmap() keep it, as in Chrome.
+  (global $originClean (mut i32) (i32.const 1))
+  (func (export "taint") (global.set $originClean (i32.const 0)))
+  (func (export "origin_clean") (result i32) (global.get $originClean))
+  (func (export "origin_clean_reset") (global.set $originClean (i32.const 1)))
+
+  ;; An export of the bitmap ($width x $height): EXPORT_TAINTED when the
+  ;; bitmap is not origin-clean (SecurityError; unless $ignoreTaint, as for
+  ;; transferToImageBitmap), EXPORT_EMPTY for a zero size, else RESULT_DONE.
+  (global $EXPORT_TAINTED i32 (i32.const -30))
+  (global $EXPORT_EMPTY i32 (i32.const -31))
+  (func (export "export_check") (param $width i32) (param $height i32) (param $ignoreTaint i32) (result i32)
+    (if (i32.and (i32.eqz (local.get $ignoreTaint)) (i32.eqz (global.get $originClean)))
+      (then (return (global.get $EXPORT_TAINTED))))
+    (if (i32.or (i32.eqz (local.get $width)) (i32.eqz (local.get $height))) (then (return (global.get $EXPORT_EMPTY))))
+    (global.get $RESULT_DONE))
+
+  ;; ------------------------------------------------------------ ImageData
+
+  ;; The failures of an ImageData shape and of a getImageData region.
+  (global $IMAGE_DATA_NO_ELEMENTS i32 (i32.const -10))
+  (global $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_FOUR i32 (i32.const -11))
+  (global $IMAGE_DATA_WIDTH_ZERO i32 (i32.const -12))
+  (global $IMAGE_DATA_HEIGHT_ZERO i32 (i32.const -13))
+  (global $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_ROW i32 (i32.const -14))
+  (global $IMAGE_DATA_HEIGHT_MISMATCH i32 (i32.const -15))
+  (global $IMAGE_DATA_TOO_LARGE i32 (i32.const -16))
+  (global $IMAGE_DATA_FORMAT_MISMATCH i32 (i32.const -17))
+  (global $IMAGE_DATA_TAINTED i32 (i32.const -18))
+  ;; The forms of image_data_shape: new ImageData(data, sw[, sh]), new
+  ;; ImageData(sw, sh), and createImageData(sw, sh), which takes the
+  ;; absolute values.
+  (global $IMAGE_DATA_FORM_DATA i32 (i32.const 1))
+  (global $IMAGE_DATA_FORM_SIZE i32 (i32.const 2))
+  (global $IMAGE_DATA_FORM_CREATE i32 (i32.const 3))
+  ;; The ImageData pixel formats and the typed arrays that hold them.
+  (global $IMAGE_DATA_RGBA_UNORM8 i32 (i32.const 0))
+  (global $IMAGE_DATA_RGBA_FLOAT16 i32 (i32.const 1))
+  ;; The shape at OUTPUT: width, height and the element count (f64).
+  (global $IMAGE_DATA_SHAPE_WIDTH i32 (i32.const 0))
+  (global $IMAGE_DATA_SHAPE_HEIGHT i32 (i32.const 8))
+  (global $IMAGE_DATA_SHAPE_LENGTH i32 (i32.const 16))
+
+  ;; The shape of an ImageData (HTML "ImageData" constructor steps and
+  ;; "initialize an ImageData", Blink's messages): in $form, $width and
+  ;; $height (unsigned long for the constructors, long for createImageData;
+  ;; $hasHeight 0 when the data form omits sh), with $length elements of
+  ;; the array kind $arrayFormat for the data form, of $pixelFormat.
+  ;; Returns RESULT_DONE with the shape at OUTPUT, or an IMAGE_DATA_ failure.
+  (func (export "image_data_shape") (param $form i32) (param $width f64) (param $hasHeight i32) (param $height f64)
+    (param $length f64) (param $arrayFormat i32) (param $pixelFormat i32) (result i32)
+    (local $rows f64)
+    (if (i32.eq (local.get $form) (global.get $IMAGE_DATA_FORM_CREATE))
+      (then (local.set $width (f64.abs (local.get $width))) (local.set $height (f64.abs (local.get $height)))))
+    (if (i32.eq (local.get $form) (global.get $IMAGE_DATA_FORM_DATA))
+      (then
+        (if (i32.ne (local.get $arrayFormat) (local.get $pixelFormat)) (then (return (global.get $IMAGE_DATA_FORMAT_MISMATCH))))
+        (if (f64.eq (local.get $length) (f64.const 0)) (then (return (global.get $IMAGE_DATA_NO_ELEMENTS))))
+        (if (f64.ne (f64.sub (local.get $length) (f64.mul (f64.floor (f64.div (local.get $length) (f64.const 4))) (f64.const 4)))
+              (f64.const 0))
+          (then (return (global.get $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_FOUR))))
+        (if (f64.eq (local.get $width) (f64.const 0)) (then (return (global.get $IMAGE_DATA_WIDTH_ZERO))))
+        (local.set $rows (f64.div (local.get $length) (f64.mul (local.get $width) (f64.const 4))))
+        (if (f64.ne (local.get $rows) (f64.floor (local.get $rows)))
+          (then (return (global.get $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_ROW))))
+        (if (i32.and (local.get $hasHeight) (f64.ne (local.get $height) (local.get $rows)))
+          (then (return (global.get $IMAGE_DATA_HEIGHT_MISMATCH))))
+        (local.set $height (local.get $rows)))
+      (else
+        (if (f64.eq (local.get $width) (f64.const 0)) (then (return (global.get $IMAGE_DATA_WIDTH_ZERO))))
+        (if (f64.eq (local.get $height) (f64.const 0)) (then (return (global.get $IMAGE_DATA_HEIGHT_ZERO))))
+        (local.set $length (f64.mul (f64.mul (local.get $width) (local.get $height)) (f64.const 4)))
+        (if (f64.gt (local.get $length) (f64.const 2147483647)) (then (return (global.get $IMAGE_DATA_TOO_LARGE))))))
+    (f64.store offset=$IMAGE_DATA_SHAPE_WIDTH (global.get $OUTPUT) (local.get $width))
+    (f64.store offset=$IMAGE_DATA_SHAPE_HEIGHT (global.get $OUTPUT) (local.get $height))
+    (f64.store offset=$IMAGE_DATA_SHAPE_LENGTH (global.get $OUTPUT) (local.get $length))
+    (global.get $RESULT_DONE))
+
+  ;; The getImageData region at OUTPUT (i32): the requested width and
+  ;; height, the source x, y, the clipped width, height, and the
+  ;; destination x, y.
+  (global $IMAGE_DATA_REGION_WIDTH i32 (i32.const 0))
+  (global $IMAGE_DATA_REGION_HEIGHT i32 (i32.const 4))
+  (global $IMAGE_DATA_REGION_SIZE i32 (i32.const 32))
+
+  ;; getImageData ignores transform and clip. A zero width or height fails
+  ;; (IndexSizeError). Writes the region (IMAGE_DATA_REGION_*) and returns
+  ;; 1 when it meets the bitmap, 0 when it does not.
+  (func (export "get_image_data_region") (param $sx i32) (param $sy i32)
+    (param $sw i32) (param $sh i32) (param $bitmapWidth i32) (param $bitmapHeight i32) (result i32)
+    (local $x i64) (local $y i64) (local $width i64) (local $height i64)
+    (local $left i64) (local $top i64) (local $right i64) (local $bottom i64)
+    (if (i32.eqz (local.get $sw)) (then (return (global.get $IMAGE_DATA_WIDTH_ZERO))))
+    (if (i32.eqz (local.get $sh)) (then (return (global.get $IMAGE_DATA_HEIGHT_ZERO))))
+    (local.set $x (i64.extend_i32_s (local.get $sx))) (local.set $y (i64.extend_i32_s (local.get $sy)))
+    (local.set $width (i64.extend_i32_s (local.get $sw))) (local.set $height (i64.extend_i32_s (local.get $sh)))
+    (if (i32.eqz (global.get $originClean)) (then (return (global.get $IMAGE_DATA_TAINTED))))
+    (if (i64.lt_s (local.get $width) (i64.const 0)) (then
+      (local.set $x (i64.add (local.get $x) (local.get $width))) (local.set $width (i64.sub (i64.const 0) (local.get $width)))))
+    (if (i64.lt_s (local.get $height) (i64.const 0)) (then
+      (local.set $y (i64.add (local.get $y) (local.get $height))) (local.set $height (i64.sub (i64.const 0) (local.get $height)))))
+    (memory.fill (global.get $OUTPUT) (i32.const 0) (i32.const 32))
+    (i32.store (global.get $OUTPUT) (i32.wrap_i64 (local.get $width)))
+    (i32.store offset=4 (global.get $OUTPUT) (i32.wrap_i64 (local.get $height)))
+    (local.set $left (select (local.get $x) (i64.const 0) (i64.gt_s (local.get $x) (i64.const 0))))
+    (local.set $top (select (local.get $y) (i64.const 0) (i64.gt_s (local.get $y) (i64.const 0))))
+    (local.set $right (i64.add (local.get $x) (local.get $width)))
+    (local.set $bottom (i64.add (local.get $y) (local.get $height)))
+    (if (i64.gt_s (local.get $right) (i64.extend_i32_u (local.get $bitmapWidth)))
+      (then (local.set $right (i64.extend_i32_u (local.get $bitmapWidth)))))
+    (if (i64.gt_s (local.get $bottom) (i64.extend_i32_u (local.get $bitmapHeight)))
+      (then (local.set $bottom (i64.extend_i32_u (local.get $bitmapHeight)))))
+    (if (i32.or (i64.le_s (local.get $right) (local.get $left)) (i64.le_s (local.get $bottom) (local.get $top)))
+      (then (return (i32.const 0))))
+    (i32.store offset=8 (global.get $OUTPUT) (i32.wrap_i64 (local.get $left)))
+    (i32.store offset=12 (global.get $OUTPUT) (i32.wrap_i64 (local.get $top)))
+    (i32.store offset=16 (global.get $OUTPUT) (i32.wrap_i64 (i64.sub (local.get $right) (local.get $left))))
+    (i32.store offset=20 (global.get $OUTPUT) (i32.wrap_i64 (i64.sub (local.get $bottom) (local.get $top))))
+    (i32.store offset=24 (global.get $OUTPUT) (i32.wrap_i64 (i64.sub (local.get $left) (local.get $x))))
+    (i32.store offset=28 (global.get $OUTPUT) (i32.wrap_i64 (i64.sub (local.get $top) (local.get $y))))
+    (i32.const 1))
+
+  ;; The putImageData region at OUTPUT (i32): the source x, y, width and
+  ;; height, then the destination x and y.
+  (global $PUT_IMAGE_DATA_SOURCE_X i32 (i32.const 0))
+  (global $PUT_IMAGE_DATA_SOURCE_Y i32 (i32.const 4))
+  (global $PUT_IMAGE_DATA_WIDTH i32 (i32.const 8))
+  (global $PUT_IMAGE_DATA_HEIGHT i32 (i32.const 12))
+
+  ;; putImageData region (HTML "putImageData" steps 3 to 7), clipped to the
+  ;; bitmap; without a dirty rectangle ($hasDirty 0), the whole image.
+  ;; Writes the region (PUT_IMAGE_DATA_*) and keeps it for
+  ;; record_put_image_data. Returns 1 when the region is not empty.
+  (func (export "put_image_data_region") (param $imageWidth i32) (param $imageHeight i32)
+    (param $dx i32) (param $dy i32) (param $hasDirty i32) (param $dirtyX i32) (param $dirtyY i32)
+    (param $dirtyWidth i32) (param $dirtyHeight i32) (param $bitmapWidth i32) (param $bitmapHeight i32)
+    (result i32)
+    (local $x i64) (local $y i64) (local $width i64) (local $height i64)
+    (local $left i64) (local $top i64) (local $right i64) (local $bottom i64)
+    (if (i32.eqz (local.get $hasDirty))
+      (then
+        (local.set $dirtyX (i32.const 0)) (local.set $dirtyY (i32.const 0))
+        (local.set $dirtyWidth (local.get $imageWidth)) (local.set $dirtyHeight (local.get $imageHeight))))
+    (local.set $x (i64.extend_i32_s (local.get $dirtyX)))
+    (local.set $y (i64.extend_i32_s (local.get $dirtyY)))
+    (local.set $width (i64.extend_i32_s (local.get $dirtyWidth)))
+    (local.set $height (i64.extend_i32_s (local.get $dirtyHeight)))
+    (if (i64.lt_s (local.get $width) (i64.const 0))
+      (then (local.set $x (i64.add (local.get $x) (local.get $width))) (local.set $width (i64.sub (i64.const 0) (local.get $width)))))
+    (if (i64.lt_s (local.get $height) (i64.const 0))
+      (then (local.set $y (i64.add (local.get $y) (local.get $height))) (local.set $height (i64.sub (i64.const 0) (local.get $height)))))
+    (if (i64.lt_s (local.get $x) (i64.const 0))
+      (then (local.set $width (i64.add (local.get $width) (local.get $x))) (local.set $x (i64.const 0))))
+    (if (i64.lt_s (local.get $y) (i64.const 0))
+      (then (local.set $height (i64.add (local.get $height) (local.get $y))) (local.set $y (i64.const 0))))
+    (if (i64.gt_s (i64.add (local.get $x) (local.get $width)) (i64.extend_i32_s (local.get $imageWidth)))
+      (then (local.set $width (i64.sub (i64.extend_i32_s (local.get $imageWidth)) (local.get $x)))))
+    (if (i64.gt_s (i64.add (local.get $y) (local.get $height)) (i64.extend_i32_s (local.get $imageHeight)))
+      (then (local.set $height (i64.sub (i64.extend_i32_s (local.get $imageHeight)) (local.get $y)))))
+    (if (i32.or (i64.le_s (local.get $width) (i64.const 0)) (i64.le_s (local.get $height) (i64.const 0)))
+      (then (return (i32.const 0))))
+    ;; Destination rectangle in the bitmap, clipped.
+    (local.set $left (i64.add (i64.extend_i32_s (local.get $dx)) (local.get $x)))
+    (local.set $top (i64.add (i64.extend_i32_s (local.get $dy)) (local.get $y)))
+    (local.set $right (i64.add (local.get $left) (local.get $width)))
+    (local.set $bottom (i64.add (local.get $top) (local.get $height)))
+    (if (i64.lt_s (local.get $left) (i64.const 0))
+      (then (local.set $x (i64.sub (local.get $x) (local.get $left))) (local.set $left (i64.const 0))))
+    (if (i64.lt_s (local.get $top) (i64.const 0))
+      (then (local.set $y (i64.sub (local.get $y) (local.get $top))) (local.set $top (i64.const 0))))
+    (if (i64.gt_s (local.get $right) (i64.extend_i32_s (local.get $bitmapWidth)))
+      (then (local.set $right (i64.extend_i32_s (local.get $bitmapWidth)))))
+    (if (i64.gt_s (local.get $bottom) (i64.extend_i32_s (local.get $bitmapHeight)))
+      (then (local.set $bottom (i64.extend_i32_s (local.get $bitmapHeight)))))
+    (if (i32.or (i64.le_s (local.get $right) (local.get $left)) (i64.le_s (local.get $bottom) (local.get $top)))
+      (then (return (i32.const 0))))
+    (global.set $putSourceX (i32.wrap_i64 (local.get $x)))
+    (global.set $putSourceY (i32.wrap_i64 (local.get $y)))
+    (global.set $putWidth (i32.wrap_i64 (i64.sub (local.get $right) (local.get $left))))
+    (global.set $putHeight (i32.wrap_i64 (i64.sub (local.get $bottom) (local.get $top))))
+    (global.set $putDestinationX (i32.wrap_i64 (local.get $left)))
+    (global.set $putDestinationY (i32.wrap_i64 (local.get $top)))
+    (i32.store offset=0 (global.get $OUTPUT) (global.get $putSourceX))
+    (i32.store offset=4 (global.get $OUTPUT) (global.get $putSourceY))
+    (i32.store offset=8 (global.get $OUTPUT) (global.get $putWidth))
+    (i32.store offset=12 (global.get $OUTPUT) (global.get $putHeight))
+    (i32.store offset=16 (global.get $OUTPUT) (global.get $putDestinationX))
+    (i32.store offset=20 (global.get $OUTPUT) (global.get $putDestinationY))
+    (i32.const 1))
+
+  ;; Records the last region; the payload holds its pixels, tightly packed.
+  ;; $conversion: the data's color space conversion into the canvas's
+  ;; (record offset 92; canvas-2d-image.watpart).
+  (func (export "record_put_image_data") (param $payload i32) (param $conversion i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $reserveCommand))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+    (i32.store offset=0 (local.get $record) (i32.const 4))
+    (i32.store offset=4 (local.get $record) (local.get $payload))
+    (i32.store offset=92 (local.get $record) (local.get $conversion))
+    (f32.store offset=16 (local.get $record) (f32.convert_i32_s (global.get $putDestinationX)))
+    (f32.store offset=20 (local.get $record) (f32.convert_i32_s (global.get $putDestinationY)))
+    (f32.store offset=24 (local.get $record) (f32.convert_i32_s (global.get $putWidth)))
+    (f32.store offset=28 (local.get $record) (f32.convert_i32_s (global.get $putHeight)))
+    (f32.store offset=72 (local.get $record) (f32.convert_i32_s (global.get $putWidth)))
+    (f32.store offset=76 (local.get $record) (f32.convert_i32_s (global.get $putHeight)))
+    (i32.const 1))
+
+  (func (export "command_count") (result i32) (global.get $commandCount))
+  (func (export "command_pointer") (result i32) (global.get $commandBase))
+  (func (export "command_size") (result i32) (global.get $COMMAND_SIZE))
+  ;; After a flush: the command list, the geometry and the clip entries of
+  ;; the flush end; clip masks that no state refers to are dropped.
+  (func (export "commands_clear")
+    (global.set $commandCount (i32.const 0))
+    (call $arraySetCount (global.get $GEOMETRY) (i32.const 0))
+    (call $arraySetCount (global.get $PAINTS) (i32.const 0))
+    (call $clipEntriesReset)
+    (call $masksCompact))

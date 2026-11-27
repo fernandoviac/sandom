@@ -1,0 +1,494 @@
+  ;; HTML fragment serialization over core node records. A counting pass sizes
+  ;; the output; a writing pass fills one allocation, so no growth or copy
+  ;; happens while serializing.
+  (global $serializeBuffer (mut i32) (i32.const 0))
+  (global $serializeCursor (mut i32) (i32.const 0))
+  (global $serializeWriting (mut i32) (i32.const 0))
+  (global $serializeFlags (mut i32) (i32.const 0))
+
+  (func $serializeEmit (param $pointer i32) (param $length i32)
+    (if (global.get $serializeWriting)
+      (then
+        (memory.copy
+          (i32.add (global.get $serializeBuffer) (global.get $serializeCursor))
+          (local.get $pointer)
+          (local.get $length))))
+    (global.set $serializeCursor
+      (i32.add (global.get $serializeCursor) (local.get $length))))
+
+  (func $serializeEmitByte (param $byte i32)
+    (if (global.get $serializeWriting)
+      (then
+        (i32.store8
+          (i32.add (global.get $serializeBuffer) (global.get $serializeCursor))
+          (local.get $byte))))
+    (global.set $serializeCursor
+      (i32.add (global.get $serializeCursor) (i32.const 1))))
+
+  ;; Whether a name appears in a space-separated word list. The field
+  ;; classifiers ask this of the same names and lists for each element a
+  ;; restyle resolves, so a table keeps the answers: 1024 slots of 48
+  ;; bytes by the hash of the name and the list (0 list, 4 list length, 8
+  ;; name length, 12 answer, 16 the name, up to 32 bytes). A longer name,
+  ;; and a list outside the static data (an attribute's tokens, which can
+  ;; change in place), scans the list each time.
+  (global $serializeNameListTable (mut i32) (i32.const 0))
+  (func $serializeNameInList
+    (param $pointer i32) (param $length i32)
+    (param $listPointer i32) (param $listLength i32)
+    (result i32)
+    (local $slot i32) (local $answer i32)
+    (if (i32.or (i32.gt_u (local.get $length) (i32.const 32))
+          (i32.gt_u (i32.add (local.get $listPointer) (local.get $listLength)) (global.get $heapBase)))
+      (then (return (call $serializeNameInListScan (local.get $pointer) (local.get $length)
+        (local.get $listPointer) (local.get $listLength)))))
+    (if (i32.eqz (global.get $serializeNameListTable)) (then
+      (global.set $serializeNameListTable (call $allocate (i32.const 49152)))
+      (memory.fill (global.get $serializeNameListTable) (i32.const 0) (i32.const 49152))))
+    (local.set $slot (i32.add (global.get $serializeNameListTable)
+      (i32.mul (i32.and (i32.xor (call $storeNameHash (local.get $pointer) (local.get $length))
+        (i32.mul (local.get $listPointer) (i32.const 0x9e3779b1))) (i32.const 1023)) (i32.const 48))))
+    (if (i32.and (i32.and (i32.eq (i32.load (local.get $slot)) (local.get $listPointer))
+          (i32.eq (i32.load offset=4 (local.get $slot)) (local.get $listLength)))
+          (call $stringsEqual (i32.add (local.get $slot) (i32.const 16)) (i32.load offset=8 (local.get $slot))
+            (local.get $pointer) (local.get $length)))
+      (then (return (i32.load offset=12 (local.get $slot)))))
+    (local.set $answer (call $serializeNameInListScan (local.get $pointer) (local.get $length)
+      (local.get $listPointer) (local.get $listLength)))
+    (i32.store (local.get $slot) (local.get $listPointer))
+    (i32.store offset=4 (local.get $slot) (local.get $listLength))
+    (i32.store offset=8 (local.get $slot) (local.get $length))
+    (i32.store offset=12 (local.get $slot) (local.get $answer))
+    (memory.copy (i32.add (local.get $slot) (i32.const 16)) (local.get $pointer) (local.get $length))
+    (local.get $answer))
+  (func $serializeNameInListScan
+    (param $pointer i32) (param $length i32)
+    (param $listPointer i32) (param $listLength i32)
+    (result i32)
+    (local $start i32)
+    (local $index i32)
+    (block $done
+      (loop $words
+        (local.set $start (local.get $index))
+        (block $wordEnd
+          (loop $bytes
+            (br_if $wordEnd (i32.ge_u (local.get $index) (local.get $listLength)))
+            (br_if $wordEnd
+              (i32.eq
+                (i32.load8_u (i32.add (local.get $listPointer) (local.get $index)))
+                (i32.const 32)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $bytes)))
+        (if
+          (call $stringsEqual
+            (local.get $pointer) (local.get $length)
+            (i32.add (local.get $listPointer) (local.get $start))
+            (i32.sub (local.get $index) (local.get $start)))
+          (then (return (i32.const 1))))
+        (br_if $done (i32.ge_u (local.get $index) (local.get $listLength)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $words)))
+    (i32.const 0))
+
+  (func $serializeIsHtmlElement (param $node i32) (result i32)
+    (i32.and
+      (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (call $stringsEqual
+        (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node))
+        (i32.const 0x03600400) (i32.const 28))))
+
+  (func $serializeIsVoid (param $node i32) (result i32)
+    (i32.and
+      (call $serializeIsHtmlElement (local.get $node))
+      (call $serializeNameInList
+        (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+        (i32.const 0x03600c50) (i32.const 98))))
+
+  (func $serializeIsRawText (param $node i32) (result i32)
+    (i32.and
+      (call $serializeIsHtmlElement (local.get $node))
+      (call $serializeNameInList
+        (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+        (i32.const 0x03600cc0) (i32.const 59))))
+
+  ;; Escape text or attribute bytes. Attribute mode escapes quotes; text mode
+  ;; escapes angle brackets. Both escape ampersands and no-break spaces.
+  (func $serializeEscaped
+    (param $pointer i32) (param $length i32) (param $attribute i32)
+    (local $index i32)
+    (local $runStart i32)
+    (local $byte i32)
+    (local $replacement i32)
+    (local $replacementLength i32)
+    (local $consumed i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (local.set $replacement (i32.const 0))
+        (local.set $consumed (i32.const 1))
+        (if (i32.eq (local.get $byte) (i32.const 38))
+          (then
+            (local.set $replacement (i32.const 0x03600d28))
+            (local.set $replacementLength (i32.const 5))))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 34)) (local.get $attribute))
+          (then
+            (local.set $replacement (i32.const 0x03600d20))
+            (local.set $replacementLength (i32.const 6))))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 60)) (i32.eqz (local.get $attribute)))
+          (then
+            (local.set $replacement (i32.const 0x03600d38))
+            (local.set $replacementLength (i32.const 4))))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 62)) (i32.eqz (local.get $attribute)))
+          (then
+            (local.set $replacement (i32.const 0x03600d40))
+            (local.set $replacementLength (i32.const 4))))
+        (if
+          (i32.and
+            (i32.eq (local.get $byte) (i32.const 0xc2))
+            (if (result i32) (i32.lt_u (i32.add (local.get $index) (i32.const 1)) (local.get $length))
+              (then
+                (i32.eq
+                  (i32.load8_u
+                    (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1))))
+                  (i32.const 0xa0)))
+              (else (i32.const 0))))
+          (then
+            (local.set $replacement (i32.const 0x03600d30))
+            (local.set $replacementLength (i32.const 6))
+            (local.set $consumed (i32.const 2))))
+        (if (local.get $replacement)
+          (then
+            (call $serializeEmit
+              (i32.add (local.get $pointer) (local.get $runStart))
+              (i32.sub (local.get $index) (local.get $runStart)))
+            (call $serializeEmit (local.get $replacement) (local.get $replacementLength))
+            (local.set $runStart (i32.add (local.get $index) (local.get $consumed)))))
+        (local.set $index (i32.add (local.get $index) (local.get $consumed)))
+        (br $bytes)))
+    (call $serializeEmit
+      (i32.add (local.get $pointer) (local.get $runStart))
+      (i32.sub (local.get $length) (local.get $runStart))))
+
+  (func $serializeAttributes (param $node i32)
+    (local $attribute i32)
+    (local $namespacePointer i32)
+    (local $namespaceLength i32)
+    (local $isValue i32)
+    ;; An is value without an is attribute comes first (HTML fragment
+    ;; serialization).
+    (local.set $isValue (call $customSerializedIs (local.get $node)))
+    (if (local.get $isValue)
+      (then
+        (call $serializeEmitByte (i32.const 32))
+        (call $serializeEmit (i32.const 0x03607590) (i32.const 2))
+        (call $serializeEmitByte (i32.const 61))
+        (call $serializeEmitByte (i32.const 34))
+        (call $serializeEscaped
+          (i32.load offset=48 (local.get $isValue))
+          (i32.sub (i32.load offset=52 (local.get $isValue)) (i32.const 1))
+          (i32.const 1))
+        (call $serializeEmitByte (i32.const 34))))
+    (local.set $attribute (i32.load offset=84 (local.get $node)))
+    (block $done
+      (loop $attributes
+        (br_if $done (i32.eqz (local.get $attribute)))
+        (call $serializeEmitByte (i32.const 32))
+        (local.set $namespacePointer (i32.load offset=12 (local.get $attribute)))
+        (local.set $namespaceLength (i32.load offset=16 (local.get $attribute)))
+        (if (i32.eqz (local.get $namespaceLength))
+          (then
+            (call $serializeEmit
+              (i32.load offset=4 (local.get $attribute))
+              (i32.load offset=8 (local.get $attribute))))
+          (else
+            (if
+              (call $stringsEqual
+                (local.get $namespacePointer) (local.get $namespaceLength)
+                (i32.const 0x03600d60) (i32.const 36))
+              (then
+                (call $serializeEmit (i32.const 0x03600d48) (i32.const 4)))
+              (else
+                (if
+                  (call $stringsEqual
+                    (local.get $namespacePointer) (local.get $namespaceLength)
+                    (i32.const 0x03600d90) (i32.const 29))
+                  (then
+                    (if
+                      (i32.eqz
+                        (call $stringsEqual
+                          (i32.load offset=20 (local.get $attribute))
+                          (i32.load offset=24 (local.get $attribute))
+                          (i32.const 0x03600d50) (i32.const 5)))
+                      (then
+                        (call $serializeEmit (i32.const 0x03600d58) (i32.const 6)))))
+                  (else
+                    (if
+                      (call $stringsEqual
+                        (local.get $namespacePointer) (local.get $namespaceLength)
+                        (i32.const 0x036007a0) (i32.const 28))
+                      (then
+                        (call $serializeEmit (i32.const 0x03600780) (i32.const 6)))
+                      (else
+                        (call $serializeEmit
+                          (i32.load offset=28 (local.get $attribute))
+                          (i32.load offset=32 (local.get $attribute)))
+                        (call $serializeEmitByte (i32.const 58))))))))
+            (call $serializeEmit
+              (i32.load offset=20 (local.get $attribute))
+              (i32.load offset=24 (local.get $attribute)))))
+        (call $serializeEmitByte (i32.const 61))
+        (call $serializeEmitByte (i32.const 34))
+        (call $serializeEscaped
+          (i32.load offset=36 (local.get $attribute))
+          (i32.load offset=40 (local.get $attribute))
+          (i32.const 1))
+        (call $serializeEmitByte (i32.const 34))
+        (local.set $attribute (i32.load (local.get $attribute)))
+        (br $attributes))))
+
+  ;; A shadow root serializes as a declarative shadow root template placed
+  ;; before the host's light children.
+  (func $serializeShadowRoot (param $rootIndex i32)
+    (local $root i32)
+    (local $flags i32)
+    (local.set $root (i32.load (call $slotPointer (local.get $rootIndex))))
+    (local.set $flags (i32.load offset=4 (local.get $root)))
+    (call $serializeEmit (i32.const 0x03600db0) (i32.const 26))
+    (if (i32.and (local.get $flags) (i32.const 1))
+      (then (call $serializeEmit (i32.const 0x03600dd8) (i32.const 6)))
+      (else (call $serializeEmit (i32.const 0x03600dd0) (i32.const 4))))
+    (call $serializeEmitByte (i32.const 34))
+    (if (i32.and (local.get $flags) (i32.const 2))
+      (then (call $serializeEmit (i32.const 0x03600de0) (i32.const 28))))
+    (if (i32.and (local.get $flags) (i32.const 4))
+      (then (call $serializeEmit (i32.const 0x03600e00) (i32.const 22))))
+    (if (i32.and (local.get $flags) (i32.const 8))
+      (then (call $serializeEmit (i32.const 0x03600e20) (i32.const 34))))
+    (call $serializeEmitByte (i32.const 62))
+    (call $serializeChildList (i32.load offset=20 (local.get $root)))
+    (call $serializeEmit (i32.const 0x03600e50) (i32.const 11)))
+
+  (func $serializeChildList (param $childIndex i32)
+    (local $child i32)
+    (block $done
+      (loop $children
+        (br_if $done (i32.eqz (local.get $childIndex)))
+        (local.set $child (i32.load (call $slotPointer (local.get $childIndex))))
+        (call $serializeNode (local.get $child) (local.get $childIndex))
+        (local.set $childIndex (i32.load offset=32 (local.get $child)))
+        (br $children))))
+
+  ;; Children of a node: template contents for an HTML template element, the
+  ;; declarative shadow root when requested, then the light children.
+  (func $serializeChildren (param $node i32)
+    (local $content i32)
+    (if
+      (i32.and
+        (call $serializeIsHtmlElement (local.get $node))
+        (call $stringsEqual
+          (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+          (i32.const 0x03600620) (i32.const 8)))
+      (then
+        (local.set $content (i32.load offset=132 (local.get $node)))
+        (if (local.get $content)
+          (then
+            (call $serializeChildList
+              (i32.load offset=20 (i32.load (call $slotPointer (local.get $content)))))))
+        (return)))
+    ;; A details element's user-agent root is never serialized.
+    (if
+      (i32.and
+        (i32.and (global.get $serializeFlags) (global.get $HTML_SERIALIZE_SNAPSHOT))
+        (i32.and (i32.ne (i32.load offset=36 (local.get $node)) (i32.const 0))
+          (i32.eqz (call $detailsIsUserAgentRoot (i32.load offset=36 (local.get $node))))))
+      (then (call $serializeShadowRoot (i32.load offset=36 (local.get $node)))))
+    (call $serializeChildList (i32.load offset=20 (local.get $node))))
+
+  (func $serializeNode (param $node i32) (param $index i32)
+    (local $type i32)
+    (local $parent i32)
+    (local.set $type (i32.load (local.get $node)))
+    (if (i32.eq (local.get $type) (i32.const 1))
+      (then
+        (call $serializeEmitByte (i32.const 60))
+        (call $serializeEmit
+          (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)))
+        (call $serializeAttributes (local.get $node))
+        (call $serializeEmitByte (i32.const 62))
+        (if (i32.eqz (call $serializeIsVoid (local.get $node)))
+          (then
+            (call $serializeChildren (local.get $node))
+            (call $serializeEmit (i32.const 0x03600728) (i32.const 2))
+            (call $serializeEmit
+              (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)))
+            (call $serializeEmitByte (i32.const 62))))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 3))
+      (then
+        (local.set $parent (i32.load offset=16 (local.get $node)))
+        (if
+          (i32.and
+            (i32.ne (local.get $parent) (i32.const 0))
+            (call $serializeIsRawText
+              (i32.load (call $slotPointer (local.get $parent)))))
+          (then
+            (call $serializeEmit
+              (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))))
+          (else
+            (call $serializeEscaped
+              (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))
+              (i32.const 0))))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 8))
+      (then
+        (call $serializeEmit (i32.const 0x03600d10) (i32.const 4))
+        (call $serializeEmit
+          (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node)))
+        (call $serializeEmit (i32.const 0x03600700) (i32.const 3))
+        (return)))
+    (if (i32.eq (local.get $type) (i32.const 10))
+      (then
+        (call $serializeEmit (i32.const 0x03600d00) (i32.const 10))
+        (call $serializeEmit
+          (i32.load offset=44 (local.get $node)) (i32.load offset=48 (local.get $node)))
+        (call $serializeEmitByte (i32.const 62))
+        (return))))
+
+  ;; Run both passes over one root and publish the result as string output.
+  (func $serializeRun (param $node i32) (param $index i32) (param $outer i32)
+    (local $length i32)
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (if (local.get $outer)
+      (then (call $serializeNode (local.get $node) (local.get $index)))
+      (else (call $serializeChildren (local.get $node))))
+    (local.set $length (global.get $serializeCursor))
+    (global.set $serializeBuffer (call $allocateTransient (local.get $length)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (if (local.get $outer)
+      (then (call $serializeNode (local.get $node) (local.get $index)))
+      (else (call $serializeChildren (local.get $node))))
+    (call $setStringOutput (global.get $serializeBuffer) (local.get $length)))
+
+  ;; The serialization flag of snapshot output: every shadow root is a
+  ;; declarative shadow root template before its host's light children.
+  (global $HTML_SERIALIZE_SNAPSHOT i32 (i32.const 1))
+  (func $htmlSerializeNode (export "html_serialize_node") (param $handle i64) (param $flags i32) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (global.set $serializeFlags (local.get $flags))
+    (if
+      (i32.or
+        (i32.eq (i32.load (local.get $node)) (i32.const 9))
+        (i32.eq (i32.load (local.get $node)) (i32.const 11)))
+      (then
+        (call $serializeRun (local.get $node) (i32.wrap_i64 (local.get $handle)) (i32.const 0)))
+      (else
+        (call $serializeRun (local.get $node) (i32.wrap_i64 (local.get $handle)) (i32.const 1))))
+    (i32.const 1))
+
+  (func $htmlSerializeChildren (export "html_serialize_children") (param $handle i64) (param $flags i32) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (global.set $serializeFlags (local.get $flags))
+    (if (call $serializeIsVoid (local.get $node))
+      (then
+        (call $setStringOutput (i32.const 0) (i32.const 0))
+        (return (i32.const 1))))
+    (call $serializeRun (local.get $node) (i32.wrap_i64 (local.get $handle)) (i32.const 0))
+    (i32.const 1))
+
+  (data (i32.const 0x03600c50) "area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr")
+  (data (i32.const 0x03600cc0) "style script xmp iframe noembed noframes plaintext noscript")
+  (data (i32.const 0x03600d00) "<!DOCTYPE ")
+  (data (i32.const 0x03600d10) "<!--")
+  (data (i32.const 0x03600d20) "&quot;")
+  (data (i32.const 0x03600d28) "&amp;")
+  (data (i32.const 0x03600d30) "&nbsp;")
+  (data (i32.const 0x03600d38) "&lt;")
+  (data (i32.const 0x03600d40) "&gt;")
+  (data (i32.const 0x03600d48) "xml:")
+  (data (i32.const 0x03600d50) "xmlns")
+  (data (i32.const 0x03600d58) "xmlns:")
+  (data (i32.const 0x03600d60) "http://www.w3.org/XML/1998/namespace")
+  (data (i32.const 0x03600d90) "http://www.w3.org/2000/xmlns/")
+  (data (i32.const 0x03600db0) "<template shadowrootmode=\"")
+  (data (i32.const 0x03600dd0) "open")
+  (data (i32.const 0x03600dd8) "closed")
+  (data (i32.const 0x03600de0) " shadowrootdelegatesfocus=\"\"")
+  (data (i32.const 0x03600e00) " shadowrootclonable=\"\"")
+  (data (i32.const 0x03600e20) " shadowrootslotassignment=\"manual\"")
+  (data (i32.const 0x03600e50) "</template>")
+
+  ;; Descendant text: the data of every Text and CDATA node under a node in
+  ;; tree order (comments, processing instructions, shadow trees, and
+  ;; template contents excluded), the DOM's textContent for elements and
+  ;; fragments. Two passes through the emitter, as serialization.
+  (func $textContentChildren (param $node i32)
+    (local $childIndex i32)
+    (local $child i32)
+    (local.set $childIndex (i32.load offset=20 (local.get $node)))
+    (block $done
+      (loop $children
+        (br_if $done (i32.eqz (local.get $childIndex)))
+        (local.set $child (i32.load (call $slotPointer (local.get $childIndex))))
+        (if (i32.or (i32.eq (i32.load (local.get $child)) (i32.const 3)) (i32.eq (i32.load (local.get $child)) (i32.const 4)))
+          (then (call $serializeEmit (i32.load offset=76 (local.get $child)) (i32.load offset=80 (local.get $child))))
+          (else
+            (if (i32.eq (i32.load (local.get $child)) (i32.const 1))
+              (then (call $textContentChildren (local.get $child))))))
+        (local.set $childIndex (i32.load offset=32 (local.get $child)))
+        (br $children)))
+    )
+
+  (func (export "node_text_content") (param $handle i64) (result i32)
+    (local $node i32)
+    (local $length i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (call $textContentChildren (local.get $node))
+    (local.set $length (global.get $serializeCursor))
+    (global.set $serializeBuffer (call $allocateTransient (local.get $length)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (call $textContentChildren (local.get $node))
+    (call $setStringOutput (global.get $serializeBuffer) (local.get $length))
+    (i32.const 1))
+
+  ;; Whether the node of $handle ($node) is in an XML document: its own
+  ;; document's flag for a document node, else its owner document's.
+  (func $nodeInXmlDocument (param $handle i64) (param $node i32) (result i32)
+    (local $document i32)
+    (local.set $document (call $requireDocument
+      (if (result i64) (i32.eq (i32.load (local.get $node)) (i32.const 9))
+        (then (local.get $handle))
+        (else (call $handleForIndex (i32.load offset=12 (local.get $node)))))))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (i32.and (i32.load offset=4 (local.get $document)) (i32.const 1)))
+
+  ;; innerHTML ($outer 0) and outerHTML ($outer 1) of an element or a shadow
+  ;; root (DOM Parsing, "fragment serializing algorithm"): the XML
+  ;; serialization in an XML document, else the HTML serialization, in the
+  ;; standard output.
+  (func (export "markup_serialize") (param $handle i64) (param $outer i32) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (call $nodeInXmlDocument (local.get $handle) (local.get $node))
+      (then
+        (return (if (result i32) (local.get $outer)
+          (then (call $xmlSerializeNode (local.get $handle)))
+          (else (call $xmlSerializeChildren (local.get $handle)))))))
+    (if (result i32) (local.get $outer)
+      (then (call $htmlSerializeNode (local.get $handle) (i32.const 0)))
+      (else (call $htmlSerializeChildren (local.get $handle) (i32.const 0)))))

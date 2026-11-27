@@ -1,0 +1,97 @@
+  ;; ================================================================ filter
+  ;;
+  ;; The filter attribute (plans/dom/PLAN-canvas-2d.md, slice 4). The state
+  ;; names the facade's resolved filter by handle (1452; 0 none). Chrome
+  ;; draws with a filter through a layer whose image filter is the filter
+  ;; (Canvas2DRecorderContext::CompositedDraw), so a draw with a filter
+  ;; opens a layer ($layerNeeded). Before such a draw the facade writes the
+  ;; filter block (core/dom/canvas-filter.watpart) into PAINTS (filter_block),
+  ;; or names a block of this flush again (filter_reuse); the layer end
+  ;; names it (record offset 96: 1 + the block's first vec4).
+
+  ;; 1 + the first vec4 of the filter block of the next draw; 0 none.
+  (global $drawFilter (mut i32) (i32.const 0))
+  ;; 1 + the first vec4 of the filter block of the next draw's shadow under
+  ;; a filter (the filter, then a shadow-only drop shadow;
+  ;; canvas-2d-shadow.watpart); 0 none.
+  (global $drawShadowFilter (mut i32) (i32.const 0))
+
+  ;; Whether a draw in the current state draws through a layer for its
+  ;; filter. A handle below 0 names a value without filter functions
+  ;; ("none" in another spelling), kept only for the getter.
+  (func $filterLayer (result i32)
+    (i32.gt_s (i32.load offset=1452 (global.get $CURRENT)) (i32.const 0)))
+
+  ;; Whether the current state or a saved state names $handle as its filter.
+  (func (export "filter_handle_in_use") (param $handle i32) (result i32)
+    (local $state i32) (local $depth i32)
+    (local.set $state (global.get $CURRENT))
+    (block $done (loop $each
+      (if (i32.eq (i32.load offset=1452 (local.get $state)) (local.get $handle))
+        (then (return (i32.const 1))))
+      (br_if $done (i32.ge_u (local.get $depth) (global.get $stackDepth)))
+      (local.set $state (i32.add (global.get $stackBase) (i32.mul (local.get $depth) (global.get $STATE_SIZE))))
+      (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+      (br $each)))
+    (i32.const 0))
+
+  ;; The draw a staged filter block applies to: the draw itself or its
+  ;; shadow.
+  (global $FILTER_BLOCK_DRAW i32 (i32.const 0))
+  (global $FILTER_BLOCK_SHADOW i32 (i32.const 1))
+  ;; Room in PAINTS for the $count words of a filter block, padded to a
+  ;; vec4. Returns the address the facade writes the words to and stores
+  ;; 1 + the block's first vec4 in $drawFilter ($which FILTER_BLOCK_DRAW)
+  ;; or $drawShadowFilter ($which FILTER_BLOCK_SHADOW), or returns 0 when
+  ;; memory cannot grow.
+  (func (export "filter_block") (param $which i32) (param $count i32) (result i32)
+    (local $first i32) (local $vec4s i32) (local $block i32)
+    (local.set $first (call $arrayCount (global.get $PAINTS)))
+    (local.set $vec4s (i32.shr_u (i32.add (local.get $count) (i32.const 3)) (i32.const 2)))
+    (local.set $block (call $reserve (global.get $PAINTS) (i32.const 16) (local.get $vec4s)))
+    (if (i32.eqz (local.get $block)) (then (return (i32.const 0))))
+    (memory.fill (local.get $block) (i32.const 0) (i32.shl (local.get $vec4s) (i32.const 4)))
+    (call $filterNext (local.get $which) (i32.add (local.get $first) (i32.const 1)))
+    (local.get $block))
+
+  ;; Names the filter block 1 + $first of this flush for the next draw
+  ;; ($which FILTER_BLOCK_DRAW) or its shadow (FILTER_BLOCK_SHADOW).
+  (func (export "filter_reuse") (param $which i32) (param $block i32)
+    (call $filterNext (local.get $which) (local.get $block)))
+
+  (func $filterNext (param $which i32) (param $block i32)
+    (if (i32.eq (local.get $which) (global.get $FILTER_BLOCK_SHADOW))
+      (then (global.set $drawShadowFilter (local.get $block)))
+      (else (global.set $drawFilter (local.get $block)))))
+
+  ;; The filter blocks the facade stages before a draw in the current
+  ;; state: FILTER_STAGE_FILTER for the state's filter (a handle above 0),
+  ;; plus FILTER_STAGE_SHADOW for the block of the shadow's layer when the
+  ;; draw draws a shadow (canvas-2d-shadow.watpart). Blink shadows a fill
+  ;; or stroke with a pattern ($patternPaint 1) the same way without a
+  ;; filter (Canvas2DRecorderContext::ShouldUseDropShadowPaintFilter: a
+  ;; pattern is a kNonOpaqueImage). With FILTER_STAGE_SHADOW, OUTPUT holds
+  ;; the shadow's offset x, offset y and standard deviation (half the blur)
+  ;; in single precision (f64) and its color (i32, 8-bit, red in the low
+  ;; byte), at the FILTER_SHADOW_* offsets.
+  (global $FILTER_STAGE_FILTER i32 (i32.const 1))
+  (global $FILTER_STAGE_SHADOW i32 (i32.const 2))
+  (global $FILTER_SHADOW_OFFSET_X i32 (i32.const 0))
+  (global $FILTER_SHADOW_OFFSET_Y i32 (i32.const 8))
+  (global $FILTER_SHADOW_DEVIATION i32 (i32.const 16))
+  (global $FILTER_SHADOW_COLOR i32 (i32.const 24))
+  (global $FILTER_SHADOW_SIZE i32 (i32.const 28))
+  (func (export "filter_stage_plan") (param $patternPaint i32) (result i32)
+    (local $plan i32)
+    (if (i32.gt_s (i32.load offset=1452 (global.get $CURRENT)) (i32.const 0))
+      (then (local.set $plan (global.get $FILTER_STAGE_FILTER)))
+      (else (if (i32.eqz (local.get $patternPaint)) (then (return (i32.const 0))))))
+    (if (i32.eqz (call $shadowDrawn (i32.const 0))) (then (return (local.get $plan))))
+    (f64.store (i32.add (global.get $OUTPUT) (global.get $FILTER_SHADOW_OFFSET_X))
+      (call $single (f64.load offset=1456 (global.get $CURRENT))))
+    (f64.store (i32.add (global.get $OUTPUT) (global.get $FILTER_SHADOW_OFFSET_Y))
+      (call $single (f64.load offset=1464 (global.get $CURRENT))))
+    (f64.store (i32.add (global.get $OUTPUT) (global.get $FILTER_SHADOW_DEVIATION))
+      (call $single (f64.mul (call $single (f64.load offset=1472 (global.get $CURRENT))) (f64.const 0.5))))
+    (i32.store (i32.add (global.get $OUTPUT) (global.get $FILTER_SHADOW_COLOR)) (call $shadowColor))
+    (i32.or (local.get $plan) (global.get $FILTER_STAGE_SHADOW)))

@@ -1,0 +1,213 @@
+  ;; Selection paint is resolved from the native Selection, focused control,
+  ;; flat-tree ::selection cascade and retained publication identities.
+  ;; The host supplies only the frame owner, clock sample and readback intent.
+  ;; Whether the caret shows at $time: it blinks every 500 ms from its last
+  ;; move, unless its caret-animation is manual (bit 2 of the phase at 116).
+  (func $frameCaretVisible (param $surface i32) (param $time f64) (result i32)
+    (local $elapsed f64)
+    (if (i32.and (i32.load offset=116 (local.get $surface)) (i32.const 2)) (then (return (i32.const 1))))
+    (local.set $elapsed (f64.sub (local.get $time) (f64.load offset=120 (local.get $surface))))
+    (if (f64.le (local.get $elapsed) (f64.const 0)) (then (return (i32.const 1))))
+    (local.set $elapsed (f64.floor (f64.div (local.get $elapsed) (f64.const 500))))
+    (f64.eq (local.get $elapsed) (f64.mul (f64.floor (f64.div (local.get $elapsed) (f64.const 2))) (f64.const 2))))
+
+  ;; A collapsed focused control, and whether its visible phase changed.
+  (global $FRAME_CARET_ACTIVE i32 (i32.const 1))
+  (global $FRAME_CARET_PHASE_CHANGED i32 (i32.const 2))
+  (func (export "frame_caret_state") (param $handle i64) (param $time f64) (result i32)
+    (local $surface i32)
+    (call $beginOperation)
+    (local.set $surface (call $continuationRequire (local.get $handle) (i32.const 56)))
+    (if (i32.eqz (local.get $surface)) (then (return (i32.const 0))))
+    (if (i64.eqz (i64.load offset=104 (local.get $surface))) (then (return (i32.const 0))))
+    (i32.or (global.get $FRAME_CARET_ACTIVE) (select (global.get $FRAME_CARET_PHASE_CHANGED) (i32.const 0)
+      (i32.ne (call $frameCaretVisible (local.get $surface) (local.get $time))
+        (i32.and (i32.load offset=116 (local.get $surface)) (i32.const 1))))))
+
+  ;; Milliseconds from $time until the caret's visible phase next differs
+  ;; from the last prepared frame: 0 when it already does, -1 when no caret
+  ;; blinks (no collapsed focused control, or a manual caret-animation). A
+  ;; host on the real clock waits this long for the frame that flips it.
+  (func (export "frame_caret_flip_delay") (param $handle i64) (param $time f64) (result f64)
+    (local $surface i32) (local $elapsed f64)
+    (call $beginOperation)
+    (local.set $surface (call $continuationRequire (local.get $handle) (i32.const 56)))
+    (if (i32.eqz (local.get $surface)) (then (return (f64.const -1))))
+    (if (i64.eqz (i64.load offset=104 (local.get $surface))) (then (return (f64.const -1))))
+    (if (i32.and (i32.load offset=116 (local.get $surface)) (i32.const 2)) (then (return (f64.const -1))))
+    (if (i32.ne (call $frameCaretVisible (local.get $surface) (local.get $time))
+          (i32.and (i32.load offset=116 (local.get $surface)) (i32.const 1)))
+      (then (return (f64.const 0))))
+    (local.set $elapsed (f64.max (f64.const 0) (f64.sub (local.get $time) (f64.load offset=120 (local.get $surface)))))
+    (f64.sub (f64.mul (f64.add (f64.floor (f64.div (local.get $elapsed) (f64.const 500))) (f64.const 1)) (f64.const 500))
+      (local.get $elapsed)))
+
+  (func (export "scene_selection_prepare") (param $handle i64) (param $time f64) (param $readback i32) (result i32)
+    (local $surface i32) (local $root i32) (local $document i64) (local $focus i64) (local $caret i32)
+    (local $range i32) (local $selection i32) (local $span i32) (local $index i32) (local $source i32)
+    (local $identity i32) (local $kind i32) (local $node i64) (local $row i32) (local $style i32)
+    (local $start i32) (local $end i32) (local $length f64) (local $element i32) (local $color i32)
+    (local $inactive i32) (local $composition i32)
+    (call $beginOperation)
+    (call $renderer_engine_selectionPrepare (global.get $directInputCount))
+    (call $renderer_engine_paintCaretSet (i32.const -1) (i32.const 0) (i32.const 0)
+      (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0) (i32.const 0))
+    (if (i64.eqz (local.get $handle))
+      (then (call $renderer_engine_selectionPrepareFinish) (return (i32.const 1))))
+    (local.set $surface (call $continuationRequire (local.get $handle) (i32.const 56)))
+    (if (i32.eqz (local.get $surface)) (then (return (i32.const 0))))
+    (local.set $root (call $requireNode (i64.load offset=16 (local.get $surface))))
+    (if (i32.eqz (local.get $root)) (then (return (i32.const 0))))
+    (local.set $document (call $handleForIndex (i32.load offset=12 (local.get $root))))
+    ;; A document without system focus draws no caret in its focused
+    ;; control, and draws its selections in the inactive default colour
+    ;; ($sceneSelectionSpanAppend), as Chrome does.
+    (local.set $focus (call $inputFocusGet (local.get $document) (i32.const 1)))
+    (local.set $inactive (i32.eqz (call $inputSystemFocused (local.get $document))))
+    (local.set $selection (call $selectionOfDocument (local.get $document)))
+    (if (local.get $selection) (then (local.set $range (call $selectionOrdered (local.get $selection)))))
+    (if (local.get $range) (then (local.set $span (call $allocateTransient (i32.const 16)))))
+    (call $highlightStylesInvalidate)
+    (call $highlightOverlaysPrepare (local.get $document))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $index) (global.get $directInputCount)))
+      (block $skip
+        (local.set $source (i32.load (i32.add (i32.load offset=104 (global.get $directPublication)) (i32.mul (local.get $index) (i32.const 4)))))
+        (br_if $skip (i32.eqz (local.get $source)))
+        (local.set $identity (call $publicationIdentity (local.get $source)
+          (i32.load offset=20 (i32.add (i32.load offset=96 (global.get $directPublication)) (i32.mul (local.get $index) (i32.const 40))))))
+        (local.set $kind (i32.load8_u (local.get $identity)))
+        (local.set $node (i64.load offset=8 (local.get $identity)))
+        (local.set $start (i32.const 0)) (local.set $end (i32.const 0))
+        (local.set $element (i32.const 0))
+        (if (i32.and (i32.and (i32.ge_u (local.get $kind) (i32.const 6)) (i32.le_u (local.get $kind) (i32.const 8)))
+              (i64.eq (local.get $node) (local.get $focus)))
+          (then
+            (br_if $skip (i32.eqz (call $inputTextControl (i32.wrap_i64 (local.get $focus)))))
+            (local.set $element (i32.wrap_i64 (local.get $focus)))
+            (local.set $length (f64.convert_i32_u (call $inputControlValueLength (local.get $element))))
+            (local.set $start (i32.trunc_f64_u (call $inputSelectionOffset (local.get $element) (i32.const 0) (local.get $length))))
+            (local.set $end (i32.trunc_f64_u (call $inputSelectionOffset (local.get $element) (i32.const 1) (f64.convert_i32_u (local.get $start)))))
+            ;; Spelling marks lie under the composition and the selection
+            ;; (spellcheck.watpart).
+            (if (i32.eq (local.get $kind) (i32.const 7))
+              (then
+                (call $spellcheckRowSpans (local.get $index) (local.get $focus) (local.get $element) (i32.const 1)
+                  (select (local.get $start) (i32.const -1) (i32.eq (local.get $start) (local.get $end))))
+                (if (global.get $errorKind) (then (return (i32.const 0))))))
+            ;; The text an input method composes draws a 1px underline in
+            ;; the text colour, 3px below the baseline, under the
+            ;; selection (design/constraint-validation.md, "The composition
+            ;; mark").
+            (local.set $composition (call $inputCompositionOf (local.get $focus)))
+            (if (i32.and (i32.ne (local.get $composition) (i32.const 0)) (i32.ne (i32.load offset=120 (local.get $composition)) (i32.const 0)))
+              (then
+                (local.set $row (call $renderer_engine_selectionSpanAppend (local.get $index)
+                  (i32.trunc_f64_u (f64.load offset=104 (local.get $composition)))
+                  (i32.add (i32.trunc_f64_u (f64.load offset=104 (local.get $composition))) (i32.load offset=120 (local.get $composition)))
+                  (i32.const 0)))
+                (i32.store offset=56 (local.get $row) (global.get $HIGHLIGHT_LINE_UNDERLINE))
+                (f32.store offset=64 (local.get $row) (f32.const 1))
+                (f32.store offset=96 (local.get $row) (f32.const 3))
+                (i32.store offset=100 (local.get $row) (i32.const 4))))
+            (if (i32.eq (local.get $start) (local.get $end))
+              (then
+                (br_if $skip (local.get $inactive))
+                (local.set $caret (i32.const 1))
+                (if (i32.or (i64.ne (local.get $focus) (i64.load offset=104 (local.get $surface)))
+                      (i32.ne (local.get $start) (i32.load offset=112 (local.get $surface))))
+                  (then
+                    (i64.store offset=104 (local.get $surface) (local.get $focus))
+                    (i32.store offset=112 (local.get $surface) (local.get $start))
+                    (f64.store offset=120 (local.get $surface) (local.get $time))))
+                ;; The element's caret: its colour, shape and whether it
+                ;; blinks (caret-animation: manual keeps it shown, bit 2 of
+                ;; the visible phase at 116).
+                (local.set $color (call $engineCaretColorSource (call $selectionNode (local.get $element))))
+                (if (i32.eqz (local.get $color)) (then (return (i32.const 0))))
+                (i32.store offset=116 (local.get $surface)
+                  (select (i32.const 3) (call $frameCaretVisible (local.get $surface) (local.get $time)) (call $engineCaretManual)))
+                (if (i32.or (local.get $readback) (i32.and (i32.load offset=116 (local.get $surface)) (i32.const 1)))
+                  (then
+                    (call $renderer_engine_paintCaretSet (local.get $index) (local.get $start)
+                      (call $inputCaretUpstreamAt (local.get $focus) (f64.convert_i32_u (local.get $start)))
+                      (f32.demote_f64 (f64.load (local.get $color))) (f32.demote_f64 (f64.load offset=8 (local.get $color)))
+                      (f32.demote_f64 (f64.load offset=16 (local.get $color))) (f32.demote_f64 (f64.load offset=24 (local.get $color)))
+                      (call $engineCaretShape))))
+                (br $skip))))
+          (else
+            ;; The value of a field without focus: its spelling marks.
+            (if (i32.eq (local.get $kind) (i32.const 7))
+              (then
+                (if (call $inputTextControl (i32.wrap_i64 (local.get $node)))
+                  (then
+                    (call $spellcheckRowSpans (local.get $index) (local.get $node) (i32.wrap_i64 (local.get $node)) (i32.const 0) (i32.const -1))
+                    (if (global.get $errorKind) (then (return (i32.const 0))))))
+                (br $skip)))
+            ;; A text row: the highlight overlays below the selection, the
+            ;; selection, then ::search-text above it (CSS Pseudo 4 §3.6.1).
+            (br_if $skip (i32.ne (local.get $kind) (i32.const 2)))
+            (local.set $element (call $slotFlatTreeParentIndex (i32.wrap_i64 (local.get $node))))
+            (call $highlightOverlaySpans (local.get $index) (local.get $node) (local.get $element) (local.get $document) (i32.const 0))
+            (if (global.get $errorKind) (then (return (i32.const 0))))
+            (if (local.get $range)
+              (then
+                (if (call $selectionWriteSpans (local.get $range) (local.get $node) (local.get $span))
+                  (then
+                    (if (i32.eqz (call $sceneSelectionSpanAppend (local.get $index) (local.get $element)
+                          (i32.load offset=8 (local.get $span)) (i32.load offset=12 (local.get $span)) (local.get $inactive)))
+                      (then (return (i32.const 0))))))))
+            (call $highlightOverlaySpans (local.get $index) (local.get $node) (local.get $element) (local.get $document) (i32.const 1))
+            (if (global.get $errorKind) (then (return (i32.const 0))))
+            (br $skip)))
+        (if (i32.eqz (call $sceneSelectionSpanAppend (local.get $index) (local.get $element) (local.get $start) (local.get $end) (local.get $inactive)))
+          (then (return (i32.const 0)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $rows)))
+    (if (i32.eqz (local.get $caret))
+      (then
+        (i64.store offset=104 (local.get $surface) (i64.const 0))
+        (i32.store offset=112 (local.get $surface) (i32.const -1))
+        (i32.store offset=116 (local.get $surface) (i32.const 1))))
+    (call $renderer_engine_selectionPrepareFinish)
+    (i32.const 1))
+
+  ;; Appends the ::selection span [$start, $end) of row $index, styled by
+  ;; the ::selection of element $element, else the default highlight
+  ;; colour: the active one, or the inactive one ($inactive 1) while the
+  ;; document lacks system focus. 0 on error.
+  (func $sceneSelectionSpanAppend (param $index i32) (param $element i32) (param $start i32) (param $end i32) (param $inactive i32) (result i32)
+    (local $style i32) (local $row i32)
+    (local.set $style (call $highlightStyle (local.get $element) (i32.const 4)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (i32.and (i32.load offset=4 (local.get $style)) (i32.const 1))
+      (then
+        (local.set $row (call $renderer_engine_selectionSpanAppend (local.get $index)
+          (select (local.get $start) (local.get $end) (i32.lt_u (local.get $start) (local.get $end)))
+          (select (local.get $start) (local.get $end) (i32.gt_u (local.get $start) (local.get $end)))
+          (i32.load offset=4 (local.get $style))))
+        (memory.copy (i32.add (local.get $row) (i32.const 16)) (i32.add (local.get $style) (i32.const 8)) (i32.const 32))
+        (call $highlightSpanDecorate (local.get $row) (local.get $style)))
+      (else
+        (local.set $row (call $renderer_engine_selectionSpanAppend (local.get $index)
+          (select (local.get $start) (local.get $end) (i32.lt_u (local.get $start) (local.get $end)))
+          (select (local.get $start) (local.get $end) (i32.gt_u (local.get $start) (local.get $end)))
+          (i32.const 2)))
+        (call $highlightSpanDecorate (local.get $row) (local.get $style))
+        (if (local.get $inactive)
+          (then
+            (f32.store offset=16 (local.get $row) (global.get $SELECTION_INACTIVE_RED))
+            (f32.store offset=20 (local.get $row) (global.get $SELECTION_INACTIVE_GREEN))
+            (f32.store offset=24 (local.get $row) (global.get $SELECTION_INACTIVE_BLUE))
+            (f32.store offset=28 (local.get $row) (global.get $SELECTION_INACTIVE_ALPHA)))
+          (else
+            (f32.store offset=16 (local.get $row) (f32.const 0.5019607843137255))
+            (f32.store offset=20 (local.get $row) (f32.const 0.7372549019607844))
+            (f32.store offset=24 (local.get $row) (f32.const 0.9921568627450981))
+            (f32.store offset=28 (local.get $row) (f32.const 0.6))))))
+    (i32.const 1))
+  ;; The inactive default selection colour: a neutral grey at the active
+  ;; colour's alpha, which keeps dark and light text readable over it.
+  (global $SELECTION_INACTIVE_RED f32 (f32.const 0.6))
+  (global $SELECTION_INACTIVE_GREEN f32 (f32.const 0.6))
+  (global $SELECTION_INACTIVE_BLUE f32 (f32.const 0.6))
+  (global $SELECTION_INACTIVE_ALPHA f32 (f32.const 0.45))

@@ -1,0 +1,1240 @@
+  ;; Grid tracks and placements for the engine record writer.
+  ;;
+  ;; A grid container's templates are stored as concatenation pieces (the
+  ;; field mapper's validated re-emission of grid-template-columns/rows:
+  ;; verbatim text and resolved lengths). The writer expands them into wire
+  ;; track entries (src/wasm/layout.js GRID_TRACK_*: 24 bytes, min and max
+  ;; type, value, and percentage) in a track block after the record (pool
+  ;; 1), with the record's template offsets relative to that block. Named
+  ;; lines ([name] tokens and the implicit name-start / name-end lines of
+  ;; grid-template-areas) resolve a grid item's named placements against
+  ;; its container's templates.
+  ;;
+  ;; Native track expansion: repeat(N)
+  ;; repeats its pattern, one auto-fill / auto-fit repeat becomes a marker
+  ;; entry (min type the repeat kind, GRID_TRACK_REPEAT_LENGTH the pattern
+  ;; length) followed by its pattern, and a marker counts as a track for
+  ;; the line numbers of later names.
+  ;;
+  ;; A template keeps its first GRID_LINE_LIMIT entries, the limit of the
+  ;; explicit grid (CSS Grid 2 §5.4): the tracks past them are dropped, and
+  ;; so are the names of the lines past them.
+  ;;
+  ;; The template being parsed: entries from $gridTrackBase of the track
+  ;; buffer ($gridTrackEntry), which grows to the entries it holds.
+  (global $gridTrackBuffer (mut i32) (i32.const 0))
+  (global $gridTrackCapacity (mut i32) (i32.const 0))
+  (global $gridTrackBase (mut i32) (i32.const 0))
+  (global $gridTrackCount (mut i32) (i32.const 0))
+  ;; Whether the template dropped a track at the limit.
+  (global $gridTrackDropped (mut i32) (i32.const 0))
+  (global $gridAutoRepeat (mut i32) (i32.const 0))
+  ;; The entry index of the template's auto-fill / auto-fit marker.
+  (global $gridAutoRepeatMarker (mut i32) (i32.const -1))
+  ;; Line names as bits (GRID_TRACK_NAMES), which layout reads for a
+  ;; template with an automatic repetition, whose lines depend on the
+  ;; repetitions: each of the first 16 distinct names of the template being
+  ;; parsed takes a bit ($gridNameBit) in a table of (pointer, length)
+  ;; pairs, and later names take none; the names of the line the next
+  ;; entry starts wait in $gridPendingNames. $gridPadTemplate keeps each
+  ;; axis's table (columns, then rows, after the table of the template
+  ;; being parsed); $gridAxisAutoRepeat holds, per axis, whether its
+  ;; template repeats automatically (bit 0 columns, 1 rows) and whether it
+  ;; dropped names (bit 2 columns, 3 rows).
+  (global $gridNameBits (mut i32) (i32.const 0))
+  (global $gridNameBitCount (mut i32) (i32.const 0))
+  (global $gridNameBitsFull (mut i32) (i32.const 0))
+  (global $gridPendingNames (mut i32) (i32.const 0))
+  (global $gridAxisNameBitCount (mut i64) (i64.const 0))
+  (global $gridAxisAutoRepeat (mut i32) (i32.const 0))
+  ;; The piece stream of the template being parsed.
+  (global $gridStore (mut i32) (i32.const 0))
+  (global $gridPieces (mut i32) (i32.const 0))
+  (global $gridPieceCount (mut i32) (i32.const 0))
+  (global $gridPieceIndex (mut i32) (i32.const 0))
+  ;; Named lines: 12-byte entries (name pointer, name length, line), the
+  ;; column axis first, then the row axis. The table grows to the names it
+  ;; holds.
+  (global $gridNames (mut i32) (i32.const 0))
+  (global $gridNameCount (mut i32) (i32.const 0))
+  (global $gridNameCapacity (mut i32) (i32.const 512))
+  (global $gridRowNamesStart (mut i32) (i32.const 0))
+  ;; Template areas: 32-byte entries (name pointer, name length, row start,
+  ;; row end, column start, column end, cell count).
+  (global $gridAreas (mut i32) (i32.const 0))
+  (global $gridAreaCount (mut i32) (i32.const 0))
+  (global $gridAreaCapacity i32 (i32.const 64))
+  (global $gridAreaColumns (mut i32) (i32.const 0))
+  (global $gridAreaRows (mut i32) (i32.const 0))
+  ;; A parsed breadth.
+  (global $gridType (mut i32) (i32.const 0))
+  (global $gridValue (mut f64) (f64.const 0))
+  (global $gridPercent (mut f64) (f64.const 0))
+
+  (func $gridEnsureScratch
+    (if (i32.eqz (global.get $gridNames))
+      (then
+        (global.set $gridNames (call $allocate (i32.mul (global.get $gridNameCapacity) (i32.const 12))))
+        (global.set $gridAreas (call $allocate (i32.mul (global.get $gridAreaCapacity) (i32.const 32))))
+        (global.set $gridNameBits (call $allocate (i32.const 384))))))
+
+  ;; The bit of line name [$pointer, +$length) in the table of the template
+  ;; being parsed, a new one for a new name; -1 past 16 names.
+  (func $gridNameBit (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32)
+    (local $entry i32)
+    (block $done
+      (loop $names
+        (br_if $done (i32.ge_u (local.get $index) (global.get $gridNameBitCount)))
+        (local.set $entry (i32.add (global.get $gridNameBits) (i32.shl (local.get $index) (i32.const 3))))
+        (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $pointer) (local.get $length))
+          (then (return (local.get $index))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $names)))
+    (if (i32.ge_u (global.get $gridNameBitCount) (i32.const 16))
+      (then (global.set $gridNameBitsFull (i32.const 1)) (return (i32.const -1))))
+    (local.set $entry (i32.add (global.get $gridNameBits) (i32.shl (global.get $gridNameBitCount) (i32.const 3))))
+    (i32.store (local.get $entry) (local.get $pointer))
+    (i32.store offset=4 (local.get $entry) (local.get $length))
+    (global.set $gridNameBitCount (i32.add (global.get $gridNameBitCount) (i32.const 1)))
+    (i32.sub (global.get $gridNameBitCount) (i32.const 1)))
+
+  ;; The bit of line name [$pointer, +$length) on $axis (0 columns, 1 rows)
+  ;; of the container whose templates $gridPadTemplate finished, or
+  ;; GRID_NAME_NONE when no line has the name. A name without a bit on an
+  ;; axis that dropped names may be a dropped one: -1 with an error.
+  (func $gridAxisNameBit (param $axis i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $table i32)
+    (local $count i32)
+    (local $index i32)
+    (local.set $table (i32.add (global.get $gridNameBits) (i32.shl (i32.add (local.get $axis) (i32.const 1)) (i32.const 7))))
+    (local.set $count (i32.wrap_i64 (i64.shr_u (global.get $gridAxisNameBitCount) (i64.extend_i32_u (i32.shl (local.get $axis) (i32.const 5))))))
+    (block $done
+      (loop $names
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (if (call $stringsEqual
+              (i32.load (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 3))))
+              (i32.load offset=4 (i32.add (local.get $table) (i32.shl (local.get $index) (i32.const 3))))
+              (local.get $pointer) (local.get $length))
+          (then (return (local.get $index))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $names)))
+    (if (i32.and (global.get $gridAxisAutoRepeat) (i32.shl (i32.const 4) (local.get $axis)))
+      (then (drop (call $gridFail (i32.const 0x03607880) (i32.const 99))) (return (i32.const -1))))
+    (global.get $ENGINE_GRID_NAME_NONE))
+
+  ;; Marks line $line of the template being parsed with name bit $bit: in
+  ;; the entry it starts, or after the last entry.
+  (func $gridMarkLine (param $line i32) (param $bit i32)
+    (local $entry i32)
+    (if (i32.or (i32.lt_s (local.get $bit) (i32.const 0)) (i32.eqz (global.get $gridTrackCount))) (then (return)))
+    (if (i32.lt_s (local.get $line) (i32.const 1)) (then (return)))
+    (if (i32.le_u (local.get $line) (global.get $gridTrackCount))
+      (then
+        (local.set $entry (i32.add (call $gridTrackEntry (i32.sub (local.get $line) (i32.const 1))) (global.get $ENGINE_GRID_TRACK_OFFSET_NAMES)))
+        (i32.store (local.get $entry) (i32.or (i32.load (local.get $entry)) (i32.shl (i32.const 1) (local.get $bit)))))
+      (else
+        (local.set $entry (i32.add (call $gridTrackEntry (i32.sub (global.get $gridTrackCount) (i32.const 1))) (global.get $ENGINE_GRID_TRACK_OFFSET_NAMES)))
+        (i32.store (local.get $entry) (i32.or (i32.load (local.get $entry)) (i32.shl (i32.const 1) (i32.add (local.get $bit) (i32.const 16))))))))
+
+  ;; Starts a template at entry $base of the track buffer.
+  (func $gridTrackStart (param $base i32)
+    (global.set $gridTrackBase (local.get $base))
+    (global.set $gridTrackCount (i32.const 0))
+    (global.set $gridTrackDropped (i32.const 0))
+    (global.set $gridAutoRepeat (i32.const 0))
+    (global.set $gridAutoRepeatMarker (i32.const -1))
+    (global.set $gridNameBitCount (i32.const 0))
+    (global.set $gridNameBitsFull (i32.const 0))
+    (global.set $gridPendingNames (i32.const 0)))
+
+  ;; Entry $index of the template being parsed.
+  (func $gridTrackEntry (param $index i32) (result i32)
+    (i32.add (global.get $gridTrackBuffer)
+      (i32.mul (i32.add (global.get $gridTrackBase) (local.get $index)) (global.get $ENGINE_GRID_TRACK_ENTRY_SIZE))))
+
+  ;; Grows the track buffer to hold entry $index of the template.
+  (func $gridTrackReserve (param $index i32)
+    (local $needed i32)
+    (local $capacity i32)
+    (local $grown i32)
+    (local.set $needed (i32.add (i32.add (global.get $gridTrackBase) (local.get $index)) (i32.const 1)))
+    (if (i32.le_u (local.get $needed) (global.get $gridTrackCapacity)) (then (return)))
+    (local.set $capacity (i32.shl (global.get $gridTrackCapacity) (i32.const 1)))
+    (if (i32.lt_u (local.get $capacity) (i32.const 256)) (then (local.set $capacity (i32.const 256))))
+    (if (i32.lt_u (local.get $capacity) (local.get $needed)) (then (local.set $capacity (local.get $needed))))
+    (local.set $grown (call $allocate (i32.mul (local.get $capacity) (global.get $ENGINE_GRID_TRACK_ENTRY_SIZE))))
+    (memory.copy (local.get $grown) (global.get $gridTrackBuffer)
+      (i32.mul (global.get $gridTrackCapacity) (global.get $ENGINE_GRID_TRACK_ENTRY_SIZE)))
+    (call $free (global.get $gridTrackBuffer))
+    (global.set $gridTrackBuffer (local.get $grown))
+    (global.set $gridTrackCapacity (local.get $capacity)))
+
+  (func $gridFail (param $pointer i32) (param $length i32) (result i32)
+    (call $setError (i32.const 9) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0))
+    (i32.const 0))
+
+  ;; The current piece (absolute slot pointer), or 0 past the end.
+  (func $gridPiece (result i32)
+    (if (i32.ge_u (global.get $gridPieceIndex) (global.get $gridPieceCount)) (then (return (i32.const 0))))
+    (i32.add (global.get $gridPieces) (i32.mul (global.get $gridPieceIndex) (i32.const 64))))
+
+  (func $gridPieceText (param $slot i32) (result i32)
+    (i32.add (call $storeArena (global.get $gridStore)) (i32.load offset=52 (local.get $slot))))
+
+  (func $gridPieceIs (param $slot i32) (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 0))))
+    (call $stringsEqual (call $gridPieceText (local.get $slot)) (i32.load offset=56 (local.get $slot)) (local.get $pointer) (local.get $length)))
+
+  (func $gridSkipPiece
+    (global.set $gridPieceIndex (i32.add (global.get $gridPieceIndex) (i32.const 1))))
+
+  ;; Consumes one expected text piece; 0 when the stream differs.
+  (func $gridExpect (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eqz (call $gridPieceIs (call $gridPiece) (local.get $pointer) (local.get $length)))
+      (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+    (call $gridSkipPiece)
+    (i32.const 1))
+
+  ;; The breadth of a piece into $gridType/$gridValue/$gridPercent, a length
+  ;; at the zoom of the record.
+  (func $gridBreadth (param $slot i32) (result i32)
+    (local $kind i32)
+    (local $index i32)
+    (global.set $gridValue (f64.const 0))
+    (global.set $gridPercent (f64.const 0))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (local.set $kind (i32.load offset=4 (local.get $slot)))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (global.set $gridType (global.get $ENGINE_GRID_TRACK_LENGTH))
+        (global.set $gridValue (call $engineZoomed (f64.load offset=8 (local.get $slot))))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (global.set $gridType (global.get $ENGINE_GRID_TRACK_PERCENT))
+        (global.set $gridValue (f64.div (f64.load offset=8 (local.get $slot)) (f64.const 100)))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then
+        (global.set $gridType (global.get $ENGINE_GRID_TRACK_LENGTH_PERCENTAGE))
+        (global.set $gridValue (call $engineZoomed (f64.load offset=8 (local.get $slot))))
+        (global.set $gridPercent (f64.load offset=16 (local.get $slot)))
+        (return (i32.const 1))))
+    ;; A length expression: the value is the interned expression and the
+    ;; percentage is NaN (src/wasm/layout.js).
+    (if (i32.eq (local.get $kind) (i32.const 23))
+      (then
+        (global.set $gridType (global.get $ENGINE_GRID_TRACK_LENGTH_PERCENTAGE))
+        (global.set $gridValue (call $engineZoomedExpression (f64.load offset=8 (local.get $slot))))
+        (global.set $gridPercent (f64.const nan))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $kind) (i32.const 4)) (then (return (i32.const 0))))
+    (local.set $index (call $fieldMatchIndex (i32.const 0x03602e80) (i32.const 3)
+      (call $gridPieceText (local.get $slot)) (i32.load offset=56 (local.get $slot)) (i32.const 0)))
+    (if (i32.ge_s (local.get $index) (i32.const 0))
+      (then
+        (global.set $gridType (i32.add (global.get $ENGINE_GRID_TRACK_AUTO) (local.get $index)))
+        (return (i32.const 1))))
+    (if (call $fieldGridFraction (call $gridPieceText (local.get $slot)) (i32.load offset=56 (local.get $slot)))
+      (then
+        (global.set $gridType (global.get $ENGINE_GRID_TRACK_FRACTION))
+        (global.set $gridValue (global.get $fieldValueA))
+        (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; Appends a track entry, or drops it at the limit (GRID_LINE_LIMIT
+  ;; entries).
+  (func $gridPushTrack (param $minType i32) (param $minValue f64) (param $minPercent f64) (param $maxType i32) (param $maxValue f64) (param $maxPercent f64)
+    (local $entry i32)
+    (if (i32.ge_u (global.get $gridTrackCount) (global.get $ENGINE_GRID_LINE_LIMIT))
+      (then (global.set $gridTrackDropped (i32.const 1)) (return)))
+    (call $gridTrackReserve (global.get $gridTrackCount))
+    (local.set $entry (call $gridTrackEntry (global.get $gridTrackCount)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $ENGINE_GRID_TRACK_ENTRY_SIZE))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_GRID_TRACK_OFFSET_MIN_TYPE)) (local.get $minType))
+    (i32.store8 (i32.add (local.get $entry) (global.get $ENGINE_GRID_TRACK_OFFSET_MAX_TYPE)) (local.get $maxType))
+    (f32.store (i32.add (local.get $entry) (global.get $ENGINE_GRID_TRACK_OFFSET_MIN_VALUE)) (f32.demote_f64 (local.get $minValue)))
+    (f32.store (i32.add (local.get $entry) (global.get $ENGINE_GRID_TRACK_OFFSET_MAX_VALUE)) (f32.demote_f64 (local.get $maxValue)))
+    (f32.store (i32.add (local.get $entry) (global.get $ENGINE_GRID_TRACK_OFFSET_MIN_PERCENTAGE)) (f32.demote_f64 (local.get $minPercent)))
+    (f32.store (i32.add (local.get $entry) (global.get $ENGINE_GRID_TRACK_OFFSET_MAX_PERCENTAGE)) (f32.demote_f64 (local.get $maxPercent)))
+    ;; The names of the line this entry starts.
+    (i32.store (i32.add (local.get $entry) (global.get $ENGINE_GRID_TRACK_OFFSET_NAMES)) (global.get $gridPendingNames))
+    (global.set $gridPendingNames (i32.const 0))
+    (global.set $gridTrackCount (i32.add (global.get $gridTrackCount) (i32.const 1))))
+
+  ;; An auto-fill or auto-fit marker for the pattern that follows, kind
+  ;; $type; returns its entry index for $gridEndAutoRepeat.
+  (func $gridBeginAutoRepeat (param $type i32) (result i32)
+    (local $marker i32)
+    (local.set $marker (global.get $gridTrackCount))
+    (global.set $gridAutoRepeat (i32.const 1))
+    (global.set $gridAutoRepeatMarker (local.get $marker))
+    (call $gridPushTrack (local.get $type) (f64.const 0) (f64.const 0) (i32.const 0) (f64.const 0) (f64.const 0))
+    (local.get $marker))
+
+  ;; Writes the pattern length into the marker at entry $marker. A pattern
+  ;; that the limit dropped whole drops its marker too. Returns 0 for an
+  ;; empty pattern.
+  (func $gridEndAutoRepeat (param $marker i32) (result i32)
+    (local $length i32)
+    (local $entry i32)
+    (local.set $length (i32.sub (global.get $gridTrackCount) (i32.add (local.get $marker) (i32.const 1))))
+    (if (i32.le_s (local.get $length) (i32.const 0))
+      (then
+        (if (i32.eqz (global.get $gridTrackDropped)) (then (return (i32.const 0))))
+        (if (i32.lt_u (local.get $marker) (global.get $gridTrackCount))
+          (then (global.set $gridTrackCount (local.get $marker))))
+        (return (i32.const 1))))
+    (i32.store16 (i32.add (call $gridTrackEntry (local.get $marker)) (global.get $ENGINE_GRID_TRACK_OFFSET_REPEAT_LENGTH))
+      (local.get $length))
+    ;; The names of the line that ends the pattern repeat with it.
+    (local.set $entry (i32.add (call $gridTrackEntry (i32.sub (global.get $gridTrackCount) (i32.const 1))) (global.get $ENGINE_GRID_TRACK_OFFSET_NAMES)))
+    (i32.store (local.get $entry) (i32.or (i32.load (local.get $entry)) (i32.shl (global.get $gridPendingNames) (i32.const 16))))
+    (global.set $gridPendingNames (i32.const 0))
+    (i32.const 1))
+
+  ;; The parsed breadth as a whole track (a fraction has an auto minimum).
+  (func $gridPushBreadthTrack
+    (if (i32.eq (global.get $gridType) (global.get $ENGINE_GRID_TRACK_FRACTION))
+      (then
+        (call $gridPushTrack (global.get $ENGINE_GRID_TRACK_AUTO) (f64.const 0) (f64.const 0)
+          (global.get $gridType) (global.get $gridValue) (global.get $gridPercent))
+        (return)))
+    (call $gridPushTrack (global.get $gridType) (global.get $gridValue) (global.get $gridPercent)
+      (global.get $gridType) (global.get $gridValue) (global.get $gridPercent)))
+
+  ;; Records the names of a `[a b]` token at $line; the names of a line past
+  ;; a dropped track are dropped with it.
+  (func $gridAddNames (param $pointer i32) (param $length i32) (param $line i32)
+    (local $end i32)
+    (local $start i32)
+    (local $entry i32)
+    (local $grown i32)
+    (local $bit i32)
+    (if (global.get $gridTrackDropped) (then (return)))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done
+      (loop $names
+        (local.set $pointer (call $computedTrimStart (local.get $pointer) (local.get $end)))
+        (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+        (local.set $start (local.get $pointer))
+        (block $word
+          (loop $bytes
+            (br_if $word (i32.ge_u (local.get $pointer) (local.get $end)))
+            (br_if $word (call $computedIsSpace (i32.load8_u (local.get $pointer))))
+            (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+            (br $bytes)))
+        (if (i32.ge_u (global.get $gridNameCount) (global.get $gridNameCapacity))
+          (then
+            (local.set $grown (call $allocate (i32.mul (global.get $gridNameCapacity) (i32.const 24))))
+            (memory.copy (local.get $grown) (global.get $gridNames) (i32.mul (global.get $gridNameCapacity) (i32.const 12)))
+            (call $free (global.get $gridNames))
+            (global.set $gridNames (local.get $grown))
+            (global.set $gridNameCapacity (i32.shl (global.get $gridNameCapacity) (i32.const 1)))))
+        (local.set $entry (i32.add (global.get $gridNames) (i32.mul (global.get $gridNameCount) (i32.const 12))))
+        (i32.store (local.get $entry) (local.get $start))
+        (i32.store offset=4 (local.get $entry) (i32.sub (local.get $pointer) (local.get $start)))
+        (i32.store offset=8 (local.get $entry) (local.get $line))
+        (global.set $gridNameCount (i32.add (global.get $gridNameCount) (i32.const 1)))
+        (local.set $bit (call $gridNameBit (local.get $start) (i32.sub (local.get $pointer) (local.get $start))))
+        (if (i32.ge_s (local.get $bit) (i32.const 0))
+          (then (global.set $gridPendingNames (i32.or (global.get $gridPendingNames) (i32.shl (i32.const 1) (local.get $bit))))))
+        (br $names))))
+
+  ;; Parses pieces until the end of the stream, or past the `)` closing a
+  ;; repeat() when $inRepeat is set. Returns 1 when valid.
+  (func $gridParseList (param $inRepeat i32) (result i32)
+    (local $slot i32)
+    (local $text i32)
+    (local $length i32)
+    (local $count i32)
+    (local $start i32)
+    (local $marker i32)
+    (local $minType i32)
+    (local $minValue f64)
+    (local $minPercent f64)
+    (block $done
+      (loop $pieces
+        (local.set $slot (call $gridPiece))
+        (if (i32.eqz (local.get $slot))
+          (then
+            (if (local.get $inRepeat) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+            (br $done)))
+        (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4))
+          (then
+            (if (i32.eqz (call $gridBreadth (local.get $slot))) (then (return (i32.const 0))))
+            (call $gridPushBreadthTrack)
+            (call $gridSkipPiece)
+            (br $pieces)))
+        (local.set $text (call $gridPieceText (local.get $slot)))
+        (local.set $length (i32.load offset=56 (local.get $slot)))
+        (if (i32.and (i32.eq (local.get $length) (i32.const 1)) (i32.eq (i32.load8_u (local.get $text)) (i32.const 32)))
+          (then (call $gridSkipPiece) (br $pieces)))
+        (if (i32.and (i32.eq (local.get $length) (i32.const 1)) (i32.eq (i32.load8_u (local.get $text)) (i32.const 41)))
+          (then
+            (if (i32.eqz (local.get $inRepeat)) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+            (call $gridSkipPiece)
+            (return (i32.const 1))))
+        (if (i32.eq (i32.load8_u (local.get $text)) (i32.const 91))
+          (then
+            (call $gridAddNames (i32.add (local.get $text) (i32.const 1)) (i32.sub (local.get $length) (i32.const 2))
+              (i32.add (global.get $gridTrackCount) (i32.const 1)))
+            (call $gridSkipPiece)
+            (br $pieces)))
+        ;; repeat(count, pattern)
+        (if (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x03602e60) (i32.const 7))
+          (then
+            (call $gridSkipPiece)
+            (local.set $slot (call $gridPiece))
+            (if (i32.eqz (local.get $slot)) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+            (local.set $text (call $gridPieceText (local.get $slot)))
+            (local.set $length (i32.load offset=56 (local.get $slot)))
+            (call $gridSkipPiece)
+            (if (i32.eqz (call $gridExpect (i32.const 0x03602e68) (i32.const 2))) (then (return (i32.const 0))))
+            (local.set $count (call $fieldMatchIndex (i32.const 0x03602e6c) (i32.const 2) (local.get $text) (local.get $length) (i32.const 0)))
+            (if (i32.ge_s (local.get $count) (i32.const 0))
+              (then
+                (if (global.get $gridAutoRepeat) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+                (local.set $marker (call $gridBeginAutoRepeat
+                  (select (global.get $ENGINE_GRID_TRACK_AUTO_FILL) (global.get $ENGINE_GRID_TRACK_AUTO_FIT) (i32.eqz (local.get $count)))))
+                (if (i32.eqz (call $gridParseList (i32.const 1))) (then (return (i32.const 0))))
+                (if (i32.eqz (call $gridEndAutoRepeat (local.get $marker)))
+                  (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24))))))
+              (else
+                ;; A count beyond the 32-bit range takes the closest
+                ;; supported value (CSS Values 4 §5.1), as every grid
+                ;; integer here does. The repetitions stop at the first
+                ;; that the limit drops a track of, past the `)` of the
+                ;; repeat.
+                (local.set $count (i32.trunc_sat_f64_s (call $fieldParseFloat (local.get $text) (local.get $length))))
+                (local.set $start (global.get $gridPieceIndex))
+                (block $repeated
+                  (loop $repeats
+                    (br_if $repeated (i32.le_s (local.get $count) (i32.const 0)))
+                    (global.set $gridPieceIndex (local.get $start))
+                    (if (i32.eqz (call $gridParseList (i32.const 1))) (then (return (i32.const 0))))
+                    (br_if $repeated (global.get $gridTrackDropped))
+                    (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+                    (br $repeats)))))
+            (br $pieces)))
+        ;; minmax(min, max)
+        (if (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x03602e4c) (i32.const 7))
+          (then
+            (call $gridSkipPiece)
+            (if (i32.eqz (call $gridBreadth (call $gridPiece))) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+            (local.set $minType (global.get $gridType))
+            (local.set $minValue (global.get $gridValue))
+            (local.set $minPercent (global.get $gridPercent))
+            (call $gridSkipPiece)
+            (if (i32.eqz (call $gridExpect (i32.const 0x03602e68) (i32.const 2))) (then (return (i32.const 0))))
+            (if (i32.eqz (call $gridBreadth (call $gridPiece))) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+            (call $gridSkipPiece)
+            (if (i32.eqz (call $gridExpect (i32.const 0x03602e6a) (i32.const 1))) (then (return (i32.const 0))))
+            (call $gridPushTrack (local.get $minType) (local.get $minValue) (local.get $minPercent)
+              (global.get $gridType) (global.get $gridValue) (global.get $gridPercent))
+            (br $pieces)))
+        ;; fit-content(limit)
+        (if (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x03602e54) (i32.const 12))
+          (then
+            (call $gridSkipPiece)
+            (if (i32.eqz (call $gridBreadth (call $gridPiece))) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+            (call $gridSkipPiece)
+            (if (i32.eqz (call $gridExpect (i32.const 0x03602e6a) (i32.const 1))) (then (return (i32.const 0))))
+            (if (i32.eq (global.get $gridType) (global.get $ENGINE_GRID_TRACK_LENGTH))
+              (then (global.set $gridType (global.get $ENGINE_GRID_TRACK_FIT_CONTENT))))
+            (if (i32.eq (global.get $gridType) (global.get $ENGINE_GRID_TRACK_PERCENT))
+              (then (global.set $gridType (global.get $ENGINE_GRID_TRACK_FIT_CONTENT_PERCENT))))
+            (if (i32.eq (global.get $gridType) (global.get $ENGINE_GRID_TRACK_LENGTH_PERCENTAGE))
+              (then (global.set $gridType (global.get $ENGINE_GRID_TRACK_FIT_CONTENT_LENGTH_PERCENTAGE))))
+            (call $gridPushTrack (global.get $ENGINE_GRID_TRACK_AUTO) (f64.const 0) (f64.const 0)
+              (global.get $gridType) (global.get $gridValue) (global.get $gridPercent))
+            (br $pieces)))
+        ;; A keyword or fraction.
+        (if (i32.eqz (call $gridBreadth (local.get $slot))) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+        (call $gridPushBreadthTrack)
+        (call $gridSkipPiece)
+        (br $pieces)))
+    (i32.const 1))
+
+  ;; Expands the template field $name of $store into tracks from entry
+  ;; $base of the track buffer. Names accumulate into the name table.
+  ;; Returns the track count, or -1.
+  (func $gridParseTemplate (param $store i32) (param $namePointer i32) (param $nameLength i32) (param $base i32) (result i32)
+    (local $entry i32)
+    (call $gridTrackStart (local.get $base))
+    (local.set $entry (call $storeFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    ;; A scalar (`none`) or empty entry has no tracks.
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 6)) (then (return (i32.const 0))))
+    (global.set $gridStore (local.get $store))
+    (global.set $gridPieces (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+    (global.set $gridPieceCount (i32.load offset=28 (local.get $entry)))
+    (global.set $gridPieceIndex (i32.const 0))
+    (if (i32.eqz (call $gridParseList (i32.const 0))) (then (return (i32.const -1))))
+    (global.get $gridTrackCount))
+
+  ;; grid-template-areas of $store: the area table, column and row counts.
+  ;; Returns 1 when valid (an absent field is an empty table).
+  (func $gridParseAreas (param $store i32) (result i32)
+    (local $entry i32)
+    (local $rows i32)
+    (local $row i32)
+    (local $item i32)
+    (local $slot i32)
+    (local $pointer i32)
+    (local $end i32)
+    (local $start i32)
+    (local $column i32)
+    (local $index i32)
+    (local $area i32)
+    (global.set $gridAreaCount (i32.const 0))
+    (global.set $gridAreaColumns (i32.const 0))
+    (global.set $gridAreaRows (i32.const 0))
+    (local.set $entry (call $storeFind (local.get $store) (i32.const 0x03607740) (i32.const 17)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 1))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (then (return (i32.const 1))))
+    (local.set $rows (i32.load offset=28 (local.get $entry)))
+    (if (i32.eqz (local.get $rows)) (then (return (i32.const 1))))
+    (block $done
+      (loop $each
+        (br_if $done (i32.ge_u (local.get $row) (local.get $rows)))
+        (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $row))))
+        (if (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 1)))
+          (then (return (call $gridFail (i32.const 0x036077d0) (i32.const 58)))))
+        (local.set $slot (i32.add (local.get $item) (i32.const 4)))
+        (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4))
+          (then (return (call $gridFail (i32.const 0x036077d0) (i32.const 58)))))
+        (local.set $pointer (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+        (local.set $end (i32.add (local.get $pointer) (i32.load offset=56 (local.get $slot))))
+        (local.set $column (i32.const 0))
+        (block $rowDone
+          (loop $cells
+            (local.set $pointer (call $computedTrimStart (local.get $pointer) (local.get $end)))
+            (br_if $rowDone (i32.ge_u (local.get $pointer) (local.get $end)))
+            (local.set $start (local.get $pointer))
+            (block $word
+              (loop $bytes
+                (br_if $word (i32.ge_u (local.get $pointer) (local.get $end)))
+                (br_if $word (call $computedIsSpace (i32.load8_u (local.get $pointer))))
+                (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+                (br $bytes)))
+            (if (i32.eqz (if (result i32) (i32.eq (i32.sub (local.get $pointer) (local.get $start)) (i32.const 1))
+                  (then (i32.eq (i32.load8_u (local.get $start)) (i32.const 46)))
+                  (else (i32.const 0))))
+              (then
+                (local.set $area (call $gridFindArea (local.get $start) (i32.sub (local.get $pointer) (local.get $start))))
+                (if (i32.eqz (local.get $area))
+                  (then
+                    (if (i32.ge_u (global.get $gridAreaCount) (global.get $gridAreaCapacity))
+                      (then (return (call $gridFail (i32.const 0x036077d0) (i32.const 58)))))
+                    (local.set $area (i32.add (global.get $gridAreas) (i32.mul (global.get $gridAreaCount) (i32.const 32))))
+                    (global.set $gridAreaCount (i32.add (global.get $gridAreaCount) (i32.const 1)))
+                    (i32.store (local.get $area) (local.get $start))
+                    (i32.store offset=4 (local.get $area) (i32.sub (local.get $pointer) (local.get $start)))
+                    (i32.store offset=8 (local.get $area) (i32.add (local.get $row) (i32.const 1)))
+                    (i32.store offset=12 (local.get $area) (i32.add (local.get $row) (i32.const 2)))
+                    (i32.store offset=16 (local.get $area) (i32.add (local.get $column) (i32.const 1)))
+                    (i32.store offset=20 (local.get $area) (i32.add (local.get $column) (i32.const 2)))
+                    (i32.store offset=24 (local.get $area) (i32.const 0))))
+                (if (i32.lt_u (i32.add (local.get $row) (i32.const 1)) (i32.load offset=8 (local.get $area)))
+                  (then (i32.store offset=8 (local.get $area) (i32.add (local.get $row) (i32.const 1)))))
+                (if (i32.gt_u (i32.add (local.get $row) (i32.const 2)) (i32.load offset=12 (local.get $area)))
+                  (then (i32.store offset=12 (local.get $area) (i32.add (local.get $row) (i32.const 2)))))
+                (if (i32.lt_u (i32.add (local.get $column) (i32.const 1)) (i32.load offset=16 (local.get $area)))
+                  (then (i32.store offset=16 (local.get $area) (i32.add (local.get $column) (i32.const 1)))))
+                (if (i32.gt_u (i32.add (local.get $column) (i32.const 2)) (i32.load offset=20 (local.get $area)))
+                  (then (i32.store offset=20 (local.get $area) (i32.add (local.get $column) (i32.const 2)))))
+                (i32.store offset=24 (local.get $area) (i32.add (i32.load offset=24 (local.get $area)) (i32.const 1)))))
+            (local.set $column (i32.add (local.get $column) (i32.const 1)))
+            (br $cells)))
+        (if (i32.eqz (local.get $row))
+          (then (global.set $gridAreaColumns (local.get $column)))
+          (else
+            (if (i32.ne (local.get $column) (global.get $gridAreaColumns))
+              (then (return (call $gridFail (i32.const 0x036077d0) (i32.const 58)))))))
+        (if (i32.eqz (local.get $column)) (then (return (call $gridFail (i32.const 0x036077d0) (i32.const 58)))))
+        (local.set $row (i32.add (local.get $row) (i32.const 1)))
+        (br $each)))
+    (global.set $gridAreaRows (local.get $rows))
+    ;; An area is rectangular when it fills its bounding box.
+    (local.set $index (i32.const 0))
+    (block $done
+      (loop $areas
+        (br_if $done (i32.ge_u (local.get $index) (global.get $gridAreaCount)))
+        (local.set $area (i32.add (global.get $gridAreas) (i32.mul (local.get $index) (i32.const 32))))
+        (if (i32.ne (i32.load offset=24 (local.get $area))
+            (i32.mul (i32.sub (i32.load offset=12 (local.get $area)) (i32.load offset=8 (local.get $area)))
+              (i32.sub (i32.load offset=20 (local.get $area)) (i32.load offset=16 (local.get $area)))))
+          (then (return (call $gridFail (i32.const 0x03607810) (i32.const 37)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $areas)))
+    (i32.const 1))
+
+  (func $gridFindArea (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32)
+    (local $area i32)
+    (block $done
+      (loop $areas
+        (br_if $done (i32.ge_u (local.get $index) (global.get $gridAreaCount)))
+        (local.set $area (i32.add (global.get $gridAreas) (i32.mul (local.get $index) (i32.const 32))))
+        (if (call $stringsEqual (i32.load (local.get $area)) (i32.load offset=4 (local.get $area)) (local.get $pointer) (local.get $length))
+          (then (return (local.get $area))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $areas)))
+    (i32.const 0))
+
+  ;; Finishes the template of $axis (0 columns, 1 rows): pads it with
+  ;; `auto` tracks to the area column/row count when it has none of its own
+  ;; (up to the limit); gives the names of its last line to its last entry,
+  ;; or to the marker when the template ends with its automatic repetition;
+  ;; marks the lines of its areas (name-start, name-end) in a template that
+  ;; repeats automatically; and keeps its name bits. Returns the track
+  ;; count.
+  (func $gridPadTemplate (param $count i32) (param $implied i32) (param $axis i32) (result i32)
+    (local $entry i32)
+    (local $index i32)
+    (local $area i32)
+    (local $suffixed i32)
+    (local $length i32)
+    (if (i32.eqz (i32.or (local.get $count) (i32.eqz (local.get $implied))))
+      (then
+        (block $done
+          (loop $tracks
+            (br_if $done (i32.ge_u (global.get $gridTrackCount) (local.get $implied)))
+            (br_if $done (global.get $gridTrackDropped))
+            (call $gridPushTrack (global.get $ENGINE_GRID_TRACK_AUTO) (f64.const 0) (f64.const 0) (global.get $ENGINE_GRID_TRACK_AUTO) (f64.const 0) (f64.const 0))
+            (br $tracks)))))
+    (if (i32.and (i32.ne (global.get $gridPendingNames) (i32.const 0)) (i32.ne (global.get $gridTrackCount) (i32.const 0)))
+      (then
+        (local.set $entry (i32.sub (global.get $gridTrackCount) (i32.const 1)))
+        (if (i32.and (i32.ge_s (global.get $gridAutoRepeatMarker) (i32.const 0))
+              (i32.eq (local.get $entry) (i32.add (global.get $gridAutoRepeatMarker)
+                (i32.load16_u (i32.add (call $gridTrackEntry (global.get $gridAutoRepeatMarker)) (global.get $ENGINE_GRID_TRACK_OFFSET_REPEAT_LENGTH))))))
+          (then (local.set $entry (global.get $gridAutoRepeatMarker))))
+        (local.set $entry (i32.add (call $gridTrackEntry (local.get $entry)) (global.get $ENGINE_GRID_TRACK_OFFSET_NAMES)))
+        (i32.store (local.get $entry) (i32.or (i32.load (local.get $entry)) (i32.shl (global.get $gridPendingNames) (i32.const 16))))))
+    (global.set $gridPendingNames (i32.const 0))
+    (if (global.get $gridAutoRepeat)
+      (then
+        (block $done
+          (loop $areas
+            (br_if $done (i32.ge_u (local.get $index) (global.get $gridAreaCount)))
+            (local.set $area (i32.add (global.get $gridAreas) (i32.mul (local.get $index) (i32.const 32))))
+            (local.set $length (i32.load offset=4 (local.get $area)))
+            (local.set $suffixed (call $allocateTransient (i32.add (local.get $length) (i32.const 6))))
+            (memory.copy (local.get $suffixed) (i32.load (local.get $area)) (local.get $length))
+            (memory.copy (i32.add (local.get $suffixed) (local.get $length)) (i32.const 0x03607780) (i32.const 6))
+            (call $gridMarkLine (i32.load (i32.add (local.get $area) (select (i32.const 8) (i32.const 16) (local.get $axis))))
+              (call $gridNameBit (local.get $suffixed) (i32.add (local.get $length) (i32.const 6))))
+            (local.set $suffixed (call $allocateTransient (i32.add (local.get $length) (i32.const 4))))
+            (memory.copy (local.get $suffixed) (i32.load (local.get $area)) (local.get $length))
+            (memory.copy (i32.add (local.get $suffixed) (local.get $length)) (i32.const 0x03607788) (i32.const 4))
+            (call $gridMarkLine (i32.load (i32.add (local.get $area) (select (i32.const 12) (i32.const 20) (local.get $axis))))
+              (call $gridNameBit (local.get $suffixed) (i32.add (local.get $length) (i32.const 4))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $areas)))))
+    (memory.copy (i32.add (global.get $gridNameBits) (i32.shl (i32.add (local.get $axis) (i32.const 1)) (i32.const 7)))
+      (global.get $gridNameBits) (i32.const 128))
+    (global.set $gridAxisNameBitCount
+      (i64.or (i64.and (global.get $gridAxisNameBitCount) (select (i64.const 0xFFFFFFFF00000000) (i64.const 0xFFFFFFFF) (i32.eqz (local.get $axis))))
+        (i64.shl (i64.extend_i32_u (global.get $gridNameBitCount)) (i64.extend_i32_u (i32.shl (local.get $axis) (i32.const 5))))))
+    (global.set $gridAxisAutoRepeat
+      (i32.or (i32.and (global.get $gridAxisAutoRepeat) (select (i32.const 10) (i32.const 5) (i32.eqz (local.get $axis))))
+        (i32.or (i32.shl (global.get $gridAutoRepeat) (local.get $axis))
+          (i32.shl (i32.and (global.get $gridAutoRepeat) (global.get $gridNameBitsFull)) (i32.add (local.get $axis) (i32.const 2))))))
+    (global.get $gridTrackCount))
+
+  ;; The grid container's templates as a track block (columns, then rows),
+  ;; its template counts and block-relative offsets, and its auto tracks.
+  ;; Returns 1, or 0 with an error.
+  (func $gridWriteContainer (param $store i32) (result i32)
+    (local $block i32)
+    (local $columns i32)
+    (local $rows i32)
+    (local $bytes i32)
+    (call $gridEnsureScratch)
+    (global.set $gridNameCount (i32.const 0))
+    (if (i32.eqz (call $gridParseAreas (local.get $store))) (then (return (i32.const 0))))
+    (local.set $columns (call $gridParseTemplate (local.get $store) (i32.const 0x03607754) (i32.const 19) (i32.const 0)))
+    (if (i32.lt_s (local.get $columns) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $columns (call $gridPadTemplate (local.get $columns) (global.get $gridAreaColumns) (i32.const 0)))
+    (local.set $rows (call $gridParseTemplate (local.get $store) (i32.const 0x03607768) (i32.const 16) (local.get $columns)))
+    (if (i32.lt_s (local.get $rows) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $rows (call $gridPadTemplate (local.get $rows) (global.get $gridAreaRows) (i32.const 1)))
+    (local.set $bytes (i32.mul (i32.add (local.get $columns) (local.get $rows)) (global.get $ENGINE_GRID_TRACK_ENTRY_SIZE)))
+    ;; The block header and its entries past the blocks written so far.
+    (if (i32.eqz (call $engineEnsureBlockCapacity
+        (i32.add (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord)) (i32.add (local.get $bytes) (i32.const 8)))))
+      (then (return (i32.const 0))))
+    (local.set $block (call $engineBlockBegin (i32.const 1)))
+    (memory.copy (local.get $block) (global.get $gridTrackBuffer) (local.get $bytes))
+    (call $engineBlockEnd (local.get $block) (local.get $bytes))
+    (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_COL_TEMPLATE_COUNT) (local.get $columns))
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_COL_TEMPLATE_OFFSET) (i32.const 0))
+    (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_ROW_TEMPLATE_COUNT) (local.get $rows))
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_ROW_TEMPLATE_OFFSET) (i32.mul (local.get $columns) (global.get $ENGINE_GRID_TRACK_ENTRY_SIZE)))
+    (if (i32.eqz (call $gridWriteAutoTrack (local.get $store) (i32.const 0x03607790) (i32.const 15)
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_COLS_MIN_TYPE) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_COLS_MAX_TYPE)
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_COLS_MIN) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_COLS_MAX)
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_COLS_MIN_PERCENTAGE) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_COLS_MAX_PERCENTAGE)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $gridWriteAutoTrack (local.get $store) (i32.const 0x036077a0) (i32.const 12)
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_ROWS_MIN_TYPE) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_ROWS_MAX_TYPE)
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_ROWS_MIN) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_ROWS_MAX)
+        (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_ROWS_MIN_PERCENTAGE) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_ROWS_MAX_PERCENTAGE)))
+      (then (return (i32.const 0))))
+    (i32.const 1))
+
+  ;; grid-auto-columns/rows: one track (auto when absent) into the record.
+  (func $gridWriteAutoTrack (param $store i32) (param $namePointer i32) (param $nameLength i32)
+      (param $minTypeOffset i32) (param $maxTypeOffset i32) (param $minOffset i32) (param $maxOffset i32)
+      (param $minPercentOffset i32) (param $maxPercentOffset i32) (result i32)
+    (local $count i32)
+    (local $names i32)
+    (local $track i32)
+    (local.set $names (global.get $gridNameCount))
+    (local.set $count (call $gridParseTemplate (local.get $store) (local.get $namePointer) (local.get $nameLength) (i32.const 0)))
+    (local.set $track (call $gridTrackEntry (i32.const 0)))
+    (global.set $gridNameCount (local.get $names))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $count))
+      (then
+        (call $engineStoreU8 (local.get $minTypeOffset) (global.get $ENGINE_GRID_TRACK_AUTO))
+        (call $engineStoreU8 (local.get $maxTypeOffset) (global.get $ENGINE_GRID_TRACK_AUTO))
+        (call $engineStoreF32 (local.get $minOffset) (f64.const 0))
+        (call $engineStoreF32 (local.get $maxOffset) (f64.const 0))
+        (call $engineStoreF32 (local.get $minPercentOffset) (f64.const 0))
+        (call $engineStoreF32 (local.get $maxPercentOffset) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $count) (i32.const 1)) (then (return (call $gridFail (i32.const 0x036077b0) (i32.const 24)))))
+    (call $engineStoreU8 (local.get $minTypeOffset) (i32.load8_u (i32.add (local.get $track) (global.get $ENGINE_GRID_TRACK_OFFSET_MIN_TYPE))))
+    (call $engineStoreU8 (local.get $maxTypeOffset) (i32.load8_u (i32.add (local.get $track) (global.get $ENGINE_GRID_TRACK_OFFSET_MAX_TYPE))))
+    (call $engineStoreF32 (local.get $minOffset) (f64.promote_f32 (f32.load (i32.add (local.get $track) (global.get $ENGINE_GRID_TRACK_OFFSET_MIN_VALUE)))))
+    (call $engineStoreF32 (local.get $maxOffset) (f64.promote_f32 (f32.load (i32.add (local.get $track) (global.get $ENGINE_GRID_TRACK_OFFSET_MAX_VALUE)))))
+    (call $engineStoreF32 (local.get $minPercentOffset) (f64.promote_f32 (f32.load (i32.add (local.get $track) (global.get $ENGINE_GRID_TRACK_OFFSET_MIN_PERCENTAGE)))))
+    (call $engineStoreF32 (local.get $maxPercentOffset) (f64.promote_f32 (f32.load (i32.add (local.get $track) (global.get $ENGINE_GRID_TRACK_OFFSET_MAX_PERCENTAGE)))))
+    (i32.const 1))
+
+  ;; --- Placements -------------------------------------------------------
+
+  ;; A placement value: kind 0 auto, 1 line, 2 span, 3 named text (pointer
+  ;; and length), 4 absent. Four values live in $gridPlacements (16 bytes
+  ;; each: kind, value, pointer, length): 0 row start, 1 row end, 2 column
+  ;; start, 3 column end.
+  (global $gridPlacements (mut i32) (i32.const 0))
+
+  (func $gridPlacementAt (param $which i32) (result i32)
+    (i32.add (global.get $gridPlacements) (i32.mul (local.get $which) (i32.const 16))))
+
+  ;; Reads a placement field of the current store into slot $which.
+  (func $gridReadPlacement (param $which i32) (param $namePointer i32) (param $nameLength i32)
+    (local $slot i32)
+    (local $value i32)
+    (local $pointer i32)
+    (local $length i32)
+    (local $cursor i32)
+    (local $end i32)
+    (local.set $value (call $gridPlacementAt (local.get $which)))
+    (i32.store (local.get $value) (i32.const 4))
+    (i32.store offset=4 (local.get $value) (i32.const 0))
+    (local.set $slot (call $engineScalar (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $slot)) (then (return)))
+    (if (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1))
+      (then
+        (if (f64.ne (f64.load offset=8 (local.get $slot)) (f64.const 0))
+          (then
+            (i32.store (local.get $value) (i32.const 1))
+            (i32.store offset=4 (local.get $value) (i32.trunc_sat_f64_s (f64.load offset=8 (local.get $slot)))))
+          (else (i32.store (local.get $value) (i32.const 0))))
+        (return)))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (i32.store (local.get $value) (i32.const 0)) (return)))
+    (local.set $pointer (call $engineSlotText (local.get $slot)))
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (if (call $stringsEqual (local.get $pointer) (local.get $length) (i32.const 0x036073b0) (i32.const 4))
+      (then (i32.store (local.get $value) (i32.const 0)) (return)))
+    ;; "span N"
+    (if (i32.and (i32.gt_u (local.get $length) (i32.const 5)) (call $stringsEqual (local.get $pointer) (i32.const 5) (i32.const 0x03606d90) (i32.const 5)))
+      (then
+        (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+        (local.set $cursor (call $computedTrimStart (i32.add (local.get $pointer) (i32.const 5)) (local.get $end)))
+        (if (if (result i32) (i32.lt_u (local.get $cursor) (local.get $end))
+              (then (call $lengthIsDigit (i32.load8_u (local.get $cursor))))
+              (else (i32.const 0)))
+          (then
+            (if (i32.and (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 48))
+                (call $fieldIsIntegerText (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor))))
+              (then
+                (i32.store (local.get $value) (i32.const 2))
+                (i32.store offset=4 (local.get $value) (i32.trunc_sat_f64_s (call $fieldParseFloat (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)))))
+                (return)))))))
+    (i32.store (local.get $value) (i32.const 3))
+    (i32.store offset=8 (local.get $value) (local.get $pointer))
+    (i32.store offset=12 (local.get $value) (local.get $length)))
+
+  ;; The explicit track counts of the container whose names fill the name
+  ;; table (wire entries: a marker counts as one).
+  (global $gridExplicitColumns (mut i32) (i32.const 0))
+  (global $gridExplicitRows (mut i32) (i32.const 0))
+  ;; The distinct lines of one name on one axis in increasing order
+  ;; ($gridCollectNamedLines): $gridNamedLineCount i32 lines at
+  ;; $gridNamedLines.
+  (global $gridNamedLines (mut i32) (i32.const 0))
+  (global $gridNamedLineCount (mut i32) (i32.const 0))
+
+  (func $gridNamedLineAt (param $index i32) (result i64)
+    (i64.extend_i32_s (i32.load (i32.add (global.get $gridNamedLines) (i32.shl (local.get $index) (i32.const 2))))))
+
+  ;; Adds $line to the named lines, in order and once.
+  (func $gridNamedLineInsert (param $line i32)
+    (local $at i32)
+    (local $slot i32)
+    (local.set $at (global.get $gridNamedLineCount))
+    (block $found
+      (loop $scan
+        (br_if $found (i32.eqz (local.get $at)))
+        (br_if $found (i32.lt_s (i32.wrap_i64 (call $gridNamedLineAt (i32.sub (local.get $at) (i32.const 1)))) (local.get $line)))
+        (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+        (br $scan)))
+    (local.set $slot (i32.add (global.get $gridNamedLines) (i32.shl (local.get $at) (i32.const 2))))
+    (if (i32.lt_u (local.get $at) (global.get $gridNamedLineCount))
+      (then
+        (if (i32.eq (i32.load (local.get $slot)) (local.get $line)) (then (return)))
+        (memory.copy (i32.add (local.get $slot) (i32.const 4)) (local.get $slot)
+          (i32.shl (i32.sub (global.get $gridNamedLineCount) (local.get $at)) (i32.const 2)))))
+    (i32.store (local.get $slot) (local.get $line))
+    (global.set $gridNamedLineCount (i32.add (global.get $gridNamedLineCount) (i32.const 1))))
+
+  ;; The lines named $name on an axis (0 columns, 1 rows): the explicit
+  ;; [name] lines and the implicit name-start / name-end lines of the
+  ;; areas.
+  (func $gridCollectNamedLines (param $axis i32) (param $pointer i32) (param $length i32)
+    (local $index i32)
+    (local $end i32)
+    (local $entry i32)
+    (local $area i32)
+    (local $line i32)
+    (global.set $gridNamedLines (call $allocateTransient
+      (i32.shl (i32.add (i32.add (global.get $gridNameCount) (global.get $gridAreaCount)) (i32.const 1)) (i32.const 2))))
+    (global.set $gridNamedLineCount (i32.const 0))
+    (local.set $index (select (global.get $gridRowNamesStart) (i32.const 0) (local.get $axis)))
+    (local.set $end (select (global.get $gridNameCount) (global.get $gridRowNamesStart) (local.get $axis)))
+    (block $done
+      (loop $names
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $entry (i32.add (global.get $gridNames) (i32.mul (local.get $index) (i32.const 12))))
+        (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $pointer) (local.get $length))
+          (then (call $gridNamedLineInsert (i32.load offset=8 (local.get $entry)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $names)))
+    (local.set $index (i32.const 0))
+    (block $done
+      (loop $areas
+        (br_if $done (i32.ge_u (local.get $index) (global.get $gridAreaCount)))
+        (local.set $area (i32.add (global.get $gridAreas) (i32.mul (local.get $index) (i32.const 32))))
+        (local.set $line (i32.const 0))
+        (if (i32.eq (local.get $length) (i32.add (i32.load offset=4 (local.get $area)) (i32.const 6)))
+          (then
+            (if (i32.and (call $stringsEqual (i32.load (local.get $area)) (i32.load offset=4 (local.get $area)) (local.get $pointer) (i32.load offset=4 (local.get $area)))
+                (call $stringsEqual (i32.add (local.get $pointer) (i32.load offset=4 (local.get $area))) (i32.const 6) (i32.const 0x03607780) (i32.const 6)))
+              (then (local.set $line (i32.load (i32.add (local.get $area) (select (i32.const 8) (i32.const 16) (local.get $axis)))))))))
+        (if (i32.eq (local.get $length) (i32.add (i32.load offset=4 (local.get $area)) (i32.const 4)))
+          (then
+            (if (i32.and (call $stringsEqual (i32.load (local.get $area)) (i32.load offset=4 (local.get $area)) (local.get $pointer) (i32.load offset=4 (local.get $area)))
+                (call $stringsEqual (i32.add (local.get $pointer) (i32.load offset=4 (local.get $area))) (i32.const 4) (i32.const 0x03607788) (i32.const 4)))
+              (then (local.set $line (i32.load (i32.add (local.get $area) (select (i32.const 12) (i32.const 20) (local.get $axis)))))))))
+        (if (local.get $line) (then (call $gridNamedLineInsert (local.get $line))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $areas))))
+
+  ;; The line (1 the explicit grid's first line, 0 the line before it) of a
+  ;; placement integer on an axis with $explicit tracks: a negative one
+  ;; counts back from the explicit grid's last line.
+  (func $gridLineOfValue (param $value i32) (param $explicit i32) (result i64)
+    (if (result i64) (i32.lt_s (local.get $value) (i32.const 0))
+      (then (i64.add (i64.extend_i32_s (local.get $value)) (i64.extend_i32_u (i32.add (local.get $explicit) (i32.const 2)))))
+      (else (i64.extend_i32_s (local.get $value)))))
+
+  ;; The placement integer of $line ($gridLineOfValue's inverse): a line
+  ;; before the explicit grid counts back from its last line, and a value
+  ;; past the 32-bit range takes the closest one (the engine clamps it to
+  ;; the limited grid).
+  (func $gridValueOfLine (param $line i64) (param $explicit i32) (result i32)
+    (if (i64.le_s (local.get $line) (i64.const 0))
+      (then (local.set $line (i64.sub (local.get $line) (i64.extend_i32_u (i32.add (local.get $explicit) (i32.const 2)))))))
+    (if (i64.gt_s (local.get $line) (i64.const 0x7FFFFFFF)) (then (return (i32.const 0x7FFFFFFF))))
+    (if (i64.lt_s (local.get $line) (i64.const -0x80000000)) (then (return (i32.const 0x80000000))))
+    (i32.wrap_i64 (local.get $line)))
+
+  ;; The $occurrence-th line of the collected named lines, counting back
+  ;; from the last for a negative $occurrence. When too few lines have the
+  ;; name, every implicit line past the explicit grid's last line (forward)
+  ;; or before its first (back) counts as one (CSS Grid 2 §8.3.1).
+  (func $gridNamedOccurrence (param $occurrence i32) (param $explicit i32) (result i64)
+    (local $count i64)
+    (local $wanted i64)
+    (local $last i64)
+    (local.set $count (i64.extend_i32_u (global.get $gridNamedLineCount)))
+    (local.set $wanted (i64.extend_i32_s (local.get $occurrence)))
+    (if (i64.gt_s (local.get $wanted) (i64.const 0))
+      (then
+        (if (i64.le_s (local.get $wanted) (local.get $count))
+          (then (return (call $gridNamedLineAt (i32.wrap_i64 (i64.sub (local.get $wanted) (i64.const 1)))))))
+        (local.set $last (i64.extend_i32_u (i32.add (local.get $explicit) (i32.const 1))))
+        (if (i64.ne (local.get $count) (i64.const 0))
+          (then
+            (if (i64.gt_s (call $gridNamedLineAt (i32.wrap_i64 (i64.sub (local.get $count) (i64.const 1)))) (local.get $last))
+              (then (local.set $last (call $gridNamedLineAt (i32.wrap_i64 (i64.sub (local.get $count) (i64.const 1)))))))))
+        (return (i64.add (local.get $last) (i64.sub (local.get $wanted) (local.get $count))))))
+    (local.set $wanted (i64.sub (i64.const 0) (local.get $wanted)))
+    (if (i64.le_s (local.get $wanted) (local.get $count))
+      (then (return (call $gridNamedLineAt (i32.wrap_i64 (i64.sub (local.get $count) (local.get $wanted)))))))
+    (i64.sub (i64.const 1) (i64.sub (local.get $wanted) (local.get $count))))
+
+  ;; Whether placement $which is a named span (`span` with a name), which
+  ;; resolves against its opposite line.
+  (func $gridPlacementIsNamedSpan (param $which i32) (result i32)
+    (local $value i32)
+    (local.set $value (call $gridPlacementAt (local.get $which)))
+    (if (i32.ne (i32.load (local.get $value)) (i32.const 3)) (then (return (i32.const 0))))
+    (if (result i32) (i32.gt_u (i32.load offset=12 (local.get $value)) (i32.const 5))
+      (then (call $stringsEqual (i32.load offset=8 (local.get $value)) (i32.const 5) (i32.const 0x03606d90) (i32.const 5)))
+      (else (i32.const 0))))
+  ;; Resolves the named placements $start and $end of $axis: a named span
+  ;; after the line opposite it.
+  (func $gridResolveNamedAxis (param $start i32) (param $end i32) (param $axis i32) (result i32)
+    (if (call $gridPlacementIsNamedSpan (local.get $start))
+      (then
+        (if (i32.eqz (call $gridResolveNamed (local.get $end) (local.get $axis) (local.get $start) (i32.const 0))) (then (return (i32.const 0))))
+        (return (call $gridResolveNamed (local.get $start) (local.get $axis) (local.get $end) (i32.const 1)))))
+    (if (i32.eqz (call $gridResolveNamed (local.get $start) (local.get $axis) (local.get $end) (i32.const 1))) (then (return (i32.const 0))))
+    (call $gridResolveNamed (local.get $end) (local.get $axis) (local.get $start) (i32.const 0)))
+  ;; Resolves the named placement $which on $axis against the container's
+  ;; names: `span name` and `span N name` (or `span name N`) pick the N-th
+  ;; named line before (start) or after (end) the definite opposite line
+  ;; $other, counting every implicit line on that side of the explicit grid
+  ;; as named when too few lines have the name; a named span without a
+  ;; definite opposite line is a span of 1 (CSS Grid 2 §8.3.1, conflict
+  ;; handling). `name` or `name N` picks an occurrence; when too few lines
+  ;; have the name, implicit lines count as named ones. Returns 1, or 0
+  ;; with an error.
+  (func $gridResolveNamed (param $which i32) (param $axis i32) (param $other i32) (param $isStart i32) (result i32)
+    (local $value i32)
+    (local $pointer i32)
+    (local $end i32)
+    (local $cursor i32)
+    (local $nameEnd i32)
+    (local $occurrence i32)
+    (local $explicit i32)
+    (local $opposite i64)
+    (local $line i64)
+    (local $index i32)
+    (local $suffixed i32)
+    (local $wordEnd i32)
+    (local $namePointer i32)
+    (local $nameLength i32)
+    (local $found i32)
+    (local.set $value (call $gridPlacementAt (local.get $which)))
+    (if (i32.ne (i32.load (local.get $value)) (i32.const 3)) (then (return (i32.const 1))))
+    (local.set $explicit (select (global.get $gridExplicitRows) (global.get $gridExplicitColumns) (local.get $axis)))
+    (local.set $pointer (i32.load offset=8 (local.get $value)))
+    (local.set $end (i32.add (local.get $pointer) (i32.load offset=12 (local.get $value))))
+    ;; span [<integer> || <custom-ident>]
+    (if (if (result i32) (i32.gt_u (i32.sub (local.get $end) (local.get $pointer)) (i32.const 5))
+          (then (call $stringsEqual (local.get $pointer) (i32.const 5) (i32.const 0x03606d90) (i32.const 5)))
+          (else (i32.const 0)))
+      (then
+        (local.set $occurrence (i32.const 0))
+        (local.set $cursor (call $computedTrimStart (i32.add (local.get $pointer) (i32.const 5)) (local.get $end)))
+        (block $words (loop $word
+          (br_if $words (i32.ge_u (local.get $cursor) (local.get $end)))
+          (local.set $wordEnd (local.get $cursor))
+          (block $wordDone (loop $bytes
+            (br_if $wordDone (i32.ge_u (local.get $wordEnd) (local.get $end)))
+            (br_if $wordDone (call $computedIsSpace (i32.load8_u (local.get $wordEnd))))
+            (local.set $wordEnd (i32.add (local.get $wordEnd) (i32.const 1)))
+            (br $bytes)))
+          (if (call $fieldIsIntegerText (local.get $cursor) (i32.sub (local.get $wordEnd) (local.get $cursor)))
+            (then
+              (if (local.get $occurrence) (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27)))))
+              (local.set $occurrence (i32.trunc_sat_f64_s (call $fieldParseFloat (local.get $cursor) (i32.sub (local.get $wordEnd) (local.get $cursor)))))
+              (if (i32.le_s (local.get $occurrence) (i32.const 0)) (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27))))))
+            (else
+              (if (i32.or (local.get $nameLength)
+                    (i32.eqz (call $fieldIsIdent (local.get $cursor) (i32.sub (local.get $wordEnd) (local.get $cursor)))))
+                (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27)))))
+              (local.set $namePointer (local.get $cursor))
+              (local.set $nameLength (i32.sub (local.get $wordEnd) (local.get $cursor)))))
+          (local.set $cursor (call $computedTrimStart (local.get $wordEnd) (local.get $end)))
+          (br $word)))
+        (if (i32.eqz (local.get $nameLength)) (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27)))))
+        (if (i32.eqz (local.get $occurrence)) (then (local.set $occurrence (i32.const 1))))
+        ;; On an axis that repeats automatically, layout resolves the span
+        ;; against its opposite line, a line or a deferred name.
+        (if (i32.and (i32.and (global.get $gridAxisAutoRepeat) (i32.shl (i32.const 1) (local.get $axis)))
+              (i32.or (i32.eq (i32.load (call $gridPlacementAt (local.get $other))) (i32.const 1))
+                (i32.eq (i32.load (call $gridPlacementAt (local.get $other))) (i32.const 5))))
+          (then
+            (return (call $gridDeferNamed (local.get $value)
+              (call $gridAxisNameBit (local.get $axis) (local.get $namePointer) (local.get $nameLength))
+              (global.get $ENGINE_GRID_NAME_NONE) (i32.const 1) (local.get $isStart) (local.get $occurrence)))))
+        (if (i32.ne (i32.load (call $gridPlacementAt (local.get $other))) (i32.const 1))
+          (then
+            (i32.store (local.get $value) (i32.const 2))
+            (i32.store offset=4 (local.get $value) (i32.const 1))
+            (return (i32.const 1))))
+        (local.set $opposite (call $gridLineOfValue (i32.load offset=4 (call $gridPlacementAt (local.get $other))) (local.get $explicit)))
+        (call $gridCollectNamedLines (local.get $axis) (local.get $namePointer) (local.get $nameLength))
+        (if (local.get $isStart)
+          (then
+            ;; The named lines before the opposite one, nearest first; then
+            ;; the implicit lines before both it and the explicit grid.
+            (local.set $index (global.get $gridNamedLineCount))
+            (block $searched
+              (loop $candidates
+                (br_if $searched (i32.eqz (local.get $index)))
+                (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+                (if (i64.lt_s (call $gridNamedLineAt (local.get $index)) (local.get $opposite))
+                  (then
+                    (local.set $found (i32.add (local.get $found) (i32.const 1)))
+                    (if (i32.eq (local.get $found) (local.get $occurrence))
+                      (then (local.set $line (call $gridNamedLineAt (local.get $index))) (br $searched)))))
+                (br $candidates)))
+            (if (i32.lt_s (local.get $found) (local.get $occurrence))
+              (then (local.set $line (i64.sub
+                (select (i64.sub (local.get $opposite) (i64.const 1)) (i64.const 0) (i64.lt_s (local.get $opposite) (i64.const 1)))
+                (i64.extend_i32_s (i32.sub (i32.sub (local.get $occurrence) (local.get $found)) (i32.const 1))))))))
+          (else
+            ;; The named lines after the opposite one, nearest first; then
+            ;; the implicit lines past both it and the explicit grid.
+            (local.set $index (i32.const 0))
+            (block $searched
+              (loop $candidates
+                (br_if $searched (i32.ge_u (local.get $index) (global.get $gridNamedLineCount)))
+                (if (i64.gt_s (call $gridNamedLineAt (local.get $index)) (local.get $opposite))
+                  (then
+                    (local.set $found (i32.add (local.get $found) (i32.const 1)))
+                    (if (i32.eq (local.get $found) (local.get $occurrence))
+                      (then (local.set $line (call $gridNamedLineAt (local.get $index))) (br $searched)))))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br $candidates)))
+            (if (i32.lt_s (local.get $found) (local.get $occurrence))
+              (then (local.set $line (i64.add
+                (select (i64.add (local.get $opposite) (i64.const 1)) (i64.extend_i32_u (i32.add (local.get $explicit) (i32.const 2)))
+                  (i64.gt_s (local.get $opposite) (i64.extend_i32_u (i32.add (local.get $explicit) (i32.const 1)))))
+                (i64.extend_i32_s (i32.sub (i32.sub (local.get $occurrence) (local.get $found)) (i32.const 1)))))))))
+        (i32.store (local.get $value) (i32.const 1))
+        (i32.store offset=4 (local.get $value) (call $gridValueOfLine (local.get $line) (local.get $explicit)))
+        (return (i32.const 1))))
+    ;; <name> [N], or N <name> (Chrome's form of the same line); N is a
+    ;; nonzero integer, negative to count back from the explicit grid's end.
+    (local.set $nameEnd (local.get $pointer))
+    (block $word
+      (loop $bytes
+        (br_if $word (i32.ge_u (local.get $nameEnd) (local.get $end)))
+        (br_if $word (call $computedIsSpace (i32.load8_u (local.get $nameEnd))))
+        (local.set $nameEnd (i32.add (local.get $nameEnd) (i32.const 1)))
+        (br $bytes)))
+    (if (i32.and (i32.lt_u (local.get $nameEnd) (local.get $end))
+          (call $fieldIsIntegerText (local.get $pointer) (i32.sub (local.get $nameEnd) (local.get $pointer))))
+      (then
+        (local.set $occurrence (i32.trunc_sat_f64_s (call $fieldParseFloat (local.get $pointer) (i32.sub (local.get $nameEnd) (local.get $pointer)))))
+        (local.set $cursor (call $computedTrimStart (local.get $nameEnd) (local.get $end)))
+        (if (i32.or (i32.eqz (local.get $occurrence))
+              (i32.eqz (call $fieldIsIdent (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)))))
+          (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27)))))
+        (if (i32.and (global.get $gridAxisAutoRepeat) (i32.shl (i32.const 1) (local.get $axis)))
+          (then
+            (return (call $gridDeferNamed (local.get $value)
+              (call $gridAxisNameBit (local.get $axis) (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)))
+              (global.get $ENGINE_GRID_NAME_NONE) (i32.const 0) (local.get $isStart) (local.get $occurrence)))))
+        (call $gridCollectNamedLines (local.get $axis) (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)))
+        (i32.store (local.get $value) (i32.const 1))
+        (i32.store offset=4 (local.get $value)
+          (call $gridValueOfLine (call $gridNamedOccurrence (local.get $occurrence) (local.get $explicit)) (local.get $explicit)))
+        (return (i32.const 1))))
+    (if (i32.eqz (call $fieldIsIdent (local.get $pointer) (i32.sub (local.get $nameEnd) (local.get $pointer))))
+      (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27)))))
+    (local.set $occurrence (i32.const 1))
+    (local.set $cursor (call $computedTrimStart (local.get $nameEnd) (local.get $end)))
+    (if (i32.lt_u (local.get $cursor) (local.get $end))
+      (then
+        (if (i32.eqz (call $fieldIsIntegerText (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor))))
+          (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27)))))
+        (local.set $occurrence (i32.trunc_sat_f64_s (call $fieldParseFloat (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)))))
+        (if (i32.eqz (local.get $occurrence)) (then (return (call $gridFail (i32.const 0x03607860) (i32.const 27)))))))
+    (local.set $suffixed (call $allocateTransient (i32.add (i32.sub (local.get $nameEnd) (local.get $pointer)) (i32.const 6))))
+    (memory.copy (local.get $suffixed) (local.get $pointer) (i32.sub (local.get $nameEnd) (local.get $pointer)))
+    (memory.copy (i32.add (local.get $suffixed) (i32.sub (local.get $nameEnd) (local.get $pointer)))
+      (select (i32.const 0x03607780) (i32.const 0x03607788) (local.get $isStart))
+      (select (i32.const 6) (i32.const 4) (local.get $isStart)))
+    ;; On an axis that repeats automatically, layout resolves the name; a
+    ;; name alone also asks for its -start/-end line name.
+    (if (i32.and (global.get $gridAxisAutoRepeat) (i32.shl (i32.const 1) (local.get $axis)))
+      (then
+        (return (call $gridDeferNamed (local.get $value)
+          (call $gridAxisNameBit (local.get $axis) (local.get $pointer) (i32.sub (local.get $nameEnd) (local.get $pointer)))
+          (if (result i32) (i32.ge_u (local.get $cursor) (local.get $end))
+            (then (call $gridAxisNameBit (local.get $axis) (local.get $suffixed)
+              (i32.add (i32.sub (local.get $nameEnd) (local.get $pointer)) (select (i32.const 6) (i32.const 4) (local.get $isStart)))))
+            (else (global.get $ENGINE_GRID_NAME_NONE)))
+          (i32.const 0) (local.get $isStart) (local.get $occurrence)))))
+    ;; A name alone first takes the line name-start (a start) or name-end
+    ;; (an end), as an area gives them (CSS Grid 2, 8.3.1).
+    (if (i32.ge_u (local.get $cursor) (local.get $end))
+      (then
+        (call $gridCollectNamedLines (local.get $axis) (local.get $suffixed)
+          (i32.add (i32.sub (local.get $nameEnd) (local.get $pointer)) (select (i32.const 6) (i32.const 4) (local.get $isStart))))
+        (if (global.get $gridNamedLineCount)
+          (then
+            (i32.store (local.get $value) (i32.const 1))
+            (i32.store offset=4 (local.get $value) (call $gridValueOfLine (call $gridNamedLineAt (i32.const 0)) (local.get $explicit)))
+            (return (i32.const 1))))))
+    (call $gridCollectNamedLines (local.get $axis) (local.get $pointer) (i32.sub (local.get $nameEnd) (local.get $pointer)))
+    (i32.store (local.get $value) (i32.const 1))
+    (i32.store offset=4 (local.get $value)
+      (call $gridValueOfLine (call $gridNamedOccurrence (local.get $occurrence) (local.get $explicit)) (local.get $explicit)))
+    (i32.const 1))
+
+  ;; The grid container an element at $index is an item of (its flat-tree
+  ;; parent through display:contents and slots), or 0.
+  (func $gridContainerOf (param $index i32) (result i32)
+    (local $parent i32)
+    (local $node i32)
+    (local $display i32)
+    (block $done
+      (loop $ancestors
+        (local.set $parent (call $slotFlatTreeParentIndex (local.get $index)))
+        (br_if $done (i32.eqz (local.get $parent)))
+        (local.set $node (call $scopeNode (local.get $parent)))
+        (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+        (local.set $display (call $sceneDisplay (local.get $node)))
+        (if (i32.or (i32.eq (local.get $display) (i32.const 6)) (i32.eq (local.get $display) (i32.const 7)))
+          (then (return (local.get $node))))
+        (br_if $done (i32.ne (local.get $display) (i32.const 8)))
+        (local.set $index (local.get $parent))
+        (br $ancestors)))
+    (i32.const 0))
+
+  ;; The grid container of the ::before or ::after box being written: its
+  ;; originating element when that is a grid container, else 0.
+  (func $gridPseudoContainer (result i32)
+    (local $display i32)
+    (if (i32.eqz (global.get $enginePseudoOrigin)) (then (return (i32.const 0))))
+    (local.set $display (call $sceneDisplay (global.get $enginePseudoOrigin)))
+    (select (global.get $enginePseudoOrigin) (i32.const 0)
+      (i32.or (i32.eq (local.get $display) (i32.const 6)) (i32.eq (local.get $display) (i32.const 7)))))
+
+  ;; Stores a named placement into slot $value for layout to resolve
+  ;; (writer kind 5, GRID_PLACEMENT_NAMED): the bits of the name and of its
+  ;; -start/-end line name, whether it is a span, whether it is a start,
+  ;; and the occurrence or span count, within the 20 bits that hold it.
+  ;; Returns 1, or 0 when a bit is -1 ($gridAxisNameBit's error).
+  (func $gridDeferNamed (param $value i32) (param $bit i32) (param $suffixBit i32)
+    (param $span i32) (param $isStart i32) (param $count i32) (result i32)
+    (if (i32.or (i32.lt_s (local.get $bit) (i32.const 0)) (i32.lt_s (local.get $suffixBit) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.gt_s (local.get $count) (i32.const 0x7FFFF)) (then (local.set $count (i32.const 0x7FFFF))))
+    (if (i32.lt_s (local.get $count) (i32.const -0x7FFFF)) (then (local.set $count (i32.const -0x7FFFF))))
+    (i32.store (local.get $value) (i32.const 5))
+    (i32.store offset=4 (local.get $value)
+      (i32.or
+        (i32.or (local.get $bit) (i32.shl (local.get $suffixBit) (i32.const 5)))
+        (i32.or
+          (i32.or (i32.shl (local.get $span) (i32.const 10)) (i32.shl (local.get $isStart) (i32.const 11)))
+          (i32.shl (local.get $count) (i32.const 12)))))
+    (i32.const 1))
+
+  (func $gridStorePlacement (param $which i32) (param $kindOffset i32) (param $valueOffset i32)
+    (local $value i32)
+    (local.set $value (call $gridPlacementAt (local.get $which)))
+    (if (i32.eq (i32.load (local.get $value)) (i32.const 1))
+      (then
+        (call $engineStoreU8 (local.get $kindOffset) (global.get $ENGINE_GRID_PLACEMENT_LINE))
+        (call $engineStoreI32 (local.get $valueOffset) (i32.load offset=4 (local.get $value)))
+        (return)))
+    (if (i32.eq (i32.load (local.get $value)) (i32.const 2))
+      (then
+        (call $engineStoreU8 (local.get $kindOffset) (global.get $ENGINE_GRID_PLACEMENT_SPAN))
+        (call $engineStoreI32 (local.get $valueOffset) (i32.load offset=4 (local.get $value)))
+        (return)))
+    (if (i32.eq (i32.load (local.get $value)) (i32.const 5))
+      (then
+        (call $engineStoreU8 (local.get $kindOffset) (global.get $ENGINE_GRID_PLACEMENT_NAMED))
+        (call $engineStoreI32 (local.get $valueOffset) (i32.load offset=4 (local.get $value)))
+        (return)))
+    (call $engineStoreU8 (local.get $kindOffset) (global.get $ENGINE_GRID_PLACEMENT_AUTO)))
+
+  ;; Writes the four placements of the element at $index from the current
+  ;; store. Named lines and grid-area resolve against the item's grid
+  ;; container; an item outside a grid container places named lines auto.
+  ;; Returns 1, or 0 with an error.
+  (func $gridWritePlacements (param $index i32) (result i32)
+    (local $named i32)
+    (local $container i32)
+    (local $store i32)
+    (local $which i32)
+    (local $count i32)
+    (call $gridEnsureScratch)
+    (if (i32.eqz (global.get $gridPlacements)) (then (global.set $gridPlacements (call $allocate (i32.const 64)))))
+    (call $gridReadPlacement (i32.const 0) (i32.const 0x036071f0) (i32.const 12))
+    (call $gridReadPlacement (i32.const 1) (i32.const 0x03607200) (i32.const 10))
+    (call $gridReadPlacement (i32.const 2) (i32.const 0x03607210) (i32.const 15))
+    (call $gridReadPlacement (i32.const 3) (i32.const 0x03607220) (i32.const 13))
+    (local.set $which (i32.const 0))
+    (block $done
+      (loop $values
+        (br_if $done (i32.ge_u (local.get $which) (i32.const 4)))
+        (if (i32.eq (i32.load (call $gridPlacementAt (local.get $which))) (i32.const 3)) (then (local.set $named (i32.const 1))))
+        (local.set $which (i32.add (local.get $which) (i32.const 1)))
+        (br $values)))
+    (if (local.get $named)
+      (then
+        (local.set $container
+          (if (result i32) (local.get $index)
+            (then (call $gridContainerOf (local.get $index)))
+            (else (call $gridPseudoContainer))))
+        (if (local.get $container)
+          (then
+            (local.set $store (i32.load offset=92 (i32.load offset=184 (local.get $container))))
+            ;; The container's names, columns then rows, and the track
+            ;; counts of its explicit grid.
+            (global.set $gridNameCount (i32.const 0))
+            (if (i32.eqz (call $gridParseAreas (local.get $store))) (then (return (i32.const 0))))
+            (local.set $count (call $gridParseTemplate (local.get $store) (i32.const 0x03607754) (i32.const 19) (i32.const 0)))
+            (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+            (global.set $gridExplicitColumns (call $gridPadTemplate (local.get $count) (global.get $gridAreaColumns) (i32.const 0)))
+            (global.set $gridRowNamesStart (global.get $gridNameCount))
+            (local.set $count (call $gridParseTemplate (local.get $store) (i32.const 0x03607768) (i32.const 16) (i32.const 0)))
+            (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+            (global.set $gridExplicitRows (call $gridPadTemplate (local.get $count) (global.get $gridAreaRows) (i32.const 1)))
+            (if (i32.eqz (call $gridResolveNamedAxis (i32.const 2) (i32.const 3) (i32.const 0))) (then (return (i32.const 0))))
+            (if (i32.eqz (call $gridResolveNamedAxis (i32.const 0) (i32.const 1) (i32.const 1))) (then (return (i32.const 0))))))))
+    (call $gridStorePlacement (i32.const 0) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_ROW_START_KIND) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ROW_START_VALUE))
+    (call $gridStorePlacement (i32.const 1) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_ROW_END_KIND) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ROW_END_VALUE))
+    (call $gridStorePlacement (i32.const 2) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_COL_START_KIND) (global.get $ENGINE_LAYOUT_NODE_OFFSET_COL_START_VALUE))
+    (call $gridStorePlacement (i32.const 3) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_COL_END_KIND) (global.get $ENGINE_LAYOUT_NODE_OFFSET_COL_END_VALUE))
+    (i32.const 1))
+
+  ;; An absent placement takes its grid-area line (direct-grid-transform.watpart).
+  (func $gridDefaultPlacement (param $which i32) (param $line i32)
+    (local $value i32)
+    (local.set $value (call $gridPlacementAt (local.get $which)))
+    (if (i32.eq (i32.load (local.get $value)) (i32.const 4))
+      (then
+        (i32.store (local.get $value) (i32.const 1))
+        (i32.store offset=4 (local.get $value) (local.get $line)))))
+
+  (data (i32.const 0x03607740) "gridTemplateAreas")
+  (data (i32.const 0x03607754) "gridTemplateColumns")
+  (data (i32.const 0x03607768) "gridTemplateRows")
+  (data (i32.const 0x03607780) "-start")
+  (data (i32.const 0x03607788) "-end")
+  (data (i32.const 0x03607790) "gridAutoColumns")
+  (data (i32.const 0x036077a0) "gridAutoRows")
+  (data (i32.const 0x036077b0) "Unbalanced grid template")
+  (data (i32.const 0x036077d0) "Grid template areas must have equal non-zero column counts")
+  (data (i32.const 0x03607810) "Grid template area is not rectangular")
+  (data (i32.const 0x03607860) "Unsupported named grid line")
+  (data (i32.const 0x03607880) "A grid placement names a line past the first 16 line names of a template that repeats automatically")

@@ -1,0 +1,317 @@
+  ;; The flattening of a linked style sheet: each top-level @import rule is
+  ;; replaced by the source of the sheet it imports (in an @media block when
+  ;; the rule has a media query list), and each relative url() becomes an
+  ;; absolute url(), so that it resolves against the sheet and not against
+  ;; the document. css_sheet_references lists what the host resolves (the
+  ;; URL of each import, then each url() to rewrite); css_sheet_flatten
+  ;; composes the flattened source from the host's results. A url() whose
+  ;; URL starts with data:, blob:, # or / stays as written.
+  (global $CSS_REFERENCE_IMPORT i32 (i32.const 0))
+  (global $CSS_REFERENCE_URL i32 (i32.const 1))
+  ;; A css_sheet_references record: u32 kind, u32 URL byte length, u32 the
+  ;; request of its url() (CSS_URL_REQUEST), u32 the byte length of its
+  ;; integrity metadata, then the URL's UTF-8 bytes and the integrity
+  ;; metadata ($cssSheetEmitReference writes the fields in order).
+  (global $CSS_REFERENCE_RECORD_KIND i32 (i32.const 0))
+  (global $CSS_REFERENCE_RECORD_LENGTH i32 (i32.const 4))
+  (global $CSS_REFERENCE_RECORD_REQUEST i32 (i32.const 8))
+  (global $CSS_REFERENCE_RECORD_INTEGRITY_LENGTH i32 (i32.const 12))
+  (global $CSS_REFERENCE_RECORD_HEADER_SIZE i32 (i32.const 16))
+  ;; The CSS_URL records of the source ($cssUrlTokens) and their end.
+  (global $cssSheetUrls (mut i32) (i32.const 0))
+  (global $cssSheetUrlsEnd (mut i32) (i32.const 0))
+  ;; The import rules: 20 bytes each, rule start0, rule end4 (past its `;`),
+  ;; CSS_URL record8, media start12, media end16.
+  (global $cssSheetImports (mut i32) (i32.const 0))
+  (global $cssSheetImportCount (mut i32) (i32.const 0))
+  (data (i32.const 0x036efd00) "data:blob:url(\"\")@media  { }\n")
+
+  (func $cssSheetUrlNext (param $record i32) (result i32)
+    (i32.add (local.get $record) (call $cssUrlRecordSize (local.get $record))))
+
+  ;; Collects the CSS_URL records and the import rules of the $length bytes
+  ;; at $pointer.
+  (func $cssSheetScan (param $pointer i32) (param $length i32)
+    (local $index i32) (local $boundary i32) (local $record i32) (local $import i32) (local $mediaEnd i32)
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (drop (call $cssUrlTokens (local.get $pointer) (local.get $length)))
+    (global.set $serializeBuffer (call $allocateTransient (global.get $serializeCursor)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (drop (call $cssUrlTokens (local.get $pointer) (local.get $length)))
+    (global.set $cssSheetUrls (global.get $serializeBuffer))
+    (global.set $cssSheetUrlsEnd (i32.add (global.get $serializeBuffer) (global.get $serializeCursor)))
+    ;; An import rule is at least `@import""` long.
+    (global.set $cssSheetImports (call $allocateTransient
+      (i32.mul (i32.add (i32.div_u (local.get $length) (i32.const 9)) (i32.const 1)) (i32.const 20))))
+    (global.set $cssSheetImportCount (i32.const 0))
+    (block $done (loop $rules
+      (local.set $index (call $cssSkipTrivia (local.get $pointer) (local.get $index) (local.get $length)))
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $boundary (call $cssScanBoundary (local.get $pointer) (local.get $index) (local.get $length) (i32.const 1)))
+      (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+        (then
+          (local.set $boundary
+            (call $cssFindBlockEnd (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $length))))
+        (else
+          (if (call $cssSheetImportAt (local.get $pointer) (local.get $index) (local.get $length))
+            (then
+              ;; The rule's first URL is the one it imports; the media query
+              ;; list follows it.
+              (local.set $record (global.get $cssSheetUrls))
+              (block $found (loop $records
+                (if (i32.ge_u (local.get $record) (global.get $cssSheetUrlsEnd))
+                  (then (local.set $record (i32.const 0)) (br $found)))
+                (br_if $found (i32.ge_u (i32.load offset=$CSS_URL_START (local.get $record)) (local.get $index)))
+                (local.set $record (call $cssSheetUrlNext (local.get $record)))
+                (br $records)))
+              (if (local.get $record)
+                (then
+                  (if (i32.lt_u (i32.load offset=$CSS_URL_START (local.get $record)) (local.get $boundary))
+                    (then
+                      (local.set $import (i32.add (global.get $cssSheetImports)
+                        (i32.mul (global.get $cssSheetImportCount) (i32.const 20))))
+                      (i32.store (local.get $import) (local.get $index))
+                      (i32.store offset=4 (local.get $import)
+                        (select (i32.add (local.get $boundary) (i32.const 1)) (local.get $length)
+                          (i32.lt_u (local.get $boundary) (local.get $length))))
+                      (i32.store offset=8 (local.get $import) (local.get $record))
+                      (local.set $mediaEnd (call $cssTrimEnd (local.get $pointer)
+                        (i32.load offset=$CSS_URL_END (local.get $record)) (local.get $boundary)))
+                      (i32.store offset=12 (local.get $import)
+                        (call $cssTrimStart (local.get $pointer) (i32.load offset=$CSS_URL_END (local.get $record)) (local.get $mediaEnd)))
+                      (i32.store offset=16 (local.get $import) (local.get $mediaEnd))
+                      (global.set $cssSheetImportCount (i32.add (global.get $cssSheetImportCount) (i32.const 1)))))))))))
+      (local.set $index (i32.add (local.get $boundary) (i32.const 1)))
+      (br $rules))))
+
+  ;; Whether an @import keyword starts at $index.
+  (func $cssSheetImportAt (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (if (i32.gt_u (i32.add (local.get $index) (i32.const 7)) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $index)) (i32.const 7)
+        (i32.const 0x036af100) (i32.const 7)))
+      (then (return (i32.const 0))))
+    (if (i32.eq (i32.add (local.get $index) (i32.const 7)) (local.get $end)) (then (return (i32.const 1))))
+    (i32.eqz (call $computedNameByte (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 7)))))))
+
+  ;; The import rule that holds CSS_URL record $record, or 0.
+  (func $cssSheetImportHolding (param $record i32) (result i32)
+    (local $index i32) (local $import i32) (local $start i32)
+    (local.set $start (i32.load offset=$CSS_URL_START (local.get $record)))
+    (block $done (loop $imports
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cssSheetImportCount)))
+      (local.set $import (i32.add (global.get $cssSheetImports) (i32.mul (local.get $index) (i32.const 20))))
+      (if (i32.and (i32.ge_u (local.get $start) (i32.load (local.get $import)))
+            (i32.lt_u (local.get $start) (i32.load offset=4 (local.get $import))))
+        (then (return (local.get $import))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $imports)))
+    (i32.const 0))
+
+  (func $cssSheetSpace (param $byte i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+      (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 12)))
+        (i32.eq (local.get $byte) (i32.const 13)))))
+
+  ;; The URL of CSS_URL record $record without ASCII whitespace around it,
+  ;; at $cssUrlPointer with $cssUrlLength bytes.
+  (func $cssSheetTrimmedUrl (param $record i32)
+    (local $pointer i32) (local $length i32)
+    (local.set $pointer (i32.add (local.get $record) (global.get $CSS_URL_HEADER_SIZE)))
+    (local.set $length (i32.load offset=$CSS_URL_LENGTH (local.get $record)))
+    (block $start (loop $leading
+      (br_if $start (i32.eqz (local.get $length)))
+      (br_if $start (i32.eqz (call $cssSheetSpace (i32.load8_u (local.get $pointer)))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (local.set $length (i32.sub (local.get $length) (i32.const 1)))
+      (br $leading)))
+    (block $end (loop $trailing
+      (br_if $end (i32.eqz (local.get $length)))
+      (br_if $end (i32.eqz (call $cssSheetSpace
+        (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $length) (i32.const 1)))))))
+      (local.set $length (i32.sub (local.get $length) (i32.const 1)))
+      (br $trailing)))
+    (global.set $cssUrlPointer (local.get $pointer))
+    (global.set $cssUrlLength (local.get $length)))
+
+  ;; Whether CSS_URL record $record is a url() that the flattening rewrites:
+  ;; outside an import rule, and not a data:, blob:, fragment or
+  ;; root-relative URL.
+  (func $cssSheetRewrites (param $record i32) (result i32)
+    (local $byte i32)
+    (if (call $cssSheetImportHolding (local.get $record)) (then (return (i32.const 0))))
+    (call $cssSheetTrimmedUrl (local.get $record))
+    (if (global.get $cssUrlLength)
+      (then
+        (local.set $byte (i32.load8_u (global.get $cssUrlPointer)))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 35)) (i32.eq (local.get $byte) (i32.const 47)))
+          (then (return (i32.const 0))))))
+    (if (i32.ge_u (global.get $cssUrlLength) (i32.const 5))
+      (then
+        (if (i32.or
+              (call $htmlEqualInsensitive (global.get $cssUrlPointer) (i32.const 5) (i32.const 0x036efd00) (i32.const 5))
+              (call $htmlEqualInsensitive (global.get $cssUrlPointer) (i32.const 5) (i32.const 0x036efd05) (i32.const 5)))
+          (then (return (i32.const 0))))))
+    (i32.const 1))
+
+  ;; One reference: its URL [$pointer, +$length) and the request of the
+  ;; CSS_URL record $record that names it.
+  (func $cssSheetEmitReference (param $kind i32) (param $pointer i32) (param $length i32) (param $record i32)
+    (call $cssUrlEmitNumber (local.get $kind))
+    (call $cssUrlEmitNumber (local.get $length))
+    (call $cssUrlEmitNumber (i32.load offset=$CSS_URL_REQUEST (local.get $record)))
+    (call $cssUrlEmitNumber (i32.load offset=$CSS_URL_INTEGRITY_LENGTH (local.get $record)))
+    (call $serializeEmit (local.get $pointer) (local.get $length))
+    (call $serializeEmit
+      (i32.add (i32.add (local.get $record) (global.get $CSS_URL_HEADER_SIZE)) (i32.load offset=$CSS_URL_LENGTH (local.get $record)))
+      (i32.load offset=$CSS_URL_INTEGRITY_LENGTH (local.get $record))))
+
+  (func $cssSheetEmitReferences
+    (local $index i32) (local $record i32)
+    (block $done (loop $imports
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cssSheetImportCount)))
+      (local.set $record (i32.load offset=8
+        (i32.add (global.get $cssSheetImports) (i32.mul (local.get $index) (i32.const 20)))))
+      (call $cssSheetEmitReference (global.get $CSS_REFERENCE_IMPORT)
+        (i32.add (local.get $record) (global.get $CSS_URL_HEADER_SIZE)) (i32.load offset=$CSS_URL_LENGTH (local.get $record)) (local.get $record))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $imports)))
+    (local.set $record (global.get $cssSheetUrls))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $record) (global.get $cssSheetUrlsEnd)))
+      (if (call $cssSheetRewrites (local.get $record))
+        (then (call $cssSheetEmitReference (global.get $CSS_REFERENCE_URL) (global.get $cssUrlPointer) (global.get $cssUrlLength) (local.get $record))))
+      (local.set $record (call $cssSheetUrlNext (local.get $record)))
+      (br $records))))
+
+  ;; The references of the $length bytes of sheet source at $pointer that
+  ;; the host resolves, in the order css_sheet_flatten takes their results:
+  ;; CSS_REFERENCE_IMPORT for the URL of each top-level @import rule, then
+  ;; CSS_REFERENCE_URL for each url() that the flattening rewrites. Records
+  ;; in the standard output: u32 kind, u32 byte length, the URL's UTF-8
+  ;; bytes. Returns the record count.
+  (func (export "css_sheet_references") (param $pointer i32) (param $length i32) (result i32)
+    (local $count i32) (local $record i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 25) (local.get $pointer) (local.get $length))
+        (return (i32.const 0))))
+    (call $cssSheetScan (local.get $pointer) (local.get $length))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (call $cssSheetEmitReferences)
+    (global.set $serializeBuffer (call $allocateTransient (global.get $serializeCursor)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (call $cssSheetEmitReferences)
+    (call $setStringOutput (global.get $serializeBuffer) (global.get $serializeCursor))
+    (local.set $count (global.get $cssSheetImportCount))
+    (local.set $record (global.get $cssSheetUrls))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $record) (global.get $cssSheetUrlsEnd)))
+      (if (call $cssSheetRewrites (local.get $record)) (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $record (call $cssSheetUrlNext (local.get $record)))
+      (br $records)))
+    (local.get $count))
+
+  ;; Emits the source bytes [$from, $to) outside the import rules.
+  (func $cssSheetEmitSource (param $pointer i32) (param $from i32) (param $to i32)
+    (local $index i32) (local $import i32) (local $start i32)
+    (block $done (loop $imports
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cssSheetImportCount)))
+      (local.set $import (i32.add (global.get $cssSheetImports) (i32.mul (local.get $index) (i32.const 20))))
+      (local.set $start (i32.load (local.get $import)))
+      (if (i32.and (i32.ge_u (local.get $start) (local.get $from)) (i32.lt_u (local.get $start) (local.get $to)))
+        (then
+          (call $serializeEmit (i32.add (local.get $pointer) (local.get $from)) (i32.sub (local.get $start) (local.get $from)))
+          (local.set $from (i32.load offset=4 (local.get $import)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $imports)))
+    (if (i32.lt_u (local.get $from) (local.get $to))
+      (then (call $serializeEmit (i32.add (local.get $pointer) (local.get $from)) (i32.sub (local.get $to) (local.get $from))))))
+
+  ;; Emits the host value at $entry (a string) with a backslash before each
+  ;; `"` and `\`: an absolute URL's serialization has no control code
+  ;; point, so that is the whole CSS string serialization it needs.
+  (func $cssSheetEmitEscaped (param $entry i32)
+    (local $pointer i32) (local $length i32) (local $index i32) (local $byte i32)
+    (local.set $pointer (call $hostValueText (local.get $entry)))
+    (local.set $length (call $hostValueTextLength (local.get $entry)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 92)))
+        (then (call $serializeEmitByte (i32.const 92))))
+      (call $serializeEmitByte (local.get $byte))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes))))
+
+  (func $cssSheetCompose (param $pointer i32) (param $length i32)
+    (local $index i32) (local $import i32) (local $entry i32) (local $record i32) (local $copied i32)
+    (local.set $entry (call $hostValueAt (i32.const 0)))
+    (block $done (loop $imports
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cssSheetImportCount)))
+      (local.set $import (i32.add (global.get $cssSheetImports) (i32.mul (local.get $index) (i32.const 20))))
+      (if (i32.lt_u (i32.load offset=12 (local.get $import)) (i32.load offset=16 (local.get $import)))
+        (then
+          ;; `@media <media> { <source> }\n`
+          (call $serializeEmit (i32.const 0x036efd11) (i32.const 7))
+          (call $serializeEmit (i32.add (local.get $pointer) (i32.load offset=12 (local.get $import)))
+            (i32.sub (i32.load offset=16 (local.get $import)) (i32.load offset=12 (local.get $import))))
+          (call $serializeEmit (i32.const 0x036efd18) (i32.const 3))
+          (call $serializeEmit (call $hostValueText (local.get $entry)) (call $hostValueTextLength (local.get $entry)))
+          (call $serializeEmit (i32.const 0x036efd1a) (i32.const 3)))
+        (else
+          (call $serializeEmit (call $hostValueText (local.get $entry)) (call $hostValueTextLength (local.get $entry)))
+          (call $serializeEmitByte (i32.const 10))))
+      (local.set $entry (call $hostValueNext (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $imports)))
+    (local.set $record (global.get $cssSheetUrls))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $record) (global.get $cssSheetUrlsEnd)))
+      (if (call $cssSheetRewrites (local.get $record))
+        (then
+          (call $cssSheetEmitSource (local.get $pointer) (local.get $copied) (i32.load offset=$CSS_URL_START (local.get $record)))
+          ;; `url("<absolute>" <modifiers>)`
+          (call $serializeEmit (i32.const 0x036efd0a) (i32.const 5))
+          (call $cssSheetEmitEscaped (local.get $entry))
+          (call $serializeEmit (i32.const 0x036efd0f) (i32.const 1))
+          (call $cssUrlRecordRequestLoad (local.get $record))
+          (if (call $cssUrlRequestModified)
+            (then (call $serializeEmit (call $cssUrlRequestText) (global.get $cssUrlRequestTextLength))))
+          (call $serializeEmit (i32.const 0x036efd10) (i32.const 1))
+          (local.set $entry (call $hostValueNext (local.get $entry)))
+          (local.set $copied (i32.load offset=$CSS_URL_END (local.get $record)))))
+      (local.set $record (call $cssSheetUrlNext (local.get $record)))
+      (br $records)))
+    (call $cssSheetEmitSource (local.get $pointer) (local.get $copied) (local.get $length)))
+
+  ;; The flattened source of the $length bytes of sheet source at $pointer:
+  ;; the source of each imported sheet (in an @media block for an import
+  ;; rule with a media query list), then the sheet's own source without its
+  ;; import rules and with each rewritten url() as url("<absolute URL>").
+  ;; $pieces: a host value list of strings in css_sheet_references order,
+  ;; the flattened source of each import, then the absolute URL of each
+  ;; url(). Standard UTF-8 output.
+  (func (export "css_sheet_flatten") (param $pointer i32) (param $length i32)
+    (param $pieces i32) (param $piecesLength i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (i32.and (call $validByteRange (local.get $pointer) (local.get $length))
+          (call $validByteRange (local.get $pieces) (local.get $piecesLength))))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 25) (local.get $pointer) (local.get $length))
+        (return (i32.const 0))))
+    (call $cssSheetScan (local.get $pointer) (local.get $length))
+    (call $hostValuesBegin (local.get $pieces) (local.get $piecesLength))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (call $cssSheetCompose (local.get $pointer) (local.get $length))
+    (global.set $serializeBuffer (call $allocateTransient (global.get $serializeCursor)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (call $cssSheetCompose (local.get $pointer) (local.get $length))
+    (call $setStringOutput (global.get $serializeBuffer) (global.get $serializeCursor))
+    (i32.const 1))

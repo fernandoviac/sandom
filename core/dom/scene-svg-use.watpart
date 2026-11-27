@@ -1,0 +1,307 @@
+  ;; SVG use instances are scene boxes, not DOM nodes. Kind 18 keeps the
+  ;; outer use handle at +16, its source handle at +24, an owned computed
+  ;; record at +52, and its viewport use box index + 1 at +76. The ordinary
+  ;; element fill and lowering paths run with that record selected. A
+  ;; pattern template is an instance too: its source is the referenced
+  ;; pattern, +76 its role (1 fill, 2 stroke), and its children instances
+  ;; of the pattern content.
+  (global $sceneSvgInstanceCount (mut i32) (i32.const 0))
+  (global $sceneSvgInstanceDepth (mut i32) (i32.const 0))
+  (global $sceneSvgActiveInstance (mut i32) (i32.const 0))
+  (global $sceneSvgInstanceRows (mut i32) (i32.const 0))
+  (global $sceneSvgReferences (mut i32) (i32.const 0))
+  (global $sceneSvgReferenceCount (mut i32) (i32.const 0))
+  (data (i32.const 0x036ef000) "href")
+  (data (i32.const 0x036ef008) "SVG use requires a local fragment reference: ")
+  (data (i32.const 0x036ef040) "SVG use reference was not found: ")
+  (data (i32.const 0x036ef070) "SVG use reference is not SVG content: ")
+  (data (i32.const 0x036ef0a0) "SVG use reference forms a cycle: ")
+  (data (i32.const 0x036ef0d0) "SVG use expansion exceeds 65536 instance rows; reduce repeated references")
+  (data (i32.const 0x036ef120) "SVG use expansion exceeds 256 instance levels; reduce nesting depth")
+  (data (i32.const 0x036ef170) "SVG pattern paint forms a cycle: its content paints with the pattern")
+  (data (i32.const 0x036ef1c0) "SVG mask forms a cycle: its content uses the mask")
+  (data (i32.const 0x036ef200) "An SVG mask element must be the only mask layer; the mask list holds more")
+
+  (func $sceneSvgReferenceError (param $message i32) (param $length i32) (param $attribute i32)
+    (local $output i32) (local $referenceLength i32)
+    (local.set $referenceLength (i32.load offset=40 (local.get $attribute)))
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (local.get $referenceLength))))
+    (memory.copy (local.get $output) (local.get $message) (local.get $length))
+    (memory.copy (i32.add (local.get $output) (local.get $length))
+      (i32.load offset=36 (local.get $attribute)) (local.get $referenceLength))
+    (call $setError (i32.const 9) (local.get $output) (i32.add (local.get $length) (local.get $referenceLength))
+      (i32.const 0) (i32.const 0)))
+
+  (func $sceneSvgInstanceRecord (param $node i32) (result i32)
+    (local $box i32)
+    (if (i32.eqz (global.get $sceneSvgActiveInstance)) (then (return (i32.const 0))))
+    (local.set $box (call $sceneBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))
+    (if (i64.ne (i64.load offset=24 (local.get $box))
+        (call $handleForIndex (call $nodeIndexFromPointer (local.get $node)))) (then (return (i32.const 0))))
+    (i32.load offset=52 (local.get $box)))
+
+  (func $sceneResolvedRecord (param $node i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $sceneSvgInstanceRecord (local.get $node)))
+    (if (local.get $record) (then (return (local.get $record))))
+    (i32.load offset=184 (local.get $node)))
+
+  (func $sceneSvgInstanceReset
+    (local $index i32) (local $box i32)
+    (if (global.get $sceneSvgInstanceCount) (then
+      (block $done (loop $boxes
+        (br_if $done (i32.ge_u (local.get $index) (global.get $sceneBoxCount)))
+        (local.set $box (call $sceneBox (local.get $index)))
+        (if (i32.eq (i32.load (local.get $box)) (i32.const 18))
+          (then (call $computedReleaseRecord (i32.load offset=52 (local.get $box)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $boxes)))))
+    (call $free (global.get $sceneSvgInstanceRows))
+    (global.set $sceneSvgInstanceRows (i32.const 0))
+    (global.set $sceneSvgInstanceCount (i32.const 0))
+    (global.set $sceneSvgInstanceDepth (i32.const 0))
+    (global.set $sceneSvgActiveInstance (i32.const 0))
+    (global.set $sceneSvgReferenceCount (i32.const 0)))
+
+  ;; Called only for a native row of the current build. Retain the flatten
+  ;; queue only when instances exist; it maps rows back to their build box.
+  (func $sceneSvgActivateRow (param $row i32)
+    (global.set $sceneSvgActiveInstance (i32.const 0))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $row) (global.get $SceneBuildBox_kind))) (i32.const 18)) (then
+      (global.set $sceneSvgActiveInstance (i32.add (i32.const 1)
+        (i32.load (i32.add (global.get $sceneSvgInstanceRows)
+          (i32.mul (i32.div_u (i32.sub (local.get $row) (global.get $sceneOutput)) (global.get $SceneBuildBox_SIZE)) (i32.const 4)))))))))
+
+  (func $sceneSvgNewInstance (param $source i64) (param $parentRecord i32) (param $owner i32) (param $viewportUse i32) (result i32)
+    (local $node i32) (local $record i32) (local $boxIndex i32)
+    ;; Stop amplification before allocating a record or another box.
+    (if (i32.ge_u (global.get $sceneSvgInstanceCount) (i32.const 65536)) (then
+      (call $setError (i32.const 9) (i32.const 0x036ef0d0) (i32.const 73)
+        (i32.add (global.get $sceneSvgInstanceCount) (i32.const 1)) (i32.const 65536))
+      (return (i32.const -1))))
+    (local.set $node (call $scopeRequireElement (local.get $source)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const -1))))
+    (call $cascadeBegin)
+    (if (i32.eqz (call $cascadeCollectNode (local.get $node) (local.get $source) (i32.const 0)))
+      (then (return (i32.const -1))))
+    (drop (call $cascadeFinish))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (drop (call $computedResolveNodeRecord (local.get $node) (i32.const 0) (local.get $parentRecord) (i32.const 0)))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (local.set $record (global.get $computedCurrent))
+    (global.set $computedCurrentOwned (i32.const 0))
+    (local.set $boxIndex (call $sceneNewBox (i32.const 18)
+      (i64.load offset=16 (call $sceneBox (local.get $owner))) (local.get $source)))
+    (i32.store offset=12 (call $sceneBox (local.get $boxIndex)) (local.get $owner))
+    (i32.store offset=52 (call $sceneBox (local.get $boxIndex)) (local.get $record))
+    (i32.store offset=76 (call $sceneBox (local.get $boxIndex)) (local.get $viewportUse))
+    (global.set $sceneSvgInstanceCount (i32.add (global.get $sceneSvgInstanceCount) (i32.const 1)))
+    (local.get $boxIndex))
+
+  (func $sceneSvgInstanceChildren (param $boxIndex i32) (param $node i32)
+    (local $childIndex i32) (local $child i32) (local $instance i32) (local $record i32) (local $owner i32)
+    (local.set $record (i32.load offset=52 (call $sceneBox (local.get $boxIndex))))
+    (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))
+    (global.set $sceneMembersInline (i32.const 1))
+    (global.set $sceneMemberElements (i32.const 0))
+    (local.set $childIndex (i32.load offset=20 (local.get $node)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $childIndex)))
+      (local.set $child (call $scopeNode (local.get $childIndex)))
+      (if (i32.eq (i32.load (local.get $child)) (i32.const 1)) (then
+        (global.set $sceneMemberElements (i32.const 1))
+        (local.set $instance (call $sceneSvgNewInstance (call $handleForIndex (local.get $childIndex))
+          (local.get $record) (local.get $owner) (i32.const 0)))
+        (if (global.get $errorKind) (then (return)))
+        (call $sceneAppendChild (local.get $boxIndex) (local.get $instance))))
+      (local.set $childIndex (i32.load offset=32 (local.get $child)))
+      (br $children))))
+
+  (func $sceneSvgUseExpand (param $boxIndex i32) (param $node i32)
+    (local $attribute i32) (local $pointer i32) (local $length i32)
+    (local $rootIndex i32) (local $parentIndex i32) (local $root i32) (local $id i32)
+    (local $target i64) (local $targetNode i32) (local $index i32) (local $owner i32) (local $child i32)
+    (local.set $attribute (call $findAttributeByNamespace (local.get $node) (i32.const 0) (i32.const 0)
+      (i32.const 0x036ef000) (i32.const 4)))
+    (if (i32.eqz (local.get $attribute)) (then
+      (local.set $attribute (call $findAttributeByNamespace (local.get $node) (i32.const 0x036007a0) (i32.const 28)
+        (i32.const 0x036ef000) (i32.const 4)))))
+    (if (i32.eqz (local.get $attribute)) (then (return)))
+    (local.set $pointer (i32.load offset=36 (local.get $attribute)))
+    (local.set $length (i32.load offset=40 (local.get $attribute)))
+    (if (i32.eqz (local.get $length)) (then (return)))
+    (if (i32.ne (i32.load8_u (local.get $pointer)) (i32.const 35)) (then
+      (call $sceneSvgReferenceError (i32.const 0x036ef008) (i32.const 45) (local.get $attribute)) (return)))
+    (local.set $rootIndex (call $nodeIndexFromPointer (local.get $node)))
+    (block $rootFound (loop $ancestors
+      (local.set $parentIndex (i32.load offset=16 (call $scopeNode (local.get $rootIndex))))
+      (br_if $rootFound (i32.eqz (local.get $parentIndex)))
+      (local.set $rootIndex (local.get $parentIndex)) (br $ancestors)))
+    (local.set $root (call $scopeNode (local.get $rootIndex)))
+    (if (i32.eq (i32.load (local.get $root)) (i32.const 1)) (then
+      (local.set $id (call $findAttribute (local.get $root) (i32.const 0x036075a0) (i32.const 2)))
+      (if (local.get $id) (then
+        (if (call $stringsEqual (i32.load offset=36 (local.get $id)) (i32.load offset=40 (local.get $id))
+            (i32.add (local.get $pointer) (i32.const 1)) (i32.sub (local.get $length) (i32.const 1)))
+          (then (local.set $target (call $handleForIndex (local.get $rootIndex)))))))))
+    (if (i64.eqz (local.get $target)) (then
+      (local.set $target (call $elementByIdIn (local.get $rootIndex)
+        (i32.add (local.get $pointer) (i32.const 1)) (i32.sub (local.get $length) (i32.const 1))))))
+    (if (i64.eqz (local.get $target)) (then
+      (call $sceneSvgReferenceError (i32.const 0x036ef040) (i32.const 33) (local.get $attribute)) (return)))
+    (local.set $targetNode (call $scopeRequireElement (local.get $target)))
+    (if (i32.eq (call $sceneSvgTag (local.get $targetNode)) (i32.const -1)) (then
+      (call $sceneSvgReferenceError (i32.const 0x036ef070) (i32.const 38) (local.get $attribute)) (return)))
+    (block $checked (loop $references
+      (br_if $checked (i32.ge_u (local.get $index) (global.get $sceneSvgReferenceCount)))
+      (if (i64.eq (local.get $target)
+          (i64.load (i32.add (global.get $sceneSvgReferences) (i32.mul (local.get $index) (i32.const 8))))) (then
+        (call $sceneSvgReferenceError (i32.const 0x036ef0a0) (i32.const 33) (local.get $attribute)) (return)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $references)))
+    (if (i32.ge_u (global.get $sceneSvgReferenceCount) (i32.const 256)) (then
+      (call $setError (i32.const 9) (i32.const 0x036ef120) (i32.const 67)
+        (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)) (i32.const 256)) (return)))
+    (if (i32.eqz (global.get $sceneSvgReferences))
+      (then (global.set $sceneSvgReferences (call $allocate (i32.const 2048)))))
+    (i64.store (i32.add (global.get $sceneSvgReferences) (i32.mul (global.get $sceneSvgReferenceCount) (i32.const 8))) (local.get $target))
+    (global.set $sceneSvgReferenceCount (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)))
+    ;; The referenced content lies outside the referring element's subtree.
+    (global.set $sceneCacheTaint (i32.const 1))
+    (local.set $owner (local.get $boxIndex))
+    (if (i32.eq (i32.load (call $sceneBox (local.get $boxIndex))) (i32.const 18))
+      (then (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))))
+    (local.set $child (call $sceneSvgNewInstance (local.get $target) (call $sceneBoxRecord (call $sceneBox (local.get $boxIndex)))
+      (local.get $owner) (i32.add (local.get $boxIndex) (i32.const 1))))
+    (if (i32.eqz (global.get $errorKind)) (then
+      (call $sceneAppendChild (local.get $boxIndex) (local.get $child))
+      (call $sceneFillElement (local.get $child))))
+    (global.set $sceneSvgReferenceCount (i32.sub (global.get $sceneSvgReferenceCount) (i32.const 1))))
+
+  ;; A shape's paint that names a pattern (SVG 2 14.3) becomes a template:
+  ;; an instance of the referenced pattern, appended to the shape's box,
+  ;; with role 1 for the fill and 2 for the stroke. The content inherits
+  ;; from the parent of the pattern that holds it, not from the shape. The
+  ;; template's children are instances of that content; the engine paints
+  ;; them once for each tile ($emitSvgPattern). A line has no fill. A
+  ;; pattern that the content of its own template references is a cycle.
+  (func $sceneSvgPatternTemplates (param $boxIndex i32) (param $node i32) (param $tag i32)
+    (local $which i32) (local $target i32) (local $content i32) (local $parent i32)
+    (local $parentRecord i32) (local $owner i32) (local $root i32) (local $handle i64) (local $index i32)
+    (local.set $owner (local.get $boxIndex))
+    (if (i32.eq (i32.load (call $sceneBox (local.get $boxIndex))) (i32.const 18))
+      (then (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))))
+    (block $done (loop $paints
+      (br_if $done (i32.ge_u (local.get $which) (i32.const 2)))
+      (local.set $target (i32.const 0))
+      (if (i32.or (local.get $which) (i32.ne (local.get $tag) (i32.const 4))) (then
+        (if (call $engineSvgStorePaintServer (call $sceneStore (local.get $node))
+            (select (i32.const 0x03607e58) (i32.const 0x03607e50) (local.get $which))
+            (select (i32.const 6) (i32.const 4) (local.get $which))) (then
+          (local.set $target (call $svgPaintTarget (local.get $node) (global.get $cssUrlPointer) (global.get $cssUrlLength)))))))
+      (if (local.get $target) (then
+        (if (i32.eq (call $sceneSvgTag (local.get $target)) (i32.const 17)) (then
+          (if (i32.eqz (call $svgPaintReadChain (local.get $target) (i32.const 1))) (then (return)))
+          (local.set $content (call $svgPaintPatternContent))
+          (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $target))))
+          (local.set $index (i32.const 0))
+          (block $checked (loop $references
+            (br_if $checked (i32.ge_u (local.get $index) (global.get $sceneSvgReferenceCount)))
+            (if (i64.eq (local.get $handle)
+                (i64.load (i32.add (global.get $sceneSvgReferences) (i32.mul (local.get $index) (i32.const 8))))) (then
+              (call $setError (i32.const 9) (i32.const 0x036ef170) (i32.const 68) (i32.const 0) (i32.const 0))
+              (return)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $references)))
+          (if (i32.ge_u (global.get $sceneSvgReferenceCount) (i32.const 256)) (then
+            (call $setError (i32.const 9) (i32.const 0x036ef120) (i32.const 67)
+              (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)) (i32.const 256)) (return)))
+          ;; The template's own record: the content pattern (else the
+          ;; referenced one) cascaded on its parent's record.
+          (if (i32.eqz (local.get $content)) (then (local.set $content (local.get $target))))
+          (local.set $parentRecord (i32.const 0))
+          (local.set $parent (i32.load offset=16 (local.get $content)))
+          (if (local.get $parent) (then
+            (local.set $parent (call $scopeNode (local.get $parent)))
+            (if (i32.eq (i32.load (local.get $parent)) (i32.const 1)) (then
+              (if (i32.eqz (call $styleElementResolve (local.get $parent))) (then (return)))
+              (local.set $parentRecord (global.get $computedCurrent))))))
+          (local.set $root (call $sceneSvgNewInstance (call $handleForIndex (call $nodeIndexFromPointer (local.get $content)))
+            (local.get $parentRecord) (local.get $owner) (i32.add (local.get $which) (i32.const 1))))
+          (if (global.get $errorKind) (then (return)))
+          (i64.store offset=24 (call $sceneBox (local.get $root)) (local.get $handle))
+          (call $sceneAppendChild (local.get $boxIndex) (local.get $root))
+          (if (i32.eqz (global.get $sceneSvgReferences))
+            (then (global.set $sceneSvgReferences (call $allocate (i32.const 2048)))))
+          (i64.store (i32.add (global.get $sceneSvgReferences) (i32.mul (global.get $sceneSvgReferenceCount) (i32.const 8))) (local.get $handle))
+          (global.set $sceneSvgReferenceCount (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)))
+          (global.set $sceneCacheTaint (i32.const 1))
+          (call $sceneFillElement (local.get $root))
+          (global.set $sceneSvgReferenceCount (i32.sub (global.get $sceneSvgReferenceCount) (i32.const 1)))
+          (if (global.get $errorKind) (then (return)))))))
+      (local.set $which (i32.add (local.get $which) (i32.const 1)))
+      (br $paints))))
+
+  ;; An SVG element whose mask names a <mask> (CSS Masking 1 §7) takes a
+  ;; template: an instance of the mask, appended to the element's box with
+  ;; role 3, whose children are instances of the mask's content. The engine
+  ;; paints them as the element's luminance or alpha mask ($emitSvgMask)
+  ;; in place of its CSS mask layers. The reference is the only mask
+  ;; layer: a list with more is an error. A mask that its own content
+  ;; references is a cycle.
+  (func $sceneSvgMaskTemplate (param $boxIndex i32) (param $node i32)
+    (local $store i32) (local $entry i32) (local $slot i32) (local $target i32) (local $parent i32)
+    (local $parentRecord i32) (local $owner i32) (local $root i32) (local $handle i64) (local $index i32)
+    (local.set $store (call $sceneStore (local.get $node)))
+    (local.set $entry (call $imageResourceEntry (local.get $store) (global.get $IMAGE_RESOURCE_MASK)))
+    (local.set $slot (call $paintImageLayerSlot (local.get $store) (local.get $entry) (i32.const 0)))
+    (if (i32.eqz (local.get $slot)) (then (return)))
+    (local.set $target (call $svgPaintTarget (local.get $node)
+      (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot)))
+      (call $fieldImageRequestUrlLength (local.get $slot))))
+    (if (i32.eqz (local.get $target)) (then (return)))
+    (if (i32.ne (call $sceneSvgTag (local.get $target)) (i32.const 18)) (then (return)))
+    (if (i32.gt_u (i32.load offset=28 (local.get $entry)) (i32.const 1)) (then
+      (call $setError (i32.const 9) (i32.const 0x036ef200) (i32.const 73) (i32.const 0) (i32.const 0))
+      (return)))
+    (local.set $owner (local.get $boxIndex))
+    (if (i32.eq (i32.load (call $sceneBox (local.get $boxIndex))) (i32.const 18))
+      (then (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))))
+    (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $target))))
+    (block $checked (loop $references
+      (br_if $checked (i32.ge_u (local.get $index) (global.get $sceneSvgReferenceCount)))
+      (if (i64.eq (local.get $handle)
+          (i64.load (i32.add (global.get $sceneSvgReferences) (i32.mul (local.get $index) (i32.const 8))))) (then
+        (call $setError (i32.const 9) (i32.const 0x036ef1c0) (i32.const 49) (i32.const 0) (i32.const 0))
+        (return)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $references)))
+    (if (i32.ge_u (global.get $sceneSvgReferenceCount) (i32.const 256)) (then
+      (call $setError (i32.const 9) (i32.const 0x036ef120) (i32.const 67)
+        (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)) (i32.const 256)) (return)))
+    ;; The template's own record: the mask cascaded on its parent's record.
+    (local.set $parent (i32.load offset=16 (local.get $target)))
+    (if (local.get $parent) (then
+      (local.set $parent (call $scopeNode (local.get $parent)))
+      (if (i32.eq (i32.load (local.get $parent)) (i32.const 1)) (then
+        (if (i32.eqz (call $styleElementResolve (local.get $parent))) (then (return)))
+        (local.set $parentRecord (global.get $computedCurrent))))))
+    (local.set $root (call $sceneSvgNewInstance (local.get $handle) (local.get $parentRecord) (local.get $owner)
+      (global.get $ENGINE_SVG_PATTERN_ROLE_SVG_MASK)))
+    (if (global.get $errorKind) (then (return)))
+    (i64.store offset=24 (call $sceneBox (local.get $root)) (local.get $handle))
+    (call $sceneAppendChild (local.get $boxIndex) (local.get $root))
+    (if (i32.eqz (global.get $sceneSvgReferences))
+      (then (global.set $sceneSvgReferences (call $allocate (i32.const 2048)))))
+    (i64.store (i32.add (global.get $sceneSvgReferences) (i32.mul (global.get $sceneSvgReferenceCount) (i32.const 8))) (local.get $handle))
+    (global.set $sceneSvgReferenceCount (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)))
+    (global.set $sceneCacheTaint (i32.const 1))
+    (call $sceneFillElement (local.get $root))
+    (global.set $sceneSvgReferenceCount (i32.sub (global.get $sceneSvgReferenceCount) (i32.const 1))))
+
+  ;; The element whose children an instance of $node holds: for a pattern
+  ;; template, the pattern of its href chain with the content (SVG 2 14.3);
+  ;; else $node.
+  (func $sceneSvgInstanceContent (param $node i32) (result i32)
+    (local $content i32)
+    (if (i32.ne (call $sceneSvgTag (local.get $node)) (i32.const 17)) (then (return (local.get $node))))
+    (if (i32.eqz (call $svgPaintReadChain (local.get $node) (i32.const 1))) (then (return (local.get $node))))
+    (local.set $content (call $svgPaintPatternContent))
+    (select (local.get $content) (local.get $node) (local.get $content)))

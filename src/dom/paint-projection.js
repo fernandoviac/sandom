@@ -16,8 +16,8 @@ const paint = (name) => layoutConstant(`PAINT_${name}`);
 const fields = (prefix, names) => Object.freeze(Object.fromEntries(names.map((name) => [name, paint(`${prefix}_${name}`)])));
 const INPUT = fields("INPUT", [
   "HEADER_SIZE", "COMMANDS", "COMMAND_LENGTH", "GLYPHS", "GLYPH_LENGTH", "NODE_COUNT", "NODES", "WIDTH", "HEIGHT",
-  "SCENE_ROWS", "SCENE_ROW_COUNT", "SCENE_CHILDREN", "SCENE_CHILD_COUNT", "NODE_SIZE", "NODE_RUN", "NODE_RUN_LENGTH",
-  "NODE_RUN_SOURCE", "NODE_SCENE_SOURCE",
+  "SCENE_ROWS", "SCENE_ROW_COUNT", "SCENE_CHILDREN", "SCENE_CHILD_COUNT", "SCROLL_TABLE", "SCROLL_ENTRY_COUNT",
+  "DEVICE_SCALE", "NODE_SIZE", "NODE_RUN", "NODE_RUN_LENGTH", "NODE_RUN_SOURCE", "NODE_SCENE_SOURCE",
 ]);
 const SCENE_ROW = fields("SCENE_ROW", ["SIZE", "FIRST", "COUNT"]);
 const HEADER = fields("HEADER", [
@@ -301,6 +301,25 @@ function paintFacade(core, handle) {
         return view.getUint32(block + HEADER.COMMAND_COUNT, true);
       },
     },
+    // The paint extent (paint_extent): the rectangle, in the frame's CSS px,
+    // that holds every pixel the record's operations paint, or null when
+    // they paint none. Throws when an operation's ink is unknown to the
+    // record.
+    paintExtent: {
+      value() {
+        core.status("paint_extent", handle);
+        const view = core.output("paint_extent");
+        if (view.getUint32(32, true) === 0) return null;
+        const left = view.getFloat64(0, true);
+        const top = view.getFloat64(8, true);
+        return Object.freeze({
+          x: left,
+          y: top,
+          width: view.getFloat64(16, true) - left,
+          height: view.getFloat64(24, true) - top,
+        });
+      },
+    },
     handle: { value: handle },
     // Frees the record; a later read throws.
     release: {
@@ -318,18 +337,21 @@ function paintFacade(core, handle) {
 }
 
 // Captures the paint command record of one frame: its command bytes, its
-// glyph entries, the scene nodes it emitted, their prepared text runs (null
-// for a node without one), the scene tree (`sceneChildren`: the child scene
-// rows of each scene row), and the scene size. A span is either bytes that
-// the host copies into the core once, or `{ pointer, length }` of bytes
-// already in the core's memory; a run carries its `sourceId`. The core
-// decodes them.
-export function capturePaintRecord(core, { commands, glyphs, nodes, textRuns, sceneChildren, width, height }) {
+// glyph entries, its scroll table (f32 x and y offsets per entry), the
+// scene nodes it emitted, their prepared text runs (null for a node without
+// one), the scene tree (`sceneChildren`: the child scene rows of each scene
+// row), the scene size and the device scale it rasters at. A span is either
+// bytes that the host copies into the core once, or `{ pointer, length }` of
+// bytes already in the core's memory; a run carries its `sourceId`. The
+// core decodes them.
+export function capturePaintRecord(core, {
+  commands, glyphs, scrollTable, nodes, textRuns, sceneChildren, width, height, deviceScale,
+}) {
   identifyCore(core);
   const nodeCount = nodes.length;
   const lengthOf = (span) => span instanceof Uint8Array ? span.byteLength : span.length;
   let copiedLength = 0;
-  for (const span of [commands, glyphs, ...textRuns.map((run) => run?.bytes)]) {
+  for (const span of [commands, glyphs, scrollTable, ...textRuns.map((run) => run?.bytes)]) {
     if (span instanceof Uint8Array) copiedLength += span.byteLength;
   }
   const childCount = sceneChildren.reduce((total, children) => total + children.length, 0);
@@ -353,6 +375,9 @@ export function capturePaintRecord(core, { commands, glyphs, nodes, textRuns, sc
   view.setUint32(input + INPUT.COMMAND_LENGTH, lengthOf(commands), true);
   view.setUint32(input + INPUT.GLYPHS, place(glyphs), true);
   view.setUint32(input + INPUT.GLYPH_LENGTH, lengthOf(glyphs), true);
+  view.setUint32(input + INPUT.SCROLL_TABLE, place(scrollTable), true);
+  view.setUint32(input + INPUT.SCROLL_ENTRY_COUNT, lengthOf(scrollTable) >>> 3, true);
+  view.setFloat64(input + INPUT.DEVICE_SCALE, deviceScale, true);
   view.setUint32(input + INPUT.NODE_COUNT, nodeCount, true);
   view.setUint32(input + INPUT.NODES, input + nodesOffset, true);
   view.setFloat64(input + INPUT.WIDTH, width, true);

@@ -1,0 +1,680 @@
+  ;; Native SVG path identities, source bounds, and atlas requests. Retained
+  ;; publications own their fill/stroke index pairs. Hosts generate requested
+  ;; fields; the core joins their native atlas metrics to the source rows.
+  ;;
+  ;; A path definition row is 48 bytes: u32 path index, u32 path pointer,
+  ;; u32 path length (SVG path data, UTF-8), u32 fill rule (0 nonzero, 1
+  ;; evenodd), u32 stroke present, f32 stroke width, u32 cap (0 butt, 1
+  ;; round, 2 square), u32 join (0 miter, 1 round, 2 bevel), f32 miter limit,
+  ;; u32 dash pointer (f32 values), u32 dash count, f32 dash phase. The
+  ;; pointers stay valid while the core lives.
+
+  (data (i32.const 0x036af880) "a lowered SVG shape outline has no native path definition")
+  (data (i32.const 0x036af8c0) "SVG path limit reached; reduce distinct paths")
+  (data (i32.const 0x036af900) "invalid SVG path data; use M L H V C S Q T A Z")
+  (data (i32.const 0x036af980) "SVG stroke bounds need a native atlas entry; satisfy path requests")
+  (data (i32.const 0x036afa00) "the drawn path index has no native path definition")
+  (data (i32.const 0x036afa80) "the command stream holds a malformed command")
+
+  ;; The outline verbs of glyph_outline_extract (glyph-outlines.watpart),
+  ;; move, line, quadratic, cubic and close: their path letters, then their
+  ;; point counts.
+  (data (i32.const 0x036afaf4) "MLQCZ")
+  (data (i32.const 0x036afaf9) "\01\01\02\03\00")
+  (data (i32.const 0x036af940) "a color glyph outline holds an unknown verb")
+
+  ;; Path entries: the SvgPathDefinition fields from dataPointer on, u32
+  ;; supplied, then the four f64 bounds (x minimum, y minimum, x maximum,
+  ;; y maximum) of the path ($svgPathMeasure): its commands' rectangles map
+  ;; onto them, and its atlas entries hold them.
+  ;; Immutable hit-contour and stroke-cell vector pointers follow at 80/84,
+  ;; and at 88 a fill's thinnest contour as an f32 ($svgPathThinnest: 0
+  ;; before it is measured). The stroked word is a kind: 0 a fill, 1 a
+  ;; stroke, 2 a non-scaling stroke (vector-effect: non-scaling-stroke),
+  ;; whose width, dashes and phase are in host pixels. A non-scaling stroke
+  ;; draws from device coverage rasters only (path-device-coverage.watpart),
+  ;; and its bounds are those of its centerline. A stroke is supplied once
+  ;; its metric entry gave the four f64 bounds of its outline at 104, its
+  ;; geometry box ($renderer_engine_svgPathStrokeBox); the other kinds are
+  ;; supplied when they are made.
+  ;;
+  ;; Entries are released (path-collection.watpart): u32 @92 is the
+  ;; collection epoch that last found the entry in use, u32 @96 its state
+  ;; (SVG_PATH_ENTRY_PINNED, SVG_PATH_ENTRY_FREE), and u32 @100 the
+  ;; generation of its index, which changes when a released index names a
+  ;; new entry. A freed index waits on $svgPathFreeList for its next entry.
+  (global $SVG_PATH_ENTRY_SIZE i32 (i32.const 136))
+  (global $SVG_PATH_ENTRY_PINNED i32 (i32.const 1))
+  (global $SVG_PATH_ENTRY_FREE i32 (i32.const 2))
+  (global $svgPathFreeList (mut i32) (i32.const 0))
+  (global $svgPathFreeCount (mut i32) (i32.const 0))
+  (global $svgPathFreeCapacity (mut i32) (i32.const 0))
+  (global $svgPathEpoch (mut i32) (i32.const 1))
+  (global $svgPathEntries (mut i32) (i32.const 0))
+  (global $svgPathEntryCount (mut i32) (i32.const 0))
+  (global $svgPathEntryCapacity (mut i32) (i32.const 0))
+  (global $svgPathOutput (mut i32) (i32.const 0))
+  (global $svgPathOutputCapacity (mut i32) (i32.const 0))
+  ;; The path data of each color glyph path slot (engine-color-glyph.watpart
+  ;; $cgPathSlot), written on its first draw: per slot 12 bytes, the slot's
+  ;; key (font index << 16 | glyph) plus 1 (0 for none), and the pointer and
+  ;; length of the data.
+  (global $svgPathGlyphDefinitions (mut i32) (i32.const 0))
+  (global $svgPathGlyphCapacity (mut i32) (i32.const 0))
+  ;; The path data of each text stroke slot (engine-text-stroke.watpart
+  ;; $tsSlot), in the same 12-byte records.
+  (global $svgPathStrokeDefinitions (mut i32) (i32.const 0))
+  (global $svgPathStrokeCapacity (mut i32) (i32.const 0))
+  ;; The buffer path data the core writes is written in: a color glyph
+  ;; outline, or the outline of an SVG shape lowered to a path. Its user
+  ;; copies it before the buffer is written again.
+  (global $svgPathText (mut i32) (i32.const 0))
+  (global $svgPathTextLength (mut i32) (i32.const 0))
+  (global $svgPathTextCapacity (mut i32) (i32.const 0))
+
+  (func $svgPathEntry (param $index i32) (result i32)
+    (i32.add (global.get $svgPathEntries) (i32.mul (local.get $index) (global.get $SVG_PATH_ENTRY_SIZE))))
+
+  ;; An output region of $bytes, kept between calls.
+  (func $svgPathOutputReserve (param $bytes i32) (result i32)
+    (if (i32.gt_u (local.get $bytes) (global.get $svgPathOutputCapacity))
+      (then
+        (call $free (global.get $svgPathOutput))
+        (global.set $svgPathOutputCapacity (i32.shl (local.get $bytes) (i32.const 1)))
+        (global.set $svgPathOutput (call $allocate (global.get $svgPathOutputCapacity)))))
+    (global.get $svgPathOutput))
+
+  (func $svgPathDashesEqual (param $entry i32) (param $request i32) (param $count i32) (result i32)
+    (local $index i32) (local $stored i32) (local $source i32)
+    (if (i32.ne (i32.load offset=36 (local.get $entry)) (local.get $count)) (then (return (i32.const 0))))
+    (local.set $stored (i32.load offset=32 (local.get $entry)))
+    (local.set $source (i32.load (i32.add (local.get $request) (global.get $EngineSvgRequest_dashArray))))
+    (block $equal (loop $dashes
+      (br_if $equal (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.ne (i32.load (i32.add (local.get $stored) (i32.shl (local.get $index) (i32.const 2))))
+        (i32.reinterpret_f32 (f32.demote_f64 (f64.load (i32.add (local.get $source) (i32.shl (local.get $index) (i32.const 3)))))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $dashes)))
+    (i32.const 1))
+
+  ;; The entries by the hash of their path text: open addressing over entry
+  ;; indices plus 1 (0 empty), $svgPathIndexSlots a power of two at least
+  ;; twice the entry count. Entries are never removed once indexed.
+  (global $svgPathIndex (mut i32) (i32.const 0))
+  (global $svgPathIndexSlots (mut i32) (i32.const 0))
+  (func $svgPathIndexInsert (param $index i32)
+    (local $entry i32) (local $slot i32)
+    (local.set $entry (call $svgPathEntry (local.get $index)))
+    (local.set $slot (call $storeNameHash (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))))
+    (loop $probe
+      (local.set $slot (i32.and (local.get $slot) (i32.sub (global.get $svgPathIndexSlots) (i32.const 1))))
+      (if (i32.load (i32.add (global.get $svgPathIndex) (i32.shl (local.get $slot) (i32.const 2))))
+        (then (local.set $slot (i32.add (local.get $slot) (i32.const 1))) (br $probe))))
+    (i32.store (i32.add (global.get $svgPathIndex) (i32.shl (local.get $slot) (i32.const 2)))
+      (i32.add (local.get $index) (i32.const 1))))
+  ;; Indexes entry $index, first growing the table to keep it at most half
+  ;; full.
+  (func $svgPathIndexAdd (param $index i32)
+    (local $slots i32) (local $each i32)
+    (if (i32.lt_u (global.get $svgPathIndexSlots) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 1)))
+      (then
+        (local.set $slots (select (global.get $svgPathIndexSlots) (i32.const 64) (global.get $svgPathIndexSlots)))
+        (block $sized (loop $grow
+          (br_if $sized (i32.ge_u (local.get $slots) (i32.shl (i32.add (local.get $index) (i32.const 1)) (i32.const 2))))
+          (local.set $slots (i32.shl (local.get $slots) (i32.const 1))) (br $grow)))
+        (call $free (global.get $svgPathIndex))
+        (global.set $svgPathIndexSlots (local.get $slots))
+        (global.set $svgPathIndex (call $allocate (i32.shl (local.get $slots) (i32.const 2))))
+        (memory.fill (global.get $svgPathIndex) (i32.const 0) (i32.shl (local.get $slots) (i32.const 2)))
+        (block $rebuilt (loop $entries
+          (br_if $rebuilt (i32.ge_u (local.get $each) (global.get $svgPathEntryCount)))
+          (if (i32.and (i32.ne (local.get $each) (local.get $index))
+                (i32.eqz (i32.and (i32.load offset=96 (call $svgPathEntry (local.get $each))) (global.get $SVG_PATH_ENTRY_FREE))))
+            (then (call $svgPathIndexInsert (local.get $each))))
+          (local.set $each (i32.add (local.get $each) (i32.const 1))) (br $entries)))))
+    (call $svgPathIndexInsert (local.get $index)))
+
+  ;; The index of the entry for the path at $path with the request
+  ;; $request's fill rule and, when $stroke, its stroke; a new entry owns
+  ;; copies of the path and the dashes.
+  (func $svgPathEntryFor (param $path i32) (param $length i32) (param $request i32) (param $stroke i32) (result i32)
+    (local $fillRule i32) (local $width f32) (local $cap i32) (local $join i32) (local $miterLimit f32)
+    (local $dashes i32) (local $dashCount i32) (local $dashPhase f32) (local $index i32) (local $entry i32)
+    (local $grown i32) (local $dash i32) (local $copy i32) (local $slot i32) (local $mark i32)
+    (local $reused i32) (local $generation i32)
+    ;; Path data with an error registers its valid prefix, so a drawing,
+    ;; its bounds and its hit test all follow SVG 2 error handling.
+    (local.set $length (call $svgPathValidLength (local.get $path) (local.get $length)))
+    (local.set $fillRule (i32.load (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule))))
+    (local.set $miterLimit (f32.const 4))
+    (if (local.get $stroke)
+      (then
+        (local.set $width (f32.demote_f64 (f64.load (i32.add (local.get $request) (global.get $EngineSvgRequest_width)))))
+        (local.set $cap (i32.load (i32.add (local.get $request) (global.get $EngineSvgRequest_cap))))
+        (local.set $join (i32.load (i32.add (local.get $request) (global.get $EngineSvgRequest_join))))
+        (local.set $miterLimit (f32.demote_f64 (f64.load (i32.add (local.get $request) (global.get $EngineSvgRequest_miterLimit)))))
+        (local.set $dashCount (i32.load (i32.add (local.get $request) (global.get $EngineSvgRequest_dashCount))))
+        (local.set $dashPhase (f32.demote_f64 (f64.load (i32.add (local.get $request) (global.get $EngineSvgRequest_dashPhase)))))
+        (if (i32.load (i32.add (local.get $request) (global.get $EngineSvgRequest_nonScalingStroke)))
+          (then (local.set $stroke (i32.const 2))))))
+    (if (global.get $svgPathIndexSlots) (then
+      (local.set $slot (call $storeNameHash (local.get $path) (local.get $length)))
+      (block $missing (loop $probe
+        (local.set $slot (i32.and (local.get $slot) (i32.sub (global.get $svgPathIndexSlots) (i32.const 1))))
+        (local.set $mark (i32.load (i32.add (global.get $svgPathIndex) (i32.shl (local.get $slot) (i32.const 2)))))
+        (br_if $missing (i32.eqz (local.get $mark)))
+        (local.set $index (i32.sub (local.get $mark) (i32.const 1)))
+        (local.set $entry (call $svgPathEntry (local.get $index)))
+        (if (i32.and
+              (i32.and
+                (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $path) (local.get $length))
+                (i32.and (i32.eq (i32.load offset=8 (local.get $entry)) (local.get $fillRule))
+                  (i32.eq (i32.load offset=12 (local.get $entry)) (local.get $stroke))))
+              (i32.and
+                (i32.and
+                  (i32.and (f32.eq (f32.load offset=16 (local.get $entry)) (local.get $width))
+                    (i32.eq (i32.load offset=20 (local.get $entry)) (local.get $cap)))
+                  (i32.and (i32.eq (i32.load offset=24 (local.get $entry)) (local.get $join))
+                    (f32.eq (f32.load offset=28 (local.get $entry)) (local.get $miterLimit))))
+                (i32.and
+                  (call $svgPathDashesEqual (local.get $entry) (local.get $request) (local.get $dashCount))
+                  (f32.eq (f32.load offset=40 (local.get $entry)) (local.get $dashPhase)))))
+          (then
+            (i32.store offset=92 (local.get $entry) (global.get $svgPathEpoch))
+            (return (local.get $index))))
+        (local.set $slot (i32.add (local.get $slot) (i32.const 1))) (br $probe)))))
+    (if (i32.and (i32.eqz (global.get $svgPathFreeCount)) (i32.ge_u (global.get $svgPathEntryCount) (i32.const 32768))) (then
+      (call $setError (i32.const 9) (i32.const 0x036af8c0) (i32.const 45)
+        (i32.add (global.get $svgPathEntryCount) (i32.const 1)) (i32.const 32768))
+      (return (i32.const -1))))
+    (if (local.get $dashCount) (then
+      (local.set $dashes (call $allocate (i32.shl (local.get $dashCount) (i32.const 2))))
+      (block $converted (loop $convert
+        (br_if $converted (i32.ge_u (local.get $dash) (local.get $dashCount)))
+        (f32.store (i32.add (local.get $dashes) (i32.shl (local.get $dash) (i32.const 2)))
+          (f32.demote_f64 (f64.load (i32.add (i32.load (i32.add (local.get $request) (global.get $EngineSvgRequest_dashArray)))
+            (i32.shl (local.get $dash) (i32.const 3))))))
+        (local.set $dash (i32.add (local.get $dash) (i32.const 1))) (br $convert)))))
+    (local.set $reused (i32.ne (global.get $svgPathFreeCount) (i32.const 0)))
+    (if (local.get $reused)
+      (then
+        (global.set $svgPathFreeCount (i32.sub (global.get $svgPathFreeCount) (i32.const 1)))
+        (local.set $index (i32.load (i32.add (global.get $svgPathFreeList) (i32.shl (global.get $svgPathFreeCount) (i32.const 2))))))
+      (else
+        (if (i32.eq (global.get $svgPathEntryCount) (global.get $svgPathEntryCapacity))
+          (then
+            (global.set $svgPathEntryCapacity
+              (select (i32.const 16) (i32.shl (global.get $svgPathEntryCapacity) (i32.const 1)) (i32.eqz (global.get $svgPathEntryCapacity))))
+            (local.set $grown (call $allocate (i32.mul (global.get $svgPathEntryCapacity) (global.get $SVG_PATH_ENTRY_SIZE))))
+            (memory.copy (local.get $grown) (global.get $svgPathEntries)
+              (i32.mul (global.get $svgPathEntryCount) (global.get $SVG_PATH_ENTRY_SIZE)))
+            (call $free (global.get $svgPathEntries))
+            (global.set $svgPathEntries (local.get $grown))))
+        (local.set $index (global.get $svgPathEntryCount))
+        (global.set $svgPathEntryCount (i32.add (local.get $index) (i32.const 1)))
+        (memory.fill (call $svgPathEntry (local.get $index)) (i32.const 0) (global.get $SVG_PATH_ENTRY_SIZE))))
+    (local.set $entry (call $svgPathEntry (local.get $index)))
+    ;; A released index keeps its generation word; the rest starts empty.
+    (local.set $generation (i32.load offset=100 (local.get $entry)))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $SVG_PATH_ENTRY_SIZE))
+    (i32.store offset=100 (local.get $entry) (local.get $generation))
+    (i32.store offset=92 (local.get $entry) (global.get $svgPathEpoch))
+    (local.set $copy (call $allocate (select (local.get $length) (i32.const 1) (local.get $length))))
+    (memory.copy (local.get $copy) (local.get $path) (local.get $length))
+    (i32.store (local.get $entry) (local.get $copy))
+    (i32.store offset=4 (local.get $entry) (local.get $length))
+    (i32.store offset=8 (local.get $entry) (local.get $fillRule))
+    (i32.store offset=12 (local.get $entry) (local.get $stroke))
+    (f32.store offset=16 (local.get $entry) (local.get $width))
+    (i32.store offset=20 (local.get $entry) (local.get $cap))
+    (i32.store offset=24 (local.get $entry) (local.get $join))
+    (f32.store offset=28 (local.get $entry) (local.get $miterLimit))
+    (i32.store offset=32 (local.get $entry) (local.get $dashes))
+    (i32.store offset=36 (local.get $entry) (local.get $dashCount))
+    (f32.store offset=40 (local.get $entry) (local.get $dashPhase))
+    ;; Every entry measures its bounds here ($svgPathMeasure). An entry
+    ;; that cannot be measured gives its index back.
+    (if (i32.eqz (call $svgPathMeasure (local.get $entry))) (then
+      (call $free (local.get $copy))
+      (call $free (local.get $dashes))
+      (i32.store (local.get $entry) (i32.const 0))
+      (i32.store offset=32 (local.get $entry) (i32.const 0))
+      (i32.store offset=96 (local.get $entry) (global.get $SVG_PATH_ENTRY_FREE))
+      (call $svgPathFreeListPush (local.get $index))
+      (return (i32.const -1))))
+    (call $svgPathIndexAdd (local.get $index))
+    (local.get $index))
+
+  ;; Puts released index $index on the free list.
+  (func $svgPathFreeListPush (param $index i32)
+    (local $grown i32)
+    (if (i32.eq (global.get $svgPathFreeCount) (global.get $svgPathFreeCapacity)) (then
+      (global.set $svgPathFreeCapacity
+        (select (i32.const 64) (i32.shl (global.get $svgPathFreeCapacity) (i32.const 1)) (i32.eqz (global.get $svgPathFreeCapacity))))
+      (local.set $grown (call $allocate (i32.shl (global.get $svgPathFreeCapacity) (i32.const 2))))
+      (memory.copy (local.get $grown) (global.get $svgPathFreeList) (i32.shl (global.get $svgPathFreeCount) (i32.const 2)))
+      (call $free (global.get $svgPathFreeList))
+      (global.set $svgPathFreeList (local.get $grown))))
+    (i32.store (i32.add (global.get $svgPathFreeList) (i32.shl (global.get $svgPathFreeCount) (i32.const 2))) (local.get $index))
+    (global.set $svgPathFreeCount (i32.add (global.get $svgPathFreeCount) (i32.const 1))))
+
+  (func $svgPathDefinitionWord (param $target i32) (param $field i32) (param $value i32)
+    (i32.store (i32.add (local.get $target) (local.get $field)) (local.get $value)))
+  (func $svgPathDefinitionFloat (param $target i32) (param $field i32) (param $value f32)
+    (f32.store (i32.add (local.get $target) (local.get $field)) (local.get $value)))
+
+  ;; Writes the SvgPathDefinition record of path index $index at $target.
+  (func $svgPathWriteDefinition (param $index i32) (param $target i32)
+    (memory.fill (local.get $target) (i32.const 0) (global.get $SvgPathDefinition_SIZE))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_index) (local.get $index))
+    (memory.copy (i32.add (local.get $target) (global.get $SvgPathDefinition_dataPointer)) (call $svgPathEntry (local.get $index))
+      (i32.sub (global.get $SvgPathDefinition_deviceCoverage) (global.get $SvgPathDefinition_dataPointer))))
+
+  ;; Writes the SvgPathDefinition record of path index $path at $target for
+  ;; the $length bytes of path data at $data, filled nonzero without a
+  ;; stroke.
+  (func $svgPathWriteFilledDefinition (param $path i32) (param $target i32) (param $data i32) (param $length i32)
+    (memory.fill (local.get $target) (i32.const 0) (global.get $SvgPathDefinition_SIZE))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_index) (local.get $path))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_dataPointer) (local.get $data))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_dataLength) (local.get $length))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_miterLimit) (f32.const 4)))
+
+  ;; $length bytes appended to $svgPathText; returns where they go.
+  (func $svgPathTextReserve (param $length i32) (result i32)
+    (local $grown i32) (local $at i32)
+    (if (i32.gt_u (i32.add (global.get $svgPathTextLength) (local.get $length)) (global.get $svgPathTextCapacity))
+      (then
+        (global.set $svgPathTextCapacity
+          (i32.shl (i32.add (global.get $svgPathTextLength) (i32.add (local.get $length) (i32.const 256))) (i32.const 1)))
+        (local.set $grown (call $allocate (global.get $svgPathTextCapacity)))
+        (memory.copy (local.get $grown) (global.get $svgPathText) (global.get $svgPathTextLength))
+        (call $free (global.get $svgPathText))
+        (global.set $svgPathText (local.get $grown))))
+    (local.set $at (i32.add (global.get $svgPathText) (global.get $svgPathTextLength)))
+    (global.set $svgPathTextLength (i32.add (global.get $svgPathTextLength) (local.get $length)))
+    (local.get $at))
+
+  ;; Appends $value as ECMAScript Number::toString writes it.
+  (func $svgPathTextAppendNumber (param $value f64)
+    (local $text i32) (local $length i32)
+    (local.set $text (call $cssNumberText (local.get $value)))
+    (local.set $length (global.get $cssNumberTextLength))
+    (memory.copy (call $svgPathTextReserve (local.get $length)) (local.get $text) (local.get $length)))
+
+  ;; Appends path command $letter, after a space unless it is the first.
+  (func $svgPathTextCommand (param $letter i32)
+    (if (global.get $svgPathTextLength) (then (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 32))))
+    (i32.store8 (call $svgPathTextReserve (i32.const 1)) (local.get $letter)))
+
+  ;; Appends a space and $value.
+  (func $svgPathTextValue (param $value f64)
+    (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 32))
+    (call $svgPathTextAppendNumber (local.get $value)))
+
+  ;; Appends command $letter (M or L) to the point ($x, $y).
+  (func $svgPathTextPoint (param $letter i32) (param $x f64) (param $y f64)
+    (call $svgPathTextCommand (local.get $letter))
+    (call $svgPathTextValue (local.get $x))
+    (call $svgPathTextValue (local.get $y)))
+
+  ;; Appends a clockwise elliptical arc of radii $rx and $ry, no rotation,
+  ;; the small arc, to ($x, $y).
+  (func $svgPathTextArc (param $rx f64) (param $ry f64) (param $x f64) (param $y f64)
+    (call $svgPathTextCommand (i32.const 65))
+    (call $svgPathTextValue (local.get $rx))
+    (call $svgPathTextValue (local.get $ry))
+    (call $svgPathTextValue (f64.const 0))
+    (call $svgPathTextValue (f64.const 0))
+    (call $svgPathTextValue (f64.const 1))
+    (call $svgPathTextValue (local.get $x))
+    (call $svgPathTextValue (local.get $y)))
+
+  ;; Writes in $svgPathText the outline of an SVG shape the core lowered to
+  ;; a path ($engineSvgShape: its stroke dashes or names a paint server),
+  ;; from its geometry entry at $geometry (engine_record_svg_shape_geometry)
+  ;; and its scene SVG tag $tag (1 rect, 2 circle, 3 ellipse, 4 line). Each
+  ;; outline starts where SVG's equivalent path starts and runs clockwise,
+  ;; which lays out its dashes. A shape without an outline (a zero width, height
+  ;; or radius) writes nothing and renders nothing. Returns 1; 0 for
+  ;; another tag.
+  (func $svgPathWriteShapeOutline (param $tag i32) (param $geometry i32) (result i32)
+    (call $svgPathWriteShapeValues (local.get $tag)
+      (f64.promote_f32 (f32.load (local.get $geometry)))
+      (f64.promote_f32 (f32.load offset=4 (local.get $geometry)))
+      (f64.promote_f32 (f32.load offset=8 (local.get $geometry)))
+      (f64.promote_f32 (f32.load offset=12 (local.get $geometry)))
+      (f64.promote_f32 (f32.load offset=16 (local.get $geometry)))
+      (f64.promote_f32 (f32.load offset=20 (local.get $geometry)))))
+
+  (func $svgPathWriteShapeValues (param $tag i32)
+    (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $rx f64) (param $ry f64) (result i32)
+    (global.set $svgPathTextLength (i32.const 0))
+    ;; A line: x1 y1 x2 y2.
+    (if (i32.eq (local.get $tag) (i32.const 4))
+      (then
+        (call $svgPathTextPoint (i32.const 77) (local.get $a) (local.get $b))
+        (call $svgPathTextPoint (i32.const 76) (local.get $c) (local.get $d))
+        (return (i32.const 1))))
+    ;; A circle (cx cy r) or an ellipse (cx cy rx ry): two half arcs from
+    ;; the 3 o'clock point, since one full arc ends where it starts, which
+    ;; SVG skips.
+    (if (i32.or (i32.eq (local.get $tag) (i32.const 2)) (i32.eq (local.get $tag) (i32.const 3)))
+      (then
+        (local.set $rx (local.get $c))
+        (local.set $ry (select (local.get $c) (local.get $d) (i32.eq (local.get $tag) (i32.const 2))))
+        (if (i32.or (i32.eqz (f64.gt (local.get $rx) (f64.const 0))) (i32.eqz (f64.gt (local.get $ry) (f64.const 0))))
+          (then (return (i32.const 1))))
+        (call $svgPathTextPoint (i32.const 77) (f64.add (local.get $a) (local.get $rx)) (local.get $b))
+        (call $svgPathTextArc (local.get $rx) (local.get $ry) (f64.sub (local.get $a) (local.get $rx)) (local.get $b))
+        (call $svgPathTextArc (local.get $rx) (local.get $ry) (f64.add (local.get $a) (local.get $rx)) (local.get $b))
+        (call $svgPathTextCommand (i32.const 90))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $tag) (i32.const 1)) (then (return (i32.const 0))))
+    ;; A rect: x y width height rx ry, each radius clamped to half its side.
+    (if (i32.or (i32.eqz (f64.gt (local.get $c) (f64.const 0))) (i32.eqz (f64.gt (local.get $d) (f64.const 0))))
+      (then (return (i32.const 1))))
+    (local.set $rx (f64.min (local.get $rx) (f64.div (local.get $c) (f64.const 2))))
+    (local.set $ry (f64.min (local.get $ry) (f64.div (local.get $d) (f64.const 2))))
+    (if (i32.or (i32.eqz (f64.gt (local.get $rx) (f64.const 0))) (i32.eqz (f64.gt (local.get $ry) (f64.const 0))))
+      (then
+        (call $svgPathTextPoint (i32.const 77) (local.get $a) (local.get $b))
+        (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $a) (local.get $c)) (local.get $b))
+        (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $a) (local.get $c)) (f64.add (local.get $b) (local.get $d)))
+        (call $svgPathTextPoint (i32.const 76) (local.get $a) (f64.add (local.get $b) (local.get $d)))
+        (call $svgPathTextCommand (i32.const 90))
+        (return (i32.const 1))))
+    ;; From the end of the top-left corner's arc.
+    (call $svgPathTextPoint (i32.const 77) (f64.add (local.get $a) (local.get $rx)) (local.get $b))
+    (call $svgPathTextPoint (i32.const 76) (f64.sub (f64.add (local.get $a) (local.get $c)) (local.get $rx)) (local.get $b))
+    (call $svgPathTextArc (local.get $rx) (local.get $ry) (f64.add (local.get $a) (local.get $c)) (f64.add (local.get $b) (local.get $ry)))
+    (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $a) (local.get $c)) (f64.sub (f64.add (local.get $b) (local.get $d)) (local.get $ry)))
+    (call $svgPathTextArc (local.get $rx) (local.get $ry)
+      (f64.sub (f64.add (local.get $a) (local.get $c)) (local.get $rx)) (f64.add (local.get $b) (local.get $d)))
+    (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $a) (local.get $rx)) (f64.add (local.get $b) (local.get $d)))
+    (call $svgPathTextArc (local.get $rx) (local.get $ry) (local.get $a) (f64.sub (f64.add (local.get $b) (local.get $d)) (local.get $ry)))
+    (call $svgPathTextPoint (i32.const 76) (local.get $a) (f64.add (local.get $b) (local.get $ry)))
+    (call $svgPathTextArc (local.get $rx) (local.get $ry) (f64.add (local.get $a) (local.get $rx)) (local.get $b))
+    (call $svgPathTextCommand (i32.const 90))
+    (i32.const 1))
+
+  ;; The capacity of a 12-byte-per-slot cache table that holds slot $slot.
+  (func $svgPathCacheCapacity (param $slot i32) (result i32)
+    (i32.shl (i32.add (local.get $slot) (i32.const 16)) (i32.const 1)))
+
+  ;; A copy of the cache table $table of $capacity records in a zeroed
+  ;; table of $grown records; frees $table.
+  (func $svgPathCacheGrow (param $table i32) (param $capacity i32) (param $grown i32) (result i32)
+    (local $copy i32)
+    (local.set $copy (call $allocate (i32.mul (local.get $grown) (i32.const 12))))
+    (memory.fill (local.get $copy) (i32.const 0) (i32.mul (local.get $grown) (i32.const 12)))
+    (memory.copy (local.get $copy) (local.get $table) (i32.mul (local.get $capacity) (i32.const 12)))
+    (call $free (local.get $table))
+    (local.get $copy))
+
+  ;; Fills the 12-byte cache record $cache with the path data of the
+  ;; outline of glyph $key (font index << 16 | glyph) from its registered
+  ;; font, in font units with y down, as colorGlyphPathDef in
+  ;; src/scene-renderer.js writes it: the key plus 1, then the pointer and
+  ;; length of a copy of the data. A record that holds the key already is
+  ;; kept. Returns 1; 0 with the error for an outline with an unknown verb.
+  (func $svgPathGlyphOutlineCached (param $cache i32) (param $key i32) (result i32)
+    (local $outline i32) (local $end i32) (local $verb i32) (local $points i32) (local $point i32)
+    (local $value f64) (local $scale f64) (local $copy i32)
+    (if (i32.eq (i32.load (local.get $cache)) (i32.add (local.get $key) (i32.const 1))) (then (return (i32.const 1))))
+    (global.set $glyphOutlineLength (i32.const 0))
+    (call $glyphDraw (call $glyphRegisteredFont (i32.shr_u (local.get $key) (i32.const 16)))
+      (i32.and (local.get $key) (i32.const 0xffff)) (global.get $glyphOutlineFunctions))
+    (local.set $outline (global.get $glyphOutlineBuffer))
+    (local.set $end (i32.add (local.get $outline) (global.get $glyphOutlineLength)))
+    (local.set $scale (f64.div (f64.const 1) (f64.convert_i32_u (global.get $renderer_engine_FONT_UNIT_SUBDIVISION))))
+    (global.set $svgPathTextLength (i32.const 0))
+    (block $written (loop $verbs
+      (br_if $written (i32.ge_u (local.get $outline) (local.get $end)))
+      (local.set $verb (i32.load8_u (local.get $outline)))
+      (if (i32.gt_u (local.get $verb) (i32.const 4))
+        (then
+          (call $setError (i32.const 9) (i32.const 0x036af940) (i32.const 43) (local.get $verb)
+            (i32.sub (local.get $outline) (global.get $glyphOutlineBuffer)))
+          (return (i32.const 0))))
+      (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.load8_u (i32.add (i32.const 0x036afaf4) (local.get $verb))))
+      (local.set $points (i32.shl (i32.load8_u (i32.add (i32.const 0x036afaf9) (local.get $verb))) (i32.const 1)))
+      ;; Coordinates alternate x and y; y is negated to point down.
+      (local.set $point (i32.const 0))
+      (block $pointsWritten (loop $coordinates
+        (br_if $pointsWritten (i32.ge_u (local.get $point) (local.get $points)))
+        (if (local.get $point) (then (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 32))))
+        (local.set $value (f64.mul
+          (f64.promote_f32 (f32.load offset=1 (i32.add (local.get $outline) (i32.shl (local.get $point) (i32.const 2)))))
+          (local.get $scale)))
+        (if (i32.and (local.get $point) (i32.const 1)) (then (local.set $value (f64.neg (local.get $value)))))
+        (call $svgPathTextAppendNumber (local.get $value))
+        (local.set $point (i32.add (local.get $point) (i32.const 1))) (br $coordinates)))
+      (local.set $outline (i32.add (local.get $outline) (i32.add (i32.const 1) (i32.shl (local.get $points) (i32.const 2)))))
+      (br $verbs)))
+    (local.set $copy (call $allocate (select (global.get $svgPathTextLength) (i32.const 1) (global.get $svgPathTextLength))))
+    (memory.copy (local.get $copy) (global.get $svgPathText) (global.get $svgPathTextLength))
+    (call $free (i32.load offset=4 (local.get $cache)))
+    (i32.store (local.get $cache) (i32.add (local.get $key) (i32.const 1)))
+    (i32.store offset=4 (local.get $cache) (local.get $copy))
+    (i32.store offset=8 (local.get $cache) (global.get $svgPathTextLength))
+    (i32.const 1))
+
+  ;; Writes the definition row of color glyph path index $path at $target:
+  ;; the outline of the slot's glyph, filled. Returns 1; 0 with the error
+  ;; for a slot the engine did not register.
+  (func $svgPathWriteColorGlyphDefinition (param $path i32) (param $target i32) (result i32)
+    (local $slot i32) (local $cache i32)
+    (local.set $slot (i32.sub (local.get $path) (global.get $renderer_engine_COLOR_GLYPH_PATH_INDEX_BASE)))
+    (if (i32.ge_u (local.get $slot) (global.get $renderer_engine_cgPathCount))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x036afa00) (i32.const 50) (local.get $path) (global.get $renderer_engine_cgPathCount))
+        (return (i32.const 0))))
+    (if (i32.ge_u (local.get $slot) (global.get $svgPathGlyphCapacity))
+      (then
+        (global.set $svgPathGlyphDefinitions (call $svgPathCacheGrow (global.get $svgPathGlyphDefinitions)
+          (global.get $svgPathGlyphCapacity) (call $svgPathCacheCapacity (local.get $slot))))
+        (global.set $svgPathGlyphCapacity (call $svgPathCacheCapacity (local.get $slot)))))
+    (local.set $cache (i32.add (global.get $svgPathGlyphDefinitions) (i32.mul (local.get $slot) (i32.const 12))))
+    (if (i32.eqz (call $svgPathGlyphOutlineCached (local.get $cache)
+          (i32.load offset=4 (i32.add (global.get $renderer_engine_cgPathSlots) (i32.mul (local.get $slot) (i32.const 24))))))
+      (then (return (i32.const 0))))
+    (call $svgPathWriteFilledDefinition (local.get $path) (local.get $target)
+      (i32.load offset=4 (local.get $cache)) (i32.load offset=8 (local.get $cache)))
+    (i32.const 1))
+
+  ;; Writes the definition row of text stroke path index $path at $target
+  ;; (engine-text-stroke.watpart): the outline of the slot's glyph at the
+  ;; slot's instance, or the slot's decoration rect, stroked with the
+  ;; slot's style in font units. Returns 1; 0 with the error for a slot the
+  ;; engine did not register.
+  (func $svgPathWriteTextStrokeDefinition (param $path i32) (param $target i32) (result i32)
+    (local $slot i32) (local $cache i32) (local $record i32) (local $style i32) (local $copy i32)
+    (local.set $slot (i32.sub (local.get $path) (global.get $renderer_engine_TEXT_STROKE_PATH_INDEX_BASE)))
+    (if (i32.ge_u (local.get $slot) (global.get $renderer_engine_tsSlotCount))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x036afa00) (i32.const 50) (local.get $path) (global.get $renderer_engine_tsSlotCount))
+        (return (i32.const 0))))
+    (if (i32.ge_u (local.get $slot) (global.get $svgPathStrokeCapacity))
+      (then
+        (global.set $svgPathStrokeDefinitions (call $svgPathCacheGrow (global.get $svgPathStrokeDefinitions)
+          (global.get $svgPathStrokeCapacity) (call $svgPathCacheCapacity (local.get $slot))))
+        (global.set $svgPathStrokeCapacity (call $svgPathCacheCapacity (local.get $slot)))))
+    (local.set $cache (i32.add (global.get $svgPathStrokeDefinitions) (i32.mul (local.get $slot) (i32.const 12))))
+    (local.set $record (i32.add (global.get $renderer_engine_tsSlots)
+      (i32.mul (local.get $slot) (global.get $renderer_engine_TEXT_STROKE_SLOT_SIZE))))
+    (if (i32.eq (i32.load (local.get $record)) (global.get $renderer_engine_TEXT_STROKE_RECT_KEY))
+      (then
+        ;; A decoration rect from (0, 0), clockwise, cached on first use.
+        (if (i32.eqz (i32.load offset=4 (local.get $cache)))
+          (then
+            (drop (call $svgPathWriteShapeValues (i32.const 1) (f64.const 0) (f64.const 0)
+              (f64.promote_f32 (f32.load offset=24 (local.get $record))) (f64.promote_f32 (f32.load offset=28 (local.get $record)))
+              (f64.const 0) (f64.const 0)))
+            (local.set $copy (call $allocate (select (global.get $svgPathTextLength) (i32.const 1) (global.get $svgPathTextLength))))
+            (memory.copy (local.get $copy) (global.get $svgPathText) (global.get $svgPathTextLength))
+            (i32.store offset=4 (local.get $cache) (local.get $copy))
+            (i32.store offset=8 (local.get $cache) (global.get $svgPathTextLength)))))
+      (else
+        ;; A variable font's outline depends on the instance: the font
+        ;; draws at the slot's optical size and variation key before the
+        ;; outline is cached.
+        (if (i32.ne (i32.load (local.get $cache)) (i32.add (i32.load (local.get $record)) (i32.const 1)))
+          (then (call $renderer_engine_tsApplyInstance (i32.shr_u (i32.load (local.get $record)) (i32.const 16))
+            (f32.load offset=24 (local.get $record)) (i32.load offset=28 (local.get $record)))))
+        (if (i32.eqz (call $svgPathGlyphOutlineCached (local.get $cache) (i32.load (local.get $record))))
+          (then (return (i32.const 0))))))
+    (call $svgPathWriteFilledDefinition (local.get $path) (local.get $target)
+      (i32.load offset=4 (local.get $cache)) (i32.load offset=8 (local.get $cache)))
+    (local.set $style (i32.add (global.get $renderer_engine_tsStyles) (i32.mul (i32.load offset=4 (local.get $record)) (i32.const 24))))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_stroked) (i32.const 1))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_strokeWidth) (f32.load (local.get $style)))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_cap) (i32.load8_u offset=12 (local.get $style)))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_join) (i32.load8_u offset=13 (local.get $style)))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_miterLimit) (f32.load offset=4 (local.get $style)))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_dashPointer) (i32.load offset=16 (local.get $style)))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_dashCount) (i32.load16_u offset=14 (local.get $style)))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_dashPhase) (f32.load offset=8 (local.get $style)))
+    (i32.const 1))
+
+
+  ;; The largest on-screen dimension of a destination $width × $height under
+  ;; the linear part (a, b, c, d) at $deviceScale, as svgPathEnsures in
+  ;; src/scene-renderer.js measures it.
+  (func $svgPathScreenSize (param $width f64) (param $height f64)
+    (param $a f64) (param $b f64) (param $c f64) (param $d f64) (result f64)
+    (f64.max
+      (f64.mul (local.get $width) (f64.sqrt (f64.add (f64.mul (local.get $a) (local.get $a)) (f64.mul (local.get $b) (local.get $b)))))
+      (f64.mul (local.get $height) (f64.sqrt (f64.add (f64.mul (local.get $c) (local.get $c)) (f64.mul (local.get $d) (local.get $d)))))))
+
+  ;; Engine-namespace entry point; uses the fused core's command-size reader.
+  (func $renderer_engine_svgPathNoteCommands (param $commands i32) (param $bytes i32) (param $deviceScale f64) (result i32)
+    (local $offset i32) (local $command i32) (local $size i32) (local $opcode i32) (local $flags i32)
+    (local $entry i32) (local $entries i32) (local $payload i32) (local $scale f64) (local $index i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64)
+    (block $walked (loop $walk
+      (br_if $walked (i32.ge_u (local.get $offset) (local.get $bytes)))
+      (local.set $command (i32.add (local.get $commands) (local.get $offset)))
+      (local.set $size (call $renderer_engine_rasterCommandSize (local.get $command) (i32.sub (local.get $bytes) (local.get $offset))))
+      (if (i32.eqz (local.get $size))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036afa80) (i32.const 44) (local.get $offset) (local.get $bytes))
+          (return (i32.const 0))))
+      (local.set $opcode (i32.load8_u (local.get $command)))
+      (if (i32.eq (local.get $opcode) (i32.const 9))
+        (then
+          ;; A serving core draws a non-scaling stroke as an ordinary
+          ;; stroke of its mapped centerline (path-non-scaling.watpart).
+          (if (i32.lt_s (call $svgPathNonScalingRewrite (local.get $command)) (i32.const 0)) (then (return (i32.const 0))))
+          (call $svgPathMarkUsed (i32.load16_u offset=2 (local.get $command)))
+          (local.set $flags (i32.load8_u offset=1 (local.get $command)))
+          (local.set $a (f64.const 1)) (local.set $b (f64.const 0)) (local.set $c (f64.const 0)) (local.set $d (f64.const 1))
+          (if (i32.and (local.get $flags) (i32.const 1))
+            (then
+              (local.set $a (f64.promote_f32 (f32.load offset=36 (local.get $command))))
+              (local.set $b (f64.promote_f32 (f32.load offset=40 (local.get $command))))
+              (local.set $c (f64.promote_f32 (f32.load offset=44 (local.get $command))))
+              (local.set $d (f64.promote_f32 (f32.load offset=48 (local.get $command))))))
+          (local.set $index (call $svgPathDeviceIndex (local.get $command) (f32.demote_f64 (local.get $deviceScale)) (i32.const 1)))
+          (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
+          (call $renderer_engine_glyphRequestNotePath
+            (local.get $index)
+            (call $svgPathScreenSize
+              (f64.mul (f64.promote_f32 (f32.load offset=12 (local.get $command))) (local.get $deviceScale))
+              (f64.mul (f64.promote_f32 (f32.load offset=16 (local.get $command))) (local.get $deviceScale))
+              (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+            (i32.const 0))))
+      (if (i32.eq (local.get $opcode) (i32.const 5))
+        (then
+          (local.set $entries (i32.load16_u offset=2 (local.get $command)))
+          (local.set $index (i32.const 0))
+          (block $clipsDone (loop $clips
+            (br_if $clipsDone (i32.ge_u (local.get $index) (local.get $entries)))
+            (local.set $entry (i32.add (i32.add (local.get $command) (i32.const 4)) (i32.mul (local.get $index) (i32.const 80))))
+            (local.set $flags (i32.load8_u (local.get $entry)))
+            (if (i32.and (local.get $flags) (i32.const 8))
+              (then
+                (local.set $payload (i32.add (local.get $entry) (i32.const 20)))
+                (call $svgPathMarkUsed (i32.load (local.get $payload)))
+                (local.set $scale (f64.mul (f64.promote_f32 (f32.load offset=4 (local.get $payload))) (local.get $deviceScale)))
+                (local.set $a (f64.const 1)) (local.set $b (f64.const 0)) (local.set $c (f64.const 0)) (local.set $d (f64.const 1))
+                (if (i32.and (local.get $flags) (i32.const 4))
+                  (then
+                    (local.set $a (f64.promote_f32 (f32.load offset=52 (local.get $entry))))
+                    (local.set $b (f64.promote_f32 (f32.load offset=56 (local.get $entry))))
+                    (local.set $c (f64.promote_f32 (f32.load offset=60 (local.get $entry))))
+                    (local.set $d (f64.promote_f32 (f32.load offset=64 (local.get $entry))))))
+                (call $renderer_engine_glyphRequestNotePath
+                  (i32.load (local.get $payload))
+                  (call $svgPathScreenSize
+                    (f64.mul (f64.sub (f64.promote_f32 (f32.load offset=16 (local.get $payload)))
+                      (f64.promote_f32 (f32.load offset=8 (local.get $payload)))) (local.get $scale))
+                    (f64.mul (f64.sub (f64.promote_f32 (f32.load offset=20 (local.get $payload)))
+                      (f64.promote_f32 (f32.load offset=12 (local.get $payload)))) (local.get $scale))
+                    (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+                  (i32.const 0))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $clips)))))
+      (local.set $offset (i32.add (local.get $offset) (local.get $size))) (br $walk)))
+    (i32.const 1))
+
+  (func $svgPathDefinitionExport (export "svg_path_definition") (param $path i32) (result i32)
+    (local $output i32)
+    (call $beginOperation)
+    (local.set $output (call $svgPathOutputReserve (global.get $SvgPathDefinition_SIZE)))
+    (if (i32.ge_u (local.get $path) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE))
+      (then
+        (if (i32.eqz (call $svgPathWriteDeviceDefinition (local.get $path) (local.get $output))) (then (return (i32.const 0))))
+        (call $setStringOutput (local.get $output) (global.get $SvgPathDefinition_SIZE))
+        (return (i32.const 1))))
+    (if (i32.ge_u (local.get $path) (global.get $renderer_engine_TEXT_STROKE_PATH_INDEX_BASE))
+      (then
+        (if (i32.eqz (call $svgPathWriteTextStrokeDefinition (local.get $path) (local.get $output))) (then (return (i32.const 0)))))
+      (else (if (i32.ge_u (local.get $path) (global.get $renderer_engine_COLOR_GLYPH_PATH_INDEX_BASE))
+        (then
+          (if (i32.eqz (call $svgPathWriteColorGlyphDefinition (local.get $path) (local.get $output))) (then (return (i32.const 0)))))
+        (else
+          (if (i32.or (i32.ge_u (local.get $path) (global.get $svgPathEntryCount))
+                (i32.ne (i32.and (i32.load offset=96 (call $svgPathEntry (local.get $path))) (global.get $SVG_PATH_ENTRY_FREE)) (i32.const 0))) (then
+            (call $setError (i32.const 9) (i32.const 0x036afa00) (i32.const 50) (local.get $path) (global.get $svgPathEntryCount))
+            (return (i32.const 0))))
+          (call $svgPathWriteDefinition (local.get $path) (local.get $output))))))
+    (call $setStringOutput (local.get $output) (global.get $SvgPathDefinition_SIZE))
+    (i32.const 1))
+
+  ;; Authored scenes share the native index namespace with DOM publications.
+  ;; The host keeps their indices, so their entries are pinned: the
+  ;; collection never releases them.
+  (func (export "svg_path_register")
+    (param $path i32) (param $length i32) (param $fill i32) (param $stroke i32)
+    (param $width f64) (param $cap i32) (param $join i32) (param $miter f64)
+    (param $dashes i32) (param $dashCount i32) (param $phase f64) (result i32)
+    (local $request i32) (local $index i32)
+    (call $beginOperation)
+    (if (i32.eqz (global.get $engineSvgRequest))
+      (then (global.set $engineSvgRequest (call $allocate (global.get $EngineSvgRequest_SIZE)))))
+    (local.set $request (global.get $engineSvgRequest))
+    (memory.fill (local.get $request) (i32.const 0) (global.get $EngineSvgRequest_SIZE))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule)) (local.get $fill))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_width)) (local.get $width))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_cap)) (local.get $cap))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_join)) (local.get $join))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_miterLimit)) (local.get $miter))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashArray)) (local.get $dashes))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashCount)) (local.get $dashCount))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashPhase)) (local.get $phase))
+    (local.set $index (call $svgPathEntryFor (local.get $path) (local.get $length) (local.get $request) (local.get $stroke)))
+    (if (i32.ge_s (local.get $index) (i32.const 0)) (then
+      (i32.store offset=96 (call $svgPathEntry (local.get $index))
+        (i32.or (i32.load offset=96 (call $svgPathEntry (local.get $index))) (global.get $SVG_PATH_ENTRY_PINNED)))))
+    (local.get $index))
+
+  ;; The generation of path index $path: an SVG path entry's or a device
+  ;; coverage record's, which changes when a released index names a new
+  ;; one. A host that keeps a definition by index keeps its generation and
+  ;; reads the definition again when it changes. 0 for other indices.
+  (func (export "svg_path_generation") (param $path i32) (result i32)
+    (if (i32.ge_u (local.get $path) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE))
+      (then (return (call $svgPathDeviceGeneration (local.get $path)))))
+    (if (i32.lt_u (local.get $path) (global.get $svgPathEntryCount))
+      (then (return (i32.load offset=100 (call $svgPathEntry (local.get $path))))))
+    (i32.const 0))

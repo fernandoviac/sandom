@@ -1,0 +1,166 @@
+  ;; Rectangles hold four f64 fields: left, top, right, bottom.
+  ;; Scale/translation transforms hold scaleX, scaleY, translateX, translateY.
+  (func $gpuCanvasRound (param $value f64) (result f64)
+    (f64.promote_f32 (f32.demote_f64 (local.get $value))))
+
+  (func $gpuCanvasBlurIdentity (param $sigma f64) (result i32)
+    (f64.le (local.get $sigma) (f64.promote_f32 (f32.const 0.03))))
+
+  (func $gpuCanvasRectOutset (param $output i32) (param $input i32) (param $x f64) (param $y f64)
+    (f64.store (local.get $output) (f64.sub (f64.load (local.get $input)) (local.get $x)))
+    (f64.store offset=8 (local.get $output) (f64.sub (f64.load offset=8 (local.get $input)) (local.get $y)))
+    (f64.store offset=16 (local.get $output) (f64.add (f64.load offset=16 (local.get $input)) (local.get $x)))
+    (f64.store offset=24 (local.get $output) (f64.add (f64.load offset=24 (local.get $input)) (local.get $y))))
+
+  (func $gpuCanvasRectIntersect (param $output i32) (param $first i32) (param $second i32) (result i32)
+    (f64.store (local.get $output) (f64.max (f64.load (local.get $first)) (f64.load (local.get $second))))
+    (f64.store offset=8 (local.get $output) (f64.max (f64.load offset=8 (local.get $first)) (f64.load offset=8 (local.get $second))))
+    (f64.store offset=16 (local.get $output) (f64.min (f64.load offset=16 (local.get $first)) (f64.load offset=16 (local.get $second))))
+    (f64.store offset=24 (local.get $output) (f64.min (f64.load offset=24 (local.get $first)) (f64.load offset=24 (local.get $second))))
+    (select (local.get $output) (i32.const 0) (i32.and
+      (f64.lt (f64.load (local.get $output)) (f64.load offset=16 (local.get $output)))
+      (f64.lt (f64.load offset=8 (local.get $output)) (f64.load offset=24 (local.get $output))))))
+
+  (func $gpuCanvasRectUnion (param $output i32) (param $first i32) (param $second i32) (result i32)
+    (if (i32.eqz (local.get $first)) (then
+      (if (i32.eqz (local.get $second)) (then (return (i32.const 0))))
+      (memory.copy (local.get $output) (local.get $second) (i32.const 32)) (return (local.get $output))))
+    (if (i32.eqz (local.get $second)) (then
+      (memory.copy (local.get $output) (local.get $first) (i32.const 32)) (return (local.get $output))))
+    (f64.store (local.get $output) (f64.min (f64.load (local.get $first)) (f64.load (local.get $second))))
+    (f64.store offset=8 (local.get $output) (f64.min (f64.load offset=8 (local.get $first)) (f64.load offset=8 (local.get $second))))
+    (f64.store offset=16 (local.get $output) (f64.max (f64.load offset=16 (local.get $first)) (f64.load offset=16 (local.get $second))))
+    (f64.store offset=24 (local.get $output) (f64.max (f64.load offset=24 (local.get $first)) (f64.load offset=24 (local.get $second))))
+    (local.get $output))
+
+  (func $gpuCanvasRectRoundOut (param $output i32) (param $input i32)
+    (local $offset i32) (local $value f64)
+    (loop $fields
+      (local.set $value (f64.load (i32.add (local.get $input) (local.get $offset))))
+      (if (i32.lt_u (local.get $offset) (i32.const 16))
+        (then (local.set $value (f64.floor (call $gpuCanvasRound
+          (f64.add (local.get $value) (f64.promote_f32 (f32.const 0.001)))))))
+        (else (local.set $value (f64.ceil (call $gpuCanvasRound
+          (f64.sub (local.get $value) (f64.promote_f32 (f32.const 0.001))))))))
+      (f64.store (i32.add (local.get $output) (local.get $offset)) (local.get $value))
+      (local.set $offset (i32.add (local.get $offset) (i32.const 8)))
+      (br_if $fields (i32.lt_u (local.get $offset) (i32.const 32)))))
+
+  (func $gpuCanvasMapIRect (param $output i32) (param $transform i32) (param $rect i32) (param $inverse i32)
+    (local $axis i32) (local $scale f64) (local $translate f64) (local $low f64) (local $high f64)
+    (loop $axes
+      (local.set $scale (f64.load (i32.add (local.get $transform) (local.get $axis))))
+      (local.set $translate (f64.load offset=16 (i32.add (local.get $transform) (local.get $axis))))
+      (local.set $low (f64.load (i32.add (local.get $rect) (local.get $axis))))
+      (local.set $high (f64.load offset=16 (i32.add (local.get $rect) (local.get $axis))))
+      (if (local.get $inverse) (then
+        (local.set $low (f64.div (f64.sub (local.get $low) (local.get $translate)) (local.get $scale)))
+        (local.set $high (f64.div (f64.sub (local.get $high) (local.get $translate)) (local.get $scale))))
+      (else
+        (local.set $low (f64.add (f64.mul (local.get $scale) (local.get $low)) (local.get $translate)))
+        (local.set $high (f64.add (f64.mul (local.get $scale) (local.get $high)) (local.get $translate)))))
+      (f64.store (i32.add (local.get $output) (local.get $axis))
+        (f64.floor (f64.add (f64.min (local.get $low) (local.get $high)) (f64.const 0.001))))
+      (f64.store offset=16 (i32.add (local.get $output) (local.get $axis))
+        (f64.ceil (f64.sub (f64.max (local.get $low) (local.get $high)) (f64.const 0.001))))
+      (local.set $axis (i32.add (local.get $axis) (i32.const 8)))
+      (br_if $axes (i32.lt_u (local.get $axis) (i32.const 16)))))
+
+  (func $gpuCanvasInverseRect (param $output i32) (param $transform i32) (param $rect i32)
+    (local $axis i32) (local $inverse f64) (local $translate f64)
+    (loop $axes
+      (local.set $inverse (call $gpuCanvasRound (f64.div (f64.const 1) (f64.load (i32.add (local.get $transform) (local.get $axis))))))
+      (local.set $translate (call $gpuCanvasRound (f64.mul
+        (f64.neg (f64.load offset=16 (i32.add (local.get $transform) (local.get $axis)))) (local.get $inverse))))
+      (f64.store (i32.add (local.get $output) (local.get $axis)) (call $gpuCanvasRound (f64.add
+        (call $gpuCanvasRound (f64.mul (f64.load (i32.add (local.get $rect) (local.get $axis))) (local.get $inverse))) (local.get $translate))))
+      (f64.store offset=16 (i32.add (local.get $output) (local.get $axis)) (call $gpuCanvasRound (f64.add
+        (call $gpuCanvasRound (f64.mul (f64.load offset=16 (i32.add (local.get $rect) (local.get $axis))) (local.get $inverse))) (local.get $translate))))
+      (local.set $axis (i32.add (local.get $axis) (i32.const 8)))
+      (br_if $axes (i32.lt_u (local.get $axis) (i32.const 16)))))
+
+  ;; Input: six f64 affine fields; output at byte 128.
+  (func $gpuCanvasInvertAffine (param $input i32) (result i32)
+    (local $output i32) (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64) (local $determinant f64)
+    (local.set $a (f64.load (local.get $input))) (local.set $b (f64.load offset=8 (local.get $input)))
+    (local.set $c (f64.load offset=16 (local.get $input))) (local.set $d (f64.load offset=24 (local.get $input)))
+    (local.set $e (f64.load offset=32 (local.get $input))) (local.set $f (f64.load offset=40 (local.get $input)))
+    (local.set $determinant (f64.sub (f64.mul (local.get $a) (local.get $d)) (f64.mul (local.get $b) (local.get $c))))
+    (if (i32.eqz (f64.le (f64.abs (f64.div (f64.const 1) (local.get $determinant))) (f64.const 0x1.fffffffffffffp1023)))
+      (then (return (i32.const 0))))
+    (local.set $output (i32.add (local.get $input) (i32.const 128)))
+    (f64.store (local.get $output) (call $gpuCanvasRound (f64.div (local.get $d) (local.get $determinant))))
+    (f64.store offset=8 (local.get $output) (call $gpuCanvasRound (f64.div (f64.neg (local.get $b)) (local.get $determinant))))
+    (f64.store offset=16 (local.get $output) (call $gpuCanvasRound (f64.div (f64.neg (local.get $c)) (local.get $determinant))))
+    (f64.store offset=24 (local.get $output) (call $gpuCanvasRound (f64.div (local.get $a) (local.get $determinant))))
+    (f64.store offset=32 (local.get $output) (call $gpuCanvasRound (f64.div
+      (f64.sub (f64.mul (local.get $c) (local.get $f)) (f64.mul (local.get $d) (local.get $e))) (local.get $determinant))))
+    (f64.store offset=40 (local.get $output) (call $gpuCanvasRound (f64.div
+      (f64.sub (f64.mul (local.get $b) (local.get $e)) (f64.mul (local.get $a) (local.get $f))) (local.get $determinant))))
+    (local.get $output))
+
+  ;; Input: six f64 affine fields and a rectangle at byte 48; output at byte 128.
+  (func $gpuCanvasMapAffine (param $input i32) (result i32)
+    (local $index i32) (local $x f64) (local $y f64) (local $mappedX f64) (local $mappedY f64)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64) (local $output i32)
+    (local.set $left (f64.const inf)) (local.set $top (f64.const inf))
+    (local.set $right (f64.const -inf)) (local.set $bottom (f64.const -inf))
+    (loop $corners
+      (local.set $x (f64.load (i32.add (local.get $input) (select (i32.const 64) (i32.const 48) (i32.and (local.get $index) (i32.const 1))))))
+      (local.set $y (f64.load (i32.add (local.get $input) (select (i32.const 72) (i32.const 56) (i32.and (local.get $index) (i32.const 2))))))
+      (local.set $mappedX (call $gpuCanvasRound (f64.add (call $gpuCanvasRound (f64.add
+        (call $gpuCanvasRound (f64.mul (f64.load (local.get $input)) (local.get $x)))
+        (call $gpuCanvasRound (f64.mul (f64.load offset=16 (local.get $input)) (local.get $y))))) (f64.load offset=32 (local.get $input)))))
+      (local.set $mappedY (call $gpuCanvasRound (f64.add (call $gpuCanvasRound (f64.add
+        (call $gpuCanvasRound (f64.mul (f64.load offset=8 (local.get $input)) (local.get $x)))
+        (call $gpuCanvasRound (f64.mul (f64.load offset=24 (local.get $input)) (local.get $y))))) (f64.load offset=40 (local.get $input)))))
+      (local.set $left (f64.min (local.get $left) (local.get $mappedX)))
+      (local.set $top (f64.min (local.get $top) (local.get $mappedY)))
+      (local.set $right (f64.max (local.get $right) (local.get $mappedX)))
+      (local.set $bottom (f64.max (local.get $bottom) (local.get $mappedY)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $corners (i32.lt_u (local.get $index) (i32.const 4))))
+    (local.set $output (i32.add (local.get $input) (i32.const 128)))
+    (f64.store (local.get $output) (local.get $left)) (f64.store offset=8 (local.get $output) (local.get $top))
+    (f64.store offset=16 (local.get $output) (local.get $right)) (f64.store offset=24 (local.get $output) (local.get $bottom))
+    (call $gpuCanvasRectRoundOut (local.get $output) (local.get $output)) (local.get $output))
+
+  (func $gpuCanvasShift (param $output i32) (param $x f64) (param $y f64)
+    (f64.store (local.get $output) (f64.const 1)) (f64.store offset=8 (local.get $output) (f64.const 1))
+    (f64.store offset=16 (local.get $output) (call $gpuCanvasRound (local.get $x)))
+    (f64.store offset=24 (local.get $output) (call $gpuCanvasRound (local.get $y))))
+
+  (func $gpuCanvasLayerRadius (param $sigma f64) (result f64)
+    (local.set $sigma (f64.promote_f32 (f32.min (f32.demote_f64 (local.get $sigma)) (f32.const 532))))
+    (if (f64.le (local.get $sigma) (f64.promote_f32 (f32.const 0.03))) (then (return (f64.const 0))))
+    (f64.ceil (call $gpuCanvasRound (f64.sub
+      (call $gpuCanvasRound (f64.mul (f64.const 3) (local.get $sigma))) (f64.promote_f32 (f32.const 0.001))))))
+
+  ;; Input: content0, desired32, sigmaX64, sigmaY72, dx80, dy88,
+  ;; shadow-only96. Scratch128..255, result bounds256 and padded288.
+  (func $gpuCanvasLayerBounds (param $input i32) (param $shadow i32) (result i32)
+    (local $known i32) (local $required i32) (local $foreground i32) (local $transform i32) (local $output i32)
+    (local $radiusX f64) (local $radiusY f64)
+    (local.set $known (i32.add (local.get $input) (i32.const 128)))
+    (local.set $required (i32.add (local.get $input) (i32.const 160)))
+    (local.set $output (i32.add (local.get $input) (i32.const 256)))
+    (local.set $radiusX (call $gpuCanvasLayerRadius (f64.load offset=64 (local.get $input))))
+    (local.set $radiusY (call $gpuCanvasLayerRadius (f64.load offset=72 (local.get $input))))
+    (call $gpuCanvasRectRoundOut (local.get $known) (local.get $input))
+    (if (local.get $shadow) (then
+      (local.set $transform (i32.add (local.get $input) (i32.const 224)))
+      (call $gpuCanvasShift (local.get $transform) (f64.load offset=80 (local.get $input)) (f64.load offset=88 (local.get $input)))
+      (call $gpuCanvasMapIRect (local.get $required) (local.get $transform) (i32.add (local.get $input) (i32.const 32)) (i32.const 1))
+      (call $gpuCanvasRectOutset (local.get $required) (local.get $required) (f64.const 1) (f64.const 1))
+      (call $gpuCanvasRectOutset (local.get $required) (local.get $required) (local.get $radiusX) (local.get $radiusY))
+      (local.set $required (call $gpuCanvasRectIntersect (local.get $required) (local.get $required) (local.get $known)))
+      (if (i32.eqz (i32.load offset=96 (local.get $input))) (then
+        (local.set $foreground (call $gpuCanvasRectIntersect (i32.add (local.get $input) (i32.const 192))
+          (i32.add (local.get $input) (i32.const 32)) (local.get $known)))))
+      (local.set $output (call $gpuCanvasRectUnion (local.get $output) (local.get $required) (local.get $foreground))))
+    (else
+      (call $gpuCanvasRectOutset (local.get $required) (i32.add (local.get $input) (i32.const 32)) (local.get $radiusX) (local.get $radiusY))
+      (local.set $output (call $gpuCanvasRectIntersect (local.get $output) (local.get $required) (local.get $known)))))
+    (if (local.get $output) (then
+      (call $gpuCanvasRectOutset (i32.add (local.get $output) (i32.const 32)) (local.get $output) (f64.const 1) (f64.const 1))))
+    (local.get $output))

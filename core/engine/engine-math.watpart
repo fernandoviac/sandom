@@ -1,0 +1,2565 @@
+  ;; ---- MathML layout (docs/design/mathml-layout.md) ---------------------
+  ;;
+  ;; A math box (DISPLAY_MATH, DISPLAY_BLOCK_MATH) lays out by the algorithm
+  ;; NODE_MATH_KIND names, after Blink's math_*_layout_algorithm.cc. Every
+  ;; child of a math box is an independent formatting context laid out at
+  ;; its shrink-to-fit width ($mathShrinks), then moved into place. The
+  ;; baseline of a math box is its MATH_BOX ascent: LayoutUnits from its
+  ;; border-box top, written when math layout places the box.
+
+  ;; Results of $layoutMath for the enclosing $layoutBlockInner: the
+  ;; content-box size in px.
+  (global $mathContentWidth (mut f32) (f32.const 0))
+  (global $mathContentHeight (mut f32) (f32.const 0))
+
+  ;; MATH_KIND_* of a node: MATH_KIND_NONE for a box that is not a math box,
+  ;; whose record bytes there belong to other fields.
+  (func $mathKind (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (i32.eqz (call $isMathDisplay (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))))
+      (then (return (global.get $MATH_KIND_NONE))))
+    (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_KIND))))
+
+  (func $mathFlags (param $nodeIndex i32) (result i32)
+    (i32.load8_u (i32.add (call $nodePtrOf (local.get $nodeIndex)) (global.get $NODE_MATH_FLAGS))))
+
+  (func $mathIsToken (param $kind i32) (result i32)
+    (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_TOKEN))
+      (i32.eq (local.get $kind) (global.get $MATH_KIND_OPERATOR))))
+
+  ;; Whether $layoutMath lays out this box's children: a math box other than
+  ;; a token (whose inline content is an inline formatting context).
+  (func $mathLaysOutChildren (param $nodeIndex i32) (param $display i32) (result i32)
+    (i32.and (call $isMathDisplay (local.get $display))
+      (i32.eqz (call $mathIsToken (call $mathKind (local.get $nodeIndex))))))
+
+  ;; MATH_KIND_TABLE for an mtable laid out as a table, MATH_KIND_CELL for
+  ;; an mtd laid out as a table cell, else MATH_KIND_NONE.
+  (func $mathTablePart (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $display i32) (local $kind i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $display (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    (local.set $kind (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_KIND))))
+    (if (i32.and (i32.eq (local.get $kind) (global.get $MATH_KIND_TABLE))
+          (i32.or (i32.eq (local.get $display) (global.get $DISPLAY_TABLE))
+            (i32.eq (local.get $display) (global.get $DISPLAY_INLINE_TABLE))))
+      (then (return (local.get $kind))))
+    (if (i32.and (i32.eq (local.get $kind) (global.get $MATH_KIND_CELL))
+          (i32.eq (local.get $display) (global.get $DISPLAY_TABLE_CELL)))
+      (then (return (local.get $kind))))
+    (global.get $MATH_KIND_NONE))
+
+  ;; An mtd lays its children out as an anonymous mrow centered in the
+  ;; cell (the UA sheet's text-align: center; Blink's -webkit-center).
+  (func $layoutMathCell (param $nodeIndex i32) (param $firstChild i32) (param $childCount i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (local $shift i32) (local $ci i32) (local $child i32) (local $rtl i32)
+    (global.set $mathStretchKind (i32.const 0))
+    (global.set $mathAvailableWidth (local.get $contentW))
+    (local.set $rtl (global.get $mathRtl))
+    (global.set $mathRtl (call $mathIsRtl (local.get $nodeIndex)))
+    (call $layoutMathRow (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount)
+      (local.get $contentX) (local.get $contentY) (local.get $contentW)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1))
+    (if (global.get $mathRtl)
+      (then (call $mathMirror (local.get $firstChild) (local.get $childCount)
+        (local.get $contentX) (global.get $mathContentWidth))))
+    (global.set $mathRtl (local.get $rtl))
+    (local.set $shift (i32.div_s
+      (i32.sub (call $pxToLu (local.get $contentW)) (call $pxToLu (global.get $mathContentWidth)))
+      (i32.const 2)))
+    (if (i32.gt_s (local.get $shift) (i32.const 0))
+      (then
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+          (if (call $mathChildInFlow (local.get $child))
+            (then (call $shiftSubtreeXYLu (local.get $child) (local.get $shift) (i32.const 0))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $each)))))
+    (global.set $mathContentWidth (local.get $contentW)))
+
+  ;; Whether a math box's direction is rtl. Math algorithms lay out in
+  ;; logical offsets and convert them to physical ones with the box's
+  ;; direction (Blink's LogicalOffset::ConvertToPhysical), so an rtl box
+  ;; mirrors its in-flow children over its content box ($mathMirror) and
+  ;; reads a child's inline-start margin from its right side.
+  (global $mathRtl (mut i32) (i32.const 0))
+  (func $mathIsRtl (param $nodeIndex i32) (result i32)
+    (i32.ne (i32.load8_u (i32.add (call $nodePtrOf (local.get $nodeIndex)) (global.get $NODE_INLINE_DIRECTION_RTL)))
+      (i32.const 0)))
+
+  ;; Mirrors the in-flow children over a content box at $contentX, $width
+  ;; px wide.
+  (func $mathMirror (param $first i32) (param $count i32) (param $contentX f32) (param $width f32)
+    (local $ci i32) (local $child i32) (local $boxPtr i32) (local $span i32)
+    (local.set $span (i32.add (i32.shl (call $pxToLu (local.get $contentX)) (i32.const 1))
+      (call $pxToLu (local.get $width))))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (local.set $boxPtr (call $boxPtrOf (local.get $child)))
+          (call $shiftSubtreeXYLu (local.get $child)
+            (i32.sub (i32.sub (local.get $span) (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH))))
+              (i32.shl (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X))) (i32.const 1)))
+            (i32.const 0))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children))))
+
+  ;; Whether $mathMeasure is measuring: a display="block" root then takes
+  ;; its row's width instead of filling the available width it centers in.
+  (global $mathMeasuring (mut i32) (i32.const 0))
+
+  ;; A math box's min- and max-content width in px: the inline size math
+  ;; layout gives it at an unbounded available width, where its children
+  ;; take their max-content sizes (Blink's MathML ComputeMinMaxSizes). An
+  ;; mtd ($cell) measures its children as the anonymous mrow it lays them
+  ;; out in. The measurement runs a layout of the children that the box's
+  ;; own layout repeats; the math layout state of an enclosing layout in
+  ;; progress is kept.
+  (func $mathMeasure (param $nodeIndex i32) (param $firstChild i32) (param $childCount i32) (param $cell i32) (result f32)
+    (local $kind i32) (local $ascent i32) (local $descent i32) (local $inline i32)
+    (local $available f32) (local $width f32) (local $height f32) (local $baseline i32) (local $result f32)
+    (local $measuring i32)
+    (local.set $kind (global.get $mathStretchKind))
+    (local.set $ascent (global.get $mathStretchAscent))
+    (local.set $descent (global.get $mathStretchDescent))
+    (local.set $inline (global.get $mathStretchInline))
+    (local.set $available (global.get $mathAvailableWidth))
+    (local.set $width (global.get $mathContentWidth))
+    (local.set $height (global.get $mathContentHeight))
+    (local.set $baseline (global.get $mathRowBaseline))
+    (local.set $measuring (global.get $mathMeasuring))
+    (global.set $mathMeasuring (i32.const 1))
+    (global.set $mathStretchKind (i32.const 0))
+    (global.set $mathAvailableWidth (f32.const 1e6))
+    (if (local.get $cell)
+      (then
+        (call $layoutMathRow (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount)
+          (f32.const 0) (f32.const 0) (f32.const 1e6)
+          (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1)))
+      (else
+        (call $layoutMath (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount)
+          (f32.const 0) (f32.const 0) (f32.const 1e6))))
+    (local.set $result (global.get $mathContentWidth))
+    (global.set $mathStretchKind (local.get $kind))
+    (global.set $mathStretchAscent (local.get $ascent))
+    (global.set $mathStretchDescent (local.get $descent))
+    (global.set $mathStretchInline (local.get $inline))
+    (global.set $mathAvailableWidth (local.get $available))
+    (global.set $mathContentWidth (local.get $width))
+    (global.set $mathContentHeight (local.get $height))
+    (global.set $mathRowBaseline (local.get $baseline))
+    (global.set $mathMeasuring (local.get $measuring))
+    (local.get $result))
+
+  ;; An mtable's baseline (Blink's MathTableBaseline): the table's center
+  ;; on the math axis, from the block offset after its last row.
+  (func $mathTableBaselineAbsolute (param $nodeIndex i32) (result f32)
+    (local $nodePtr i32) (local $boxPtr i32) (local $offset i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $boxPtr (call $boxPtrOf (local.get $nodeIndex)))
+    (local.set $offset (i32.sub (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_HEIGHT)))
+      (call $pxToLu (f32.add
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_BOTTOM)))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_BOTTOM)))))))
+    (call $mathLoadConstants (local.get $nodePtr))
+    (call $luToPx (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_Y)))
+      (i32.add (i32.div_s (local.get $offset) (i32.const 2)) (call $mathAxisHeight)))))
+
+  ;; Whether an auto inline size shrinks to fit: every block math box but a
+  ;; display="block" math root, which fills its line like a block.
+  (func $mathShrinks (param $nodeIndex i32) (param $display i32) (result i32)
+    (i32.and (i32.eq (local.get $display) (global.get $DISPLAY_BLOCK_MATH))
+      (i32.eqz (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_ROOT)))))
+
+  (func $mathBoxEntry (param $nodeIndex i32) (result i32)
+    (i32.add (global.get $MATH_BOX_BASE) (i32.mul (local.get $nodeIndex) (global.get $MATH_BOX_ENTRY_SIZE))))
+
+  (func $mathSetAscent (param $nodeIndex i32) (param $ascent i32)
+    (local $entry i32)
+    (local.set $entry (call $mathBoxEntry (local.get $nodeIndex)))
+    (i32.store (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_ASCENT)) (local.get $ascent))
+    (i32.store (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_ITALIC_CORRECTION)) (i32.const 0))
+    (i32.store (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_FLAGS)) (i32.const 1)))
+
+  ;; Clears a math box's result before its layout: a box that no math
+  ;; layout finishes (an empty token) has no baseline and no italic
+  ;; correction, not the entry an earlier document left at its index.
+  (func $mathClearBox (param $nodeIndex i32)
+    (local $entry i32)
+    (local.set $entry (call $mathBoxEntry (local.get $nodeIndex)))
+    (i32.store (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_ITALIC_CORRECTION)) (i32.const 0))
+    (i32.store (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_FLAGS)) (i32.const 0)))
+
+  ;; A laid-out math box's italic correction in LayoutUnits (Blink's
+  ;; MathItalicCorrection of its layout result), or 0.
+  (func $mathItalicCorrection (param $nodeIndex i32) (result i32)
+    (if (i32.eqz (call $mathKind (local.get $nodeIndex))) (then (return (i32.const 0))))
+    (i32.load (i32.add (call $mathBoxEntry (local.get $nodeIndex)) (global.get $MATH_BOX_OFFSET_ITALIC_CORRECTION))))
+
+  ;; The absolute baseline of a math box laid out by math layout, or -inf.
+  (func $mathBaselineAbsolute (param $nodeIndex i32) (result f32)
+    (local $entry i32)
+    (local.set $entry (call $mathBoxEntry (local.get $nodeIndex)))
+    (if (i32.eqz (i32.and (i32.load (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_FLAGS))) (i32.const 1)))
+      (then (return (f32.const -inf))))
+    (call $luToPx (i32.add
+      (i32.load (i32.add (call $boxPtrOf (local.get $nodeIndex)) (global.get $BOX_Y)))
+      (i32.load (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_ASCENT))))))
+
+  ;; A laid-out child's ascent in LayoutUnits from its border-box top
+  ;; (Blink's FirstBaselineOrSynthesize, alphabetic): its first baseline,
+  ;; else its border-box block end.
+  (func $mathChildAscent (param $nodeIndex i32) (result i32)
+    (local $boxPtr i32)
+    (local $baseline f32)
+    (local.set $boxPtr (call $boxPtrOf (local.get $nodeIndex)))
+    (local.set $baseline (call $firstInFlowBaselineAbsolute (local.get $nodeIndex)))
+    (if (f32.eq (local.get $baseline) (f32.const -inf))
+      (then (return (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_HEIGHT))))))
+    (i32.sub (call $pxToLu (local.get $baseline))
+      (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_Y)))))
+
+  ;; Lays out one child of a math box as an independent formatting context
+  ;; in $availableWidth at the content origin.
+  (func $mathLayoutChild (param $childIndex i32) (param $x f32) (param $y f32) (param $availableWidth f32)
+    (call $exclusionPushLevel)
+    (call $advanceLayoutPassGeneration)
+    (global.set $itemFCNodeIndex (local.get $childIndex))
+    (drop (call $layoutBlock (local.get $childIndex)
+      (local.get $x) (local.get $y) (local.get $availableWidth)
+      (i32.const 0) (f32.const 0)
+      (global.get $itemAbsCbX) (global.get $itemAbsCbY) (global.get $itemAbsCbW) (global.get $itemAbsCbH)
+      (f32.const 0) (f32.const 0) (i32.const 0) (f32.const -inf) (i32.const 1) (i32.const 0) (f32.const -inf)))
+    (global.set $itemFCNodeIndex (i32.const -1))
+    (call $exclusionPopLevel))
+
+  (func $mathChildInFlow (param $childIndex i32) (result i32)
+    (local $childPtr i32)
+    (local.set $childPtr (call $nodePtrOf (local.get $childIndex)))
+    (i32.and
+      (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_NONE))
+      (i32.lt_u (call $flowPosition (local.get $childPtr)) (global.get $POS_ABSOLUTE))))
+
+  (func $mathMarginLu (param $childIndex i32) (param $field i32) (result i32)
+    (call $pxToLu (f32.load (i32.add (call $nodePtrOf (local.get $childIndex)) (local.get $field)))))
+
+  ;; Blink's IsSpaceLike: an mtext or mspace, or a grouping element or
+  ;; mpadded whose in-flow children are all space-like.
+  (func $mathIsSpaceLike (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $kind i32) (local $flags i32)
+    (local $first i32) (local $count i32) (local $ci i32) (local $child i32)
+    (local.set $kind (call $mathKind (local.get $nodeIndex)))
+    (if (i32.eqz (local.get $kind)) (then (return (i32.const 0))))
+    (local.set $flags (call $mathFlags (local.get $nodeIndex)))
+    (if (i32.and (local.get $flags) (global.get $MATH_FLAG_SPACE_LIKE)) (then (return (i32.const 1))))
+    (if (i32.eqz (i32.or (i32.and (local.get $flags) (global.get $MATH_FLAG_GROUPING))
+          (i32.eq (local.get $kind) (global.get $MATH_KIND_PADDED))))
+      (then (return (i32.const 0))))
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $count (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 1))))
+    (local.set $first (call $nodeFirstChildIdx (local.get $nodePtr)))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then (if (i32.eqz (call $mathIsSpaceLike (local.get $child))) (then (return (i32.const 0))))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children)))
+    (i32.const 1))
+
+  ;; Blink's GetCoreOperator: the node index of the mo an embellished
+  ;; operator is built on, or -1. An mo is its own core; a scripted element
+  ;; or mfrac has its first in-flow child's; a grouping element or mpadded
+  ;; has the core of its one in-flow child that is not space-like.
+  (func $mathCoreOperator (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $kind i32) (local $flags i32)
+    (local $first i32) (local $count i32) (local $ci i32) (local $child i32)
+    (local.set $kind (call $mathKind (local.get $nodeIndex)))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_OPERATOR)) (then (return (local.get $nodeIndex))))
+    (local.set $flags (call $mathFlags (local.get $nodeIndex)))
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $count (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (local.get $count) (then (local.set $first (call $nodeFirstChildIdx (local.get $nodePtr)))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_FRACTION))
+          (i32.le_u (i32.sub (local.get $kind) (global.get $MATH_KIND_SUB))
+            (i32.sub (global.get $MATH_KIND_MULTISCRIPTS) (global.get $MATH_KIND_SUB))))
+      (then
+        (block $none (loop $children
+          (br_if $none (i32.ge_u (local.get $ci) (local.get $count)))
+          (local.set $child (i32.add (local.get $first) (local.get $ci)))
+          (if (call $mathChildInFlow (local.get $child))
+            (then (return (call $mathCoreOperator (local.get $child)))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $children)))
+        (return (i32.const -1))))
+    (if (i32.eqz (local.get $kind)) (then (return (i32.const -1))))
+    (if (i32.eqz (i32.or (i32.and (local.get $flags) (global.get $MATH_FLAG_GROUPING))
+          (i32.eq (local.get $kind) (global.get $MATH_KIND_PADDED))))
+      (then (return (i32.const -1))))
+    (call $mathGroupCore (local.get $first) (local.get $count)))
+
+  ;; The core of a grouping element's (or an anonymous row's) children: the
+  ;; core of its one in-flow child that is not space-like, or -1.
+  (func $mathGroupCore (param $first i32) (param $count i32) (result i32)
+    (local $core i32) (local $ci i32) (local $child i32)
+    (local.set $core (i32.const -1))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (i32.and (call $mathChildInFlow (local.get $child))
+            (i32.eqz (call $mathIsSpaceLike (local.get $child))))
+        (then
+          (if (i32.ge_s (local.get $core) (i32.const 0)) (then (return (i32.const -1))))
+          (local.set $core (call $mathCoreOperator (local.get $child)))
+          (if (i32.lt_s (local.get $core) (i32.const 0)) (then (return (i32.const -1))))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children)))
+    (local.get $core))
+
+  ;; An embellished operator's lspace ($shift 0) or rspace ($shift 1) in
+  ;; LayoutUnits, from its core mo (Blink's
+  ;; GetMathMLEmbellishedOperatorProperties): the dictionary default,
+  ;; LayoutUnit(units / 18 * font-size), or the attribute's length, its
+  ;; percentage of that default, clamped at zero.
+  (func $mathOperatorSpace (param $core i32) (param $shift i32) (result i32)
+    (local $nodePtr i32) (local $default i32) (local $value i32) (local $field f32) (local $tag i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $core)))
+    (local.set $default (i32.trunc_sat_f64_s (f64.mul
+      (f64.mul
+        (f64.mul
+          (f64.convert_i32_u (i32.and
+            (i32.shr_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_SPACE_UNITS)))
+              (i32.shl (local.get $shift) (i32.const 2)))
+            (i32.const 15)))
+          (f64.div (f64.const 1) (f64.const 18)))
+        (f64.promote_f32 (call $mathStyleFontSize (local.get $nodePtr))))
+      (f64.convert_i32_s (global.get $LAYOUT_UNIT)))))
+    (local.set $field (f32.load (i32.add (local.get $nodePtr)
+      (select (global.get $NODE_MATH_RSPACE) (global.get $NODE_MATH_LSPACE) (local.get $shift)))))
+    (local.set $value (local.get $default))
+    (local.set $tag (i32.and (i32.shr_u (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_TAGS)))
+      (i32.shl (local.get $shift) (i32.const 1)))
+      (i32.const 3)))
+    ;; ValueForLength: a fixed length truncates; a percentage takes its
+    ;; share of the default in float.
+    (if (i32.eq (local.get $tag) (global.get $MATH_LENGTH_PX))
+      (then (local.set $value (call $mathTruncateLu (local.get $field)))))
+    (if (i32.eq (local.get $tag) (global.get $MATH_LENGTH_PERCENT))
+      (then
+        (local.set $value (call $mathTruncateLu
+          (f32.div (f32.mul (call $luToPx (local.get $default)) (local.get $field)) (f32.const 100))))))
+    (if (i32.lt_s (local.get $value) (i32.const 0)) (then (return (i32.const 0))))
+    (local.get $value))
+
+  ;; Lays out the children of math box $nodeIndex at content origin
+  ;; ($contentX, $contentY) in $contentW, sets its MATH_BOX ascent, and
+  ;; leaves its content size in $mathContentWidth and $mathContentHeight.
+  ;; A box with a CSS width keeps it (Blink's ComputeInlineSizeForFragment;
+  ;; $contentW is then that width's content box): the algorithm's inline
+  ;; size is only the auto width.
+  (func $layoutMath (param $nodeIndex i32) (param $firstChild i32) (param $childCount i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (local $rtl i32)
+    (local.set $rtl (global.get $mathRtl))
+    (global.set $mathRtl (call $mathIsRtl (local.get $nodeIndex)))
+    (call $layoutMathAlgorithm (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount)
+      (local.get $contentX) (local.get $contentY) (local.get $contentW))
+    (if (call $mathHasCssWidth (local.get $nodeIndex))
+      (then (global.set $mathContentWidth (local.get $contentW))))
+    (if (global.get $mathRtl)
+      (then (call $mathMirror (local.get $firstChild) (local.get $childCount)
+        (local.get $contentX) (global.get $mathContentWidth))))
+    (global.set $mathRtl (local.get $rtl)))
+
+  (func $mathHasCssWidth (param $nodeIndex i32) (result i32)
+    (i32.ne (i32.load8_u (i32.add (call $nodePtrOf (local.get $nodeIndex)) (global.get $NODE_WIDTH_TAG)))
+      (global.get $TAG_AUTO)))
+
+  (func $layoutMathAlgorithm (param $nodeIndex i32) (param $firstChild i32) (param $childCount i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (local $kind i32) (local $inFlow i32)
+    (local $stretchKind i32) (local $stretchAscent i32) (local $stretchDescent i32) (local $stretchInline i32)
+    (local.set $stretchKind (global.get $mathStretchKind))
+    (local.set $stretchAscent (global.get $mathStretchAscent))
+    (local.set $stretchDescent (global.get $mathStretchDescent))
+    (local.set $stretchInline (global.get $mathStretchInline))
+    (global.set $mathStretchKind (i32.const 0))
+    (local.set $kind (call $mathKind (local.get $nodeIndex)))
+    (global.set $mathAvailableWidth (local.get $contentW))
+    (local.set $inFlow (call $mathInFlowCount (local.get $firstChild) (local.get $childCount)))
+    ;; Blink's DetermineMathMLAlgorithmAndRun: an element whose children do
+    ;; not fit its schema lays out as a row.
+    (if (i32.and (i32.eq (local.get $kind) (global.get $MATH_KIND_FRACTION)) (i32.eq (local.get $inFlow) (i32.const 2)))
+      (then
+        (call $layoutMathFraction (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount)
+          (local.get $contentX) (local.get $contentY) (local.get $contentW))
+        (return)))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_SPACE))
+      (then
+        (call $layoutMathSpace (local.get $nodeIndex))
+        (return)))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_PADDED))
+      (then
+        (call $layoutMathPadded (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount)
+          (local.get $contentX) (local.get $contentY) (local.get $contentW)
+          (local.get $stretchKind) (local.get $stretchAscent) (local.get $stretchDescent) (local.get $stretchInline))
+        (return)))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SQRT))
+          (i32.and (i32.eq (local.get $kind) (global.get $MATH_KIND_ROOT)) (i32.eq (local.get $inFlow) (i32.const 2))))
+      (then
+        (call $layoutMathRadical (local.get $nodeIndex) (local.get $kind) (local.get $firstChild) (local.get $childCount)
+          (local.get $contentX) (local.get $contentY) (local.get $contentW))
+        (return)))
+    (if (call $mathValidScripts (local.get $kind) (local.get $firstChild) (local.get $childCount) (local.get $inFlow))
+      (then
+        (if (i32.and (i32.le_u (i32.sub (local.get $kind) (global.get $MATH_KIND_UNDER)) (i32.const 2))
+              (i32.eqz (call $mathUnderOverAsScripts (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount))))
+          (then
+            (call $layoutMathUnderOver (local.get $nodeIndex) (local.get $kind) (local.get $firstChild) (local.get $childCount)
+              (local.get $contentX) (local.get $contentY)
+              (local.get $stretchKind) (local.get $stretchAscent) (local.get $stretchDescent) (local.get $stretchInline))
+            (return)))
+        (call $layoutMathScripts (local.get $nodeIndex) (local.get $kind) (local.get $firstChild) (local.get $childCount)
+          (local.get $contentX) (local.get $contentY))
+        (return)))
+    (call $layoutMathRow (local.get $nodeIndex) (local.get $firstChild) (local.get $childCount)
+      (local.get $contentX) (local.get $contentY) (local.get $contentW)
+      (local.get $stretchKind) (local.get $stretchAscent) (local.get $stretchDescent) (local.get $stretchInline)
+      (i32.const 0)))
+
+  (func $mathInFlowCount (param $first i32) (param $count i32) (result i32)
+    (local $ci i32) (local $inFlow i32)
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (if (call $mathChildInFlow (i32.add (local.get $first) (local.get $ci)))
+        (then (local.set $inFlow (i32.add (local.get $inFlow) (i32.const 1)))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children)))
+    (local.get $inFlow))
+
+  ;; The $n-th in-flow child, or -1.
+  (func $mathInFlowChild (param $first i32) (param $count i32) (param $n i32) (result i32)
+    (local $ci i32) (local $child i32)
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (if (i32.eqz (local.get $n)) (then (return (local.get $child))))
+          (local.set $n (i32.sub (local.get $n) (i32.const 1)))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children)))
+    (i32.const -1))
+
+  ;; Blink's IsValidMathMLScript: two in-flow children for msub, msup,
+  ;; munder and mover, three for msubsup and munderover; mmultiscripts has a
+  ;; base that is not mprescripts, at most one mprescripts after an even
+  ;; number of scripts, and an even number of scripts.
+  (func $mathValidScripts (param $kind i32) (param $first i32) (param $count i32) (param $inFlow i32) (result i32)
+    (local $ci i32) (local $child i32) (local $scripts i32) (local $prescripts i32) (local $seenBase i32)
+    (if (i32.or (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUB)) (i32.eq (local.get $kind) (global.get $MATH_KIND_SUP)))
+          (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDER)) (i32.eq (local.get $kind) (global.get $MATH_KIND_OVER))))
+      (then (return (i32.eq (local.get $inFlow) (i32.const 2)))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUBSUP)) (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDEROVER)))
+      (then (return (i32.eq (local.get $inFlow) (i32.const 3)))))
+    (if (i32.ne (local.get $kind) (global.get $MATH_KIND_MULTISCRIPTS)) (then (return (i32.const 0))))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (if (i32.eqz (local.get $seenBase))
+            (then
+              (if (call $mathIsPrescripts (local.get $child)) (then (return (i32.const 0))))
+              (local.set $seenBase (i32.const 1)))
+            (else
+              (if (call $mathIsPrescripts (local.get $child))
+                (then
+                  (if (i32.or (local.get $prescripts) (i32.and (local.get $scripts) (i32.const 1)))
+                    (then (return (i32.const 0))))
+                  (local.set $prescripts (i32.const 1)))
+                (else (local.set $scripts (i32.add (local.get $scripts) (i32.const 1)))))))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children)))
+    (i32.and (local.get $seenBase) (i32.eqz (i32.and (local.get $scripts) (i32.const 1)))))
+
+  (func $mathIsPrescripts (param $nodeIndex i32) (result i32)
+    (i32.eq (call $mathKind (local.get $nodeIndex)) (global.get $MATH_KIND_PRESCRIPTS)))
+
+  ;; Blink's IsUnderOverLaidOutAsSubSup: not display style, and the base is
+  ;; an embellished operator with movablelimits.
+  (func $mathUnderOverAsScripts (param $nodeIndex i32) (param $first i32) (param $count i32) (result i32)
+    (local $core i32)
+    (if (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_DISPLAY_STYLE)) (then (return (i32.const 0))))
+    (local.set $core (call $mathCoreOperator (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 0))))
+    (if (i32.lt_s (local.get $core) (i32.const 0)) (then (return (i32.const 0))))
+    (i32.ne (i32.and (call $mathOperatorFlags (local.get $core)) (global.get $MATH_OPERATOR_MOVABLELIMITS)) (i32.const 0)))
+
+  (func $mathOperatorFlags (param $nodeIndex i32) (result i32)
+    (i32.load8_u (i32.add (call $nodePtrOf (local.get $nodeIndex)) (global.get $NODE_MATH_OPERATOR_FLAGS))))
+
+  ;; ---- Child metrics, in LayoutUnits ---------------------------------
+  (func $mathWidth (param $nodeIndex i32) (result i32)
+    (i32.load (i32.add (call $boxPtrOf (local.get $nodeIndex)) (global.get $BOX_WIDTH))))
+  (func $mathHeight (param $nodeIndex i32) (result i32)
+    (i32.load (i32.add (call $boxPtrOf (local.get $nodeIndex)) (global.get $BOX_HEIGHT))))
+  (func $mathMarginStart (param $nodeIndex i32) (result i32)
+    (call $mathMarginLu (local.get $nodeIndex)
+      (select (global.get $NODE_MARGIN_RIGHT) (global.get $NODE_MARGIN_LEFT) (global.get $mathRtl))))
+  (func $mathMarginEnd (param $nodeIndex i32) (result i32)
+    (call $mathMarginLu (local.get $nodeIndex)
+      (select (global.get $NODE_MARGIN_LEFT) (global.get $NODE_MARGIN_RIGHT) (global.get $mathRtl))))
+  (func $mathMarginTop (param $nodeIndex i32) (result i32)
+    (call $mathMarginLu (local.get $nodeIndex) (global.get $NODE_MARGIN_TOP)))
+  (func $mathMarginBottom (param $nodeIndex i32) (result i32)
+    (call $mathMarginLu (local.get $nodeIndex) (global.get $NODE_MARGIN_BOTTOM)))
+  ;; The inline contribution: border box plus inline margins.
+  (func $mathContribution (param $nodeIndex i32) (result i32)
+    (if (i32.lt_s (local.get $nodeIndex) (i32.const 0)) (then (return (i32.const 0))))
+    (i32.add (call $mathWidth (local.get $nodeIndex))
+      (i32.add (call $mathMarginStart (local.get $nodeIndex)) (call $mathMarginEnd (local.get $nodeIndex)))))
+  ;; Ascent with the block-start margin; descent below the baseline with
+  ;; the block-end margin.
+  (func $mathAscentWithMargin (param $nodeIndex i32) (result i32)
+    (i32.add (call $mathMarginTop (local.get $nodeIndex)) (call $mathChildAscent (local.get $nodeIndex))))
+  (func $mathDescentWithMargin (param $nodeIndex i32) (result i32)
+    (i32.add (i32.sub (call $mathHeight (local.get $nodeIndex)) (call $mathChildAscent (local.get $nodeIndex)))
+      (call $mathMarginBottom (local.get $nodeIndex))))
+
+  ;; Moves a laid-out child's border box to ($x, $y) LayoutUnits from the
+  ;; content origin ($mathOriginX, $mathOriginY).
+  (global $mathOriginX (mut i32) (i32.const 0))
+  (global $mathOriginY (mut i32) (i32.const 0))
+  (func $mathPlace (param $child i32) (param $x i32) (param $y i32)
+    (local $boxPtr i32)
+    (local.set $boxPtr (call $boxPtrOf (local.get $child)))
+    (call $shiftSubtreeXYLu (local.get $child)
+      (i32.sub (i32.add (global.get $mathOriginX) (local.get $x)) (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X))))
+      (i32.sub (i32.add (global.get $mathOriginY) (local.get $y)) (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_Y))))))
+
+  ;; Lays out every in-flow child at the content origin, in the available
+  ;; width $layoutMath recorded on entry.
+  (global $mathAvailableWidth (mut f32) (f32.const 0))
+  (func $mathLayoutChildren (param $first i32) (param $count i32) (param $contentX f32) (param $contentY f32)
+    (local $ci i32) (local $child i32) (local $available f32)
+    (local.set $available (global.get $mathAvailableWidth))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then (call $mathLayoutChild (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $available))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children))))
+
+  ;; An out-of-flow child of a math box sits at its static position, the
+  ;; box's content start plus its own margins (Blink's math algorithms add
+  ;; it as a candidate at BorderScrollbarPadding().StartOffset()), on each
+  ;; axis whose insets are both auto. An msqrt's or mpadded's children are
+  ;; Blink's anonymous mrow, so their static position is that row's start:
+  ;; its first in-flow child's margin-box inline start, before the lspace
+  ;; the row put there, and its in-flow children's highest margin-box top.
+  ;; In an rtl box the inline start is the right side. $layoutBlock's pass
+  ;; 2 laid the child out at its containing block's origin.
+  (func $mathPlaceOutOfFlow (param $nodeIndex i32) (param $first i32) (param $count i32) (param $child i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (local $nodePtr i32) (local $boxPtr i32) (local $dx i32) (local $dy i32) (local $kind i32)
+    (local $originX i32) (local $originY i32) (local $ci i32) (local $sibling i32) (local $seen i32) (local $top i32)
+    (local $core i32) (local $rtl i32) (local $savedRtl i32)
+    (local.set $savedRtl (global.get $mathRtl))
+    (local.set $rtl (call $mathIsRtl (local.get $nodeIndex)))
+    (global.set $mathRtl (local.get $rtl))
+    (local.set $originX (call $pxToLu (select (f32.add (local.get $contentX) (local.get $contentW)) (local.get $contentX)
+      (local.get $rtl))))
+    (local.set $originY (call $pxToLu (local.get $contentY)))
+    (local.set $kind (call $mathKind (local.get $nodeIndex)))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SQRT)) (i32.eq (local.get $kind) (global.get $MATH_KIND_PADDED)))
+      (then
+        (block $done (loop $children
+          (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+          (local.set $sibling (i32.add (local.get $first) (local.get $ci)))
+          (if (call $mathChildInFlow (local.get $sibling))
+            (then
+              (local.set $top (i32.sub (i32.load (i32.add (call $boxPtrOf (local.get $sibling)) (global.get $BOX_Y)))
+                (call $mathMarginTop (local.get $sibling))))
+              (if (i32.eqz (local.get $seen))
+                (then
+                  (local.set $seen (i32.const 1))
+                  (local.set $originX (i32.sub (i32.load (i32.add (call $boxPtrOf (local.get $sibling)) (global.get $BOX_X)))
+                    (call $mathMarginStart (local.get $sibling))))
+                  (if (local.get $rtl)
+                    (then (local.set $originX (i32.add (i32.add (i32.load (i32.add (call $boxPtrOf (local.get $sibling)) (global.get $BOX_X)))
+                      (call $mathWidth (local.get $sibling))) (call $mathMarginStart (local.get $sibling))))))
+                  (local.set $core (call $mathCoreOperator (local.get $sibling)))
+                  (if (i32.and (i32.ge_s (local.get $core) (i32.const 0))
+                        (i32.lt_s (call $mathGroupCore (local.get $first) (local.get $count)) (i32.const 0)))
+                    (then (local.set $originX (i32.add (local.get $originX)
+                      (i32.mul (call $mathOperatorSpace (local.get $core) (i32.const 0))
+                        (select (i32.const 1) (i32.const -1) (local.get $rtl)))))))
+                  (local.set $originY (local.get $top)))
+                (else (local.set $originY (call $mathMinS (local.get $originY) (local.get $top)))))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $children)))))
+    (local.set $nodePtr (call $nodePtrOf (local.get $child)))
+    (local.set $boxPtr (call $boxPtrOf (local.get $child)))
+    (if (i32.and
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INSET_LEFT_TAG))) (global.get $TAG_AUTO))
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INSET_RIGHT_TAG))) (global.get $TAG_AUTO)))
+      (then
+        (local.set $dx (i32.sub (i32.add (local.get $originX) (call $mathMarginStart (local.get $child)))
+          (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X)))))
+        (if (local.get $rtl)
+          (then (local.set $dx (i32.sub
+            (i32.sub (i32.sub (local.get $originX) (call $mathMarginStart (local.get $child))) (call $mathWidth (local.get $child)))
+            (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X)))))))))
+    (global.set $mathRtl (local.get $savedRtl))
+    (if (i32.and
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INSET_TOP_TAG))) (global.get $TAG_AUTO))
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INSET_BOTTOM_TAG))) (global.get $TAG_AUTO)))
+      (then
+        (local.set $dy (i32.sub (i32.add (local.get $originY) (call $mathMarginTop (local.get $child)))
+          (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_Y)))))))
+    (call $shiftSubtreeXYLu (local.get $child) (local.get $dx) (local.get $dy)))
+
+  ;; Finishes a math layout: ascent and content size.
+  (func $mathFinish (param $nodeIndex i32) (param $ascent i32) (param $descent i32) (param $width i32)
+    (call $mathSetAscent (local.get $nodeIndex)
+      (i32.add (local.get $ascent) (call $mathEdgeTopLu (call $nodePtrOf (local.get $nodeIndex)))))
+    (global.set $mathContentWidth (call $luToPx (local.get $width)))
+    (global.set $mathContentHeight (call $luToPx (i32.add (local.get $ascent) (local.get $descent)))))
+
+  ;; ---- MATH constants (Blink's MathConstant) --------------------------
+  ;; $mathLoadConstants reads a box's primary face's MathConstants through
+  ;; the @sandom/font-metrics reader and its HarfBuzz scale: Blink's scaled
+  ;; font is the font size x 65536 (truncated), and HarfBuzz scales a
+  ;; design value v by (v x mult + 32768) >> 16, mult = (scale << 16) /
+  ;; upem. Without a MATH table the fallbacks use the x-height and the
+  ;; underline thickness.
+  (global $mathConstants (mut i32) (i32.const 0))
+  (global $mathConstantsValid (mut i32) (i32.const 0))
+  (global $mathConstantsMult (mut i64) (i64.const 0))
+  (global $mathXHeight (mut f32) (f32.const 0))
+  (global $mathRuleThickness (mut f32) (f32.const 0))
+  (global $mathFontSize (mut f32) (f32.const 0))
+  (func $mathLoadConstants (param $nodePtr i32)
+    (local $fontPtr i32) (local $upem i32) (local $size f32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (if (i32.eqz (global.get $mathConstants)) (then (global.set $mathConstants (call $hb_malloc (i32.const 228)))))
+    (global.set $mathConstantsValid (i32.eqz (call $font_metrics_math_constants
+      (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_BYTES)))
+      (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_LENGTH)))
+      (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_FACE_INDEX)))
+      (global.get $mathConstants))))
+    (local.set $size (call $usedFontSize (local.get $nodePtr)))
+    (local.set $upem (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM))))
+    (global.set $mathConstantsMult
+      (i64.div_s
+        (i64.shl (i64.extend_i32_s (i32.trunc_sat_f32_s (f32.mul (local.get $size) (f32.const 65536)))) (i64.const 16))
+        (i64.extend_i32_s (i32.div_u (local.get $upem) (global.get $FONT_UNIT_SUBDIVISION)))))
+    (global.set $mathFontSize (call $mathStyleFontSize (local.get $nodePtr)))
+    (global.set $mathXHeight (f32.const 0))
+    (global.set $mathRuleThickness (f32.const 0))
+    (if (i32.eqz (global.get $mathConstantsValid))
+      (then
+        (global.set $mathXHeight (call $inlineNodeXHeight (local.get $nodePtr)))
+        (global.set $mathRuleThickness
+          (f32.div
+            (f32.mul
+              (f32.convert_i32_s (i32.load (i32.add
+                (i32.add (global.get $FONT_DECORATION_TABLE_BASE)
+                  (i32.mul (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FONT_INDEX)))
+                    (global.get $FONT_DECORATION_TABLE_ENTRY_SIZE)))
+                (global.get $FONT_DECORATION_OFFSET_UNDERLINE_THICKNESS))))
+              (local.get $size))
+            (f32.convert_i32_u (local.get $upem)))))))
+
+  ;; Constant $index in px, or $fallback without a MATH table.
+  (func $mathConstantPx (param $index i32) (param $fallback f32) (result f32)
+    (if (i32.eqz (global.get $mathConstantsValid)) (then (return (local.get $fallback))))
+    (f32.mul (f32.const 0x1p-16)
+      (f32.convert_i32_s (i32.wrap_i64 (i64.shr_s
+        (i64.add
+          (i64.mul (i64.extend_i32_s (i32.load (i32.add (global.get $mathConstants) (i32.shl (local.get $index) (i32.const 2)))))
+            (global.get $mathConstantsMult))
+          (i64.const 32768))
+        (i64.const 16))))))
+
+  ;; LayoutUnit(MathConstant(...).value_or($fallback)).
+  (func $mathConstantLu (param $index i32) (param $fallback f32) (result i32)
+    (call $mathTruncateLu (call $mathConstantPx (local.get $index) (local.get $fallback))))
+
+  ;; Blink's MathAxisHeight.
+  (func $mathAxisHeight (result i32)
+    (call $mathConstantLu (i32.const 5) (f32.div (global.get $mathXHeight) (f32.const 2))))
+
+  ;; ---- MathFractionLayoutAlgorithm -------------------------------------
+  (func $layoutMathFraction (param $nodeIndex i32) (param $first i32) (param $count i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (local $nodePtr i32) (local $num i32) (local $den i32) (local $display i32)
+    (local $numAscent i32) (local $numDescent i32) (local $denAscent i32) (local $denDescent i32)
+    (local $numShift i32) (local $denShift i32) (local $thickness i32) (local $axis i32)
+    (local $numGap i32) (local $denGap i32) (local $gap i32) (local $diff i32)
+    (local $ascent i32) (local $descent i32) (local $width i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (call $mathLayoutChildren (local.get $first) (local.get $count) (local.get $contentX) (local.get $contentY))
+    (local.set $num (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 0)))
+    (local.set $den (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 1)))
+    (local.set $numAscent (call $mathAscentWithMargin (local.get $num)))
+    (local.set $numDescent (call $mathDescentWithMargin (local.get $num)))
+    (local.set $denAscent (call $mathAscentWithMargin (local.get $den)))
+    (local.set $denDescent (call $mathDescentWithMargin (local.get $den)))
+    (call $mathLoadConstants (local.get $nodePtr))
+    (local.set $display (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_DISPLAY_STYLE)))
+    (local.set $thickness (call $mathFractionThickness (local.get $nodePtr)))
+    (if (local.get $thickness)
+      (then
+        (local.set $axis (call $mathAxisHeight))
+        (local.set $numGap (call $mathConstantLu (select (i32.const 37) (i32.const 36) (local.get $display))
+          (f32.mul (select (f32.const 3) (f32.const 1) (local.get $display)) (global.get $mathRuleThickness))))
+        (local.set $denGap (call $mathConstantLu (select (i32.const 40) (i32.const 39) (local.get $display))
+          (call $luToPx (local.get $numGap))))
+        (local.set $numShift (call $mathMaxS
+          (call $mathConstantLu (select (i32.const 33) (i32.const 32) (local.get $display)) (f32.const 0))
+          (i32.add (i32.add (i32.add (local.get $axis) (i32.div_s (local.get $thickness) (i32.const 2)))
+            (local.get $numGap)) (local.get $numDescent))))
+        (local.set $denShift (call $mathMaxS
+          (call $mathConstantLu (select (i32.const 35) (i32.const 34) (local.get $display)) (f32.const 0))
+          (i32.sub (i32.add (i32.add (i32.div_s (local.get $thickness) (i32.const 2)) (local.get $denGap))
+            (local.get $denAscent)) (local.get $axis)))))
+      (else
+        (local.set $numShift (call $mathConstantLu (select (i32.const 23) (i32.const 22) (local.get $display)) (f32.const 0)))
+        (local.set $denShift (call $mathConstantLu (select (i32.const 25) (i32.const 24) (local.get $display)) (f32.const 0)))
+        (local.set $numGap (call $mathConstantLu (select (i32.const 27) (i32.const 26) (local.get $display))
+          (f32.mul (select (f32.const 7) (f32.const 3) (local.get $display)) (global.get $mathRuleThickness))))
+        (local.set $gap (i32.sub (i32.add (i32.sub (local.get $denShift) (local.get $denAscent)) (local.get $numShift))
+          (local.get $numDescent)))
+        (if (i32.lt_s (local.get $gap) (local.get $numGap))
+          (then
+            (local.set $diff (i32.sub (local.get $numGap) (local.get $gap)))
+            (local.set $numShift (i32.add (local.get $numShift) (i32.div_s (local.get $diff) (i32.const 2))))
+            (local.set $denShift (i32.add (local.get $denShift)
+              (i32.sub (local.get $diff) (i32.div_s (local.get $diff) (i32.const 2)))))))))
+    (local.set $ascent (call $mathClampZero (call $mathMaxS
+      (i32.add (local.get $numShift) (local.get $numAscent))
+      (i32.sub (local.get $denAscent) (local.get $denShift)))))
+    (local.set $descent (call $mathClampZero (call $mathMaxS
+      (i32.sub (local.get $numDescent) (local.get $numShift))
+      (i32.add (local.get $denShift) (local.get $denDescent)))))
+    (local.set $width (call $mathMaxS (call $mathContribution (local.get $num)) (call $mathContribution (local.get $den))))
+    ;; The numerator and denominator center in the box's used content width.
+    (if (call $mathHasCssWidth (local.get $nodeIndex)) (then (local.set $width (call $pxToLu (local.get $contentW)))))
+    (global.set $mathOriginX (call $pxToLu (local.get $contentX)))
+    (global.set $mathOriginY (call $pxToLu (local.get $contentY)))
+    (call $mathPlace (local.get $num) (call $mathCentered (local.get $num) (local.get $width))
+      (i32.sub (i32.sub (i32.add (call $mathMarginTop (local.get $num)) (local.get $ascent)) (local.get $numShift))
+        (local.get $numAscent)))
+    (call $mathPlace (local.get $den) (call $mathCentered (local.get $den) (local.get $width))
+      (i32.sub (i32.add (i32.add (call $mathMarginTop (local.get $den)) (local.get $ascent)) (local.get $denShift))
+        (local.get $denAscent)))
+    (call $mathFinish (local.get $nodeIndex) (local.get $ascent) (local.get $descent) (local.get $width)))
+
+  ;; A child's inline offset centered in $width: its start margin plus half
+  ;; the space its contribution leaves (LayoutUnit / 2 truncates).
+  (func $mathCentered (param $child i32) (param $width i32) (result i32)
+    (i32.add (call $mathMarginStart (local.get $child))
+      (i32.div_s (i32.sub (local.get $width) (call $mathContribution (local.get $child))) (i32.const 2))))
+
+  ;; Blink's FractionLineThickness: the linethickness attribute (a length,
+  ;; or a percentage of the default) else FractionRuleThickness, at least 0.
+  (func $mathFractionThickness (param $nodePtr i32) (result i32)
+    (local $default i32) (local $tag i32) (local $value i32) (local $field f32)
+    (local.set $default (call $mathConstantLu (i32.const 38) (global.get $mathRuleThickness)))
+    (local.set $tag (i32.and (i32.shr_u (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_TAGS))) (i32.const 4))
+      (i32.const 3)))
+    (local.set $field (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_LENGTH))))
+    (local.set $value (local.get $default))
+    (if (i32.eq (local.get $tag) (global.get $MATH_LENGTH_PX))
+      (then (local.set $value (call $mathTruncateLu (local.get $field)))))
+    (if (i32.eq (local.get $tag) (global.get $MATH_LENGTH_PERCENT))
+      (then
+        (local.set $value (call $mathTruncateLu
+          (f32.div (f32.mul (call $luToPx (local.get $default)) (local.get $field)) (f32.const 100))))))
+    (call $mathClampZero (local.get $value)))
+
+  (func $mathMaxS (param $a i32) (param $b i32) (result i32)
+    (select (local.get $a) (local.get $b) (i32.gt_s (local.get $a) (local.get $b))))
+  (func $mathMinS (param $a i32) (param $b i32) (result i32)
+    (select (local.get $a) (local.get $b) (i32.lt_s (local.get $a) (local.get $b))))
+  (func $mathClampZero (param $a i32) (result i32)
+    (call $mathMaxS (local.get $a) (i32.const 0)))
+
+  ;; ---- MathScriptsLayoutAlgorithm --------------------------------------
+  ;; Scripts are numbered in order after the base, mprescripts excluded.
+  ;; Pair $p is the scripts 2p (sub) and 2p+1 (sup) of msubsup, munderover
+  ;; and mmultiscripts; msub and munder have only a sub, msup and mover
+  ;; only a sup.
+  (func $mathScriptAt (param $first i32) (param $count i32) (param $position i32) (result i32)
+    (local $ci i32) (local $child i32) (local $seenBase i32)
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (if (i32.eqz (local.get $seenBase))
+            (then (local.set $seenBase (i32.const 1)))
+            (else
+              (if (i32.eqz (call $mathIsPrescripts (local.get $child)))
+                (then
+                  (if (i32.eqz (local.get $position)) (then (return (local.get $child))))
+                  (local.set $position (i32.sub (local.get $position) (i32.const 1)))))))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children)))
+    (i32.const -1))
+
+  (func $mathPairSub (param $kind i32) (param $first i32) (param $count i32) (param $pair i32) (result i32)
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUP)) (i32.eq (local.get $kind) (global.get $MATH_KIND_OVER)))
+      (then (return (i32.const -1))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUB)) (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDER)))
+      (then (return (select (call $mathScriptAt (local.get $first) (local.get $count) (i32.const 0)) (i32.const -1)
+        (i32.eqz (local.get $pair))))))
+    (call $mathScriptAt (local.get $first) (local.get $count) (i32.shl (local.get $pair) (i32.const 1))))
+
+  (func $mathPairSup (param $kind i32) (param $first i32) (param $count i32) (param $pair i32) (result i32)
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUB)) (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDER)))
+      (then (return (i32.const -1))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUP)) (i32.eq (local.get $kind) (global.get $MATH_KIND_OVER)))
+      (then (return (select (call $mathScriptAt (local.get $first) (local.get $count) (i32.const 0)) (i32.const -1)
+        (i32.eqz (local.get $pair))))))
+    (call $mathScriptAt (local.get $first) (local.get $count) (i32.add (i32.shl (local.get $pair) (i32.const 1)) (i32.const 1))))
+
+  ;; The mprescripts child, or -1; $mathFirstPrescriptPair is the number of
+  ;; pairs before it.
+  (global $mathFirstPrescriptPair (mut i32) (i32.const 0))
+  (func $mathPrescripts (param $first i32) (param $count i32) (result i32)
+    (local $ci i32) (local $child i32) (local $scripts i32)
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (if (call $mathIsPrescripts (local.get $child))
+            (then
+              (global.set $mathFirstPrescriptPair (i32.shr_u (i32.sub (local.get $scripts) (i32.const 1)) (i32.const 1)))
+              (return (local.get $child))))
+          (local.set $scripts (i32.add (local.get $scripts) (i32.const 1)))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children)))
+    (i32.const -1))
+
+  (func $layoutMathScripts (param $nodeIndex i32) (param $kind i32) (param $first i32) (param $count i32)
+    (param $contentX f32) (param $contentY f32)
+    (local $nodePtr i32) (local $base i32) (local $prescripts i32) (local $pairs i32) (local $firstPrescript i32)
+    (local $pair i32) (local $sub i32) (local $sup i32)
+    (local $baseAscent i32) (local $baseDescent i32)
+    (local $subShiftDown i32) (local $supShiftUp i32) (local $subDropMin i32) (local $supDropMax i32)
+    (local $gapMin i32) (local $supBottomMin i32) (local $subTopMax i32) (local $supBottomMaxWithSub i32)
+    (local $shiftUp i32) (local $subShift i32) (local $supShift i32) (local $scriptsAscent i32) (local $scriptsDescent i32)
+    (local $s i32) (local $u i32) (local $g i32) (local $delta i32)
+    (local $ascent i32) (local $descent i32) (local $italic i32) (local $space i32) (local $inline i32)
+    (local $pairWidth i32) (local $width i32) (local $pairSize i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (call $mathLayoutChildren (local.get $first) (local.get $count) (local.get $contentX) (local.get $contentY))
+    (local.set $base (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 0)))
+    (local.set $pairs (i32.const 1))
+    (local.set $prescripts (i32.const -1))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_MULTISCRIPTS))
+      (then
+        (local.set $prescripts (call $mathPrescripts (local.get $first) (local.get $count)))
+        (local.set $pairs (i32.shr_u
+          (i32.sub (i32.sub (call $mathInFlowCount (local.get $first) (local.get $count)) (i32.const 1))
+            (i32.ge_s (local.get $prescripts) (i32.const 0)))
+          (i32.const 1)))))
+    (local.set $firstPrescript (local.get $pairs))
+    (if (i32.ge_s (local.get $prescripts) (i32.const 0))
+      (then (local.set $firstPrescript (global.get $mathFirstPrescriptPair))))
+    (local.set $baseAscent (call $mathAscentWithMargin (local.get $base)))
+    (local.set $baseDescent (call $mathDescentWithMargin (local.get $base)))
+    (call $mathLoadConstants (local.get $nodePtr))
+    ;; GetScriptsVerticalParameters.
+    (local.set $subShiftDown (call $mathConstantLu (i32.const 8) (f32.div (global.get $mathXHeight) (f32.const 3))))
+    (local.set $supShiftUp (call $mathConstantLu (i32.const 11) (global.get $mathXHeight)))
+    (local.set $subDropMin (call $mathConstantLu (i32.const 10) (f32.div (global.get $mathXHeight) (f32.const 2))))
+    (local.set $supDropMax (call $mathConstantLu (i32.const 14) (f32.div (global.get $mathXHeight) (f32.const 2))))
+    (local.set $gapMin (call $mathConstantLu (i32.const 15) (f32.div (global.get $mathFontSize) (f32.const 5))))
+    (local.set $supBottomMin (call $mathConstantLu (i32.const 13) (f32.div (global.get $mathXHeight) (f32.const 4))))
+    (local.set $subTopMax (call $mathConstantLu (i32.const 9)
+      (f32.div (f32.mul (f32.const 4) (global.get $mathXHeight)) (f32.const 5))))
+    (local.set $supBottomMaxWithSub (call $mathConstantLu (i32.const 16)
+      (f32.div (f32.mul (f32.const 4) (global.get $mathXHeight)) (f32.const 5))))
+    ;; GetVerticalMetrics.
+    (if (i32.or (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUB)) (i32.eq (local.get $kind) (global.get $MATH_KIND_SUBSUP)))
+          (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_MULTISCRIPTS)) (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDER))))
+      (then (local.set $subShift (call $mathMaxS (local.get $subShiftDown)
+        (i32.add (local.get $baseDescent) (local.get $subDropMin))))))
+    (local.set $shiftUp (local.get $supShiftUp))
+    (if (i32.or (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUP)) (i32.eq (local.get $kind) (global.get $MATH_KIND_SUBSUP)))
+          (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_MULTISCRIPTS)) (i32.eq (local.get $kind) (global.get $MATH_KIND_OVER))))
+      (then
+        (if (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_SHIFT_COMPACT))
+          (then (local.set $shiftUp (call $mathConstantLu (i32.const 12) (global.get $mathXHeight)))))
+        (local.set $supShift (call $mathMaxS (local.get $shiftUp) (i32.sub (local.get $baseAscent) (local.get $supDropMax))))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUB)) (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDER)))
+      (then
+        (local.set $sub (call $mathPairSub (local.get $kind) (local.get $first) (local.get $count) (i32.const 0)))
+        (local.set $scriptsDescent (call $mathDescentWithMargin (local.get $sub)))
+        (local.set $subShift (call $mathMaxS (local.get $subShift)
+          (i32.sub (call $mathAscentWithMargin (local.get $sub)) (local.get $subTopMax))))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUP)) (i32.eq (local.get $kind) (global.get $MATH_KIND_OVER)))
+      (then
+        (local.set $sup (call $mathPairSup (local.get $kind) (local.get $first) (local.get $count) (i32.const 0)))
+        (local.set $scriptsAscent (call $mathAscentWithMargin (local.get $sup)))
+        (local.set $supShift (call $mathMaxS (local.get $supShift)
+          (i32.add (local.get $supBottomMin) (call $mathDescentWithMargin (local.get $sup)))))))
+    (if (i32.or (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUBSUP)) (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDEROVER)))
+          (i32.eq (local.get $kind) (global.get $MATH_KIND_MULTISCRIPTS)))
+      (then
+        (local.set $pair (i32.const 0))
+        (block $pairsDone (loop $eachPair
+          (br_if $pairsDone (i32.ge_u (local.get $pair) (local.get $pairs)))
+          (local.set $sub (call $mathPairSub (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))
+          (local.set $sup (call $mathPairSup (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))
+          (local.set $scriptsAscent (call $mathMaxS (local.get $scriptsAscent) (call $mathAscentWithMargin (local.get $sup))))
+          (local.set $scriptsDescent (call $mathMaxS (local.get $scriptsDescent) (call $mathDescentWithMargin (local.get $sub))))
+          (local.set $s (call $mathMaxS (local.get $subShiftDown) (i32.add (local.get $baseDescent) (local.get $subDropMin))))
+          (local.set $s (call $mathMaxS (local.get $s) (i32.sub (call $mathAscentWithMargin (local.get $sub)) (local.get $subTopMax))))
+          (local.set $u (call $mathMaxS (local.get $shiftUp) (i32.sub (local.get $baseAscent) (local.get $supDropMax))))
+          (local.set $u (call $mathMaxS (local.get $u) (i32.add (local.get $supBottomMin) (call $mathDescentWithMargin (local.get $sup)))))
+          (local.set $g (i32.add (i32.sub (local.get $s) (call $mathAscentWithMargin (local.get $sub)))
+            (i32.sub (local.get $u) (call $mathDescentWithMargin (local.get $sup)))))
+          (if (i32.lt_s (local.get $g) (local.get $gapMin))
+            (then
+              ;; First push the superscript up, then the subscript down.
+              (local.set $delta (i32.sub (local.get $supBottomMaxWithSub)
+                (i32.sub (local.get $u) (call $mathDescentWithMargin (local.get $sup)))))
+              (if (i32.gt_s (local.get $delta) (i32.const 0))
+                (then
+                  (local.set $delta (call $mathMinS (local.get $delta) (i32.sub (local.get $gapMin) (local.get $g))))
+                  (local.set $u (i32.add (local.get $u) (local.get $delta)))
+                  (local.set $g (i32.add (local.get $g) (local.get $delta)))))
+              (if (i32.lt_s (local.get $g) (local.get $gapMin))
+                (then (local.set $s (i32.add (local.get $s) (i32.sub (local.get $gapMin) (local.get $g))))))))
+          (local.set $subShift (call $mathMaxS (local.get $subShift) (local.get $s)))
+          (local.set $supShift (call $mathMaxS (local.get $supShift) (local.get $u)))
+          (local.set $pair (i32.add (local.get $pair) (i32.const 1)))
+          (br $eachPair)))))
+    (local.set $ascent (call $mathClampZero (call $mathMaxS (local.get $baseAscent)
+      (i32.add (local.get $scriptsAscent) (local.get $supShift)))))
+    (local.set $descent (call $mathClampZero (call $mathMaxS (local.get $baseDescent)
+      (i32.add (local.get $scriptsDescent) (local.get $subShift)))))
+    (local.set $italic (call $mathMinS (call $mathWidth (local.get $base)) (call $mathItalicCorrection (local.get $base))))
+    (local.set $space (call $mathConstantLu (i32.const 17) (f32.div (global.get $mathFontSize) (f32.const 5))))
+    (global.set $mathOriginX (call $pxToLu (local.get $contentX)))
+    (global.set $mathOriginY (call $pxToLu (local.get $contentY)))
+    ;; Prescripts, right-aligned in their pair's column.
+    (if (i32.ge_s (local.get $prescripts) (i32.const 0))
+      (then
+        (local.set $pair (local.get $firstPrescript))
+        (block $preDone (loop $pre
+          (br_if $preDone (i32.ge_u (local.get $pair) (local.get $pairs)))
+          (local.set $sub (call $mathPairSub (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))
+          (local.set $sup (call $mathPairSup (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))
+          (local.set $inline (i32.add (local.get $inline) (i32.add (local.get $space)
+            (call $mathMaxS (call $mathWidth (local.get $sub)) (call $mathWidth (local.get $sup))))))
+          (call $mathPlace (local.get $sub)
+            (i32.add (i32.sub (local.get $inline) (call $mathWidth (local.get $sub))) (call $mathMarginStart (local.get $sub)))
+            (i32.add (i32.sub (i32.add (local.get $ascent) (local.get $subShift)) (call $mathAscentWithMargin (local.get $sub)))
+              (call $mathMarginTop (local.get $sub))))
+          (call $mathPlace (local.get $sup)
+            (i32.add (i32.sub (local.get $inline) (call $mathWidth (local.get $sup))) (call $mathMarginStart (local.get $sup)))
+            (i32.add (i32.sub (i32.sub (local.get $ascent) (local.get $supShift)) (call $mathAscentWithMargin (local.get $sup)))
+              (call $mathMarginTop (local.get $sup))))
+          (local.set $pair (i32.add (local.get $pair) (i32.const 1)))
+          (br $pre)))))
+    (local.set $inline (i32.add (local.get $inline) (call $mathMarginStart (local.get $base))))
+    (call $mathPlace (local.get $base) (local.get $inline)
+      (i32.add (i32.sub (local.get $ascent) (local.get $baseAscent)) (call $mathMarginTop (local.get $base))))
+    (if (i32.ge_s (local.get $prescripts) (i32.const 0))
+      (then
+        (call $mathPlace (local.get $prescripts) (local.get $inline)
+          (i32.add (i32.sub (local.get $ascent) (call $mathAscentWithMargin (local.get $prescripts)))
+            (call $mathMarginTop (local.get $prescripts))))))
+    (local.set $inline (i32.add (local.get $inline)
+      (i32.add (call $mathWidth (local.get $base)) (call $mathMarginEnd (local.get $base)))))
+    ;; Postscripts; a subscript moves back by the base's italic correction.
+    (local.set $pair (i32.const 0))
+    (block $postDone (loop $post
+      (br_if $postDone (i32.ge_u (local.get $pair) (local.get $firstPrescript)))
+      (local.set $sub (call $mathPairSub (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))
+      (local.set $sup (call $mathPairSup (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))
+      (local.set $pairWidth (i32.const 0))
+      (if (i32.ge_s (local.get $sub) (i32.const 0))
+        (then
+          (call $mathPlace (local.get $sub)
+            (call $mathClampZero (i32.sub (i32.add (local.get $inline) (call $mathMarginStart (local.get $sub))) (local.get $italic)))
+            (i32.add (i32.sub (i32.add (local.get $ascent) (local.get $subShift)) (call $mathAscentWithMargin (local.get $sub)))
+              (call $mathMarginTop (local.get $sub))))
+          (local.set $pairWidth (call $mathWidth (local.get $sub)))))
+      (if (i32.ge_s (local.get $sup) (i32.const 0))
+        (then
+          (call $mathPlace (local.get $sup)
+            (i32.add (local.get $inline) (call $mathMarginStart (local.get $sup)))
+            (i32.add (i32.sub (i32.sub (local.get $ascent) (local.get $supShift)) (call $mathAscentWithMargin (local.get $sup)))
+              (call $mathMarginTop (local.get $sup))))
+          (local.set $pairWidth (call $mathMaxS (local.get $pairWidth) (call $mathWidth (local.get $sup))))))
+      (local.set $inline (i32.add (local.get $inline) (i32.add (local.get $space) (local.get $pairWidth))))
+      (local.set $pair (i32.add (local.get $pair) (i32.const 1)))
+      (br $post)))
+    ;; The inline size is Blink's max-content size (ComputeMinMaxSizes),
+    ;; whose italic correction is zero and whose pair column keeps growing
+    ;; across pairs.
+    (local.set $width (call $mathContribution (local.get $base)))
+    (if (i32.or (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SUBSUP)) (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDEROVER)))
+          (i32.eq (local.get $kind) (global.get $MATH_KIND_MULTISCRIPTS)))
+      (then
+        (local.set $pair (i32.const 0))
+        (block $sizesDone (loop $sizes
+          (br_if $sizesDone (i32.ge_u (local.get $pair) (local.get $pairs)))
+          (local.set $pairSize (call $mathMaxS (local.get $pairSize)
+            (call $mathContribution (call $mathPairSub (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))))
+          (local.set $pairSize (call $mathMaxS (local.get $pairSize)
+            (call $mathContribution (call $mathPairSup (local.get $kind) (local.get $first) (local.get $count) (local.get $pair)))))
+          (local.set $width (i32.add (local.get $width) (i32.add (local.get $pairSize) (local.get $space))))
+          (local.set $pair (i32.add (local.get $pair) (i32.const 1)))
+          (br $sizes))))
+      (else
+        (local.set $width (i32.add (local.get $width)
+          (i32.add (local.get $space)
+            (call $mathContribution (call $mathScriptAt (local.get $first) (local.get $count) (i32.const 0))))))))
+    (call $mathFinish (local.get $nodeIndex) (local.get $ascent) (local.get $descent) (local.get $width)))
+
+  ;; ---- MathUnderOverLayoutAlgorithm ------------------------------------
+  (func $layoutMathUnderOver (param $nodeIndex i32) (param $kind i32) (param $first i32) (param $count i32)
+    (param $contentX f32) (param $contentY f32)
+    (param $stretchKind i32) (param $stretchAscent i32) (param $stretchDescent i32) (param $stretchInline i32)
+    (local $nodePtr i32) (local $base i32) (local $under i32) (local $over i32) (local $core i32) (local $operator i32)
+    (local $fallback i32) (local $underGap i32) (local $overGap i32) (local $underShift i32) (local $overShift i32)
+    (local $underExtra i32) (local $overExtra i32) (local $accentBase i32)
+    (local $width i32) (local $ascent i32) (local $descent i32) (local $baseAscent i32)
+    (local $ci i32) (local $child i32) (local $available f32) (local $stretchSize i32) (local $laidOut i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $available (global.get $mathAvailableWidth))
+    (local.set $base (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 0)))
+    ;; Inline stretching: the children that do not stretch inline set the
+    ;; target size; without any, the stretchy ones (but a base under an
+    ;; inherited constraint) lay out at a zero target first.
+    (block $unstretched (loop $each
+      (br_if $unstretched (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (i32.and (call $mathChildInFlow (local.get $child)) (i32.eqz (call $mathStretchyAlong (local.get $child) (i32.const 0))))
+        (then
+          (call $mathLayoutChild (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $available))
+          (local.set $stretchSize (call $mathMaxS (local.get $stretchSize) (call $mathWidth (local.get $child))))
+          (local.set $laidOut (i32.const 1))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $each)))
+    (if (i32.eqz (local.get $laidOut))
+      (then
+        (local.set $ci (i32.const 0))
+        (block $zero (loop $each
+          (br_if $zero (i32.ge_u (local.get $ci) (local.get $count)))
+          (local.set $child (i32.add (local.get $first) (local.get $ci)))
+          (if (i32.and (call $mathChildInFlow (local.get $child))
+                (i32.or (i32.ne (local.get $child) (local.get $base)) (i32.eqz (local.get $stretchKind))))
+            (then
+              (call $mathLayoutChildStretched (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $available)
+                (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 0))
+              (local.set $stretchSize (call $mathMaxS (local.get $stretchSize) (call $mathWidth (local.get $child))))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $each)))))
+    (local.set $ci (i32.const 0))
+    (block $final (loop $each
+      (br_if $final (i32.ge_u (local.get $ci) (local.get $count)))
+      (local.set $child (i32.add (local.get $first) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (block $laid
+            (if (i32.and (i32.eq (local.get $child) (local.get $base))
+                  (i32.and (i32.eq (local.get $stretchKind) (i32.const 1)) (call $mathStretchyAlong (local.get $child) (i32.const 1))))
+              (then
+                (call $mathLayoutChildStretched (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $available)
+                  (i32.const 1) (local.get $stretchAscent) (local.get $stretchDescent) (i32.const 0))
+                (br $laid)))
+            (br_if $laid (i32.eqz (call $mathStretchyAlong (local.get $child) (i32.const 0))))
+            (if (i32.and (i32.eq (local.get $child) (local.get $base)) (i32.eq (local.get $stretchKind) (i32.const 2)))
+              (then
+                (call $mathLayoutChildStretched (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $available)
+                  (i32.const 2) (i32.const 0) (i32.const 0) (local.get $stretchInline))
+                (br $laid)))
+            (if (i32.or (i32.ne (local.get $child) (local.get $base)) (i32.eqz (local.get $stretchKind)))
+              (then
+                (call $mathLayoutChildStretched (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $available)
+                  (i32.const 2) (i32.const 0) (i32.const 0) (local.get $stretchSize))
+                (br $laid)))
+            (call $mathLayoutChild (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $available)))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $each)))
+    (local.set $under (i32.const -1))
+    (local.set $over (i32.const -1))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDER))
+      (then (local.set $under (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 1)))))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_OVER))
+      (then (local.set $over (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 1)))))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_UNDEROVER))
+      (then
+        (local.set $under (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 1)))
+        (local.set $over (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 2)))))
+    (call $mathLoadConstants (local.get $nodePtr))
+    ;; GetUnderOverVerticalParameters: limits of a large operator, a
+    ;; stretch stack over an inline-stretchy operator, else bars.
+    (local.set $core (call $mathCoreOperator (local.get $base)))
+    (if (i32.ge_s (local.get $core) (i32.const 0))
+      (then (local.set $operator (call $mathOperatorFlags (local.get $core)))))
+    (if (i32.and (local.get $operator) (global.get $MATH_OPERATOR_LARGEOP))
+      (then
+        (local.set $underGap (call $mathConstantLu (i32.const 20) (f32.const 0)))
+        (local.set $overGap (call $mathConstantLu (i32.const 18) (f32.const 0)))
+        (local.set $underShift (call $mathConstantLu (i32.const 21) (f32.const 0)))
+        (local.set $overShift (call $mathConstantLu (i32.const 19) (f32.const 0))))
+      (else
+        (if (i32.eq (i32.and (local.get $operator) (i32.or (global.get $MATH_OPERATOR_STRETCHY) (global.get $MATH_OPERATOR_VERTICAL)))
+              (global.get $MATH_OPERATOR_STRETCHY))
+          (then
+            (local.set $underGap (call $mathConstantLu (i32.const 31) (f32.const 0)))
+            (local.set $overGap (call $mathConstantLu (i32.const 30) (f32.const 0)))
+            (local.set $underShift (call $mathConstantLu (i32.const 29) (f32.const 0)))
+            (local.set $overShift (call $mathConstantLu (i32.const 28) (f32.const 0))))
+          (else
+            (local.set $fallback (i32.const 1))
+            (local.set $underGap (call $mathConstantLu (i32.const 46) (f32.mul (f32.const 3) (global.get $mathRuleThickness))))
+            (local.set $overGap (call $mathConstantLu (i32.const 43) (f32.mul (f32.const 3) (global.get $mathRuleThickness))))
+            (local.set $underExtra (call $mathConstantLu (i32.const 48) (global.get $mathRuleThickness)))
+            (local.set $overExtra (call $mathConstantLu (i32.const 45) (global.get $mathRuleThickness)))
+            (local.set $accentBase (call $mathConstantLu (i32.const 6) (f32.div (global.get $mathXHeight) (f32.const 2))))))))
+    (local.set $width (call $mathMaxS (call $mathContribution (local.get $base))
+      (call $mathMaxS (call $mathContribution (local.get $under)) (call $mathContribution (local.get $over)))))
+    (global.set $mathOriginX (call $pxToLu (local.get $contentX)))
+    (global.set $mathOriginY (call $pxToLu (local.get $contentY)))
+    (local.set $baseAscent (call $mathChildAscent (local.get $base)))
+    (if (i32.ge_s (local.get $over) (i32.const 0))
+      (then
+        (local.set $ascent (i32.add (local.get $overExtra) (call $mathMarginTop (local.get $over))))
+        (call $mathPlace (local.get $over) (call $mathCentered (local.get $over) (local.get $width)) (local.get $ascent))
+        (if (local.get $fallback)
+          (then
+            (local.set $ascent (i32.add (local.get $ascent) (call $mathHeight (local.get $over))))
+            (if (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_ACCENT))
+              (then
+                (if (i32.lt_s (local.get $baseAscent) (local.get $accentBase))
+                  (then (local.set $ascent (i32.add (local.get $ascent) (i32.sub (local.get $accentBase) (local.get $baseAscent)))))))
+              (else (local.set $ascent (i32.add (local.get $ascent) (local.get $overGap))))))
+          (else
+            (local.set $ascent (i32.add (local.get $ascent) (call $mathMaxS
+              (i32.add (call $mathHeight (local.get $over)) (local.get $overGap))
+              (i32.add (call $mathChildAscent (local.get $over)) (local.get $overShift)))))))
+        (local.set $ascent (i32.add (local.get $ascent) (call $mathMarginBottom (local.get $over))))))
+    (local.set $ascent (i32.add (local.get $ascent) (call $mathMarginTop (local.get $base))))
+    (call $mathPlace (local.get $base) (call $mathCentered (local.get $base) (local.get $width)) (local.get $ascent))
+    (local.set $ascent (call $mathClampZero (i32.add (local.get $ascent) (local.get $baseAscent))))
+    (local.set $descent (i32.add (i32.sub (call $mathHeight (local.get $base)) (local.get $baseAscent))
+      (call $mathMarginBottom (local.get $base))))
+    (if (i32.ge_s (local.get $under) (i32.const 0))
+      (then
+        (local.set $descent (i32.add (local.get $descent) (call $mathMarginTop (local.get $under))))
+        (if (local.get $fallback)
+          (then
+            (if (i32.eqz (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_ACCENT_UNDER)))
+              (then (local.set $descent (i32.add (local.get $descent) (local.get $underGap))))))
+          (else
+            (local.set $descent (i32.add (local.get $descent) (call $mathMaxS (local.get $underGap)
+              (i32.sub (local.get $underShift) (call $mathChildAscent (local.get $under))))))))
+        (call $mathPlace (local.get $under) (call $mathCentered (local.get $under) (local.get $width))
+          (i32.add (local.get $ascent) (local.get $descent)))
+        (local.set $descent (i32.add (local.get $descent)
+          (i32.add (i32.add (call $mathHeight (local.get $under)) (local.get $underExtra))
+            (call $mathMarginBottom (local.get $under)))))))
+    (call $mathFinish (local.get $nodeIndex) (local.get $ascent) (call $mathClampZero (local.get $descent)) (local.get $width)))
+
+  ;; ---- Stretch constraints ---------------------------------------------
+  ;; The target a parent hands the child it is about to lay out (Blink's
+  ;; TargetStretchBlockSizes / TargetStretchInlineSize): kind 0 none, 1 block
+  ;; (ascent and descent), 2 inline (size), in LayoutUnits. $layoutMath and
+  ;; $mathTokenFinish take it on entry and clear it, so it never reaches a
+  ;; grandchild.
+  (global $mathStretchKind (mut i32) (i32.const 0))
+  (global $mathStretchAscent (mut i32) (i32.const 0))
+  (global $mathStretchDescent (mut i32) (i32.const 0))
+  (global $mathStretchInline (mut i32) (i32.const 0))
+
+  (func $mathLayoutChildStretched (param $child i32) (param $x f32) (param $y f32) (param $available f32)
+    (param $kind i32) (param $ascent i32) (param $descent i32) (param $inline i32)
+    (global.set $mathStretchKind (local.get $kind))
+    (global.set $mathStretchAscent (local.get $ascent))
+    (global.set $mathStretchDescent (local.get $descent))
+    (global.set $mathStretchInline (local.get $inline))
+    (call $mathLayoutChild (local.get $child) (local.get $x) (local.get $y) (local.get $available))
+    (global.set $mathStretchKind (i32.const 0)))
+
+  ;; Blink's IsBlockAxisStretchyOperator ($vertical 1) and
+  ;; IsInlineAxisStretchyOperator ($vertical 0): an embellished operator
+  ;; whose core is stretchy along that axis.
+  (func $mathStretchyAlong (param $nodeIndex i32) (param $vertical i32) (result i32)
+    (local $core i32) (local $flags i32)
+    (local.set $core (call $mathCoreOperator (local.get $nodeIndex)))
+    (if (i32.lt_s (local.get $core) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $flags (call $mathOperatorFlags (local.get $core)))
+    (i32.and (i32.ne (i32.and (local.get $flags) (global.get $MATH_OPERATOR_STRETCHY)) (i32.const 0))
+      (i32.eq (i32.ne (i32.and (local.get $flags) (global.get $MATH_OPERATOR_VERTICAL)) (i32.const 0)) (local.get $vertical))))
+
+  ;; MathRowLayoutAlgorithm: children side by side on a shared baseline,
+  ;; each embellished operator between its lspace and rspace unless the row
+  ;; is itself an embellished operator (and not the math root); a
+  ;; display="block" math root centers the row in its content box. Block
+  ;; stretchy operators stretch to the ascent and descent of the other
+  ;; children, or take the constraint the row inherits. $anonymous lays out
+  ;; an msqrt's children as Blink's anonymous mrow.
+  (func $layoutMathRow (param $nodeIndex i32) (param $firstChild i32) (param $childCount i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (param $stretchKind i32) (param $stretchAscent i32) (param $stretchDescent i32) (param $stretchInline i32)
+    (param $anonymous i32)
+    (local $ci i32) (local $child i32) (local $boxPtr i32)
+    (local $inline i32) (local $ascent i32) (local $maxAscent i32) (local $maxDescent i32)
+    (local $rowWidth i32) (local $center i32) (local $originX i32) (local $originY i32)
+    (local $marginTop i32) (local $nodePtr i32) (local $addSpace i32) (local $core i32)
+    (local $maxBaseline i32) (local $targetAscent i32) (local $targetDescent i32) (local $laidOut i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $addSpace (i32.or
+      (i32.and (i32.eqz (local.get $anonymous))
+        (i32.ne (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_ROOT)) (i32.const 0)))
+      (i32.lt_s
+        (select (call $mathGroupCore (local.get $firstChild) (local.get $childCount))
+          (call $mathCoreOperator (local.get $nodeIndex)) (local.get $anonymous))
+        (i32.const 0))))
+    (if (local.get $stretchKind)
+      (then
+        ;; An inherited constraint goes to the stretchy children along its
+        ;; axis; the others lay out unconstrained.
+        (block $inherited (loop $each
+          (br_if $inherited (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+          (if (call $mathChildInFlow (local.get $child))
+            (then
+              (if (call $mathStretchyAlong (local.get $child) (i32.eq (local.get $stretchKind) (i32.const 1)))
+                (then
+                  (call $mathLayoutChildStretched (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $contentW)
+                    (local.get $stretchKind) (local.get $stretchAscent) (local.get $stretchDescent) (local.get $stretchInline)))
+                (else (call $mathLayoutChild (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $contentW))))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $each))))
+      (else
+        ;; The children that do not stretch along the block axis set the
+        ;; target; without any, the stretchy ones lay out at a zero target
+        ;; first.
+        (block $unstretched (loop $each
+          (br_if $unstretched (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+          (if (i32.and (call $mathChildInFlow (local.get $child))
+                (i32.eqz (call $mathStretchyAlong (local.get $child) (i32.const 1))))
+            (then
+              (call $mathLayoutChild (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $contentW))
+              (local.set $targetAscent (call $mathMaxS (local.get $targetAscent) (call $mathChildAscent (local.get $child))))
+              (local.set $targetDescent (call $mathMaxS (local.get $targetDescent)
+                (i32.sub (call $mathHeight (local.get $child)) (call $mathChildAscent (local.get $child)))))
+              (local.set $laidOut (i32.const 1))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $each)))
+        (if (i32.eqz (local.get $laidOut))
+          (then
+            (local.set $ci (i32.const 0))
+            (block $zero (loop $each
+              (br_if $zero (i32.ge_u (local.get $ci) (local.get $childCount)))
+              (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+              (if (call $mathChildInFlow (local.get $child))
+                (then
+                  (call $mathLayoutChildStretched (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $contentW)
+                    (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0))
+                  (local.set $targetAscent (call $mathMaxS (local.get $targetAscent) (call $mathChildAscent (local.get $child))))
+                  (local.set $targetDescent (call $mathMaxS (local.get $targetDescent)
+                    (i32.sub (call $mathHeight (local.get $child)) (call $mathChildAscent (local.get $child)))))))
+              (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+              (br $each)))))
+        (local.set $ci (i32.const 0))
+        (block $stretched (loop $each
+          (br_if $stretched (i32.ge_u (local.get $ci) (local.get $childCount)))
+          (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+          (if (i32.and (call $mathChildInFlow (local.get $child)) (call $mathStretchyAlong (local.get $child) (i32.const 1)))
+            (then
+              (call $mathLayoutChildStretched (local.get $child) (local.get $contentX) (local.get $contentY) (local.get $contentW)
+                (i32.const 1) (local.get $targetAscent) (local.get $targetDescent) (i32.const 0))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $each)))))
+    (local.set $inline (i32.const 0))
+    (local.set $ci (i32.const 0))
+    (block $measured (loop $measure
+      (br_if $measured (i32.ge_u (local.get $ci) (local.get $childCount)))
+      (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (local.set $boxPtr (call $boxPtrOf (local.get $child)))
+          (local.set $marginTop (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_TOP)))
+          (local.set $ascent (i32.add (local.get $marginTop) (call $mathChildAscent (local.get $child))))
+          (local.set $inline (i32.add (local.get $inline)
+            (i32.add (i32.add
+              (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_LEFT))
+              (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_RIGHT)))
+              (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH))))))
+          (if (local.get $addSpace)
+            (then
+              (local.set $core (call $mathCoreOperator (local.get $child)))
+              (if (i32.ge_s (local.get $core) (i32.const 0))
+                (then
+                  (local.set $inline (i32.add (local.get $inline)
+                    (i32.add (call $mathOperatorSpace (local.get $core) (i32.const 0))
+                      (call $mathOperatorSpace (local.get $core) (i32.const 1)))))))))
+          (if (i32.gt_s (local.get $inline) (local.get $rowWidth)) (then (local.set $rowWidth (local.get $inline))))
+          ;; Blink counts the block-start margin into the baseline and once
+          ;; more into the row's ascent.
+          (if (i32.gt_s (local.get $ascent) (local.get $maxBaseline)) (then (local.set $maxBaseline (local.get $ascent))))
+          (if (i32.gt_s (i32.add (local.get $ascent) (local.get $marginTop)) (local.get $maxAscent))
+            (then (local.set $maxAscent (i32.add (local.get $ascent) (local.get $marginTop)))))
+          (local.set $ascent (i32.sub
+            (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_HEIGHT)))
+              (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_BOTTOM)))
+            (local.get $ascent)))
+          (if (i32.gt_s (local.get $ascent) (local.get $maxDescent)) (then (local.set $maxDescent (local.get $ascent))))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $measure)))
+    (if (i32.and (i32.eqz (i32.or (local.get $anonymous) (global.get $mathMeasuring))) (i32.and
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_BLOCK_MATH))
+          (i32.ne (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_ROOT)) (i32.const 0))))
+      (then
+        ;; Blink centers the row in the border-box inline size
+        ;; (InlineOffsetForDisplayMathCentering), after the start edge.
+        (local.set $center (i32.div_s (i32.sub
+          (call $pxToLu (f32.add (local.get $contentW) (f32.add
+            (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT)))
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT))))
+            (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_LEFT)))
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_RIGHT)))))))
+          (local.get $rowWidth)) (i32.const 2)))
+        (if (i32.lt_s (local.get $center) (i32.const 0)) (then (local.set $center (i32.const 0)))))
+      (else (local.set $contentW (call $luToPx (local.get $rowWidth)))))
+    (local.set $originX (i32.add (call $pxToLu (local.get $contentX)) (local.get $center)))
+    (local.set $originY (call $pxToLu (local.get $contentY)))
+    (local.set $inline (i32.const 0))
+    (local.set $ci (i32.const 0))
+    (block $placed (loop $place
+      (br_if $placed (i32.ge_u (local.get $ci) (local.get $childCount)))
+      (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+      (if (call $mathChildInFlow (local.get $child))
+        (then
+          (local.set $boxPtr (call $boxPtrOf (local.get $child)))
+          (local.set $inline (i32.add (local.get $inline) (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_LEFT))))
+          (local.set $core (i32.const -1))
+          (if (local.get $addSpace) (then (local.set $core (call $mathCoreOperator (local.get $child)))))
+          (if (i32.ge_s (local.get $core) (i32.const 0))
+            (then (local.set $inline (i32.add (local.get $inline) (call $mathOperatorSpace (local.get $core) (i32.const 0))))))
+          (local.set $ascent (i32.add (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_TOP))
+            (call $mathChildAscent (local.get $child))))
+          (call $shiftSubtreeXYLu (local.get $child)
+            (i32.sub (i32.add (local.get $originX) (local.get $inline)) (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X))))
+            (i32.sub
+              (i32.add (i32.add (local.get $originY) (i32.sub (local.get $maxBaseline) (local.get $ascent)))
+                (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_TOP)))
+              (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_Y)))))
+          (local.set $inline (i32.add (local.get $inline)
+            (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH)))
+              (call $mathMarginLu (local.get $child) (global.get $NODE_MARGIN_RIGHT)))))
+          (if (i32.ge_s (local.get $core) (i32.const 0))
+            (then (local.set $inline (i32.add (local.get $inline) (call $mathOperatorSpace (local.get $core) (i32.const 1))))))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $place)))
+    (global.set $mathRowBaseline (local.get $maxBaseline))
+    (call $mathSetAscent (local.get $nodeIndex)
+      (i32.add (local.get $maxBaseline) (call $mathEdgeTopLu (local.get $nodePtr))))
+    (global.set $mathContentWidth (local.get $contentW))
+    (global.set $mathContentHeight (call $luToPx (i32.add (local.get $maxAscent) (local.get $maxDescent)))))
+  ;; The last row's baseline from its content top, in LayoutUnits.
+  (global $mathRowBaseline (mut i32) (i32.const 0))
+
+  ;; Border plus padding above the content box, in LayoutUnits.
+  (func $mathEdgeTopLu (param $nodePtr i32) (result i32)
+    (call $pxToLu (f32.add
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_TOP)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_TOP))))))
+
+  ;; MathSpaceLayoutAlgorithm: mspace's width, its height plus depth as the
+  ;; block size (Blink's presentational width and height), and its height
+  ;; as the baseline.
+  (func $layoutMathSpace (param $nodeIndex i32)
+    (local $nodePtr i32) (local $tags i32) (local $width i32) (local $height i32) (local $baseline i32)
+    (local $above f32) (local $below f32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $tags (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_TAGS))))
+    (if (i32.eq (i32.and (i32.shr_u (local.get $tags) (i32.const 4)) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then (local.set $width (call $mathTruncateLu (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_LENGTH)))))))
+    (if (i32.eq (i32.and (i32.shr_u (local.get $tags) (i32.const 6)) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then
+        (local.set $above (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_MIN_SIZE))))
+        (local.set $baseline (call $mathTruncateLu (local.get $above)))))
+    (if (i32.eq (i32.and (i32.shr_u (local.get $tags) (i32.const 8)) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then (local.set $below (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_MAX_SIZE))))))
+    (local.set $height (call $mathTruncateLu (f32.add (local.get $above) (local.get $below))))
+    (call $mathFinish (local.get $nodeIndex) (local.get $baseline) (i32.sub (local.get $height) (local.get $baseline))
+      (local.get $width)))
+
+  ;; MathPaddedLayoutAlgorithm: the children as an anonymous mrow; height
+  ;; and depth replace its ascent and descent, lspace moves it right and
+  ;; voffset up, and width (else the row's width) is the inline size.
+  (func $layoutMathPadded (param $nodeIndex i32) (param $first i32) (param $count i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (param $stretchKind i32) (param $stretchAscent i32) (param $stretchDescent i32) (param $stretchInline i32)
+    (local $nodePtr i32) (local $tags i32) (local $width i32) (local $contentAscent i32) (local $contentDescent i32)
+    (local $ascent i32) (local $descent i32) (local $lspace i32) (local $voffset i32) (local $ci i32) (local $child i32)
+    (local $dy i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $tags (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_TAGS))))
+    (call $layoutMathRow (local.get $nodeIndex) (local.get $first) (local.get $count)
+      (local.get $contentX) (local.get $contentY) (local.get $contentW)
+      (local.get $stretchKind) (local.get $stretchAscent) (local.get $stretchDescent) (local.get $stretchInline)
+      (i32.const 1))
+    (local.set $width (call $pxToLu (global.get $mathContentWidth)))
+    (local.set $contentAscent (global.get $mathRowBaseline))
+    (local.set $contentDescent (i32.sub (call $pxToLu (global.get $mathContentHeight)) (local.get $contentAscent)))
+    (local.set $ascent (local.get $contentAscent))
+    (local.set $descent (local.get $contentDescent))
+    (if (i32.eq (i32.and (local.get $tags) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then (local.set $lspace (call $mathTruncateLu (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_LSPACE)))))))
+    (if (i32.eq (i32.and (i32.shr_u (local.get $tags) (i32.const 2)) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then (local.set $voffset (call $mathTruncateLu (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_RSPACE)))))))
+    (if (i32.eq (i32.and (i32.shr_u (local.get $tags) (i32.const 4)) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then (local.set $width (call $mathTruncateLu (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_LENGTH)))))))
+    (if (i32.eq (i32.and (i32.shr_u (local.get $tags) (i32.const 6)) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then (local.set $ascent (call $mathTruncateLu (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_MIN_SIZE)))))))
+    (if (i32.eq (i32.and (i32.shr_u (local.get $tags) (i32.const 8)) (i32.const 3)) (global.get $MATH_LENGTH_PX))
+      (then (local.set $descent (call $mathTruncateLu (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_MAX_SIZE)))))))
+    (local.set $dy (i32.sub (i32.sub (local.get $ascent) (local.get $contentAscent)) (local.get $voffset)))
+    (if (i32.or (local.get $lspace) (local.get $dy))
+      (then
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+          (local.set $child (i32.add (local.get $first) (local.get $ci)))
+          (if (call $mathChildInFlow (local.get $child))
+            (then (call $shiftSubtreeXYLu (local.get $child) (local.get $lspace) (local.get $dy))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $each)))))
+    (call $mathFinish (local.get $nodeIndex) (local.get $ascent) (local.get $descent) (local.get $width)))
+
+  ;; Blink's ComputedStyle::FontSize(): the computed font size rounded to
+  ;; whole pixels (FontDescription::ComputedPixelSize).
+  (func $mathStyleFontSize (param $nodePtr i32) (result f32)
+    (f32.floor (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_FONT_SIZE))) (f32.const 0.5))))
+
+  ;; ---- MathRadicalLayoutAlgorithm --------------------------------------
+  ;; msqrt's base is its children laid out as Blink's anonymous mrow; mroot's
+  ;; is its first child, and its second is the index. The surd is U+221A
+  ;; stretched to cover the base, the gap and the rule.
+  (func $layoutMathRadical (param $nodeIndex i32) (param $kind i32) (param $first i32) (param $count i32)
+    (param $contentX f32) (param $contentY f32) (param $contentW f32)
+    (local $nodePtr i32) (local $display i32) (local $base i32) (local $index i32) (local $hasSurd i32)
+    (local $ruleThickness i32) (local $verticalGap i32) (local $extraAscender i32) (local $raisePercent f32)
+    (local $baseAscent i32) (local $baseDescent i32) (local $baseWidth i32) (local $baseStart i32) (local $baseTop i32)
+    (local $indexSize i32) (local $indexAscent i32) (local $indexDescent i32)
+    (local $kernBefore i32) (local $kernAfter i32) (local $surdAdvance i32) (local $surdHeight i32) (local $surdWidth i32)
+    (local $raise i32) (local $ascent i32) (local $descent i32) (local $width i32) (local $dx i32) (local $dy i32)
+    (local $ci i32) (local $child i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $index (i32.const -1))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_SQRT))
+      (then
+        (call $layoutMathRow (local.get $nodeIndex) (local.get $first) (local.get $count)
+          (local.get $contentX) (local.get $contentY) (local.get $contentW)
+          (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1))
+        (local.set $baseAscent (global.get $mathRowBaseline))
+        (local.set $baseDescent (i32.sub (call $pxToLu (global.get $mathContentHeight)) (local.get $baseAscent)))
+        (local.set $baseWidth (call $pxToLu (global.get $mathContentWidth))))
+      (else
+        (call $mathLayoutChildren (local.get $first) (local.get $count) (local.get $contentX) (local.get $contentY))
+        (local.set $base (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 0)))
+        (local.set $index (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 1)))
+        (local.set $baseAscent (call $mathAscentWithMargin (local.get $base)))
+        (local.set $baseDescent (call $mathDescentWithMargin (local.get $base)))
+        (local.set $baseWidth (call $mathContribution (local.get $base)))
+        (local.set $baseStart (call $mathMarginStart (local.get $base)))
+        (local.set $baseTop (call $mathMarginTop (local.get $base)))))
+    (call $mathLoadConstants (local.get $nodePtr))
+    ;; GetRadicalVerticalParameters.
+    (local.set $display (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_DISPLAY_STYLE)))
+    (local.set $ruleThickness (call $mathConstantLu (i32.const 51) (global.get $mathRuleThickness)))
+    (local.set $verticalGap (call $mathConstantLu (select (i32.const 50) (i32.const 49) (local.get $display))
+      (select
+        (f32.add (global.get $mathRuleThickness) (f32.div (global.get $mathXHeight) (f32.const 4)))
+        (f32.div (f32.mul (f32.const 5) (global.get $mathRuleThickness)) (f32.const 4))
+        (local.get $display))))
+    (local.set $extraAscender (call $mathConstantLu (i32.const 52) (call $luToPx (local.get $ruleThickness))))
+    (local.set $raisePercent (f32.const 0.6))
+    (if (global.get $mathConstantsValid)
+      (then
+        (local.set $raisePercent (f32.demote_f64 (f64.div
+          (f64.convert_i32_s (i32.load offset=220 (global.get $mathConstants))) (f64.const 100))))))
+    (if (i32.ge_s (local.get $index) (i32.const 0))
+      (then
+        (local.set $indexSize (call $mathContribution (local.get $index)))
+        (local.set $indexAscent (call $mathAscentWithMargin (local.get $index)))
+        (local.set $indexDescent (call $mathDescentWithMargin (local.get $index)))
+        ;; GetRadicalHorizontalParameters.
+        (local.set $kernBefore (call $mathClampZero (call $mathConstantLu (i32.const 53)
+          (f32.demote_f64 (f64.mul (f64.mul (f64.const 5) (f64.promote_f32 (global.get $mathFontSize)))
+            (f64.div (f64.const 1) (f64.const 18)))))))
+        (local.set $kernAfter (call $mathMaxS (i32.sub (i32.const 0) (local.get $indexSize))
+          (call $mathConstantLu (i32.const 54)
+            (f32.demote_f64 (f64.mul (f64.mul (f64.const -10) (f64.promote_f32 (global.get $mathFontSize)))
+              (f64.div (f64.const 1) (f64.const 18)))))))))
+    (local.set $hasSurd (i32.ne (call $mathNominalGlyph (local.get $nodePtr) (i32.const 0x221A)) (i32.const 0)))
+    (if (local.get $hasSurd)
+      (then
+        (call $mathShape (local.get $nodePtr) (i32.const 0x221A) (i32.const 0)
+          (call $luToPx (i32.add (i32.add (local.get $baseAscent) (local.get $baseDescent))
+            (i32.add (local.get $verticalGap) (local.get $ruleThickness)))))
+        (local.set $surdAdvance (call $mathTruncateLu (global.get $mathShapeAdvance)))
+        (local.set $surdHeight (call $mathTruncateLu (f32.add (global.get $mathShapeAscent) (global.get $mathShapeDescent))))
+        (local.set $surdWidth (call $mathVerticalStretchyWidth (local.get $nodePtr) (i32.const 0x221A)))))
+    (local.set $raise (i32.div_s (i32.mul (call $mathTruncateLu (local.get $raisePercent)) (local.get $surdHeight))
+      (global.get $LAYOUT_UNIT)))
+    (local.set $ascent (i32.add (i32.add (local.get $baseAscent) (local.get $verticalGap))
+      (i32.add (local.get $ruleThickness) (local.get $extraAscender))))
+    (local.set $descent (call $mathMaxS (local.get $baseDescent)
+      (i32.sub (i32.add (local.get $surdHeight) (local.get $extraAscender)) (local.get $ascent))))
+    (if (i32.ge_s (local.get $index) (i32.const 0))
+      (then
+        (local.set $ascent (call $mathMaxS (local.get $ascent)
+          (i32.add (i32.sub (local.get $raise) (local.get $descent)) (i32.add (local.get $indexDescent) (local.get $indexAscent)))))
+        (local.set $descent (call $mathMaxS (local.get $descent)
+          (i32.add (i32.sub (local.get $descent) (local.get $raise)) (i32.add (local.get $indexDescent) (local.get $indexAscent)))))))
+    (global.set $mathOriginX (call $pxToLu (local.get $contentX)))
+    (global.set $mathOriginY (call $pxToLu (local.get $contentY)))
+    ;; The base's border box (an msqrt's anonymous row: its children).
+    (local.set $dx (i32.add (i32.add (local.get $surdAdvance) (local.get $indexSize))
+      (i32.add (i32.add (local.get $kernBefore) (local.get $kernAfter)) (local.get $baseStart))))
+    (local.set $dy (i32.sub (i32.add (local.get $baseTop) (local.get $ascent)) (local.get $baseAscent)))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_SQRT))
+      (then
+        (block $done (loop $children
+          (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+          (local.set $child (i32.add (local.get $first) (local.get $ci)))
+          (if (call $mathChildInFlow (local.get $child))
+            (then (call $shiftSubtreeXYLu (local.get $child) (local.get $dx) (local.get $dy))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $children))))
+      (else
+        (call $mathPlace (local.get $base) (local.get $dx) (local.get $dy))
+        (call $mathPlace (local.get $index) (i32.add (call $mathMarginStart (local.get $index)) (local.get $kernBefore))
+          (i32.sub (i32.sub (i32.add (i32.add (call $mathMarginTop (local.get $index)) (local.get $ascent)) (local.get $descent))
+            (local.get $raise)) (i32.add (local.get $indexDescent) (local.get $indexAscent))))))
+    ;; ComputeMinMaxSizes.
+    (if (i32.ge_s (local.get $index) (i32.const 0))
+      (then
+        (local.set $width (i32.add (i32.add (local.get $kernBefore) (local.get $indexSize))
+          (call $mathMaxS (i32.sub (i32.const 0) (local.get $indexSize)) (local.get $kernAfter))))))
+    (local.set $width (i32.add (local.get $width) (i32.add (local.get $surdWidth) (local.get $baseWidth))))
+    (call $mathFinish (local.get $nodeIndex) (local.get $ascent) (local.get $descent) (local.get $width)))
+
+  ;; ---- Operators with special shaping (MathOperatorLayoutAlgorithm) ----
+  ;; The content width an operator's algorithm gives its token, or -1 to
+  ;; keep the inline content's.
+  (global $mathTokenWidth (mut f32) (f32.const -1))
+
+  ;; Blink's IsOperatorWithSpecialShaping: an mo whose content is one code
+  ;; point with a glyph in the primary font, stretchy, or largeop in
+  ;; display style.
+  (func $mathSpecialOperator (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $flags i32) (local $codePoint i32)
+    (if (i32.ne (call $mathKind (local.get $nodeIndex)) (global.get $MATH_KIND_OPERATOR)) (then (return (i32.const 0))))
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $codePoint (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_CODE_POINT))))
+    (if (i32.eq (local.get $codePoint) (i32.const 0xFFFF)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $mathNominalGlyph (local.get $nodePtr) (local.get $codePoint)))
+      (then (return (i32.const 0))))
+    (local.set $flags (call $mathOperatorFlags (local.get $nodeIndex)))
+    (if (i32.and (local.get $flags) (global.get $MATH_OPERATOR_STRETCHY)) (then (return (i32.const 1))))
+    (i32.and (i32.ne (i32.and (local.get $flags) (global.get $MATH_OPERATOR_LARGEOP)) (i32.const 0))
+      (i32.ne (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_DISPLAY_STYLE)) (i32.const 0))))
+
+  ;; MathOperatorLayoutAlgorithm: the operator's block size is its stretched
+  ;; (or display-size) glyph's, centered on the target or the math axis; its
+  ;; inline size is Blink's max-content size; the italic correction is the
+  ;; glyph's. Returns the content height in px and leaves the content
+  ;; width in $mathTokenWidth.
+  (func $mathOperatorFinish (param $nodeIndex i32) (param $stretchKind i32)
+    (param $stretchAscent i32) (param $stretchDescent i32) (param $stretchInline i32) (result f32)
+    (local $nodePtr i32) (local $flags i32) (local $codePoint i32) (local $vertical i32)
+    (local $axis i32) (local $target i32) (local $targetAscent i32) (local $targetDescent i32) (local $half i32)
+    (local $unstretched i32) (local $minSize i32) (local $maxSize i32)
+    (local $ascent i32) (local $descent i32) (local $delta i32) (local $italic i32) (local $width i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $flags (call $mathOperatorFlags (local.get $nodeIndex)))
+    (local.set $codePoint (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_CODE_POINT))))
+    (local.set $vertical (i32.ne (i32.and (local.get $flags) (global.get $MATH_OPERATOR_VERTICAL)) (i32.const 0)))
+    (call $mathLoadConstants (local.get $nodePtr))
+    (local.set $axis (call $mathAxisHeight))
+    (if (i32.and (local.get $flags) (global.get $MATH_OPERATOR_STRETCHY))
+      (then
+        (if (i32.eqz (local.get $vertical))
+          (then
+            (if (i32.eq (local.get $stretchKind) (i32.const 2)) (then (local.set $target (local.get $stretchInline)))))
+          (else
+            (if (i32.eq (local.get $stretchKind) (i32.const 1))
+              (then
+                (local.set $targetAscent (local.get $stretchAscent))
+                (local.set $targetDescent (local.get $stretchDescent))
+                (if (i32.and (local.get $flags) (global.get $MATH_OPERATOR_SYMMETRIC))
+                  (then
+                    (local.set $half (call $mathMaxS (i32.sub (local.get $targetAscent) (local.get $axis))
+                      (i32.add (local.get $targetDescent) (local.get $axis))))
+                    (local.set $targetAscent (i32.add (local.get $half) (local.get $axis)))
+                    (local.set $targetDescent (i32.sub (local.get $half) (local.get $axis)))))
+                (local.set $target (i32.add (local.get $targetAscent) (local.get $targetDescent)))
+                ;; minsize and maxsize, their percentages of the unstretched
+                ;; glyph height.
+                (call $mathGlyphMetrics (local.get $nodePtr)
+                  (call $mathNominalGlyph (local.get $nodePtr) (local.get $codePoint)))
+                (local.set $unstretched (call $mathTruncateLu (global.get $mathGlyphHeight)))
+                (local.set $minSize (call $mathClampZero
+                  (call $mathSizeLength (local.get $nodePtr) (i32.const 6) (global.get $NODE_MATH_MIN_SIZE)
+                    (local.get $unstretched) (local.get $unstretched))))
+                (local.set $maxSize (call $mathMaxS (local.get $minSize)
+                  (call $mathSizeLength (local.get $nodePtr) (i32.const 8) (global.get $NODE_MATH_MAX_SIZE)
+                    (local.get $unstretched) (i32.const 0x7FFFFFC0))))
+                (if (i32.le_s (local.get $target) (i32.const 0))
+                  (then
+                    (local.set $targetAscent (i32.add (i32.div_s (local.get $minSize) (i32.const 2)) (local.get $axis)))
+                    (local.set $targetDescent (i32.sub (local.get $minSize) (local.get $targetAscent))))
+                  (else
+                    (if (i32.lt_s (local.get $target) (local.get $minSize))
+                      (then
+                        (local.set $targetAscent (i32.add (local.get $axis)
+                          (call $mathMulDiv (call $mathClampZero (i32.sub (local.get $targetAscent) (local.get $axis)))
+                            (local.get $minSize) (local.get $target))))
+                        (local.set $targetDescent (i32.sub (local.get $minSize) (local.get $targetAscent))))
+                      (else
+                        (if (i32.lt_s (local.get $maxSize) (local.get $target))
+                          (then
+                            (local.set $targetAscent (i32.add (local.get $axis)
+                              (call $mathMulDiv (call $mathClampZero (i32.sub (local.get $targetAscent) (local.get $axis)))
+                                (local.get $maxSize) (local.get $target))))
+                            (local.set $targetDescent (i32.sub (local.get $maxSize) (local.get $targetAscent)))))))))
+                (local.set $target (i32.add (local.get $targetAscent) (local.get $targetDescent))))))))
+      (else
+        (local.set $target (call $mathConstantLu (i32.const 3) (f32.const 0)))))
+    (call $mathShape (local.get $nodePtr) (local.get $codePoint) (i32.eqz (local.get $vertical)) (call $luToPx (local.get $target)))
+    (local.set $italic (call $mathTruncateLu (global.get $mathShapeItalic)))
+    (local.set $ascent (call $mathFloorLu (global.get $mathShapeAscent)))
+    (local.set $descent (call $mathFloorLu (global.get $mathShapeDescent)))
+    (if (i32.and (local.get $vertical) (i32.ne (i32.and (local.get $flags) (global.get $MATH_OPERATOR_STRETCHY)) (i32.const 0)))
+      (then
+        (local.set $delta (i32.div_s
+          (i32.sub (i32.sub (local.get $ascent) (local.get $descent))
+            (i32.sub (local.get $targetAscent) (local.get $targetDescent)))
+          (i32.const 2))))
+      (else
+        (if (i32.eq (i32.and (local.get $flags) (i32.or (global.get $MATH_OPERATOR_LARGEOP) (global.get $MATH_OPERATOR_SYMMETRIC)))
+              (i32.or (global.get $MATH_OPERATOR_LARGEOP) (global.get $MATH_OPERATOR_SYMMETRIC)))
+          (then
+            (local.set $delta (i32.div_s
+              (i32.sub (i32.sub (local.get $ascent) (local.get $descent)) (i32.shl (local.get $axis) (i32.const 1)))
+              (i32.const 2)))))))
+    (local.set $ascent (i32.sub (local.get $ascent) (local.get $delta)))
+    (local.set $descent (i32.add (local.get $descent) (local.get $delta)))
+    ;; ComputeMinMaxSizes.
+    (if (i32.and (local.get $flags) (global.get $MATH_OPERATOR_STRETCHY))
+      (then
+        (if (local.get $vertical)
+          (then (local.set $width (call $mathVerticalStretchyWidth (local.get $nodePtr) (local.get $codePoint))))
+          (else
+            (call $mathShape (local.get $nodePtr) (local.get $codePoint) (i32.const 1) (f32.const 0))
+            (local.set $width (call $mathTruncateLu (global.get $mathShapeAdvance))))))
+      (else (local.set $width (call $mathTruncateLu (global.get $mathShapeAdvance)))))
+    (call $mathSetAscent (local.get $nodeIndex) (i32.add (local.get $ascent) (call $mathEdgeTopLu (local.get $nodePtr))))
+    (i32.store (i32.add (call $mathBoxEntry (local.get $nodeIndex)) (global.get $MATH_BOX_OFFSET_ITALIC_CORRECTION))
+      (local.get $italic))
+    ;; MathMLPainter paints the shaped glyph, not the token's text.
+    (i32.store (i32.add (call $mathBoxEntry (local.get $nodeIndex)) (global.get $MATH_BOX_OFFSET_FLAGS))
+      (i32.or (i32.or (i32.const 1) (global.get $MATH_BOX_FLAG_OPERATOR))
+        (select (i32.const 0) (global.get $MATH_BOX_FLAG_HORIZONTAL) (local.get $vertical))))
+    (i32.store (i32.add (call $mathBoxEntry (local.get $nodeIndex)) (global.get $MATH_BOX_OFFSET_OPERATOR_TARGET))
+      (local.get $target))
+    (global.set $mathTokenWidth (call $luToPx (local.get $width)))
+    (call $luToPx (i32.add (local.get $ascent) (local.get $descent))))
+
+  ;; An operator's minsize ($shift 6) or maxsize ($shift 8): $auto without
+  ;; the attribute, else ValueForLength against $basis.
+  (func $mathSizeLength (param $nodePtr i32) (param $shift i32) (param $field i32) (param $basis i32) (param $auto i32)
+    (result i32)
+    (local $tag i32) (local $value f32)
+    (local.set $tag (i32.and (i32.shr_u (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_MATH_TAGS)))
+      (local.get $shift)) (i32.const 3)))
+    (local.set $value (f32.load (i32.add (local.get $nodePtr) (local.get $field))))
+    (if (i32.eq (local.get $tag) (global.get $MATH_LENGTH_PX)) (then (return (call $mathTruncateLu (local.get $value)))))
+    (if (i32.eq (local.get $tag) (global.get $MATH_LENGTH_PERCENT))
+      (then (return (call $mathTruncateLu
+        (f32.div (f32.mul (call $luToPx (local.get $basis)) (local.get $value)) (f32.const 100))))))
+    (local.get $auto))
+
+  ;; LayoutUnit::MulDiv.
+  (func $mathMulDiv (param $a i32) (param $m i32) (param $d i32) (result i32)
+    (i32.wrap_i64 (i64.div_s (i64.mul (i64.extend_i32_s (local.get $a)) (i64.extend_i32_s (local.get $m)))
+      (i64.extend_i32_s (local.get $d)))))
+
+  ;; LayoutUnit::FromFloatFloor.
+  (func $mathFloorLu (param $px f32) (result i32)
+    (i32.trunc_sat_f32_s (f32.floor (f32.mul (local.get $px) (f32.convert_i32_s (global.get $LAYOUT_UNIT))))))
+
+  ;; ---- Glyphs ----------------------------------------------------------
+  ;; One glyph at a node's font and used size (Blink's BoundsForGlyph and
+  ;; WidthForGlyph from HarfBuzz extents and advances): ascent above and
+  ;; descent below the baseline, ink width and height, advance, in px.
+  (global $mathGlyphAscent (mut f32) (f32.const 0))
+  (global $mathGlyphDescent (mut f32) (f32.const 0))
+  (global $mathGlyphWidth (mut f32) (f32.const 0))
+  (global $mathGlyphHeight (mut f32) (f32.const 0))
+  (global $mathGlyphAdvance (mut f32) (f32.const 0))
+  (global $mathGlyphLeft (mut f32) (f32.const 0))
+  (func $mathGlyphMetrics (param $nodePtr i32) (param $glyph i32)
+    (local $fontPtr i32) (local $font i32) (local $upem i32) (local $extents i32) (local $scale f32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (local.set $font (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))))
+    (local.set $upem (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM))))
+    (call $fontApplyVariations (local.get $fontPtr)
+      (f32.div (call $adjustedFontSize (local.get $nodePtr) (call $nodePrimaryFont (local.get $nodePtr)))
+        (f32.convert_i32_s (global.get $deviceScale)))
+      (i32.const 400) (call $nodeShapeContext (local.get $nodePtr)))
+    (call $hb_font_set_scale (local.get $font) (local.get $upem) (local.get $upem))
+    (local.set $extents (call $hb_malloc (i32.const 16)))
+    (drop (call $hb_font_get_glyph_extents (local.get $font) (local.get $glyph) (local.get $extents)))
+    (local.set $scale (f32.div (call $usedFontSize (local.get $nodePtr)) (f32.convert_i32_u (local.get $upem))))
+    (global.set $mathGlyphAscent (f32.mul (f32.convert_i32_s (i32.load offset=4 (local.get $extents))) (local.get $scale)))
+    (global.set $mathGlyphDescent (f32.neg (f32.mul
+      (f32.convert_i32_s (i32.add (i32.load offset=4 (local.get $extents)) (i32.load offset=12 (local.get $extents))))
+      (local.get $scale))))
+    (global.set $mathGlyphWidth (f32.mul (f32.convert_i32_s (i32.load offset=8 (local.get $extents))) (local.get $scale)))
+    (global.set $mathGlyphLeft (f32.mul (f32.convert_i32_s (i32.load (local.get $extents))) (local.get $scale)))
+    (global.set $mathGlyphHeight (f32.neg (f32.mul (f32.convert_i32_s (i32.load offset=12 (local.get $extents))) (local.get $scale))))
+    (call $hb_free (local.get $extents))
+    (global.set $mathGlyphAdvance (f32.mul
+      (f32.convert_i32_s (call $hb_font_get_glyph_h_advance (local.get $font) (local.get $glyph)))
+      (local.get $scale))))
+
+  ;; A design-unit value at the loaded constants' scale, in px (HarfBuzz's
+  ;; em scaling, then HarfBuzzUnitsToFloat).
+  (func $mathScaleUnits (param $value i32) (result f32)
+    (f32.mul (f32.const 0x1p-16)
+      (f32.convert_i32_s (i32.wrap_i64 (i64.shr_s
+        (i64.add (i64.mul (i64.extend_i32_s (local.get $value)) (global.get $mathConstantsMult)) (i64.const 32768))
+        (i64.const 16))))))
+
+  ;; Scratch for the MATH reader's glyph and variant records.
+  (global $mathScratch (mut i32) (i32.const 0))
+  (func $mathScratchPtr (result i32)
+    (if (i32.eqz (global.get $mathScratch)) (then (global.set $mathScratch (call $hb_malloc (i32.const 640)))))
+    (global.get $mathScratch))
+
+  ;; A glyph's MATH italic correction in px (0 without one).
+  (func $mathGlyphItalic (param $nodePtr i32) (param $glyph i32) (result f32)
+    (local $fontPtr i32) (local $record i32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (local.set $record (i32.add (call $mathScratchPtr) (i32.const 600)))
+    (if (call $font_metrics_math_glyph
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_BYTES)))
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_LENGTH)))
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_FACE_INDEX)))
+          (local.get $glyph) (local.get $record))
+      (then (return (f32.const 0))))
+    (call $mathScaleUnits (i32.load offset=4 (local.get $record))))
+
+  ;; Reads the size variants of $glyph along an axis into the scratch
+  ;; (at most 20, after an 8-byte header) and returns their count.
+  (func $mathReadVariants (param $nodePtr i32) (param $glyph i32) (param $horizontal i32) (result i32)
+    (local $fontPtr i32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (if (call $font_metrics_math_variants
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_BYTES)))
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_LENGTH)))
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_FACE_INDEX)))
+          (local.get $glyph) (local.get $horizontal) (i32.const 0) (i32.const 20) (call $mathScratchPtr))
+      (then (return (i32.const 0))))
+    (i32.load offset=4 (call $mathScratchPtr)))
+
+  ;; Reads the glyph assembly parts of $glyph along an axis into the
+  ;; scratch (at most 20 parts of 20 bytes, after a 16-byte header, from
+  ;; byte 168) and returns their count.
+  (func $mathReadAssembly (param $nodePtr i32) (param $glyph i32) (param $horizontal i32) (result i32)
+    (local $fontPtr i32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (if (call $font_metrics_math_assembly
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_BYTES)))
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_LENGTH)))
+          (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_FACE_INDEX)))
+          (local.get $glyph) (local.get $horizontal) (i32.const 0) (i32.const 20)
+          (i32.add (call $mathScratchPtr) (i32.const 168)))
+      (then (return (i32.const 0))))
+    (i32.load offset=172 (call $mathScratchPtr)))
+
+  ;; StretchyOperatorShaper::Shape over the size variants: the base glyph,
+  ;; then each variant, until one's ink size along the axis reaches
+  ;; $target px; else the glyph assembly, when the font has a valid one; else
+  ;; the last variant. Leaves the advance, ascent, descent and italic
+  ;; correction in px, and the variant glyph (-1 for an assembly).
+  (global $mathShapeAdvance (mut f32) (f32.const 0))
+  (global $mathShapeAscent (mut f32) (f32.const 0))
+  (global $mathShapeDescent (mut f32) (f32.const 0))
+  (global $mathShapeItalic (mut f32) (f32.const 0))
+  (global $mathShapeGlyph (mut i32) (i32.const 0))
+  (func $mathShape (param $nodePtr i32) (param $codePoint i32) (param $horizontal i32) (param $target f32)
+    (local $base i32) (local $count i32) (local $index i32) (local $glyph i32)
+    (local.set $base (call $mathNominalGlyph (local.get $nodePtr) (local.get $codePoint)))
+    (local.set $count (call $mathReadVariants (local.get $nodePtr) (local.get $base) (local.get $horizontal)))
+    (local.set $index (i32.const -1))
+    (block $done (loop $variants
+      (br_if $done (i32.ge_s (local.get $index) (local.get $count)))
+      (local.set $glyph (local.get $base))
+      (if (i32.ge_s (local.get $index) (i32.const 0))
+        (then (local.set $glyph (i32.load offset=8 (i32.add (call $mathScratchPtr) (i32.shl (local.get $index) (i32.const 3)))))))
+      (call $mathGlyphMetrics (local.get $nodePtr) (local.get $glyph))
+      (global.set $mathShapeGlyph (local.get $glyph))
+      (global.set $mathShapeAdvance (global.get $mathGlyphAdvance))
+      (global.set $mathShapeAscent (global.get $mathGlyphAscent))
+      (global.set $mathShapeDescent (global.get $mathGlyphDescent))
+      (global.set $mathShapeItalic (call $mathGlyphItalic (local.get $nodePtr) (local.get $glyph)))
+      (if (f32.ge (select (global.get $mathGlyphWidth) (global.get $mathGlyphHeight) (local.get $horizontal))
+            (local.get $target))
+        (then (return)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $variants)))
+    (drop (call $mathAssemble (local.get $nodePtr) (local.get $base) (local.get $horizontal) (local.get $target))))
+
+  ;; GetAssemblyParameters and the ink bounds of the assembled run
+  ;; (ShapeResult::CreateForStretchyMathOperator, ComputeInkBounds): the
+  ;; fewest extender repetitions reaching $target, the largest connector
+  ;; overlap the parts allow, parts laid along the axis at their advances
+  ;; less the overlap, a vertical assembly bottom part last. A vertical
+  ;; assembly's ascent is its height, its descent 0, its advance its ink
+  ;; width. Returns 0, leaving the shape unchanged, without a valid one.
+  ;; Leaves the assembly's parameters for $mathPaintShape: the base glyph
+  ;; and axis, extender repetitions, glyph count, connector overlap and
+  ;; stretch size (px).
+  (global $mathAssemblyBase (mut i32) (i32.const 0))
+  (global $mathAssemblyHorizontal (mut i32) (i32.const 0))
+  (global $mathAssemblyRepetitions (mut i32) (i32.const 0))
+  (global $mathAssemblyGlyphs (mut i32) (i32.const 0))
+  (global $mathAssemblyOverlap (mut f32) (f32.const 0))
+  (global $mathAssemblySize (mut f32) (f32.const 0))
+  (func $mathAssemble (param $nodePtr i32) (param $base i32) (param $horizontal i32) (param $target f32) (result i32)
+    (local $count i32) (local $part i32) (local $record i32) (local $extender i32)
+    (local $start f32) (local $end f32) (local $advance f32) (local $minOverlap f32) (local $maxOverlap f32)
+    (local $nonExtenderSum f32) (local $extenderSum f32) (local $nonExtenders i32) (local $extenders i32)
+    (local $repetitions i32) (local $glyphs i32) (local $overlap f32) (local $size f32)
+    (local $step i32) (local $repetition i32) (local $runIndex i32) (local $origin i64) (local $position f32)
+    (local $minX f32) (local $maxX f32) (local $minY f32) (local $maxY f32) (local $seen i32)
+    (local $x0 f32) (local $y0 f32)
+    (if (i32.eqz (global.get $mathConstantsValid)) (then (return (i32.const 0))))
+    (local.set $count (call $mathReadAssembly (local.get $nodePtr) (local.get $base) (local.get $horizontal)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $minOverlap (call $mathScaleUnits (i32.load offset=224 (global.get $mathConstants))))
+    (local.set $maxOverlap (f32.const 3.4028234663852886e38))
+    (block $scanned (loop $scan
+      (br_if $scanned (i32.ge_u (local.get $part) (local.get $count)))
+      (local.set $record (call $mathAssemblyPart (local.get $part)))
+      (local.set $extender (i32.and (i32.load offset=16 (local.get $record)) (i32.const 1)))
+      (local.set $advance (call $mathScaleUnits (i32.load offset=12 (local.get $record))))
+      (if (local.get $extender)
+        (then
+          (local.set $extenders (i32.add (local.get $extenders) (i32.const 1)))
+          (local.set $extenderSum (f32.add (local.get $extenderSum) (local.get $advance))))
+        (else
+          (local.set $nonExtenders (i32.add (local.get $nonExtenders) (i32.const 1)))
+          (local.set $nonExtenderSum (f32.add (local.get $nonExtenderSum) (local.get $advance)))))
+      (if (i32.or (local.get $extender) (i32.ne (local.get $part) (i32.const 0)))
+        (then (local.set $maxOverlap (f32.min (local.get $maxOverlap)
+          (call $mathScaleUnits (i32.load offset=4 (local.get $record)))))))
+      (if (i32.or (local.get $extender) (i32.ne (local.get $part) (i32.sub (local.get $count) (i32.const 1))))
+        (then (local.set $maxOverlap (f32.min (local.get $maxOverlap)
+          (call $mathScaleUnits (i32.load offset=8 (local.get $record)))))))
+      (local.set $part (i32.add (local.get $part) (i32.const 1)))
+      (br $scan)))
+    (local.set $size (f32.sub (local.get $extenderSum)
+      (f32.mul (local.get $minOverlap) (f32.convert_i32_u (local.get $extenders)))))
+    (if (i32.or (i32.or (i32.eqz (local.get $extenders)) (f32.lt (local.get $maxOverlap) (local.get $minOverlap)))
+          (f32.le (local.get $size) (f32.const 0)))
+      (then (return (i32.const 0))))
+    (local.set $repetitions (i32.trunc_sat_f32_u (f32.max (f32.const 0)
+      (f32.ceil (f32.div
+        (f32.add (f32.sub (local.get $target) (local.get $nonExtenderSum))
+          (f32.mul (local.get $minOverlap) (f32.convert_i32_u (i32.sub (local.get $nonExtenders) (i32.const 1)))))
+        (local.get $size))))))
+    (local.set $repetitions (select (local.get $repetitions)
+      (i32.div_u (i32.sub (i32.const 32767) (local.get $nonExtenders)) (local.get $extenders))
+      (i32.lt_u (local.get $repetitions)
+        (i32.div_u (i32.sub (i32.const 32767) (local.get $nonExtenders)) (local.get $extenders)))))
+    (local.set $glyphs (i32.add (local.get $nonExtenders) (i32.mul (local.get $repetitions) (local.get $extenders))))
+    (local.set $overlap (local.get $maxOverlap))
+    (if (i32.gt_u (local.get $glyphs) (i32.const 1))
+      (then
+        (local.set $overlap (f32.max (local.get $minOverlap) (f32.min (local.get $overlap)
+          (f32.div
+            (f32.sub (f32.add (local.get $nonExtenderSum)
+              (f32.mul (f32.convert_i32_u (local.get $repetitions)) (local.get $extenderSum))) (local.get $target))
+            (f32.convert_i32_u (i32.sub (local.get $glyphs) (i32.const 1)))))))))
+    (local.set $size (f32.sub (f32.add (local.get $nonExtenderSum)
+      (f32.mul (f32.convert_i32_u (local.get $repetitions)) (local.get $extenderSum)))
+      (f32.mul (local.get $overlap) (f32.convert_i32_u (i32.sub (local.get $glyphs) (i32.const 1))))))
+    (global.set $mathAssemblyBase (local.get $base))
+    (global.set $mathAssemblyHorizontal (local.get $horizontal))
+    (global.set $mathAssemblyRepetitions (local.get $repetitions))
+    (global.set $mathAssemblyGlyphs (local.get $glyphs))
+    (global.set $mathAssemblyOverlap (local.get $overlap))
+    (global.set $mathAssemblySize (local.get $size))
+    ;; Ink bounds along the run: a horizontal run in part order, a vertical
+    ;; one (top to bottom) in reverse part order; the run's last glyph keeps
+    ;; its full advance.
+    (local.set $step (select (i32.const 1) (i32.const -1) (local.get $horizontal)))
+    (local.set $part (select (i32.const 0) (i32.sub (local.get $count) (i32.const 1)) (local.get $horizontal)))
+    (block $placed (loop $parts
+      (br_if $placed (i32.ge_u (local.get $part) (local.get $count)))
+      (local.set $record (call $mathAssemblyPart (local.get $part)))
+      (local.set $repetition (select (local.get $repetitions) (i32.const 1)
+        (i32.and (i32.load offset=16 (local.get $record)) (i32.const 1))))
+      (local.set $advance (call $mathScaleUnits (i32.load offset=12 (local.get $record))))
+      (call $mathGlyphMetrics (local.get $nodePtr) (i32.load (local.get $record)))
+      (block $repeated (loop $repeat
+        (br_if $repeated (i32.eqz (local.get $repetition)))
+        (local.set $position (f32.demote_f64 (f64.div (f64.convert_i64_s (local.get $origin)) (f64.const 65536))))
+        (if (i32.and (f32.gt (global.get $mathGlyphWidth) (f32.const 0)) (f32.gt (global.get $mathGlyphHeight) (f32.const 0)))
+          (then
+            (local.set $x0 (global.get $mathGlyphLeft))
+            (local.set $y0 (f32.neg (global.get $mathGlyphAscent)))
+            (if (local.get $horizontal)
+              (then (local.set $x0 (f32.add (local.get $x0) (local.get $position))))
+              (else
+                ;; Each part is offset by its ink ascent less the assembly size.
+                (local.set $y0 (f32.add (f32.add (local.get $y0) (local.get $position))
+                  (f32.sub (global.get $mathGlyphAscent) (local.get $size))))))
+            (if (local.get $seen)
+              (then
+                (local.set $minX (f32.min (local.get $minX) (local.get $x0)))
+                (local.set $maxX (f32.max (local.get $maxX) (f32.add (local.get $x0) (global.get $mathGlyphWidth))))
+                (local.set $minY (f32.min (local.get $minY) (local.get $y0)))
+                (local.set $maxY (f32.max (local.get $maxY) (f32.add (local.get $y0) (global.get $mathGlyphHeight)))))
+              (else
+                (local.set $minX (local.get $x0))
+                (local.set $maxX (f32.add (local.get $x0) (global.get $mathGlyphWidth)))
+                (local.set $minY (local.get $y0))
+                (local.set $maxY (f32.add (local.get $y0) (global.get $mathGlyphHeight)))
+                (local.set $seen (i32.const 1))))))
+        ;; TextRunLayoutUnit::FromFloatRound of the advance less the overlap.
+        (local.set $origin (i64.add (local.get $origin) (i64.trunc_sat_f64_s (f64.floor (f64.add (f64.const 0.5)
+          (f64.promote_f32 (f32.mul (f32.const 65536)
+            (select (local.get $advance) (f32.sub (local.get $advance) (local.get $overlap))
+              (i32.eq (local.get $runIndex) (i32.sub (local.get $glyphs) (i32.const 1)))))))))))
+        (local.set $runIndex (i32.add (local.get $runIndex) (i32.const 1)))
+        (local.set $repetition (i32.sub (local.get $repetition) (i32.const 1)))
+        (br $repeat)))
+      (local.set $part (i32.add (local.get $part) (local.get $step)))
+      (br $parts)))
+    (if (local.get $horizontal)
+      (then
+        (global.set $mathShapeAdvance (f32.sub (local.get $maxX) (local.get $minX)))
+        (global.set $mathShapeAscent (f32.neg (local.get $minY)))
+        (global.set $mathShapeDescent (local.get $maxY)))
+      (else
+        (global.set $mathShapeAdvance (f32.sub (local.get $maxX) (local.get $minX)))
+        (global.set $mathShapeAscent (f32.sub (local.get $maxY) (local.get $minY)))
+        (global.set $mathShapeDescent (f32.const 0))))
+    (global.set $mathShapeItalic (call $mathScaleUnits (i32.load offset=176 (call $mathScratchPtr))))
+    (global.set $mathShapeGlyph (i32.const -1))
+    (i32.const 1))
+
+  ;; Part $index of the assembly $mathReadAssembly read: glyph, start and
+  ;; end connector lengths, full advance, flags.
+  (func $mathAssemblyPart (param $index i32) (result i32)
+    (i32.add (i32.add (call $mathScratchPtr) (i32.const 184)) (i32.mul (local.get $index) (i32.const 20))))
+
+  ;; GetMinMaxSizesForVerticalStretchyOperator: the widest advance among the
+  ;; base glyph, its vertical variants and its assembly parts, each
+  ;; truncated to LayoutUnits.
+  (func $mathVerticalStretchyWidth (param $nodePtr i32) (param $codePoint i32) (result i32)
+    (local $base i32) (local $count i32) (local $index i32) (local $width i32)
+    (local.set $base (call $mathNominalGlyph (local.get $nodePtr) (local.get $codePoint)))
+    (call $mathGlyphMetrics (local.get $nodePtr) (local.get $base))
+    (local.set $width (call $mathTruncateLu (global.get $mathGlyphAdvance)))
+    (local.set $count (call $mathReadVariants (local.get $nodePtr) (local.get $base) (i32.const 0)))
+    (block $variantsDone (loop $variants
+      (br_if $variantsDone (i32.ge_s (local.get $index) (local.get $count)))
+      (call $mathGlyphMetrics (local.get $nodePtr)
+        (i32.load offset=8 (i32.add (call $mathScratchPtr) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $width (call $mathMaxS (local.get $width) (call $mathTruncateLu (global.get $mathGlyphAdvance))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $variants)))
+    (local.set $count (call $mathReadAssembly (local.get $nodePtr) (local.get $base) (i32.const 0)))
+    (local.set $index (i32.const 0))
+    (block $partsDone (loop $parts
+      (br_if $partsDone (i32.ge_s (local.get $index) (local.get $count)))
+      (call $mathGlyphMetrics (local.get $nodePtr)
+        (i32.load offset=184 (i32.add (call $mathScratchPtr) (i32.mul (local.get $index) (i32.const 20)))))
+      (local.set $width (call $mathMaxS (local.get $width) (call $mathTruncateLu (global.get $mathGlyphAdvance))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parts)))
+    (local.get $width))
+
+  ;; MathTokenLayoutAlgorithm, after the block flow has laid the token's
+  ;; inline content out at its content top: the content box spans the ink
+  ;; of the token's text (its original code point when it has one, as
+  ;; Blink measures the token content before math-auto), and the first
+  ;; line moves so its baseline lands on the ink ascent. Returns the
+  ;; content height in px.
+  (func $mathTokenFinish (param $nodeIndex i32) (result f32)
+    (local $nodePtr i32) (local $runPtr i32) (local $lineBase i32) (local $lineCount i32)
+    (local $line i32) (local $baseline f32) (local $delta f32) (local $ascent i32) (local $descent i32)
+    (local $stretchKind i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $stretchKind (global.get $mathStretchKind))
+    (global.set $mathStretchKind (i32.const 0))
+    (global.set $mathTokenWidth (f32.const -1))
+    (if (call $mathSpecialOperator (local.get $nodeIndex))
+      (then
+        (return (call $mathOperatorFinish (local.get $nodeIndex) (local.get $stretchKind)
+          (global.get $mathStretchAscent) (global.get $mathStretchDescent) (global.get $mathStretchInline)))))
+    (call $mathInk (local.get $nodeIndex))
+    (local.set $ascent (call $mathTruncateLu (global.get $mathInkAscent)))
+    (local.set $descent (call $mathTruncateLu (global.get $mathInkDescent)))
+    ;; The first line's baseline below the content top it was laid out
+    ;; at. The box record still holds the previous layout's content Y (the
+    ;; caller writes it afterwards), so the baseline is measured from that
+    ;; record, not from this layout's content Y: a table cell's content,
+    ;; laid out at the row's provisional top and then again at its own,
+    ;; otherwise moves its text by the difference.
+    (local.set $baseline (call $firstInFlowBaselineAbsolute (local.get $nodeIndex)))
+    (if (f32.ne (local.get $baseline) (f32.const -inf))
+      (then
+        (local.set $delta (f32.sub (call $luToPx (local.get $ascent))
+          (call $luToPx (call $pxToLu (f32.sub (local.get $baseline)
+            (call $luToPx (i32.load (i32.add (call $boxPtrOf (local.get $nodeIndex)) (global.get $BOX_CONTENT_Y)))))))))
+        (local.set $runPtr (call $textRunPtrOf (local.get $nodeIndex)))
+        (local.set $lineCount (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_LINE_COUNT))))
+        (local.set $lineBase (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_LINE_OFFSET))))
+        (block $done (loop $lines
+          (br_if $done (i32.ge_u (local.get $line) (local.get $lineCount)))
+          (f32.store (i32.add (call $textLineRec (local.get $lineBase) (local.get $line)) (global.get $TEXT_LINE_OFFSET_Y))
+            (f32.add (f32.load (i32.add (call $textLineRec (local.get $lineBase) (local.get $line)) (global.get $TEXT_LINE_OFFSET_Y)))
+              (local.get $delta)))
+          (local.set $line (i32.add (local.get $line) (i32.const 1)))
+          (br $lines)))))
+    (call $mathSetAscent (local.get $nodeIndex) (i32.add (local.get $ascent) (call $mathEdgeTopLu (local.get $nodePtr))))
+    (call $luToPx (i32.add (local.get $ascent) (local.get $descent))))
+
+  ;; LayoutUnit(float): truncation toward zero.
+  (func $mathTruncateLu (param $px f32) (result i32)
+    (i32.trunc_sat_f32_s (f32.mul (local.get $px) (f32.convert_i32_s (global.get $LAYOUT_UNIT)))))
+
+  ;; Ink ascent and descent of a token, in px ($mathInkAscent, $mathInkDescent):
+  ;; Blink's ComputeInkMetrics, the glyph bounds of the token's characters
+  ;; shaped with the token's font, each glyph in the face that shaped it.
+  ;; A token of one code point shapes that code point, its text before
+  ;; text-transform, through the font stack ($mathInkCodePoint); another
+  ;; token reads the shaped glyphs of its text runs.
+  (global $mathInkAscent (mut f32) (f32.const 0))
+  (global $mathInkDescent (mut f32) (f32.const 0))
+  (global $mathInkSeen (mut i32) (i32.const 0))
+  (func $mathInk (param $nodeIndex i32)
+    (local $nodePtr i32) (local $codePoint i32) (local $childCount i32) (local $firstChild i32)
+    (local $ci i32) (local $child i32) (local $childPtr i32) (local $runPtr i32)
+    (local $glyph i32) (local $glyphCount i32) (local $glyphOffset i32) (local $entry i32)
+    (global.set $mathInkAscent (f32.const 0))
+    (global.set $mathInkDescent (f32.const 0))
+    (global.set $mathInkSeen (i32.const 0))
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $codePoint (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_CODE_POINT))))
+    (if (i32.ne (local.get $codePoint) (i32.const 0xFFFF))
+      (then
+        (call $mathInkCodePoint (local.get $nodePtr) (local.get $codePoint))
+        (return)))
+    (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (i32.eqz (local.get $childCount)) (then (return)))
+    (local.set $firstChild (call $nodeFirstChildIdx (local.get $nodePtr)))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $ci) (local.get $childCount)))
+      (local.set $child (i32.add (local.get $firstChild) (local.get $ci)))
+      (local.set $childPtr (call $nodePtrOf (local.get $child)))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+        (then
+          (local.set $runPtr (call $textRunPtrOf (local.get $child)))
+          (local.set $glyphOffset (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_OFFSET))))
+          (local.set $glyphCount (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_COUNT))))
+          (local.set $glyph (i32.const 0))
+          (block $glyphsDone (loop $glyphs
+            (br_if $glyphsDone (i32.ge_u (local.get $glyph) (local.get $glyphCount)))
+            (local.set $entry (i32.add (local.get $glyphOffset)
+              (i32.mul (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
+            (call $mathInkGlyph (local.get $childPtr)
+              (i32.and (i32.load16_u (i32.add (local.get $entry) (global.get $SHAPED_GLYPH_OFFSET_FONT))) (global.get $SHAPED_GLYPH_FONT_INDEX))
+              (i32.load16_u (i32.add (local.get $entry) (global.get $SHAPED_GLYPH_OFFSET_ID))))
+            (local.set $glyph (i32.add (local.get $glyph) (i32.const 1)))
+            (br $glyphs)))))
+      (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+      (br $children))))
+
+  ;; Unites into the token ink the glyphs of $codePoint shaped as the text
+  ;; of $nodePtr is shaped, in the node's direction: the primary face, then
+  ;; the later faces of the font stack and the registry fallback for a
+  ;; code point it has no glyph for (design/font-fallback.md, decisions 1
+  ;; and 2).
+  (func $mathInkCodePoint (param $nodePtr i32) (param $codePoint i32)
+    (local $text i32) (local $length i32) (local $font i32) (local $levelByte i32) (local $opticalSize f32)
+    (local $list i32) (local $index i32) (local $entry i32)
+    (local.set $text (call $hb_malloc (i32.const 4)))
+    (local.set $length (call $mathUtf8 (local.get $text) (local.get $codePoint)))
+    (local.set $font (call $nodePrimaryFont (local.get $nodePtr)))
+    (local.set $levelByte (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL)))
+      (i32.const 0)))
+    (local.set $opticalSize (f32.div (call $adjustedFontSize (local.get $nodePtr) (local.get $font))
+      (f32.convert_i32_s (global.get $deviceScale))))
+    (call $fontApplyVariations (call $fontTableEntry (local.get $font)) (local.get $opticalSize) (i32.const 0)
+      (call $nodeShapeContext (local.get $nodePtr)))
+    (local.set $list (call $shapeRange (call $shapeListNew (i32.const 4)) (local.get $nodePtr)
+      (local.get $text) (local.get $length) (i32.const 0) (local.get $length) (local.get $levelByte) (local.get $font)))
+    (local.set $list (call $shapeFallback (local.get $list) (local.get $nodePtr)
+      (local.get $text) (local.get $length) (i32.const 0) (local.get $length) (local.get $levelByte)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load (local.get $list))))
+      (local.set $entry (call $shapeListEntry (local.get $list) (local.get $index)))
+      (call $mathInkGlyph (local.get $nodePtr) (i32.load16_u offset=12 (local.get $entry)) (i32.load (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (call $hb_free (local.get $list))
+    (call $hb_free (local.get $text)))
+
+  ;; Unites one glyph's ink extents, in the face $font (a FONT_TABLE index)
+  ;; at $nodePtr's size, into the token ink.
+  (func $mathInkGlyph (param $nodePtr i32) (param $font i32) (param $glyph i32)
+    (local $fontPtr i32) (local $hbFont i32) (local $upem i32) (local $extents i32)
+    (local $scale f32) (local $top f32) (local $bottom f32)
+    (local.set $fontPtr (call $fontTableEntry (local.get $font)))
+    (local.set $hbFont (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))))
+    (local.set $upem (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM))))
+    (call $fontApplyVariations (local.get $fontPtr)
+      (f32.div (call $adjustedFontSize (local.get $nodePtr) (local.get $font))
+        (f32.convert_i32_s (global.get $deviceScale)))
+      (i32.const 400) (call $nodeShapeContext (local.get $nodePtr)))
+    (call $hb_font_set_scale (local.get $hbFont) (local.get $upem) (local.get $upem))
+    (local.set $extents (call $hb_malloc (i32.const 16)))
+    (drop (call $hb_font_get_glyph_extents (local.get $hbFont) (local.get $glyph) (local.get $extents)))
+    ;; An empty glyph (a space) has no ink: Skia's bounds union skips it.
+    (if (i32.and (i32.eqz (i32.load offset=8 (local.get $extents))) (i32.eqz (i32.load offset=12 (local.get $extents))))
+      (then
+        (call $hb_free (local.get $extents))
+        (return)))
+    (local.set $scale (f32.div (call $usedFontSizeForFace (local.get $nodePtr) (local.get $font)) (f32.convert_i32_u (local.get $upem))))
+    (local.set $top (f32.mul (f32.convert_i32_s (i32.load offset=4 (local.get $extents))) (local.get $scale)))
+    (local.set $bottom (f32.neg (f32.mul
+      (f32.convert_i32_s (i32.add (i32.load offset=4 (local.get $extents)) (i32.load offset=12 (local.get $extents))))
+      (local.get $scale))))
+    (call $hb_free (local.get $extents))
+    (if (i32.or (i32.eqz (global.get $mathInkSeen)) (f32.gt (local.get $top) (global.get $mathInkAscent)))
+      (then (global.set $mathInkAscent (local.get $top))))
+    (if (i32.or (i32.eqz (global.get $mathInkSeen)) (f32.gt (local.get $bottom) (global.get $mathInkDescent)))
+      (then (global.set $mathInkDescent (local.get $bottom))))
+    (global.set $mathInkSeen (i32.const 1)))
+
+  ;; Writes $codePoint as UTF-8 at $text (4 bytes of room) and returns its
+  ;; byte length.
+  (func $mathUtf8 (param $text i32) (param $codePoint i32) (result i32)
+    (if (i32.lt_u (local.get $codePoint) (i32.const 0x80))
+      (then
+        (i32.store8 (local.get $text) (local.get $codePoint))
+        (return (i32.const 1))))
+    (if (i32.lt_u (local.get $codePoint) (i32.const 0x800))
+      (then
+        (i32.store8 (local.get $text) (i32.or (i32.const 0xC0) (i32.shr_u (local.get $codePoint) (i32.const 6))))
+        (i32.store8 offset=1 (local.get $text) (i32.or (i32.const 0x80) (i32.and (local.get $codePoint) (i32.const 0x3F))))
+        (return (i32.const 2))))
+    (if (i32.lt_u (local.get $codePoint) (i32.const 0x10000))
+      (then
+        (i32.store8 (local.get $text) (i32.or (i32.const 0xE0) (i32.shr_u (local.get $codePoint) (i32.const 12))))
+        (i32.store8 offset=1 (local.get $text) (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $codePoint) (i32.const 6)) (i32.const 0x3F))))
+        (i32.store8 offset=2 (local.get $text) (i32.or (i32.const 0x80) (i32.and (local.get $codePoint) (i32.const 0x3F))))
+        (return (i32.const 3))))
+    (i32.store8 (local.get $text) (i32.or (i32.const 0xF0) (i32.shr_u (local.get $codePoint) (i32.const 18))))
+    (i32.store8 offset=1 (local.get $text) (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $codePoint) (i32.const 12)) (i32.const 0x3F))))
+    (i32.store8 offset=2 (local.get $text) (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $codePoint) (i32.const 6)) (i32.const 0x3F))))
+    (i32.store8 offset=3 (local.get $text) (i32.or (i32.const 0x80) (i32.and (local.get $codePoint) (i32.const 0x3F))))
+    (i32.const 4))
+
+  ;; The glyph HarfBuzz shapes for one code point in a node's primary face,
+  ;; or 0. An rtl node's glyph is shaped right to left, so HarfBuzz mirrors
+  ;; the character or applies the font's rtlm feature (Blink's
+  ;; SimpleFontData::GlyphForMathCharacter).
+  (func $mathNominalGlyph (param $nodePtr i32) (param $codePoint i32) (result i32)
+    (local $text i32) (local $length i32) (local $buffer i32) (local $glyph i32) (local $fontPtr i32)
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (local.set $text (call $hb_malloc (i32.const 8)))
+    (local.set $length (call $mathUtf8 (local.get $text) (local.get $codePoint)))
+    (local.set $buffer (call $hb_buffer_create))
+    (call $hb_buffer_add_utf8 (local.get $buffer) (local.get $text) (local.get $length) (i32.const 0) (local.get $length))
+    (call $hb_buffer_guess_segment_properties (local.get $buffer))
+    (if (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL)))
+      (then (call $hb_buffer_set_direction (local.get $buffer) (i32.const 5))))
+    (call $hb_shape (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR)))
+      (local.get $buffer) (i32.const 0) (i32.const 0))
+    (local.set $glyph (i32.load (call $hb_buffer_get_glyph_infos (local.get $buffer) (local.get $text))))
+    (call $hb_buffer_destroy (local.get $buffer))
+    (call $hb_free (local.get $text))
+    (local.get $glyph))
+
+  ;; ---- MathMLPainter rules ---------------------------------------------
+  ;; Paints a laid-out mfrac's fraction bar and an msqrt's or mroot's
+  ;; overbar in the box's color (Blink's PaintFractionBar and the overbar
+  ;; of PaintRadicalSymbol), from the box's geometry and the face's
+  ;; constants as layout used them.
+  (func $emitMathRules (param $nodeIndex i32)
+    (local $nodePtr i32) (local $boxPtr i32) (local $kind i32) (local $first i32) (local $count i32)
+    (local $edgeLeft i32) (local $contentW i32) (local $baseline i32)
+    (local.set $kind (call $mathKind (local.get $nodeIndex)))
+    (if (i32.eqz (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_FRACTION))
+          (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SQRT)) (i32.eq (local.get $kind) (global.get $MATH_KIND_ROOT)))))
+      (then (return)))
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_VISIBILITY_HIDDEN))) (then (return)))
+    (if (i32.ne (local.get $kind) (global.get $MATH_KIND_FRACTION))
+      (then
+        (if (call $mathRadicalGeometry (local.get $nodeIndex))
+          (then
+            (call $mathPaintBar (local.get $nodePtr) (global.get $mathRadicalBarLeft)
+              (global.get $mathRadicalTop) (global.get $mathRadicalBaseWidth) (global.get $mathRadicalRule))))
+        (return)))
+    (local.set $baseline (call $mathBaselineAbsoluteLu (local.get $nodeIndex)))
+    (if (i32.eq (local.get $baseline) (i32.const 0x80000000)) (then (return)))
+    (local.set $first (call $nodeFirstChildIdx (local.get $nodePtr)))
+    (local.set $count (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (i32.ne (call $mathInFlowCount (local.get $first) (local.get $count)) (i32.const 2)) (then (return)))
+    (local.set $boxPtr (call $boxPtrOf (local.get $nodeIndex)))
+    (local.set $edgeLeft (call $pxToLu (f32.add
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_LEFT))))))
+    (local.set $contentW (i32.sub (i32.sub (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH))) (local.get $edgeLeft))
+      (call $pxToLu (f32.add
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT)))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_RIGHT)))))))
+    (call $mathLoadConstants (local.get $nodePtr))
+    (call $mathPaintBar (local.get $nodePtr)
+      (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X))) (local.get $edgeLeft))
+      (i32.sub (local.get $baseline) (call $mathAxisHeight))
+      (local.get $contentW) (call $mathFractionThickness (local.get $nodePtr))))
+
+  ;; PaintRadicalSymbol's geometry, shared by the overbar and the surd, in
+  ;; absolute LayoutUnits: the surd's and the bar's left edges, the block
+  ;; offset (the base's ascent and the gap above the baseline: the bar's
+  ;; top), the surd's advance and stretch target as layout shaped it, the
+  ;; base's inline size and the rule thickness. The block offset takes the
+  ;; base's ascent plus its inline-start margin, as Blink's does. In an rtl
+  ;; box the surd sits at the inline start on the right, the bar to its
+  ;; left. Returns 0 for a box that paints no radical (an mroot laid out
+  ;; as a row).
+  (global $mathRadicalLeft (mut i32) (i32.const 0))
+  (global $mathRadicalBarLeft (mut i32) (i32.const 0))
+  (global $mathRadicalTop (mut i32) (i32.const 0))
+  (global $mathRadicalSurdAdvance (mut i32) (i32.const 0))
+  (global $mathRadicalTarget (mut i32) (i32.const 0))
+  (global $mathRadicalBaseWidth (mut i32) (i32.const 0))
+  (global $mathRadicalRule (mut i32) (i32.const 0))
+  (global $mathRadicalHasSurd (mut i32) (i32.const 0))
+  (func $mathRadicalGeometry (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $boxPtr i32) (local $kind i32) (local $first i32) (local $count i32)
+    (local $edgeLeft i32) (local $baseline i32) (local $display i32) (local $gap i32) (local $base i32)
+    (local $ascent i32) (local $descent i32) (local $paintAscent i32) (local $ci i32) (local $child i32) (local $top i32)
+    (local $savedRtl i32)
+    (local.set $kind (call $mathKind (local.get $nodeIndex)))
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $baseline (call $mathBaselineAbsoluteLu (local.get $nodeIndex)))
+    (if (i32.eq (local.get $baseline) (i32.const 0x80000000)) (then (return (i32.const 0))))
+    (local.set $boxPtr (call $boxPtrOf (local.get $nodeIndex)))
+    (local.set $first (call $nodeFirstChildIdx (local.get $nodePtr)))
+    (local.set $count (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (i32.and (i32.eq (local.get $kind) (global.get $MATH_KIND_ROOT))
+          (i32.ne (call $mathInFlowCount (local.get $first) (local.get $count)) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (local.set $savedRtl (global.get $mathRtl))
+    (global.set $mathRtl (call $mathIsRtl (local.get $nodeIndex)))
+    (local.set $edgeLeft (call $pxToLu (f32.add
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_LEFT))))))
+    (call $mathLoadConstants (local.get $nodePtr))
+    ;; GetRadicalVerticalParameters, as $layoutMathRadical.
+    (local.set $display (i32.and (call $mathFlags (local.get $nodeIndex)) (global.get $MATH_FLAG_DISPLAY_STYLE)))
+    (global.set $mathRadicalRule (call $mathConstantLu (i32.const 51) (global.get $mathRuleThickness)))
+    (local.set $gap (call $mathConstantLu (select (i32.const 50) (i32.const 49) (local.get $display))
+      (select
+        (f32.add (global.get $mathRuleThickness) (f32.div (global.get $mathXHeight) (f32.const 4)))
+        (f32.div (f32.mul (f32.const 5) (global.get $mathRuleThickness)) (f32.const 4))
+        (local.get $display))))
+    (global.set $mathRadicalHasSurd
+      (i32.ne (call $mathNominalGlyph (local.get $nodePtr) (i32.const 0x221A)) (i32.const 0)))
+    (if (i32.eq (local.get $kind) (global.get $MATH_KIND_ROOT))
+      (then
+        (local.set $base (call $mathInFlowChild (local.get $first) (local.get $count) (i32.const 0)))
+        (local.set $ascent (call $mathAscentWithMargin (local.get $base)))
+        (local.set $descent (call $mathDescentWithMargin (local.get $base)))
+        (local.set $paintAscent (i32.add (i32.sub (local.get $ascent) (call $mathMarginTop (local.get $base)))
+          (call $mathMarginStart (local.get $base))))
+        (global.set $mathRadicalBaseWidth (call $mathContribution (local.get $base))))
+      (else
+        ;; An msqrt's base is the anonymous row of its children, which share
+        ;; the box's baseline; its width is the box's less the surd's.
+        (block $done (loop $children
+          (br_if $done (i32.ge_u (local.get $ci) (local.get $count)))
+          (local.set $child (i32.add (local.get $first) (local.get $ci)))
+          (if (call $mathChildInFlow (local.get $child))
+            (then
+              (local.set $top (i32.sub (i32.load (i32.add (call $boxPtrOf (local.get $child)) (global.get $BOX_Y)))
+                (call $mathMarginTop (local.get $child))))
+              (local.set $ascent (call $mathMaxS (local.get $ascent) (i32.sub (local.get $baseline) (local.get $top))))
+              (local.set $descent (call $mathMaxS (local.get $descent)
+                (i32.sub (i32.add (i32.add (local.get $top) (call $mathMarginTop (local.get $child)))
+                  (i32.add (call $mathHeight (local.get $child)) (call $mathMarginBottom (local.get $child))))
+                  (local.get $baseline))))))
+          (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+          (br $children)))
+        (local.set $paintAscent (local.get $ascent))
+        (global.set $mathRadicalBaseWidth (i32.sub
+          (i32.sub (i32.sub (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH))) (local.get $edgeLeft))
+            (call $pxToLu (f32.add
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT)))
+              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_RIGHT))))))
+          (select (call $mathVerticalStretchyWidth (local.get $nodePtr) (i32.const 0x221A)) (i32.const 0)
+            (global.get $mathRadicalHasSurd))))))
+    (global.set $mathRadicalTarget (i32.add (i32.add (local.get $ascent) (local.get $descent))
+      (i32.add (local.get $gap) (global.get $mathRadicalRule))))
+    (global.set $mathRadicalSurdAdvance (i32.const 0))
+    (if (global.get $mathRadicalHasSurd)
+      (then
+        (call $mathShape (local.get $nodePtr) (i32.const 0x221A) (i32.const 0) (call $luToPx (global.get $mathRadicalTarget)))
+        (global.set $mathRadicalSurdAdvance (call $mathTruncateLu (global.get $mathShapeAdvance)))))
+    ;; The surd starts the content box of an msqrt; an mroot's base starts
+    ;; past the index and the surd.
+    (global.set $mathRadicalLeft
+      (if (result i32) (i32.eq (local.get $kind) (global.get $MATH_KIND_ROOT))
+        (then (i32.sub (i32.sub (i32.load (i32.add (call $boxPtrOf (local.get $base)) (global.get $BOX_X)))
+          (call $mathMarginStart (local.get $base))) (global.get $mathRadicalSurdAdvance)))
+        (else (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X))) (local.get $edgeLeft)))))
+    (global.set $mathRadicalBarLeft (i32.add (global.get $mathRadicalLeft) (global.get $mathRadicalSurdAdvance)))
+    (if (global.get $mathRtl)
+      (then
+        ;; LogicalOffset::ConvertToPhysical over the box's border box (an
+        ;; msqrt's inline offset is its left border and padding, as
+        ;; Blink's), or past the mirrored base's inline-start margin.
+        (global.set $mathRadicalLeft
+          (if (result i32) (i32.eq (local.get $kind) (global.get $MATH_KIND_ROOT))
+            (then (i32.add (i32.add (i32.load (i32.add (call $boxPtrOf (local.get $base)) (global.get $BOX_X)))
+              (call $mathWidth (local.get $base))) (call $mathMarginStart (local.get $base))))
+            (else (i32.sub (i32.sub (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X)))
+              (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH))))
+              (local.get $edgeLeft)) (global.get $mathRadicalSurdAdvance)))))
+        (global.set $mathRadicalBarLeft (i32.sub (global.get $mathRadicalLeft) (global.get $mathRadicalBaseWidth)))))
+    (global.set $mathRtl (local.get $savedRtl))
+    (global.set $mathRadicalTop (i32.sub (i32.sub (local.get $baseline) (local.get $gap)) (local.get $paintAscent)))
+    (i32.const 1))
+
+  ;; ---- MathMLPainter glyphs --------------------------------------------
+  ;; From the text pass of node $nodeIndex: an operator with special
+  ;; shaping paints its shaped glyph (PaintOperator) in place of its text,
+  ;; and returns 1; a radical paints its surd (PaintRadicalSymbol).
+  (func $emitMathGlyphs (param $nodeIndex i32) (result i32)
+    (local $kind i32) (local $nodePtr i32) (local $boxPtr i32) (local $entry i32) (local $flags i32)
+    (local $edgeLeft i32) (local $contentW i32) (local $advance i32)
+    (local.set $kind (call $mathKind (local.get $nodeIndex)))
+    (if (i32.eqz (local.get $kind)) (then (return (i32.const 0))))
+    (local.set $entry (call $mathBoxEntry (local.get $nodeIndex)))
+    (local.set $flags (i32.load (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_FLAGS))))
+    (if (i32.eqz (i32.and (local.get $flags) (i32.const 1))) (then (return (i32.const 0))))
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (i32.and (local.get $flags) (global.get $MATH_BOX_FLAG_OPERATOR))
+      (then
+        (if (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_VISIBILITY_HIDDEN))) (then (return (i32.const 1))))
+        (local.set $boxPtr (call $boxPtrOf (local.get $nodeIndex)))
+        (local.set $edgeLeft (call $pxToLu (f32.add
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_LEFT))))))
+        (local.set $contentW (i32.sub (i32.sub (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH))) (local.get $edgeLeft))
+          (call $pxToLu (f32.add
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT)))
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_RIGHT)))))))
+        (call $mathLoadConstants (local.get $nodePtr))
+        (call $mathShape (local.get $nodePtr) (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_MATH_CODE_POINT)))
+          (i32.ne (i32.and (local.get $flags) (global.get $MATH_BOX_FLAG_HORIZONTAL)) (i32.const 0))
+          (call $luToPx (i32.load (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_OPERATOR_TARGET)))))
+        ;; The glyph's ink top at the content top, its advance centered in
+        ;; the content box (Blink's workaround for crbug.com/1124301; an
+        ;; rtl operator converts its offset over the border box and moves
+        ;; the other way).
+        (local.set $advance (call $mathTruncateLu (global.get $mathShapeAdvance)))
+        (call $mathPaintShape (local.get $nodeIndex)
+          (if (result i32) (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL)))
+            (then (i32.sub (i32.add (i32.sub (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X)))
+              (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH)))) (local.get $advance)) (local.get $edgeLeft))
+              (i32.div_s (i32.sub (local.get $contentW) (local.get $advance)) (i32.const 2))))
+            (else (i32.add (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_X))) (local.get $edgeLeft))
+              (i32.div_s (i32.sub (local.get $contentW) (local.get $advance)) (i32.const 2)))))
+          (i32.add (i32.add (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_Y)))
+            (call $mathEdgeTopLu (local.get $nodePtr)))
+            (call $mathFloorLu (global.get $mathShapeAscent))))
+        (return (i32.const 1))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $MATH_KIND_SQRT)) (i32.eq (local.get $kind) (global.get $MATH_KIND_ROOT)))
+      (then
+        (if (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_VISIBILITY_HIDDEN))) (then (return (i32.const 0))))
+        (if (call $mathRadicalGeometry (local.get $nodeIndex))
+          (then
+            (if (global.get $mathRadicalHasSurd)
+              (then
+                (call $mathShape (local.get $nodePtr) (i32.const 0x221A) (i32.const 0)
+                  (call $luToPx (global.get $mathRadicalTarget)))
+                (call $mathPaintShape (local.get $nodeIndex) (global.get $mathRadicalLeft)
+                  (i32.add (global.get $mathRadicalTop) (call $mathTruncateLu (global.get $mathShapeAscent))))))))))
+    (i32.const 0))
+
+  ;; Paints the glyph $mathShape last shaped for node $nodeIndex with its
+  ;; origin at ($x, $y), absolute LayoutUnits: the size variant there, or
+  ;; the assembly's parts as ShapeResult::CreateForStretchyMathOperator
+  ;; lays them out (a horizontal run left to right; a vertical one top part
+  ;; first, each part's baseline at its ink ascent less the assembly size
+  ;; below the pen).
+  (func $mathPaintShape (param $nodeIndex i32) (param $x i32) (param $y i32)
+    (local $nodePtr i32) (local $count i32) (local $part i32) (local $step i32) (local $record i32)
+    (local $repetition i32) (local $runIndex i32) (local $advance f32) (local $origin i64) (local $position f32)
+    (local $originX f32) (local $originY f32) (local $horizontal i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $originX (call $luToPx (local.get $x)))
+    (local.set $originY (call $luToPx (local.get $y)))
+    (if (i32.ge_s (global.get $mathShapeGlyph) (i32.const 0))
+      (then
+        (call $emitMathGlyph (local.get $nodeIndex) (global.get $mathShapeGlyph) (local.get $originX) (local.get $originY))
+        (return)))
+    (local.set $horizontal (global.get $mathAssemblyHorizontal))
+    (local.set $count (call $mathReadAssembly (local.get $nodePtr) (global.get $mathAssemblyBase) (local.get $horizontal)))
+    (local.set $step (select (i32.const 1) (i32.const -1) (local.get $horizontal)))
+    (local.set $part (select (i32.const 0) (i32.sub (local.get $count) (i32.const 1)) (local.get $horizontal)))
+    (block $placed (loop $parts
+      (br_if $placed (i32.ge_u (local.get $part) (local.get $count)))
+      (local.set $record (call $mathAssemblyPart (local.get $part)))
+      (local.set $repetition (select (global.get $mathAssemblyRepetitions) (i32.const 1)
+        (i32.and (i32.load offset=16 (local.get $record)) (i32.const 1))))
+      (local.set $advance (call $mathScaleUnits (i32.load offset=12 (local.get $record))))
+      (call $mathGlyphMetrics (local.get $nodePtr) (i32.load (local.get $record)))
+      (block $repeated (loop $repeat
+        (br_if $repeated (i32.eqz (local.get $repetition)))
+        (local.set $position (f32.demote_f64 (f64.div (f64.convert_i64_s (local.get $origin)) (f64.const 65536))))
+        (if (local.get $horizontal)
+          (then
+            (call $emitMathGlyph (local.get $nodeIndex) (i32.load (local.get $record))
+              (f32.add (local.get $originX) (local.get $position)) (local.get $originY)))
+          (else
+            (call $emitMathGlyph (local.get $nodeIndex) (i32.load (local.get $record)) (local.get $originX)
+              (f32.add (f32.add (local.get $originY) (local.get $position))
+                (f32.sub (global.get $mathGlyphAscent) (global.get $mathAssemblySize))))))
+        (local.set $origin (i64.add (local.get $origin) (i64.trunc_sat_f64_s (f64.floor (f64.add (f64.const 0.5)
+          (f64.promote_f32 (f32.mul (f32.const 65536)
+            (select (local.get $advance) (f32.sub (local.get $advance) (global.get $mathAssemblyOverlap))
+              (i32.eq (local.get $runIndex) (i32.sub (global.get $mathAssemblyGlyphs) (i32.const 1)))))))))))
+        (local.set $runIndex (i32.add (local.get $runIndex) (i32.const 1)))
+        (local.set $repetition (i32.sub (local.get $repetition) (i32.const 1)))
+        (br $repeat)))
+      (local.set $part (i32.add (local.get $part) (local.get $step)))
+      (br $parts))))
+
+  ;; One CMD_TEXT of one glyph in node $nodeIndex's face, size and color,
+  ;; its baseline origin at ($x, $baseline) px. The command's node marker
+  ;; names the token's text when it has one, which carries the prepared
+  ;; text run that text geometry reads; a radical's surd names the radical,
+  ;; which has no run, and its glyph's clusters [0, 0) name no source bytes.
+  (func $emitMathGlyph (param $nodeIndex i32) (param $glyph i32) (param $x f32) (param $baseline f32)
+    (local $nodePtr i32) (local $fontPtr i32) (local $upem i32) (local $lineHeight f32) (local $ascent f32)
+    (local $font i32) (local $dst i32) (local $cmdPtr i32) (local $marker i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $marker (local.get $nodeIndex))
+    (if (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT)))
+      (then
+        (if (i32.eq (i32.load8_u (i32.add (call $nodePtrOf (call $nodeFirstChildIdx (local.get $nodePtr)))
+              (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+          (then (local.set $marker (call $nodeFirstChildIdx (local.get $nodePtr)))))))
+    (call $retainedNoteReader (local.get $nodePtr) (global.get $RETAINED_FIELD_TEXT))
+    (call $textLineMetrics (local.get $nodePtr))
+    (local.set $ascent) (local.set $lineHeight) (local.set $upem) (local.set $fontPtr)
+    (local.set $font (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))))
+    (call $hb_font_set_scale (local.get $font) (local.get $upem) (local.get $upem))
+    (local.set $dst (global.get $glyphCursor))
+    (call $glyphEnsure (local.get $dst))
+    (i32.store16 (i32.add (local.get $dst) (global.get $GLYPH_OFFSET_ID)) (local.get $glyph))
+    (f32.store (i32.add (local.get $dst) (global.get $GLYPH_OFFSET_X_OFFSET)) (f32.const 0))
+    (f32.store (i32.add (local.get $dst) (global.get $GLYPH_OFFSET_X_ADVANCE))
+      (f32.div (f32.convert_i32_s (call $hb_font_get_glyph_h_advance (local.get $font) (local.get $glyph)))
+        (f32.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION))))
+    (i32.store (i32.add (local.get $dst) (global.get $GLYPH_OFFSET_CLUSTER_START)) (i32.const 0))
+    (i32.store (i32.add (local.get $dst) (global.get $GLYPH_OFFSET_CLUSTER_END)) (i32.const 0))
+    (i64.store (i32.add (local.get $dst) (global.get $GLYPH_OFFSET_INK_X)) (i64.const 0))
+    (call $emitSetNode (local.get $marker))
+    (local.set $cmdPtr (call $commandReserve (global.get $CMD_TEXT_SIZE_XFORM)))
+    (i32.store8 (local.get $cmdPtr) (global.get $CMD_TEXT))
+    (i32.store8 (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FLAGS))
+      (if (result i32) (global.get $curXformActive)
+        (then (global.get $CMD_TEXT_FLAG_TRANSFORM)) (else (i32.const 0))))
+    (i32.store16 (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_GCOUNT)) (i32.const 1))
+    (i32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_GOFF))
+      (i32.sub (local.get $dst) (global.get $GLYPH_BUFFER_BASE)))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_X)) (call $usx (local.get $x)))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_Y))
+      (call $usy (f32.sub (local.get $baseline) (local.get $ascent))))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FSIZE))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_FONT_SIZE))))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_LH)) (local.get $lineHeight))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_ASCENT)) (local.get $ascent))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_DESCENT))
+      (f32.sub (local.get $lineHeight) (local.get $ascent)))
+    (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_BL)) (local.get $ascent))
+    (memory.copy (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_COLOR))
+      (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_COLOR)) (i32.const 16))
+    (i32.store16 (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_UPEM))
+      (i32.div_u (local.get $upem) (global.get $FONT_UNIT_SUBDIVISION)))
+    (i32.store16 (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FONT))
+      (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FONT_INDEX))))
+    (call $textCommandSetWeightAndStyle (local.get $cmdPtr) (local.get $nodePtr))
+    (call $textCommandSetInstance (local.get $cmdPtr) (local.get $nodePtr)
+      (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FONT_INDEX))))
+    (if (global.get $curXformActive)
+      (then
+        (f32.store (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_XFORM)) (global.get $curXformA))
+        (f32.store (i32.add (local.get $cmdPtr) (i32.add (global.get $CMD_TEXT_OFFSET_XFORM) (i32.const 4))) (global.get $curXformB))
+        (f32.store (i32.add (local.get $cmdPtr) (i32.add (global.get $CMD_TEXT_OFFSET_XFORM) (i32.const 8))) (global.get $curXformC))
+        (f32.store (i32.add (local.get $cmdPtr) (i32.add (global.get $CMD_TEXT_OFFSET_XFORM) (i32.const 12))) (global.get $curXformD))
+        (f32.store (i32.add (local.get $cmdPtr) (i32.add (global.get $CMD_TEXT_OFFSET_XFORM) (i32.const 16))) (call $scrollAdjE (global.get $curXformE)))
+        (f32.store (i32.add (local.get $cmdPtr) (i32.add (global.get $CMD_TEXT_OFFSET_XFORM) (i32.const 20))) (call $scrollAdjF (global.get $curXformF)))))
+    (global.set $glyphCursor (i32.add (local.get $dst) (global.get $GLYPH_ENTRY_SIZE)))
+    (call $advanceTextCommand (local.get $cmdPtr) (local.get $nodePtr)))
+
+  ;; Blink's PaintBar: the rect at ($x, $y) of $w by $h LayoutUnits, pixel
+  ;; snapped, moved up by half its snapped height.
+  (func $mathPaintBar (param $nodePtr i32) (param $x i32) (param $y i32) (param $w i32) (param $h i32)
+    (local $left i32) (local $top i32) (local $width i32) (local $height i32)
+    (local.set $left (i32.shr_s (i32.add (local.get $x) (i32.const 32)) (i32.const 6)))
+    (local.set $top (i32.shr_s (i32.add (local.get $y) (i32.const 32)) (i32.const 6)))
+    (local.set $width (i32.sub (i32.shr_s (i32.add (i32.add (local.get $x) (local.get $w)) (i32.const 32)) (i32.const 6)) (local.get $left)))
+    (local.set $height (i32.sub (i32.shr_s (i32.add (i32.add (local.get $y) (local.get $h)) (i32.const 32)) (i32.const 6)) (local.get $top)))
+    (if (i32.or (i32.le_s (local.get $width) (i32.const 0)) (i32.le_s (local.get $height) (i32.const 0))) (then (return)))
+    (call $emitTextDecorationRect (local.get $nodePtr)
+      (f32.convert_i32_s (local.get $left))
+      (f32.convert_i32_s (i32.sub (local.get $top) (i32.div_s (local.get $height) (i32.const 2))))
+      (f32.convert_i32_s (local.get $width)) (f32.convert_i32_s (local.get $height))))
+
+  ;; A laid-out math box's baseline in absolute LayoutUnits, or 0x80000000.
+  (func $mathBaselineAbsoluteLu (param $nodeIndex i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $mathBoxEntry (local.get $nodeIndex)))
+    (if (i32.eqz (i32.and (i32.load (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_FLAGS))) (i32.const 1)))
+      (then (return (i32.const 0x80000000))))
+    (i32.add (i32.load (i32.add (call $boxPtrOf (local.get $nodeIndex)) (global.get $BOX_Y)))
+      (i32.load (i32.add (local.get $entry) (global.get $MATH_BOX_OFFSET_ASCENT)))))

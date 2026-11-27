@@ -1,0 +1,398 @@
+  ;; ======================================================== convex wedges
+  ;;
+  ;; Graphite fills a convex path that is not inverted with its
+  ;; convexTessellatedWedges renderer (Device::chooseMSAARenderer), a
+  ;; TessellateWedgesRenderStep that shades directly, with no stencil and
+  ;; no cover: each verb of a contour is a patch (a cubic, or a conic with
+  ;; its weight), drawn as the triangle from the contour's fan point to the
+  ;; verb's end points and the middle-out triangles of its curve, which the
+  ;; vertex shader places in local space (tessellate_filled_curve,
+  ;; src/dom/canvas-2d-raster.js) and maps by the transform. The paint's
+  ;; local coordinates are interpolated over these triangles.
+  ;;
+  ;; This component ports the CPU side: SkPath::isConvex (SkPathPriv::
+  ;; ComputeConvexity), TessellateWedgesRenderStep::writeVertices with its
+  ;; MidpointContourParser, and PatchWriter for wedges (the writer of
+  ;; canvas-2d-tessellate.watpart in wedge mode: a line is a cubic with its
+  ;; control points at thirds, no patch waits for a join). The arithmetic is
+  ;; single precision, as Skia's. A patch has the stroke patch's layout with
+  ;; the fan point in place of the join control point.
+  ;;
+  ;; Record (kind 17): index = the first patch (vec2), the transform at 32
+  ;; to 52, 64 the patch count, 68 the vertices of each instance (three for
+  ;; each triangle at the draw's resolve level).
+
+  (global $wedgeMode (mut i32) (i32.const 0))
+  (global $fanX (mut f32) (f32.const 0)) (global $fanY (mut f32) (f32.const 0))
+  (global $MAX_RESOLVE_LEVEL i32 (i32.const 5))
+
+  ;; The local point at stream offset $offset of path $slot (target
+  ;; transform, $ta to $tf).
+  (func $wedgeX (param $slot i32) (param $offset i32) (result f32)
+    (call $localX (call $pathValue (local.get $slot) (local.get $offset))
+      (call $pathValue (local.get $slot) (i32.add (local.get $offset) (i32.const 1)))))
+  (func $wedgeY (param $slot i32) (param $offset i32) (result f32)
+    (call $localY (call $pathValue (local.get $slot) (local.get $offset))
+      (call $pathValue (local.get $slot) (i32.add (local.get $offset) (i32.const 1)))))
+
+  ;; The stream offset of the last point of the verb at $index.
+  (func $verbEnd (param $index i32) (param $verb i32) (result i32)
+    (i32.add (local.get $index)
+      (select (i32.const 3) (i32.sub (call $verbValues (local.get $verb)) (i32.const 1)) (i32.eq (local.get $verb) (i32.const 3)))))
+
+  ;; ---------------------------------------------------------- convexity
+  ;;
+  ;; Convexicator of SkPathPriv.cpp. Direction changes: 0 invalid, 1 left,
+  ;; 2 right; first direction: 0 unknown, 1 clockwise, 2 counterclockwise.
+
+  (global $cvFirstX (mut f32) (f32.const 0)) (global $cvFirstY (mut f32) (f32.const 0))
+  (global $cvLastX (mut f32) (f32.const 0)) (global $cvLastY (mut f32) (f32.const 0))
+  (global $cvFirstVecX (mut f32) (f32.const 0)) (global $cvFirstVecY (mut f32) (f32.const 0))
+  (global $cvLastVecX (mut f32) (f32.const 0)) (global $cvLastVecY (mut f32) (f32.const 0))
+  (global $cvExpected (mut i32) (i32.const 0))
+  (global $cvDirection (mut i32) (i32.const 0))
+  (global $cvReversals (mut i32) (i32.const 0))
+
+  (func $convexMove (param $x f32) (param $y f32)
+    (global.set $cvFirstX (local.get $x)) (global.set $cvFirstY (local.get $y))
+    (global.set $cvLastX (local.get $x)) (global.set $cvLastY (local.get $y))
+    (global.set $cvExpected (i32.const 0)))
+
+  (func $convexVec (param $vx f32) (param $vy f32) (result i32)
+    (local $cross f32) (local $dir i32)
+    (local.set $cross (f32.sub (f32.mul (global.get $cvLastVecX) (local.get $vy))
+      (f32.mul (global.get $cvLastVecY) (local.get $vx))))
+    ;; A cross product that is not finite: kUnknown_DirChange.
+    (if (f32.ne (f32.sub (local.get $cross) (local.get $cross)) (f32.const 0)) (then (return (i32.const 0))))
+    (if (f32.eq (local.get $cross) (f32.const 0))
+      (then
+        (if (f32.lt (f32.add (f32.mul (global.get $cvLastVecX) (local.get $vx)) (f32.mul (global.get $cvLastVecY) (local.get $vy)))
+              (f32.const 0))
+          (then
+            ;; Backwards: the path may reverse twice.
+            (global.set $cvLastVecX (local.get $vx)) (global.set $cvLastVecY (local.get $vy))
+            (global.set $cvReversals (i32.add (global.get $cvReversals) (i32.const 1)))
+            (return (i32.lt_s (global.get $cvReversals) (i32.const 3)))))
+        ;; Straight.
+        (return (i32.const 1))))
+    (local.set $dir (select (i32.const 2) (i32.const 1) (f32.gt (local.get $cross) (f32.const 0))))
+    (if (i32.eqz (global.get $cvExpected))
+      (then
+        (global.set $cvExpected (local.get $dir))
+        (global.set $cvDirection (local.get $dir)))
+      (else
+        (if (i32.ne (local.get $dir) (global.get $cvExpected))
+          (then (global.set $cvDirection (i32.const 0)) (return (i32.const 0))))))
+    (global.set $cvLastVecX (local.get $vx)) (global.set $cvLastVecY (local.get $vy))
+    (i32.const 1))
+
+  (func $convexPoint (param $x f32) (param $y f32) (result i32)
+    (if (i32.and (f32.eq (global.get $cvLastX) (local.get $x)) (f32.eq (global.get $cvLastY) (local.get $y)))
+      (then (return (i32.const 1))))
+    (if (i32.and
+          (i32.and (i32.and (f32.eq (global.get $cvFirstX) (global.get $cvLastX)) (f32.eq (global.get $cvFirstY) (global.get $cvLastY)))
+            (i32.eqz (global.get $cvExpected)))
+          (i32.and (f32.eq (global.get $cvLastVecX) (f32.const 0)) (f32.eq (global.get $cvLastVecY) (f32.const 0))))
+      (then
+        (global.set $cvLastVecX (f32.sub (local.get $x) (global.get $cvLastX)))
+        (global.set $cvLastVecY (f32.sub (local.get $y) (global.get $cvLastY)))
+        (global.set $cvFirstVecX (global.get $cvLastVecX))
+        (global.set $cvFirstVecY (global.get $cvLastVecY)))
+      (else
+        (if (i32.eqz (call $convexVec (f32.sub (local.get $x) (global.get $cvLastX)) (f32.sub (local.get $y) (global.get $cvLastY))))
+          (then (return (i32.const 0))))))
+    (global.set $cvLastX (local.get $x)) (global.set $cvLastY (local.get $y))
+    (i32.const 1))
+
+  (func $convexClose (result i32)
+    (if (i32.eqz (call $convexPoint (global.get $cvFirstX) (global.get $cvFirstY))) (then (return (i32.const 0))))
+    (call $convexVec (global.get $cvFirstVecX) (global.get $cvFirstVecY)))
+
+  ;; Convexicator::IsConcaveBySign over the points of the verbs before
+  ;; $end: whether the signs of the steps change more than three times.
+  (func $concaveBySign (param $slot i32) (param $end i32) (result i32)
+    (local $index i32) (local $verb i32) (local $k i32) (local $points i32) (local $count i32)
+    (local $x f32) (local $y f32) (local $firstX f32) (local $firstY f32) (local $currX f32) (local $currY f32)
+    (local $sx i32) (local $sy i32) (local $lastSx i32) (local $lastSy i32) (local $dxes i32) (local $dyes i32)
+    (local $closing i32)
+    ;; Points, line or triangle: convex.
+    (block $counted (loop $count
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $verb (call $pathVerb (local.get $slot) (local.get $index)))
+      (local.set $count (i32.add (local.get $count) (i32.shr_u (call $verbValues (local.get $verb)) (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $count)))
+    (if (i32.le_u (local.get $count) (i32.const 3)) (then (return (i32.const 0))))
+    (local.set $lastSx (i32.const 2)) (local.set $lastSy (i32.const 2))
+    (local.set $index (i32.const 0))
+    (local.set $count (i32.const 0))
+    (block $done (loop $each
+      ;; After the last point, one step back to the first.
+      (if (i32.ge_u (local.get $index) (local.get $end))
+        (then
+          (br_if $done (local.get $closing))
+          (local.set $closing (i32.const 1))))
+      (if (local.get $closing)
+        (then (local.set $points (i32.const 1)))
+        (else
+          (local.set $verb (call $pathVerb (local.get $slot) (local.get $index)))
+          (local.set $points (i32.shr_u (call $verbValues (local.get $verb)) (i32.const 1)))))
+      (local.set $k (i32.const 0))
+      (block $verbDone (loop $point
+        (br_if $verbDone (i32.ge_u (local.get $k) (local.get $points)))
+        (if (local.get $closing)
+          (then (local.set $x (local.get $firstX)) (local.set $y (local.get $firstY)))
+          (else
+            (local.set $x (call $wedgeX (local.get $slot) (i32.add (local.get $index) (i32.add (i32.const 1) (i32.shl (local.get $k) (i32.const 1))))))
+            (local.set $y (call $wedgeY (local.get $slot) (i32.add (local.get $index) (i32.add (i32.const 1) (i32.shl (local.get $k) (i32.const 1))))))))
+        (if (i32.eqz (local.get $count))
+          (then (local.set $firstX (local.get $x)) (local.set $firstY (local.get $y)))
+          (else
+            (if (i32.or (f32.ne (local.get $x) (local.get $currX)) (f32.ne (local.get $y) (local.get $currY)))
+              (then
+                (local.set $sx (f32.lt (f32.sub (local.get $x) (local.get $currX)) (f32.const 0)))
+                (local.set $sy (f32.lt (f32.sub (local.get $y) (local.get $currY)) (f32.const 0)))
+                (local.set $dxes (i32.add (local.get $dxes) (i32.ne (local.get $sx) (local.get $lastSx))))
+                (local.set $dyes (i32.add (local.get $dyes) (i32.ne (local.get $sy) (local.get $lastSy))))
+                (if (i32.or (i32.gt_s (local.get $dxes) (i32.const 3)) (i32.gt_s (local.get $dyes) (i32.const 3)))
+                  (then (return (i32.const 1))))
+                (local.set $lastSx (local.get $sx))
+                (local.set $lastSy (local.get $sy))))))
+        (local.set $currX (local.get $x)) (local.set $currY (local.get $y))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (local.set $k (i32.add (local.get $k) (i32.const 1)))
+        (br $point)))
+      (br_if $done (local.get $closing))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $each)))
+    (i32.const 0))
+
+  ;; SkPath::isConvex of path $slot in the target space.
+  (func $pathConvex (param $slot i32) (result i32)
+    (local $count i32) (local $end i32) (local $index i32) (local $verb i32) (local $contours i32) (local $needsClose i32)
+    (local $k i32) (local $points i32)
+    (local.set $count (call $pathCount (local.get $slot)))
+    ;; Trailing moves do not count.
+    (block $trimmed (loop $scan
+      (br_if $trimmed (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $verb (call $pathVerb (local.get $slot) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (if (i32.ne (local.get $verb) (i32.const 0)) (then (local.set $end (local.get $index))))
+      (br $scan)))
+    (if (i32.eqz (local.get $end)) (then (return (i32.const 1))))
+    (if (call $concaveBySign (local.get $slot) (local.get $end)) (then (return (i32.const 0))))
+    (global.set $cvFirstX (f32.const 0)) (global.set $cvFirstY (f32.const 0))
+    (global.set $cvLastX (f32.const 0)) (global.set $cvLastY (f32.const 0))
+    (global.set $cvFirstVecX (f32.const 0)) (global.set $cvFirstVecY (f32.const 0))
+    (global.set $cvLastVecX (f32.const 0)) (global.set $cvLastVecY (f32.const 0))
+    (global.set $cvExpected (i32.const 0))
+    (global.set $cvDirection (i32.const 0))
+    (global.set $cvReversals (i32.const 0))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $verb (call $pathVerb (local.get $slot) (local.get $index)))
+      (if (i32.eqz (local.get $contours))
+        (then
+          (if (i32.eqz (local.get $verb))
+            (then (call $convexMove (call $wedgeX (local.get $slot) (i32.add (local.get $index) (i32.const 1)))
+              (call $wedgeY (local.get $slot) (i32.add (local.get $index) (i32.const 1)))))
+            (else (local.set $contours (i32.const 1)) (local.set $needsClose (i32.const 1))))))
+      (if (i32.eq (local.get $contours) (i32.const 1))
+        (then
+          (if (i32.or (i32.eqz (local.get $verb)) (i32.eq (local.get $verb) (i32.const 5)))
+            (then
+              (if (i32.eqz (call $convexClose)) (then (return (i32.const 0))))
+              (local.set $needsClose (i32.const 0))
+              (local.set $contours (i32.const 2)))
+            (else
+              (local.set $points (i32.shr_u (call $verbValues (local.get $verb)) (i32.const 1)))
+              (local.set $k (i32.const 0))
+              (block $added (loop $point
+                (br_if $added (i32.ge_u (local.get $k) (local.get $points)))
+                (if (i32.eqz (call $convexPoint
+                      (call $wedgeX (local.get $slot) (i32.add (local.get $index) (i32.add (i32.const 1) (i32.shl (local.get $k) (i32.const 1)))))
+                      (call $wedgeY (local.get $slot) (i32.add (local.get $index) (i32.add (i32.const 1) (i32.shl (local.get $k) (i32.const 1)))))))
+                  (then (return (i32.const 0))))
+                (local.set $k (i32.add (local.get $k) (i32.const 1)))
+                (br $point))))))
+        (else
+          ;; After the first contour only moves may follow.
+          (if (i32.and (i32.eq (local.get $contours) (i32.const 2)) (i32.ne (local.get $verb) (i32.const 0)))
+            (then (return (i32.const 0))))))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $each)))
+    (if (i32.and (local.get $needsClose) (i32.eqz (call $convexClose))) (then (return (i32.const 0))))
+    (i32.eqz (i32.and (i32.eqz (global.get $cvDirection)) (i32.ge_s (global.get $cvReversals) (i32.const 3)))))
+
+  ;; ------------------------------------------------------------ patches
+
+  ;; PatchWriter::writeLine without kReplicateLineEndPoints: the cubic with
+  ;; control points at a third from each end.
+  (func $wedgeLine (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32)
+    (global.set $patchN4 (f32.const 1))
+    (call $writePatch (local.get $x0) (local.get $y0)
+      (f32.add (f32.mul (f32.sub (local.get $x1) (local.get $x0)) (f32.const 0.33333334)) (local.get $x0))
+      (f32.add (f32.mul (f32.sub (local.get $y1) (local.get $y0)) (f32.const 0.33333334)) (local.get $y0))
+      (f32.add (f32.mul (f32.sub (local.get $x0) (local.get $x1)) (f32.const 0.33333334)) (local.get $x1))
+      (f32.add (f32.mul (f32.sub (local.get $y0) (local.get $y1)) (f32.const 0.33333334)) (local.get $y1))
+      (local.get $x1) (local.get $y1) (f32.const 0)))
+
+  ;; MidpointContourParser::parseNextContour from stream index $from: the
+  ;; end of the next contour with geometry (its move at $contourMove, its
+  ;; fan point in $fanX, $fanY), or -1 when no contour has geometry.
+  (global $contourMove (mut i32) (i32.const 0))
+  (func $wedgeContour (param $slot i32) (param $from i32) (result i32)
+    (local $index i32) (local $count i32) (local $verb i32) (local $geometry i32) (local $weight i32)
+    (local $sumX f32) (local $sumY f32) (local $x f32) (local $y f32) (local $startX f32) (local $startY f32)
+    (local $end i32) (local $scale f32)
+    (local.set $index (local.get $from))
+    (local.set $count (call $pathCount (local.get $slot)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $verb (call $pathVerb (local.get $slot) (local.get $index)))
+      (if (i32.eqz (local.get $verb))
+        (then
+          (br_if $done (local.get $geometry))
+          (local.set $sumX (f32.const 0)) (local.set $sumY (f32.const 0)) (local.set $weight (i32.const 0))
+          (global.set $contourMove (local.get $index))
+          (local.set $startX (call $wedgeX (local.get $slot) (i32.add (local.get $index) (i32.const 1))))
+          (local.set $startY (call $wedgeY (local.get $slot) (i32.add (local.get $index) (i32.const 1))))))
+      (if (i32.and (i32.ne (local.get $verb) (i32.const 0)) (i32.ne (local.get $verb) (i32.const 5)))
+        (then
+          (local.set $end (call $verbEnd (local.get $index) (local.get $verb)))
+          (local.set $x (call $wedgeX (local.get $slot) (local.get $end)))
+          (local.set $y (call $wedgeY (local.get $slot) (local.get $end)))
+          (local.set $sumX (f32.add (local.get $sumX) (local.get $x)))
+          (local.set $sumY (f32.add (local.get $sumY) (local.get $y)))
+          (local.set $weight (i32.add (local.get $weight) (i32.const 1)))
+          (local.set $geometry (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+      (br $each)))
+    (if (i32.eqz (local.get $geometry)) (then (return (i32.const -1))))
+    ;; An implicit close adds the start point to the mean.
+    (if (i32.or (f32.ne (local.get $startX) (local.get $x)) (f32.ne (local.get $startY) (local.get $y)))
+      (then
+        (local.set $sumX (f32.add (local.get $sumX) (local.get $startX)))
+        (local.set $sumY (f32.add (local.get $sumY) (local.get $startY)))
+        (local.set $weight (i32.add (local.get $weight) (i32.const 1)))))
+    (local.set $scale (f32.div (f32.const 1) (f32.convert_i32_s (local.get $weight))))
+    (global.set $fanX (f32.mul (local.get $sumX) (local.get $scale)))
+    (global.set $fanY (f32.mul (local.get $sumY) (local.get $scale)))
+    (local.get $index))
+
+  ;; TessellateWedgesRenderStep::writeVertices: the wedges of path $slot,
+  ;; its points mapped by the target transform.
+  (func $wedgesOfPath (param $slot i32)
+    (local $index i32) (local $end i32) (local $verb i32)
+    (local $px f32) (local $py f32) (local $startX f32) (local $startY f32)
+    (local $x1 f32) (local $y1 f32) (local $x2 f32) (local $y2 f32) (local $x3 f32) (local $y3 f32)
+    (block $contours (loop $contour
+      (local.set $end (call $wedgeContour (local.get $slot) (local.get $index)))
+      (br_if $contours (i32.lt_s (local.get $end) (i32.const 0)))
+      (local.set $index (global.get $contourMove))
+      (block $verbs (loop $each
+        (br_if $verbs (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $verb (call $pathVerb (local.get $slot) (local.get $index)))
+        (if (i32.le_u (local.get $verb) (i32.const 4))
+          (then
+            (local.set $x1 (call $wedgeX (local.get $slot) (i32.add (local.get $index) (i32.const 1))))
+            (local.set $y1 (call $wedgeY (local.get $slot) (i32.add (local.get $index) (i32.const 1))))))
+        (if (i32.and (i32.ge_u (local.get $verb) (i32.const 2)) (i32.le_u (local.get $verb) (i32.const 4)))
+          (then
+            (local.set $x2 (call $wedgeX (local.get $slot) (i32.add (local.get $index) (i32.const 3))))
+            (local.set $y2 (call $wedgeY (local.get $slot) (i32.add (local.get $index) (i32.const 3))))))
+        (if (i32.eqz (local.get $verb))
+          (then
+            (local.set $startX (local.get $x1)) (local.set $startY (local.get $y1))
+            (local.set $px (local.get $x1)) (local.set $py (local.get $y1))))
+        (if (i32.eq (local.get $verb) (i32.const 1))
+          (then
+            (call $wedgeLine (local.get $px) (local.get $py) (local.get $x1) (local.get $y1))
+            (local.set $px (local.get $x1)) (local.set $py (local.get $y1))))
+        (if (i32.eq (local.get $verb) (i32.const 2))
+          (then
+            (call $writeQuadratic (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2))
+            (local.set $px (local.get $x2)) (local.set $py (local.get $y2))))
+        (if (i32.eq (local.get $verb) (i32.const 3))
+          (then
+            (call $writeConic (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (f32.demote_f64 (call $pathValue (local.get $slot) (i32.add (local.get $index) (i32.const 5)))))
+            (local.set $px (local.get $x2)) (local.set $py (local.get $y2))))
+        (if (i32.eq (local.get $verb) (i32.const 4))
+          (then
+            (local.set $x3 (call $wedgeX (local.get $slot) (i32.add (local.get $index) (i32.const 5))))
+            (local.set $y3 (call $wedgeY (local.get $slot) (i32.add (local.get $index) (i32.const 5))))
+            (call $writeCubic (local.get $px) (local.get $py) (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+              (local.get $x3) (local.get $y3))
+            (local.set $px (local.get $x3)) (local.set $py (local.get $y3))))
+        (local.set $index (i32.add (local.get $index) (i32.add (call $verbValues (local.get $verb)) (i32.const 1))))
+        (br $each)))
+      ;; The contour closes with a line back to its start.
+      (if (i32.or (f32.ne (local.get $px) (local.get $startX)) (f32.ne (local.get $py) (local.get $startY)))
+        (then (call $wedgeLine (local.get $px) (local.get $py) (local.get $startX) (local.get $startY))))
+      (br $contour))))
+
+  ;; wangs_formula::nextlog16 of a segment count to the fourth power.
+  (func $nextLog16 (param $n4 f32) (result i32)
+    (local $log2 i32)
+    (if (f32.le (local.get $n4) (f32.const 1)) (then (return (i32.const 0))))
+    (local.set $log2 (i32.sub
+      (i32.shr_u (i32.add (i32.reinterpret_f32 (local.get $n4)) (i32.const 0x7FFFFF)) (i32.const 23))
+      (i32.const 127)))
+    (i32.shr_s (i32.add (local.get $log2) (i32.const 3)) (i32.const 2)))
+
+  ;; Whether the open draw has a gradient or pattern paint.
+  (func $drawPainted (result i32)
+    (if (i32.ge_u (global.get $drawStyle) (i32.const 2)) (then (return (i32.const 0))))
+    (i32.ne (i32.load offset=1432 (i32.add (global.get $CURRENT) (i32.shl (global.get $drawStyle) (i32.const 2))))
+      (i32.const 0)))
+
+  ;; The wedges of a convex fill of path $slot in paint $color (kind 17),
+  ;; under the target transform of the path's local space. Returns 1, 0,
+  ;; or -1.
+  (func $fillWedges (param $slot i32) (param $color i32) (result i32)
+    (local $first i32) (local $pad i32) (local $count i32) (local $record i32) (local $i i32) (local $command i32)
+    (local $level i32)
+    (local.set $pad (i32.and (i32.sub (i32.const 0) (call $arrayCount (global.get $GEOMETRY))) (i32.const 7)))
+    (if (local.get $pad)
+      (then
+        (if (i32.eqz (call $reserve (global.get $GEOMETRY) (i32.const 8) (local.get $pad))) (then (return (i32.const -1))))))
+    (local.set $first (call $arrayCount (global.get $GEOMETRY)))
+    (global.set $patchFailed (i32.const 0))
+    (global.set $patchN4 (f32.const 1))
+    (global.set $patchMaxN4 (f32.const 1))
+    ;; The shader transform for Wang's formula: the transform's linear part.
+    (global.set $vxA (f32.demote_f64 (call $ctm (i32.const 0)))) (global.set $vxB (f32.demote_f64 (call $ctm (i32.const 8))))
+    (global.set $vxC (f32.demote_f64 (call $ctm (i32.const 16)))) (global.set $vxD (f32.demote_f64 (call $ctm (i32.const 24))))
+    (global.set $wedgeMode (i32.const 1))
+    (call $wedgesOfPath (local.get $slot))
+    (global.set $wedgeMode (i32.const 0))
+    (if (global.get $patchFailed)
+      (then (call $arraySetCount (global.get $GEOMETRY) (local.get $first)) (return (i32.const -1))))
+    (local.set $count (i32.shr_u (i32.sub (call $arrayCount (global.get $GEOMETRY)) (local.get $first)) (i32.const 3)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $record (call $reserveDraw))
+    (if (i32.le_s (local.get $record) (i32.const 0))
+      (then
+        (call $arraySetCount (global.get $GEOMETRY) (local.get $first))
+        (return (local.get $record))))
+    (local.set $level (call $nextLog16 (global.get $patchMaxN4)))
+    (if (i32.gt_s (local.get $level) (global.get $MAX_RESOLVE_LEVEL)) (then (local.set $level (global.get $MAX_RESOLVE_LEVEL))))
+    (i32.store offset=0 (local.get $record) (i32.const 17))
+    (i32.store offset=4 (local.get $record) (local.get $first))
+    (i32.store offset=8 (local.get $record) (local.get $color))
+    (f32.store offset=12 (local.get $record) (call $paintAlpha))
+    (call $storeTransform (local.get $record))
+    (i32.store offset=64 (local.get $record) (local.get $count))
+    ;; FixedCountWedges::VertexCount: the curve's triangles and the fan's.
+    (i32.store offset=68 (local.get $record) (i32.mul (i32.const 3) (i32.shl (i32.const 1) (local.get $level))))
+    (local.set $command (i32.sub (global.get $commandCount) (i32.const 1)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+      (i32.store offset=48 (i32.add (call $arrayBase (global.get $GEOMETRY))
+        (i32.shl (i32.add (local.get $first) (i32.shl (local.get $i) (i32.const 3))) (i32.const 3)))
+        (local.get $command))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $each)))
+    (i32.const 1))

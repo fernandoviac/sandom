@@ -1,16 +1,17 @@
 // Render planning. The core resolves each field of the plan and records
-// its decision (output-plan.watpart); this binding performs the viewport
-// recommendation, the inspection and the motion recommendation between the
-// core's steps, and builds the plan, warning and refusal records.
+// its decision (output-plan.watpart); this binding performs the inspection
+// and the motion recommendation between the core's steps, and builds the
+// plan, warning and refusal records.
 
 import {
   inspectPreparedInput,
   prepareRenderInput,
+  renderBackdrop,
+  startPreparedRenderSurface,
 } from "./render-animation.js";
 import { assertScrollbarStyle } from "./scrollbar-visibility.js";
 import { DocumentSession } from "./document-session.js";
 import { recommendMotionCapture } from "./motion-capture-recommendation.js";
-import { recommendViewport } from "./viewport-recommendation.js";
 import { sharedDomCore as core } from "../dom-wasm/core.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
@@ -18,22 +19,17 @@ import { layoutConstant } from "../wasm/layout-table.js";
 // without the OUTPUT_PLAN_ prefix.
 const PLAN = Object.freeze(Object.fromEntries([
   "TEXT_FIELD_DURATION", "TEXT_FIELD_SAMPLING", "TEXT_FIELD_PROGRESS_SCHEDULE", "TEXT_SOURCE_BOUNDED_FALLBACK",
-  "TEXT_VIEWPORT_FALLBACK_CODE", "TEXT_VIEWPORT_FALLBACK_MESSAGE", "TEXT_DURATION_FALLBACK_CODE",
+  "TEXT_DURATION_FALLBACK_CODE",
   "TEXT_DURATION_FALLBACK_MESSAGE", "TEXT_REFUSAL_EXTERNAL", "TEXT_REFUSAL_INDETERMINATE", "TEXT_REFUSAL_NO_SCHEDULE",
   "TEXT_FORMATS", "TEXT_SAMPLING_STRATEGY", "FORMAT_JPEG_GAIN_MAP", "REPETITION_INFINITE", "REPETITION_CALLER",
-  "REFUSAL_EXTERNAL_MOTION", "REFUSAL_NO_SCHEDULE", "WARNING_VIEWPORT", "WARNING_DURATION",
-  "VIEWPORT_AUTO", "VIEWPORT_NOT_OBJECT", "VIEWPORT_OBJECT", "RECOMMENDATION_NONE_VALID",
-  "RECOMMENDATION_SELECTED", "RECOMMENDATION_INVALID", "REFUSED",
+  "REFUSAL_EXTERNAL_MOTION", "REFUSAL_NO_SCHEDULE", "WARNING_DURATION",
+  "VIEWPORT_AUTO", "VIEWPORT_NOT_OBJECT", "VIEWPORT_OBJECT", "REFUSED",
   "RESULT_FORMAT", "RESULT_REPETITION", "RESULT_SAMPLING_FALLBACK", "RESULT_CONFIDENCE", "RESULT_REFUSAL",
   "RESULT_WARNINGS", "RESULT_DECISION_COUNT", "RESULT_VIEWPORT_WIDTH", "RESULT_VIEWPORT_HEIGHT",
-  "RESULT_DEVICE_SCALE", "RESULT_DURATION", "RESULT_FALLBACK_SAMPLING", "RESULT_DECISIONS",
+  "RESULT_DEVICE_SCALE", "RESULT_DURATION", "RESULT_FALLBACK_SAMPLING", "RESULT_REGION", "RESULT_DECISIONS",
   "DECISION_SIZE", "DECISION_FIELD", "DECISION_SOURCE", "DECISION_CODE", "DECISION_MESSAGE", "DYNAMIC_TEXT",
 ].map((name) => [name, layoutConstant(`OUTPUT_PLAN_${name}`)])));
 
-export const STANDARD_RENDER_VIEWPORT = Object.freeze({
-  width: 1280,
-  height: 720,
-});
 export const INDETERMINATE_MOTION_FALLBACK_DURATION_MILLISECONDS = 3000;
 
 function deepFreeze(value) {
@@ -83,6 +79,13 @@ function readPlan(session) {
       height: number(PLAN.RESULT_VIEWPORT_HEIGHT),
       deviceScale: number(PLAN.RESULT_DEVICE_SCALE),
     },
+    // The output region of a fitted viewport, or null for the whole one.
+    region: number(PLAN.RESULT_REGION + 16) === 0 ? null : {
+      x: number(PLAN.RESULT_REGION),
+      y: number(PLAN.RESULT_REGION + 8),
+      width: number(PLAN.RESULT_REGION + 16),
+      height: number(PLAN.RESULT_REGION + 24),
+    },
     durationMilliseconds: number(PLAN.RESULT_DURATION),
     fallbackSampling: [0, 1, 2, 3].map((index) =>
       number(PLAN.RESULT_FALLBACK_SAMPLING + index * Float64Array.BYTES_PER_ELEMENT)),
@@ -105,62 +108,81 @@ function readPlan(session) {
   return plan;
 }
 
-// Records the viewport recommendation in the session.
-function submitRecommendation(session, recommendation) {
-  const outcome = recommendation.classification === "none-valid"
-    ? PLAN.RECOMMENDATION_NONE_VALID
-    : recommendation.classification === "selected" && recommendation.viewport !== null
-    ? PLAN.RECOMMENDATION_SELECTED
-    : PLAN.RECOMMENDATION_INVALID;
-  const reasons = outcome === PLAN.RECOMMENDATION_SELECTED ? recommendation.reasons : [];
-  const encoder = new TextEncoder();
-  const encoded = reasons.map((reason) => encoder.encode(String(reason)));
-  const packed = new Uint8Array(Math.max(4, encoded.reduce((sum, bytes) => sum + 4 + bytes.byteLength, 0)));
-  const packedView = new DataView(packed.buffer);
-  let cursor = 0;
-  for (const bytes of encoded) {
-    packedView.setUint32(cursor, bytes.byteLength, true);
-    packed.set(bytes, cursor + 4);
-    cursor += 4 + bytes.byteLength;
+// Runs the core's fit of the automatic viewport of plan `session`: each
+// measurement takes the viewport in progress and gives the paint extent of
+// the content there ({ x, y, width, height }, or null when only the canvas
+// paints), until output_plan_fit_viewport settles. Returns the viewports
+// measured, in order.
+async function fitSession(session, measure) {
+  const measured = [];
+  for (;;) {
+    const { width, height } = readPlan(session).viewport;
+    const extent = await measure({ width, height });
+    measured.push(Object.freeze({ width, height, extent }));
+    const fitted = core.statusRaw("output_plan_fit_viewport", session, extent === null ? 0 : 1,
+      extent === null ? NaN : extent.x, extent === null ? NaN : extent.y,
+      extent === null ? NaN : extent.x + extent.width, extent === null ? NaN : extent.y + extent.height);
+    if (fitted === 1) return Object.freeze(measured);
   }
-  const [confidencePointer, confidenceLength] = core.input(textOf(recommendation.confidence));
-  const [reasonsPointer] = core.byteInput(packed);
-  core.statusRaw("output_plan_automatic_viewport", session, outcome,
-    Number(recommendation.viewport?.width), Number(recommendation.viewport?.height),
-    confidencePointer, confidenceLength, reasonsPointer, encoded.length);
 }
 
-function viewportWarning(recommendation) {
-  return {
-    field: "viewport",
-    source: "standard-viewport",
-    reason: { code: planText(PLAN.TEXT_VIEWPORT_FALLBACK_CODE), message: planText(PLAN.TEXT_VIEWPORT_FALLBACK_MESSAGE) },
-    evidence: {
-      classification: recommendation.classification,
-      recommendationReason: recommendation.reason,
-      rejections: recommendation.rejections,
-    },
-  };
-}
-
-export function planAutomaticViewport(recommendation, deviceScale = 1) {
+// The viewport that `sandom render` fits to content, for a host that
+// measures the content itself (a render surface's paintExtent()):
+// `measure({ width, height })` lays the content out at that viewport and
+// gives its paint extent, or null when only its canvas paints. Returns
+// { width, height, region, measurements }: the fitted viewport in CSS px,
+// the output region inside it ({ x, y, width, height }: the extent rounded
+// out to whole px, or null for the whole viewport), and each viewport
+// measured with its extent. `start`, { width, height } in CSS px, is the
+// first viewport measured, and the fitted width never exceeds its width:
+// a host whose column holds the content passes the column's width. Without
+// it the fit starts at 1280 by 720.
+export async function fitContentViewport(measure, { start } = {}) {
+  if (start !== undefined && !(start?.width > 0 && start?.height > 0)) {
+    throw new RangeError(`fitContentViewport start must be { width, height } of positive CSS px; ${JSON.stringify(start)} is not.`);
+  }
   const [backendPointer, backendLength] = core.input("auto");
   const session = core.statusRaw("output_plan_begin", backendPointer, backendLength, 0, 0, 1);
   try {
-    const scale = Number(deviceScale);
-    if (!(scale > 0)) throw new RangeError("deviceScale must be positive");
-    core.statusRaw("output_plan_viewport", session, 0, scale, 0, NaN, NaN);
-    submitRecommendation(session, recommendation);
+    core.statusRaw("output_plan_viewport", session, 1, 1, PLAN.VIEWPORT_AUTO, start?.width ?? NaN, start?.height ?? NaN);
+    const measurements = await fitSession(session, measure);
     const plan = readPlan(session);
-    const fallback = recommendation.classification === "none-valid";
-    return deepFreeze({
-      viewport: plan.viewport,
-      confidence: fallback ? "fallback" : recommendation.confidence,
-      decision: plan.decisions.at(-1),
-      warning: fallback ? viewportWarning(recommendation) : null,
+    return Object.freeze({
+      width: plan.viewport.width,
+      height: plan.viewport.height,
+      region: plan.region === null ? null : Object.freeze(plan.region),
+      measurements,
     });
   } finally {
     core.status("output_plan_release", session);
+  }
+}
+
+// Fits the automatic viewport of plan `session` to the content of
+// `preparedInput`, measured on a render surface as the render takes it:
+// style, layout (query containers settled) and paint, then the paint
+// extent of the body (of the document element without one), so the canvas
+// background that the root and body propagate stays out.
+async function fitPreparedInput(session, preparedInput, scrollbarStyle) {
+  const { width, height } = readPlan(session).viewport;
+  const prepared = await startPreparedRenderSurface(preparedInput, {
+    viewportWidth: width,
+    viewportHeight: height,
+    deviceScale: 1,
+    scrollbarStyle,
+    capturePaintArtifact: true,
+  });
+  try {
+    const { surface } = prepared;
+    surface.stop();
+    const document = preparedInput.document;
+    await fitSession(session, async (viewport) => {
+      surface.viewport.resizeTo(viewport.width, viewport.height, 1);
+      await surface.renderNow();
+      return surface.paintExtent(document.body ?? document.documentElement);
+    });
+  } finally {
+    await prepared.release();
   }
 }
 
@@ -173,6 +195,7 @@ function effectSummaries(motion) {
 }
 
 export async function planRenderInput(preparedInput, request = {}) {
+  renderBackdrop(request.background, false);
   const graphicsBackend = request.graphicsBackend ?? "auto";
   const [backendPointer, backendLength] = core.input(textOf(graphicsBackend));
   const [backendJsonPointer, backendJsonLength] = core.input(jsonText(graphicsBackend));
@@ -193,18 +216,16 @@ export async function planRenderInput(preparedInput, request = {}) {
       : request.viewport === null || typeof request.viewport !== "object"
       ? PLAN.VIEWPORT_NOT_OBJECT
       : PLAN.VIEWPORT_OBJECT;
-    const explicit = core.statusRaw("output_plan_viewport", session,
+    core.statusRaw("output_plan_viewport", session,
       requestedDeviceScale === "auto" ? 1 : 0,
       requestedDeviceScale === "auto" ? 1 : Number(requestedDeviceScale), viewportKind,
       viewportKind === PLAN.VIEWPORT_OBJECT ? Number(request.viewport.width) : NaN,
       viewportKind === PLAN.VIEWPORT_OBJECT ? Number(request.viewport.height) : NaN);
-    let recommendation = null;
-    if (!explicit) {
-      recommendation = await recommendViewport(
-        preparedInput,
-        { ...request.viewportRecommendation, scrollbarStyle },
-      );
-      submitRecommendation(session, recommendation);
+    // An automatic viewport fits the document: each measurement at the
+    // viewport in progress gives the core the document's paint extent,
+    // until the core's fit settles.
+    if (viewportKind === PLAN.VIEWPORT_AUTO) {
+      await fitPreparedInput(session, preparedInput, scrollbarStyle);
     }
     const provisional = readPlan(session).viewport;
 
@@ -272,7 +293,6 @@ export async function planRenderInput(preparedInput, request = {}) {
       });
     }
     const warnings = [];
-    if (plan.warnings & PLAN.WARNING_VIEWPORT) warnings.push(viewportWarning(recommendation));
     if (plan.warnings & PLAN.WARNING_DURATION) {
       warnings.push({
         field: planText(PLAN.TEXT_FIELD_DURATION),
@@ -311,6 +331,10 @@ export async function planRenderInput(preparedInput, request = {}) {
       graphicsBackend,
       scrollbarStyle,
       viewport: plan.viewport,
+      region: plan.region,
+      // The caller's CSS color under the canvas, or null for the format's
+      // backdrop (renderBackdrop in render-animation.js).
+      background: request.background ?? null,
       capture: {
         kind: motionRecommendation.kind,
         durationMilliseconds: plan.durationMilliseconds,

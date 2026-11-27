@@ -1,0 +1,1087 @@
+  ;; The regular expressions of the HTML pattern attribute (HTML §4.10.5.3.6):
+  ;; ECMAScript patterns compiled with the v flag (unicodeSets), anchored as
+  ;; ^(?:pattern)$. The engine compiles a pattern into a node graph and
+  ;; matches it by backtracking over code points. Both the pattern and the
+  ;; subject are DOM strings in WTF-8; a lone surrogate is one code point.
+  ;;
+  ;; Supported: alternatives, capturing, non-capturing and named groups,
+  ;; lookahead and lookbehind, greedy and lazy quantifiers, ^, $, \b, \B,
+  ;; ., backreferences (numbered and named), the character class escapes
+  ;; \d \D \w \W \s \S, the character escapes, and the v-flag character
+  ;; classes with nested classes, ranges, intersection (&&), subtraction
+  ;; (--) and string literals (\q{...}). Unicode property escapes (\p{...},
+  ;; \P{...}) and the modifiers group (?i:...) need data and behaviour that
+  ;; Sandom does not have yet; a pattern with them does not compile, so it
+  ;; has no effect ($rxUnsupportedFeature marks each place).
+  ;;
+  ;; All memory is transient: it lasts until the next operation begins.
+
+  ;; Node (32 bytes): type@0, next@4, a@8, b@12, c@16, d@20, e@24, f@28.
+  (global $RX_CHAR i32 (i32.const 1))
+  (global $RX_ANY i32 (i32.const 2))
+  (global $RX_CLASS i32 (i32.const 3))
+  (global $RX_BOL i32 (i32.const 4))
+  (global $RX_EOL i32 (i32.const 5))
+  (global $RX_WORD_BOUNDARY i32 (i32.const 6))
+  (global $RX_NOT_WORD_BOUNDARY i32 (i32.const 7))
+  (global $RX_GROUP_OPEN i32 (i32.const 8))
+  (global $RX_GROUP_CLOSE i32 (i32.const 9))
+  (global $RX_BACKREFERENCE i32 (i32.const 10))
+  (global $RX_ALTERNATIVE i32 (i32.const 11))
+  (global $RX_REPEAT i32 (i32.const 12))
+  (global $RX_LOOP i32 (i32.const 13))
+  (global $RX_LOOK i32 (i32.const 14))
+  (global $RX_ACCEPT i32 (i32.const 15))
+  (global $RX_EMPTY i32 (i32.const 16))
+  (global $RX_NAMED_BACKREFERENCE i32 (i32.const 17))
+  (global $RX_FINAL i32 (i32.const 18))
+
+  ;; Compilation state.
+  (global $rxPattern (mut i32) (i32.const 0))
+  (global $rxPatternLength (mut i32) (i32.const 0))
+  (global $rxPosition (mut i32) (i32.const 0))
+  (global $rxFailed (mut i32) (i32.const 0))
+  (global $rxGroupCount (mut i32) (i32.const 0))
+  (global $rxRepeatCount (mut i32) (i32.const 0))
+  ;; Group names: per group index (1-based), pointer@0 and length@4 into the
+  ;; pattern's code points, 8 bytes each; 64 groups at most per pattern.
+  (global $rxGroupNames (mut i32) (i32.const 0))
+  (global $RX_GROUP_LIMIT i32 (i32.const 64))
+
+  ;; Matching state.
+  (global $rxInput (mut i32) (i32.const 0))
+  (global $rxInputLength (mut i32) (i32.const 0))
+  (global $rxCaptures (mut i32) (i32.const 0))
+  (global $rxCounts (mut i32) (i32.const 0))
+  (global $rxStarts (mut i32) (i32.const 0))
+
+  ;; Decodes WTF-8 [$pointer, +$length) into transient code points; the
+  ;; count goes to $rxDecodedLength. A malformed byte is U+FFFD.
+  (global $rxDecodedLength (mut i32) (i32.const 0))
+  (func $rxDecode (param $pointer i32) (param $length i32) (result i32)
+    (local $output i32) (local $read i32) (local $count i32) (local $byte i32) (local $value i32) (local $extra i32)
+    (local.set $output (call $allocateTransient (i32.add (i32.shl (local.get $length) (i32.const 2)) (i32.const 4))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $read) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $read))))
+      (local.set $read (i32.add (local.get $read) (i32.const 1)))
+      (local.set $extra (i32.const 0))
+      (if (i32.lt_u (local.get $byte) (i32.const 0x80))
+        (then (local.set $value (local.get $byte)))
+        (else (if (i32.eq (i32.and (local.get $byte) (i32.const 0xe0)) (i32.const 0xc0))
+          (then (local.set $value (i32.and (local.get $byte) (i32.const 0x1f))) (local.set $extra (i32.const 1)))
+          (else (if (i32.eq (i32.and (local.get $byte) (i32.const 0xf0)) (i32.const 0xe0))
+            (then (local.set $value (i32.and (local.get $byte) (i32.const 0x0f))) (local.set $extra (i32.const 2)))
+            (else (if (i32.eq (i32.and (local.get $byte) (i32.const 0xf8)) (i32.const 0xf0))
+              (then (local.set $value (i32.and (local.get $byte) (i32.const 0x07))) (local.set $extra (i32.const 3)))
+              (else (local.set $value (i32.const 0xfffd))))))))))
+      (block $sequence (loop $continuation
+        (br_if $sequence (i32.eqz (local.get $extra)))
+        (if (if (result i32) (i32.ge_u (local.get $read) (local.get $length))
+              (then (i32.const 1))
+              (else (i32.ne (i32.and (i32.load8_u (i32.add (local.get $pointer) (local.get $read))) (i32.const 0xc0)) (i32.const 0x80))))
+          (then (local.set $value (i32.const 0xfffd)) (br $sequence)))
+        (local.set $value (i32.or (i32.shl (local.get $value) (i32.const 6))
+          (i32.and (i32.load8_u (i32.add (local.get $pointer) (local.get $read))) (i32.const 0x3f))))
+        (local.set $read (i32.add (local.get $read) (i32.const 1)))
+        (local.set $extra (i32.sub (local.get $extra) (i32.const 1)))
+        (br $continuation)))
+      (i32.store (i32.add (local.get $output) (i32.shl (local.get $count) (i32.const 2))) (local.get $value))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $bytes)))
+    (global.set $rxDecodedLength (local.get $count))
+    (local.get $output))
+
+  (func $rxNode (param $type i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $allocateTransient (i32.const 32)))
+    (memory.fill (local.get $node) (i32.const 0) (i32.const 32))
+    (i32.store (local.get $node) (local.get $type))
+    (local.get $node))
+
+  (func $rxFail (result i32)
+    (global.set $rxFailed (i32.const 1))
+    (i32.const 0))
+  ;; A valid pattern that uses a feature Sandom does not support: it fails
+  ;; to compile as a syntax error does.
+  (func $rxUnsupportedFeature (result i32)
+    (call $rxFail))
+
+  (func $rxPeek (result i32)
+    (if (result i32) (i32.lt_u (global.get $rxPosition) (global.get $rxPatternLength))
+      (then (i32.load (i32.add (global.get $rxPattern) (i32.shl (global.get $rxPosition) (i32.const 2)))))
+      (else (i32.const -1))))
+  (func $rxPeekAt (param $offset i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.add (global.get $rxPosition) (local.get $offset)))
+    (if (result i32) (i32.lt_u (local.get $at) (global.get $rxPatternLength))
+      (then (i32.load (i32.add (global.get $rxPattern) (i32.shl (local.get $at) (i32.const 2)))))
+      (else (i32.const -1))))
+  (func $rxTake (result i32)
+    (local $value i32)
+    (local.set $value (call $rxPeek))
+    (if (i32.ge_s (local.get $value) (i32.const 0)) (then (global.set $rxPosition (i32.add (global.get $rxPosition) (i32.const 1)))))
+    (local.get $value))
+  (func $rxEat (param $value i32) (result i32)
+    (if (i32.eq (call $rxPeek) (local.get $value))
+      (then (global.set $rxPosition (i32.add (global.get $rxPosition) (i32.const 1))) (return (i32.const 1))))
+    (i32.const 0))
+
+  (func $rxDigit (param $c i32) (result i32)
+    (i32.and (i32.ge_u (local.get $c) (i32.const 48)) (i32.le_u (local.get $c) (i32.const 57))))
+  (func $rxHexValue (param $c i32) (result i32)
+    (if (call $rxDigit (local.get $c)) (then (return (i32.sub (local.get $c) (i32.const 48)))))
+    (if (i32.and (i32.ge_u (local.get $c) (i32.const 97)) (i32.le_u (local.get $c) (i32.const 102)))
+      (then (return (i32.sub (local.get $c) (i32.const 87)))))
+    (if (i32.and (i32.ge_u (local.get $c) (i32.const 65)) (i32.le_u (local.get $c) (i32.const 70)))
+      (then (return (i32.sub (local.get $c) (i32.const 55)))))
+    (i32.const -1))
+  ;; A word character of \w and \b: [A-Za-z0-9_].
+  (func $rxWordCharacter (param $c i32) (result i32)
+    (i32.or (i32.or (call $rxDigit (local.get $c)) (i32.eq (local.get $c) (i32.const 95)))
+      (i32.or (i32.and (i32.ge_u (local.get $c) (i32.const 65)) (i32.le_u (local.get $c) (i32.const 90)))
+        (i32.and (i32.ge_u (local.get $c) (i32.const 97)) (i32.le_u (local.get $c) (i32.const 122))))))
+  (func $rxLineTerminator (param $c i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13)))
+      (i32.or (i32.eq (local.get $c) (i32.const 0x2028)) (i32.eq (local.get $c) (i32.const 0x2029)))))
+  ;; A syntax character: ^ $ \ . * + ? ( ) [ ] { } |.
+  (func $rxSyntaxCharacter (param $c i32) (result i32)
+    (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 94)) (i32.eq (local.get $c) (i32.const 36)))
+        (i32.or (i32.eq (local.get $c) (i32.const 92)) (i32.eq (local.get $c) (i32.const 46))))
+      (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 42)) (i32.eq (local.get $c) (i32.const 43)))
+          (i32.or (i32.eq (local.get $c) (i32.const 63)) (i32.eq (local.get $c) (i32.const 40))))
+        (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 41)) (i32.eq (local.get $c) (i32.const 91)))
+            (i32.or (i32.eq (local.get $c) (i32.const 93)) (i32.eq (local.get $c) (i32.const 123))))
+          (i32.or (i32.eq (local.get $c) (i32.const 125)) (i32.eq (local.get $c) (i32.const 124)))))))
+
+  ;; Code point sets: a class (24 bytes) has negate@0, range count@4,
+  ;; ranges@8 (pairs of inclusive i32 bounds, sorted and disjoint), string
+  ;; count@12, strings@16 (pairs of code point pointer and length, strings
+  ;; of other than one code point).
+  (func $rxClass (result i32)
+    (local $class i32)
+    (local.set $class (call $allocateTransient (i32.const 24)))
+    (memory.fill (local.get $class) (i32.const 0) (i32.const 24))
+    (local.get $class))
+  ;; Normalizes $count ranges at $ranges in place (sorts and merges); the
+  ;; new count.
+  (func $rxRangesNormalize (param $ranges i32) (param $count i32) (result i32)
+    (local $i i32) (local $j i32) (local $low i32) (local $high i32) (local $write i32)
+    (local.set $i (i32.const 1))
+    (block $sorted (loop $outer
+      (br_if $sorted (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $low (i32.load (i32.add (local.get $ranges) (i32.shl (local.get $i) (i32.const 3)))))
+      (local.set $high (i32.load offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $i) (i32.const 3)))))
+      (local.set $j (local.get $i))
+      (block $placed (loop $inner
+        (br_if $placed (i32.eqz (local.get $j)))
+        (br_if $placed (i32.le_s (i32.load (i32.add (local.get $ranges) (i32.shl (i32.sub (local.get $j) (i32.const 1)) (i32.const 3))))
+          (local.get $low)))
+        (i64.store (i32.add (local.get $ranges) (i32.shl (local.get $j) (i32.const 3)))
+          (i64.load (i32.add (local.get $ranges) (i32.shl (i32.sub (local.get $j) (i32.const 1)) (i32.const 3)))))
+        (local.set $j (i32.sub (local.get $j) (i32.const 1)))
+        (br $inner)))
+      (i32.store (i32.add (local.get $ranges) (i32.shl (local.get $j) (i32.const 3))) (local.get $low))
+      (i32.store offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $j) (i32.const 3))) (local.get $high))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $outer)))
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $i (i32.const 1))
+    (block $merged (loop $merge
+      (br_if $merged (i32.ge_u (local.get $i) (local.get $count)))
+      (local.set $low (i32.load (i32.add (local.get $ranges) (i32.shl (local.get $i) (i32.const 3)))))
+      (local.set $high (i32.load offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $i) (i32.const 3)))))
+      (if (i32.le_s (local.get $low) (i32.add (i32.load offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $write) (i32.const 3)))) (i32.const 1)))
+        (then
+          (if (i32.gt_s (local.get $high) (i32.load offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $write) (i32.const 3)))))
+            (then (i32.store offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $write) (i32.const 3))) (local.get $high)))))
+        (else
+          (local.set $write (i32.add (local.get $write) (i32.const 1)))
+          (i32.store (i32.add (local.get $ranges) (i32.shl (local.get $write) (i32.const 3))) (local.get $low))
+          (i32.store offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $write) (i32.const 3))) (local.get $high))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $merge)))
+    (i32.add (local.get $write) (i32.const 1)))
+  ;; Adds the range [$low, $high] to $class (the class's arrays are
+  ;; transient and grow by copying).
+  (func $rxClassAddRange (param $class i32) (param $low i32) (param $high i32)
+    (local $count i32) (local $ranges i32)
+    (local.set $count (i32.load offset=4 (local.get $class)))
+    (local.set $ranges (call $allocateTransient (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 3))))
+    (memory.copy (local.get $ranges) (i32.load offset=8 (local.get $class)) (i32.shl (local.get $count) (i32.const 3)))
+    (i32.store (i32.add (local.get $ranges) (i32.shl (local.get $count) (i32.const 3))) (local.get $low))
+    (i32.store offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $count) (i32.const 3))) (local.get $high))
+    (i32.store offset=8 (local.get $class) (local.get $ranges))
+    (i32.store offset=4 (local.get $class)
+      (call $rxRangesNormalize (local.get $ranges) (i32.add (local.get $count) (i32.const 1)))))
+  (func $rxClassAddString (param $class i32) (param $pointer i32) (param $length i32)
+    (local $count i32) (local $strings i32)
+    (if (i32.eq (local.get $length) (i32.const 1)) (then
+      (call $rxClassAddRange (local.get $class) (i32.load (local.get $pointer)) (i32.load (local.get $pointer)))
+      (return)))
+    (local.set $count (i32.load offset=12 (local.get $class)))
+    (local.set $strings (call $allocateTransient (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 3))))
+    (memory.copy (local.get $strings) (i32.load offset=16 (local.get $class)) (i32.shl (local.get $count) (i32.const 3)))
+    (i32.store (i32.add (local.get $strings) (i32.shl (local.get $count) (i32.const 3))) (local.get $pointer))
+    (i32.store offset=4 (i32.add (local.get $strings) (i32.shl (local.get $count) (i32.const 3))) (local.get $length))
+    (i32.store offset=16 (local.get $class) (local.get $strings))
+    (i32.store offset=12 (local.get $class) (i32.add (local.get $count) (i32.const 1))))
+  (func $rxClassHasCodePoint (param $class i32) (param $c i32) (result i32)
+    (local $index i32) (local $ranges i32)
+    (local.set $ranges (i32.load offset=8 (local.get $class)))
+    (block $done (loop $ranges
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $class))))
+      (if (i32.and (i32.ge_s (local.get $c) (i32.load (i32.add (local.get $ranges) (i32.shl (local.get $index) (i32.const 3)))))
+            (i32.le_s (local.get $c) (i32.load offset=4 (i32.add (local.get $ranges) (i32.shl (local.get $index) (i32.const 3))))))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $ranges)))
+    (i32.const 0))
+  (func $rxClassHasString (param $class i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $entry i32)
+    (if (i32.eq (local.get $length) (i32.const 1)) (then (return (call $rxClassHasCodePoint (local.get $class) (i32.load (local.get $pointer))))))
+    (block $done (loop $strings
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $class))))
+      (local.set $entry (i32.add (i32.load offset=16 (local.get $class)) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $length)) (then
+        (if (i32.eqz (local.get $length)) (then (return (i32.const 1))))
+        (if (i32.eqz (call $rxCodePointsDiffer (i32.load (local.get $entry)) (local.get $pointer) (local.get $length)))
+          (then (return (i32.const 1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $strings)))
+    (i32.const 0))
+  (func $rxCodePointsDiffer (param $a i32) (param $b i32) (param $length i32) (result i32)
+    (local $index i32)
+    (block $done (loop $points
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.ne (i32.load (i32.add (local.get $a) (i32.shl (local.get $index) (i32.const 2))))
+            (i32.load (i32.add (local.get $b) (i32.shl (local.get $index) (i32.const 2)))))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $points)))
+    (i32.const 0))
+  ;; The union of $class and $other into $class.
+  (func $rxClassUnion (param $class i32) (param $other i32)
+    (local $index i32) (local $entry i32)
+    (block $done (loop $ranges
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $other))))
+      (local.set $entry (i32.add (i32.load offset=8 (local.get $other)) (i32.shl (local.get $index) (i32.const 3))))
+      (call $rxClassAddRange (local.get $class) (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $ranges)))
+    (local.set $index (i32.const 0))
+    (block $strings (loop $each
+      (br_if $strings (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $other))))
+      (local.set $entry (i32.add (i32.load offset=16 (local.get $other)) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.eqz (call $rxClassHasString (local.get $class) (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))))
+        (then (call $rxClassAddString (local.get $class) (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+  ;; The complement of $class's code points, a new class without strings.
+  (func $rxClassComplement (param $class i32) (result i32)
+    (local $result i32) (local $index i32) (local $next i32) (local $entry i32)
+    (local.set $result (call $rxClass))
+    (block $done (loop $ranges
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $class))))
+      (local.set $entry (i32.add (i32.load offset=8 (local.get $class)) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.lt_s (local.get $next) (i32.load (local.get $entry)))
+        (then (call $rxClassAddRange (local.get $result) (local.get $next) (i32.sub (i32.load (local.get $entry)) (i32.const 1)))))
+      (local.set $next (i32.add (i32.load offset=4 (local.get $entry)) (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $ranges)))
+    (if (i32.le_s (local.get $next) (i32.const 0x10ffff))
+      (then (call $rxClassAddRange (local.get $result) (local.get $next) (i32.const 0x10ffff))))
+    (local.get $result))
+  ;; $class && $other ($subtract 0) or $class -- $other ($subtract 1), a
+  ;; new class.
+  (func $rxClassCombine (param $class i32) (param $other i32) (param $subtract i32) (result i32)
+    (local $result i32) (local $index i32) (local $entry i32) (local $c i32) (local $mask i32)
+    (local $a i32) (local $b i32) (local $low i32) (local $high i32)
+    (local.set $result (call $rxClass))
+    (local.set $mask (select (call $rxClassComplement (local.get $other)) (local.get $other) (local.get $subtract)))
+    ;; Code points: the intersection of the class's ranges and the mask's.
+    (block $done (loop $first
+      (br_if $done (i32.ge_u (local.get $a) (i32.load offset=4 (local.get $class))))
+      (local.set $b (i32.const 0))
+      (block $inner (loop $second
+        (br_if $inner (i32.ge_u (local.get $b) (i32.load offset=4 (local.get $mask))))
+        (local.set $low (i32.load (i32.add (i32.load offset=8 (local.get $class)) (i32.shl (local.get $a) (i32.const 3)))))
+        (local.set $high (i32.load offset=4 (i32.add (i32.load offset=8 (local.get $class)) (i32.shl (local.get $a) (i32.const 3)))))
+        (local.set $c (i32.load (i32.add (i32.load offset=8 (local.get $mask)) (i32.shl (local.get $b) (i32.const 3)))))
+        (if (i32.gt_s (local.get $c) (local.get $low)) (then (local.set $low (local.get $c))))
+        (local.set $c (i32.load offset=4 (i32.add (i32.load offset=8 (local.get $mask)) (i32.shl (local.get $b) (i32.const 3)))))
+        (if (i32.lt_s (local.get $c) (local.get $high)) (then (local.set $high (local.get $c))))
+        (if (i32.le_s (local.get $low) (local.get $high))
+          (then (call $rxClassAddRange (local.get $result) (local.get $low) (local.get $high))))
+        (local.set $b (i32.add (local.get $b) (i32.const 1)))
+        (br $second)))
+      (local.set $a (i32.add (local.get $a) (i32.const 1)))
+      (br $first)))
+    ;; Strings: the class's strings that $other has (&&) or lacks (--).
+    (block $strings (loop $each
+      (br_if $strings (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $class))))
+      (local.set $entry (i32.add (i32.load offset=16 (local.get $class)) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.xor (call $rxClassHasString (local.get $other) (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+            (local.get $subtract))
+        (then (call $rxClassAddString (local.get $result) (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.get $result))
+
+  ;; The classes of the escapes \d (100), \w (119) and \s (115); upper case
+  ;; for their complements.
+  (func $rxEscapeClass (param $letter i32) (result i32)
+    (local $class i32) (local $lower i32)
+    (local.set $class (call $rxClass))
+    (local.set $lower (i32.or (local.get $letter) (i32.const 32)))
+    (if (i32.eq (local.get $lower) (i32.const 100)) (then (call $rxClassAddRange (local.get $class) (i32.const 48) (i32.const 57))))
+    (if (i32.eq (local.get $lower) (i32.const 119)) (then
+      (call $rxClassAddRange (local.get $class) (i32.const 48) (i32.const 57))
+      (call $rxClassAddRange (local.get $class) (i32.const 65) (i32.const 90))
+      (call $rxClassAddRange (local.get $class) (i32.const 95) (i32.const 95))
+      (call $rxClassAddRange (local.get $class) (i32.const 97) (i32.const 122))))
+    (if (i32.eq (local.get $lower) (i32.const 115)) (then
+      (call $rxClassAddRange (local.get $class) (i32.const 9) (i32.const 13))
+      (call $rxClassAddRange (local.get $class) (i32.const 32) (i32.const 32))
+      (call $rxClassAddRange (local.get $class) (i32.const 0xa0) (i32.const 0xa0))
+      (call $rxClassAddRange (local.get $class) (i32.const 0x1680) (i32.const 0x1680))
+      (call $rxClassAddRange (local.get $class) (i32.const 0x2000) (i32.const 0x200a))
+      (call $rxClassAddRange (local.get $class) (i32.const 0x2028) (i32.const 0x2029))
+      (call $rxClassAddRange (local.get $class) (i32.const 0x202f) (i32.const 0x202f))
+      (call $rxClassAddRange (local.get $class) (i32.const 0x205f) (i32.const 0x205f))
+      (call $rxClassAddRange (local.get $class) (i32.const 0x3000) (i32.const 0x3000))
+      (call $rxClassAddRange (local.get $class) (i32.const 0xfeff) (i32.const 0xfeff))))
+    (if (i32.ne (local.get $letter) (local.get $lower)) (then (return (call $rxClassComplement (local.get $class)))))
+    (local.get $class))
+
+  ;; Hexadecimal digits: exactly $count of them; -1 when they are missing.
+  (func $rxHexDigits (param $count i32) (result i32)
+    (local $value i32) (local $digit i32)
+    (block $done (loop $digits
+      (br_if $done (i32.eqz (local.get $count)))
+      (local.set $digit (call $rxHexValue (call $rxPeek)))
+      (if (i32.lt_s (local.get $digit) (i32.const 0)) (then (return (i32.const -1))))
+      (drop (call $rxTake))
+      (local.set $value (i32.or (i32.shl (local.get $value) (i32.const 4)) (local.get $digit)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $digits)))
+    (local.get $value))
+  ;; The escape \u: \uHHHH (a surrogate pair \uHHHH\uHHHH is one code
+  ;; point) or \u{H...}; -1 after a syntax error. The backslash and the u
+  ;; are taken.
+  (func $rxUnicodeEscape (result i32)
+    (local $value i32) (local $low i32) (local $digit i32) (local $digits i32) (local $save i32)
+    (if (call $rxEat (i32.const 123)) (then
+      (block $done (loop $hex
+        (local.set $digit (call $rxHexValue (call $rxPeek)))
+        (br_if $done (i32.lt_s (local.get $digit) (i32.const 0)))
+        (drop (call $rxTake))
+        (local.set $value (i32.or (i32.shl (local.get $value) (i32.const 4)) (local.get $digit)))
+        (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+        (if (i32.gt_u (local.get $value) (i32.const 0x10ffff)) (then (return (i32.const -1))))
+        (br $hex)))
+      (if (i32.or (i32.eqz (local.get $digits)) (i32.eqz (call $rxEat (i32.const 125)))) (then (return (i32.const -1))))
+      (return (local.get $value))))
+    (local.set $value (call $rxHexDigits (i32.const 4)))
+    (if (i32.lt_s (local.get $value) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.and (i32.ge_u (local.get $value) (i32.const 0xd800)) (i32.le_u (local.get $value) (i32.const 0xdbff))) (then
+      (local.set $save (global.get $rxPosition))
+      (if (i32.and (i32.eq (call $rxPeek) (i32.const 92)) (i32.eq (call $rxPeekAt (i32.const 1)) (i32.const 117))) (then
+        (global.set $rxPosition (i32.add (global.get $rxPosition) (i32.const 2)))
+        (local.set $low (call $rxHexDigits (i32.const 4)))
+        (if (i32.and (i32.ge_u (local.get $low) (i32.const 0xdc00)) (i32.le_u (local.get $low) (i32.const 0xdfff)))
+          (then (return (i32.add (i32.const 0x10000)
+            (i32.or (i32.shl (i32.sub (local.get $value) (i32.const 0xd800)) (i32.const 10)) (i32.sub (local.get $low) (i32.const 0xdc00)))))))
+        (global.set $rxPosition (local.get $save))))))
+    (local.get $value))
+  ;; A character escape after the backslash (\t \n \v \f \r \cX \0 \xHH \u
+  ;; and the identity escapes $extra allows besides the syntax characters
+  ;; and /); -1 when it is not one.
+  (func $rxCharacterEscape (param $inClass i32) (result i32)
+    (local $c i32) (local $value i32)
+    (local.set $c (call $rxPeek))
+    (if (i32.eq (local.get $c) (i32.const 116)) (then (drop (call $rxTake)) (return (i32.const 9))))
+    (if (i32.eq (local.get $c) (i32.const 110)) (then (drop (call $rxTake)) (return (i32.const 10))))
+    (if (i32.eq (local.get $c) (i32.const 118)) (then (drop (call $rxTake)) (return (i32.const 11))))
+    (if (i32.eq (local.get $c) (i32.const 102)) (then (drop (call $rxTake)) (return (i32.const 12))))
+    (if (i32.eq (local.get $c) (i32.const 114)) (then (drop (call $rxTake)) (return (i32.const 13))))
+    (if (i32.eq (local.get $c) (i32.const 99)) (then
+      (local.set $value (call $rxPeekAt (i32.const 1)))
+      (if (i32.or (i32.and (i32.ge_u (local.get $value) (i32.const 65)) (i32.le_u (local.get $value) (i32.const 90)))
+            (i32.and (i32.ge_u (local.get $value) (i32.const 97)) (i32.le_u (local.get $value) (i32.const 122))))
+        (then (global.set $rxPosition (i32.add (global.get $rxPosition) (i32.const 2)))
+          (return (i32.rem_u (local.get $value) (i32.const 32)))))
+      (return (i32.const -1))))
+    (if (i32.and (i32.eq (local.get $c) (i32.const 48)) (i32.eqz (call $rxDigit (call $rxPeekAt (i32.const 1)))))
+      (then (drop (call $rxTake)) (return (i32.const 0))))
+    (if (i32.eq (local.get $c) (i32.const 120)) (then
+      (drop (call $rxTake))
+      (return (call $rxHexDigits (i32.const 2)))))
+    (if (i32.eq (local.get $c) (i32.const 117)) (then
+      (drop (call $rxTake))
+      (return (call $rxUnicodeEscape))))
+    (if (i32.or (call $rxSyntaxCharacter (local.get $c)) (i32.eq (local.get $c) (i32.const 47)))
+      (then (drop (call $rxTake)) (return (local.get $c))))
+    ;; In a class: \b is backspace, \- a hyphen, and each
+    ;; ClassSetReservedPunctuator (& - ! # % , : ; < = > @ ` ~) itself.
+    (if (local.get $inClass) (then
+      (if (i32.eq (local.get $c) (i32.const 98)) (then (drop (call $rxTake)) (return (i32.const 8))))
+      (if (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 38)) (i32.eq (local.get $c) (i32.const 45)))
+              (i32.or (i32.eq (local.get $c) (i32.const 33)) (i32.eq (local.get $c) (i32.const 35))))
+            (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 37)) (i32.eq (local.get $c) (i32.const 44)))
+                (i32.or (i32.eq (local.get $c) (i32.const 58)) (i32.eq (local.get $c) (i32.const 59))))
+              (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 60)) (i32.eq (local.get $c) (i32.const 61)))
+                  (i32.or (i32.eq (local.get $c) (i32.const 62)) (i32.eq (local.get $c) (i32.const 64))))
+                (i32.or (i32.eq (local.get $c) (i32.const 96)) (i32.eq (local.get $c) (i32.const 126))))))
+        (then (drop (call $rxTake)) (return (local.get $c))))))
+    (i32.const -1))
+
+  ;; A double punctuator that the v flag reserves in a class: two equal
+  ;; characters of && !! ## $$ %% ** ++ ,, .. :: ;; << == >> ?? @@ ^^ `` ~~.
+  (func $rxReservedDouble (result i32)
+    (local $c i32)
+    (local.set $c (call $rxPeek))
+    (if (i32.ne (local.get $c) (call $rxPeekAt (i32.const 1))) (then (return (i32.const 0))))
+    (i32.or (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 38)) (i32.eq (local.get $c) (i32.const 33)))
+          (i32.or (i32.eq (local.get $c) (i32.const 35)) (i32.eq (local.get $c) (i32.const 36))))
+        (i32.or (i32.or (i32.eq (local.get $c) (i32.const 37)) (i32.eq (local.get $c) (i32.const 42)))
+          (i32.or (i32.eq (local.get $c) (i32.const 43)) (i32.eq (local.get $c) (i32.const 44)))))
+      (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 46)) (i32.eq (local.get $c) (i32.const 58)))
+          (i32.or (i32.eq (local.get $c) (i32.const 59)) (i32.eq (local.get $c) (i32.const 60))))
+        (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 61)) (i32.eq (local.get $c) (i32.const 62)))
+            (i32.or (i32.eq (local.get $c) (i32.const 63)) (i32.eq (local.get $c) (i32.const 64))))
+          (i32.or (i32.or (i32.eq (local.get $c) (i32.const 94)) (i32.eq (local.get $c) (i32.const 96)))
+            (i32.eq (local.get $c) (i32.const 126)))))))
+  ;; A ClassSetSyntaxCharacter: ( ) [ ] { } / - \ |.
+  (func $rxClassSyntaxCharacter (param $c i32) (result i32)
+    (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 40)) (i32.eq (local.get $c) (i32.const 41)))
+        (i32.or (i32.eq (local.get $c) (i32.const 91)) (i32.eq (local.get $c) (i32.const 93))))
+      (i32.or (i32.or (i32.or (i32.eq (local.get $c) (i32.const 123)) (i32.eq (local.get $c) (i32.const 125)))
+          (i32.or (i32.eq (local.get $c) (i32.const 47)) (i32.eq (local.get $c) (i32.const 45))))
+        (i32.or (i32.eq (local.get $c) (i32.const 92)) (i32.eq (local.get $c) (i32.const 124))))))
+
+  ;; A class set operand. A single code point leaves its value in
+  ;; $rxOperandCharacter and returns 0; a set returns its class. Failure
+  ;; sets $rxFailed.
+  (global $rxOperandCharacter (mut i32) (i32.const -1))
+  (func $rxClassOperand (result i32)
+    (local $c i32) (local $class i32) (local $start i32) (local $strings i32) (local $length i32)
+    (global.set $rxOperandCharacter (i32.const -1))
+    (local.set $c (call $rxPeek))
+    (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (call $rxFail))))
+    (if (i32.eq (local.get $c) (i32.const 91)) (then
+      (drop (call $rxTake))
+      (return (call $rxClassBody))))
+    (if (i32.eq (local.get $c) (i32.const 92)) (then
+      (drop (call $rxTake))
+      (local.set $c (call $rxPeek))
+      (if (i32.or (i32.or (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 100))
+            (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 119))) (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 115)))
+        (then (drop (call $rxTake)) (return (call $rxEscapeClass (local.get $c)))))
+      (if (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 112)) (then (return (call $rxUnsupportedFeature))))
+      ;; \q{...}: string alternatives.
+      (if (i32.eq (local.get $c) (i32.const 113)) (then
+        (drop (call $rxTake))
+        (if (i32.eqz (call $rxEat (i32.const 123))) (then (return (call $rxFail))))
+        (local.set $class (call $rxClass))
+        (local.set $strings (call $allocateTransient (i32.shl (global.get $rxPatternLength) (i32.const 2))))
+        (block $done (loop $alternatives
+          (local.set $length (i32.const 0))
+          (local.set $start (local.get $strings))
+          (block $string (loop $characters
+            (local.set $c (call $rxPeek))
+            (br_if $string (i32.or (i32.eq (local.get $c) (i32.const 124)) (i32.eq (local.get $c) (i32.const 125))))
+            (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (call $rxFail))))
+            (if (i32.eq (local.get $c) (i32.const 92))
+              (then
+                (drop (call $rxTake))
+                (local.set $c (call $rxCharacterEscape (i32.const 1)))
+                (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (call $rxFail)))))
+              (else
+                (if (i32.or (call $rxClassSyntaxCharacter (local.get $c)) (call $rxReservedDouble)) (then (return (call $rxFail))))
+                (drop (call $rxTake))))
+            (i32.store (local.get $strings) (local.get $c))
+            (local.set $strings (i32.add (local.get $strings) (i32.const 4)))
+            (local.set $length (i32.add (local.get $length) (i32.const 1)))
+            (br $characters)))
+          (call $rxClassAddString (local.get $class) (local.get $start) (local.get $length))
+          (br_if $alternatives (call $rxEat (i32.const 124)))))
+        (drop (call $rxEat (i32.const 125)))
+        (return (local.get $class))))
+      (local.set $c (call $rxCharacterEscape (i32.const 1)))
+      (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (call $rxFail))))
+      (global.set $rxOperandCharacter (local.get $c))
+      (return (i32.const 0))))
+    (if (i32.or (call $rxClassSyntaxCharacter (local.get $c)) (call $rxReservedDouble)) (then (return (call $rxFail))))
+    (drop (call $rxTake))
+    (global.set $rxOperandCharacter (local.get $c))
+    (i32.const 0))
+  ;; An operand as a class: a single code point becomes a one-range class.
+  (func $rxOperandClass (param $class i32) (result i32)
+    (if (local.get $class) (then (return (local.get $class))))
+    (local.set $class (call $rxClass))
+    (call $rxClassAddRange (local.get $class) (global.get $rxOperandCharacter) (global.get $rxOperandCharacter))
+    (local.get $class))
+  ;; The contents of a class after its [ up to and with its ]: a union, an
+  ;; intersection or a subtraction (ClassSetExpression).
+  (func $rxClassBody (result i32)
+    (local $negate i32) (local $class i32) (local $operand i32) (local $low i32) (local $high i32) (local $operator i32)
+    (local.set $negate (call $rxEat (i32.const 94)))
+    (local.set $class (call $rxClass))
+    (if (i32.eqz (call $rxEat (i32.const 93))) (then
+      (local.set $operand (call $rxClassOperand))
+      (if (global.get $rxFailed) (then (return (i32.const 0))))
+      (if (i32.and (i32.eq (call $rxPeek) (i32.const 38)) (i32.eq (call $rxPeekAt (i32.const 1)) (i32.const 38)))
+        (then (local.set $operator (i32.const 1))))
+      (if (i32.and (i32.eq (call $rxPeek) (i32.const 45)) (i32.eq (call $rxPeekAt (i32.const 1)) (i32.const 45)))
+        (then (local.set $operator (i32.const 2))))
+      (if (local.get $operator)
+        (then
+          ;; ClassIntersection or ClassSubtraction: operands joined by one
+          ;; operator only.
+          (local.set $class (call $rxOperandClass (local.get $operand)))
+          (block $done (loop $operations
+            (br_if $done (call $rxEat (i32.const 93)))
+            (if (i32.eqz (i32.and (i32.eq (call $rxPeek) (select (i32.const 38) (i32.const 45) (i32.eq (local.get $operator) (i32.const 1))))
+                  (i32.eq (call $rxPeekAt (i32.const 1)) (select (i32.const 38) (i32.const 45) (i32.eq (local.get $operator) (i32.const 1))))))
+              (then (return (call $rxFail))))
+            (global.set $rxPosition (i32.add (global.get $rxPosition) (i32.const 2)))
+            (if (i32.eq (call $rxPeek) (select (i32.const 38) (i32.const 45) (i32.eq (local.get $operator) (i32.const 1))))
+              (then (return (call $rxFail))))
+            (local.set $operand (call $rxClassOperand))
+            (if (global.get $rxFailed) (then (return (i32.const 0))))
+            (local.set $class (call $rxClassCombine (local.get $class) (call $rxOperandClass (local.get $operand))
+              (i32.eq (local.get $operator) (i32.const 2))))
+            (br $operations))))
+        (else
+          ;; ClassUnion: operands and ranges.
+          (loop $union
+            (if (i32.eqz (local.get $operand))
+              (then
+                (local.set $low (global.get $rxOperandCharacter))
+                (if (i32.and (i32.eq (call $rxPeek) (i32.const 45)) (i32.ne (call $rxPeekAt (i32.const 1)) (i32.const 45)))
+                  (then
+                    (drop (call $rxTake))
+                    (local.set $operand (call $rxClassOperand))
+                    (if (global.get $rxFailed) (then (return (i32.const 0))))
+                    (if (local.get $operand) (then (return (call $rxFail))))
+                    (local.set $high (global.get $rxOperandCharacter))
+                    (if (i32.gt_s (local.get $low) (local.get $high)) (then (return (call $rxFail))))
+                    (call $rxClassAddRange (local.get $class) (local.get $low) (local.get $high)))
+                  (else (call $rxClassAddRange (local.get $class) (local.get $low) (local.get $low)))))
+              (else (call $rxClassUnion (local.get $class) (local.get $operand))))
+            (if (i32.eqz (call $rxEat (i32.const 93))) (then
+              (if (i32.or (i32.and (i32.eq (call $rxPeek) (i32.const 38)) (i32.eq (call $rxPeekAt (i32.const 1)) (i32.const 38)))
+                    (i32.and (i32.eq (call $rxPeek) (i32.const 45)) (i32.eq (call $rxPeekAt (i32.const 1)) (i32.const 45))))
+                (then (return (call $rxFail))))
+              (local.set $operand (call $rxClassOperand))
+              (if (global.get $rxFailed) (then (return (i32.const 0))))
+              (br $union))))))))
+    (if (local.get $negate) (then
+      ;; A negated class cannot contain strings (MayContainStrings).
+      (if (i32.load offset=12 (local.get $class)) (then (return (call $rxFail))))
+      (return (call $rxClassComplement (local.get $class)))))
+    (local.get $class))
+
+  ;; A decimal number for a quantifier; -1 when there is none.
+  (func $rxDecimal (result i32)
+    (local $value i64) (local $digits i32)
+    (block $done (loop $digits
+      (br_if $done (i32.eqz (call $rxDigit (call $rxPeek))))
+      (local.set $value (i64.add (i64.mul (local.get $value) (i64.const 10)) (i64.extend_i32_u (i32.sub (call $rxTake) (i32.const 48)))))
+      (if (i64.gt_u (local.get $value) (i64.const 0x7fffffff)) (then (local.set $value (i64.const 0x7fffffff))))
+      (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+      (br $digits)))
+    (select (i32.wrap_i64 (local.get $value)) (i32.const -1) (local.get $digits)))
+
+  ;; A sequence: head and tail nodes in $rxHead and $rxTail.
+  (global $rxHead (mut i32) (i32.const 0))
+  (global $rxTail (mut i32) (i32.const 0))
+  (func $rxAppend (param $head i32) (param $tail i32)
+    (if (global.get $rxTail)
+      (then (i32.store offset=4 (global.get $rxTail) (local.get $head)))
+      (else (global.set $rxHead (local.get $head))))
+    (global.set $rxTail (local.get $tail)))
+
+  ;; An atom with its quantifier; appends to the current sequence. 0 at the
+  ;; end of the alternative.
+  (func $rxTerm (result i32)
+    (local $c i32) (local $head i32) (local $tail i32) (local $node i32) (local $min i32) (local $max i32)
+    (local $quantifiable i32) (local $savedHead i32) (local $savedTail i32) (local $groupStart i32) (local $nameStart i32)
+    (local $nameLength i32) (local $index i32)
+    (local.set $c (call $rxPeek))
+    (if (i32.or (i32.lt_s (local.get $c) (i32.const 0)) (i32.or (i32.eq (local.get $c) (i32.const 124)) (i32.eq (local.get $c) (i32.const 41))))
+      (then (return (i32.const 0))))
+    (local.set $quantifiable (i32.const 1))
+    (local.set $groupStart (global.get $rxGroupCount))
+    (block $atom
+      (if (i32.eq (local.get $c) (i32.const 94)) (then
+        (drop (call $rxTake)) (local.set $head (call $rxNode (global.get $RX_BOL))) (local.set $quantifiable (i32.const 0)) (br $atom)))
+      (if (i32.eq (local.get $c) (i32.const 36)) (then
+        (drop (call $rxTake)) (local.set $head (call $rxNode (global.get $RX_EOL))) (local.set $quantifiable (i32.const 0)) (br $atom)))
+      (if (i32.eq (local.get $c) (i32.const 46)) (then
+        (drop (call $rxTake)) (local.set $head (call $rxNode (global.get $RX_ANY))) (br $atom)))
+      (if (i32.eq (local.get $c) (i32.const 91)) (then
+        (drop (call $rxTake))
+        (local.set $node (call $rxClassBody))
+        (if (global.get $rxFailed) (then (return (i32.const 0))))
+        (local.set $head (call $rxNode (global.get $RX_CLASS)))
+        (i32.store offset=8 (local.get $head) (local.get $node))
+        (br $atom)))
+      (if (i32.eq (local.get $c) (i32.const 40)) (then
+        (drop (call $rxTake))
+        (local.set $savedHead (global.get $rxHead)) (local.set $savedTail (global.get $rxTail))
+        (if (call $rxEat (i32.const 63))
+          (then
+            (local.set $c (call $rxTake))
+            (if (i32.eq (local.get $c) (i32.const 58)) (then
+              (call $rxDisjunction)
+              (local.set $head (global.get $rxHead)) (local.set $tail (global.get $rxTail))))
+            (if (i32.or (i32.eq (local.get $c) (i32.const 61)) (i32.eq (local.get $c) (i32.const 33))) (then
+              (local.set $head (call $rxLook (i32.const 1) (i32.eq (local.get $c) (i32.const 33))))
+              (local.set $quantifiable (i32.const 0))))
+            (if (i32.eq (local.get $c) (i32.const 60)) (then
+              (local.set $c (call $rxPeek))
+              (if (i32.or (i32.eq (local.get $c) (i32.const 61)) (i32.eq (local.get $c) (i32.const 33)))
+                (then
+                  (drop (call $rxTake))
+                  (local.set $head (call $rxLook (i32.const 0) (i32.eq (local.get $c) (i32.const 33))))
+                  (local.set $quantifiable (i32.const 0)))
+                (else
+                  ;; A named group: (?<name>...).
+                  (local.set $nameStart (global.get $rxPosition))
+                  (block $named (loop $name
+                    (local.set $c (call $rxTake))
+                    (br_if $named (i32.eq (local.get $c) (i32.const 62)))
+                    (if (i32.eqz (i32.or (call $rxWordCharacter (local.get $c)) (i32.or (i32.eq (local.get $c) (i32.const 36))
+                          (i32.gt_u (local.get $c) (i32.const 127)))))
+                      (then (return (call $rxFail))))
+                    (local.set $nameLength (i32.add (local.get $nameLength) (i32.const 1)))
+                    (br $name)))
+                  (if (i32.or (i32.eqz (local.get $nameLength)) (call $rxDigit (i32.load (i32.add (global.get $rxPattern) (i32.shl (local.get $nameStart) (i32.const 2))))))
+                    (then (return (call $rxFail))))
+                  (local.set $head (call $rxGroup (local.get $nameStart) (local.get $nameLength)))
+                  (local.set $tail (global.get $rxTail))))))
+            (if (i32.eqz (local.get $head))
+              (then
+                ;; Modifiers ((?i:...), (?-i:...)) are valid ECMAScript that
+                ;; Sandom does not support; anything else is invalid.
+                (if (i32.or (i32.or (i32.eq (local.get $c) (i32.const 105)) (i32.eq (local.get $c) (i32.const 109)))
+                      (i32.or (i32.eq (local.get $c) (i32.const 115)) (i32.eq (local.get $c) (i32.const 45))))
+                  (then (return (call $rxUnsupportedFeature))))
+                (return (call $rxFail)))))
+          (else
+            (local.set $head (call $rxGroup (i32.const 0) (i32.const 0)))
+            (local.set $tail (global.get $rxTail))))
+        (if (global.get $rxFailed) (then (return (i32.const 0))))
+        (if (i32.eqz (call $rxEat (i32.const 41))) (then (return (call $rxFail))))
+        (global.set $rxHead (local.get $savedHead)) (global.set $rxTail (local.get $savedTail))
+        (br $atom)))
+      (if (i32.eq (local.get $c) (i32.const 92)) (then
+        (drop (call $rxTake))
+        (local.set $c (call $rxPeek))
+        (if (i32.eq (local.get $c) (i32.const 98)) (then
+          (drop (call $rxTake)) (local.set $head (call $rxNode (global.get $RX_WORD_BOUNDARY))) (local.set $quantifiable (i32.const 0)) (br $atom)))
+        (if (i32.eq (local.get $c) (i32.const 66)) (then
+          (drop (call $rxTake)) (local.set $head (call $rxNode (global.get $RX_NOT_WORD_BOUNDARY))) (local.set $quantifiable (i32.const 0)) (br $atom)))
+        (if (i32.or (i32.or (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 100))
+              (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 119))) (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 115)))
+          (then
+            (drop (call $rxTake))
+            (local.set $head (call $rxNode (global.get $RX_CLASS)))
+            (i32.store offset=8 (local.get $head) (call $rxEscapeClass (local.get $c)))
+            (br $atom)))
+        (if (i32.eq (i32.or (local.get $c) (i32.const 32)) (i32.const 112)) (then (return (call $rxUnsupportedFeature))))
+        ;; Backreferences: \1 to \N, \k<name>.
+        (if (i32.and (call $rxDigit (local.get $c)) (i32.ne (local.get $c) (i32.const 48))) (then
+          (local.set $index (call $rxDecimal))
+          (local.set $head (call $rxNode (global.get $RX_BACKREFERENCE)))
+          (i32.store offset=8 (local.get $head) (local.get $index))
+          (br $atom)))
+        (if (i32.eq (local.get $c) (i32.const 107)) (then
+          (drop (call $rxTake))
+          (if (i32.eqz (call $rxEat (i32.const 60))) (then (return (call $rxFail))))
+          (local.set $nameStart (global.get $rxPosition))
+          (block $named (loop $name
+            (local.set $c (call $rxTake))
+            (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (call $rxFail))))
+            (br_if $named (i32.eq (local.get $c) (i32.const 62)))
+            (local.set $nameLength (i32.add (local.get $nameLength) (i32.const 1)))
+            (br $name)))
+          (local.set $head (call $rxNode (global.get $RX_NAMED_BACKREFERENCE)))
+          (i32.store offset=8 (local.get $head) (local.get $nameStart))
+          (i32.store offset=12 (local.get $head) (local.get $nameLength))
+          (br $atom)))
+        (local.set $c (call $rxCharacterEscape (i32.const 0)))
+        (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (call $rxFail))))
+        (local.set $head (call $rxNode (global.get $RX_CHAR)))
+        (i32.store offset=8 (local.get $head) (local.get $c))
+        (br $atom)))
+      ;; A quantifier without an atom, or a lone ] { }, is a syntax error.
+      (if (i32.or (i32.or (i32.eq (local.get $c) (i32.const 42)) (i32.eq (local.get $c) (i32.const 43)))
+            (i32.or (i32.or (i32.eq (local.get $c) (i32.const 63)) (i32.eq (local.get $c) (i32.const 123)))
+              (i32.or (i32.eq (local.get $c) (i32.const 125)) (i32.eq (local.get $c) (i32.const 93)))))
+        (then (return (call $rxFail))))
+      (drop (call $rxTake))
+      (local.set $head (call $rxNode (global.get $RX_CHAR)))
+      (i32.store offset=8 (local.get $head) (local.get $c)))
+    (if (i32.eqz (local.get $tail)) (then (local.set $tail (local.get $head))))
+    ;; The quantifier.
+    (local.set $c (call $rxPeek))
+    (local.set $min (i32.const -1))
+    (if (i32.eq (local.get $c) (i32.const 42)) (then (drop (call $rxTake)) (local.set $min (i32.const 0)) (local.set $max (i32.const -1))))
+    (if (i32.eq (local.get $c) (i32.const 43)) (then (drop (call $rxTake)) (local.set $min (i32.const 1)) (local.set $max (i32.const -1))))
+    (if (i32.eq (local.get $c) (i32.const 63)) (then (drop (call $rxTake)) (local.set $min (i32.const 0)) (local.set $max (i32.const 1))))
+    (if (i32.eq (local.get $c) (i32.const 123)) (then
+      (drop (call $rxTake))
+      (local.set $min (call $rxDecimal))
+      (if (i32.lt_s (local.get $min) (i32.const 0)) (then (return (call $rxFail))))
+      (local.set $max (local.get $min))
+      (if (call $rxEat (i32.const 44)) (then (local.set $max (call $rxDecimal))))
+      (if (i32.eqz (call $rxEat (i32.const 125))) (then (return (call $rxFail))))
+      (if (i32.and (i32.ge_s (local.get $max) (i32.const 0)) (i32.lt_s (local.get $max) (local.get $min))) (then (return (call $rxFail))))))
+    (if (i32.ge_s (local.get $min) (i32.const 0)) (then
+      (if (i32.eqz (local.get $quantifiable)) (then (return (call $rxFail))))
+      (local.set $node (call $rxNode (global.get $RX_REPEAT)))
+      (i32.store offset=8 (local.get $node) (local.get $head))
+      (i32.store offset=12 (local.get $node) (local.get $min))
+      (i32.store offset=16 (local.get $node) (local.get $max))
+      (i32.store offset=20 (local.get $node) (i32.eqz (call $rxEat (i32.const 63))))
+      (i32.store offset=24 (local.get $node) (global.get $rxRepeatCount))
+      (global.set $rxRepeatCount (i32.add (global.get $rxRepeatCount) (i32.const 1)))
+      ;; The captures inside the body clear on each iteration.
+      (i32.store offset=28 (local.get $node)
+        (i32.or (local.get $groupStart) (i32.shl (global.get $rxGroupCount) (i32.const 16))))
+      (i32.store offset=4 (local.get $tail) (call $rxNode (global.get $RX_LOOP)))
+      (i32.store offset=8 (i32.load offset=4 (local.get $tail)) (local.get $node))
+      (local.set $head (local.get $node))
+      (local.set $tail (local.get $node))))
+    (call $rxAppend (local.get $head) (local.get $tail))
+    (i32.const 1))
+
+  ;; A capturing group: its open and close nodes around a disjunction; the
+  ;; head is returned and the tail left in $rxTail.
+  (func $rxGroup (param $nameStart i32) (param $nameLength i32) (result i32)
+    (local $index i32) (local $open i32) (local $close i32)
+    (global.set $rxGroupCount (i32.add (global.get $rxGroupCount) (i32.const 1)))
+    (local.set $index (global.get $rxGroupCount))
+    (if (i32.ge_u (local.get $index) (global.get $RX_GROUP_LIMIT)) (then (drop (call $rxUnsupportedFeature)) (return (i32.const 0))))
+    (i32.store (i32.add (global.get $rxGroupNames) (i32.shl (local.get $index) (i32.const 3))) (local.get $nameStart))
+    (i32.store offset=4 (i32.add (global.get $rxGroupNames) (i32.shl (local.get $index) (i32.const 3))) (local.get $nameLength))
+    (local.set $open (call $rxNode (global.get $RX_GROUP_OPEN)))
+    (i32.store offset=8 (local.get $open) (local.get $index))
+    (call $rxDisjunction)
+    (local.set $close (call $rxNode (global.get $RX_GROUP_CLOSE)))
+    (i32.store offset=8 (local.get $close) (local.get $index))
+    (i32.store offset=4 (local.get $open) (global.get $rxHead))
+    (i32.store offset=4 (global.get $rxTail) (local.get $close))
+    (global.set $rxTail (local.get $close))
+    (local.get $open))
+  ;; A lookaround: (?= (?! with $ahead, (?<= (?<! without; the node.
+  (func $rxLook (param $ahead i32) (param $negate i32) (result i32)
+    (local $node i32) (local $accept i32)
+    (local.set $node (call $rxNode (global.get $RX_LOOK)))
+    (call $rxDisjunction)
+    (local.set $accept (call $rxNode (global.get $RX_ACCEPT)))
+    (i32.store offset=8 (local.get $accept) (local.get $node))
+    (i32.store offset=4 (global.get $rxTail) (local.get $accept))
+    (i32.store offset=8 (local.get $node) (global.get $rxHead))
+    (i32.store offset=12 (local.get $node) (local.get $ahead))
+    (i32.store offset=16 (local.get $node) (local.get $negate))
+    (local.get $node))
+  ;; A disjunction: alternatives of terms; the head in $rxHead and an empty
+  ;; tail node in $rxTail that every alternative reaches.
+  (func $rxDisjunction
+    (local $end i32) (local $head i32) (local $alternative i32)
+    (local.set $end (call $rxNode (global.get $RX_EMPTY)))
+    (global.set $rxHead (call $rxNode (global.get $RX_EMPTY)))
+    (global.set $rxTail (global.get $rxHead))
+    (block $terms (loop $more (br_if $terms (i32.eqz (call $rxTerm))) (br $more)))
+    (if (global.get $rxFailed) (then (return)))
+    (i32.store offset=4 (global.get $rxTail) (local.get $end))
+    (local.set $head (global.get $rxHead))
+    (block $done (loop $alternatives
+      (br_if $done (i32.eqz (call $rxEat (i32.const 124))))
+      (global.set $rxHead (call $rxNode (global.get $RX_EMPTY)))
+      (global.set $rxTail (global.get $rxHead))
+      (block $terms (loop $more (br_if $terms (i32.eqz (call $rxTerm))) (br $more)))
+      (if (global.get $rxFailed) (then (return)))
+      (i32.store offset=4 (global.get $rxTail) (local.get $end))
+      (local.set $alternative (call $rxNode (global.get $RX_ALTERNATIVE)))
+      (i32.store offset=8 (local.get $alternative) (local.get $head))
+      (i32.store offset=12 (local.get $alternative) (global.get $rxHead))
+      (local.set $head (local.get $alternative))
+      (br $alternatives)))
+    (global.set $rxHead (local.get $head))
+    (global.set $rxTail (local.get $end)))
+
+  ;; Resolves the named backreferences of the graph from $node; walks each
+  ;; node once (a visited mark in the type's high bits).
+  (func $rxResolveNames (param $node i32)
+    (local $type i32) (local $index i32) (local $entry i32)
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $node)))
+      (local.set $type (i32.load (local.get $node)))
+      (br_if $done (i32.and (local.get $type) (i32.const 0x100)))
+      (i32.store (local.get $node) (i32.or (local.get $type) (i32.const 0x100)))
+      (if (i32.eq (local.get $type) (global.get $RX_NAMED_BACKREFERENCE)) (then
+        (local.set $index (i32.const 1))
+        (block $found (loop $groups
+          (if (i32.gt_u (local.get $index) (global.get $rxGroupCount)) (then (drop (call $rxFail)) (return)))
+          (local.set $entry (i32.add (global.get $rxGroupNames) (i32.shl (local.get $index) (i32.const 3))))
+          (br_if $found (i32.and (i32.eq (i32.load offset=4 (local.get $entry)) (i32.load offset=12 (local.get $node)))
+            (i32.eqz (call $rxCodePointsDiffer
+              (i32.add (global.get $rxPattern) (i32.shl (i32.load (local.get $entry)) (i32.const 2)))
+              (i32.add (global.get $rxPattern) (i32.shl (i32.load offset=8 (local.get $node)) (i32.const 2)))
+              (i32.load offset=12 (local.get $node))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $groups)))
+        (i32.store (local.get $node) (i32.or (global.get $RX_BACKREFERENCE) (i32.const 0x100)))
+        (i32.store offset=8 (local.get $node) (local.get $index))))
+      (if (i32.eq (local.get $type) (global.get $RX_BACKREFERENCE)) (then
+        (if (i32.gt_u (i32.load offset=8 (local.get $node)) (global.get $rxGroupCount)) (then (drop (call $rxFail)) (return)))))
+      (if (i32.or (i32.eq (local.get $type) (global.get $RX_ALTERNATIVE)) (i32.eq (local.get $type) (global.get $RX_LOOK)))
+        (then (call $rxResolveNames (i32.load offset=8 (local.get $node)))))
+      (if (i32.eq (local.get $type) (global.get $RX_ALTERNATIVE))
+        (then (call $rxResolveNames (i32.load offset=12 (local.get $node)))))
+      (if (i32.eq (local.get $type) (global.get $RX_REPEAT))
+        (then (call $rxResolveNames (i32.load offset=8 (local.get $node)))))
+      (br_if $done (i32.or (i32.eq (local.get $type) (global.get $RX_LOOP)) (i32.eq (local.get $type) (global.get $RX_ACCEPT))))
+      (local.set $node (i32.load offset=4 (local.get $node)))
+      (br $walk))))
+
+  ;; Compiles the pattern of $length code points at $pattern as
+  ;; ^(?:pattern)$; the graph's first node, or 0 when it does not compile.
+  (func $rxCompile (param $pattern i32) (param $length i32) (result i32)
+    (local $final i32)
+    (global.set $rxPattern (local.get $pattern))
+    (global.set $rxPatternLength (local.get $length))
+    (global.set $rxPosition (i32.const 0))
+    (global.set $rxFailed (i32.const 0))
+    (global.set $rxGroupCount (i32.const 0))
+    (global.set $rxRepeatCount (i32.const 0))
+    (global.set $rxGroupNames (call $allocateTransient (i32.shl (global.get $RX_GROUP_LIMIT) (i32.const 3))))
+    (call $rxDisjunction)
+    (if (global.get $rxFailed) (then (return (i32.const 0))))
+    ;; Anything left (an unmatched ")") is a syntax error.
+    (if (i32.lt_u (global.get $rxPosition) (global.get $rxPatternLength)) (then (return (call $rxFail))))
+    (local.set $final (call $rxNode (global.get $RX_FINAL)))
+    (i32.store offset=4 (global.get $rxTail) (local.get $final))
+    (call $rxResolveNames (global.get $rxHead))
+    (if (global.get $rxFailed) (then (return (i32.const 0))))
+    (global.get $rxHead))
+
+  (func $rxAt (param $position i32) (result i32)
+    (i32.load (i32.add (global.get $rxInput) (i32.shl (local.get $position) (i32.const 2)))))
+  (func $rxIsWordAt (param $position i32) (result i32)
+    (if (i32.or (i32.lt_s (local.get $position) (i32.const 0)) (i32.ge_s (local.get $position) (global.get $rxInputLength)))
+      (then (return (i32.const 0))))
+    (call $rxWordCharacter (call $rxAt (local.get $position))))
+  ;; Saves the captures in [$first, $last] (group indexes) to a transient
+  ;; copy; restores with $rxCapturesRestore.
+  (func $rxCapturesSave (result i32)
+    (local $copy i32) (local $bytes i32)
+    (local.set $bytes (i32.shl (i32.add (global.get $rxGroupCount) (i32.const 1)) (i32.const 3)))
+    (local.set $copy (call $allocateTransient (local.get $bytes)))
+    (memory.copy (local.get $copy) (global.get $rxCaptures) (local.get $bytes))
+    (local.get $copy))
+  (func $rxCapturesRestore (param $copy i32)
+    (memory.copy (global.get $rxCaptures) (local.get $copy) (i32.shl (i32.add (global.get $rxGroupCount) (i32.const 1)) (i32.const 3))))
+
+  ;; Whether the graph from $node matches at $position and the rest of the
+  ;; pattern completes.
+  (func $rxMatch (param $node i32) (param $position i32) (result i32)
+    (local $type i32) (local $c i32) (local $class i32) (local $index i32) (local $entry i32) (local $length i32)
+    (local $saved i32) (local $start i32) (local $end i32) (local $result i32)
+    (loop $step
+      (local.set $type (i32.and (i32.load (local.get $node)) (i32.const 0xff)))
+      (if (i32.eq (local.get $type) (global.get $RX_EMPTY)) (then (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.eq (local.get $type) (global.get $RX_CHAR)) (then
+        (if (i32.ge_s (local.get $position) (global.get $rxInputLength)) (then (return (i32.const 0))))
+        (if (i32.ne (call $rxAt (local.get $position)) (i32.load offset=8 (local.get $node))) (then (return (i32.const 0))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.eq (local.get $type) (global.get $RX_ANY)) (then
+        (if (i32.ge_s (local.get $position) (global.get $rxInputLength)) (then (return (i32.const 0))))
+        (if (call $rxLineTerminator (call $rxAt (local.get $position))) (then (return (i32.const 0))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.eq (local.get $type) (global.get $RX_CLASS)) (then
+        (local.set $class (i32.load offset=8 (local.get $node)))
+        ;; Strings first, the longest first, then one code point.
+        (local.set $length (global.get $rxInputLength))
+        (block $strings (loop $longest
+          (br_if $strings (i32.lt_s (local.get $length) (i32.const 0)))
+          (local.set $index (i32.const 0))
+          (block $each (loop $string
+            (br_if $each (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $class))))
+            (local.set $entry (i32.add (i32.load offset=16 (local.get $class)) (i32.shl (local.get $index) (i32.const 3))))
+            (if (i32.and (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $length))
+                  (i32.le_s (i32.add (local.get $position) (local.get $length)) (global.get $rxInputLength)))
+              (then
+                (if (i32.eqz (call $rxCodePointsDiffer (i32.load (local.get $entry))
+                      (i32.add (global.get $rxInput) (i32.shl (local.get $position) (i32.const 2))) (local.get $length)))
+                  (then (if (call $rxMatch (i32.load offset=4 (local.get $node)) (i32.add (local.get $position) (local.get $length)))
+                    (then (return (i32.const 1))))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $string)))
+          (if (i32.eq (local.get $length) (i32.const 2)) (then (local.set $length (i32.const 0))) (else (local.set $length (i32.sub (local.get $length) (i32.const 1)))))
+          (br_if $strings (i32.eq (local.get $length) (i32.const 1)))
+          (br $longest)))
+        (if (i32.ge_s (local.get $position) (global.get $rxInputLength)) (then (return (i32.const 0))))
+        (if (i32.eqz (call $rxClassHasCodePoint (local.get $class) (call $rxAt (local.get $position)))) (then (return (i32.const 0))))
+        (local.set $position (i32.add (local.get $position) (i32.const 1)))
+        (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.eq (local.get $type) (global.get $RX_BOL)) (then
+        (if (local.get $position) (then (return (i32.const 0))))
+        (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.eq (local.get $type) (global.get $RX_EOL)) (then
+        (if (i32.ne (local.get $position) (global.get $rxInputLength)) (then (return (i32.const 0))))
+        (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.or (i32.eq (local.get $type) (global.get $RX_WORD_BOUNDARY)) (i32.eq (local.get $type) (global.get $RX_NOT_WORD_BOUNDARY))) (then
+        (if (i32.eq (i32.ne (call $rxIsWordAt (i32.sub (local.get $position) (i32.const 1))) (call $rxIsWordAt (local.get $position)))
+              (i32.eq (local.get $type) (global.get $RX_NOT_WORD_BOUNDARY)))
+          (then (return (i32.const 0))))
+        (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.or (i32.eq (local.get $type) (global.get $RX_GROUP_OPEN)) (i32.eq (local.get $type) (global.get $RX_GROUP_CLOSE))) (then
+        (local.set $entry (i32.add (global.get $rxCaptures)
+          (i32.add (i32.shl (i32.load offset=8 (local.get $node)) (i32.const 3)) (select (i32.const 4) (i32.const 0) (i32.eq (local.get $type) (global.get $RX_GROUP_CLOSE))))))
+        (local.set $saved (i32.load (local.get $entry)))
+        (i32.store (local.get $entry) (local.get $position))
+        (if (call $rxMatch (i32.load offset=4 (local.get $node)) (local.get $position)) (then (return (i32.const 1))))
+        (i32.store (local.get $entry) (local.get $saved))
+        (return (i32.const 0))))
+      (if (i32.eq (local.get $type) (global.get $RX_BACKREFERENCE)) (then
+        (local.set $entry (i32.add (global.get $rxCaptures) (i32.shl (i32.load offset=8 (local.get $node)) (i32.const 3))))
+        (local.set $start (i32.load (local.get $entry)))
+        (local.set $end (i32.load offset=4 (local.get $entry)))
+        (if (i32.and (i32.ge_s (local.get $start) (i32.const 0)) (i32.ge_s (local.get $end) (local.get $start))) (then
+          (local.set $length (i32.sub (local.get $end) (local.get $start)))
+          (if (i32.gt_s (i32.add (local.get $position) (local.get $length)) (global.get $rxInputLength)) (then (return (i32.const 0))))
+          (if (call $rxCodePointsDiffer (i32.add (global.get $rxInput) (i32.shl (local.get $start) (i32.const 2)))
+                (i32.add (global.get $rxInput) (i32.shl (local.get $position) (i32.const 2))) (local.get $length))
+            (then (return (i32.const 0))))
+          (local.set $position (i32.add (local.get $position) (local.get $length)))))
+        (local.set $node (i32.load offset=4 (local.get $node))) (br $step)))
+      (if (i32.eq (local.get $type) (global.get $RX_ALTERNATIVE)) (then
+        (local.set $saved (call $rxCapturesSave))
+        (if (call $rxMatch (i32.load offset=8 (local.get $node)) (local.get $position)) (then (return (i32.const 1))))
+        (call $rxCapturesRestore (local.get $saved))
+        (local.set $node (i32.load offset=12 (local.get $node))) (br $step)))
+      (if (i32.eq (local.get $type) (global.get $RX_REPEAT)) (then
+        ;; A fresh repetition: its count and start come back on failure.
+        (local.set $index (i32.load offset=24 (local.get $node)))
+        (local.set $saved (i32.load (i32.add (global.get $rxCounts) (i32.shl (local.get $index) (i32.const 2)))))
+        (local.set $start (i32.load (i32.add (global.get $rxStarts) (i32.shl (local.get $index) (i32.const 2)))))
+        (i32.store (i32.add (global.get $rxCounts) (i32.shl (local.get $index) (i32.const 2))) (i32.const 0))
+        (i32.store (i32.add (global.get $rxStarts) (i32.shl (local.get $index) (i32.const 2))) (i32.const -1))
+        (local.set $result (call $rxRepeat (local.get $node) (local.get $position)))
+        (if (i32.eqz (local.get $result)) (then
+          (i32.store (i32.add (global.get $rxCounts) (i32.shl (local.get $index) (i32.const 2))) (local.get $saved))
+          (i32.store (i32.add (global.get $rxStarts) (i32.shl (local.get $index) (i32.const 2))) (local.get $start))))
+        (return (local.get $result))))
+      (if (i32.eq (local.get $type) (global.get $RX_LOOP)) (then
+        (local.set $class (i32.load offset=8 (local.get $node)))
+        (local.set $index (i32.load offset=24 (local.get $class)))
+        ;; An iteration past the minimum that matched nothing fails.
+        (if (i32.and (i32.eq (local.get $position) (i32.load (i32.add (global.get $rxStarts) (i32.shl (local.get $index) (i32.const 2)))))
+              (i32.gt_s (i32.load (i32.add (global.get $rxCounts) (i32.shl (local.get $index) (i32.const 2)))) (i32.load offset=12 (local.get $class))))
+          (then (return (i32.const 0))))
+        (return (call $rxRepeat (local.get $class) (local.get $position)))))
+      (if (i32.eq (local.get $type) (global.get $RX_LOOK)) (then
+        (local.set $saved (call $rxCapturesSave))
+        (if (i32.load offset=12 (local.get $node))
+          (then (local.set $result (call $rxMatch (i32.load offset=8 (local.get $node)) (local.get $position))))
+          (else
+            ;; Lookbehind: a match of the body from a start at or before the
+            ;; position that ends exactly at it.
+            (local.set $end (i32.load offset=20 (local.get $node)))
+            (i32.store offset=20 (local.get $node) (local.get $position))
+            (local.set $start (local.get $position))
+            (local.set $result (i32.const 0))
+            (block $found (loop $starts
+              (br_if $found (i32.lt_s (local.get $start) (i32.const 0)))
+              (if (call $rxMatch (i32.load offset=8 (local.get $node)) (local.get $start)) (then (local.set $result (i32.const 1)) (br $found)))
+              (local.set $start (i32.sub (local.get $start) (i32.const 1)))
+              (br $starts)))
+            (i32.store offset=20 (local.get $node) (local.get $end))))
+        (if (i32.load offset=16 (local.get $node)) (then (call $rxCapturesRestore (local.get $saved))))
+        (if (i32.eq (local.get $result) (i32.load offset=16 (local.get $node))) (then (return (i32.const 0))))
+        (if (call $rxMatch (i32.load offset=4 (local.get $node)) (local.get $position)) (then (return (i32.const 1))))
+        (call $rxCapturesRestore (local.get $saved))
+        (return (i32.const 0))))
+      (if (i32.eq (local.get $type) (global.get $RX_ACCEPT)) (then
+        (local.set $class (i32.load offset=8 (local.get $node)))
+        (if (i32.load offset=12 (local.get $class)) (then (return (i32.const 1))))
+        (return (i32.eq (local.get $position) (i32.load offset=20 (local.get $class))))))
+      (if (i32.eq (local.get $type) (global.get $RX_FINAL)) (then
+        (return (i32.eq (local.get $position) (global.get $rxInputLength)))))
+      (unreachable))
+    (unreachable))
+
+  ;; The next step of repetition $node at $position: another iteration of
+  ;; its body (cleared captures, a new start) or its continuation, in the
+  ;; order its greediness gives.
+  (func $rxRepeat (param $node i32) (param $position i32) (result i32)
+    (local $index i32) (local $count i32) (local $start i32) (local $saved i32) (local $first i32) (local $last i32)
+    (local $greedy i32) (local $max i32)
+    (local.set $index (i32.load offset=24 (local.get $node)))
+    (local.set $count (i32.load (i32.add (global.get $rxCounts) (i32.shl (local.get $index) (i32.const 2)))))
+    (local.set $start (i32.load (i32.add (global.get $rxStarts) (i32.shl (local.get $index) (i32.const 2)))))
+    (local.set $greedy (i32.load offset=20 (local.get $node)))
+    (local.set $max (i32.load offset=16 (local.get $node)))
+    (if (i32.ge_s (local.get $count) (i32.load offset=12 (local.get $node))) (then
+      (if (i32.eqz (local.get $greedy)) (then
+        (if (call $rxMatch (i32.load offset=4 (local.get $node)) (local.get $position)) (then (return (i32.const 1))))))
+      (if (i32.and (i32.ge_s (local.get $max) (i32.const 0)) (i32.ge_s (local.get $count) (local.get $max))) (then
+        (if (local.get $greedy) (then (return (call $rxMatch (i32.load offset=4 (local.get $node)) (local.get $position)))))
+        (return (i32.const 0))))))
+    ;; Another iteration.
+    (local.set $saved (call $rxCapturesSave))
+    (local.set $first (i32.and (i32.load offset=28 (local.get $node)) (i32.const 0xffff)))
+    (local.set $last (i32.shr_u (i32.load offset=28 (local.get $node)) (i32.const 16)))
+    (block $cleared (loop $captures
+      (local.set $first (i32.add (local.get $first) (i32.const 1)))
+      (br_if $cleared (i32.gt_u (local.get $first) (local.get $last)))
+      (i64.store (i32.add (global.get $rxCaptures) (i32.shl (local.get $first) (i32.const 3))) (i64.const -1))
+      (br $captures)))
+    (i32.store (i32.add (global.get $rxCounts) (i32.shl (local.get $index) (i32.const 2))) (i32.add (local.get $count) (i32.const 1)))
+    (i32.store (i32.add (global.get $rxStarts) (i32.shl (local.get $index) (i32.const 2))) (local.get $position))
+    (if (call $rxMatch (i32.load offset=8 (local.get $node)) (local.get $position)) (then (return (i32.const 1))))
+    (i32.store (i32.add (global.get $rxCounts) (i32.shl (local.get $index) (i32.const 2))) (local.get $count))
+    (i32.store (i32.add (global.get $rxStarts) (i32.shl (local.get $index) (i32.const 2))) (local.get $start))
+    (call $rxCapturesRestore (local.get $saved))
+    (if (i32.and (local.get $greedy) (i32.ge_s (local.get $count) (i32.load offset=12 (local.get $node))))
+      (then (return (call $rxMatch (i32.load offset=4 (local.get $node)) (local.get $position)))))
+    (i32.const 0))
+
+  ;; Whether the code points [$input, +$length) match the compiled graph
+  ;; $graph entirely.
+  (func $rxMatches (param $graph i32) (param $input i32) (param $length i32) (result i32)
+    (local $bytes i32)
+    (global.set $rxInput (local.get $input))
+    (global.set $rxInputLength (local.get $length))
+    (local.set $bytes (i32.shl (i32.add (global.get $rxGroupCount) (i32.const 1)) (i32.const 3)))
+    (global.set $rxCaptures (call $allocateTransient (local.get $bytes)))
+    (memory.fill (global.get $rxCaptures) (i32.const 0xff) (local.get $bytes))
+    (local.set $bytes (i32.shl (i32.add (global.get $rxRepeatCount) (i32.const 1)) (i32.const 2)))
+    (global.set $rxCounts (call $allocateTransient (local.get $bytes)))
+    (memory.fill (global.get $rxCounts) (i32.const 0) (local.get $bytes))
+    (global.set $rxStarts (call $allocateTransient (local.get $bytes)))
+    (memory.fill (global.get $rxStarts) (i32.const 0xff) (local.get $bytes))
+    (call $rxMatch (local.get $graph) (i32.const 0)))
+
+  ;; The pattern attribute of element $index compiled: the graph, 0 when it
+  ;; has none or it does not compile.
+  (func $rxElementPattern (param $index i32) (result i32)
+    (local $attribute i32) (local $points i32)
+    (local.set $attribute (call $findAttribute (call $selectionNode (local.get $index)) (i32.const 0x036bd020) (i32.const 7)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (local.set $points (call $rxDecode (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+    (call $rxCompile (local.get $points) (global.get $rxDecodedLength)))
+
+  ;; Whether WTF-8 [$pointer, +$length) matches $graph.
+  (func $rxMatchesText (param $graph i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $points i32)
+    (local.set $points (call $rxDecode (local.get $pointer) (local.get $length)))
+    (call $rxMatches (local.get $graph) (local.get $points) (global.get $rxDecodedLength)))

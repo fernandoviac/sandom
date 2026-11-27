@@ -1,0 +1,655 @@
+  ;; The document log (docs/design/dom-webassembly-core.md, "Document operation log"). Each
+  ;; document keeps the ordered entries of its current span: one load entry,
+  ;; then mutate entries. A mutate entry holds one authoring batch
+  ;; (docs/specifications/dom-authoring-bytecode.md) with the flag
+  ;; identifiedNodes and one operation, so replay passes it to
+  ;; dom_batch_apply as it is.
+  ;;
+  ;; A document records while its origin scope is open (document_scope_open)
+  ;; with an origin other than input. A logged entry point (an authoring
+  ;; export or a batch operation) writes its operation when it succeeds; the
+  ;; changes inside it are not logged again. A change that no logged entry
+  ;; point makes (a mutation record or a new node) while the document
+  ;; records fails, so the log never misses a change. A gated document
+  ;; (document_log_gate) refuses a change while its scope is closed.
+  ;;
+  ;; Entry layout (little-endian, each entry a multiple of 4 bytes):
+  ;;   u32 kind, u32 byte length of the whole entry, then
+  ;;   load:   f64 virtual clock start, u32 random seed, u32 source length,
+  ;;           source bytes
+  ;;   mutate: u32 origin, u32 batch length, batch bytes padded to 4, then
+  ;;           the value before the change: u32 state (0 none read, 1 absent,
+  ;;           2 present), u32 length, the bytes padded to 4
+  ;;   interact: f64 virtual time (NaN: the surface clock at dispatch),
+  ;;           u32 record length, the input record as its host encoded
+  ;;           it, checked (input-record.watpart)
+  ;;   frame:  f64 time of a frame that the document's surface rendered
+  ;;           after the entries before it (document_log_frame); a replay
+  ;;           renders a frame at that time there, so transitions, timers
+  ;;           and input geometry follow the live document's frames
+  ;; $documentLogEntrySize is the one size function of the format.
+  ;;
+  ;; Node record fields of a document (see $nodeRecordSize):
+  ;;   304 log buffer, 308 log length, 312 log capacity,
+  ;;   316 log state: bit 0 gated, bit 1 scope open, bits 8 to 15 origin,
+  ;;   bit 16 an entry since the last frame entry.
+  (global $DOCUMENT_LOG_ENTRY_LOAD i32 (i32.const 1))
+  (global $DOCUMENT_LOG_ENTRY_MUTATE i32 (i32.const 2))
+  (global $DOCUMENT_LOG_ENTRY_FRAME i32 (i32.const 4))
+  (global $DOCUMENT_LOG_STATE_UNPRESENTED i32 (i32.const 0x10000))
+  (global $DOCUMENT_LOG_ENTRY_HEADER i32 (i32.const 8))
+  (global $DOCUMENT_LOG_ORIGIN_INSPECTOR i32 (i32.const 1))
+  (global $DOCUMENT_LOG_ORIGIN_AGENT i32 (i32.const 2))
+  (global $DOCUMENT_LOG_ORIGIN_SCRIPT i32 (i32.const 3))
+  (global $DOCUMENT_LOG_ORIGIN_INPUT i32 (i32.const 4))
+  (global $DOCUMENT_LOG_STATE_GATED i32 (i32.const 1))
+  (global $DOCUMENT_LOG_STATE_SCOPE i32 (i32.const 2))
+
+  (data (i32.const 0x036c2800) "Document writes require an active document session mutation.")
+  (data (i32.const 0x036c2840) "The change has no operation of the document log")
+  (data (i32.const 0x036c2880) "The document scope is already open")
+  (data (i32.const 0x036c28c0) "The document scope is not open")
+  (data (i32.const 0x036c2900) "The document log origin is not 1 to 4")
+  (data (i32.const 0x036c2940) "The logged node has no durable identifier")
+  (data (i32.const 0x036c2980) "The document log entry kind is unknown")
+
+  ;; Logged entry points that run now; the outermost one writes its
+  ;; operation. $logRecording is the document record that the outermost one
+  ;; records into, or 0.
+  (global $logDepth (mut i32) (i32.const 0))
+  (global $logRecording (mut i32) (i32.const 0))
+
+  ;; The operation being written: its operation words, its handle table of
+  ;; identifiers (u64) and its string arena, each a growable block.
+  (global $logOperations (mut i32) (i32.const 0))
+  (global $logOperationsLength (mut i32) (i32.const 0))
+  (global $logOperationsCapacity (mut i32) (i32.const 0))
+  (global $logHandles (mut i32) (i32.const 0))
+  (global $logHandlesLength (mut i32) (i32.const 0))
+  (global $logHandlesCapacity (mut i32) (i32.const 0))
+  (global $logStrings (mut i32) (i32.const 0))
+  (global $logStringsLength (mut i32) (i32.const 0))
+  (global $logStringsCapacity (mut i32) (i32.const 0))
+  (global $logLocals (mut i32) (i32.const 0))
+  (global $logRecordStart (mut i32) (i32.const 0))
+  (global $logFailed (mut i32) (i32.const 0))
+  ;; The value before the change of the operation being written: the first
+  ;; change of the entry point reads it ($logBefore*).
+  (global $logBeforeState (mut i32) (i32.const 0))
+  (global $logBefore (mut i32) (i32.const 0))
+  (global $logBeforeLength (mut i32) (i32.const 0))
+  (global $logBeforeCapacity (mut i32) (i32.const 0))
+
+  ;; A block of $capacity bytes that holds the $length bytes of $block and
+  ;; room for $extra more: $block itself when it has room. The caller
+  ;; stores the capacity the block has, which $logGrownCapacity gives.
+  (func $logGrownCapacity (param $capacity i32) (param $needed i32) (result i32)
+    (local.set $capacity (select (local.get $capacity) (i32.const 256) (local.get $capacity)))
+    (block $done (loop $double
+      (br_if $done (i32.ge_u (local.get $capacity) (local.get $needed)))
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+      (br $double)))
+    (local.get $capacity))
+  (func $logGrown (param $block i32) (param $length i32) (param $capacity i32) (result i32)
+    (local $grown i32)
+    (local.set $grown (call $allocate (local.get $capacity)))
+    (memory.copy (local.get $grown) (local.get $block) (local.get $length))
+    (call $free (local.get $block))
+    (local.get $grown))
+
+  (func $logWord (param $word i32)
+    (local $capacity i32)
+    (if (i32.gt_u (i32.add (global.get $logOperationsLength) (i32.const 4)) (global.get $logOperationsCapacity))
+      (then
+        (local.set $capacity (call $logGrownCapacity (global.get $logOperationsCapacity) (i32.add (global.get $logOperationsLength) (i32.const 4))))
+        (global.set $logOperations (call $logGrown (global.get $logOperations) (global.get $logOperationsLength) (local.get $capacity)))
+        (global.set $logOperationsCapacity (local.get $capacity))))
+    (i32.store (i32.add (global.get $logOperations) (global.get $logOperationsLength)) (local.get $word))
+    (global.set $logOperationsLength (i32.add (global.get $logOperationsLength) (i32.const 4))))
+
+  ;; Appends $length bytes to the string arena and their offset and
+  ;; $count as the two words of the operand.
+  (func $logArena (param $pointer i32) (param $length i32) (param $count i32)
+    (local $capacity i32)
+    (if (i32.gt_u (i32.add (global.get $logStringsLength) (local.get $length)) (global.get $logStringsCapacity))
+      (then
+        (local.set $capacity (call $logGrownCapacity (global.get $logStringsCapacity) (i32.add (global.get $logStringsLength) (local.get $length))))
+        (global.set $logStrings (call $logGrown (global.get $logStrings) (global.get $logStringsLength) (local.get $capacity)))
+        (global.set $logStringsCapacity (local.get $capacity))))
+    (memory.copy (i32.add (global.get $logStrings) (global.get $logStringsLength)) (local.get $pointer) (local.get $length))
+    (call $logWord (global.get $logStringsLength))
+    (call $logWord (local.get $count))
+    (global.set $logStringsLength (i32.add (global.get $logStringsLength) (local.get $length))))
+
+  (func $logString (param $pointer i32) (param $length i32)
+    (call $logArena (local.get $pointer) (local.get $length) (local.get $length)))
+
+  ;; A node operand: the handle table entry of the node's identifier, or
+  ;; none for handle 0.
+  (func $logNode (param $handle i64)
+    (call $logWord (call $logNodeWord (local.get $handle))))
+
+  ;; The node reference word of $handle: a new handle table entry of the
+  ;; node's identifier, or none for handle 0.
+  (func $logNodeWord (param $handle i64) (result i32)
+    (local $node i32) (local $identifier i32) (local $capacity i32) (local $word i32)
+    (if (i64.eqz (local.get $handle)) (then (return (global.get $DOM_BATCH_NONE))))
+    (local.set $node (i32.load (call $slotPointer (i32.wrap_i64 (local.get $handle)))))
+    (local.set $identifier (i32.load offset=280 (local.get $node)))
+    (if (i32.eqz (local.get $identifier))
+      (then
+        (global.set $logFailed (i32.const 1))
+        (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036c2940) (i32.const 41)
+          (i32.load (local.get $node)) (i32.const 0))))
+    (if (i32.gt_u (i32.add (global.get $logHandlesLength) (i32.const 8)) (global.get $logHandlesCapacity))
+      (then
+        (local.set $capacity (call $logGrownCapacity (global.get $logHandlesCapacity) (i32.add (global.get $logHandlesLength) (i32.const 8))))
+        (global.set $logHandles (call $logGrown (global.get $logHandles) (global.get $logHandlesLength) (local.get $capacity)))
+        (global.set $logHandlesCapacity (local.get $capacity))))
+    (i64.store (i32.add (global.get $logHandles) (global.get $logHandlesLength)) (i64.extend_i32_u (local.get $identifier)))
+    (local.set $word (i32.or (global.get $DOM_BATCH_HANDLE_BIT) (i32.shr_u (global.get $logHandlesLength) (i32.const 3))))
+    (global.set $logHandlesLength (i32.add (global.get $logHandlesLength) (i32.const 8)))
+    (local.get $word))
+
+  ;; An items operand (authoring-batch.watpart, NODE_SEQUENCE): the $count
+  ;; 12-byte items at $items of the running batch, with each node reference
+  ;; logged and each string copied after the items into the log's arena.
+  (func $logItems (param $entry i32) (param $items i32) (param $count i32)
+    (local $start i32) (local $length i32) (local $capacity i32) (local $position i32) (local $item i32)
+    (local $logged i32)
+    (local.set $length (i32.mul (local.get $count) (i32.const 12)))
+    (local.set $position (i32.const 0))
+    (block $sized (loop $strings
+      (br_if $sized (i32.ge_u (local.get $position) (local.get $count)))
+      (local.set $item (i32.add (local.get $items) (i32.mul (local.get $position) (i32.const 12))))
+      (if (i32.eq (i32.load (local.get $item)) (i32.const 1))
+        (then (local.set $length (i32.add (local.get $length) (i32.load offset=8 (local.get $item))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $strings)))
+    (if (i32.gt_u (i32.add (global.get $logStringsLength) (local.get $length)) (global.get $logStringsCapacity))
+      (then
+        (local.set $capacity (call $logGrownCapacity (global.get $logStringsCapacity) (i32.add (global.get $logStringsLength) (local.get $length))))
+        (global.set $logStrings (call $logGrown (global.get $logStrings) (global.get $logStringsLength) (local.get $capacity)))
+        (global.set $logStringsCapacity (local.get $capacity))))
+    (local.set $start (global.get $logStringsLength))
+    (call $logWord (local.get $start))
+    (call $logWord (local.get $count))
+    (global.set $logStringsLength (i32.add (local.get $start) (i32.mul (local.get $count) (i32.const 12))))
+    (local.set $position (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $position) (local.get $count)))
+      (local.set $item (i32.add (local.get $items) (i32.mul (local.get $position) (i32.const 12))))
+      (local.set $logged (i32.add (global.get $logStrings) (i32.add (local.get $start) (i32.mul (local.get $position) (i32.const 12)))))
+      (i32.store (local.get $logged) (i32.load (local.get $item)))
+      (if (i32.eq (i32.load (local.get $item)) (i32.const 1))
+        (then
+          (memory.copy (i32.add (global.get $logStrings) (global.get $logStringsLength))
+            (i32.add (global.get $batchStrings) (i32.load offset=4 (local.get $item))) (i32.load offset=8 (local.get $item)))
+          (i32.store offset=4 (local.get $logged) (global.get $logStringsLength))
+          (i32.store offset=8 (local.get $logged) (i32.load offset=8 (local.get $item)))
+          (global.set $logStringsLength (i32.add (global.get $logStringsLength) (i32.load offset=8 (local.get $item)))))
+        (else
+          ;; $logNodeWord may grow the handle table, not the arena.
+          (i32.store offset=4 (local.get $logged)
+            (call $logNodeWord (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $item)))))
+          (i32.store offset=8 (local.get $logged) (i32.const 0))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $each))))
+
+  ;; Starts the record of opcode $code; the record length follows when the
+  ;; record ends.
+  (func $logOpcode (param $code i32)
+    (global.set $logRecordStart (global.get $logOperationsLength))
+    (call $logWord (local.get $code)))
+  (func $logOpcodeEnd
+    (i32.store16 (i32.add (i32.add (global.get $logOperations) (global.get $logRecordStart)) (i32.const 2))
+      (i32.sub (global.get $logOperationsLength) (global.get $logRecordStart))))
+
+  ;; A creation: the opcode with local slot 0 as its result, its other
+  ;; operands, then RETURN of slot 0 so that the host that replays keeps
+  ;; the node until a later entry uses it.
+  (func $logCreation (param $code i32)
+    (global.set $logLocals (i32.const 1))
+    (call $logOpcode (local.get $code))
+    (call $logWord (i32.const 0)))
+  (func $logCreationEnd
+    (call $logOpcodeEnd)
+    (call $logOpcode (global.get $DOM_BATCH_RETURN))
+    (call $logWord (i32.const 0))
+    (call $logOpcodeEnd))
+
+  ;; The document record of node $handle, or 0, without an error.
+  (func $logDocumentOf (param $handle i64) (result i32)
+    (local $index i32) (local $node i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.or (i32.eqz (local.get $index)) (i32.ge_u (local.get $index) (global.get $nextNodeIndex))) (then (return (i32.const 0))))
+    (local.set $node (i32.load (call $slotPointer (local.get $index))))
+    (if (i32.lt_u (local.get $node) (global.get $heapBase)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 9)) (then (return (local.get $node))))
+    (local.set $node (i32.load (call $slotPointer (i32.load offset=12 (local.get $node)))))
+    (if (i32.lt_u (local.get $node) (global.get $heapBase)) (then (return (i32.const 0))))
+    (local.get $node))
+
+  (func $logRecords (param $document i32) (result i32)
+    (local $state i32)
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (local.set $state (i32.load offset=316 (local.get $document)))
+    (i32.and (i32.ne (i32.and (local.get $state) (global.get $DOCUMENT_LOG_STATE_SCOPE)) (i32.const 0))
+      (i32.ne (i32.shr_u (i32.and (local.get $state) (i32.const 0xff00)) (i32.const 8)) (global.get $DOCUMENT_LOG_ORIGIN_INPUT))))
+
+  ;; Enters a logged entry point for a change of the document of node
+  ;; $handle: 1 when this entry point writes an operation, then the caller
+  ;; writes it with the $log* functions; -1 when the gate refuses the
+  ;; change, with the error set, and the caller makes no change. The caller
+  ;; calls $logLeave in every case.
+  (func $logEnter (param $handle i64) (result i32)
+    (local $document i32)
+    (global.set $logDepth (i32.add (global.get $logDepth) (i32.const 1)))
+    (if (i32.ne (global.get $logDepth) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $document (call $logDocumentOf (local.get $handle)))
+    (if (local.get $document)
+      (then (if (i32.eqz (i32.and (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_SCOPE)))
+        (then (if (i32.and (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_GATED))
+          (then (call $logGateRefuse) (return (i32.const -1))))))))
+    (if (i32.eqz (call $logRecords (local.get $document))) (then (return (i32.const 0))))
+    (global.set $logRecording (local.get $document))
+    (global.set $logOperationsLength (i32.const 0))
+    (global.set $logHandlesLength (i32.const 0))
+    (global.set $logStringsLength (i32.const 0))
+    (global.set $logLocals (i32.const 0))
+    (global.set $logFailed (i32.const 0))
+    (global.set $logBeforeState (i32.const 0))
+    (i32.const 1))
+
+  ;; Leaves a logged entry point. With $succeeded, the outermost recording
+  ;; entry point appends the operation it wrote as a mutate entry.
+  (func $logLeave (param $succeeded i32)
+    (global.set $logDepth (i32.sub (global.get $logDepth) (i32.const 1)))
+    (if (i32.or (global.get $logDepth) (i32.eqz (global.get $logRecording))) (then (return)))
+    (if (i32.and (local.get $succeeded)
+          (i32.and (i32.eqz (global.get $logFailed)) (i32.ne (global.get $logOperationsLength) (i32.const 0))))
+      (then (call $logAppendMutate (global.get $logRecording))))
+    (global.set $logRecording (i32.const 0)))
+
+  ;; Whether the change about to run is the first of an entry point that
+  ;; records: it reads the value before it.
+  (func $logWantsBefore (result i32)
+    (i32.and (i32.ne (global.get $logRecording) (i32.const 0)) (i32.eqz (global.get $logBeforeState))))
+  (func $logBeforeValue (param $pointer i32) (param $length i32)
+    (if (i32.gt_u (local.get $length) (global.get $logBeforeCapacity))
+      (then
+        (call $free (global.get $logBefore))
+        (global.set $logBeforeCapacity (call $logGrownCapacity (global.get $logBeforeCapacity) (local.get $length)))
+        (global.set $logBefore (call $allocate (global.get $logBeforeCapacity)))))
+    (memory.copy (global.get $logBefore) (local.get $pointer) (local.get $length))
+    (global.set $logBeforeLength (local.get $length))
+    (global.set $logBeforeState (i32.const 2)))
+  (func $logBeforeAbsent
+    (global.set $logBeforeLength (i32.const 0))
+    (global.set $logBeforeState (i32.const 1)))
+  ;; The value of an attribute of element $handle before its change: by
+  ;; qualified name, or with $byNamespace by namespace and the local name
+  ;; of $name.
+  (func $logBeforeAttribute (param $handle i64) (param $namespace i32) (param $namespaceLength i32)
+    (param $name i32) (param $nameLength i32) (param $byNamespace i32)
+    (local $node i32) (local $attribute i32) (local $colon i32)
+    (if (i32.eqz (call $logWantsBefore)) (then (return)))
+    (local.set $node (call $logNodeRecord (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return)))
+    (if (local.get $byNamespace)
+      (then
+        (local.set $colon (i32.const 0))
+        (block $found (loop $scan
+          (br_if $found (i32.ge_u (local.get $colon) (local.get $nameLength)))
+          (if (i32.eq (i32.load8_u (i32.add (local.get $name) (local.get $colon))) (i32.const 58))
+            (then
+              (local.set $name (i32.add (local.get $name) (i32.add (local.get $colon) (i32.const 1))))
+              (local.set $nameLength (i32.sub (local.get $nameLength) (i32.add (local.get $colon) (i32.const 1))))
+              (br $found)))
+          (local.set $colon (i32.add (local.get $colon) (i32.const 1)))
+          (br $scan)))
+        (local.set $attribute (call $findAttributeByNamespace (local.get $node)
+          (local.get $namespace) (local.get $namespaceLength) (local.get $name) (local.get $nameLength))))
+      (else (local.set $attribute (call $findAttribute (local.get $node) (local.get $name) (local.get $nameLength)))))
+    (if (local.get $attribute)
+      (then (call $logBeforeValue (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+      (else (call $logBeforeAbsent))))
+  ;; The data of character data node $handle before its change.
+  (func $logBeforeData (param $handle i64)
+    (local $node i32)
+    (if (i32.eqz (call $logWantsBefore)) (then (return)))
+    (local.set $node (call $logNodeRecord (local.get $handle)))
+    (if (local.get $node) (then (call $logBeforeValue (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))))))
+  ;; The standard output as the value before the change: a read that
+  ;; publishes the value, or $present 0 for an absent one.
+  (func $logBeforeOutput (param $present i32)
+    (if (local.get $present)
+      (then (call $logBeforeValue (global.get $outputPointer) (global.get $outputLength)))
+      (else (call $logBeforeAbsent))))
+  ;; The record of live node $handle, or 0, without an error.
+  (func $logNodeRecord (param $handle i64) (result i32)
+    (local $index i32) (local $node i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.or (i32.eqz (local.get $index)) (i32.ge_u (local.get $index) (global.get $nextNodeIndex))) (then (return (i32.const 0))))
+    (local.set $node (i32.load (call $slotPointer (local.get $index))))
+    (select (local.get $node) (i32.const 0) (i32.ge_u (local.get $node) (global.get $heapBase))))
+
+  ;; A step whose changes belong to an operation an earlier logged entry
+  ;; point wrote: it logs nothing, and the safety net lets it pass.
+  (func $logSuppressEnter
+    (global.set $logDepth (i32.add (global.get $logDepth) (i32.const 1))))
+  (func $logSuppressLeave
+    (global.set $logDepth (i32.sub (global.get $logDepth) (i32.const 1))))
+
+  (func $logGateRefuse
+    (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036c2800) (i32.const 61) (i32.const 0) (i32.const 0)))
+
+  ;; A change that no logged entry point makes: of node $handle, or a new
+  ;; node of document index $documentIndex when $handle is 0.
+  (func $logUnloggedChange (param $handle i64) (param $documentIndex i32)
+    (local $document i32)
+    (if (global.get $logDepth) (then (return)))
+    (local.set $document
+      (if (result i32) (i64.eqz (local.get $handle))
+        (then (if (result i32) (local.get $documentIndex)
+          (then (i32.load (call $slotPointer (local.get $documentIndex))))
+          (else (i32.const 0))))
+        (else (call $logDocumentOf (local.get $handle)))))
+    (if (i32.eqz (local.get $document)) (then (return)))
+    (if (call $logRecords (local.get $document))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036c2840) (i32.const 47) (i32.const 0) (i32.const 0))
+        (return)))
+    (if (i32.and
+          (i32.eqz (i32.and (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_SCOPE)))
+          (i32.ne (i32.and (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_GATED)) (i32.const 0)))
+      (then (call $logGateRefuse))))
+
+  ;; Whether a change of node $handle's document that has no log operation
+  ;; is refused, with the error set: the document records, or is gated with
+  ;; its scope closed.
+  (func $logRefusesUnlogged (param $handle i64) (result i32)
+    (call $logUnloggedChange (local.get $handle) (i32.const 0))
+    (i32.ne (global.get $errorKind) (i32.const 0)))
+
+  ;; Appends $length bytes at $pointer to the log of document record
+  ;; $document, growing the log.
+  (func $logAppendBytes (param $document i32) (param $pointer i32) (param $length i32)
+    (local $capacity i32) (local $needed i32)
+    (local.set $needed (i32.add (i32.load offset=308 (local.get $document)) (local.get $length)))
+    (if (i32.gt_u (local.get $needed) (i32.load offset=312 (local.get $document)))
+      (then
+        (local.set $capacity (call $logGrownCapacity (i32.load offset=312 (local.get $document)) (local.get $needed)))
+        (i32.store offset=304 (local.get $document)
+          (call $logGrown (i32.load offset=304 (local.get $document)) (i32.load offset=308 (local.get $document)) (local.get $capacity)))
+        (i32.store offset=312 (local.get $document) (local.get $capacity))))
+    (memory.copy (i32.add (i32.load offset=304 (local.get $document)) (i32.load offset=308 (local.get $document)))
+      (local.get $pointer) (local.get $length))
+    (i32.store offset=308 (local.get $document) (local.get $needed))
+    (i32.store offset=316 (local.get $document)
+      (i32.or (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_UNPRESENTED))))
+
+  ;; A frame of the document's surface at $time: a frame entry when the log
+  ;; has an entry since the last frame entry; 1 when it appended one. A
+  ;; document without a log appends nothing.
+  (func (export "document_log_frame") (param $documentHandle i64) (param $time f64) (result i32)
+    (local $document i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $document (call $logRequireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_UNPRESENTED)))
+      (then (return (i32.const 0))))
+    (local.set $entry (call $allocate (i32.const 16)))
+    (i32.store (local.get $entry) (global.get $DOCUMENT_LOG_ENTRY_FRAME))
+    (i32.store offset=4 (local.get $entry) (i32.const 16))
+    (f64.store offset=8 (local.get $entry) (local.get $time))
+    (call $logAppendBytes (local.get $document) (local.get $entry) (i32.const 16))
+    (call $free (local.get $entry))
+    (i32.store offset=316 (local.get $document)
+      (i32.and (i32.load offset=316 (local.get $document)) (i32.xor (global.get $DOCUMENT_LOG_STATE_UNPRESENTED) (i32.const -1))))
+    (i32.const 1))
+
+  (func $logPadding (param $length i32) (result i32)
+    (i32.and (i32.sub (i32.const 0) (local.get $length)) (i32.const 3)))
+
+  ;; Writes the batch of the operation as a mutate entry.
+  (func $logAppendMutate (param $document i32)
+    (local $batchLength i32) (local $entryLength i32) (local $entry i32) (local $batch i32) (local $cursor i32)
+    (local.set $batchLength (i32.add (i32.add (i32.add (global.get $DOM_BATCH_HEADER_BYTES) (global.get $logHandlesLength))
+      (global.get $logOperationsLength)) (global.get $logStringsLength)))
+    (local.set $entryLength (i32.add (i32.add (global.get $DOCUMENT_LOG_ENTRY_HEADER) (i32.const 16))
+      (i32.add (i32.add (local.get $batchLength) (call $logPadding (local.get $batchLength)))
+        (i32.add (global.get $logBeforeLength) (call $logPadding (global.get $logBeforeLength))))))
+    (local.set $entry (call $allocate (local.get $entryLength)))
+    (memory.fill (local.get $entry) (i32.const 0) (local.get $entryLength))
+    (i32.store (local.get $entry) (global.get $DOCUMENT_LOG_ENTRY_MUTATE))
+    (i32.store offset=4 (local.get $entry) (local.get $entryLength))
+    (i32.store offset=8 (local.get $entry) (i32.shr_u (i32.and (i32.load offset=316 (local.get $document)) (i32.const 0xff00)) (i32.const 8)))
+    (i32.store offset=12 (local.get $entry) (local.get $batchLength))
+    (local.set $batch (i32.add (local.get $entry) (i32.const 16)))
+    (i32.store (i32.add (local.get $batch) (global.get $DomBatchHeader_magic)) (global.get $DOM_BATCH_MAGIC))
+    (i32.store16 (i32.add (local.get $batch) (global.get $DomBatchHeader_version)) (global.get $DOM_BATCH_VERSION))
+    (i32.store16 (i32.add (local.get $batch) (global.get $DomBatchHeader_headerBytes)) (global.get $DOM_BATCH_HEADER_BYTES))
+    (i32.store (i32.add (local.get $batch) (global.get $DomBatchHeader_flags)) (global.get $DOM_BATCH_FLAG_IDENTIFIED_NODES))
+    (i32.store (i32.add (local.get $batch) (global.get $DomBatchHeader_handleCount)) (i32.shr_u (global.get $logHandlesLength) (i32.const 3)))
+    (i32.store (i32.add (local.get $batch) (global.get $DomBatchHeader_localCount)) (global.get $logLocals))
+    (i32.store (i32.add (local.get $batch) (global.get $DomBatchHeader_operationCount))
+      (i32.add (i32.const 1) (global.get $logLocals)))
+    (i32.store (i32.add (local.get $batch) (global.get $DomBatchHeader_operationBytes)) (global.get $logOperationsLength))
+    (i32.store (i32.add (local.get $batch) (global.get $DomBatchHeader_stringBytes)) (global.get $logStringsLength))
+    (local.set $cursor (i32.add (local.get $batch) (global.get $DOM_BATCH_HEADER_BYTES)))
+    (memory.copy (local.get $cursor) (global.get $logHandles) (global.get $logHandlesLength))
+    (local.set $cursor (i32.add (local.get $cursor) (global.get $logHandlesLength)))
+    (memory.copy (local.get $cursor) (global.get $logOperations) (global.get $logOperationsLength))
+    (local.set $cursor (i32.add (local.get $cursor) (global.get $logOperationsLength)))
+    (memory.copy (local.get $cursor) (global.get $logStrings) (global.get $logStringsLength))
+    (local.set $cursor (i32.add (local.get $batch)
+      (i32.add (local.get $batchLength) (call $logPadding (local.get $batchLength)))))
+    (i32.store (local.get $cursor) (global.get $logBeforeState))
+    (i32.store offset=4 (local.get $cursor) (global.get $logBeforeLength))
+    (memory.copy (i32.add (local.get $cursor) (i32.const 8)) (global.get $logBefore) (global.get $logBeforeLength))
+    (call $logAppendBytes (local.get $document) (local.get $entry) (local.get $entryLength))
+    (call $free (local.get $entry)))
+
+  ;; The byte length of the entry at $entry, of $available bytes; 0 with an
+  ;; error for an unknown kind or a length past the end.
+  (func $documentLogEntrySize (param $entry i32) (param $available i32) (result i32)
+    (local $kind i32) (local $length i32)
+    (local.set $kind (i32.load (local.get $entry)))
+    (local.set $length (i32.load offset=4 (local.get $entry)))
+    (if (i32.or
+          (i32.or (i32.lt_u (local.get $kind) (global.get $DOCUMENT_LOG_ENTRY_LOAD)) (i32.gt_u (local.get $kind) (global.get $DOCUMENT_LOG_ENTRY_FRAME)))
+          (i32.or (i32.lt_u (local.get $length) (global.get $DOCUMENT_LOG_ENTRY_HEADER)) (i32.gt_u (local.get $length) (local.get $available))))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036c2980) (i32.const 38) (local.get $kind) (local.get $length))
+        (return (i32.const 0))))
+    (local.get $length))
+
+  (func $logRequireDocument (param $handle i64) (result i32)
+    (call $requireDocument (local.get $handle)))
+
+  ;; Opens the origin scope of the document: changes record with $origin
+  ;; (1 inspector, 2 agent, 3 script, 4 input: input records nothing).
+  (func (export "document_scope_open") (param $documentHandle i64) (param $origin i32) (result i32)
+    (local $document i32)
+    (call $beginOperation)
+    (local.set $document (call $logRequireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_u (local.get $origin) (global.get $DOCUMENT_LOG_ORIGIN_INSPECTOR))
+          (i32.gt_u (local.get $origin) (global.get $DOCUMENT_LOG_ORIGIN_INPUT)))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036c2900) (i32.const 37) (local.get $origin) (i32.const 0))
+        (return (i32.const 0))))
+    (if (i32.and (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_SCOPE))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036c2880) (i32.const 34) (i32.const 0) (i32.const 0))
+        (return (i32.const 0))))
+    (i32.store offset=316 (local.get $document)
+      (i32.or (i32.or (i32.and (i32.load offset=316 (local.get $document))
+        (i32.or (global.get $DOCUMENT_LOG_STATE_GATED) (global.get $DOCUMENT_LOG_STATE_UNPRESENTED)))
+        (global.get $DOCUMENT_LOG_STATE_SCOPE)) (i32.shl (local.get $origin) (i32.const 8))))
+    (i32.const 1))
+
+  (func (export "document_scope_close") (param $documentHandle i64) (result i32)
+    (local $document i32)
+    (call $beginOperation)
+    (local.set $document (call $logRequireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.load offset=316 (local.get $document)) (global.get $DOCUMENT_LOG_STATE_SCOPE)))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036c28c0) (i32.const 30) (i32.const 0) (i32.const 0))
+        (return (i32.const 0))))
+    (i32.store offset=316 (local.get $document)
+      (i32.and (i32.load offset=316 (local.get $document))
+        (i32.or (global.get $DOCUMENT_LOG_STATE_GATED) (global.get $DOCUMENT_LOG_STATE_UNPRESENTED))))
+    (i32.const 1))
+
+  ;; Whether the document refuses a change while its scope is closed.
+  (func (export "document_log_gate") (param $documentHandle i64) (param $gated i32) (result i32)
+    (local $document i32)
+    (call $beginOperation)
+    (local.set $document (call $logRequireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (i32.store offset=316 (local.get $document)
+      (i32.or (i32.and (i32.load offset=316 (local.get $document)) (i32.xor (global.get $DOCUMENT_LOG_STATE_GATED) (i32.const -1)))
+        (select (global.get $DOCUMENT_LOG_STATE_GATED) (i32.const 0) (local.get $gated))))
+    (i32.const 1))
+
+  ;; Starts a span: the log holds the load entry alone, and the document's
+  ;; nodes take identifiers in tree order ($nodeIdentityRenumber). $source
+  ;; is the source document, or empty for the document's serialization; the
+  ;; clock start and the seed are its declared inputs.
+  (func (export "document_log_load") (param $documentHandle i64) (param $source i32) (param $sourceLength i32)
+    (param $clock f64) (param $seed i32) (result i32)
+    (local $document i32) (local $entryLength i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $document (call $logRequireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $source) (local.get $sourceLength))) (then (return (i32.const 0))))
+    ;; A document without source bytes takes its serialization as its
+    ;; source.
+    (if (i32.eqz (local.get $sourceLength))
+      (then
+        (global.set $serializeFlags (i32.const 0))
+        (call $serializeRun (local.get $document) (i32.wrap_i64 (local.get $documentHandle)) (i32.const 0))
+        (local.set $source (global.get $outputPointer))
+        (local.set $sourceLength (global.get $outputLength))))
+    (local.set $entryLength (i32.add (i32.add (global.get $DOCUMENT_LOG_ENTRY_HEADER) (i32.const 16))
+      (i32.add (local.get $sourceLength) (call $logPadding (local.get $sourceLength)))))
+    (local.set $entry (call $allocate (local.get $entryLength)))
+    (memory.fill (local.get $entry) (i32.const 0) (local.get $entryLength))
+    (i32.store (local.get $entry) (global.get $DOCUMENT_LOG_ENTRY_LOAD))
+    (i32.store offset=4 (local.get $entry) (local.get $entryLength))
+    (f64.store offset=8 (local.get $entry) (local.get $clock))
+    (i32.store offset=16 (local.get $entry) (local.get $seed))
+    (i32.store offset=20 (local.get $entry) (local.get $sourceLength))
+    (memory.copy (i32.add (local.get $entry) (i32.const 24)) (local.get $source) (local.get $sourceLength))
+    (i32.store offset=308 (local.get $document) (i32.const 0))
+    (call $nodeIdentityRenumber (i32.wrap_i64 (local.get $documentHandle)))
+    (call $logAppendBytes (local.get $document) (local.get $entry) (local.get $entryLength))
+    (call $free (local.get $entry))
+    (i32.const 1))
+
+  ;; The log of the document as standard output: its byte length.
+  (func (export "document_log_bytes") (param $documentHandle i64) (result i32)
+    (local $document i32)
+    (call $beginOperation)
+    (local.set $document (call $logRequireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=304 (local.get $document)) (i32.load offset=308 (local.get $document)))
+    (i32.load offset=308 (local.get $document)))
+
+  ;; The byte length of the log entry at $pointer of $available bytes; 0
+  ;; with an error for an unknown kind or a truncated entry.
+  (func (export "document_log_entry_size") (param $pointer i32) (param $available i32) (result i32)
+    (call $beginOperation)
+    (if (i32.lt_u (local.get $available) (global.get $DOCUMENT_LOG_ENTRY_HEADER))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036c2980) (i32.const 38) (i32.const 0) (local.get $available))
+        (return (i32.const 0))))
+    (call $documentLogEntrySize (local.get $pointer) (local.get $available)))
+
+  ;; Frees the log of document record $document.
+  (func $documentLogRelease (param $document i32)
+    (call $free (i32.load offset=304 (local.get $document)))
+    (i32.store offset=304 (local.get $document) (i32.const 0))
+    (i32.store offset=308 (local.get $document) (i32.const 0))
+    (i32.store offset=312 (local.get $document) (i32.const 0)))
+
+  ;; The owner node of style sheet $sheet (a style or link element), or 0
+  ;; for a constructed sheet or no sheet.
+  (func $logSheetOwner (param $sheet i32) (result i64)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i64.const 0))))
+    (if (i32.eqz (i32.load offset=40 (local.get $sheet))) (then (return (i64.const 0))))
+    (i64.load offset=24 (local.get $sheet)))
+
+  ;; The owner node of the sheet of rule $handle, or 0.
+  (func $logRuleOwner (param $handle i64) (result i64)
+    (local $rule i32)
+    (local.set $rule (call $cssObjectRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $rule)) (then (return (i64.const 0))))
+    (call $logSheetOwner (i32.load offset=80 (local.get $rule))))
+
+  ;; The rule path of rule $handle, kept for the operation the entry point
+  ;; logs after its change: the index of each rule in its list, from the
+  ;; sheet's rules down to the rule.
+  (global $logPath (mut i32) (i32.const 0))
+  (global $logPathCount (mut i32) (i32.const 0))
+  (global $logPathCapacity (mut i32) (i32.const 0))
+  (func $logRulePath (param $handle i64)
+    (local $rule i32) (local $depth i32) (local $current i32) (local $list i32) (local $index i32) (local $position i32)
+    (global.set $logPathCount (i32.const 0))
+    (local.set $rule (call $cssObjectRequire (local.get $handle) (i32.const 1)))
+    (if (i32.eqz (local.get $rule)) (then (return)))
+    (local.set $current (local.get $rule))
+    (loop $depths
+      (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+      (local.set $current (i32.load offset=84 (local.get $current)))
+      (br_if $depths (local.get $current)))
+    (if (i32.gt_u (local.get $depth) (global.get $logPathCapacity))
+      (then
+        (call $free (global.get $logPath))
+        (global.set $logPathCapacity (call $logGrownCapacity (global.get $logPathCapacity) (local.get $depth)))
+        (global.set $logPath (call $allocate (i32.shl (global.get $logPathCapacity) (i32.const 2))))))
+    (global.set $logPathCount (local.get $depth))
+    ;; From the rule up: its index in the list of its parent, or of its sheet.
+    (local.set $current (local.get $rule))
+    (local.set $position (local.get $depth))
+    (loop $levels
+      (local.set $position (i32.sub (local.get $position) (i32.const 1)))
+      (local.set $list
+        (if (result i32) (i32.load offset=84 (local.get $current))
+          (then (i32.load offset=36 (i32.load offset=84 (local.get $current))))
+          (else (i32.load offset=8 (i32.load offset=80 (local.get $current))))))
+      (local.set $index (i32.const 0))
+      (block $found (loop $siblings
+        (br_if $found (i32.or (i32.eqz (local.get $list)) (i32.eq (local.get $list) (local.get $current))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (local.set $list (i32.load (local.get $list)))
+        (br $siblings)))
+      (i32.store (i32.add (global.get $logPath) (i32.shl (local.get $position) (i32.const 2))) (local.get $index))
+      (local.set $current (i32.load offset=84 (local.get $current)))
+      (br_if $levels (local.get $current))))
+
+  ;; An index-path operand: the kept path, then $extra when $hasExtra.
+  (func $logRulePathOperand (param $hasExtra i32) (param $extra i32)
+    (call $logArena (global.get $logPath) (i32.shl (global.get $logPathCount) (i32.const 2))
+      (i32.add (global.get $logPathCount) (local.get $hasExtra)))
+    (if (local.get $hasExtra)
+      (then
+        ;; $logArena wrote the words; the extra index joins the arena.
+        (call $logArenaAppendWord (local.get $extra)))))
+  (func $logArenaAppendWord (param $word i32)
+    (local $capacity i32)
+    (if (i32.gt_u (i32.add (global.get $logStringsLength) (i32.const 4)) (global.get $logStringsCapacity))
+      (then
+        (local.set $capacity (call $logGrownCapacity (global.get $logStringsCapacity) (i32.add (global.get $logStringsLength) (i32.const 4))))
+        (global.set $logStrings (call $logGrown (global.get $logStrings) (global.get $logStringsLength) (local.get $capacity)))
+        (global.set $logStringsCapacity (local.get $capacity))))
+    (i32.store (i32.add (global.get $logStrings) (global.get $logStringsLength)) (local.get $word))
+    (global.set $logStringsLength (i32.add (global.get $logStringsLength) (i32.const 4))))
+
+  ;; A sheet-level index path of one index.
+  (func $logIndexPath (param $index i32)
+    (global.set $logPathCount (i32.const 0))
+    (call $logRulePathOperand (i32.const 1) (local.get $index)))

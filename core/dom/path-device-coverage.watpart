@@ -1,0 +1,358 @@
+  ;; Device coverage draws (design/svg-rendering.md, Tier B). A path atlas
+  ;; field has at most 256 texels on its longer side
+  ;; (core/engine/glyph-atlas.watpart). Where a stroke is narrower than two
+  ;; field texels, the field cannot hold it: where strokes cross, the
+  ;; concave corners of the outline lie closer than a texel, crossings lose
+  ;; ink and segments disappear. Such a draw takes a coverage raster of its
+  ;; stroke in device pixels, which the path shader reads one texel for each
+  ;; pixel, as Chrome fills the stroke at device resolution. A fill whose
+  ;; contours are narrower than two field texels, such as a row of thin
+  ;; bars across a wide path, merges them in its field the same way and
+  ;; takes a raster of its fill.
+  ;;
+  ;; A device index (DEVICE_COVERAGE_PATH_INDEX_BASE + n) names one stroke
+  ;; or fill path drawn under one device linear part at one phase: the
+  ;; fraction of
+  ;; its device translation in 256ths of a pixel. A raster keeps every
+  ;; edge within 1/512 pixel of the draw's own position. The draw's scroll
+  ;; offset moves the raster by whole device pixels: the plan rounds it.
+  ;;
+  ;; Record ($SVG_PATH_DEVICE_RECORD_SIZE bytes): base path index u32, the
+  ;; linear part a, b, c, d f32 (path units into device pixels), phase x and
+  ;; y u32 (256ths), raster origin x and y i32, raster width and height
+  ;; u32, and the non-scaling stroke scale f32: device pixels per host pixel
+  ;; for a non-scaling stroke entry (path-resources.watpart), else 0. The
+  ;; raster origin is the raster's top-left pixel relative to the whole
+  ;; pixel of the draw's translation. Then the collection epoch that last
+  ;; drew the record u32 @48 and its generation u32 @52
+  ;; (path-collection.watpart). A released record's base is -1; its index
+  ;; waits on $svgPathDeviceFreeList for the next draw. Last, the raster's
+  ;; tiles that hold coverage, SVG_PATH_DEVICE_TILE pixels square: a
+  ;; pointer @56 to u32 tile codes (x | y << 16, in tiles) and their count
+  ;; @60, which the host sets when it generates the raster
+  ;; (svg_path_device_tiles_set); the raster plan draws one quad per tile.
+  ;;
+  ;; A non-scaling stroke always draws from a device raster: SVG 2 § 13.8.3
+  ;; strokes it in the host coordinate space, so the stroke is built in
+  ;; device pixels from the centerline under the linear part, and its
+  ;; entry bounds are those of the centerline.
+
+  (data (i32.const 0x036afd60) "SVG device coverage draw limit reached; reduce distinct stroke transforms")
+  (data (i32.const 0x036afdb0) "SVG non-scaling stroke raster exceeds its side limit")
+
+  (global $SVG_PATH_DEVICE_RECORD_SIZE i32 (i32.const 64))
+  (global $SVG_PATH_DEVICE_TILE i32 (i32.const 64))
+  (func (export "svg_path_device_tile_size") (result i32) (global.get $SVG_PATH_DEVICE_TILE))
+  (global $svgPathDeviceFreeList (mut i32) (i32.const 0))
+  (global $svgPathDeviceFreeCount (mut i32) (i32.const 0))
+  (global $svgPathDeviceFreeCapacity (mut i32) (i32.const 0))
+  ;; Phases in one device pixel.
+  (global $svgPathDevicePhases f64 (f64.const 256))
+  ;; The longest raster side: a stroke drawn larger keeps its field.
+  (global $svgPathDeviceRasterLimit f64 (f64.const 4096))
+  (global $svgPathDeviceRecords (mut i32) (i32.const 0))
+  (global $svgPathDeviceCount (mut i32) (i32.const 0))
+  (global $svgPathDeviceCapacity (mut i32) (i32.const 0))
+  ;; The whole device pixel of the translation of the last draw that
+  ;; $svgPathDeviceIndex resolved to a device index.
+  (global $svgPathDeviceX (mut i32) (i32.const 0))
+  (global $svgPathDeviceY (mut i32) (i32.const 0))
+  ;; Whether draws may take device coverage. A core whose frames another
+  ;; core draws turns it off (svg_path_device_coverage_set 0: a JavaScript
+  ;; surface with onRasterPlan for each of its frames): the other core draws
+  ;; every path from its field, and a non-scaling stroke becomes an
+  ;; ordinary stroke of its mapped centerline (path-non-scaling.watpart).
+  (global $svgPathDeviceCoverage (mut i32) (i32.const 1))
+  (func (export "svg_path_device_coverage_set") (param $enabled i32)
+    (global.set $svgPathDeviceCoverage (i32.ne (local.get $enabled) (i32.const 0))))
+
+  (func $svgPathDeviceRecord (param $index i32) (result i32)
+    (i32.add (global.get $svgPathDeviceRecords)
+      (i32.mul (i32.sub (local.get $index) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE))
+        (global.get $SVG_PATH_DEVICE_RECORD_SIZE))))
+
+  ;; The path index that CMD_SVG_PATH $command draws at device scale $scale:
+  ;; a device index for a DOM or authored path whose stroke, or for a fill
+  ;; whose thinnest contour ($svgPathThinnest), is narrower than two texels
+  ;; of its field (as atlas_path_msdf_size sizes the field for the draw's
+  ;; screen size), else the command's index. With $insert a new device
+  ;; index is registered; without it, an unregistered one gives -1. Request
+  ;; collection and the raster plan both resolve the draw here. -1 with the
+  ;; error when the device indices are exhausted.
+  (func $svgPathDeviceIndex (param $command i32) (param $scale f32) (param $insert i32) (result i32)
+    (local $base i32) (local $flags i32) (local $entry i32) (local $s f64)
+    (local $width f64) (local $height f64) (local $minimumX f64) (local $minimumY f64)
+    (local $boundsWidth f64) (local $boundsHeight f64) (local $scaleX f64) (local $scaleY f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64)
+    (local $localX f64) (local $localY f64) (local $translateX f64) (local $translateY f64)
+    (local $la f32) (local $lb f32) (local $lc f32) (local $ld f32)
+    (local $wholeX i32) (local $wholeY i32) (local $phaseX i32) (local $phaseY i32)
+    (local $corner i32) (local $u f64) (local $v f64) (local $x f64) (local $y f64)
+    (local $lowX f64) (local $lowY f64) (local $highX f64) (local $highY f64)
+    (local $originX i32) (local $originY i32) (local $rasterWidth i32) (local $rasterHeight i32)
+    (local $index i32) (local $record i32) (local $grown i32)
+    (local $nonScalingScale f32) (local $pad f64) (local $feature f64)
+    (local.set $base (i32.load16_u offset=2 (local.get $command)))
+    (local.set $flags (i32.load8_u offset=1 (local.get $command)))
+    ;; CMD_SVG_PATH_FLAG_GLYPH_ORIGIN and CMD_SVG_PATH_FLAG_ENTRY_BOUNDS
+    ;; draw engine outlines, never a registry path.
+    (if (i32.or (i32.or (i32.ge_u (local.get $base) (global.get $svgPathEntryCount)) (i32.and (local.get $flags) (i32.const 12)))
+          (i32.eqz (global.get $svgPathDeviceCoverage)))
+      (then (return (local.get $base))))
+    (local.set $entry (call $svgPathEntry (local.get $base)))
+    (if (i32.eqz (i32.load offset=44 (local.get $entry)))
+      (then (return (local.get $base))))
+    (local.set $minimumX (f64.load offset=48 (local.get $entry)))
+    (local.set $minimumY (f64.load offset=56 (local.get $entry)))
+    (local.set $boundsWidth (f64.sub (f64.load offset=64 (local.get $entry)) (local.get $minimumX)))
+    (local.set $boundsHeight (f64.sub (f64.load offset=72 (local.get $entry)) (local.get $minimumY)))
+    (local.set $s (f64.promote_f32 (local.get $scale)))
+    (local.set $width (f64.mul (f64.promote_f32 (f32.load offset=12 (local.get $command))) (local.get $s)))
+    (local.set $height (f64.mul (f64.promote_f32 (f32.load offset=16 (local.get $command))) (local.get $s)))
+    (local.set $a (f64.const 1)) (local.set $d (f64.const 1))
+    (if (i32.and (local.get $flags) (i32.const 1))
+      (then
+        (local.set $a (f64.promote_f32 (f32.load offset=36 (local.get $command))))
+        (local.set $b (f64.promote_f32 (f32.load offset=40 (local.get $command))))
+        (local.set $c (f64.promote_f32 (f32.load offset=44 (local.get $command))))
+        (local.set $d (f64.promote_f32 (f32.load offset=48 (local.get $command))))
+        (local.set $e (f64.mul (f64.promote_f32 (f32.load offset=52 (local.get $command))) (local.get $s)))
+        (local.set $f (f64.mul (f64.promote_f32 (f32.load offset=56 (local.get $command))) (local.get $s)))))
+    ;; A non-scaling stroke pads its centerline raster by half its device
+    ;; width, times the miter limit or √2 for a square cap's corner.
+    (if (i32.eq (i32.load offset=12 (local.get $entry)) (i32.const 2))
+      (then
+        (local.set $nonScalingScale (local.get $scale))
+        (local.set $pad (f64.mul (f64.mul (f64.promote_f32 (f32.load offset=16 (local.get $entry))) (f64.mul (local.get $s) (f64.const 0.5)))
+          (f64.max (f64.promote_f32 (f32.load offset=28 (local.get $entry))) (f64.const 1.4142135623730951)))))
+      (else
+        ;; The field's texels span the longer side of the bounds; a stroke
+        ;; is as narrow as its width, a fill as its thinnest contour.
+        (local.set $feature (if (result f64) (i32.load offset=12 (local.get $entry))
+          (then (f64.promote_f32 (f32.load offset=16 (local.get $entry))))
+          (else (call $svgPathThinnest (local.get $base)))))
+        (if (global.get $errorKind) (then (return (i32.const -1))))
+        (if (f64.ge
+              (f64.mul (local.get $feature)
+                (f64.sub (f64.convert_i32_u (call $atlasPathMsdfSize
+                  (call $svgPathScreenSize (local.get $width) (local.get $height)
+                    (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+                  (i32.const 0)))
+                  (f64.const 12)))
+              (f64.mul (f64.const 2) (f64.max (local.get $boundsWidth) (local.get $boundsHeight))))
+          (then (return (local.get $base))))))
+    ;; As the raster plan places the entry: the command's rectangle holds
+    ;; the bounds, then the command's affine. A centerline without extent
+    ;; on an axis keeps the device scale there.
+    (local.set $scaleX (local.get $s)) (local.set $scaleY (local.get $s))
+    (if (f64.gt (local.get $boundsWidth) (f64.const 0.000001))
+      (then (local.set $scaleX (f64.div (local.get $width) (local.get $boundsWidth)))))
+    (if (f64.gt (local.get $boundsHeight) (f64.const 0.000001))
+      (then (local.set $scaleY (f64.div (local.get $height) (local.get $boundsHeight)))))
+    (local.set $la (f32.demote_f64 (f64.mul (local.get $a) (local.get $scaleX))))
+    (local.set $lb (f32.demote_f64 (f64.mul (local.get $b) (local.get $scaleX))))
+    (local.set $lc (f32.demote_f64 (f64.mul (local.get $c) (local.get $scaleY))))
+    (local.set $ld (f32.demote_f64 (f64.mul (local.get $d) (local.get $scaleY))))
+    (local.set $localX (f64.sub (f64.mul (f64.promote_f32 (f32.load offset=4 (local.get $command))) (local.get $s))
+      (f64.mul (local.get $minimumX) (local.get $scaleX))))
+    (local.set $localY (f64.sub (f64.mul (f64.promote_f32 (f32.load offset=8 (local.get $command))) (local.get $s))
+      (f64.mul (local.get $minimumY) (local.get $scaleY))))
+    (local.set $translateX (f64.add (f64.add (f64.mul (local.get $a) (local.get $localX)) (f64.mul (local.get $c) (local.get $localY))) (local.get $e)))
+    (local.set $translateY (f64.add (f64.add (f64.mul (local.get $b) (local.get $localX)) (f64.mul (local.get $d) (local.get $localY))) (local.get $f)))
+    (local.set $wholeX (i32.trunc_sat_f64_s (f64.floor (local.get $translateX))))
+    (local.set $wholeY (i32.trunc_sat_f64_s (f64.floor (local.get $translateY))))
+    (local.set $phaseX (i32.trunc_sat_f64_s (f64.nearest (f64.mul (f64.sub (local.get $translateX) (f64.floor (local.get $translateX)))
+      (global.get $svgPathDevicePhases)))))
+    (local.set $phaseY (i32.trunc_sat_f64_s (f64.nearest (f64.mul (f64.sub (local.get $translateY) (f64.floor (local.get $translateY)))
+      (global.get $svgPathDevicePhases)))))
+    (if (i32.eq (local.get $phaseX) (i32.const 256))
+      (then (local.set $phaseX (i32.const 0)) (local.set $wholeX (i32.add (local.get $wholeX) (i32.const 1)))))
+    (if (i32.eq (local.get $phaseY) (i32.const 256))
+      (then (local.set $phaseY (i32.const 0)) (local.set $wholeY (i32.add (local.get $wholeY) (i32.const 1)))))
+    (global.set $svgPathDeviceX (local.get $wholeX))
+    (global.set $svgPathDeviceY (local.get $wholeY))
+    (block $missing (loop $scan
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $svgPathDeviceCount)))
+      (local.set $record (i32.add (global.get $svgPathDeviceRecords) (i32.mul (local.get $index) (global.get $SVG_PATH_DEVICE_RECORD_SIZE))))
+      (if (i32.and
+            (i32.and
+              (i32.and (i32.eq (i32.load (local.get $record)) (local.get $base))
+                (i32.eq (i32.load offset=4 (local.get $record)) (i32.reinterpret_f32 (local.get $la))))
+              (i32.and (i32.eq (i32.load offset=8 (local.get $record)) (i32.reinterpret_f32 (local.get $lb)))
+                (i32.eq (i32.load offset=12 (local.get $record)) (i32.reinterpret_f32 (local.get $lc)))))
+            (i32.and
+              (i32.eq (i32.load offset=16 (local.get $record)) (i32.reinterpret_f32 (local.get $ld)))
+              (i32.and (i32.and (i32.eq (i32.load offset=20 (local.get $record)) (local.get $phaseX))
+                  (i32.eq (i32.load offset=24 (local.get $record)) (local.get $phaseY)))
+                (i32.eq (i32.load offset=44 (local.get $record)) (i32.reinterpret_f32 (local.get $nonScalingScale))))))
+        (then
+          (i32.store offset=48 (local.get $record) (global.get $svgPathEpoch))
+          (return (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $scan)))
+    ;; The raster covers the stroke bounds, a non-scaling stroke's pad, and
+    ;; one pixel around them.
+    (local.set $lowX (f64.const inf)) (local.set $lowY (f64.const inf))
+    (local.set $highX (f64.const -inf)) (local.set $highY (f64.const -inf))
+    (loop $corners
+      (local.set $u (f64.add (local.get $minimumX)
+        (select (local.get $boundsWidth) (f64.const 0) (i32.and (local.get $corner) (i32.const 1)))))
+      (local.set $v (f64.add (local.get $minimumY)
+        (select (local.get $boundsHeight) (f64.const 0) (i32.and (local.get $corner) (i32.const 2)))))
+      (local.set $x (f64.add (f64.add (f64.mul (f64.promote_f32 (local.get $la)) (local.get $u))
+        (f64.mul (f64.promote_f32 (local.get $lc)) (local.get $v)))
+        (f64.div (f64.convert_i32_u (local.get $phaseX)) (global.get $svgPathDevicePhases))))
+      (local.set $y (f64.add (f64.add (f64.mul (f64.promote_f32 (local.get $lb)) (local.get $u))
+        (f64.mul (f64.promote_f32 (local.get $ld)) (local.get $v)))
+        (f64.div (f64.convert_i32_u (local.get $phaseY)) (global.get $svgPathDevicePhases))))
+      (local.set $lowX (f64.min (local.get $lowX) (f64.sub (local.get $x) (local.get $pad))))
+      (local.set $lowY (f64.min (local.get $lowY) (f64.sub (local.get $y) (local.get $pad))))
+      (local.set $highX (f64.max (local.get $highX) (f64.add (local.get $x) (local.get $pad))))
+      (local.set $highY (f64.max (local.get $highY) (f64.add (local.get $y) (local.get $pad))))
+      (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+      (br_if $corners (i32.lt_u (local.get $corner) (i32.const 4))))
+    (if (i32.or
+          (f64.gt (f64.sub (local.get $highX) (local.get $lowX)) (global.get $svgPathDeviceRasterLimit))
+          (f64.gt (f64.sub (local.get $highY) (local.get $lowY)) (global.get $svgPathDeviceRasterLimit)))
+      (then
+        ;; A field cannot hold a non-scaling stroke's width.
+        (if (f32.ne (local.get $nonScalingScale) (f32.const 0)) (then
+          (call $setError (i32.const 9) (i32.const 0x036afdb0) (i32.const 52)
+            (i32.trunc_sat_f64_u (f64.max (f64.sub (local.get $highX) (local.get $lowX)) (f64.sub (local.get $highY) (local.get $lowY))))
+            (i32.trunc_sat_f64_u (global.get $svgPathDeviceRasterLimit)))
+          (return (i32.const -1))))
+        (return (local.get $base))))
+    (if (i32.eqz (local.get $insert)) (then (return (i32.const -1))))
+    (if (i32.and (i32.eqz (global.get $svgPathDeviceFreeCount))
+          (i32.ge_u (global.get $svgPathDeviceCount) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_CAPACITY))) (then
+      (call $setError (i32.const 9) (i32.const 0x036afd60) (i32.const 73)
+        (i32.add (global.get $svgPathDeviceCount) (i32.const 1)) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_CAPACITY))
+      (return (i32.const -1))))
+    (local.set $originX (i32.sub (i32.trunc_sat_f64_s (f64.floor (local.get $lowX))) (i32.const 1)))
+    (local.set $originY (i32.sub (i32.trunc_sat_f64_s (f64.floor (local.get $lowY))) (i32.const 1)))
+    (local.set $rasterWidth (i32.sub (i32.add (i32.trunc_sat_f64_s (f64.ceil (local.get $highX))) (i32.const 1)) (local.get $originX)))
+    (local.set $rasterHeight (i32.sub (i32.add (i32.trunc_sat_f64_s (f64.ceil (local.get $highY))) (i32.const 1)) (local.get $originY)))
+    (if (global.get $svgPathDeviceFreeCount)
+      (then
+        (global.set $svgPathDeviceFreeCount (i32.sub (global.get $svgPathDeviceFreeCount) (i32.const 1)))
+        (local.set $index (i32.load (i32.add (global.get $svgPathDeviceFreeList) (i32.shl (global.get $svgPathDeviceFreeCount) (i32.const 2))))))
+      (else
+        (if (i32.eq (global.get $svgPathDeviceCount) (global.get $svgPathDeviceCapacity))
+          (then
+            (global.set $svgPathDeviceCapacity
+              (select (i32.const 16) (i32.shl (global.get $svgPathDeviceCapacity) (i32.const 1)) (i32.eqz (global.get $svgPathDeviceCapacity))))
+            (local.set $grown (call $allocate (i32.mul (global.get $svgPathDeviceCapacity) (global.get $SVG_PATH_DEVICE_RECORD_SIZE))))
+            (memory.copy (local.get $grown) (global.get $svgPathDeviceRecords)
+              (i32.mul (global.get $svgPathDeviceCount) (global.get $SVG_PATH_DEVICE_RECORD_SIZE)))
+            (call $free (global.get $svgPathDeviceRecords))
+            (global.set $svgPathDeviceRecords (local.get $grown))))
+        (local.set $index (global.get $svgPathDeviceCount))
+        (global.set $svgPathDeviceCount (i32.add (local.get $index) (i32.const 1)))
+        (local.set $record (i32.add (global.get $svgPathDeviceRecords)
+          (i32.mul (local.get $index) (global.get $SVG_PATH_DEVICE_RECORD_SIZE))))
+        (i32.store offset=52 (local.get $record) (i32.const 0))
+        (i32.store offset=56 (local.get $record) (i32.const 0))))
+    (local.set $record (i32.add (global.get $svgPathDeviceRecords)
+      (i32.mul (local.get $index) (global.get $SVG_PATH_DEVICE_RECORD_SIZE))))
+    (i32.store (local.get $record) (local.get $base))
+    (f32.store offset=4 (local.get $record) (local.get $la))
+    (f32.store offset=8 (local.get $record) (local.get $lb))
+    (f32.store offset=12 (local.get $record) (local.get $lc))
+    (f32.store offset=16 (local.get $record) (local.get $ld))
+    (i32.store offset=20 (local.get $record) (local.get $phaseX))
+    (i32.store offset=24 (local.get $record) (local.get $phaseY))
+    (i32.store offset=28 (local.get $record) (local.get $originX))
+    (i32.store offset=32 (local.get $record) (local.get $originY))
+    (i32.store offset=36 (local.get $record) (local.get $rasterWidth))
+    (i32.store offset=40 (local.get $record) (local.get $rasterHeight))
+    (f32.store offset=44 (local.get $record) (local.get $nonScalingScale))
+    (i32.store offset=48 (local.get $record) (global.get $svgPathEpoch))
+    (call $free (i32.load offset=56 (local.get $record)))
+    (i32.store offset=56 (local.get $record) (i32.const 0))
+    (i32.store offset=60 (local.get $record) (i32.const 0))
+    (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $index)))
+
+  ;; Whether device index $path holds its tile list: 0 from the insert or
+  ;; release that cleared it until svg_path_device_tiles_set, then 1; -1
+  ;; with an error for an index without a device record. A host that
+  ;; published the raster's tiles generates it again only at 0, or for a
+  ;; tile the atlas evicted.
+  (func (export "svg_path_device_tiles_ready") (param $path i32) (result i32)
+    (call $beginOperation)
+    (if (i32.lt_s (call $svgPathDeviceBase (local.get $path)) (i32.const 0)) (then
+      (call $setError (i32.const 9) (i32.const 0x036afa00) (i32.const 50) (local.get $path)
+        (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (global.get $svgPathDeviceCount)))
+      (return (i32.const -1))))
+    (i32.ne (i32.load offset=56 (call $svgPathDeviceRecord (local.get $path))) (i32.const 0)))
+
+  ;; Records the $count tile codes at $tiles (u32, x | y << 16) as the
+  ;; covered tiles of device index $path's raster. 0 with the error for an
+  ;; index that names no device draw or a tile outside its raster.
+  (func (export "svg_path_device_tiles_set") (param $path i32) (param $tiles i32) (param $count i32) (result i32)
+    (local $record i32) (local $copy i32) (local $index i32) (local $code i32)
+    (call $beginOperation)
+    (if (i32.lt_s (call $svgPathDeviceBase (local.get $path)) (i32.const 0)) (then
+      (call $setError (i32.const 9) (i32.const 0x036afa00) (i32.const 50) (local.get $path)
+        (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (global.get $svgPathDeviceCount)))
+      (return (i32.const 0))))
+    (local.set $record (call $svgPathDeviceRecord (local.get $path)))
+    (block $valid (loop $check
+      (br_if $valid (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $code (i32.load (i32.add (local.get $tiles) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (i32.or
+            (i32.ge_u (i32.mul (i32.and (local.get $code) (i32.const 0xffff)) (global.get $SVG_PATH_DEVICE_TILE)) (i32.load offset=36 (local.get $record)))
+            (i32.ge_u (i32.mul (i32.shr_u (local.get $code) (i32.const 16)) (global.get $SVG_PATH_DEVICE_TILE)) (i32.load offset=40 (local.get $record))))
+        (then (call $resourceError) (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $check)))
+    (local.set $copy (call $allocate (select (i32.shl (local.get $count) (i32.const 2)) (i32.const 4) (local.get $count))))
+    (memory.copy (local.get $copy) (local.get $tiles) (i32.shl (local.get $count) (i32.const 2)))
+    (call $free (i32.load offset=56 (local.get $record)))
+    (i32.store offset=56 (local.get $record) (local.get $copy))
+    (i32.store offset=60 (local.get $record) (local.get $count))
+    (i32.const 1))
+
+  ;; Writes the SvgPathDefinition record of device index $path at $target:
+  ;; its base path's stroke, with the raster's affine and size. Returns 1; 0
+  ;; with the error for an index that names no device draw.
+  (func $svgPathWriteDeviceDefinition (param $path i32) (param $target i32) (result i32)
+    (local $record i32)
+    (if (i32.lt_s (call $svgPathDeviceBase (local.get $path)) (i32.const 0))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x036afa00) (i32.const 50) (local.get $path)
+          (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (global.get $svgPathDeviceCount)))
+        (return (i32.const 0))))
+    (local.set $record (call $svgPathDeviceRecord (local.get $path)))
+    (call $svgPathWriteDefinition (i32.load (local.get $record)) (local.get $target))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_index) (local.get $path))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_deviceCoverage) (i32.const 1))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_deviceA) (f32.load offset=4 (local.get $record)))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_deviceB) (f32.load offset=8 (local.get $record)))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_deviceC) (f32.load offset=12 (local.get $record)))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_deviceD) (f32.load offset=16 (local.get $record)))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_deviceE)
+      (f32.demote_f64 (f64.sub (f64.div (f64.convert_i32_u (i32.load offset=20 (local.get $record))) (global.get $svgPathDevicePhases))
+        (f64.convert_i32_s (i32.load offset=28 (local.get $record))))))
+    (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_deviceF)
+      (f32.demote_f64 (f64.sub (f64.div (f64.convert_i32_u (i32.load offset=24 (local.get $record))) (global.get $svgPathDevicePhases))
+        (f64.convert_i32_s (i32.load offset=32 (local.get $record))))))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_deviceWidth) (i32.load offset=36 (local.get $record)))
+    (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_deviceHeight) (i32.load offset=40 (local.get $record)))
+    ;; A non-scaling stroke's base definition is its centerline; the raster
+    ;; strokes it, with its width, dashes and phase scaled into device pixels.
+    (if (f32.ne (f32.load offset=44 (local.get $record)) (f32.const 0)) (then
+      (call $svgPathDefinitionWord (local.get $target) (global.get $SvgPathDefinition_stroked) (i32.const 1))
+      (call $svgPathDefinitionFloat (local.get $target) (global.get $SvgPathDefinition_nonScalingStrokeScale)
+        (f32.load offset=44 (local.get $record)))))
+    (i32.const 1))
+
+  ;; The base path index of device index $path; -1 for an index that names
+  ;; no device draw, or a released one.
+  (func $svgPathDeviceBase (param $path i32) (result i32)
+    (if (i32.ge_u (i32.sub (local.get $path) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE)) (global.get $svgPathDeviceCount))
+      (then (return (i32.const -1))))
+    (i32.load (call $svgPathDeviceRecord (local.get $path))))
+
+  ;; The generation of device index $path (0 beyond the records).
+  (func $svgPathDeviceGeneration (param $path i32) (result i32)
+    (if (i32.ge_u (i32.sub (local.get $path) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE)) (global.get $svgPathDeviceCount))
+      (then (return (i32.const 0))))
+    (i32.load offset=52 (call $svgPathDeviceRecord (local.get $path))))

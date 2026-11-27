@@ -1,0 +1,69 @@
+  ;; The operation runtime of a standalone module: one memory (its first
+  ;; 16 KiB for the module's static data), an input buffer the binding fills
+  ;; before each call, transient memory after it that each call starts
+  ;; empty, the call's output and its error message.
+  (memory (export "memory") 1)
+
+  (global $INPUT i32 (i32.const 16384))
+  (global $transientBase (mut i32) (i32.const 16384))
+  (global $transientEnd (mut i32) (i32.const 16384))
+  (global $outputPointer (mut i32) (i32.const 0))
+  (global $outputLength (mut i32) (i32.const 0))
+  (global $errorPointer (mut i32) (i32.const 0))
+  (global $errorLength (mut i32) (i32.const 0))
+  (global $errorKind (mut i32) (i32.const 0))
+
+  (func (export "output_address") (result i32) (global.get $outputPointer))
+  (func (export "output_length") (result i32) (global.get $outputLength))
+  (func (export "error_address") (result i32) (global.get $errorPointer))
+  (func (export "error_length") (result i32) (global.get $errorLength))
+  (func (export "error_kind") (result i32) (global.get $errorKind))
+
+  (func $ensure (param $end i32)
+    (local $needed i32) (local $current i32)
+    (local.set $needed (i32.shr_u (i32.add (local.get $end) (i32.const 65535)) (i32.const 16)))
+    (local.set $current (memory.size))
+    (if (i32.gt_u (local.get $needed) (local.get $current))
+      (then
+        (if (i32.eq (memory.grow (i32.sub (local.get $needed) (local.get $current))) (i32.const -1))
+          (then (unreachable))))))
+
+  ;; Reserves the input buffer; returns its address.
+  (func (export "input_buffer") (param $bytes i32) (result i32)
+    (global.set $transientBase (i32.and (i32.add (i32.add (global.get $INPUT) (local.get $bytes)) (i32.const 15)) (i32.const -16)))
+    (call $ensure (global.get $transientBase))
+    (global.get $INPUT))
+
+  (func $beginOperation
+    (global.set $transientEnd (global.get $transientBase))
+    (global.set $outputLength (i32.const 0))
+    (global.set $errorLength (i32.const 0)))
+
+  (func $allocateTransient (param $bytes i32) (result i32)
+    (local $pointer i32)
+    (local.set $pointer (global.get $transientEnd))
+    (global.set $transientEnd (i32.and (i32.add (i32.add (local.get $pointer) (local.get $bytes)) (i32.const 7)) (i32.const -8)))
+    (call $ensure (global.get $transientEnd))
+    (local.get $pointer))
+
+  ;; The error of a failed call and the kind the module gives it.
+  (func $setError (param $kind i32) (param $message i32) (param $length i32) (param $observed i32) (param $limit i32)
+    (global.set $errorKind (local.get $kind))
+    (global.set $errorPointer (local.get $message))
+    (global.set $errorLength (local.get $length)))
+
+  (func $setStringOutput (param $pointer i32) (param $length i32)
+    (global.set $outputPointer (local.get $pointer))
+    (global.set $outputLength (local.get $length)))
+
+  (func $stringsEqual (param $leftPointer i32) (param $leftLength i32) (param $rightPointer i32) (param $rightLength i32) (result i32)
+    (local $index i32)
+    (if (i32.ne (local.get $leftLength) (local.get $rightLength)) (then (return (i32.const 0))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $leftLength)))
+      (if (i32.ne (i32.load8_u (i32.add (local.get $leftPointer) (local.get $index)))
+            (i32.load8_u (i32.add (local.get $rightPointer) (local.get $index))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 1))

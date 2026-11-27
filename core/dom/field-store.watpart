@@ -1,0 +1,1325 @@
+  ;; Field store: the scene field values of one element, built by applying
+  ;; its field record over the fields it inherits from its flat-tree parent.
+  ;; Stored on the computed record (offset 92) and read by the binding's
+  ;; decoder and, later, the engine record writer.
+  ;;
+  ;; Store header (48 bytes): 0 entries, 4 count, 8 capacity, 12 arena, 16
+  ;; arena length, 20 arena capacity, 24 dropped declarations, 28 count, 32
+  ;; capacity, 36 cached animation-name verdict (animation-candidates.watpart:
+  ;; entry count << 2 | 1 absent | 2 present; 0 unknown), 40 the name index
+  ;; and 44 its slot count ($storeEntryFind). Arena references are offsets
+  ;; so the arena can grow.
+  ;;
+  ;; Entry (40 bytes): 0 name offset, 4 name length, 8 kind (1 scalar, 2
+  ;; members, 3 list, 4 empty object, 5 empty list, 6 concatenation), 12
+  ;; payload offset, 16 aux (members: fill kind 0 none, 1 scalar, 2 empty
+  ;; object; list: flags 1 joined, 2 transform), 20 text offset (list: the
+  ;; declaration text), 24 text length, 28 count (list items, concatenation
+  ;; pieces), 32 declaration index that built a list.
+  ;; 36 flags: bit0 (value1) marks a synthetic scene-only default. It is
+  ;; visible to scene/readback transport, not copied into native descendants.
+  ;;
+  ;; Scalar payload: one 64-byte slot with its string bytes copied into the
+  ;; arena (string pointer as an arena offset).
+  ;; Members payload (340 bytes): 4 x (present, slot), then the fill slot.
+  ;; List payload: items array (148 bytes each): 0 flags (1 base, 2 size, 4
+  ;; stops, 8 components), 4 base slot, 68 size slot, 132 stops offset, 136
+  ;; stops count, 140 components offset, 144 components count.
+  ;; Concatenation payload: pieces array of 64-byte slots.
+  (global $storeItemSize i32 (i32.const 148))
+  (global $storeMembersSize i32 (i32.const 340))
+
+  (func $storeCreate (result i32)
+    (local $store i32)
+    (local.set $store (call $allocate (i32.const 48)))
+    (memory.fill (local.get $store) (i32.const 0) (i32.const 48))
+    (local.get $store))
+
+  (func $storeRelease (param $store i32)
+    (if (i32.eqz (local.get $store)) (then (return)))
+    (call $free (i32.load offset=0 (local.get $store)))
+    (call $free (i32.load offset=12 (local.get $store)))
+    (call $free (i32.load offset=24 (local.get $store)))
+    (call $free (i32.load offset=40 (local.get $store)))
+    (call $free (local.get $store)))
+
+  (func $storeArena (param $store i32) (result i32) (i32.load offset=12 (local.get $store)))
+
+  ;; Whether two stores hold the same fields with the same values: the
+  ;; same entry count, entry bytes and arena bytes. Builds from the same
+  ;; inputs reserve the arena in the same order, so equal content means
+  ;; equal bytes; unequal bytes with equal content only cost a serial.
+  (func $storeEquals (param $a i32) (param $b i32) (result i32)
+    (if (i32.or (i32.eqz (local.get $a)) (i32.eqz (local.get $b))) (then (return (i32.eq (local.get $a) (local.get $b)))))
+    (if (i32.ne (i32.load offset=4 (local.get $a)) (i32.load offset=4 (local.get $b))) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=16 (local.get $a)) (i32.load offset=16 (local.get $b))) (then (return (i32.const 0))))
+    (if (call $bytesDiffer (i32.load offset=0 (local.get $a)) (i32.load offset=0 (local.get $b)) (i32.mul (i32.load offset=4 (local.get $a)) (i32.const 40)))
+      (then (return (i32.const 0))))
+    (i32.eqz (call $bytesDiffer (i32.load offset=12 (local.get $a)) (i32.load offset=12 (local.get $b)) (i32.load offset=16 (local.get $a)))))
+
+  ;; Reserves $length arena bytes (8-aligned) and returns their offset.
+  (func $storeReserve (param $store i32) (param $length i32) (result i32)
+    (local $offset i32)
+    (local $needed i32)
+    (local $capacity i32)
+    (local $grown i32)
+    (local.set $offset (i32.and (i32.add (i32.load offset=16 (local.get $store)) (i32.const 7)) (i32.const -8)))
+    (local.set $needed (i32.add (local.get $offset) (local.get $length)))
+    (if (i32.gt_u (local.get $needed) (i32.load offset=20 (local.get $store)))
+      (then
+        (local.set $capacity (select (i32.load offset=20 (local.get $store)) (i32.const 512)
+          (i32.gt_u (i32.load offset=20 (local.get $store)) (i32.const 0))))
+        (block $enough
+          (loop $double
+            (br_if $enough (i32.ge_u (local.get $capacity) (local.get $needed)))
+            (local.set $capacity (i32.mul (local.get $capacity) (i32.const 2)))
+            (br $double)))
+        (local.set $grown (call $allocate (local.get $capacity)))
+        (if (i32.load offset=12 (local.get $store))
+          (then
+            (memory.copy (local.get $grown) (i32.load offset=12 (local.get $store)) (i32.load offset=16 (local.get $store)))
+            (call $free (i32.load offset=12 (local.get $store)))))
+        (i32.store offset=12 (local.get $store) (local.get $grown))
+        (i32.store offset=20 (local.get $store) (local.get $capacity))))
+    ;; The alignment gap is zeroed with the reservation so two builds from
+    ;; the same inputs are byte-identical ($storeEquals).
+    (memory.fill (i32.add (i32.load offset=12 (local.get $store)) (i32.load offset=16 (local.get $store))) (i32.const 0)
+      (i32.sub (local.get $needed) (i32.load offset=16 (local.get $store))))
+    (i32.store offset=16 (local.get $store) (local.get $needed))
+    (local.get $offset))
+
+  (func $storeCopyBytes (param $store i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $offset i32)
+    (local.set $offset (call $storeReserve (local.get $store) (local.get $length)))
+    (memory.copy (i32.add (call $storeArena (local.get $store)) (local.get $offset)) (local.get $pointer) (local.get $length))
+    (local.get $offset))
+
+  ;; Copies a slot to $target (an arena offset) with its string bytes moved
+  ;; into the arena. Reserve before copying: the arena may move.
+  (func $storeWriteSlot (param $store i32) (param $target i32) (param $slot i32)
+    (local $stringOffset i32)
+    (local $length i32)
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (local.set $stringOffset (i32.const 0))
+    (if (local.get $length)
+      (then (local.set $stringOffset (call $storeCopyBytes (local.get $store) (i32.load offset=52 (local.get $slot)) (local.get $length)))))
+    (memory.copy (i32.add (call $storeArena (local.get $store)) (local.get $target)) (local.get $slot) (i32.const 64))
+    (i32.store offset=52 (i32.add (call $storeArena (local.get $store)) (local.get $target)) (local.get $stringOffset)))
+
+  ;; Copies a slot that already lives in an arena (its string offset is
+  ;; relative to $sourceArena) into this store.
+  (func $storeCopySlot (param $store i32) (param $target i32) (param $sourceArena i32) (param $sourceOffset i32)
+    (local $stringOffset i32)
+    (local $length i32)
+    (local $source i32)
+    (local $same i32)
+    ;; A copy within one store must re-derive the arena after it grows.
+    (local.set $same (i32.eq (local.get $sourceArena) (call $storeArena (local.get $store))))
+    (local.set $source (i32.add (local.get $sourceArena) (local.get $sourceOffset)))
+    (local.set $length (i32.load offset=56 (local.get $source)))
+    (local.set $stringOffset (i32.const 0))
+    (if (local.get $length)
+      (then
+        (local.set $stringOffset (call $storeCopyBytes (local.get $store)
+          (i32.add (local.get $sourceArena) (i32.load offset=52 (local.get $source))) (local.get $length)))
+        (if (local.get $same) (then (local.set $sourceArena (call $storeArena (local.get $store)))))))
+    (local.set $source (i32.add (local.get $sourceArena) (local.get $sourceOffset)))
+    (memory.copy (i32.add (call $storeArena (local.get $store)) (local.get $target)) (local.get $source) (i32.const 64))
+    (i32.store offset=52 (i32.add (call $storeArena (local.get $store)) (local.get $target)) (local.get $stringOffset)))
+
+  (func $storeEntryAt (param $store i32) (param $index i32) (result i32)
+    (i32.add (i32.load offset=0 (local.get $store)) (i32.mul (local.get $index) (i32.const 40))))
+
+  ;; The entry of a field, or 0 when the field is absent: a removed entry
+  ;; (kind 0) reads as absent.
+  (func $storeFind (param $store i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $storeEntryFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (select (local.get $entry) (i32.const 0) (i32.load offset=8 (local.get $entry))))
+
+  ;; The entry of a field, a removed one included, or 0. A store of 12 or
+  ;; more entries keeps a hash index of its names (header 40 and 44,
+  ;; $storeIndexBuild); a smaller one is scanned.
+  (func $storeEntryFind (param $store i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $index i32)
+    (local $entry i32)
+    (local $mask i32)
+    (local $value i32)
+    (if (i32.ge_u (i32.load offset=4 (local.get $store)) (i32.const 12))
+      (then
+        (if (i32.eqz (i32.load offset=40 (local.get $store))) (then (call $storeIndexBuild (local.get $store))))
+        (local.set $mask (i32.sub (i32.load offset=44 (local.get $store)) (i32.const 1)))
+        (local.set $index (i32.and (call $storeNameHash (local.get $namePointer) (local.get $nameLength)) (local.get $mask)))
+        (loop $probe
+          (local.set $value (i32.load (i32.add (i32.load offset=40 (local.get $store)) (i32.shl (local.get $index) (i32.const 2)))))
+          (if (i32.eqz (local.get $value)) (then (return (i32.const 0))))
+          (local.set $entry (call $storeEntryAt (local.get $store) (i32.sub (local.get $value) (i32.const 1))))
+          (if (call $stringsEqual (i32.add (call $storeArena (local.get $store)) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry))
+              (local.get $namePointer) (local.get $nameLength))
+            (then (return (local.get $entry))))
+          (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1)) (local.get $mask)))
+          (br $probe))))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $store))))
+        (local.set $entry (call $storeEntryAt (local.get $store) (local.get $index)))
+        (if (call $stringsEqual (i32.add (call $storeArena (local.get $store)) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry))
+            (local.get $namePointer) (local.get $nameLength))
+          (then (return (local.get $entry))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.const 0))
+
+  ;; FNV-1a over a field name.
+  (func $storeNameHash (param $pointer i32) (param $length i32) (result i32)
+    (local $hash i32) (local $end i32)
+    (local.set $hash (i32.const 0x811c9dc5))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $hash (i32.mul (i32.xor (local.get $hash) (i32.load8_u (local.get $pointer))) (i32.const 0x01000193)))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $bytes)))
+    (local.get $hash))
+
+  ;; Puts entry $entryIndex into the store's index (open addressing; slot
+  ;; value entry index + 1, 0 empty).
+  (func $storeIndexInsert (param $store i32) (param $entryIndex i32)
+    (local $entry i32) (local $mask i32) (local $slot i32)
+    (local.set $entry (call $storeEntryAt (local.get $store) (local.get $entryIndex)))
+    (local.set $mask (i32.sub (i32.load offset=44 (local.get $store)) (i32.const 1)))
+    (local.set $slot (i32.and (call $storeNameHash (i32.add (call $storeArena (local.get $store)) (i32.load (local.get $entry)))
+      (i32.load offset=4 (local.get $entry))) (local.get $mask)))
+    (block $placed (loop $probe
+      (br_if $placed (i32.eqz (i32.load (i32.add (i32.load offset=40 (local.get $store)) (i32.shl (local.get $slot) (i32.const 2))))))
+      (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (local.get $mask)))
+      (br $probe)))
+    (i32.store (i32.add (i32.load offset=40 (local.get $store)) (i32.shl (local.get $slot) (i32.const 2)))
+      (i32.add (local.get $entryIndex) (i32.const 1))))
+
+  ;; Builds the store's index with at least two slots for each entry.
+  (func $storeIndexBuild (param $store i32)
+    (local $capacity i32) (local $index i32)
+    (local.set $capacity (i32.const 32))
+    (block $sized (loop $double
+      (br_if $sized (i32.ge_u (local.get $capacity) (i32.shl (i32.load offset=4 (local.get $store)) (i32.const 1))))
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+      (br $double)))
+    (call $free (i32.load offset=40 (local.get $store)))
+    (i32.store offset=40 (local.get $store) (call $allocate (i32.shl (local.get $capacity) (i32.const 2))))
+    (memory.fill (i32.load offset=40 (local.get $store)) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 2)))
+    (i32.store offset=44 (local.get $store) (local.get $capacity))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $store))))
+      (call $storeIndexInsert (local.get $store) (local.get $index))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries))))
+
+  ;; The entry for a field, created (kind 0) when absent.
+  (func $storeEntry (param $store i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $entry i32)
+    (local $count i32)
+    (local $capacity i32)
+    (local $grown i32)
+    (local $nameOffset i32)
+    (local.set $entry (call $storeEntryFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (if (local.get $entry) (then
+      (i32.store offset=36 (local.get $entry) (i32.const 0))
+      (return (local.get $entry))))
+    (local.set $count (i32.load offset=4 (local.get $store)))
+    (if (i32.ge_u (local.get $count) (i32.load offset=8 (local.get $store)))
+      (then
+        (local.set $capacity (select (i32.mul (i32.load offset=8 (local.get $store)) (i32.const 2)) (i32.const 16)
+          (i32.gt_u (i32.load offset=8 (local.get $store)) (i32.const 0))))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 40))))
+        (if (i32.load offset=0 (local.get $store))
+          (then
+            (memory.copy (local.get $grown) (i32.load offset=0 (local.get $store)) (i32.mul (local.get $count) (i32.const 40)))
+            (call $free (i32.load offset=0 (local.get $store)))))
+        (i32.store offset=0 (local.get $store) (local.get $grown))
+        (i32.store offset=8 (local.get $store) (local.get $capacity))))
+    (local.set $nameOffset (call $storeCopyBytes (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (local.set $entry (call $storeEntryAt (local.get $store) (local.get $count)))
+    (memory.fill (local.get $entry) (i32.const 0) (i32.const 40))
+    (i32.store offset=0 (local.get $entry) (local.get $nameOffset))
+    (i32.store offset=4 (local.get $entry) (local.get $nameLength))
+    (i32.store offset=4 (local.get $store) (i32.add (local.get $count) (i32.const 1)))
+    ;; A store with an index keeps it whole: insert, or rebuild once half full.
+    (if (i32.load offset=40 (local.get $store))
+      (then
+        (if (i32.gt_u (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 1)) (i32.load offset=44 (local.get $store)))
+          (then (call $storeIndexBuild (local.get $store)))
+          (else (call $storeIndexInsert (local.get $store) (local.get $count))))))
+    (local.get $entry))
+
+  ;; Removes a field (kind 0 entries read as absent).
+  (func $storeDelete (param $store i32) (param $namePointer i32) (param $nameLength i32)
+    (local $entry i32)
+    (local.set $entry (call $storeFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (if (local.get $entry) (then (i32.store offset=8 (local.get $entry) (i32.const 0)))))
+
+  (func $storeSetScalar (param $store i32) (param $namePointer i32) (param $nameLength i32) (param $slot i32)
+    (local $entry i32)
+    (local $payload i32)
+    (local.set $payload (call $storeReserve (local.get $store) (i32.const 64)))
+    (call $storeWriteSlot (local.get $store) (local.get $payload) (local.get $slot))
+    (local.set $entry (call $storeEntry (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (i32.store offset=8 (local.get $entry) (i32.const 1))
+    (i32.store offset=12 (local.get $entry) (local.get $payload)))
+
+  ;; A keyword string value (for the auto margin sentinels).
+  (func $storeSetKeyword (param $store i32) (param $namePointer i32) (param $nameLength i32) (param $textPointer i32) (param $textLength i32)
+    (local $slot i32)
+    (local.set $slot (call $allocateTransient (i32.const 64)))
+    (memory.fill (local.get $slot) (i32.const 0) (i32.const 64))
+    (i32.store offset=0 (local.get $slot) (i32.const 2))
+    (i32.store offset=4 (local.get $slot) (i32.const 4))
+    (i32.store offset=52 (local.get $slot) (local.get $textPointer))
+    (i32.store offset=56 (local.get $slot) (local.get $textLength))
+    (call $storeSetScalar (local.get $store) (local.get $namePointer) (local.get $nameLength) (local.get $slot)))
+
+  (func $storeSetKind (param $store i32) (param $namePointer i32) (param $nameLength i32) (param $kind i32)
+    (local $entry i32)
+    (local.set $entry (call $storeEntry (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (i32.store offset=8 (local.get $entry) (local.get $kind))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
+    (i32.store offset=16 (local.get $entry) (i32.const 0))
+    (i32.store offset=28 (local.get $entry) (i32.const 0)))
+
+  ;; Sets member $side of a field. A whole-field value (a scalar or an
+  ;; empty object) spreads to the members before one member changes;
+  ;; border-style members start none, its initial value.
+  (func $storeSetMember (param $store i32) (param $namePointer i32) (param $nameLength i32) (param $side i32) (param $slot i32)
+    (local $entry i32)
+    (local $payload i32)
+    (local $previousKind i32)
+    (local $previousPayload i32)
+    (local $fill i32)
+    (local.set $entry (call $storeEntry (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (local.set $previousKind (i32.load offset=8 (local.get $entry)))
+    (local.set $previousPayload (i32.load offset=12 (local.get $entry)))
+    (if (i32.ne (local.get $previousKind) (i32.const 2))
+      (then
+        (local.set $payload (call $storeReserve (local.get $store) (global.get $storeMembersSize)))
+        (local.set $fill (i32.const 0))
+        (if (i32.eq (local.get $previousKind) (i32.const 1))
+          (then
+            (local.set $fill (i32.const 1))
+            (call $storeCopySlot (local.get $store) (i32.add (local.get $payload) (i32.const 276)) (call $storeArena (local.get $store)) (local.get $previousPayload))))
+        (if (i32.or (i32.eq (local.get $previousKind) (i32.const 4)) (i32.eq (local.get $previousKind) (i32.const 5)))
+          (then (local.set $fill (i32.const 2))))
+        (if (i32.or (i32.eq (local.get $previousKind) (i32.const 3)) (i32.eq (local.get $previousKind) (i32.const 6)))
+          (then (local.set $fill (i32.const 2))))
+        (if (i32.and (i32.eqz (local.get $previousKind))
+            (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03606900) (i32.const 11)))
+          (then
+            (local.set $fill (i32.const 1))
+            (local.set $previousPayload (call $storeCopyBytes (local.get $store) (i32.const 0x03602920) (i32.const 4)))
+            (i32.store (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $payload) (i32.const 276))) (i32.const 2))
+            (i32.store offset=4 (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $payload) (i32.const 276))) (i32.const 4))
+            (i32.store offset=52 (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $payload) (i32.const 276))) (local.get $previousPayload))
+            (i32.store offset=56 (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $payload) (i32.const 276))) (i32.const 4))))
+        (i32.store offset=8 (local.get $entry) (i32.const 2))
+        (i32.store offset=12 (local.get $entry) (local.get $payload))
+        (i32.store offset=16 (local.get $entry) (local.get $fill)))
+      (else (local.set $payload (local.get $previousPayload))))
+    (call $storeWriteSlot (local.get $store) (i32.add (local.get $payload) (i32.add (i32.mul (local.get $side) (i32.const 68)) (i32.const 4))) (local.get $slot))
+    (i32.store (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $payload) (i32.mul (local.get $side) (i32.const 68)))) (i32.const 1)))
+
+  ;; Resets member $side of a field to its initial value: the member reads
+  ;; absent. A whole-field value spreads to the other members first, and a
+  ;; fill that the other members read becomes their own value.
+  (func $storeClearMember (param $store i32) (param $namePointer i32) (param $nameLength i32) (param $side i32)
+    (local $entry i32) (local $slot i32) (local $arena i32) (local $payload i32) (local $member i32)
+    (local.set $entry (call $storeFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (if (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 1))
+      (then
+        ;; A transient copy of the scalar slot, its string as an absolute
+        ;; pointer, as storeSetMember takes a slot.
+        (local.set $slot (call $allocateTransient (i32.const 64)))
+        (memory.copy (local.get $slot) (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))) (i32.const 64))
+        (if (i32.load offset=56 (local.get $slot))
+          (then (i32.store offset=52 (local.get $slot) (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))))
+        (call $storeSetMember (local.get $store) (local.get $namePointer) (local.get $nameLength) (local.get $side) (local.get $slot))
+        (local.set $entry (call $storeFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 2)) (then (return)))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (local.set $payload (i32.add (local.get $arena) (i32.load offset=12 (local.get $entry))))
+    (if (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 1))
+      (then
+        (block $done (loop $members
+          (br_if $done (i32.ge_u (local.get $member) (i32.const 4)))
+          (if (i32.eqz (i32.load (i32.add (local.get $payload) (i32.mul (local.get $member) (i32.const 68)))))
+            (then
+              (memory.copy (i32.add (local.get $payload) (i32.add (i32.mul (local.get $member) (i32.const 68)) (i32.const 4)))
+                (i32.add (local.get $payload) (i32.const 276)) (i32.const 64))
+              (i32.store (i32.add (local.get $payload) (i32.mul (local.get $member) (i32.const 68))) (i32.const 1))))
+          (local.set $member (i32.add (local.get $member) (i32.const 1)))
+          (br $members)))
+        (i32.store offset=16 (local.get $entry) (i32.const 0))))
+    (i32.store (i32.add (local.get $payload) (i32.mul (local.get $side) (i32.const 68))) (i32.const 0)))
+
+
+  (func $storeListItem (param $store i32) (param $entry i32) (param $index i32) (result i32)
+    (local $count i32)
+    (local $items i32)
+    (local $grown i32)
+    (local.set $count (i32.load offset=28 (local.get $entry)))
+    (if (i32.ge_u (local.get $index) (local.get $count))
+      (then
+        (local.set $grown (call $storeReserve (local.get $store) (i32.mul (i32.add (local.get $index) (i32.const 1)) (global.get $storeItemSize))))
+        (if (local.get $count)
+          (then
+            (memory.copy (i32.add (call $storeArena (local.get $store)) (local.get $grown))
+              (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry)))
+              (i32.mul (local.get $count) (global.get $storeItemSize)))))
+        (i32.store offset=12 (local.get $entry) (local.get $grown))
+        (i32.store offset=28 (local.get $entry) (i32.add (local.get $index) (i32.const 1)))))
+    (i32.add (i32.load offset=12 (local.get $entry)) (i32.mul (local.get $index) (global.get $storeItemSize))))
+
+  ;; Appends a slot to an item's sub-list (stops at offset 132, components
+  ;; at 140). Sub-lists reallocate on growth.
+  (func $storeItemAppend (param $store i32) (param $item i32) (param $listField i32) (param $slot i32)
+    (local $count i32)
+    (local $grown i32)
+    (local $arena i32)
+    (local.set $arena (call $storeArena (local.get $store)))
+    (local.set $count (i32.load (i32.add (local.get $arena) (i32.add (local.get $item) (i32.add (local.get $listField) (i32.const 4))))))
+    (local.set $grown (call $storeReserve (local.get $store) (i32.mul (i32.add (local.get $count) (i32.const 1)) (i32.const 64))))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (if (local.get $count)
+      (then
+        (memory.copy (i32.add (local.get $arena) (local.get $grown))
+          (i32.add (local.get $arena) (i32.load (i32.add (local.get $arena) (i32.add (local.get $item) (local.get $listField)))))
+          (i32.mul (local.get $count) (i32.const 64)))))
+    (call $storeWriteSlot (local.get $store) (i32.add (local.get $grown) (i32.mul (local.get $count) (i32.const 64))) (local.get $slot))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (i32.store (i32.add (local.get $arena) (i32.add (local.get $item) (local.get $listField))) (local.get $grown))
+    (i32.store (i32.add (local.get $arena) (i32.add (local.get $item) (i32.add (local.get $listField) (i32.const 4)))) (i32.add (local.get $count) (i32.const 1))))
+
+  ;; Applies one list slot (kind 7 or 8). Value kinds 12 (gradient size),
+  ;; 13/20 (gradient stop), and 15 (transform continuation) extend the item
+  ;; at the slot's index; every other slot is the item.
+  (func $storeApplyListSlot (param $store i32) (param $slot i32) (param $declarationText i32) (param $declarationLength i32)
+    (local $entry i32)
+    (local $item i32)
+    (local $valueKind i32)
+    (local $arena i32)
+    (local $flags i32)
+    ;; One declaration may fill several list fields (the transition and
+    ;; animation shorthands); a field's list restarts when a different
+    ;; declaration touches it.
+    (local.set $entry (call $storeEntry (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot))))
+    (if (i32.or (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3))
+        (i32.ne (i32.load offset=32 (local.get $entry)) (i32.load offset=60 (local.get $slot))))
+      (then
+        (i32.store offset=32 (local.get $entry) (i32.load offset=60 (local.get $slot)))
+        (i32.store offset=8 (local.get $entry) (i32.const 3))
+        (i32.store offset=12 (local.get $entry) (i32.const 0))
+        (i32.store offset=28 (local.get $entry) (i32.const 0))
+        (local.set $flags (select (i32.const 1) (i32.const 0) (i32.eq (i32.load (local.get $slot)) (i32.const 8))))
+        (if (call $stringsEqual (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (i32.const 0x03606920) (i32.const 9))
+          (then (local.set $flags (i32.or (local.get $flags) (i32.const 2)))))
+        (i32.store offset=16 (local.get $entry) (local.get $flags))
+        (i32.store offset=20 (local.get $entry) (call $storeCopyBytes (local.get $store) (local.get $declarationText) (local.get $declarationLength)))
+        (i32.store offset=24 (local.get $entry) (local.get $declarationLength))))
+    (local.set $item (call $storeListItem (local.get $store) (local.get $entry) (i32.load offset=48 (local.get $slot))))
+    (local.set $valueKind (i32.load offset=4 (local.get $slot)))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (if (i32.eq (local.get $valueKind) (i32.const 12))
+      (then
+        (call $storeWriteSlot (local.get $store) (i32.add (local.get $item) (i32.const 68)) (local.get $slot))
+        (local.set $arena (call $storeArena (local.get $store)))
+        (i32.store (i32.add (local.get $arena) (local.get $item)) (i32.or (i32.load (i32.add (local.get $arena) (local.get $item))) (i32.const 2)))
+        (return)))
+    (if (i32.or (i32.eq (local.get $valueKind) (i32.const 13)) (i32.eq (local.get $valueKind) (i32.const 20)))
+      (then
+        (call $storeItemAppend (local.get $store) (local.get $item) (i32.const 132) (local.get $slot))
+        (local.set $arena (call $storeArena (local.get $store)))
+        (i32.store (i32.add (local.get $arena) (local.get $item)) (i32.or (i32.load (i32.add (local.get $arena) (local.get $item))) (i32.const 4)))
+        (return)))
+    (if (i32.eq (local.get $valueKind) (i32.const 15))
+      (then
+        (call $storeItemAppend (local.get $store) (local.get $item) (i32.const 140) (local.get $slot))
+        (local.set $arena (call $storeArena (local.get $store)))
+        (i32.store (i32.add (local.get $arena) (local.get $item)) (i32.or (i32.load (i32.add (local.get $arena) (local.get $item))) (i32.const 8)))
+        (return)))
+    (call $storeWriteSlot (local.get $store) (i32.add (local.get $item) (i32.const 4)) (local.get $slot))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (i32.store (i32.add (local.get $arena) (local.get $item)) (i32.or (i32.load (i32.add (local.get $arena) (local.get $item))) (i32.const 1))))
+
+  ;; Appends a piece to a concatenation (kind 10); a new declaration
+  ;; restarts the text.
+  (global $storeConcatDeclaration (mut i32) (i32.const -1))
+  (func $storeAppendPiece (param $store i32) (param $slot i32)
+    (local $entry i32)
+    (local $count i32)
+    (local $grown i32)
+    (local.set $entry (call $storeEntry (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot))))
+    (if (i32.or (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 6))
+        (i32.ne (global.get $storeConcatDeclaration) (i32.load offset=60 (local.get $slot))))
+      (then
+        (global.set $storeConcatDeclaration (i32.load offset=60 (local.get $slot)))
+        (i32.store offset=8 (local.get $entry) (i32.const 6))
+        (i32.store offset=12 (local.get $entry) (i32.const 0))
+        (i32.store offset=28 (local.get $entry) (i32.const 0))))
+    (local.set $count (i32.load offset=28 (local.get $entry)))
+    (local.set $grown (call $storeReserve (local.get $store) (i32.mul (i32.add (local.get $count) (i32.const 1)) (i32.const 64))))
+    (if (local.get $count)
+      (then
+        (memory.copy (i32.add (call $storeArena (local.get $store)) (local.get $grown))
+          (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry)))
+          (i32.mul (local.get $count) (i32.const 64)))))
+    (call $storeWriteSlot (local.get $store) (i32.add (local.get $grown) (i32.mul (local.get $count) (i32.const 64))) (local.get $slot))
+    (i32.store offset=12 (local.get $entry) (local.get $grown))
+    (i32.store offset=28 (local.get $entry) (i32.add (local.get $count) (i32.const 1))))
+
+  (func $storeRecordDropped (param $store i32) (param $declaration i32)
+    (local $count i32)
+    (local $capacity i32)
+    (local $grown i32)
+    (local.set $count (i32.load offset=28 (local.get $store)))
+    (if (i32.ge_u (local.get $count) (i32.load offset=32 (local.get $store)))
+      (then
+        (local.set $capacity (select (i32.mul (i32.load offset=32 (local.get $store)) (i32.const 2)) (i32.const 8)
+          (i32.gt_u (i32.load offset=32 (local.get $store)) (i32.const 0))))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 4))))
+        (if (i32.load offset=24 (local.get $store))
+          (then
+            (memory.copy (local.get $grown) (i32.load offset=24 (local.get $store)) (i32.mul (local.get $count) (i32.const 4)))
+            (call $free (i32.load offset=24 (local.get $store)))))
+        (i32.store offset=24 (local.get $store) (local.get $grown))
+        (i32.store offset=32 (local.get $store) (local.get $capacity))))
+    (i32.store (i32.add (i32.load offset=24 (local.get $store)) (i32.mul (local.get $count) (i32.const 4))) (local.get $declaration))
+    (i32.store offset=28 (local.get $store) (i32.add (local.get $count) (i32.const 1))))
+
+  ;; Deep-copies one entry of the parent's store into this store under the
+  ;; same name.
+  (func $storeCopyEntry (param $store i32) (param $sourceStore i32) (param $source i32)
+    (local $sourceArena i32)
+    (local $entry i32)
+    (local $kind i32)
+    (local $payload i32)
+    (local $index i32)
+    (local $count i32)
+    (local $sourceItem i32)
+    (local $item i32)
+    (local $flags i32)
+    (local $subIndex i32)
+    (local $subCount i32)
+    (local $sub i32)
+    (local.set $sourceArena (call $storeArena (local.get $sourceStore)))
+    (local.set $kind (i32.load offset=8 (local.get $source)))
+    (if (i32.eqz (local.get $kind)) (then (return)))
+    (if (i32.and (i32.load offset=36 (local.get $source)) (i32.const 1)) (then (return)))
+    (local.set $entry (call $storeEntry (local.get $store)
+      (i32.add (local.get $sourceArena) (i32.load (local.get $source))) (i32.load offset=4 (local.get $source))))
+    (i32.store offset=8 (local.get $entry) (local.get $kind))
+    (i32.store offset=32 (local.get $entry) (i32.const -1))
+    (i32.store offset=16 (local.get $entry) (i32.load offset=16 (local.get $source)))
+    (i32.store offset=28 (local.get $entry) (i32.load offset=28 (local.get $source)))
+    (i32.store offset=24 (local.get $entry) (i32.load offset=24 (local.get $source)))
+    (if (i32.load offset=24 (local.get $source))
+      (then
+        (i32.store offset=20 (local.get $entry)
+          (call $storeCopyBytes (local.get $store) (i32.add (local.get $sourceArena) (i32.load offset=20 (local.get $source))) (i32.load offset=24 (local.get $source))))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (local.set $payload (call $storeReserve (local.get $store) (i32.const 64)))
+        (call $storeCopySlot (local.get $store) (local.get $payload) (local.get $sourceArena) (i32.load offset=12 (local.get $source)))
+        (i32.store offset=12 (local.get $entry) (local.get $payload))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (local.set $payload (call $storeReserve (local.get $store) (global.get $storeMembersSize)))
+        (block $done
+          (loop $members
+            (br_if $done (i32.ge_u (local.get $index) (i32.const 4)))
+            (if (i32.load (i32.add (local.get $sourceArena) (i32.add (i32.load offset=12 (local.get $source)) (i32.mul (local.get $index) (i32.const 68)))))
+              (then
+                (i32.store (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $payload) (i32.mul (local.get $index) (i32.const 68)))) (i32.const 1))
+                (call $storeCopySlot (local.get $store) (i32.add (local.get $payload) (i32.add (i32.mul (local.get $index) (i32.const 68)) (i32.const 4)))
+                  (local.get $sourceArena) (i32.add (i32.load offset=12 (local.get $source)) (i32.add (i32.mul (local.get $index) (i32.const 68)) (i32.const 4))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $members)))
+        (if (i32.eq (i32.load offset=16 (local.get $source)) (i32.const 1))
+          (then
+            (call $storeCopySlot (local.get $store) (i32.add (local.get $payload) (i32.const 276))
+              (local.get $sourceArena) (i32.add (i32.load offset=12 (local.get $source)) (i32.const 276)))))
+        (i32.store offset=12 (local.get $entry) (local.get $payload))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 6))
+      (then
+        (local.set $count (i32.load offset=28 (local.get $source)))
+        (local.set $payload (call $storeReserve (local.get $store) (i32.mul (local.get $count) (i32.const 64))))
+        (block $done
+          (loop $pieces
+            (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+            (call $storeCopySlot (local.get $store) (i32.add (local.get $payload) (i32.mul (local.get $index) (i32.const 64)))
+              (local.get $sourceArena) (i32.add (i32.load offset=12 (local.get $source)) (i32.mul (local.get $index) (i32.const 64))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $pieces)))
+        (i32.store offset=12 (local.get $entry) (local.get $payload))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then
+        (local.set $count (i32.load offset=28 (local.get $source)))
+        (local.set $payload (call $storeReserve (local.get $store) (i32.mul (local.get $count) (global.get $storeItemSize))))
+        (i32.store offset=12 (local.get $entry) (local.get $payload))
+        (block $done
+          (loop $items
+            (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+            (local.set $sourceItem (i32.add (i32.load offset=12 (local.get $source)) (i32.mul (local.get $index) (global.get $storeItemSize))))
+            (local.set $item (i32.add (local.get $payload) (i32.mul (local.get $index) (global.get $storeItemSize))))
+            (local.set $flags (i32.load (i32.add (local.get $sourceArena) (local.get $sourceItem))))
+            (i32.store (i32.add (call $storeArena (local.get $store)) (local.get $item)) (local.get $flags))
+            (if (i32.and (local.get $flags) (i32.const 1))
+              (then (call $storeCopySlot (local.get $store) (i32.add (local.get $item) (i32.const 4)) (local.get $sourceArena) (i32.add (local.get $sourceItem) (i32.const 4)))))
+            (if (i32.and (local.get $flags) (i32.const 2))
+              (then (call $storeCopySlot (local.get $store) (i32.add (local.get $item) (i32.const 68)) (local.get $sourceArena) (i32.add (local.get $sourceItem) (i32.const 68)))))
+            (local.set $subIndex (i32.const 132))
+            (block $subLists
+              (loop $each
+                (br_if $subLists (i32.gt_u (local.get $subIndex) (i32.const 140)))
+                (local.set $subCount (i32.load (i32.add (local.get $sourceArena) (i32.add (local.get $sourceItem) (i32.add (local.get $subIndex) (i32.const 4))))))
+                (if (local.get $subCount)
+                  (then
+                    (local.set $sub (call $storeReserve (local.get $store) (i32.mul (local.get $subCount) (i32.const 64))))
+                    (local.set $count (i32.const 0))
+                    (block $copied
+                      (loop $slots
+                        (br_if $copied (i32.ge_u (local.get $count) (local.get $subCount)))
+                        (call $storeCopySlot (local.get $store) (i32.add (local.get $sub) (i32.mul (local.get $count) (i32.const 64)))
+                          (local.get $sourceArena)
+                          (i32.add (i32.load (i32.add (local.get $sourceArena) (i32.add (local.get $sourceItem) (local.get $subIndex)))) (i32.mul (local.get $count) (i32.const 64))))
+                        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+                        (br $slots)))
+                    (local.set $count (i32.load offset=28 (local.get $source)))
+                    (i32.store (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $item) (local.get $subIndex))) (local.get $sub))
+                    (i32.store (i32.add (call $storeArena (local.get $store)) (i32.add (local.get $item) (i32.add (local.get $subIndex) (i32.const 4)))) (local.get $subCount))))
+                (local.set $subIndex (i32.add (local.get $subIndex) (i32.const 8)))
+                (br $each)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $items)))
+        (return))))
+
+  ;; Inherited field names, length-prefixed, in five lists: the list at
+  ;; 0x036ef340, the font longhands of font-features.watpart at
+  ;; 0x036f0d40, the list of color-scheme.watpart at 0x036d9470, the
+  ;; text-wrap longhands at 0x036d4990 (fields.watpart) and the SVG
+  ;; properties at 0x036bc000 (SVG 2 §13 and §11.10.1, CSS Inline 3 §4.1:
+  ;; the markers, shape-rendering, text-anchor and dominant-baseline),
+  ;; interpolate-size at 0x03602210 (CSS Values 5 §8.1), caret-shape and
+  ;; caret-animation at 0x03602260 (CSS UI 4 §6.2), and
+  ;; list-style-image (layout-shorthands.watpart).
+  ;; A store inherits through each entry of its parent's store, so the
+  ;; verdict of each name is kept in a table: 1024 slots of 16 bytes (name
+  ;; copy pointer, name length, name hash, verdict). A name whose probe
+  ;; passes 16 slots, as custom property names may when there are many,
+  ;; takes the lists each time.
+  (global $storeInheritedTable (mut i32) (i32.const 0))
+  (func $storeIsInherited (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $hash i32) (local $slot i32) (local $probe i32) (local $entry i32) (local $verdict i32) (local $copy i32)
+    (if (i32.eqz (global.get $storeInheritedTable))
+      (then
+        (global.set $storeInheritedTable (call $allocate (i32.const 16384)))
+        (memory.fill (global.get $storeInheritedTable) (i32.const 0) (i32.const 16384))))
+    (local.set $hash (call $storeNameHash (local.get $namePointer) (local.get $nameLength)))
+    (local.set $slot (local.get $hash))
+    (block $miss
+      (loop $probes
+        (br_if $miss (i32.ge_u (local.get $probe) (i32.const 16)))
+        (local.set $entry (i32.add (global.get $storeInheritedTable)
+          (i32.shl (i32.and (local.get $slot) (i32.const 1023)) (i32.const 4))))
+        (if (i32.eqz (i32.load (local.get $entry)))
+          (then
+            (local.set $verdict (call $storeIsInheritedListed (local.get $namePointer) (local.get $nameLength)))
+            (local.set $copy (call $allocate (select (local.get $nameLength) (i32.const 1) (local.get $nameLength))))
+            (memory.copy (local.get $copy) (local.get $namePointer) (local.get $nameLength))
+            (i32.store (local.get $entry) (local.get $copy))
+            (i32.store offset=4 (local.get $entry) (local.get $nameLength))
+            (i32.store offset=8 (local.get $entry) (local.get $hash))
+            (i32.store offset=12 (local.get $entry) (local.get $verdict))
+            (return (local.get $verdict))))
+        (if (i32.eq (i32.load offset=8 (local.get $entry)) (local.get $hash))
+          (then
+            (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+                (local.get $namePointer) (local.get $nameLength))
+              (then (return (i32.load offset=12 (local.get $entry)))))))
+        (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+        (local.set $probe (i32.add (local.get $probe) (i32.const 1)))
+        (br $probes)))
+    (call $storeIsInheritedListed (local.get $namePointer) (local.get $nameLength)))
+  (func $storeIsInheritedListed (param $namePointer i32) (param $nameLength i32) (result i32)
+    (i32.or
+      (i32.or
+        (i32.or
+          (call $storeNameListed (i32.const 0x036ef340) (local.get $namePointer) (local.get $nameLength))
+          (call $storeNameListed (i32.const 0x036f0d40) (local.get $namePointer) (local.get $nameLength)))
+        (i32.or
+          (i32.or
+            (call $storeNameListed (i32.const 0x036d9470) (local.get $namePointer) (local.get $nameLength))
+            (call $storeNameListed (i32.const 0x036d4990) (local.get $namePointer) (local.get $nameLength)))
+          (i32.or
+            (call $storeNameListed (i32.const 0x036bc000) (local.get $namePointer) (local.get $nameLength))
+            (call $storeAddedInherited (local.get $namePointer) (local.get $nameLength)))))
+      (call $layoutInheritedField (local.get $namePointer) (local.get $nameLength))))
+  ;; interpolate-size, the inherited property of CSS Values 5 §8.1.
+  (data (i32.const 0x03602210) "\0finterpolateSize\00")
+  ;; caret-shape, caret-animation and accent-color (CSS UI 4 §6.2 and
+  ;; §6.3) and -webkit-text-fill-color (Compatibility Standard §5.1),
+  ;; inherited. The names serve as field names: accentColor at 0x0360227b,
+  ;; webkitTextFillColor at 0x03602287.
+  (data (i32.const 0x03602260) "\0acaretShape\0ecaretAnimation\0baccentColor\13webkitTextFillColor\00")
+  ;; forced-color-adjust, print-color-adjust (CSS Color Adjust 1 §3.1, §4)
+  ;; and dynamic-range-limit (CSS Color HDR 1 §4), inherited; the names
+  ;; serve as field names at 0x036022e1, 0x036022f3 and 0x03602304.
+  (data (i32.const 0x036022e0) "\11forcedColorAdjust\10printColorAdjust\11dynamicRangeLimit\00")
+  ;; quotes (CSS Generated Content 3 §4.1), hyphenate-character (CSS Text 4
+  ;; §6.2) and marker-side (CSS Lists 3 §3.2), inherited; the names serve
+  ;; as field names at 0x03602761, 0x03602768 and 0x0360277b.
+  (data (i32.const 0x03602760) "\06quotes\12hyphenateCharacter\0amarkerSide\00")
+  ;; The inherited properties of the lists above, which computed.watpart's
+  ;; $computedIsInherited takes too.
+  (func $storeAddedInherited (param $namePointer i32) (param $nameLength i32) (result i32)
+    (i32.or
+      (i32.or (call $storeNameListed (i32.const 0x03602210) (local.get $namePointer) (local.get $nameLength))
+        (call $storeNameListed (i32.const 0x03602260) (local.get $namePointer) (local.get $nameLength)))
+      (i32.or (call $storeNameListed (i32.const 0x036022e0) (local.get $namePointer) (local.get $nameLength))
+        (call $storeNameListed (i32.const 0x03602760) (local.get $namePointer) (local.get $nameLength)))))
+  (func $storeNameListed (param $cursor i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $length i32)
+    (block $done
+      (loop $names
+        (local.set $length (i32.load8_u (local.get $cursor)))
+        (br_if $done (i32.eqz (local.get $length)))
+        (if (call $stringsEqual (i32.add (local.get $cursor) (i32.const 1)) (local.get $length) (local.get $namePointer) (local.get $nameLength))
+          (then (return (i32.const 1))))
+        (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+        (br $names)))
+    ;; The inherited text paint fields (text-paint-fields.watpart).
+    (call $textPaintInheritedField (local.get $namePointer) (local.get $nameLength)))
+
+  ;; Copies the parent's inherited fields into a fresh store.
+  (func $storeInherit (param $store i32) (param $parentStore i32)
+    (local $index i32)
+    (local $entry i32)
+    (if (i32.eqz (local.get $parentStore)) (then (return)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $parentStore))))
+        (local.set $entry (call $storeEntryAt (local.get $parentStore) (local.get $index)))
+        (if (i32.and (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 0))
+            (call $storeIsInherited (i32.add (call $storeArena (local.get $parentStore)) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry))))
+          (then (call $storeCopyEntry (local.get $store) (local.get $parentStore) (local.get $entry))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries))))
+
+  ;; `font: inherit` copies the parent's font fields; `animation-composition:
+  ;; inherit` copies its list (or the replace default).
+  (func $storeApplyInherit (param $store i32) (param $parentStore i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $cursor i32)
+    (local $length i32)
+    (local $source i32)
+    (local $entry i32)
+    (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03606b00) (i32.const 20))
+      (then
+        (local.set $source (i32.const 0))
+        (if (local.get $parentStore)
+          (then (local.set $source (call $storeFind (local.get $parentStore) (i32.const 0x03606b00) (i32.const 20)))))
+        (if (i32.and (i32.ne (local.get $source) (i32.const 0)) (i32.ne (i32.load offset=8 (local.get $source)) (i32.const 0)))
+          (then (call $storeCopyEntry (local.get $store) (local.get $parentStore) (local.get $source)))
+          (else
+            (local.set $entry (call $storeEntry (local.get $store) (i32.const 0x03606b00) (i32.const 20)))
+            (i32.store offset=8 (local.get $entry) (i32.const 3))
+            (i32.store offset=16 (local.get $entry) (i32.const 0))
+            (i32.store offset=28 (local.get $entry) (i32.const 0))
+            (i32.store offset=20 (local.get $entry) (i32.const 0))
+            (i32.store offset=24 (local.get $entry) (i32.const 0))
+            (call $storeSetListKeyword (local.get $store) (local.get $entry) (i32.const 0x03606b20) (i32.const 7))))
+        (return (i32.const 1))))
+    ;; `font: inherit` takes the parent's value of every longhand that
+    ;; `font` sets (font-features.watpart, 0x036f0c00); a longhand the
+    ;; parent does not hold is its initial value.
+    (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03606840) (i32.const 4))
+      (then
+        (local.set $cursor (i32.const 0x036f0c00))
+        (block $done
+          (loop $names
+            (local.set $length (i32.load8_u (local.get $cursor)))
+            (br_if $done (i32.eqz (local.get $length)))
+            (call $storeDelete (local.get $store) (i32.add (local.get $cursor) (i32.const 1)) (local.get $length))
+            (if (local.get $parentStore)
+              (then
+                (local.set $source (call $storeFind (local.get $parentStore) (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+                (if (local.get $source)
+                  (then (call $storeCopyEntry (local.get $store) (local.get $parentStore) (local.get $source))))))
+            (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
+            (br $names)))
+        (return (i32.const 1))))
+    ;; vertical-align: inherit (the user-agent sheet's table rows and
+    ;; cells take their section's middle) copies the parent's value, or
+    ;; the initial baseline without one.
+    (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x036029f0) (i32.const 13))
+      (then
+        (call $storeDelete (local.get $store) (i32.const 0x036029f0) (i32.const 13))
+        (if (local.get $parentStore)
+          (then
+            (local.set $source (call $storeFind (local.get $parentStore) (i32.const 0x036029f0) (i32.const 13)))
+            (if (local.get $source)
+              (then (call $storeCopyEntry (local.get $store) (local.get $parentStore) (local.get $source))))))
+        (return (i32.const 1))))
+    ;; text-wrap: inherit takes both of its longhands, and white-space:
+    ;; inherit also takes text-wrap-mode (CSS Text 4, 3).
+    (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x036d4950) (i32.const 8))
+      (then
+        (drop (call $storeInheritField (local.get $store) (local.get $parentStore) (i32.const 0x036d4950) (i32.const 12)))
+        (return (call $storeInheritField (local.get $store) (local.get $parentStore) (i32.const 0x036d495c) (i32.const 13)))))
+    (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03607490) (i32.const 10))
+      (then (drop (call $storeInheritField (local.get $store) (local.get $parentStore) (i32.const 0x036d4950) (i32.const 12)))))
+    (call $storeInheritField (local.get $store) (local.get $parentStore) (local.get $namePointer) (local.get $nameLength)))
+
+  ;; `inherit` on any other property with a field (CSS Cascade 4, 7.3.2): the
+  ;; field takes the parent's value, which inherited properties already
+  ;; have, and the initial value when the parent has none. A side member of
+  ;; an edge or corner field takes the parent's side. Shorthands that write
+  ;; several fields are not taken here. Returns 0 when the property is not
+  ;; taken (the declaration is then dropped).
+  (func $storeInheritField (param $store i32) (param $parentStore i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $entry i32) (local $kind i32) (local $field i32) (local $fieldLength i32) (local $side i32)
+    (local $source i32) (local $sourceArena i32) (local $slotOffset i32) (local $slot i32)
+    (local.set $entry (call $fieldFind (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $kind (call $fieldEntryKind (local.get $entry)))
+    ;; border, border sides, outline, flex, place, grid lines, list-style.
+    (if (i32.or
+          (i32.and (i32.ge_u (local.get $kind) (i32.const 14)) (i32.le_u (local.get $kind) (i32.const 17)))
+          (i32.or
+            (i32.and (i32.ge_u (local.get $kind) (i32.const 19)) (i32.le_u (local.get $kind) (i32.const 21)))
+            (i32.eq (local.get $kind) (i32.const 65))))
+      (then (return (i32.const 0))))
+    (local.set $field (i32.add (call $fieldEntryField (local.get $entry)) (i32.const 1)))
+    (local.set $fieldLength (i32.load8_u (call $fieldEntryField (local.get $entry))))
+    (local.set $source (i32.const 0))
+    (if (local.get $parentStore)
+      (then (local.set $source (call $storeFind (local.get $parentStore) (local.get $field) (local.get $fieldLength)))))
+    ;; Edge longhands (margin, padding, inset, border width and color
+    ;; sides) and border-radius corners: one member.
+    (if (i32.or
+          (i32.or (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (local.get $kind) (i32.const 3)))
+          (i32.or (i32.eq (local.get $kind) (i32.const 13)) (i32.eq (local.get $kind) (i32.const 69))))
+      (then
+        (local.set $side (call $fieldEntrySide (local.get $entry)))
+        (if (i32.eqz (local.get $source)) (then (return (i32.const 0))))
+        (local.set $sourceArena (call $storeArena (local.get $parentStore)))
+        (local.set $slotOffset (i32.const -1))
+        (if (i32.eq (i32.load offset=8 (local.get $source)) (i32.const 1))
+          (then (local.set $slotOffset (i32.load offset=12 (local.get $source)))))
+        (if (i32.eq (i32.load offset=8 (local.get $source)) (i32.const 2))
+          (then
+            (if (i32.load (i32.add (local.get $sourceArena) (i32.add (i32.load offset=12 (local.get $source)) (i32.mul (local.get $side) (i32.const 68)))))
+              (then (local.set $slotOffset (i32.add (i32.load offset=12 (local.get $source)) (i32.add (i32.mul (local.get $side) (i32.const 68)) (i32.const 4)))))
+              (else
+                (if (i32.eq (i32.load offset=16 (local.get $source)) (i32.const 1))
+                  (then (local.set $slotOffset (i32.add (i32.load offset=12 (local.get $source)) (i32.const 276)))))))))
+        (if (i32.lt_s (local.get $slotOffset) (i32.const 0)) (then (return (i32.const 0))))
+        ;; A transient copy of the parent's slot, its string as an absolute
+        ;; pointer, as storeSetMember takes a slot.
+        (local.set $slot (call $allocateTransient (i32.const 64)))
+        (memory.copy (local.get $slot) (i32.add (local.get $sourceArena) (local.get $slotOffset)) (i32.const 64))
+        (if (i32.load offset=56 (local.get $slot))
+          (then (i32.store offset=52 (local.get $slot) (i32.add (local.get $sourceArena) (i32.load offset=52 (local.get $slot))))))
+        (call $storeSetMember (local.get $store) (local.get $field) (local.get $fieldLength) (local.get $side) (local.get $slot))
+        (return (i32.const 1))))
+    ;; A whole field: the parent's entry, or absent for the initial value.
+    (call $storeDelete (local.get $store) (local.get $field) (local.get $fieldLength))
+    (if (local.get $source) (then (call $storeCopyEntry (local.get $store) (local.get $parentStore) (local.get $source))))
+    (i32.const 1))
+
+  ;; A one-item keyword list (the animation-composition default).
+  (func $storeSetListKeyword (param $store i32) (param $entry i32) (param $textPointer i32) (param $textLength i32)
+    (local $slot i32)
+    (local $item i32)
+    (local.set $slot (call $allocateTransient (i32.const 64)))
+    (memory.fill (local.get $slot) (i32.const 0) (i32.const 64))
+    (i32.store offset=0 (local.get $slot) (i32.const 7))
+    (i32.store offset=4 (local.get $slot) (i32.const 4))
+    (i32.store offset=52 (local.get $slot) (local.get $textPointer))
+    (i32.store offset=56 (local.get $slot) (local.get $textLength))
+    (local.set $item (call $storeListItem (local.get $store) (local.get $entry) (i32.const 0)))
+    (call $storeWriteSlot (local.get $store) (i32.add (local.get $item) (i32.const 4)) (local.get $slot))
+    (i32.store (i32.add (call $storeArena (local.get $store)) (local.get $item)) (i32.const 1)))
+
+  ;; The camelCase longhand key a margin side's `auto` keyword is stored
+  ;; under (0 top, 1 right, 2 bottom, 3 left). All four sides can be auto:
+  ;; the inline pair centres a block, and flex §8.1 gives the block pair the
+  ;; same free-space absorption on a flex item's cross axis.
+  (func $marginSideKey (param $side i32) (result i32)
+    (if (i32.eq (local.get $side) (i32.const 0)) (then (return (i32.const 0x03606bd8))))
+    (if (i32.eq (local.get $side) (i32.const 1)) (then (return (i32.const 0x03606b88))))
+    (if (i32.eq (local.get $side) (i32.const 2)) (then (return (i32.const 0x03606be8))))
+    (i32.const 0x03606b98))
+
+  (func $marginSideKeyLength (param $side i32) (result i32)
+    (if (i32.eq (local.get $side) (i32.const 0)) (then (return (i32.const 9))))
+    (if (i32.eq (local.get $side) (i32.const 1)) (then (return (i32.const 11))))
+    (if (i32.eq (local.get $side) (i32.const 2)) (then (return (i32.const 12))))
+    (i32.const 10))
+
+  ;; Builds the store of the current record from its field record. The
+  ;; slots of one declaration apply together; a dropped declaration is
+  ;; recorded for the binding's diagnostics.
+  (func $storeBuild (param $record i32) (param $parentRecord i32)
+    (local $store i32)
+    (local $parentStore i32)
+    (local $count i32)
+    (local $index i32)
+    (local $slot i32)
+    (local $kind i32)
+    (local $declaration i32)
+    (local $declarationEntry i32)
+    (local $groupEnd i32)
+    (local $side i32)
+    (local.set $parentStore (i32.const 0))
+    (if (local.get $parentRecord) (then (local.set $parentStore (i32.load offset=92 (local.get $parentRecord)))))
+    (local.set $store (call $storeCreate))
+    (call $storeInherit (local.get $store) (local.get $parentStore))
+    (global.set $storeConcatDeclaration (i32.const -1))
+    (local.set $count (call $fieldRecordResolve (local.get $record) (local.get $parentRecord)))
+    (block $done
+      (loop $groups
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $slot (call $fieldSlot (local.get $index)))
+        (local.set $declaration (i32.load offset=60 (local.get $slot)))
+        (local.set $declarationEntry (i32.add (i32.load offset=12 (local.get $record)) (i32.mul (local.get $declaration) (i32.const 16))))
+        (local.set $groupEnd (local.get $index))
+        (block $grouped
+          (loop $scan
+            (br_if $grouped (i32.ge_u (local.get $groupEnd) (local.get $count)))
+            (br_if $grouped (i32.ne (i32.load offset=60 (call $fieldSlot (local.get $groupEnd))) (local.get $declaration)))
+            (local.set $groupEnd (i32.add (local.get $groupEnd) (i32.const 1)))
+            (br $scan)))
+        (local.set $kind (i32.load (local.get $slot)))
+        (if (i32.eqz (local.get $kind))
+          (then
+            (if (i32.eqz (i32.and
+                (call $selectorStringEqual (i32.load offset=8 (local.get $declarationEntry)) (i32.load offset=12 (local.get $declarationEntry)) (i32.const 0x03600f08) (i32.const 7) (i32.const 0))
+                (call $storeApplyInherit (local.get $store) (local.get $parentStore) (i32.load (local.get $declarationEntry)) (i32.load offset=4 (local.get $declarationEntry)))))
+              (then (call $storeRecordDropped (local.get $store) (local.get $declaration))))
+            (local.set $index (local.get $groupEnd))
+            (br $groups)))
+        (if (i32.eq (local.get $kind) (i32.const 1))
+          (then
+            (call $storeRecordDropped (local.get $store) (local.get $declaration))
+            (local.set $index (local.get $groupEnd))
+            (br $groups)))
+        (if (i32.eq (local.get $kind) (i32.const 10))
+          (then (call $storeDelete (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)))))
+        (block $applied
+          (loop $slots
+            (br_if $applied (i32.ge_u (local.get $index) (local.get $groupEnd)))
+            (local.set $slot (call $fieldSlot (local.get $index)))
+            (local.set $kind (i32.load (local.get $slot)))
+            (local.set $side (i32.load offset=48 (local.get $slot)))
+            (if (i32.or (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (local.get $kind) (i32.const 11)))
+              (then (call $storeSetScalar (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (local.get $slot))))
+            (if (i32.eq (local.get $kind) (i32.const 3))
+              (then
+                (call $storeSetMember (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (local.get $side) (local.get $slot))
+                ;; A length on a margin side overrides an earlier `auto` on
+                ;; that same side: drop the keyword so the length wins.
+                (if (call $stringsEqual (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (i32.const 0x03606b80) (i32.const 6))
+                  (then (call $storeDelete (local.get $store)
+                    (call $marginSideKey (local.get $side)) (call $marginSideKeyLength (local.get $side)))))))
+            (if (i32.eq (local.get $kind) (i32.const 4))
+              (then (call $storeSetKeyword (local.get $store)
+                (call $marginSideKey (local.get $side)) (call $marginSideKeyLength (local.get $side))
+                (i32.const 0x03606ba8) (i32.const 4))))
+            (if (i32.eq (local.get $kind) (i32.const 5))
+              (then
+                (call $storeSetKind (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (i32.const 4))
+                (if (call $stringsEqual (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (i32.const 0x03606b80) (i32.const 6))
+                  (then
+                    (call $storeDelete (local.get $store) (call $marginSideKey (i32.const 0)) (call $marginSideKeyLength (i32.const 0)))
+                    (call $storeDelete (local.get $store) (call $marginSideKey (i32.const 1)) (call $marginSideKeyLength (i32.const 1)))
+                    (call $storeDelete (local.get $store) (call $marginSideKey (i32.const 2)) (call $marginSideKeyLength (i32.const 2)))
+                    (call $storeDelete (local.get $store) (call $marginSideKey (i32.const 3)) (call $marginSideKeyLength (i32.const 3)))))))
+            (if (i32.eq (local.get $kind) (i32.const 6))
+              (then (call $storeDelete (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)))))
+            (if (i32.or (i32.eq (local.get $kind) (i32.const 7)) (i32.eq (local.get $kind) (i32.const 8)))
+              (then
+                (call $storeApplyListSlot (local.get $store) (local.get $slot)
+                  (i32.load offset=8 (local.get $declarationEntry)) (i32.load offset=12 (local.get $declarationEntry)))))
+            (if (i32.eq (local.get $kind) (i32.const 9))
+              (then (call $storeSetKind (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (i32.const 5))))
+            (if (i32.eq (local.get $kind) (i32.const 10))
+              (then (call $storeAppendPiece (local.get $store) (local.get $slot))))
+            ;; A side that initial resets ($fieldResolveInitial); a margin
+            ;; side also loses its auto keyword.
+            (if (i32.eq (local.get $kind) (i32.const 12))
+              (then
+                (call $storeClearMember (local.get $store) (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (local.get $side))
+                (if (call $stringsEqual (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (i32.const 0x03606b80) (i32.const 6))
+                  (then (call $storeDelete (local.get $store)
+                    (call $marginSideKey (local.get $side)) (call $marginSideKeyLength (local.get $side)))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $slots)))
+        (br $groups)))
+    (drop (call $storeLineWidths (local.get $store)
+      (f64.mul (global.get $computedZoom) (call $computedDocumentScale (call $computedPendingDocument (local.get $record)))) (i32.const 0)))
+    (call $storeRelease (i32.load offset=92 (local.get $record)))
+    (i32.store offset=92 (local.get $record) (local.get $store)))
+
+  ;; The text slot of member $side of a field (a scalar, a member or the
+  ;; fill of a members field), or 0 when the field has no value there. The
+  ;; slot's string offset is relative to the arena.
+  (func $storeMemberSlot (param $store i32) (param $namePointer i32) (param $nameLength i32) (param $side i32) (result i32)
+    (local $entry i32) (local $payload i32)
+    (local.set $entry (call $storeFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $payload (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+    (if (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 1)) (then (return (local.get $payload))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.load (i32.add (local.get $payload) (i32.mul (local.get $side) (i32.const 68))))
+      (then (return (i32.add (local.get $payload) (i32.add (i32.mul (local.get $side) (i32.const 68)) (i32.const 4))))))
+    (if (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 1))
+      (then (return (i32.add (local.get $payload) (i32.const 276)))))
+    (i32.const 0))
+
+  ;; Whether a line style slot holds none or hidden.
+  (func $storeLineStyleNone (param $store i32) (param $slot i32) (result i32)
+    (local $text i32) (local $length i32)
+    (local.set $text (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (i32.or
+      (call $selectorStringEqual (local.get $text) (local.get $length) (i32.const 0x03602920) (i32.const 4) (i32.const 1))
+      (call $selectorStringEqual (local.get $text) (local.get $length) (i32.const 0x0360733b) (i32.const 6) (i32.const 1))))
+
+  ;; The computed border widths (CSS Backgrounds 3, 4.3): a width is 0 when
+  ;; its style is none or hidden, also when no style is given (the initial
+  ;; style is none), and medium (3px) when a style is given without a
+  ;; width. An outline keeps its width with any style, as in Chrome.
+  ;; Each width snaps to the device pixels of $scale; its slot keeps the
+  ;; width before the snap in b (FIELD_SLOT_B). $fromSnapped 1 snaps the
+  ;; widths of a built store again, from b, for a new $scale
+  ;; ($storeResnapLineWidths). Returns whether a snapped width changed.
+  (func $storeLineWidths (param $store i32) (param $scale f64) (param $fromSnapped i32) (result i32)
+    (local $side i32) (local $style i32) (local $slot i32) (local $value i32) (local $width f64)
+    (local $snapped f64) (local $changed i32)
+    (local.set $slot (call $allocateTransient (i32.const 64)))
+    (block $done
+      (loop $sides
+        (br_if $done (i32.ge_u (local.get $side) (i32.const 4)))
+        (local.set $style (call $storeMemberSlot (local.get $store) (i32.const 0x03606900) (i32.const 11) (local.get $side)))
+        (local.set $value (call $storeMemberSlot (local.get $store) (i32.const 0x03602960) (i32.const 6) (local.get $side)))
+        (local.set $width (f64.const -1))
+        (if (local.get $style)
+          (then
+            (if (call $storeLineStyleNone (local.get $store) (local.get $style))
+              (then (local.set $width (f64.const 0)))
+              (else
+                (local.set $width (if (result f64) (local.get $value)
+                  (then (f64.load (i32.add (local.get $value) (select (i32.const 16) (i32.const 8) (local.get $fromSnapped)))))
+                  (else (f64.const 3)))))))
+          (else
+            (if (local.get $value)
+              (then (local.set $width (f64.const 0))))))
+        (if (f64.ge (local.get $width) (f64.const 0))
+          (then
+            (local.set $snapped (call $propertySnappedPixels (local.get $width) (local.get $scale)))
+            (if (i32.or (i32.eqz (local.get $value)) (f64.ne (f64.load offset=8 (local.get $value)) (local.get $snapped)))
+              (then (local.set $changed (i32.const 1))))
+            (memory.fill (local.get $slot) (i32.const 0) (i32.const 64))
+            (i32.store (local.get $slot) (i32.const 3))
+            (i32.store offset=4 (local.get $slot) (i32.const 1))
+            (f64.store offset=8 (local.get $slot) (local.get $snapped))
+            (f64.store offset=16 (local.get $slot) (local.get $width))
+            (i32.store offset=40 (local.get $slot) (i32.const 0x03602960))
+            (i32.store offset=44 (local.get $slot) (i32.const 6))
+            (i32.store offset=48 (local.get $slot) (local.get $side))
+            (call $storeSetMember (local.get $store) (i32.const 0x03602960) (i32.const 6) (local.get $side) (local.get $slot))))
+        (local.set $side (i32.add (local.get $side) (i32.const 1)))
+        (br $sides)))
+    ;; The same positive line-width conversion applies to outline and column-rule.
+    (local.set $side (i32.const 0))
+    (loop $scalars
+      (local.set $style (select (i32.const 0x036e1130) (i32.const 0x036eb600) (i32.eqz (local.get $side))))
+      (local.set $value (call $storeMemberSlot (local.get $store) (local.get $style)
+        (select (i32.const 12) (i32.const 15) (i32.eqz (local.get $side))) (i32.const 0)))
+      (local.set $width (if (result f64) (local.get $value)
+        (then (f64.load (i32.add (local.get $value) (select (i32.const 16) (i32.const 8) (local.get $fromSnapped)))))
+        (else (f64.const 3))))
+      (local.set $snapped (call $propertySnappedPixels (local.get $width) (local.get $scale)))
+      (if (i32.or (local.get $value) (f64.ne (local.get $snapped) (f64.const 3)))
+        (then
+          (if (i32.or (i32.eqz (local.get $value)) (f64.ne (f64.load offset=8 (local.get $value)) (local.get $snapped)))
+            (then (local.set $changed (i32.const 1))))
+          (memory.fill (local.get $slot) (i32.const 0) (i32.const 64))
+          (i32.store (local.get $slot) (i32.const 2))
+          (i32.store offset=4 (local.get $slot) (i32.const 1))
+          (f64.store offset=8 (local.get $slot) (local.get $snapped))
+          (f64.store offset=16 (local.get $slot) (local.get $width))
+          (call $storeSetScalar (local.get $store) (local.get $style)
+            (select (i32.const 12) (i32.const 15) (i32.eqz (local.get $side))) (local.get $slot))))
+      (local.set $side (i32.add (local.get $side) (i32.const 1)))
+      (br_if $scalars (i32.lt_u (local.get $side) (i32.const 2))))
+    (local.get $changed))
+
+  ;; Readers over the current record's store. field_store_count returns the
+  ;; entry count; field_store_entry(index) publishes the entry's name as the
+  ;; output string and returns its kind (0 absent); the other readers take
+  ;; the entry index and copy the requested slot into the field slot buffer
+  ;; at index 0 (so the binding's slot decoder reads it) or publish text.
+  (func $storeCurrent (result i32)
+    (local $record i32)
+    (local.set $record (call $computedRequireCurrent))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (i32.load offset=92 (local.get $record)))
+
+  (func (export "field_store_is_inherited") (param $index i32) (result i32)
+    (local $store i32) (local $entry i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeRequireEntry (local.get $store) (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $storeIsInherited (i32.add (call $storeArena (local.get $store)) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry))))
+  (func (export "field_store_count") (result i32)
+    (local $store i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (i32.load offset=4 (local.get $store)))
+
+  (func $storeRequireEntry (param $store i32) (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $store)))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03606bb0) (i32.const 35) (local.get $index) (i32.load offset=4 (local.get $store)))
+        (return (i32.const 0))))
+    (call $storeEntryAt (local.get $store) (local.get $index)))
+
+  ;; Native animation lifecycle consumes transitions directly; the temporary
+  ;; renderer transition-diff field bag is no longer a scene transport.
+  (data (i32.const 0x036e1080) "transition")
+  (func (export "field_store_entry_scene") (param $index i32) (result i32)
+    (local $store i32) (local $entry i32) (local $name i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeRequireEntry (local.get $store) (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $name (i32.add (call $storeArena (local.get $store)) (i32.load (local.get $entry))))
+    (if (i32.and (i32.ge_u (i32.load offset=4 (local.get $entry)) (i32.const 10))
+        (call $stringsEqual (local.get $name) (i32.const 10) (i32.const 0x036e1080) (i32.const 10)))
+      (then (return (i32.const 0))))
+    (call $setStringOutput (local.get $name) (i32.load offset=4 (local.get $entry)))
+    (i32.load offset=8 (local.get $entry)))
+  (func (export "field_store_entry") (param $index i32) (result i32)
+    (local $store i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeRequireEntry (local.get $store) (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.add (call $storeArena (local.get $store)) (i32.load (local.get $entry))) (i32.load offset=4 (local.get $entry)))
+    (i32.load offset=8 (local.get $entry)))
+
+  ;; Entry fields: 0 aux, 1 count.
+  (func (export "field_store_entry_field") (param $index i32) (param $which i32) (result i32)
+    (local $store i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeRequireEntry (local.get $store) (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $which)) (then (return (i32.load offset=16 (local.get $entry)))))
+    (i32.load offset=28 (local.get $entry)))
+
+  (func (export "field_store_entry_text") (param $index i32) (result i32)
+    (local $store i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeRequireEntry (local.get $store) (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $readbackEntryText (local.get $store) (local.get $entry))
+    (i32.const 1))
+
+  ;; Publishes an arena slot as field slot 0 with absolute string pointer.
+  (func $storePublishSlot (param $store i32) (param $offset i32)
+    (local $slot i32)
+    (if (i32.eqz (global.get $fieldSlots))
+      (then
+        (global.set $fieldSlotCapacity (i32.const 16))
+        (global.set $fieldSlots (call $allocate (i32.mul (global.get $fieldSlotCapacity) (global.get $fieldSlotSize))))))
+    (local.set $slot (call $fieldSlot (i32.const 0)))
+    (memory.copy (local.get $slot) (i32.add (call $storeArena (local.get $store)) (local.get $offset)) (i32.const 64))
+    (if (i32.load offset=56 (local.get $slot))
+      (then (i32.store offset=52 (local.get $slot) (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))))
+    (global.set $fieldSlotCount (i32.const 1)))
+
+  ;; Which: 0 scalar payload / members fill / concatenation piece $sub;
+  ;; 1 member $sub (returns 0 when absent); 2 list item $sub base (returns
+  ;; flags); 3 item $sub size; 4 item $sub stop $extra; 5 item $sub
+  ;; component $extra.
+  (func (export "field_store_slot") (param $index i32) (param $which i32) (param $sub i32) (param $extra i32) (result i32)
+    (local $store i32)
+    (local $entry i32)
+    (local $payload i32)
+    (local $item i32)
+    (local $arena i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeRequireEntry (local.get $store) (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $payload (i32.load offset=12 (local.get $entry)))
+    (local.set $arena (call $storeArena (local.get $store)))
+    (if (i32.eqz (local.get $which))
+      (then
+        (if (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 2))
+          (then (call $storePublishSlot (local.get $store) (i32.add (local.get $payload) (i32.const 276))) (return (i32.const 1))))
+        (if (i32.eq (i32.load offset=8 (local.get $entry)) (i32.const 6))
+          (then (call $storePublishSlot (local.get $store) (i32.add (local.get $payload) (i32.mul (local.get $sub) (i32.const 64)))) (return (i32.const 1))))
+        (call $storePublishSlot (local.get $store) (local.get $payload))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $which) (i32.const 1))
+      (then
+        (if (i32.eqz (i32.load (i32.add (local.get $arena) (i32.add (local.get $payload) (i32.mul (local.get $sub) (i32.const 68))))))
+          (then (return (i32.const 0))))
+        (call $storePublishSlot (local.get $store) (i32.add (local.get $payload) (i32.add (i32.mul (local.get $sub) (i32.const 68)) (i32.const 4))))
+        (return (i32.const 1))))
+    (local.set $item (i32.add (local.get $payload) (i32.mul (local.get $sub) (global.get $storeItemSize))))
+    (if (i32.eq (local.get $which) (i32.const 2))
+      (then
+        (call $storePublishSlot (local.get $store) (i32.add (local.get $item) (i32.const 4)))
+        (return (i32.load (i32.add (local.get $arena) (local.get $item))))))
+    (if (i32.eq (local.get $which) (i32.const 3))
+      (then (call $storePublishSlot (local.get $store) (i32.add (local.get $item) (i32.const 68))) (return (i32.const 1))))
+    (if (i32.eq (local.get $which) (i32.const 4))
+      (then
+        (if (i32.ge_u (local.get $extra) (i32.load (i32.add (local.get $arena) (i32.add (local.get $item) (i32.const 136))))) (then (return (i32.const 0))))
+        (call $storePublishSlot (local.get $store) (i32.add (i32.load (i32.add (local.get $arena) (i32.add (local.get $item) (i32.const 132)))) (i32.mul (local.get $extra) (i32.const 64))))
+        (return (i32.const 1))))
+    (if (i32.ge_u (local.get $extra) (i32.load (i32.add (local.get $arena) (i32.add (local.get $item) (i32.const 144))))) (then (return (i32.const 0))))
+    (call $storePublishSlot (local.get $store) (i32.add (i32.load (i32.add (local.get $arena) (i32.add (local.get $item) (i32.const 140)))) (i32.mul (local.get $extra) (i32.const 64))))
+    (i32.const 1))
+
+  ;; Item sub-list counts: 0 stops, 1 components.
+  (func (export "field_store_item_count") (param $index i32) (param $sub i32) (param $which i32) (result i32)
+    (local $store i32)
+    (local $entry i32)
+    (local $item i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeRequireEntry (local.get $store) (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $item (i32.add (call $storeArena (local.get $store)) (i32.add (i32.load offset=12 (local.get $entry)) (i32.mul (local.get $sub) (global.get $storeItemSize)))))
+    (if (i32.eqz (local.get $which)) (then (return (i32.load offset=136 (local.get $item)))))
+    (i32.load offset=144 (local.get $item)))
+
+  ;; The text of item $index of the list field [$name, $name + $length) of
+  ;; element $handle: 1 with the text in standard output; 0 when the field
+  ;; is absent or not a list, the item is missing, or its value is not text.
+  (func (export "computed_field_list_text") (param $handle i64) (param $name i32) (param $length i32) (param $index i32) (result i32)
+    (local $node i32) (local $store i32) (local $entry i32) (local $item i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $name) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $name) (local.get $length)) (return (i32.const 0))))
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (local.set $store (call $sceneStore (local.get $node)))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeFind (local.get $store) (local.get $name) (local.get $length)))
+    (if (i32.or (i32.eqz (local.get $entry))
+          (i32.or (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 3)) (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $entry)))))
+      (then (return (i32.const 0))))
+    (local.set $item (i32.add (call $storeArena (local.get $store)) (call $storeListItem (local.get $store) (local.get $entry) (local.get $index))))
+    (if (i32.or (i32.eqz (i32.and (i32.load (local.get $item)) (i32.const 1))) (i32.ne (i32.load offset=8 (local.get $item)) (i32.const 4)))
+      (then (return (i32.const 0))))
+    (call $setStringOutput (i32.add (call $storeArena (local.get $store)) (i32.load offset=56 (local.get $item))) (i32.load offset=60 (local.get $item)))
+    (i32.const 1))
+
+  ;; The text of the field [$name, $name + $length) of element $handle as
+  ;; computed CSS text (the authored list of a transform): 1 with the text
+  ;; in standard output; 0 when the element stores no such field.
+  (func $computedFieldText (export "computed_field_text") (param $handle i64) (param $name i32) (param $length i32) (result i32)
+    (local $node i32) (local $store i32) (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $name) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $name) (local.get $length)) (return (i32.const 0))))
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (local.set $store (call $sceneStore (local.get $node)))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeFind (local.get $store) (local.get $name) (local.get $length)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $readbackEntryText (local.get $store) (local.get $entry))
+    (i32.const 1))
+
+  ;; The text of computed field $name of the ::before ($pseudo 1) or
+  ;; ::after (2) of element $handle, as computed_field_text gives an
+  ;; element's: 1 with the text as standard output, 0 when the
+  ;; pseudo-element or the field is absent.
+  (func $computedPseudoFieldText (export "computed_pseudo_field_text") (param $handle i64) (param $pseudo i32) (param $name i32) (param $length i32) (result i32)
+    (local $node i32) (local $record i32) (local $store i32) (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $name) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $name) (local.get $length)) (return (i32.const 0))))
+    (if (i32.or (i32.eqz (local.get $pseudo)) (i32.gt_u (local.get $pseudo) (i32.const 2)))
+      (then (call $setError (i32.const 2) (i32.const 0x036e23a0) (i32.const 79) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $node (call $scopeRequireElement (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (local.set $record (call $computedPseudoRecord (local.get $node) (local.get $handle) (local.get $pseudo)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (local.set $store (i32.load offset=92 (local.get $record)))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (call $storeFind (local.get $store) (local.get $name) (local.get $length)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $readbackEntryText (local.get $store) (local.get $entry))
+    (i32.const 1))
+
+  (func (export "field_store_dropped_count") (result i32)
+    (local $store i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (i32.load offset=28 (local.get $store)))
+
+  (func (export "field_store_dropped_at") (param $index i32) (result i32)
+    (local $store i32)
+    (call $beginOperation)
+    (local.set $store (call $storeCurrent))
+    (if (i32.eqz (local.get $store)) (then (return (i32.const -1))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $store))) (then (return (i32.const -1))))
+    (i32.load (i32.add (i32.load offset=24 (local.get $store)) (i32.mul (local.get $index) (i32.const 4)))))
+
+  (data (i32.const 0x03606900) "borderStyle")
+  (data (i32.const 0x03606910) "solid")
+  (data (i32.const 0x03606920) "transform")
+  ;; The inherited SVG properties ($storeIsInherited).
+  (data (i32.const 0x036bc000) "\0bmarkerStart\09markerMid\09markerEnd\0eshapeRendering\0atextAnchor\10dominantBaseline\00")
+  (data (i32.const 0x036ef340) "\08fontSize\0afontFamily\0afontWeight\0bfontStretch\09fontStyle\09textAlign\05color\0alineHeight\0dlistStyleType\11listStylePosition\0dtextTransform\0dletterSpacing\0awhiteSpace\0coverflowWrap\09wordBreak\09lineBreak\0ftextSpacingTrim\0atextIndent\0dtextAlignLast\0btextJustify\06cursor\0dpointerEvents\0acaretColor\09direction\0bwritingMode\04fill\06stroke\0bstrokeWidth\0dstrokeLinecap\0estrokeLinejoin\07orphans\06widows\0bfillOpacity\0dstrokeOpacity\10strokeMiterlimit\0fstrokeDasharray\10strokeDashoffset"
+    "\08fillRule"
+    "\13fontFeatureSettings\0bfontKerning\14fontVariantLigatures\0ffontVariantCaps\12fontVariantNumeric\13fontVariantPosition\14fontVariantEastAsian"
+    "\0avisibility\0eborderCollapse\0dborderSpacing\0bcaptionSide\0aemptyCells"
+    "\0eimageRendering"
+    "\07tabSize\0bwordSpacing\15appliedTextDecoration\00")
+  (data (i32.const 0x03606b00) "animationComposition")
+  (data (i32.const 0x03606b20) "replace")
+  (data (i32.const 0x03606b80) "margin")
+  (data (i32.const 0x03606b88) "marginRight")
+  (data (i32.const 0x03606b98) "marginLeft")
+  (data (i32.const 0x03606bd8) "marginTop")
+  (data (i32.const 0x03606be8) "marginBottom")
+  (data (i32.const 0x03606ba8) "auto")
+  (data (i32.const 0x03606bb0) "Field store entry is out of range")

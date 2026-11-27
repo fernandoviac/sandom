@@ -4,17 +4,20 @@ const byteViews = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16
   Int32Array, Uint32Array, Float16Array: globalThis.Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView };
 const textEncoder = new TextEncoder();
 const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
-const bufferLengthGetters = [
-  Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get,
-  globalThis.SharedArrayBuffer && Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get,
-].filter(Boolean);
+const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const sharedBufferLength = globalThis.SharedArrayBuffer && Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get;
+const objectTag = Object.prototype.toString;
+// The byte length of an ArrayBuffer or SharedArrayBuffer of any realm, or
+// null for another value. The tag selects the intrinsic accessor, which
+// checks the brand: a dictionary costs one tag read and no exception.
 function bufferByteLength(value) {
   if (value === null || typeof value !== 'object') return null;
-  for (const getter of bufferLengthGetters) {
-    try { return getter.call(value); }
-    catch { /* An intrinsic accessor rejects a different buffer brand. */ }
-  }
-  return null;
+  const tag = objectTag.call(value);
+  const getter = tag === '[object ArrayBuffer]' ? arrayBufferLength
+    : tag === '[object SharedArrayBuffer]' ? sharedBufferLength : undefined;
+  if (getter === undefined) return null;
+  try { return getter.call(value); }
+  catch { return null; /* A different brand with a forged tag. */ }
 }
 function snapshotBytes(buffer, offset, length, transfers) {
   const snapshot = new Uint8Array(length);

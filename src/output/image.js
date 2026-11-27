@@ -27,12 +27,10 @@ import { encodePngOutput } from "./png.js";
 import { encodeRaw } from "./raw.js";
 import { encodeBMP } from "./bmp.js";
 import { encodePPM } from "./ppm.js";
-import { encodeJxlOutput } from "../jpeg-xl.js";
 import {
   DEFAULT_ADAPTIVE_CODEC_OPTIONS,
   generateAdaptiveImage,
 } from "./gain-map.js";
-import { encodeGainMapJpegPackage } from "./jpeg-gain-map.js";
 
 export const OUTPUT_FORMATS = Object.freeze(Object.keys(FORMAT_CAPABILITIES));
 
@@ -124,14 +122,15 @@ export async function encodeImage(descriptor, request, options = {}) {
   if (validated.format === "png") {
     return await (options.encodePngOutput ?? encodePngOutput)(descriptor, validated);
   }
+  // The JPEG XL and JPEG encoders load with their first image.
   if (validated.format === "jpeg-xl") {
     return await (
-      options.encodeJxlOutput ?? encodeJxlOutput
+      options.encodeJxlOutput ?? (await import("../jpeg-xl.js")).encodeJxlOutput
     )(descriptor, validated);
   }
   if (validated.format === "jpeg-gain-map") {
     const record = generateAdaptiveImage(descriptor, validated);
-    return (await encodeGainMapJpegPackage(record)).bytes;
+    return (await (await import("./jpeg-gain-map.js")).encodeGainMapJpegPackage(record)).bytes;
   }
   if (validated.format === "raw") {
     return encodeRaw(descriptor, validated);

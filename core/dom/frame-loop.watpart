@@ -1,0 +1,320 @@
+  ;; The render surface's frame loop rules (binding: src/dom/render-surface.js):
+  ;; whether the loop requests a frame, the flags of a frame, the frame
+  ;; loop's failure limit and the checks of a frame capture.
+  (data (i32.const 0x036c9980) "The render surface stopped its frame loop after 3 failed frames in a row; call start() after fixing the cause. Last failure: \00")
+  (data (i32.const 0x036c9a00) "captureFrames() requires a stopped render surface\00")
+  (data (i32.const 0x036c9a40) "captureFrames() is already active\00")
+  (data (i32.const 0x036c9a68) "frameBudget must be a positive integer\00")
+  (data (i32.const 0x036c9a90) "captureFrames() requires a progress schedule for an external timeline\00")
+  (data (i32.const 0x036c9ae0) "durationMilliseconds must bound an unbounded animation\00")
+  (data (i32.const 0x036c9b18) "external\00static\00")
+
+  ;; Whether the loop requests a frame. Stage FRAME_LOOP_GATES takes the
+  ;; gate facts: a frame transaction owns the surface, the loop is stopped,
+  ;; shut down, rendering, the document clock advances, a frame is
+  ;; requested; any gate answers 0, else 2 asks for the work stage. Stage
+  ;; FRAME_LOOP_WORK takes the work facts: an animation frame callback is
+  ;; pending, dirty, the caret blinks, a scrollbar animates, a scroll end
+  ;; is pending, a snap check is pending, a scroll interaction runs (it
+  ;; holds scroll ends and snap checks), page timers await a frame, the
+  ;; last frame presented a change (a host that changes the document in
+  ;; its animation frame callbacks makes its next change in the next
+  ;; frame's callbacks, where a request it causes would wait one frame
+  ;; more); answers 1 when a frame is owed.
+  (global $FRAME_LOOP_GATES i32 (i32.const 0))
+  (global $FRAME_LOOP_WORK i32 (i32.const 1))
+  (global $FRAME_GATE_TRANSACTION i32 (i32.const 1))
+  (global $FRAME_GATE_STOPPED i32 (i32.const 2))
+  (global $FRAME_GATE_SHUTDOWN i32 (i32.const 4))
+  (global $FRAME_GATE_RENDERING i32 (i32.const 8))
+  (global $FRAME_GATE_CLOCK_ADVANCING i32 (i32.const 16))
+  (global $FRAME_GATE_REQUESTED i32 (i32.const 32))
+  (global $FRAME_WORK_ANIMATION_FRAME i32 (i32.const 1))
+  (global $FRAME_WORK_DIRTY i32 (i32.const 2))
+  (global $FRAME_WORK_CARET i32 (i32.const 4))
+  (global $FRAME_WORK_SCROLLBAR i32 (i32.const 8))
+  (global $FRAME_WORK_SCROLL_END i32 (i32.const 16))
+  (global $FRAME_WORK_SNAP_CHECK i32 (i32.const 32))
+  (global $FRAME_WORK_SCROLL_INTERACTION i32 (i32.const 64))
+  (global $FRAME_WORK_TIMERS i32 (i32.const 128))
+  (global $FRAME_WORK_FOLLOW i32 (i32.const 256))
+  (func (export "frame_loop_schedule") (param $stage i32) (param $facts i32) (result i32)
+    (if (i32.eq (local.get $stage) (global.get $FRAME_LOOP_GATES))
+      (then (return (select (i32.const 0) (i32.const 2) (i32.and (local.get $facts)
+        (i32.or (i32.or (i32.or (global.get $FRAME_GATE_TRANSACTION) (global.get $FRAME_GATE_STOPPED))
+          (i32.or (global.get $FRAME_GATE_SHUTDOWN) (global.get $FRAME_GATE_RENDERING)))
+          (i32.or (global.get $FRAME_GATE_CLOCK_ADVANCING) (global.get $FRAME_GATE_REQUESTED))))))))
+    (i32.or
+      (i32.ne (i32.and (local.get $facts)
+        (i32.or (i32.or (global.get $FRAME_WORK_ANIMATION_FRAME) (global.get $FRAME_WORK_DIRTY))
+          (i32.or (i32.or (global.get $FRAME_WORK_CARET) (global.get $FRAME_WORK_SCROLLBAR))
+            (i32.or (global.get $FRAME_WORK_TIMERS) (global.get $FRAME_WORK_FOLLOW)))))
+        (i32.const 0))
+      (i32.and
+        (i32.ne (i32.and (local.get $facts) (i32.or (global.get $FRAME_WORK_SCROLL_END) (global.get $FRAME_WORK_SNAP_CHECK))) (i32.const 0))
+        (i32.eqz (i32.and (local.get $facts) (global.get $FRAME_WORK_SCROLL_INTERACTION))))))
+
+  ;; The loop's count of failed frames in a row after one more failure, or
+  ;; -1 at the third, which stops the loop.
+  (global $FRAME_LOOP_STOP i32 (i32.const -1))
+  (func (export "frame_loop_failure") (param $count i32) (result i32)
+    (if (result i32) (i32.ge_s (i32.add (local.get $count) (i32.const 1)) (i32.const 3))
+      (then (i32.const -1))
+      (else (i32.add (local.get $count) (i32.const 1)))))
+
+  ;; The message of a stopped loop (host value list: the last failure's
+  ;; text), as standard output.
+  (func (export "frame_loop_stop_message") (param $values i32) (param $valuesLength i32) (result i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036c9980))
+    (call $textAppend (call $hostValueText (call $hostValueAt (i32.const 0))) (call $hostValueTextLength (call $hostValueAt (i32.const 0))))
+    (call $textOutput)
+    (i32.const 1))
+
+  (func $frameNumber (param $index i32) (result f64)
+    (call $hostValueNumber (call $hostValueAt (local.get $index))))
+
+  (func $frameFact (param $index i32) (param $bit i32) (result i32)
+    (select (local.get $bit) (i32.const 0) (f64.ne (call $frameNumber (local.get $index)) (f64.const 0))))
+
+  ;; The flags of a frame from its facts (host value list of numbers):
+  ;; 0 prepared state, 1 presented frame, 2 pending scroll sources,
+  ;; 3-7 animations, CSS animations, generated content animations, active
+  ;; transitions and pending declarations, 8 rendering observers, 9 pending
+  ;; observer delivery, 10 full invalidation, 11 full damage, 12 a style
+  ;; system, 13-14 serialized and current style generations, 15-20 the
+  ;; serialized and current viewport width, height and scale, 21 rasterize,
+  ;; 22 pixel readback, 23 a WebGL 2 backend, 24 the last delivery kept
+  ;; pixels, 25 scroll anchors, 26 a scroll-driven animation, 27 deliver
+  ;; observers, 28 last boxes, 29 last pixels, 30 frame sequence.
+  ;; Flag 128: the serialization's style and viewport hold; 512: a pixel
+  ;; capture after a texture delivery reads the whole target back; 131072:
+  ;; an animation sample the retained scene cannot carry (generated content
+  ;; animations, or a declaration not yet bound to a node index).
+  (func (export "frame_loop_flags") (param $values i32) (param $valuesLength i32) (result i32)
+    (local $flags i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (local.set $flags (i32.const 1))
+    (if (i32.and (call $frameFact (i32.const 0) (i32.const 1)) (call $frameFact (i32.const 1) (i32.const 1)))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 2)))))
+    (if (f64.gt (call $frameNumber (i32.const 2)) (f64.const 0))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 4)))))
+    (if (f64.gt
+          (f64.add (f64.add (f64.add (f64.add (call $frameNumber (i32.const 3)) (call $frameNumber (i32.const 4)))
+            (call $frameNumber (i32.const 5))) (call $frameNumber (i32.const 6))) (call $frameNumber (i32.const 7)))
+          (f64.const 0))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 8)))))
+    (if (i32.or (f64.gt (call $frameNumber (i32.const 5)) (f64.const 0)) (f64.gt (call $frameNumber (i32.const 7)) (f64.const 0)))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 131072)))))
+    (local.set $flags (i32.or (local.get $flags) (call $frameFact (i32.const 8) (i32.const 16))))
+    (local.set $flags (i32.or (local.get $flags) (call $frameFact (i32.const 9) (i32.const 32))))
+    (local.set $flags (i32.or (local.get $flags) (call $frameFact (i32.const 10) (i32.const 64))))
+    (local.set $flags (i32.or (local.get $flags) (call $frameFact (i32.const 11) (i32.const 262144))))
+    (if (i32.and (call $frameFact (i32.const 12) (i32.const 1))
+          (i32.and
+            (i32.and (f64.eq (call $frameNumber (i32.const 13)) (call $frameNumber (i32.const 14)))
+              (f64.eq (call $frameNumber (i32.const 15)) (call $frameNumber (i32.const 16))))
+            (i32.and (f64.eq (call $frameNumber (i32.const 17)) (call $frameNumber (i32.const 18)))
+              (f64.eq (call $frameNumber (i32.const 19)) (call $frameNumber (i32.const 20))))))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 128)))))
+    (local.set $flags (i32.or (local.get $flags) (call $frameFact (i32.const 21) (i32.const 256))))
+    (if (i32.and (call $frameFact (i32.const 22) (i32.const 1))
+          (i32.eqz (i32.or (call $frameFact (i32.const 23) (i32.const 1)) (call $frameFact (i32.const 24) (i32.const 1)))))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 512)))))
+    (if (f64.gt (call $frameNumber (i32.const 25)) (f64.const 0))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 2048)))))
+    (local.set $flags (i32.or (local.get $flags) (call $frameFact (i32.const 26) (i32.const 4096))))
+    (local.set $flags (i32.or (local.get $flags) (call $frameFact (i32.const 27) (i32.const 8192))))
+    (if (f64.gt (call $frameNumber (i32.const 28)) (f64.const 0))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 16384)))))
+    (if (i32.or (call $frameFact (i32.const 29) (i32.const 1)) (f64.gt (call $frameNumber (i32.const 30)) (f64.const 0)))
+      (then (local.set $flags (i32.or (local.get $flags) (i32.const 65536)))))
+    (local.get $flags))
+
+  (func $frameCaptureFail (param $kind i32) (param $message i32)
+    (call $textBegin)
+    (call $textAppendPiece (local.get $message))
+    (call $textFail (local.get $kind)))
+
+  ;; The stages of frame_capture_check.
+  (global $FRAME_CAPTURE_SURFACE i32 (i32.const 0))
+  (global $FRAME_CAPTURE_MOTION i32 (i32.const 1))
+  (global $FRAME_CAPTURE_SCHEDULE i32 (i32.const 2))
+
+  ;; The checks before a frame capture. Stage FRAME_CAPTURE_SURFACE (host
+  ;; value list: the loop runs or requested a frame, a capture is active,
+  ;; frameBudget): Errors for a running surface or an active capture, a
+  ;; RangeError for a budget that is not a positive integer; answers 1.
+  ;; Stage FRAME_CAPTURE_MOTION (the motion model's classification text,
+  ;; the capture duration): an Error for an external timeline; 0 for a
+  ;; static document (no frames); a RangeError for a duration that is not a
+  ;; positive finite number; else 1. Stage FRAME_CAPTURE_SCHEDULE (the
+  ;; failed schedule operation MOTION_SCHEDULE_*, the motion-capture module
+  ;; error, the effect index): the Error of $motionScheduleError, which
+  ;; recommendMotionCapture() also gives; answers -1.
+  (func (export "frame_capture_check") (param $stage i32) (param $values i32) (param $valuesLength i32) (result i32)
+    (local $value i32) (local $number f64) (local $classification i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (if (i32.eq (local.get $stage) (global.get $FRAME_CAPTURE_SURFACE))
+      (then
+        (if (call $frameFact (i32.const 0) (i32.const 1))
+          (then (call $frameCaptureFail (i32.const 18) (i32.const 0x036c9a00)) (return (i32.const -1))))
+        (if (call $frameFact (i32.const 1) (i32.const 1))
+          (then (call $frameCaptureFail (i32.const 18) (i32.const 0x036c9a40)) (return (i32.const -1))))
+        (local.set $value (call $hostValueAt (i32.const 2)))
+        (local.set $number (call $hostValueNumber (local.get $value)))
+        (if (i32.or (i32.ne (call $hostValueTag (local.get $value)) (i32.const 2))
+              (i32.or
+                (i32.or (f64.ne (f64.sub (local.get $number) (local.get $number)) (f64.const 0))
+                  (f64.ne (f64.trunc (local.get $number)) (local.get $number)))
+                (f64.le (local.get $number) (f64.const 0))))
+          (then (call $frameCaptureFail (i32.const 14) (i32.const 0x036c9a68)) (return (i32.const -1))))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $stage) (global.get $FRAME_CAPTURE_SCHEDULE))
+      (then
+        (call $motionScheduleError
+          (i32.trunc_sat_f64_s (call $frameNumber (i32.const 0)))
+          (i32.trunc_sat_f64_s (call $frameNumber (i32.const 1)))
+          (i32.trunc_sat_f64_s (call $frameNumber (i32.const 2))))
+        (return (i32.const -1))))
+    (local.set $classification (call $scrollKeyword (call $hostValueAt (i32.const 0)) (i32.const 0x036c9b18) (i32.const 2)))
+    (if (i32.eqz (local.get $classification))
+      (then (call $frameCaptureFail (i32.const 18) (i32.const 0x036c9a90)) (return (i32.const -1))))
+    (if (i32.eq (local.get $classification) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $value (call $hostValueAt (i32.const 1)))
+    (local.set $number (call $hostValueNumber (local.get $value)))
+    ;; Number.isFinite: a number that is neither NaN nor infinite.
+    (if (i32.or (i32.ne (call $hostValueTag (local.get $value)) (i32.const 2))
+          (i32.or (f64.ne (f64.sub (local.get $number) (local.get $number)) (f64.const 0)) (f64.le (local.get $number) (f64.const 0))))
+      (then (call $frameCaptureFail (i32.const 14) (i32.const 0x036c9ae0)) (return (i32.const -1))))
+    (i32.const 1))
+
+  ;; The device-pixel extent of a raster target or a captured frame: the
+  ;; visible length times the device scale, truncated.
+  (func (export "frame_device_extent") (param $length f64) (param $scale f64) (result f64)
+    (f64.trunc (f64.mul (local.get $length) (local.get $scale))))
+
+  ;; Whether host values $left and $right are the same primitive (===).
+  (func $frameSame (param $left i32) (param $right i32) (result i32)
+    (local $leftValue i32) (local $rightValue i32)
+    (local.set $leftValue (call $hostValueAt (local.get $left)))
+    (local.set $rightValue (call $hostValueAt (local.get $right)))
+    (if (i32.ne (call $hostValueTag (local.get $leftValue)) (call $hostValueTag (local.get $rightValue)))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.eq (call $hostValueTag (local.get $leftValue)) (i32.const 2)) (i32.eq (call $hostValueTag (local.get $leftValue)) (i32.const 4)))
+      (then (return (f64.eq (call $hostValueNumber (local.get $leftValue)) (call $hostValueNumber (local.get $rightValue))))))
+    (i32.const 1))
+
+  ;; Whether $count values from $left are the same as those from $right.
+  (func $frameAllSame (param $left i32) (param $right i32) (param $count i32) (result i32)
+    (local $index i32)
+    (block $done (loop $values
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.eqz (call $frameSame (i32.add (local.get $left) (local.get $index)) (i32.add (local.get $right) (local.get $index))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $values)))
+    (i32.const 1))
+
+  ;; The synchronous layout a surface holds for the next frame and for
+  ;; other synchronous getters. SYNC_LAYOUT_OFFER, an offer (host values:
+  ;; the held style generation, resource and scroll revisions, then the
+  ;; offer's): 1 when the held layout already describes the tree, so the
+  ;; offer is dropped. SYNC_LAYOUT_PEEK, a getter's peek (the animation, CSS animation,
+  ;; generated content animation, active transition and pending declaration
+  ;; counts, the pending scroll sources, the held style, resource, scroll
+  ;; and frame sequence, the current ones, then the held viewport's width,
+  ;; height, scale, requested left and top and the current viewport's, then
+  ;; the held layout's animation sample time and the surface's time, then
+  ;; the held layout's animation revision and the current one, then the
+  ;; count of the CSS animations of unrendered elements whose tracks wait
+  ;; for a layout): 1 when the held layout answers (no scroll is pending,
+  ;; no frame rendered since, no CSS animation waits for a layout's rows,
+  ;; the revisions and viewport hold, and when something animates, the
+  ;; layout sampled it at the surface's time and no track changed since). SYNC_LAYOUT_TAKE,
+  ;; a frame's take (the held style and resource, the frame's, the held
+  ;; viewport's width, height and scale, the frame's): 1 when the frame
+  ;; takes the layout.
+  (global $SYNC_LAYOUT_OFFER i32 (i32.const 0))
+  (global $SYNC_LAYOUT_PEEK i32 (i32.const 1))
+  (global $SYNC_LAYOUT_TAKE i32 (i32.const 2))
+  (func (export "frame_sync_layout") (param $kind i32) (param $values i32) (param $valuesLength i32) (result i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (if (i32.eq (local.get $kind) (global.get $SYNC_LAYOUT_OFFER))
+      (then (return (call $frameAllSame (i32.const 0) (i32.const 3) (i32.const 3)))))
+    (if (i32.eq (local.get $kind) (global.get $SYNC_LAYOUT_TAKE))
+      (then (return (i32.and (call $frameAllSame (i32.const 0) (i32.const 2) (i32.const 2))
+        (call $frameAllSame (i32.const 4) (i32.const 7) (i32.const 3))))))
+    (if (i32.and
+          (f64.gt
+            (f64.add (f64.add (f64.add (f64.add (call $frameNumber (i32.const 0)) (call $frameNumber (i32.const 1)))
+              (call $frameNumber (i32.const 2))) (call $frameNumber (i32.const 3))) (call $frameNumber (i32.const 4)))
+            (f64.const 0))
+          (i32.eqz (i32.and (call $frameSame (i32.const 24) (i32.const 25)) (call $frameSame (i32.const 26) (i32.const 27)))))
+      (then (return (i32.const 0))))
+    (if (f64.gt (call $frameNumber (i32.const 5)) (f64.const 0)) (then (return (i32.const 0))))
+    (if (f64.gt (call $frameNumber (i32.const 28)) (f64.const 0)) (then (return (i32.const 0))))
+    (i32.and (call $frameAllSame (i32.const 6) (i32.const 10) (i32.const 4))
+      (call $frameAllSame (i32.const 14) (i32.const 19) (i32.const 5))))
+
+  ;; Whether a frame re-delivers the retained raster result instead of
+  ;; rendering (frame mode 3: the serialization inputs and the viewport are
+  ;; unchanged, no pending scroll, no forced invalidation, and nothing the
+  ;; scene reuse does not cover changed). $facts: the FRAME_RETAINED_*
+  ;; bits below. The frame has no consequence, and the presented geometry
+  ;; has the frame's resource revision.
+  (global $FRAME_RETAINED_CLEAN_SCENE_REUSE i32 (i32.const 1))
+  (global $FRAME_RETAINED_PIXEL_READBACK i32 (i32.const 2))
+  (global $FRAME_RETAINED_CURRENT_PAGE i32 (i32.const 4))
+  (global $FRAME_RETAINED_PAGE_TARGET_STALE i32 (i32.const 8))
+  (global $FRAME_RETAINED_CURRENT_TOOL_HIGHLIGHTS i32 (i32.const 16))
+  (global $FRAME_RETAINED_NO_TRANSACTION i32 (i32.const 32))
+  (global $FRAME_RETAINED_RENDERED i32 (i32.const 64))
+  (global $FRAME_RETAINED_PRESENTED i32 (i32.const 128))
+  (global $FRAME_RETAINED_DELIVERED i32 (i32.const 256))
+  ;; No mutated node, forced generation or captured scroll request.
+  (global $FRAME_RETAINED_UNCHANGED_INPUTS i32 (i32.const 512))
+  (global $FRAME_RETAINED_ANIMATION_WORK i32 (i32.const 1024))
+  (global $FRAME_RETAINED_MOMENTUM i32 (i32.const 2048))
+  (global $FRAME_RETAINED_RESULT_ANIMATES i32 (i32.const 4096))
+  (global $FRAME_RETAINED_NO_PENDING_DECLARATIONS i32 (i32.const 8192))
+  ;; The rendered result carries a paint or text geometry artifact; the
+  ;; frame wants one.
+  (global $FRAME_RETAINED_RESULT_ARTIFACT i32 (i32.const 16384))
+  (global $FRAME_RETAINED_WANTS_ARTIFACT i32 (i32.const 32768))
+  (global $FRAME_RETAINED_RESULT_PIXELS i32 (i32.const 65536))
+  (global $FRAME_RETAINED_WEBGL2 i32 (i32.const 131072))
+  ;; The caller forces the frame (renderNow({ force: true })): it renders
+  ;; and prepares its raster plan though nothing changed.
+  (global $FRAME_RETAINED_FORCED i32 (i32.const 262144))
+  (func $frameRetainedRequired (result i32)
+    (i32.or (i32.or (i32.or (global.get $FRAME_RETAINED_CLEAN_SCENE_REUSE) (global.get $FRAME_RETAINED_CURRENT_PAGE))
+      (i32.or (global.get $FRAME_RETAINED_CURRENT_TOOL_HIGHLIGHTS) (global.get $FRAME_RETAINED_NO_TRANSACTION)))
+      (i32.or (i32.or (i32.or (global.get $FRAME_RETAINED_RENDERED) (global.get $FRAME_RETAINED_PRESENTED))
+        (i32.or (global.get $FRAME_RETAINED_DELIVERED) (global.get $FRAME_RETAINED_UNCHANGED_INPUTS)))
+        (global.get $FRAME_RETAINED_NO_PENDING_DECLARATIONS))))
+  (func $frameRetainedRefused (result i32)
+    (i32.or (i32.or (global.get $FRAME_RETAINED_PIXEL_READBACK) (global.get $FRAME_RETAINED_PAGE_TARGET_STALE))
+      (i32.or (i32.or (global.get $FRAME_RETAINED_ANIMATION_WORK) (global.get $FRAME_RETAINED_MOMENTUM))
+        (i32.or (global.get $FRAME_RETAINED_RESULT_ANIMATES) (global.get $FRAME_RETAINED_FORCED)))))
+  (func (export "frame_retained_delivery") (param $continuation i64) (param $geometry i64) (param $resource i64) (param $facts i32) (result i32)
+    (local $record i32)
+    (call $beginOperation)
+    (if (i32.ne (i32.and (local.get $facts) (i32.or (call $frameRetainedRequired) (call $frameRetainedRefused)))
+        (call $frameRetainedRequired))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.eqz (i32.and (local.get $facts) (global.get $FRAME_RETAINED_RESULT_ARTIFACT)))
+        (i32.eqz (i32.and (local.get $facts) (global.get $FRAME_RETAINED_WANTS_ARTIFACT))))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.eqz (i32.and (local.get $facts) (global.get $FRAME_RETAINED_RESULT_PIXELS)))
+        (i32.eqz (i32.and (local.get $facts) (global.get $FRAME_RETAINED_WEBGL2))))
+      (then (return (i32.const 0))))
+    (local.set $record (call $continuationRequire (local.get $continuation) (i32.const 57)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (if (i32.load offset=52 (local.get $record)) (then (return (i32.const 0))))
+    (i64.eq (call $geometry_revision (local.get $geometry) (i32.const 2)) (local.get $resource)))

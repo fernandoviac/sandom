@@ -1,0 +1,248 @@
+  ;; ========================================================== compositing
+  ;;
+  ;; globalCompositeOperation follows Blink's Canvas2DRecorderContext
+  ;; (DrawInternal, CompositedDraw, IsFullCanvasCompositeMode,
+  ;; ResetAlphaIfNeeded):
+  ;;
+  ;;   source-in, source-out, destination-in and destination-atop change
+  ;;     the destination outside the drawn shape. The draw goes through a
+  ;;     layer, which the layer end composites with the operation over the
+  ;;     whole clipping region;
+  ;;   copy and clear first clear the clipping region (HTML "drawing model":
+  ;;     the operation composites the shape onto the whole bitmap, with
+  ;;     transparent black outside it); then a copy draw replaces the
+  ;;     destination where it covers it, and a clear draw clears it;
+  ;;   every other operation applies to each record of the draw.
+  ;;
+  ;; The rasterizer (src/dom/canvas-2d-raster.js) selects the blend of each
+  ;; record from its composite operation (offset 84). clearRect() and
+  ;; putImageData() ignore the operation.
+  ;;
+  ;; Graphite draws a fill of the clipping region (Blink's clear for copy)
+  ;; and a rectangle inside a rectangular clip as the intersection of the
+  ;; two rectangles (ClipStack), with the analytic coverage of a rectangle.
+  ;; So the clear of the clipping region is an analytic clear (kind 3) of
+  ;; the clip rectangle, under a clip entry that keeps only the clip mask.
+  ;;
+  ;; On an opaque bitmap, Blink's ResetAlphaIfNeeded follows a draw whose
+  ;; operation can lower the destination alpha (copy, source-in,
+  ;; destination-in, source-out, destination-out, source-atop,
+  ;; destination-atop, xor): a destination-over draw of opaque black over
+  ;; the draw's bounds rounded to pixels (the whole clipping region after a
+  ;; layer), inside the clip. A pixel outside those bounds keeps the alpha
+  ;; that the draw left (measured on the pinned Chrome: an alpha of 140 in
+  ;; an opaque canvas next to a destination-out rectangle that starts at
+  ;; x = 2.5). The reset is an analytic instance of kind 16, drawn as the
+  ;; analytic clear is, with the destination-over blend.
+
+  (global $OP_SOURCE_IN i32 (i32.const 1))
+  (global $OP_SOURCE_OUT i32 (i32.const 2))
+  (global $OP_DESTINATION_IN i32 (i32.const 5))
+  (global $OP_DESTINATION_ATOP i32 (i32.const 7))
+  (global $OP_COPY i32 (i32.const 9))
+  (global $OP_CLEAR i32 (i32.const 26))
+  ;; The extent of a clip side that the clip leaves open.
+  (global $OPEN_CLIP f64 (f64.const 1e6))
+
+  ;; The index of the open draw's clear of the clipping region, or -1.
+  (global $clipClearOpen (mut i32) (i32.const -1))
+  ;; The style of the open draw (canvas-2d-paint.watpart).
+  (global $compositeStyle (mut i32) (i32.const 3))
+
+  ;; The device bounds of the open draw for the alpha reset; infinite when
+  ;; the reset covers the clipping region.
+  (global $resetLeft (mut f64) (f64.const -inf)) (global $resetTop (mut f64) (f64.const -inf))
+  (global $resetRight (mut f64) (f64.const inf)) (global $resetBottom (mut f64) (f64.const inf))
+
+  ;; Whether the composite operation of the current state draws a draw of
+  ;; $style (0 fill, 1 stroke, 2 image) through a layer.
+  (func $compositeLayer (param $style i32) (result i32)
+    (local $op i32)
+    (local.set $op (call $compositeOp))
+    (i32.and (i32.lt_u (local.get $style) (i32.const 3))
+      (i32.or
+        (i32.or (i32.eq (local.get $op) (global.get $OP_SOURCE_IN)) (i32.eq (local.get $op) (global.get $OP_SOURCE_OUT)))
+        (i32.or (i32.eq (local.get $op) (global.get $OP_DESTINATION_IN))
+          (i32.eq (local.get $op) (global.get $OP_DESTINATION_ATOP))))))
+
+  ;; Records an analytic instance of $kind (3 clear, 16 alpha reset) of the
+  ;; device rectangle from the draw's bounds (infinite: the whole bitmap)
+  ;; intersected with the clip rectangle, under a clip entry with the clip
+  ;; mask only. Returns 1, 0 when the rectangle is empty, or -1 when memory
+  ;; cannot grow.
+  (func $recordClipRect (param $kind i32) (param $left f64) (param $top f64) (param $right f64) (param $bottom f64)
+    (result i32)
+    (local $state i32) (local $result i32) (local $style i32) (local $i i32)
+    (local.set $state (global.get $CURRENT))
+    (local.set $left (f64.max (f64.max (local.get $left) (f64.load offset=888 (local.get $state)))
+      (f64.neg (global.get $OPEN_CLIP))))
+    (local.set $top (f64.max (f64.max (local.get $top) (f64.load offset=896 (local.get $state)))
+      (f64.neg (global.get $OPEN_CLIP))))
+    (local.set $right (f64.min (f64.min (local.get $right) (f64.load offset=904 (local.get $state)))
+      (global.get $OPEN_CLIP)))
+    (local.set $bottom (f64.min (f64.min (local.get $bottom) (f64.load offset=912 (local.get $state)))
+      (global.get $OPEN_CLIP)))
+    (if (i32.or (f64.le (local.get $right) (local.get $left)) (f64.le (local.get $bottom) (local.get $top)))
+      (then (return (i32.const 0))))
+    ;; Save the transform and the clip rectangle in OUTPUT; draw in device
+    ;; space with the clip mask only, unstamped.
+    (loop $save
+      (f64.store (i32.add (global.get $OUTPUT) (i32.shl (local.get $i) (i32.const 3)))
+        (f64.load (i32.add (local.get $state) (i32.shl (local.get $i) (i32.const 3)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $save (i32.lt_u (local.get $i) (i32.const 6))))
+    (f64.store offset=48 (global.get $OUTPUT) (f64.load offset=888 (local.get $state)))
+    (f64.store offset=56 (global.get $OUTPUT) (f64.load offset=896 (local.get $state)))
+    (f64.store offset=64 (global.get $OUTPUT) (f64.load offset=904 (local.get $state)))
+    (f64.store offset=72 (global.get $OUTPUT) (f64.load offset=912 (local.get $state)))
+    (f64.store offset=0 (local.get $state) (f64.const 1))
+    (f64.store offset=8 (local.get $state) (f64.const 0))
+    (f64.store offset=16 (local.get $state) (f64.const 0))
+    (f64.store offset=24 (local.get $state) (f64.const 1))
+    (f64.store offset=32 (local.get $state) (f64.const 0))
+    (f64.store offset=40 (local.get $state) (f64.const 0))
+    (f64.store offset=888 (local.get $state) (f64.const -inf))
+    (f64.store offset=896 (local.get $state) (f64.const -inf))
+    (f64.store offset=904 (local.get $state) (f64.const inf))
+    (f64.store offset=912 (local.get $state) (f64.const inf))
+    (local.set $style (global.get $drawStyle))
+    (global.set $drawStyle (i32.const 3))
+    (local.set $result (call $recordRect (local.get $kind) (local.get $left) (local.get $top)
+      (f64.sub (local.get $right) (local.get $left)) (f64.sub (local.get $bottom) (local.get $top))
+      (i32.const 0) (f64.const 0)))
+    (global.set $drawStyle (local.get $style))
+    (local.set $i (i32.const 0))
+    (loop $restore
+      (f64.store (i32.add (local.get $state) (i32.shl (local.get $i) (i32.const 3)))
+        (f64.load (i32.add (global.get $OUTPUT) (i32.shl (local.get $i) (i32.const 3)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $restore (i32.lt_u (local.get $i) (i32.const 6))))
+    (f64.store offset=888 (local.get $state) (f64.load offset=48 (global.get $OUTPUT)))
+    (f64.store offset=896 (local.get $state) (f64.load offset=56 (global.get $OUTPUT)))
+    (f64.store offset=904 (local.get $state) (f64.load offset=64 (global.get $OUTPUT)))
+    (f64.store offset=912 (local.get $state) (f64.load offset=72 (global.get $OUTPUT)))
+    (local.get $result))
+
+  ;; Opens a draw of $style for compositing: forgets the bounds of the last
+  ;; draw, and records the clear of the clipping region that a copy or
+  ;; clear draw without a layer starts with. Returns 1, or -1 when memory
+  ;; cannot grow.
+  (func $compositeOpen (param $style i32) (result i32)
+    (local $count i32) (local $result i32)
+    (global.set $clipClearOpen (i32.const -1))
+    (global.set $compositeStyle (local.get $style))
+    (global.set $resetLeft (f64.const -inf)) (global.set $resetTop (f64.const -inf))
+    (global.set $resetRight (f64.const inf)) (global.set $resetBottom (f64.const inf))
+    (if (i32.or (i32.ge_u (local.get $style) (i32.const 3))
+          (i32.or (i32.ge_s (global.get $layerOpen) (i32.const 0))
+            (i32.and (i32.ne (call $compositeOp) (global.get $OP_COPY))
+              (i32.ne (call $compositeOp) (global.get $OP_CLEAR)))))
+      (then (return (i32.const 1))))
+    ;; An empty clipping region draws nothing and clears nothing.
+    (if (i32.eq (call $clipEntry) (i32.const -2)) (then (return (i32.const 1))))
+    (local.set $count (global.get $commandCount))
+    (local.set $result (call $recordClipRect (i32.const 3)
+      (f64.const -inf) (f64.const -inf) (f64.const inf) (f64.const inf)))
+    (if (i32.lt_s (local.get $result) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.eq (local.get $result) (i32.const 1)) (then (global.set $clipClearOpen (local.get $count))))
+    (i32.const 1))
+
+  ;; Closes the clear of the clipping region: a draw that recorded nothing
+  ;; drops it. Returns $result.
+  (func $compositeClose (param $result i32) (result i32)
+    (if (i32.and (i32.ge_s (global.get $clipClearOpen) (i32.const 0)) (i32.ne (local.get $result) (i32.const 1)))
+      (then (global.set $commandCount (global.get $clipClearOpen))))
+    (global.set $clipClearOpen (i32.const -1))
+    (local.get $result))
+
+  ;; Blink's InflateStrokeRect: half the line width, times the miter limit
+  ;; for miter joins, or times the square root of two for square caps.
+  (func $strokeOutset (result f64)
+    (local $delta f64)
+    (local.set $delta (f64.div (f64.load offset=56 (global.get $CURRENT)) (f64.const 2)))
+    (if (i32.eqz (i32.load offset=92 (global.get $CURRENT)))
+      (then (return (f64.mul (local.get $delta) (f64.load offset=864 (global.get $CURRENT))))))
+    (if (i32.eq (i32.load offset=88 (global.get $CURRENT)) (i32.const 2))
+      (then (return (f64.mul (local.get $delta) (f64.promote_f32 (f32.sqrt (f32.const 2)))))))
+    (local.get $delta))
+
+  ;; The draw's bounds for the alpha reset: the user-space rectangle,
+  ;; outset by $outset, under the current transform (the box around its
+  ;; corners).
+  (func $compositeBounds (param $x f64) (param $y f64) (param $width f64) (param $height f64) (param $outset f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64)
+    (local $x0 f64) (local $y0 f64) (local $x1 f64) (local $y1 f64) (local $px f64) (local $py f64) (local $i i32)
+    (local.set $x0 (f64.sub (f64.min (local.get $x) (f64.add (local.get $x) (local.get $width))) (local.get $outset)))
+    (local.set $x1 (f64.add (f64.max (local.get $x) (f64.add (local.get $x) (local.get $width))) (local.get $outset)))
+    (local.set $y0 (f64.sub (f64.min (local.get $y) (f64.add (local.get $y) (local.get $height))) (local.get $outset)))
+    (local.set $y1 (f64.add (f64.max (local.get $y) (f64.add (local.get $y) (local.get $height))) (local.get $outset)))
+    (local.set $a (f64.load offset=0 (global.get $CURRENT)))
+    (local.set $b (f64.load offset=8 (global.get $CURRENT)))
+    (local.set $c (f64.load offset=16 (global.get $CURRENT)))
+    (local.set $d (f64.load offset=24 (global.get $CURRENT)))
+    (local.set $e (f64.load offset=32 (global.get $CURRENT)))
+    (local.set $f (f64.load offset=40 (global.get $CURRENT)))
+    (global.set $resetLeft (f64.const inf)) (global.set $resetTop (f64.const inf))
+    (global.set $resetRight (f64.const -inf)) (global.set $resetBottom (f64.const -inf))
+    (loop $corners
+      (local.set $px (select (local.get $x1) (local.get $x0) (i32.and (local.get $i) (i32.const 1))))
+      (local.set $py (select (local.get $y1) (local.get $y0) (i32.and (local.get $i) (i32.const 2))))
+      (local.set $x (f64.add (f64.add (f64.mul (local.get $a) (local.get $px)) (f64.mul (local.get $c) (local.get $py))) (local.get $e)))
+      (local.set $y (f64.add (f64.add (f64.mul (local.get $b) (local.get $px)) (f64.mul (local.get $d) (local.get $py))) (local.get $f)))
+      (global.set $resetLeft (f64.min (global.get $resetLeft) (local.get $x)))
+      (global.set $resetTop (f64.min (global.get $resetTop) (local.get $y)))
+      (global.set $resetRight (f64.max (global.get $resetRight) (local.get $x)))
+      (global.set $resetBottom (f64.max (global.get $resetBottom) (local.get $y)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $corners (i32.lt_u (local.get $i) (i32.const 4)))))
+
+  ;; The draw's bounds for the alpha reset of a fill or stroke of path
+  ;; $slot: Blink's DrawPathInternal passes the path's bounding rectangle,
+  ;; control points included, outset for a stroke by $outset in user space
+  ;; (InflateStrokeRect), as device bounds (canvas-2d-shadow.watpart
+  ;; $shadowBoundsPath; the outset scaled as the transform maps it).
+  (func $compositePathBounds (param $slot i32) (param $outset f64)
+    (local $sx f64) (local $sy f64)
+    (call $shadowBoundsPath (local.get $slot))
+    (local.set $sx (f64.mul (local.get $outset)
+      (f64.add (f64.abs (call $ctm (i32.const 0))) (f64.abs (call $ctm (i32.const 16))))))
+    (local.set $sy (f64.mul (local.get $outset)
+      (f64.add (f64.abs (call $ctm (i32.const 8))) (f64.abs (call $ctm (i32.const 24))))))
+    (global.set $resetLeft (f64.sub (global.get $shadowLeft) (local.get $sx)))
+    (global.set $resetTop (f64.sub (global.get $shadowTop) (local.get $sy)))
+    (global.set $resetRight (f64.add (global.get $shadowRight) (local.get $sx)))
+    (global.set $resetBottom (f64.add (global.get $shadowBottom) (local.get $sy))))
+
+  ;; Graphite's Rect::round of a reset bound: floor(x + 0.5) in single
+  ;; precision; an infinite bound stays infinite.
+  (func $roundBound (param $value f64) (result f64)
+    (if (i32.eqz (call $finite (local.get $value))) (then (return (local.get $value))))
+    (f64.promote_f32 (f32.floor (f32.add (f32.demote_f64 (local.get $value)) (f32.const 0.5)))))
+
+  ;; Records the alpha reset after a draw that recorded ($result 1), when
+  ;; the bitmap is opaque and the operation can lower its alpha. $layered:
+  ;; the draw went through a layer, so the reset covers the clipping
+  ;; region. Returns $result, or -1 when memory cannot grow.
+  (func $compositeReset (param $result i32) (param $layered i32) (result i32)
+    (local $op i32)
+    (local.set $op (call $compositeOp))
+    (if (i32.or (i32.or (i32.ne (local.get $result) (i32.const 1)) (i32.eqz (global.get $opaque)))
+          (i32.ge_u (global.get $compositeStyle) (i32.const 3)))
+      (then (return (local.get $result))))
+    ;; Blink's BlendModeDoesntPreserveOpaqueDestinationAlpha.
+    (if (i32.eqz (i32.or (i32.and (i32.ge_u (local.get $op) (i32.const 1)) (i32.le_u (local.get $op) (i32.const 3)))
+          (i32.or (i32.or (i32.eq (local.get $op) (i32.const 5)) (i32.eq (local.get $op) (i32.const 6)))
+            (i32.or (i32.eq (local.get $op) (i32.const 7))
+              (i32.or (i32.eq (local.get $op) (global.get $OP_COPY)) (i32.eq (local.get $op) (i32.const 10)))))))
+      (then (return (local.get $result))))
+    (if (local.get $layered)
+      (then
+        (global.set $resetLeft (f64.const -inf)) (global.set $resetTop (f64.const -inf))
+        (global.set $resetRight (f64.const inf)) (global.set $resetBottom (f64.const inf))))
+    (if (i32.lt_s
+          (call $recordClipRect (i32.const 16)
+            (call $roundBound (global.get $resetLeft)) (call $roundBound (global.get $resetTop))
+            (call $roundBound (global.get $resetRight)) (call $roundBound (global.get $resetBottom)))
+          (i32.const 0))
+      (then (return (i32.const -1))))
+    (local.get $result))

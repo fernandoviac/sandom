@@ -1,13 +1,8 @@
-import { scheduleMutationObservers } from "../dom/mutation-observer.js";
 import { instantiateRendererCore } from "../wasm/renderer-core-binary.js";
 import { hostNow } from "../host-clock.js";
 import { encodeHostValues } from "../wasm/host-values.js";
 import { domStringCodec } from "./dom-string-transport.js";
-import {
-  ANIMATION_RECORD_SIZE, LAYOUT_NODE_SIZE,
-  LAYOUT_NODE_OFFSET_SHADOW_COUNT, LAYOUT_NODE_OFFSET_SHADOW_OFFSET,
-  SHADOW_ENTRY_SIZE,
-} from "../wasm/layout.js";
+import { LAYOUT_NODE_SIZE } from "../wasm/layout.js";
 import {
   coreTransportPoolKinds,
   EngineFrameInputSize,
@@ -59,6 +54,13 @@ let customElementReactionRunner = null;
 export function registerCustomElementReactionRunner(runner) {
   customElementReactionRunner = runner;
 }
+// The host scheduler of mutation observer checkpoints; src/dom/mutation-observer.js
+// registers it. A realm that never loads that module has no MutationObserver,
+// so its cores request no checkpoint.
+let mutationObserverScheduler = null;
+export function registerMutationObserverScheduler(scheduler) {
+  mutationObserverScheduler = scheduler;
+}
 const LENGTH_RESULT = Object.freeze(Object.fromEntries(["KEYWORD", "PIXELS", "PERCENTAGE", "MIXED", "EXPRESSION"]
   .map((name) => [name, layoutConstant(`LENGTH_RESULT_${name}`)])));
 const ENGINE_FRAME_RECORDED = layoutConstant("ENGINE_FRAME_RECORDED");
@@ -80,7 +82,6 @@ const OBSERVE_SUBTREE = layoutConstant("OBSERVE_SUBTREE");
 const OBSERVE_ATTRIBUTE_OLD_VALUE = layoutConstant("OBSERVE_ATTRIBUTE_OLD_VALUE");
 const OBSERVE_CHARACTER_DATA_OLD_VALUE = layoutConstant("OBSERVE_CHARACTER_DATA_OLD_VALUE");
 const OBSERVE_ATTRIBUTE_FILTER = layoutConstant("OBSERVE_ATTRIBUTE_FILTER");
-const ANIMATION_KIND_SHADOW = layoutConstant("ANIMATION_KIND_SHADOW");
 const COLOR_RGBA_SIZE = layoutConstant("COLOR_RGBA_SIZE");
 const COLOR_RGBA_R = layoutConstant("COLOR_RGBA_R");
 const COLOR_RGBA_G = layoutConstant("COLOR_RGBA_G");
@@ -1229,14 +1230,6 @@ export class DomCore {
     ));
   }
 
-  // Elements of the light-DOM subtree whose cascade names an animation
-  // (pseudoKind 0: the element; 1/2: its ::before/::after), document order.
-  animationCandidates(rootHandle, pseudoKind) {
-    return this.resultHandles(
-      this.status("animation_candidates", rootHandle, pseudoKind),
-    );
-  }
-
   resultHandles(count) {
     const result = new Array(count);
     for (let index = 0; index < count; index += 1) {
@@ -1752,33 +1745,8 @@ export class DomCore {
     ) === 1;
   }
 
-  setDoctypePublicId(handle, value) {
-    return this.status(
-      "node_set_doctype_public_id",
-      handle,
-      ...this.input(value),
-    );
-  }
-
   adopt(documentHandle, nodeHandle) {
     return this.status("node_adopt", documentHandle, nodeHandle);
-  }
-
-  clone(sourceHandle, documentHandle, deep) {
-    return this.wrapperFor(this.handle(
-      "node_clone",
-      sourceHandle,
-      documentHandle,
-      deep ? 1 : 0,
-    ));
-  }
-
-  setDoctypeSystemId(handle, value) {
-    return this.status(
-      "node_set_doctype_system_id",
-      handle,
-      ...this.input(value),
-    );
   }
 
   getAttribute(handle, name) {
@@ -2347,17 +2315,6 @@ export class DomCore {
     return rgba(this.output("scene_canvas_background"), 0);
   }
 
-  // Host generated-content overrides (animated pseudo-element content) for
-  // the next scene build; pseudoKind 1 ::before, 2 ::after.
-  sceneGeneratedOverride(handle, pseudoKind, text) {
-    this.status(
-      "scene_generated_override",
-      handle,
-      pseudoKind,
-      ...this.input(text),
-    );
-  }
-
   // The page-margin boxes of the next scene builds of the root element
   // `rootHandle` (src/dom/page-rules.js pageMarginBoxes: sixteen
   // { declarations, content }), or null for none. Other roots' builds have
@@ -2723,36 +2680,6 @@ export class DomCore {
     }
   }
 
-  // The shared-memory path stays wholly native. An isolated renderer transports
-  // the same raw ABI bytes, never decoded CSS values or a second style store.
-  // `record` is the engine row the sample copies: the node's layout row, or
-  // a row with its stack composed at `time` (animation_track_stack_row).
-  // `pseudo` 1 or 2 samples the ::before or ::after of element `node`.
-  captureComputedSample(engine, owner, identity, node, pseudo, index, track, property, time,
-    record = engine.exports.layout_buffer_base() + index * LAYOUT_NODE_SIZE) {
-    let shadows = 0;
-    if (engine.memory !== this.memory) {
-      const source = new DataView(engine.memory.buffer);
-      const shadowLength = property.kind === ANIMATION_KIND_SHADOW
-        ? source.getUint8(record + LAYOUT_NODE_OFFSET_SHADOW_COUNT) * SHADOW_ENTRY_SIZE
-        : 0;
-      shadows = shadowLength
-        ? engine.exports.shadow_pool_base() + source.getUint32(record + LAYOUT_NODE_OFFSET_SHADOW_OFFSET, true)
-        : 0;
-      const bytes = new Uint8Array(ANIMATION_RECORD_SIZE + LAYOUT_NODE_SIZE + shadowLength);
-      bytes.set(new Uint8Array(engine.memory.buffer, track, ANIMATION_RECORD_SIZE));
-      bytes.set(new Uint8Array(engine.memory.buffer, record, LAYOUT_NODE_SIZE), ANIMATION_RECORD_SIZE);
-      if (shadowLength) bytes.set(new Uint8Array(engine.memory.buffer, shadows, shadowLength),
-        ANIMATION_RECORD_SIZE + LAYOUT_NODE_SIZE);
-      const [pointer] = this.byteInput(bytes);
-      track = pointer;
-      record = pointer + ANIMATION_RECORD_SIZE;
-      shadows = record + LAYOUT_NODE_SIZE;
-    }
-    this.status("computed_samples_capture", owner, identity, node, pseudo, index,
-      track, record, shadows, property.kind, property.valueOffset,
-      property.tagOffset ?? 0, property.percentageOffset ?? 0, time);
-  }
   // Capture the layout-used values CSSOM exposes for absolutely positioned
   // ::before and ::after boxes (computed_pseudo_capture selects them and
   // derives the values). The snapshot is renderer-owned like sampled
@@ -2971,15 +2898,6 @@ export class DomCore {
     return this.outputBytes("engine_record_published_row");
   }
 
-  // The after-change record of one row of the last scene build, as owned
-  // bytes in the form of engineRecordCopy: the transitions a style change
-  // starts compare it with the before-change record
-  // (engine_record_after_change).
-  engineRecordAfterChange(stableId, sourceRevision) {
-    this.status("engine_record_after_change", stableId, sourceRevision);
-    return this.outputBytes("engine_record_after_change");
-  }
-
   svgPathRegister(path, fillRule, stroke = null) {
     const input = this.input(path);
     const dashArray = Float64Array.from(stroke?.dashArray ?? []);
@@ -3075,10 +2993,25 @@ export class DomCore {
   // nothing was written and the caller publishes a full frame instead.
   engineRecordFrame() {
     this.engineFrameRevision = (this.engineFrameRevision ?? 0) + 1;
-    const outcome = this.exports.engine_record_frame();
+    return this.engineFrameOutcome(this.exports.engine_record_frame(), "engine_record_frame");
+  }
+
+  // Publishes the rows of DOM publication `publication` into the engine
+  // (engine_record_frame_publish): every row (`row` -1) or one as a patch,
+  // with their images resolved natively to those renderer scope `scope`
+  // joins. Null for a declined patch, as engineRecordFrame.
+  engineRecordFramePublish(publication, scope, row, generation) {
+    this.engineFrameRevision = (this.engineFrameRevision ?? 0) + 1;
+    return this.engineFrameOutcome(this.status("engine_record_frame_publish", publication, scope, row, generation),
+      "engine_record_frame_publish");
+  }
+
+  // The frame of an engine_record_frame outcome, which operation `name`
+  // gave: null for a declined patch.
+  engineFrameOutcome(outcome, name) {
     if (outcome === ENGINE_FRAME_DECLINED) return null;
     if (outcome !== ENGINE_FRAME_RECORDED) this.throwIfError();
-    const output = readEngineFrameOutput(this.output("engine_record_frame"), 0);
+    const output = readEngineFrameOutput(this.output(name), 0);
     return {
       count: output.count,
       records: output.records,
@@ -3247,7 +3180,11 @@ export class DomCore {
         });
       }
     }
-    scheduleMutationObservers(this);
+    if (mutationObserverScheduler !== null) {
+      mutationObserverScheduler(this);
+    } else if (this.status("observer_checkpoint_request")) {
+      throw new Error("The DOM core requested a mutation observer checkpoint, but no scheduler is registered: import src/dom/mutation-observer.js");
+    }
     for (const record of records) {
       if (record.effects & CALLBACK_EFFECT_RETAIN) {
         this.moveWrapperCacheEntry(

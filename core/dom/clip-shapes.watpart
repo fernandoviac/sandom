@@ -1,0 +1,1345 @@
+  ;; ---- clip-path values (CSS Masking 1, 5.1; CSS Shapes 1, 3) ----
+  ;; none is the field's own keyword (field-lists.watpart kind 57). This file
+  ;; parses <basic-shape> || <geometry-box> and url(): inset(), xywh(),
+  ;; rect(), circle(), ellipse(), polygon() and path(). $shapeParse reads a
+  ;; value; $shapeText writes its specified or its computed form as the
+  ;; pinned Chrome does; $shapeDefinition interns what layout needs to make
+  ;; the clip outline ($clipShapeOutline, called from
+  ;; $renderer_engine_domPolygonLayout in clip-polygons.watpart).
+  ;;
+  ;; The parser keeps up to 24 coordinates, 48 bytes each: pixels f64 @0,
+  ;; percentage fraction f64 @8, length expression @16, flags @20, the
+  ;; specified text @24 (offset into $svgPathText) and length @28, the
+  ;; computed text @32 and length @36, percentage f64 @40. Flags: 1
+  ;; closest-side, 2 farthest-side, 16 measured from the far edge, 32 auto,
+  ;; 64 has a percentage, 128 a length expression. An interned definition
+  ;; keeps the first 24 bytes of each coordinate, after the header of
+  ;; clip-polygons.watpart (kind @20: 0 polygon, 1 inset, 2 circle, 3
+  ;; ellipse, 4 path).
+  (data (i32.const 0x036d4400) "inset(")
+  (data (i32.const 0x036d4408) "circle(")
+  (data (i32.const 0x036d4410) "ellipse(")
+  (data (i32.const 0x036d4418) "xywh(")
+  (data (i32.const 0x036d4420) "rect(")
+  (data (i32.const 0x036d4428) "path(")
+  (data (i32.const 0x036d4430) "round")
+  (data (i32.const 0x036d4438) "closest-side")
+  (data (i32.const 0x036d4448) "farthest-side")
+  (data (i32.const 0x036d4458) "auto")
+  (data (i32.const 0x036d4490) "calc(")
+  (data (i32.const 0x036d4498) "url(")
+  (data (i32.const 0x036d44a0) "evenodd")
+  (data (i32.const 0x036d44a8) "nonzero")
+  (data (i32.const 0x036d44b0) "polygon(")
+  (data (i32.const 0x036d44c0) "clipPath")
+  (data (i32.const 0x036d44d0) " round ")
+  (data (i32.const 0x036d44d8) " / ")
+  (data (i32.const 0x036d44e0) "calc(100% - ")
+  (data (i32.const 0x036d44f0) "at ")
+  (data (i32.const 0x036d44f8) "var(")
+  ;; ray() (CSS Motion Path 1, 2.1.1): its name, its sizes 0 closest-side,
+  ;; 1 closest-corner, 2 farthest-side, 3 farthest-corner, 4 sides, and
+  ;; contain; then the angle units deg, grad, rad and turn.
+  (data (i32.const 0x036d4500) "ray(")
+  (data (i32.const 0x036d4508) "\0cclosest-side\0eclosest-corner\0dfarthest-side\0ffarthest-corner\05sides")
+  (data (i32.const 0x036d4548) "contain")
+  (data (i32.const 0x036d4550) "\03deg\04grad\03rad\04turn")
+
+  (global $shapeCoords (mut i32) (i32.const 0))
+  (global $shapeTokenTable (mut i32) (i32.const 0))
+  (global $shapeTokenCapacity (mut i32) (i32.const 0))
+  (global $shapePathParams (mut i32) (i32.const 0))
+  ;; 1 inset, 2 circle, 3 ellipse, 4 path, 5 polygon, 6 url, 7 ray, 0 a
+  ;; box alone.
+  (global $shapeKind (mut i32) (i32.const 0))
+  ;; inset() 0, xywh() 1, rect() 2.
+  (global $shapeForm (mut i32) (i32.const 0))
+  (global $shapeAt (mut i32) (i32.const 0))
+  (global $shapeRound (mut i32) (i32.const 0))
+  (global $shapeRule (mut i32) (i32.const 0))
+  ;; The geometry box index of the list at 0x036afd00, or -1.
+  (global $shapeBox (mut i32) (i32.const -1))
+  (global $shapePathStart (mut i32) (i32.const 0))
+  (global $shapePathEnd (mut i32) (i32.const 0))
+  (global $shapePolygon (mut i32) (i32.const 0))
+  (global $shapePolygonText (mut i32) (i32.const 0))
+  (global $shapePolygonTextLength (mut i32) (i32.const 0))
+  (global $shapeFunctionStart (mut i32) (i32.const 0))
+  (global $shapeFunctionEnd (mut i32) (i32.const 0))
+  (global $shapeOutputLength (mut i32) (i32.const 0))
+  (global $shapePathValue (mut f64) (f64.const 0))
+  (global $clipShapeSpecifiedValid (mut i32) (i32.const 0))
+  ;; Whether $shapeParse accepts ray() (offset-path), and the parsed ray:
+  ;; its angle in degrees, its size and contain.
+  (global $shapeAllowRay (mut i32) (i32.const 0))
+  (global $shapeRayDegrees (mut f64) (f64.const 0))
+  (global $shapeRaySize (mut i32) (i32.const 0))
+  (global $shapeRayContain (mut i32) (i32.const 0))
+
+  (func $shapeCoord (param $index i32) (result i32)
+    (i32.add (global.get $shapeCoords) (i32.mul (local.get $index) (i32.const 48))))
+  (func $shapeTokenStart (param $index i32) (result i32)
+    (i32.load (i32.add (global.get $shapeTokenTable) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $shapeTokenEnd (param $index i32) (result i32)
+    (i32.load offset=4 (i32.add (global.get $shapeTokenTable) (i32.shl (local.get $index) (i32.const 3)))))
+  (func $shapeTokenIs (param $index i32) (param $keyword i32) (param $length i32) (result i32)
+    (call $propertyIs (call $shapeTokenStart (local.get $index)) (call $shapeTokenEnd (local.get $index))
+      (local.get $keyword) (local.get $length)))
+  (func $shapeTokenByte (param $index i32) (param $byte i32) (result i32)
+    (i32.and
+      (i32.eq (i32.sub (call $shapeTokenEnd (local.get $index)) (call $shapeTokenStart (local.get $index))) (i32.const 1))
+      (i32.eq (i32.load8_u (call $shapeTokenStart (local.get $index))) (local.get $byte))))
+
+  ;; ---- Text, in $svgPathText ----
+  (func $shapeByte (param $byte i32)
+    (i32.store8 (call $svgPathTextReserve (i32.const 1)) (local.get $byte)))
+  ;; [$pointer, $pointer + $length) must not be in $svgPathText.
+  (func $shapeLiteral (param $pointer i32) (param $length i32)
+    (memory.copy (call $svgPathTextReserve (local.get $length)) (local.get $pointer) (local.get $length)))
+  (func $shapeLower (param $pointer i32) (param $length i32)
+    (local $target i32) (local $index i32)
+    (local.set $target (call $svgPathTextReserve (local.get $length)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (i32.store8 (i32.add (local.get $target) (local.get $index))
+        (call $htmlLowerByte (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes))))
+  ;; The text at offset $offset of $svgPathText, appended again.
+  (func $shapePiece (param $offset i32) (param $length i32)
+    (local $target i32)
+    (local.set $target (call $svgPathTextReserve (local.get $length)))
+    (memory.copy (local.get $target) (i32.add (global.get $svgPathText) (local.get $offset)) (local.get $length)))
+  (func $shapeSetText (param $index i32) (param $computed i32) (param $mark i32)
+    (local $coord i32)
+    (local.set $coord (i32.add (call $shapeCoord (local.get $index)) (select (i32.const 32) (i32.const 24) (local.get $computed))))
+    (i32.store (local.get $coord) (local.get $mark))
+    (i32.store offset=4 (local.get $coord) (i32.sub (global.get $svgPathTextLength) (local.get $mark))))
+  (func $shapeEmit (param $index i32) (param $computed i32)
+    (local $coord i32)
+    (local.set $coord (i32.add (call $shapeCoord (local.get $index)) (select (i32.const 32) (i32.const 24) (local.get $computed))))
+    (call $shapePiece (i32.load (local.get $coord)) (i32.load offset=4 (local.get $coord))))
+  (func $shapeSame (param $a i32) (param $b i32) (param $computed i32) (result i32)
+    (local $left i32) (local $right i32)
+    (local.set $left (i32.add (call $shapeCoord (local.get $a)) (select (i32.const 32) (i32.const 24) (local.get $computed))))
+    (local.set $right (i32.add (call $shapeCoord (local.get $b)) (select (i32.const 32) (i32.const 24) (local.get $computed))))
+    (call $stringsEqual
+      (i32.add (global.get $svgPathText) (i32.load (local.get $left))) (i32.load offset=4 (local.get $left))
+      (i32.add (global.get $svgPathText) (i32.load (local.get $right))) (i32.load offset=4 (local.get $right))))
+
+  ;; A computed length-percentage: Npx, P%, or calc(P% + Npx).
+  (func $shapeNumeric (param $pixels f64) (param $percent f64) (param $hasPercent i32)
+    (if (i32.eqz (local.get $hasPercent))
+      (then
+        (call $svgPathTextAppendNumber (local.get $pixels))
+        (call $shapeLiteral (i32.const 0x036afc80) (i32.const 2))
+        (return)))
+    (if (f64.eq (local.get $pixels) (f64.const 0))
+      (then
+        (call $svgPathTextAppendNumber (local.get $percent))
+        (call $shapeByte (i32.const 37))
+        (return)))
+    (call $shapeLiteral (i32.const 0x036d4490) (i32.const 5))
+    (call $svgPathTextAppendNumber (local.get $percent))
+    (call $shapeByte (i32.const 37))
+    (call $shapeLiteral (select (i32.const 0x036afce0) (i32.const 0x036afcc0) (f64.lt (local.get $pixels) (f64.const 0))) (i32.const 3))
+    (call $svgPathTextAppendNumber (f64.abs (local.get $pixels)))
+    (call $shapeLiteral (i32.const 0x036afc80) (i32.const 2))
+    (call $shapeByte (i32.const 41)))
+
+  ;; The specified text of the length token [$start, $end): a number with
+  ;; its unit in lowercase (0 is 0px); a math function as written, which
+  ;; $specifiedValue rewrites after.
+  (func $shapeSpecifiedToken (param $start i32) (param $end i32)
+    (local $cursor i32) (local $byte i32)
+    (local.set $byte (call $htmlLowerByte (i32.load8_u (local.get $start))))
+    (if (i32.and (i32.ge_u (local.get $byte) (i32.const 97)) (i32.le_u (local.get $byte) (i32.const 122)))
+      (then (call $shapeLiteral (local.get $start) (i32.sub (local.get $end) (local.get $start))) (return)))
+    (local.set $cursor (call $cssSignedNumberEnd (local.get $start) (local.get $end)))
+    (if (i32.eqz (local.get $cursor)) (then (local.set $cursor (local.get $start))))
+    (call $svgPathTextAppendNumber (call $fieldParseFloat (local.get $start) (i32.sub (local.get $cursor) (local.get $start))))
+    (if (i32.eq (local.get $cursor) (local.get $end))
+      (then (call $shapeLiteral (i32.const 0x036afc80) (i32.const 2)))
+      (else (call $shapeLower (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor))))))
+
+  ;; ---- Tokens ----
+  ;; The end of the token at $start: a comma or a slash alone, else up to
+  ;; white space, a comma or a slash outside parentheses and strings.
+  (func $shapeScanToken (param $start i32) (param $end i32) (result i32)
+    (local $cursor i32) (local $depth i32) (local $byte i32) (local $quote i32)
+    (local.set $byte (i32.load8_u (local.get $start)))
+    (if (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 47)))
+      (then (return (i32.add (local.get $start) (i32.const 1)))))
+    (local.set $cursor (local.get $start))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $cursor)))
+      (block $next
+        (if (local.get $quote)
+          (then
+            (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0))))
+            (br $next)))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+          (then (local.set $quote (local.get $byte)) (br $next)))
+        (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1))) (br $next)))
+        (if (i32.eq (local.get $byte) (i32.const 41)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1))) (br $next)))
+        (br_if $next (local.get $depth))
+        (br_if $done (call $computedIsSpace (local.get $byte)))
+        (br_if $done (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 47)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (local.get $cursor))
+
+  ;; Splits [$start, $end) into the token table, which grows as needed;
+  ;; returns the count.
+  (func $shapeTokens (param $start i32) (param $end i32) (result i32)
+    (local $count i32) (local $tokenEnd i32) (local $slot i32) (local $grown i32)
+    (block $done (loop $tokens
+      (local.set $start (call $computedTrimStart (local.get $start) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (if (i32.ge_u (local.get $count) (global.get $shapeTokenCapacity))
+        (then
+          (global.set $shapeTokenCapacity (i32.add (i32.shl (global.get $shapeTokenCapacity) (i32.const 1)) (i32.const 32)))
+          (local.set $grown (call $allocate (i32.shl (global.get $shapeTokenCapacity) (i32.const 3))))
+          (memory.copy (local.get $grown) (global.get $shapeTokenTable) (i32.shl (local.get $count) (i32.const 3)))
+          (call $free (global.get $shapeTokenTable))
+          (global.set $shapeTokenTable (local.get $grown))))
+      (local.set $tokenEnd (call $shapeScanToken (local.get $start) (local.get $end)))
+      (local.set $slot (i32.add (global.get $shapeTokenTable) (i32.shl (local.get $count) (i32.const 3))))
+      (i32.store (local.get $slot) (local.get $start))
+      (i32.store offset=4 (local.get $slot) (local.get $tokenEnd))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $start (local.get $tokenEnd))
+      (br $tokens)))
+    (local.get $count))
+
+  ;; ---- Coordinates ----
+  ;; Parses token $token as a <length-percentage> into coordinate $index;
+  ;; $nonNegative rejects a negative literal and clamps a math function's
+  ;; negative length or percentage to 0 as it computes (CSS Values 4 §5.1,
+  ;; §10.12); a sum of both clamps once its percentage resolves. $auto
+  ;; accepts auto.
+  (func $shapeLength (param $index i32) (param $token i32) (param $nonNegative i32) (param $auto i32) (result i32)
+    (local $coord i32) (local $start i32) (local $end i32) (local $kind i32) (local $flags i32) (local $mark i32)
+    (local.set $coord (call $shapeCoord (local.get $index)))
+    (memory.fill (local.get $coord) (i32.const 0) (i32.const 48))
+    (local.set $start (call $shapeTokenStart (local.get $token)))
+    (local.set $end (call $shapeTokenEnd (local.get $token)))
+    (if (i32.and (local.get $auto) (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036d4458) (i32.const 4)))
+      (then
+        (i32.store offset=20 (local.get $coord) (i32.const 32))
+        (local.set $mark (global.get $svgPathTextLength))
+        (call $shapeLiteral (i32.const 0x036d4458) (i32.const 4))
+        (call $shapeSetText (local.get $index) (i32.const 0) (local.get $mark))
+        (return (i32.const 1))))
+    (local.set $kind (call $lengthResolve (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+    (if (i32.lt_u (local.get $kind) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (if (global.get $lengthUnitless)
+          (then (if (f64.ne (global.get $lengthPixels) (f64.const 0)) (then (return (i32.const 0))))))))
+    (if (local.get $nonNegative)
+      (then
+        (if (i32.eqz (global.get $lengthCalculated))
+          (then
+            (if (i32.or (f64.lt (global.get $lengthPixels) (f64.const 0)) (f64.lt (global.get $lengthPercentage) (f64.const 0)))
+              (then (return (i32.const 0)))))
+          (else
+            (if (i32.eq (local.get $kind) (global.get $LENGTH_RESULT_PIXELS))
+              (then (global.set $lengthPixels (f64.max (global.get $lengthPixels) (f64.const 0)))))
+            (if (i32.eq (local.get $kind) (global.get $LENGTH_RESULT_PERCENTAGE))
+              (then (global.set $lengthPercentage (f64.max (global.get $lengthPercentage) (f64.const 0)))))))))
+    (local.set $mark (global.get $svgPathTextLength))
+    (if (i32.eq (local.get $kind) (i32.const 5))
+      (then
+        (local.set $flags (i32.const 192))
+        (i32.store offset=16 (local.get $coord) (global.get $lengthExpression))
+        (call $shapeLiteral (global.get $lengthExpressionText) (global.get $lengthExpressionTextLength)))
+      (else
+        (if (i32.ge_u (local.get $kind) (i32.const 3)) (then (local.set $flags (i32.const 64))))
+        (f64.store (local.get $coord) (global.get $lengthPixels))
+        (f64.store offset=8 (local.get $coord) (call $lengthPercentFraction))
+        (f64.store offset=40 (local.get $coord) (global.get $lengthPercentage))
+        (call $shapeNumeric (global.get $lengthPixels) (global.get $lengthPercentage) (local.get $flags))))
+    (i32.store offset=20 (local.get $coord) (local.get $flags))
+    (call $shapeSetText (local.get $index) (i32.const 1) (local.get $mark))
+    (local.set $mark (global.get $svgPathTextLength))
+    (call $shapeSpecifiedToken (local.get $start) (local.get $end))
+    (call $shapeSetText (local.get $index) (i32.const 0) (local.get $mark))
+    (i32.const 1))
+
+  ;; Sets coordinate $index to the percentage $percent, with text P%.
+  (func $shapePercent (param $index i32) (param $percent f64)
+    (local $coord i32) (local $mark i32)
+    (local.set $coord (call $shapeCoord (local.get $index)))
+    (memory.fill (local.get $coord) (i32.const 0) (i32.const 48))
+    (f64.store offset=8 (local.get $coord) (f64.div (local.get $percent) (f64.const 100)))
+    (f64.store offset=40 (local.get $coord) (local.get $percent))
+    (i32.store offset=20 (local.get $coord) (i32.const 64))
+    (local.set $mark (global.get $svgPathTextLength))
+    (call $shapeNumeric (f64.const 0) (local.get $percent) (i32.const 1))
+    (call $shapeSetText (local.get $index) (i32.const 1) (local.get $mark))
+    (call $shapeSetText (local.get $index) (i32.const 0) (local.get $mark)))
+
+  ;; Sets coordinate $index to 100% less coordinate $a and, when $b is not
+  ;; -1, less coordinate $b (the far inset of xywh() and rect()). 0 when
+  ;; either is a length expression.
+  (func $shapeComplement (param $index i32) (param $a i32) (param $b i32) (result i32)
+    (local $coord i32) (local $pixels f64) (local $percent f64) (local $mark i32)
+    (if (i32.and (i32.load offset=20 (call $shapeCoord (local.get $a))) (i32.const 128)) (then (return (i32.const 0))))
+    (local.set $pixels (f64.load (call $shapeCoord (local.get $a))))
+    (local.set $percent (f64.load offset=40 (call $shapeCoord (local.get $a))))
+    (if (i32.ge_s (local.get $b) (i32.const 0))
+      (then
+        (if (i32.and (i32.load offset=20 (call $shapeCoord (local.get $b))) (i32.const 128)) (then (return (i32.const 0))))
+        (local.set $pixels (f64.add (local.get $pixels) (f64.load (call $shapeCoord (local.get $b)))))
+        (local.set $percent (f64.add (local.get $percent) (f64.load offset=40 (call $shapeCoord (local.get $b)))))))
+    (local.set $coord (call $shapeCoord (local.get $index)))
+    (memory.fill (local.get $coord) (i32.const 0) (i32.const 48))
+    (f64.store (local.get $coord) (f64.neg (local.get $pixels)))
+    (f64.store offset=8 (local.get $coord) (f64.div (f64.sub (f64.const 100) (local.get $percent)) (f64.const 100)))
+    (f64.store offset=40 (local.get $coord) (f64.sub (f64.const 100) (local.get $percent)))
+    (i32.store offset=20 (local.get $coord) (i32.const 64))
+    (local.set $mark (global.get $svgPathTextLength))
+    (call $shapeNumeric (f64.neg (local.get $pixels)) (f64.sub (f64.const 100) (local.get $percent)) (i32.const 1))
+    (call $shapeSetText (local.get $index) (i32.const 1) (local.get $mark))
+    (i32.const 1))
+
+  (func $shapeCopy (param $to i32) (param $from i32)
+    (memory.copy (call $shapeCoord (local.get $to)) (call $shapeCoord (local.get $from)) (i32.const 48)))
+
+  ;; Copies coordinates [$from, $from + $count) to the four at $to, as
+  ;; margin and border-radius expand one to four values.
+  (func $shapeExpand (param $to i32) (param $from i32) (param $count i32)
+    (local $second i32) (local $third i32) (local $fourth i32)
+    (local.set $second (select (local.get $from) (i32.add (local.get $from) (i32.const 1)) (i32.eq (local.get $count) (i32.const 1))))
+    (local.set $third (select (i32.add (local.get $from) (i32.const 2)) (local.get $from) (i32.ge_u (local.get $count) (i32.const 3))))
+    (local.set $fourth (select (i32.add (local.get $from) (i32.const 3)) (local.get $second) (i32.eq (local.get $count) (i32.const 4))))
+    ;; From the last to the first: $to may be $from.
+    (call $shapeCopy (i32.add (local.get $to) (i32.const 3)) (local.get $fourth))
+    (call $shapeCopy (i32.add (local.get $to) (i32.const 2)) (local.get $third))
+    (call $shapeCopy (i32.add (local.get $to) (i32.const 1)) (local.get $second))
+    (call $shapeCopy (local.get $to) (local.get $from)))
+
+  ;; Writes the four coordinates at $first in the shortest form.
+  (func $shapeEmitFour (param $first i32) (param $computed i32)
+    (local $count i32) (local $index i32)
+    (local.set $count (i32.const 4))
+    (if (call $shapeSame (i32.add (local.get $first) (i32.const 3)) (i32.add (local.get $first) (i32.const 1)) (local.get $computed))
+      (then
+        (local.set $count (i32.const 3))
+        (if (call $shapeSame (i32.add (local.get $first) (i32.const 2)) (local.get $first) (local.get $computed))
+          (then
+            (local.set $count (i32.const 2))
+            (if (call $shapeSame (i32.add (local.get $first) (i32.const 1)) (local.get $first) (local.get $computed))
+              (then (local.set $count (i32.const 1))))))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (local.get $index) (then (call $shapeByte (i32.const 32))))
+      (call $shapeEmit (i32.add (local.get $first) (local.get $index)) (local.get $computed))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; ---- Positions (CSS Values 5 §4.2: the <position> of a basic shape) ----
+  ;; The keyword code of token $first + $index of a position of $count
+  ;; tokens (position-grammar.watpart), or -1 past its end.
+  (func $shapePositionCode (param $first i32) (param $count i32) (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (local.get $count)) (then (return (i32.const -1))))
+    (call $positionTokenCode (call $shapeTokenStart (i32.add (local.get $first) (local.get $index)))
+      (i32.sub (call $shapeTokenEnd (i32.add (local.get $first) (local.get $index)))
+        (call $shapeTokenStart (i32.add (local.get $first) (local.get $index))))))
+
+  ;; One axis of a position into coordinate $index: the keyword class
+  ;; $class (0 none, 5 center, 1 or 3 the near edge, 2 or 4 the far edge),
+  ;; the offset token $offset, or -1, and the keyword code $code as
+  ;; written, its specified text.
+  (func $shapeAxis (param $index i32) (param $class i32) (param $offset i32) (param $code i32) (result i32)
+    (local $coord i32) (local $mark i32) (local $specified i32) (local $specifiedLength i32) (local $keyword i32)
+    (local.set $coord (call $shapeCoord (local.get $index)))
+    (if (i32.ge_s (local.get $offset) (i32.const 0))
+      (then (if (i32.eqz (call $shapeLength (local.get $index) (local.get $offset) (i32.const 0) (i32.const 0))) (then (return (i32.const 0)))))
+      (else (memory.fill (local.get $coord) (i32.const 0) (i32.const 48))))
+    (local.set $specified (i32.load offset=24 (local.get $coord)))
+    (local.set $specifiedLength (i32.load offset=28 (local.get $coord)))
+    (local.set $mark (global.get $svgPathTextLength))
+    (if (local.get $class)
+      (then
+        (local.set $keyword (call $positionKeywordText (local.get $code)))
+        (call $shapeLiteral (local.get $keyword) (call $backgroundKeywordLength (local.get $keyword)))
+        (if (i32.ge_s (local.get $offset) (i32.const 0))
+          (then
+            (call $shapeByte (i32.const 32))
+            (call $shapePiece (local.get $specified) (local.get $specifiedLength)))))
+      (else (call $shapePiece (local.get $specified) (local.get $specifiedLength))))
+    (local.set $specified (global.get $svgPathTextLength))
+    (if (i32.eq (local.get $class) (i32.const 5))
+      (then (call $shapePercent (local.get $index) (f64.const 50))))
+    (if (i32.and (i32.lt_s (local.get $offset) (i32.const 0))
+          (i32.or (i32.eq (local.get $class) (i32.const 1)) (i32.eq (local.get $class) (i32.const 3))))
+      (then (call $shapePercent (local.get $index) (f64.const 0))))
+    (if (i32.or (i32.eq (local.get $class) (i32.const 2)) (i32.eq (local.get $class) (i32.const 4)))
+      (then
+        (if (i32.lt_s (local.get $offset) (i32.const 0))
+          (then (call $shapePercent (local.get $index) (f64.const 100)))
+          (else
+            (if (i32.and (i32.load offset=20 (local.get $coord)) (i32.const 128))
+              (then
+                (i32.store offset=20 (local.get $coord) (i32.or (i32.load offset=20 (local.get $coord)) (i32.const 16)))
+                (local.set $specifiedLength (global.get $svgPathTextLength))
+                (call $shapeLiteral (i32.const 0x036d44e0) (i32.const 12))
+                (call $shapePiece (i32.load offset=32 (local.get $coord)) (i32.load offset=36 (local.get $coord)))
+                (call $shapeByte (i32.const 41))
+                (call $shapeSetText (local.get $index) (i32.const 1) (local.get $specifiedLength)))
+              (else (drop (call $shapeComplement (local.get $index) (local.get $index) (i32.const -1)))))))))
+    ;; The specified text of the axis, written before the computed one.
+    (i32.store offset=24 (local.get $coord) (local.get $mark))
+    (i32.store offset=28 (local.get $coord) (i32.sub (local.get $specified) (local.get $mark)))
+    (i32.const 1))
+
+  ;; The position of $count tokens from $first into coordinates $index
+  ;; (horizontal) and $index + 1 (vertical). The specified text of a
+  ;; flow-relative position puts its block group first (CSS Values 5
+  ;; §4.2.2), the vertical coordinate's in a horizontal writing mode.
+  (func $shapePosition (param $index i32) (param $first i32) (param $count i32) (result i32)
+    (local $x i32) (local $y i32) (local $text i64)
+    (if (i32.or (i32.eqz (local.get $count)) (i32.gt_u (local.get $count) (i32.const 4))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $positionGrammar (local.get $count)
+          (call $shapePositionCode (local.get $first) (local.get $count) (i32.const 0))
+          (call $shapePositionCode (local.get $first) (local.get $count) (i32.const 1))
+          (call $shapePositionCode (local.get $first) (local.get $count) (i32.const 2))
+          (call $shapePositionCode (local.get $first) (local.get $count) (i32.const 3))
+          (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $shapeAxis (local.get $index)
+          (i32.add (global.get $positionEdgeX) (i32.const 1))
+          (select (i32.add (local.get $first) (global.get $positionOffsetX)) (i32.const -1) (i32.ge_s (global.get $positionOffsetX) (i32.const 0)))
+          (global.get $positionWrittenX)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $shapeAxis (i32.add (local.get $index) (i32.const 1))
+          (i32.add (global.get $positionEdgeY) (i32.const 1))
+          (select (i32.add (local.get $first) (global.get $positionOffsetY)) (i32.const -1) (i32.ge_s (global.get $positionOffsetY) (i32.const 0)))
+          (global.get $positionWrittenY)))
+      (then (return (i32.const 0))))
+    (if (i32.and (global.get $positionFlowRelative) (i32.eqz (global.get $fieldWritingMode)))
+      (then
+        (local.set $x (i32.add (call $shapeCoord (local.get $index)) (i32.const 24)))
+        (local.set $y (i32.add (call $shapeCoord (i32.add (local.get $index) (i32.const 1))) (i32.const 24)))
+        (local.set $text (i64.load (local.get $x)))
+        (i64.store (local.get $x) (i64.load (local.get $y)))
+        (i64.store (local.get $y) (local.get $text))))
+    (i32.const 1))
+
+  ;; ---- inset(), xywh(), rect() ----
+  ;; Coordinates 0-3 the insets top, right, bottom, left; 4-7 the
+  ;; horizontal radii and 8-11 the vertical radii of the corners top-left,
+  ;; top-right, bottom-right, bottom-left; 12-15 the arguments of xywh()
+  ;; and rect(); 16-23 the radii as written.
+  (func $shapeRadii (param $first i32) (param $count i32) (result i32)
+    (local $index i32) (local $horizontal i32) (local $vertical i32) (local $slash i32)
+    (local.set $slash (i32.const -1))
+    (block $done (loop $tokens
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $shapeTokenByte (i32.add (local.get $first) (local.get $index)) (i32.const 47))
+        (then
+          (if (i32.or (i32.ge_s (local.get $slash) (i32.const 0)) (i32.eqz (local.get $horizontal))) (then (return (i32.const 0))))
+          (local.set $slash (local.get $index)))
+        (else
+          (if (i32.lt_s (local.get $slash) (i32.const 0))
+            (then
+              (if (i32.ge_u (local.get $horizontal) (i32.const 4)) (then (return (i32.const 0))))
+              (if (i32.eqz (call $shapeLength (i32.add (i32.const 16) (local.get $horizontal)) (i32.add (local.get $first) (local.get $index)) (i32.const 1) (i32.const 0)))
+                (then (return (i32.const 0))))
+              (local.set $horizontal (i32.add (local.get $horizontal) (i32.const 1))))
+            (else
+              (if (i32.ge_u (local.get $vertical) (i32.const 4)) (then (return (i32.const 0))))
+              (if (i32.eqz (call $shapeLength (i32.add (i32.const 20) (local.get $vertical)) (i32.add (local.get $first) (local.get $index)) (i32.const 1) (i32.const 0)))
+                (then (return (i32.const 0))))
+              (local.set $vertical (i32.add (local.get $vertical) (i32.const 1)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $tokens)))
+    (if (i32.eqz (local.get $horizontal)) (then (return (i32.const 0))))
+    (if (i32.and (i32.ge_s (local.get $slash) (i32.const 0)) (i32.eqz (local.get $vertical))) (then (return (i32.const 0))))
+    (call $shapeExpand (i32.const 4) (i32.const 16) (local.get $horizontal))
+    (if (local.get $vertical)
+      (then (call $shapeExpand (i32.const 8) (i32.const 20) (local.get $vertical)))
+      (else (call $shapeExpand (i32.const 8) (i32.const 16) (local.get $horizontal))))
+    ;; round with every radius zero serializes as no radii.
+    (local.set $index (i32.const 4))
+    (block $done (loop $radii
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 12)))
+      (if (i32.or (i32.and (i32.load offset=20 (call $shapeCoord (local.get $index))) (i32.const 128))
+            (i32.or (f64.ne (f64.load (call $shapeCoord (local.get $index))) (f64.const 0))
+              (f64.ne (f64.load offset=8 (call $shapeCoord (local.get $index))) (f64.const 0))))
+        (then (global.set $shapeRound (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $radii)))
+    (i32.const 1))
+
+  (func $shapeInsetArguments (param $count i32) (result i32)
+    (local $round i32) (local $sides i32) (local $index i32)
+    (local.set $round (local.get $count))
+    (block $found (loop $tokens
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $shapeTokenIs (local.get $index) (i32.const 0x036d4430) (i32.const 5))
+        (then (local.set $round (local.get $index)) (br $found)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $tokens)))
+    (local.set $sides (local.get $round))
+    (if (i32.or (i32.eqz (local.get $sides)) (i32.gt_u (local.get $sides) (i32.const 4))) (then (return (i32.const 0))))
+    (if (i32.and (i32.ne (global.get $shapeForm) (i32.const 0)) (i32.ne (local.get $sides) (i32.const 4))) (then (return (i32.const 0))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $sides)))
+      (if (i32.eqz (call $shapeLength (i32.add (i32.const 12) (local.get $index)) (local.get $index)
+            ;; The width and the height of xywh() are not negative.
+            (i32.and (i32.eq (global.get $shapeForm) (i32.const 1)) (i32.ge_u (local.get $index) (i32.const 2)))
+            (i32.eq (global.get $shapeForm) (i32.const 2))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (i32.eqz (global.get $shapeForm))
+      (then (call $shapeExpand (i32.const 0) (i32.const 12) (local.get $sides))))
+    (if (i32.eq (global.get $shapeForm) (i32.const 1))
+      (then
+        ;; xywh(x y w h) is inset(y, 100% - x - w, 100% - y - h, x).
+        (call $shapeCopy (i32.const 0) (i32.const 13))
+        (call $shapeCopy (i32.const 3) (i32.const 12))
+        (if (i32.eqz (call $shapeComplement (i32.const 1) (i32.const 12) (i32.const 14))) (then (return (i32.const 0))))
+        (if (i32.eqz (call $shapeComplement (i32.const 2) (i32.const 13) (i32.const 15))) (then (return (i32.const 0))))))
+    (if (i32.eq (global.get $shapeForm) (i32.const 2))
+      (then
+        ;; rect(t r b l) is inset(t, 100% - r, 100% - b, l); auto is the
+        ;; edge of the box.
+        (call $shapeRectSide (i32.const 0) (i32.const 12) (i32.const 0))
+        (call $shapeRectSide (i32.const 1) (i32.const 13) (i32.const 1))
+        (call $shapeRectSide (i32.const 2) (i32.const 14) (i32.const 1))
+        (call $shapeRectSide (i32.const 3) (i32.const 15) (i32.const 0))
+        (local.set $index (i32.const 0))
+        (block $done (loop $sidesValid
+          (br_if $done (i32.ge_u (local.get $index) (i32.const 4)))
+          (if (i32.and (i32.load offset=20 (call $shapeCoord (local.get $index))) (i32.const 128)) (then (return (i32.const 0))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $sidesValid)))))
+    (memory.fill (call $shapeCoord (i32.const 4)) (i32.const 0) (i32.const 384))
+    (if (i32.lt_u (local.get $round) (local.get $count))
+      (then
+        (if (i32.eqz (call $shapeRadii (i32.add (local.get $round) (i32.const 1)) (i32.sub (i32.sub (local.get $count) (local.get $round)) (i32.const 1))))
+          (then (return (i32.const 0))))))
+    (i32.const 1))
+
+  (func $shapeRectSide (param $index i32) (param $from i32) (param $far i32)
+    (if (i32.and (i32.load offset=20 (call $shapeCoord (local.get $from))) (i32.const 32))
+      (then (call $shapePercent (local.get $index) (f64.const 0)) (return)))
+    (if (local.get $far)
+      (then
+        (if (i32.eqz (call $shapeComplement (local.get $index) (local.get $from) (i32.const -1)))
+          (then (call $shapeCopy (local.get $index) (local.get $from))))
+        (return)))
+    (call $shapeCopy (local.get $index) (local.get $from)))
+
+  ;; ---- circle(), ellipse() ----
+  ;; Coordinates 0 and 1 the radii (circle: 0), then the center.
+  (func $shapeRadius (param $index i32) (param $token i32) (result i32)
+    (local $coord i32) (local $mark i32) (local $flags i32)
+    (if (call $shapeTokenIs (local.get $token) (i32.const 0x036d4438) (i32.const 12)) (then (local.set $flags (i32.const 1))))
+    (if (call $shapeTokenIs (local.get $token) (i32.const 0x036d4448) (i32.const 13)) (then (local.set $flags (i32.const 2))))
+    (if (i32.eqz (local.get $flags))
+      (then (return (call $shapeLength (local.get $index) (local.get $token) (i32.const 1) (i32.const 0)))))
+    (local.set $coord (call $shapeCoord (local.get $index)))
+    (memory.fill (local.get $coord) (i32.const 0) (i32.const 48))
+    (i32.store offset=20 (local.get $coord) (local.get $flags))
+    (local.set $mark (global.get $svgPathTextLength))
+    (if (i32.eq (local.get $flags) (i32.const 1))
+      (then (call $shapeLiteral (i32.const 0x036d4438) (i32.const 12)))
+      (else (call $shapeLiteral (i32.const 0x036d4448) (i32.const 13))))
+    (call $shapeSetText (local.get $index) (i32.const 0) (local.get $mark))
+    (call $shapeSetText (local.get $index) (i32.const 1) (local.get $mark))
+    (i32.const 1))
+
+  (func $shapeRadialArguments (param $count i32) (param $radii i32) (result i32)
+    (local $at i32) (local $index i32)
+    (local.set $at (local.get $count))
+    (block $found (loop $tokens
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $shapeTokenIs (local.get $index) (i32.const 0x036d44f0) (i32.const 2))
+        (then (local.set $at (local.get $index)) (br $found)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $tokens)))
+    (if (i32.and (i32.ne (local.get $at) (i32.const 0)) (i32.ne (local.get $at) (local.get $radii))) (then (return (i32.const 0))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $radii)))
+      (if (local.get $at)
+        (then (if (i32.eqz (call $shapeRadius (local.get $index) (local.get $index))) (then (return (i32.const 0))))))
+      (if (i32.eqz (local.get $at))
+        (then
+          (memory.fill (call $shapeCoord (local.get $index)) (i32.const 0) (i32.const 48))
+          (i32.store offset=20 (call $shapeCoord (local.get $index)) (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (i32.lt_u (local.get $at) (local.get $count))
+      (then
+        (global.set $shapeAt (i32.const 1))
+        (return (call $shapePosition (local.get $radii) (i32.add (local.get $at) (i32.const 1))
+          (i32.sub (i32.sub (local.get $count) (local.get $at)) (i32.const 1))))))
+    (call $shapePercent (local.get $radii) (f64.const 50))
+    (call $shapePercent (i32.add (local.get $radii) (i32.const 1)) (f64.const 50))
+    (i32.const 1))
+
+  ;; ---- path() (CSS Shapes 1, 3.1.5; SVG 2 path data) ----
+  ;; Writes the path data [$start, $end) to $svgPathText: as written when
+  ;; $absolute is 0 (Chrome's specified form), else with every command
+  ;; absolute and moved by ($dx, $dy). 0 when the data is invalid or
+  ;; empty.
+  (func $shapePathData (param $start i32) (param $end i32) (param $absolute i32) (param $dx f64) (param $dy f64) (result i32)
+    (local $cursor i32) (local $command i32) (local $lower i32) (local $count i32) (local $index i32)
+    (local $relative i32) (local $byte i32) (local $value f64) (local $written i32) (local $next i32)
+    (local $x f64) (local $y f64) (local $startX f64) (local $startY f64) (local $param i32)
+    (if (i32.eqz (global.get $shapePathParams)) (then (global.set $shapePathParams (call $allocate (i32.const 56)))))
+    (local.set $cursor (local.get $start))
+    (block $finished (loop $segments
+      (local.set $cursor (call $shapePathSkip (local.get $cursor) (local.get $end)))
+      (br_if $finished (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $cursor)))
+      (local.set $lower (i32.or (local.get $byte) (i32.const 32)))
+      (if (i32.and (i32.ge_u (local.get $lower) (i32.const 97)) (i32.le_u (local.get $lower) (i32.const 122)))
+        (then
+          (if (i32.eqz (call $shapePathArity (local.get $lower))) (then
+            (if (i32.ne (local.get $lower) (i32.const 122)) (then (return (i32.const 0))))))
+          (if (i32.and (i32.eqz (local.get $written)) (i32.ne (local.get $lower) (i32.const 109))) (then (return (i32.const 0))))
+          (local.set $command (local.get $byte))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+          (if (i32.eq (local.get $lower) (i32.const 122))
+            (then
+              (if (local.get $written) (then (call $shapeByte (i32.const 32))))
+              (call $shapeByte (i32.const 90))
+              (local.set $written (i32.const 1))
+              (local.set $x (local.get $startX)) (local.set $y (local.get $startY))
+              (local.set $command (i32.const 0))
+              (br $segments))))
+        (else
+          ;; A number repeats the command; after a move it is a line.
+          (if (i32.eqz (local.get $command)) (then (return (i32.const 0))))))
+      (local.set $lower (i32.or (local.get $command) (i32.const 32)))
+      (local.set $relative (i32.eq (local.get $command) (local.get $lower)))
+      (local.set $count (call $shapePathArity (local.get $lower)))
+      (local.set $index (i32.const 0))
+      (block $read (loop $params
+        (br_if $read (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $cursor (call $shapePathSkip (local.get $cursor) (local.get $end)))
+        (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))
+        (if (i32.and (i32.eq (local.get $lower) (i32.const 97))
+              (i32.or (i32.eq (local.get $index) (i32.const 3)) (i32.eq (local.get $index) (i32.const 4))))
+          (then
+            (local.set $byte (i32.load8_u (local.get $cursor)))
+            (if (i32.and (i32.ne (local.get $byte) (i32.const 48)) (i32.ne (local.get $byte) (i32.const 49))) (then (return (i32.const 0))))
+            (local.set $value (f64.convert_i32_u (i32.sub (local.get $byte) (i32.const 48))))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 1))))
+          (else
+            (local.set $next (call $cssSignedNumberEnd (local.get $cursor) (local.get $end)))
+            (if (i32.eqz (local.get $next)) (then (return (i32.const 0))))
+            (local.set $value (call $fieldParseFloat (local.get $cursor) (i32.sub (local.get $next) (local.get $cursor))))
+            (local.set $cursor (local.get $next))))
+        (f64.store (i32.add (global.get $shapePathParams) (i32.shl (local.get $index) (i32.const 3))) (local.get $value))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $params)))
+      ;; The letter: as written, or absolute; a repeated move is a line.
+      (if (local.get $written) (then (call $shapeByte (i32.const 32))))
+      (call $shapeByte (select (i32.and (local.get $command) (i32.const 0xdf)) (local.get $command) (local.get $absolute)))
+      (local.set $written (i32.const 1))
+      (local.set $index (i32.const 0))
+      (block $emitted (loop $values
+        (br_if $emitted (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $value (f64.load (i32.add (global.get $shapePathParams) (i32.shl (local.get $index) (i32.const 3)))))
+        (if (local.get $absolute)
+          (then
+            ;; Which parameters are an x or a y coordinate.
+            (local.set $param (call $shapePathAxis (local.get $lower) (local.get $index)))
+            (if (i32.eq (local.get $param) (i32.const 1))
+              (then
+                (if (local.get $relative) (then (local.set $value (f64.add (local.get $value) (local.get $x)))))
+                (f64.store (i32.add (global.get $shapePathParams) (i32.shl (local.get $index) (i32.const 3))) (local.get $value))
+                (local.set $value (f64.add (local.get $value) (local.get $dx)))))
+            (if (i32.eq (local.get $param) (i32.const 2))
+              (then
+                (if (local.get $relative) (then (local.set $value (f64.add (local.get $value) (local.get $y)))))
+                (f64.store (i32.add (global.get $shapePathParams) (i32.shl (local.get $index) (i32.const 3))) (local.get $value))
+                (local.set $value (f64.add (local.get $value) (local.get $dy)))))))
+        (call $shapeByte (i32.const 32))
+        (call $svgPathTextAppendNumber (local.get $value))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $values)))
+      ;; The current point.
+      (if (i32.eq (local.get $lower) (i32.const 104))
+        (then (local.set $x (call $shapePathPoint (i32.const 0) (local.get $relative) (local.get $absolute) (local.get $x)))))
+      (if (i32.eq (local.get $lower) (i32.const 118))
+        (then (local.set $y (call $shapePathPoint (i32.const 0) (local.get $relative) (local.get $absolute) (local.get $y)))))
+      (if (i32.ge_u (local.get $count) (i32.const 2))
+        (then
+          (local.set $value (call $shapePathPoint (i32.sub (local.get $count) (i32.const 1)) (local.get $relative) (local.get $absolute) (local.get $y)))
+          (local.set $x (call $shapePathPoint (i32.sub (local.get $count) (i32.const 2)) (local.get $relative) (local.get $absolute) (local.get $x)))
+          (local.set $y (local.get $value))))
+      (if (i32.eq (local.get $lower) (i32.const 109))
+        (then
+          (local.set $startX (local.get $x)) (local.set $startY (local.get $y))
+          (local.set $command (select (i32.const 108) (i32.const 76) (local.get $relative)))))
+      (br $segments)))
+    (local.get $written))
+
+  ;; Parameter $index of the last segment as an absolute coordinate:
+  ;; already absolute when $absolute, else added to $current when relative.
+  (func $shapePathPoint (param $index i32) (param $relative i32) (param $absolute i32) (param $current f64) (result f64)
+    (local $value f64)
+    (local.set $value (f64.load (i32.add (global.get $shapePathParams) (i32.shl (local.get $index) (i32.const 3)))))
+    (if (i32.and (local.get $relative) (i32.eqz (local.get $absolute)))
+      (then (local.set $value (f64.add (local.get $value) (local.get $current)))))
+    (local.get $value))
+
+  ;; The number of parameters of path command $lower, or 0 (z and unknown).
+  (func $shapePathArity (param $lower i32) (result i32)
+    (if (i32.or (i32.eq (local.get $lower) (i32.const 109)) (i32.or (i32.eq (local.get $lower) (i32.const 108)) (i32.eq (local.get $lower) (i32.const 116))))
+      (then (return (i32.const 2))))
+    (if (i32.or (i32.eq (local.get $lower) (i32.const 104)) (i32.eq (local.get $lower) (i32.const 118))) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $lower) (i32.const 99)) (then (return (i32.const 6))))
+    (if (i32.or (i32.eq (local.get $lower) (i32.const 115)) (i32.eq (local.get $lower) (i32.const 113))) (then (return (i32.const 4))))
+    (if (i32.eq (local.get $lower) (i32.const 97)) (then (return (i32.const 7))))
+    (i32.const 0))
+
+  ;; 1 when parameter $index of command $lower is an x coordinate, 2 a y
+  ;; coordinate, 0 another number (the radii, rotation and flags of an arc).
+  (func $shapePathAxis (param $lower i32) (param $index i32) (result i32)
+    (if (i32.eq (local.get $lower) (i32.const 104)) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $lower) (i32.const 118)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $lower) (i32.const 97))
+      (then
+        (if (i32.lt_u (local.get $index) (i32.const 5)) (then (return (i32.const 0))))
+        (return (i32.sub (local.get $index) (i32.const 4)))))
+    (select (i32.const 2) (i32.const 1) (i32.and (local.get $index) (i32.const 1))))
+
+  ;; Skips white space and one comma.
+  (func $shapePathSkip (param $cursor i32) (param $end i32) (result i32)
+    (local.set $cursor (call $computedTrimStart (local.get $cursor) (local.get $end)))
+    (if (i32.lt_u (local.get $cursor) (local.get $end))
+      (then
+        (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 44))
+          (then (local.set $cursor (call $computedTrimStart (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))))))
+    (local.get $cursor))
+
+  (func $shapePathArguments (param $count i32) (result i32)
+    (local $string i32) (local $start i32) (local $end i32) (local $quote i32) (local $mark i32)
+    ;; offset-path's path() takes no fill rule.
+    (if (i32.eq (local.get $count) (i32.const 3))
+      (then
+        (if (global.get $shapeAllowRay) (then (return (i32.const 0))))
+        (if (i32.eqz (call $shapeTokenByte (i32.const 1) (i32.const 44))) (then (return (i32.const 0))))
+        (if (call $shapeTokenIs (i32.const 0) (i32.const 0x036d44a0) (i32.const 7))
+          (then (global.set $shapeRule (i32.const 1)))
+          (else (if (i32.eqz (call $shapeTokenIs (i32.const 0) (i32.const 0x036d44a8) (i32.const 7))) (then (return (i32.const 0))))))
+        (local.set $string (i32.const 2)))
+      (else (if (i32.ne (local.get $count) (i32.const 1)) (then (return (i32.const 0))))))
+    (local.set $start (call $shapeTokenStart (local.get $string)))
+    (local.set $end (call $shapeTokenEnd (local.get $string)))
+    (local.set $quote (i32.load8_u (local.get $start)))
+    (if (i32.and (i32.ne (local.get $quote) (i32.const 34)) (i32.ne (local.get $quote) (i32.const 39))) (then (return (i32.const 0))))
+    (if (i32.lt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (local.get $quote)) (then (return (i32.const 0))))
+    (global.set $shapePathStart (i32.add (local.get $start) (i32.const 1)))
+    (global.set $shapePathEnd (i32.sub (local.get $end) (i32.const 1)))
+    (local.set $mark (global.get $svgPathTextLength))
+    (if (i32.eqz (call $shapePathData (global.get $shapePathStart) (global.get $shapePathEnd) (i32.const 0) (f64.const 0) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (call $shapeSetText (i32.const 0) (i32.const 0) (local.get $mark))
+    (local.set $mark (global.get $svgPathTextLength))
+    (drop (call $shapePathData (global.get $shapePathStart) (global.get $shapePathEnd) (i32.const 1) (f64.const 0) (f64.const 0)))
+    (call $shapeSetText (i32.const 0) (i32.const 1) (local.get $mark))
+    (i32.const 1))
+
+  ;; ---- polygon() ----
+  ;; The computed text and the definition come from clipPolygonParse; the
+  ;; specified text from each coordinate's token.
+  (func $shapePolygonArguments (param $count i32) (result i32)
+    (local $index i32) (local $mark i32) (local $pair i32)
+    (global.set $shapePolygon (call $clipPolygonParse (global.get $shapeFunctionStart)
+      (i32.sub (global.get $shapeFunctionEnd) (global.get $shapeFunctionStart))))
+    (if (i32.eqz (global.get $shapePolygon)) (then (return (i32.const 0))))
+    (global.set $shapePolygonText (call $allocateTransient (global.get $svgPathTextLength)))
+    (memory.copy (global.get $shapePolygonText) (global.get $svgPathText) (global.get $svgPathTextLength))
+    (global.set $shapePolygonTextLength (global.get $svgPathTextLength))
+    (global.set $svgPathTextLength (i32.const 0))
+    (local.set $mark (global.get $svgPathTextLength))
+    (call $shapeLiteral (i32.const 0x036d44b0) (i32.const 8))
+    (if (i32.eq (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (if (call $shapeTokenIs (i32.const 0) (i32.const 0x036d44a0) (i32.const 7))
+      (then
+        (call $shapeLiteral (i32.const 0x036d44a0) (i32.const 7))
+        (call $shapeByte (i32.const 44)) (call $shapeByte (i32.const 32))))
+    (if (i32.or (call $shapeTokenIs (i32.const 0) (i32.const 0x036d44a0) (i32.const 7))
+          (call $shapeTokenIs (i32.const 0) (i32.const 0x036d44a8) (i32.const 7)))
+      (then (local.set $index (i32.const 2))))
+    (block $done (loop $tokens
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $shapeTokenByte (local.get $index) (i32.const 44))
+        (then
+          (call $shapeByte (i32.const 44)) (call $shapeByte (i32.const 32))
+          (local.set $pair (i32.const 0)))
+        (else
+          (if (local.get $pair) (then (call $shapeByte (i32.const 32))))
+          (call $shapeSpecifiedToken (call $shapeTokenStart (local.get $index)) (call $shapeTokenEnd (local.get $index)))
+          (local.set $pair (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $tokens)))
+    (call $shapeByte (i32.const 41))
+    (call $shapeSetText (i32.const 0) (i32.const 0) (local.get $mark))
+    (i32.const 1))
+
+  ;; ---- ray() ----
+  ;; The length-prefixed entry $index of the list at $list.
+  (func $fieldEntryValueAt (param $list i32) (param $index i32) (result i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $list (i32.add (local.get $list) (i32.add (i32.load8_u (local.get $list)) (i32.const 1))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (local.get $list))
+
+  ;; The <angle> token $token into $shapeRayDegrees, with its specified
+  ;; text (a number and its unit in lowercase, or a math function as
+  ;; written) and its computed text in degrees in coordinate $index.
+  (func $shapeAngle (param $index i32) (param $token i32) (result i32)
+    (local $start i32) (local $end i32) (local $unitStart i32) (local $unit i32) (local $value f64) (local $mark i32)
+    (local $text i32)
+    (local.set $start (call $shapeTokenStart (local.get $token)))
+    (local.set $end (call $shapeTokenEnd (local.get $token)))
+    (memory.fill (call $shapeCoord (local.get $index)) (i32.const 0) (i32.const 48))
+    (local.set $mark (global.get $svgPathTextLength))
+    (if (call $lengthResolveAngle (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+      (then
+        (local.set $value (global.get $lengthPixels))
+        (call $shapeLiteral (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+      (else
+        (local.set $unitStart (call $cssSignedNumberEnd (local.get $start) (local.get $end)))
+        (if (i32.eqz (local.get $unitStart)) (then (return (i32.const 0))))
+        (local.set $unit (call $fieldMatchIndex (i32.const 0x036d4550) (i32.const 4) (local.get $unitStart)
+          (i32.sub (local.get $end) (local.get $unitStart)) (i32.const 1)))
+        (if (i32.lt_s (local.get $unit) (i32.const 0)) (then (return (i32.const 0))))
+        (local.set $value (call $fieldParseFloat (local.get $start) (i32.sub (local.get $unitStart) (local.get $start))))
+        (call $svgPathTextAppendNumber (local.get $value))
+        (call $shapeLower (local.get $unitStart) (i32.sub (local.get $end) (local.get $unitStart)))
+        (if (i32.eq (local.get $unit) (i32.const 1)) (then (local.set $value (f64.mul (local.get $value) (f64.const 0.9)))))
+        (if (i32.eq (local.get $unit) (i32.const 2)) (then (local.set $value (f64.div (f64.mul (local.get $value) (f64.const 180)) (f64.const 3.141592653589793)))))
+        (if (i32.eq (local.get $unit) (i32.const 3)) (then (local.set $value (f64.mul (local.get $value) (f64.const 360)))))))
+    (call $shapeSetText (local.get $index) (i32.const 0) (local.get $mark))
+    (f64.store (call $shapeCoord (local.get $index)) (local.get $value))
+    (local.set $mark (global.get $svgPathTextLength))
+    (local.set $text (call $cssNumberTextSixDigits (local.get $value)))
+    (call $shapeLiteral (local.get $text) (global.get $cssNumberTextLength))
+    (call $shapeLiteral (i32.const 0x036d4551) (i32.const 3))
+    (call $shapeSetText (local.get $index) (i32.const 1) (local.get $mark))
+    (i32.const 1))
+
+  ;; ray( <angle> && <ray-size>? && contain? && [at <position>]? ): the
+  ;; angle in coordinate 0, the position in coordinates 1 and 2.
+  (func $shapeRayArguments (param $count i32) (result i32)
+    (local $index i32) (local $angle i32) (local $size i32) (local $at i32)
+    (global.set $shapeRaySize (i32.const 0))
+    (global.set $shapeRayContain (i32.const 0))
+    (local.set $at (local.get $count))
+    (block $found (loop $tokens
+      (br_if $found (i32.ge_u (local.get $index) (local.get $count)))
+      (if (call $shapeTokenIs (local.get $index) (i32.const 0x036d44f0) (i32.const 2))
+        (then (local.set $at (local.get $index)) (br $found)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $tokens)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $at)))
+      (block $next
+        (if (call $shapeTokenIs (local.get $index) (i32.const 0x036d4548) (i32.const 7))
+          (then
+            (if (global.get $shapeRayContain) (then (return (i32.const 0))))
+            (global.set $shapeRayContain (i32.const 1))
+            (br $next)))
+        (local.set $size (call $fieldMatchIndex (i32.const 0x036d4508) (i32.const 5)
+          (call $shapeTokenStart (local.get $index))
+          (i32.sub (call $shapeTokenEnd (local.get $index)) (call $shapeTokenStart (local.get $index))) (i32.const 1)))
+        (if (i32.ge_s (local.get $size) (i32.const 0))
+          (then
+            (if (i32.ne (global.get $shapeRaySize) (i32.const 0)) (then (return (i32.const 0))))
+            (global.set $shapeRaySize (local.get $size))
+            (br $next)))
+        (if (local.get $angle) (then (return (i32.const 0))))
+        (if (i32.eqz (call $shapeAngle (i32.const 0) (local.get $index))) (then (return (i32.const 0))))
+        (local.set $angle (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (i32.eqz (local.get $angle)) (then (return (i32.const 0))))
+    (global.set $shapeRayDegrees (f64.load (call $shapeCoord (i32.const 0))))
+    (if (i32.lt_u (local.get $at) (local.get $count))
+      (then
+        (global.set $shapeAt (i32.const 1))
+        (return (call $shapePosition (i32.const 1) (i32.add (local.get $at) (i32.const 1))
+          (i32.sub (i32.sub (local.get $count) (local.get $at)) (i32.const 1))))))
+    (i32.const 1))
+
+  ;; The coordinates exist, and $svgPathText is empty.
+  (func $shapeBegin
+    (if (i32.eqz (global.get $shapeCoords)) (then (global.set $shapeCoords (call $allocate (i32.const 1152)))))
+    (global.set $svgPathTextLength (i32.const 0)))
+
+  ;; ---- The value ----
+  ;; Parses the clip-path value [$pointer, $pointer + $length) other than
+  ;; none: 1 when it is valid.
+  (func $shapeParse (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $count i32) (local $index i32) (local $box i32)
+    (local $function i32) (local $open i32) (local $tokenStart i32) (local $tokenEnd i32) (local $name i32)
+    (call $shapeBegin)
+    (global.set $shapeKind (i32.const 0)) (global.set $shapeForm (i32.const 0))
+    (global.set $shapeAt (i32.const 0)) (global.set $shapeRound (i32.const 0))
+    (global.set $shapeRule (i32.const 0)) (global.set $shapeBox (i32.const -1))
+    (global.set $shapePolygon (i32.const 0))
+    (call $propertyTrim (local.get $pointer) (local.get $length))
+    (local.set $start (global.get $propertyStart)) (local.set $end (global.get $propertyEnd))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+    ;; One basic shape or url(), one geometry box, or both, in either order.
+    (local.set $function (i32.const -1))
+    (local.set $count (call $shapeTokens (local.get $start) (local.get $end)))
+    (if (i32.or (i32.lt_s (local.get $count) (i32.const 1)) (i32.gt_s (local.get $count) (i32.const 2))) (then (return (i32.const 0))))
+    (block $done (loop $components
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $tokenStart (call $shapeTokenStart (local.get $index)))
+      (local.set $tokenEnd (call $shapeTokenEnd (local.get $index)))
+      (if (i32.eq (i32.load8_u (i32.sub (local.get $tokenEnd) (i32.const 1))) (i32.const 41))
+        (then
+          (if (i32.ge_s (local.get $function) (i32.const 0)) (then (return (i32.const 0))))
+          (local.set $function (local.get $index)))
+        (else
+          (if (i32.ge_s (global.get $shapeBox) (i32.const 0)) (then (return (i32.const 0))))
+          (global.set $shapeBox (call $fieldMatchIndex (i32.const 0x036afd00) (i32.const 7)
+            (local.get $tokenStart) (i32.sub (local.get $tokenEnd) (local.get $tokenStart)) (i32.const 1)))
+          (if (i32.lt_s (global.get $shapeBox) (i32.const 0)) (then (return (i32.const 0))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $components)))
+    (if (i32.lt_s (local.get $function) (i32.const 0)) (then (return (i32.const 1))))
+    (global.set $shapeFunctionStart (call $shapeTokenStart (local.get $function)))
+    (global.set $shapeFunctionEnd (call $shapeTokenEnd (local.get $function)))
+    (local.set $name (global.get $shapeFunctionStart))
+    (local.set $open (local.get $name))
+    (block $found (loop $letters
+      (br_if $found (i32.ge_u (local.get $open) (global.get $shapeFunctionEnd)))
+      (br_if $found (i32.eq (i32.load8_u (local.get $open)) (i32.const 40)))
+      (local.set $open (i32.add (local.get $open) (i32.const 1)))
+      (br $letters)))
+    (local.set $open (i32.add (local.get $open) (i32.const 1)))
+    (local.set $length (i32.sub (local.get $open) (local.get $name)))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4498) (i32.const 4) (i32.const 1))
+      (then
+        (if (i32.ge_s (global.get $shapeBox) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.eqz (call $propertyOffsetPathText (global.get $shapeFunctionStart) (global.get $shapeFunctionEnd))) (then (return (i32.const 0))))
+        (global.set $shapeKind (i32.const 6))
+        (local.set $index (global.get $svgPathTextLength))
+        (call $shapeLiteral (global.get $propertyText) (global.get $propertyTextLength))
+        (call $shapeSetText (i32.const 0) (i32.const 0) (local.get $index))
+        (call $shapeSetText (i32.const 0) (i32.const 1) (local.get $index))
+        (return (i32.const 1))))
+    (local.set $count (call $shapeTokens (local.get $open) (i32.sub (global.get $shapeFunctionEnd) (i32.const 1))))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.and (global.get $shapeAllowRay)
+          (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4500) (i32.const 4) (i32.const 1)))
+      (then
+        (if (i32.ge_s (global.get $shapeBox) (i32.const 0)) (then (return (i32.const 0))))
+        (global.set $shapeKind (i32.const 7))
+        (return (call $shapeRayArguments (local.get $count)))))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d44b0) (i32.const 8) (i32.const 1))
+      (then (global.set $shapeKind (i32.const 5)) (return (call $shapePolygonArguments (local.get $count)))))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4428) (i32.const 5) (i32.const 1))
+      (then (global.set $shapeKind (i32.const 4)) (return (call $shapePathArguments (local.get $count)))))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4408) (i32.const 7) (i32.const 1))
+      (then (global.set $shapeKind (i32.const 2)) (return (call $shapeRadialArguments (local.get $count) (i32.const 1)))))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4410) (i32.const 8) (i32.const 1))
+      (then (global.set $shapeKind (i32.const 3)) (return (call $shapeRadialArguments (local.get $count) (i32.const 2)))))
+    (global.set $shapeKind (i32.const 1))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4400) (i32.const 6) (i32.const 1))
+      (then (return (call $shapeInsetArguments (local.get $count)))))
+    (global.set $shapeForm (i32.const 1))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4418) (i32.const 5) (i32.const 1))
+      (then (return (call $shapeInsetArguments (local.get $count)))))
+    (global.set $shapeForm (i32.const 2))
+    (if (call $selectorStringEqual (local.get $name) (local.get $length) (i32.const 0x036d4420) (i32.const 5) (i32.const 1))
+      (then (return (call $shapeInsetArguments (local.get $count)))))
+    (i32.const 0))
+
+  ;; The radii of inset() after " round ".
+  (func $shapeEmitRadii (param $computed i32)
+    (local $index i32) (local $same i32)
+    (call $shapeLiteral (i32.const 0x036d44d0) (i32.const 7))
+    (call $shapeEmitFour (i32.const 4) (local.get $computed))
+    (local.set $same (i32.const 1))
+    (block $done (loop $corners
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 4)))
+      (if (i32.eqz (call $shapeSame (i32.add (i32.const 4) (local.get $index)) (i32.add (i32.const 8) (local.get $index)) (local.get $computed)))
+        (then (local.set $same (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $corners)))
+    (if (i32.eqz (local.get $same))
+      (then
+        (call $shapeLiteral (i32.const 0x036d44d8) (i32.const 3))
+        (call $shapeEmitFour (i32.const 8) (local.get $computed)))))
+
+  ;; The specified ($computed 0) or computed text of the parsed value, as a
+  ;; transient string of $shapeOutputLength bytes.
+  (func $shapeText (param $computed i32) (result i32)
+    (local $mark i32) (local $output i32) (local $index i32) (local $show i32) (local $kind i32)
+    (local.set $mark (global.get $svgPathTextLength))
+    (local.set $kind (global.get $shapeKind))
+    (block $written
+      (if (i32.eqz (local.get $kind)) (then (br $written)))
+      (if (i32.eq (local.get $kind) (i32.const 5))
+        (then
+          (if (local.get $computed)
+            (then (call $shapeLiteral (global.get $shapePolygonText) (global.get $shapePolygonTextLength)))
+            (else (call $shapeEmit (i32.const 0) (i32.const 0))))
+          (br $written)))
+      (if (i32.eq (local.get $kind) (i32.const 6))
+        (then (call $shapeEmit (i32.const 0) (local.get $computed)) (br $written)))
+      (if (i32.eq (local.get $kind) (i32.const 7))
+        (then
+          (call $shapeLiteral (i32.const 0x036d4500) (i32.const 4))
+          (call $shapeEmit (i32.const 0) (local.get $computed))
+          (if (global.get $shapeRaySize)
+            (then
+              (call $shapeByte (i32.const 32))
+              (local.set $index (call $fieldEntryValueAt (i32.const 0x036d4508) (global.get $shapeRaySize)))
+              (call $shapeLiteral (i32.add (local.get $index) (i32.const 1)) (i32.load8_u (local.get $index)))))
+          (if (global.get $shapeRayContain)
+            (then (call $shapeByte (i32.const 32)) (call $shapeLiteral (i32.const 0x036d4548) (i32.const 7))))
+          (if (global.get $shapeAt)
+            (then
+              (call $shapeByte (i32.const 32))
+              (call $shapeLiteral (i32.const 0x036d44f0) (i32.const 3))
+              (call $shapeEmit (i32.const 1) (local.get $computed))
+              (call $shapeByte (i32.const 32))
+              (call $shapeEmit (i32.const 2) (local.get $computed))))
+          (call $shapeByte (i32.const 41))
+          (br $written)))
+      (if (i32.eq (local.get $kind) (i32.const 4))
+        (then
+          (call $shapeLiteral (i32.const 0x036d4428) (i32.const 5))
+          (if (global.get $shapeRule)
+            (then (call $shapeLiteral (i32.const 0x036d44a0) (i32.const 7)) (call $shapeByte (i32.const 44)) (call $shapeByte (i32.const 32))))
+          (call $shapeByte (i32.const 34))
+          (call $shapeEmit (i32.const 0) (local.get $computed))
+          (call $shapeByte (i32.const 34))
+          (call $shapeByte (i32.const 41))
+          (br $written)))
+      (if (i32.eq (local.get $kind) (i32.const 1))
+        (then
+          (if (i32.or (local.get $computed) (i32.eqz (global.get $shapeForm)))
+            (then
+              (call $shapeLiteral (i32.const 0x036d4400) (i32.const 6))
+              (call $shapeEmitFour (i32.const 0) (local.get $computed)))
+            (else
+              (if (i32.eq (global.get $shapeForm) (i32.const 1))
+                (then (call $shapeLiteral (i32.const 0x036d4418) (i32.const 5)))
+                (else (call $shapeLiteral (i32.const 0x036d4420) (i32.const 5))))
+              (local.set $index (i32.const 12))
+              (block $done (loop $arguments
+                (br_if $done (i32.ge_u (local.get $index) (i32.const 16)))
+                (if (i32.gt_u (local.get $index) (i32.const 12)) (then (call $shapeByte (i32.const 32))))
+                (call $shapeEmit (local.get $index) (i32.const 0))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br $arguments)))))
+          (if (global.get $shapeRound) (then (call $shapeEmitRadii (local.get $computed))))
+          (call $shapeByte (i32.const 41))
+          (br $written)))
+      ;; circle() and ellipse(): closest-side, the default radius, is
+      ;; omitted.
+      (if (i32.eq (local.get $kind) (i32.const 2))
+        (then
+          (call $shapeLiteral (i32.const 0x036d4408) (i32.const 7))
+          (local.set $show (i32.ne (i32.load offset=20 (call $shapeCoord (i32.const 0))) (i32.const 1)))
+          (if (local.get $show) (then (call $shapeEmit (i32.const 0) (local.get $computed))))
+          (local.set $index (i32.const 1)))
+        (else
+          (call $shapeLiteral (i32.const 0x036d4410) (i32.const 8))
+          (local.set $show (i32.eqz (i32.and
+            (i32.eq (i32.load offset=20 (call $shapeCoord (i32.const 0))) (i32.const 1))
+            (i32.eq (i32.load offset=20 (call $shapeCoord (i32.const 1))) (i32.const 1)))))
+          (if (local.get $show)
+            (then
+              (call $shapeEmit (i32.const 0) (local.get $computed))
+              (call $shapeByte (i32.const 32))
+              (call $shapeEmit (i32.const 1) (local.get $computed))))
+          (local.set $index (i32.const 2))))
+      (if (global.get $shapeAt)
+        (then
+          (if (local.get $show) (then (call $shapeByte (i32.const 32))))
+          (call $shapeLiteral (i32.const 0x036d44f0) (i32.const 3))
+          (call $shapeEmit (local.get $index) (local.get $computed))
+          (call $shapeByte (i32.const 32))
+          (call $shapeEmit (i32.add (local.get $index) (i32.const 1)) (local.get $computed))))
+      (call $shapeByte (i32.const 41)))
+    ;; The box: alone, or after the shape unless it is border-box.
+    (if (i32.ge_s (global.get $shapeBox) (i32.const 0))
+      (then
+        (if (i32.or (i32.eqz (local.get $kind)) (i32.ne (global.get $shapeBox) (i32.const 0)))
+          (then
+            (if (local.get $kind) (then (call $shapeByte (i32.const 32))))
+            (local.set $index (call $shapeBoxName (global.get $shapeBox)))
+            (call $shapeLiteral (i32.add (local.get $index) (i32.const 1)) (i32.load8_u (local.get $index)))))))
+    (global.set $shapeOutputLength (i32.sub (global.get $svgPathTextLength) (local.get $mark)))
+    (local.set $output (call $allocateTransient (global.get $shapeOutputLength)))
+    (memory.copy (local.get $output) (i32.add (global.get $svgPathText) (local.get $mark)) (global.get $shapeOutputLength))
+    (global.set $svgPathTextLength (local.get $mark))
+    (local.get $output))
+
+  ;; The length-prefixed name of geometry box $index (0x036afd00).
+  (func $shapeBoxName (param $index i32) (result i32)
+    (local $cursor i32)
+    (local.set $cursor (i32.const 0x036afd00))
+    (block $done (loop $names
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.load8_u (local.get $cursor)) (i32.const 1))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $names)))
+    (local.get $cursor))
+
+  ;; The interned definition of the parsed shape for layout, or 0 for a
+  ;; value without one (url() and a box alone).
+  (func $shapeDefinition (result i32)
+    (local $count i32) (local $bytes i32) (local $scratch i32) (local $index i32) (local $reference i32) (local $kind i32)
+    (if (i32.eqz (global.get $shapeKind)) (then (return (i32.const 0))))
+    (if (i32.ge_u (global.get $shapeKind) (i32.const 6)) (then (return (i32.const 0))))
+    (local.set $kind (global.get $shapeKind))
+    ;; The reference box as clip-polygons.watpart reads it: 0 border-box,
+    ;; 1 padding-box, 2 content-box, 3 margin-box; fill-box is the
+    ;; content box, stroke-box and view-box the border box.
+    (local.set $reference (select (global.get $shapeBox) (i32.const 0) (i32.ge_s (global.get $shapeBox) (i32.const 0))))
+    (if (i32.eq (local.get $reference) (i32.const 4)) (then (local.set $reference (i32.const 2))))
+    (if (i32.ge_u (local.get $reference) (i32.const 5)) (then (local.set $reference (i32.const 0))))
+    ;; A polygon: clipPolygonParse read the function without the box.
+    (if (i32.eq (local.get $kind) (i32.const 5))
+      (then
+        (if (i32.eqz (local.get $reference)) (then (return (global.get $shapePolygon))))
+        (local.set $bytes (i32.load offset=4 (global.get $shapePolygon)))
+        (local.set $scratch (call $allocateTransient (local.get $bytes)))
+        (memory.copy (local.get $scratch) (global.get $shapePolygon) (local.get $bytes))
+        (i32.store offset=12 (local.get $scratch) (local.get $reference))
+        (return (call $clipDefinitionIntern (local.get $scratch) (local.get $bytes)))))
+    (if (i32.eq (local.get $kind) (i32.const 1)) (then (local.set $count (i32.const 12))))
+    (if (i32.eq (local.get $kind) (i32.const 2)) (then (local.set $count (i32.const 3))))
+    (if (i32.eq (local.get $kind) (i32.const 3)) (then (local.set $count (i32.const 4))))
+    (local.set $bytes (i32.add (i32.const 24) (i32.mul (local.get $count) (i32.const 24))))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then (local.set $bytes (i32.add (i32.const 24) (i32.sub (global.get $shapePathEnd) (global.get $shapePathStart))))))
+    (local.set $scratch (call $allocateTransient (local.get $bytes)))
+    (memory.fill (local.get $scratch) (i32.const 0) (i32.const 24))
+    (i32.store offset=8 (local.get $scratch) (global.get $shapeRule))
+    (i32.store offset=12 (local.get $scratch) (local.get $reference))
+    (i32.store offset=20 (local.get $scratch) (select (i32.const 4) (local.get $kind) (i32.eq (local.get $kind) (i32.const 4))))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then
+        (i32.store offset=16 (local.get $scratch) (i32.sub (global.get $shapePathEnd) (global.get $shapePathStart)))
+        (memory.copy (i32.add (local.get $scratch) (i32.const 24)) (global.get $shapePathStart)
+          (i32.sub (global.get $shapePathEnd) (global.get $shapePathStart))))
+      (else
+        (i32.store offset=16 (local.get $scratch) (local.get $count))
+        (block $done (loop $coordinates
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (memory.copy (i32.add (local.get $scratch) (i32.add (i32.const 24) (i32.mul (local.get $index) (i32.const 24))))
+            (call $shapeCoord (local.get $index)) (i32.const 24))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $coordinates)))))
+    (call $clipDefinitionIntern (local.get $scratch) (local.get $bytes)))
+
+  ;; ---- The field and the specified value ----
+  ;; The computed clip-path of a value other than none: the string field
+  ;; authoredClipPath that the read-back reads and, for a shape, the
+  ;; clipPolygon field that holds its definition. 0 when it is invalid.
+  (func $clipShapeField (param $index i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $text i32) (local $definition i32)
+    (if (i32.eqz (call $shapeParse (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (local.set $definition (call $shapeDefinition))
+    (local.set $text (call $shapeText (i32.const 1)))
+    (call $fieldEmitString (i32.const 2) (i32.const 4) (i32.const 0x03605160) (i32.const 16) (i32.const 0)
+      (local.get $text) (global.get $shapeOutputLength) (local.get $index))
+    (if (local.get $definition)
+      (then
+        (call $fieldEmit (i32.const 2) (i32.const 1) (f64.convert_i32_u (local.get $definition)) (f64.const 0)
+          (i32.const 0x036afc60) (i32.const 11) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $index)))
+      (else
+        (call $fieldEmitString (i32.const 6) (i32.const 0) (i32.const 0x036afc60) (i32.const 11) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $index))))
+    (i32.const 1))
+
+  ;; The specified clip-path in Chrome's form: 1 when this file owns the
+  ;; declaration, with $clipShapeSpecifiedValid and the text in
+  ;; $specifiedPointer. none and var() take the generic path.
+  (func $clipShapeSpecified (param $name i32) (param $nameLength i32) (param $text i32) (param $length i32) (result i32)
+    (local $output i32)
+    (if (i32.eqz (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x036d44c0) (i32.const 8)))
+      (then (return (i32.const 0))))
+    (if (call $specifiedContains (local.get $text) (local.get $length) (i32.const 0x036d44f8) (i32.const 4)) (then (return (i32.const 0))))
+    (call $propertyTrim (local.get $text) (local.get $length))
+    (if (call $propertyIs (global.get $propertyStart) (global.get $propertyEnd) (i32.const 0x036d4000) (i32.const 4))
+      (then (return (i32.const 0))))
+    (global.set $clipShapeSpecifiedValid (call $shapeParse (local.get $text) (local.get $length)))
+    (if (i32.eqz (global.get $clipShapeSpecifiedValid)) (then (return (i32.const 1))))
+    (local.set $output (call $shapeText (i32.const 0)))
+    (call $specifiedStart (global.get $shapeOutputLength))
+    (call $specifiedAppend (local.get $output) (global.get $shapeOutputLength))
+    (i32.const 1))
+
+  ;; ---- The outline at layout ----
+  ;; The value of coordinate $coordinate against $basis: from the far edge
+  ;; when flag 16 is set.
+  (func $clipShapeValue (param $coordinate i32) (param $basis f64) (result f64)
+    (local $value f64)
+    (local.set $value (call $clipPolygonValue (local.get $coordinate) (local.get $basis)))
+    (if (i32.and (i32.load offset=20 (local.get $coordinate)) (i32.const 16))
+      (then (local.set $value (f64.sub (local.get $basis) (local.get $value)))))
+    (local.get $value))
+  (func $clipShapeAt (param $definition i32) (param $index i32) (result i32)
+    (i32.add (local.get $definition) (i32.add (i32.const 24) (i32.mul (local.get $index) (i32.const 24)))))
+
+  ;; Writes in $svgPathText the outline of the inset, circle, ellipse or
+  ;; path $definition in the reference box ($x, $y, $width, $height), as
+  ;; Blink's BasicShape::GetPath does: an inset that leaves no room is an
+  ;; empty rectangle, not a reduced pair of insets.
+  (func $clipShapeOutline (param $definition i32) (param $x f64) (param $y f64) (param $width f64) (param $height f64)
+    (local $kind i32) (local $top f64) (local $right f64) (local $bottom f64) (local $left f64)
+    (local $cx f64) (local $cy f64) (local $rx f64) (local $ry f64) (local $flags i32) (local $scale f64)
+    (local $tlx f64) (local $tly f64) (local $trx f64) (local $try f64)
+    (local $brx f64) (local $bry f64) (local $blx f64) (local $bly f64)
+    (local.set $kind (i32.load offset=20 (local.get $definition)))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then
+        (drop (call $shapePathData (i32.add (local.get $definition) (i32.const 24))
+          (i32.add (i32.add (local.get $definition) (i32.const 24)) (i32.load offset=16 (local.get $definition)))
+          (i32.const 1) (local.get $x) (local.get $y)))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (local.set $top (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 0)) (local.get $height)))
+        (local.set $right (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 1)) (local.get $width)))
+        (local.set $bottom (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 2)) (local.get $height)))
+        (local.set $left (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 3)) (local.get $width)))
+        (local.set $cx (f64.add (local.get $x) (local.get $left)))
+        (local.set $cy (f64.add (local.get $y) (local.get $top)))
+        (local.set $rx (f64.max (f64.const 0) (f64.sub (f64.sub (local.get $width) (local.get $left)) (local.get $right))))
+        (local.set $ry (f64.max (f64.const 0) (f64.sub (f64.sub (local.get $height) (local.get $top)) (local.get $bottom))))
+        ;; The radii resolve against the inset rectangle, then shrink by one
+        ;; factor until adjacent radii fit each side (ConstrainRadii). A
+        ;; radius is not negative: a sum of a length and a percentage that
+        ;; resolves below 0 clamps to 0 (CSS Values 4 §10.12).
+        (local.set $tlx (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 4)) (local.get $width))))
+        (local.set $trx (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 5)) (local.get $width))))
+        (local.set $brx (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 6)) (local.get $width))))
+        (local.set $blx (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 7)) (local.get $width))))
+        (local.set $tly (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 8)) (local.get $height))))
+        (local.set $try (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 9)) (local.get $height))))
+        (local.set $bry (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 10)) (local.get $height))))
+        (local.set $bly (f64.max (f64.const 0) (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 11)) (local.get $height))))
+        (local.set $scale (f64.const 1))
+        (local.set $scale (call $clipShapeFit (local.get $scale) (local.get $rx) (f64.add (local.get $tlx) (local.get $trx))))
+        (local.set $scale (call $clipShapeFit (local.get $scale) (local.get $rx) (f64.add (local.get $blx) (local.get $brx))))
+        (local.set $scale (call $clipShapeFit (local.get $scale) (local.get $ry) (f64.add (local.get $tly) (local.get $bly))))
+        (local.set $scale (call $clipShapeFit (local.get $scale) (local.get $ry) (f64.add (local.get $try) (local.get $bry))))
+        (local.set $tlx (f64.mul (local.get $tlx) (local.get $scale))) (local.set $tly (f64.mul (local.get $tly) (local.get $scale)))
+        (local.set $trx (f64.mul (local.get $trx) (local.get $scale))) (local.set $try (f64.mul (local.get $try) (local.get $scale)))
+        (local.set $brx (f64.mul (local.get $brx) (local.get $scale))) (local.set $bry (f64.mul (local.get $bry) (local.get $scale)))
+        (local.set $blx (f64.mul (local.get $blx) (local.get $scale))) (local.set $bly (f64.mul (local.get $bly) (local.get $scale)))
+        (call $svgPathTextPoint (i32.const 77) (f64.add (local.get $cx) (local.get $tlx)) (local.get $cy))
+        (call $svgPathTextPoint (i32.const 76) (f64.sub (f64.add (local.get $cx) (local.get $rx)) (local.get $trx)) (local.get $cy))
+        (call $clipShapeCorner (local.get $trx) (local.get $try) (f64.add (local.get $cx) (local.get $rx)) (f64.add (local.get $cy) (local.get $try)))
+        (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $cx) (local.get $rx)) (f64.sub (f64.add (local.get $cy) (local.get $ry)) (local.get $bry)))
+        (call $clipShapeCorner (local.get $brx) (local.get $bry) (f64.sub (f64.add (local.get $cx) (local.get $rx)) (local.get $brx)) (f64.add (local.get $cy) (local.get $ry)))
+        (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $cx) (local.get $blx)) (f64.add (local.get $cy) (local.get $ry)))
+        (call $clipShapeCorner (local.get $blx) (local.get $bly) (local.get $cx) (f64.sub (f64.add (local.get $cy) (local.get $ry)) (local.get $bly)))
+        (call $svgPathTextPoint (i32.const 76) (local.get $cx) (f64.add (local.get $cy) (local.get $tly)))
+        (call $clipShapeCorner (local.get $tlx) (local.get $tly) (f64.add (local.get $cx) (local.get $tlx)) (local.get $cy))
+        (call $svgPathTextCommand (i32.const 90))
+        (return)))
+    ;; circle (coordinates radius, x, y) and ellipse (rx, ry, x, y).
+    (local.set $flags (select (i32.const 1) (i32.const 2) (i32.eq (local.get $kind) (i32.const 2))))
+    (local.set $cx (call $clipShapeValue (call $clipShapeAt (local.get $definition) (local.get $flags)) (local.get $width)))
+    (local.set $cy (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.add (local.get $flags) (i32.const 1))) (local.get $height)))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        (local.set $rx (call $clipShapeRadius (call $clipShapeAt (local.get $definition) (i32.const 0))
+          (f64.min (f64.min (f64.abs (local.get $cx)) (f64.abs (f64.sub (local.get $width) (local.get $cx))))
+            (f64.min (f64.abs (local.get $cy)) (f64.abs (f64.sub (local.get $height) (local.get $cy)))))
+          (f64.max (f64.max (f64.abs (local.get $cx)) (f64.abs (f64.sub (local.get $width) (local.get $cx))))
+            (f64.max (f64.abs (local.get $cy)) (f64.abs (f64.sub (local.get $height) (local.get $cy)))))
+          (f64.div (f64.sqrt (f64.add (f64.mul (local.get $width) (local.get $width)) (f64.mul (local.get $height) (local.get $height))))
+            (f64.sqrt (f64.const 2)))))
+        (local.set $ry (local.get $rx)))
+      (else
+        (local.set $rx (call $clipShapeRadius (call $clipShapeAt (local.get $definition) (i32.const 0))
+          (f64.min (f64.abs (local.get $cx)) (f64.abs (f64.sub (local.get $width) (local.get $cx))))
+          (f64.max (f64.abs (local.get $cx)) (f64.abs (f64.sub (local.get $width) (local.get $cx))))
+          (local.get $width)))
+        (local.set $ry (call $clipShapeRadius (call $clipShapeAt (local.get $definition) (i32.const 1))
+          (f64.min (f64.abs (local.get $cy)) (f64.abs (f64.sub (local.get $height) (local.get $cy))))
+          (f64.max (f64.abs (local.get $cy)) (f64.abs (f64.sub (local.get $height) (local.get $cy))))
+          (local.get $height)))))
+    (local.set $cx (f64.add (local.get $x) (local.get $cx)))
+    (local.set $cy (f64.add (local.get $y) (local.get $cy)))
+    (call $svgPathTextPoint (i32.const 77) (f64.add (local.get $cx) (local.get $rx)) (local.get $cy))
+    (call $clipShapeCorner (local.get $rx) (local.get $ry) (local.get $cx) (f64.add (local.get $cy) (local.get $ry)))
+    (call $clipShapeCorner (local.get $rx) (local.get $ry) (f64.sub (local.get $cx) (local.get $rx)) (local.get $cy))
+    (call $clipShapeCorner (local.get $rx) (local.get $ry) (local.get $cx) (f64.sub (local.get $cy) (local.get $ry)))
+    (call $clipShapeCorner (local.get $rx) (local.get $ry) (f64.add (local.get $cx) (local.get $rx)) (local.get $cy))
+    (call $svgPathTextCommand (i32.const 90)))
+
+  ;; Resolves an inset $definition whose radii are all 0 in the reference
+  ;; box ($x, $y, $width, $height), as $clipShapeOutline resolves them, to
+  ;; the rectangle of clip pool record $clip: its bounds [left, top, right,
+  ;; bottom] from the border box's origin, with CLIP_PATH_OFFSET_RECTANGLE
+  ;; set and no path. The engine clips such a record as a rectangle, which
+  ;; has no mask to rasterize. Returns 0, the record untouched, for another
+  ;; shape or a rounded inset.
+  (func $clipShapeRectangle (param $definition i32) (param $clip i32)
+    (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (local $index i32) (local $top f64) (local $right f64) (local $bottom f64) (local $left f64)
+    (if (i32.ne (i32.load offset=20 (local.get $definition)) (i32.const 1)) (then (return (i32.const 0))))
+    ;; Coordinates 4-7 are the horizontal radii, 8-11 the vertical ones.
+    (local.set $index (i32.const 4))
+    (block $flat (loop $radii
+      (br_if $flat (i32.ge_u (local.get $index) (i32.const 12)))
+      (if (f64.gt (call $clipShapeValue (call $clipShapeAt (local.get $definition) (local.get $index))
+            (select (local.get $width) (local.get $height) (i32.lt_u (local.get $index) (i32.const 8))))
+            (f64.const 0))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $radii)))
+    (local.set $top (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 0)) (local.get $height)))
+    (local.set $right (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 1)) (local.get $width)))
+    (local.set $bottom (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 2)) (local.get $height)))
+    (local.set $left (call $clipShapeValue (call $clipShapeAt (local.get $definition) (i32.const 3)) (local.get $width)))
+    (i32.store8 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_RECTANGLE)) (i32.const 1))
+    (i32.store16 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_PATH_INDEX)) (i32.const 65535))
+    (f32.store offset=8 (local.get $clip) (f32.demote_f64 (f64.add (local.get $x) (local.get $left))))
+    (f32.store offset=12 (local.get $clip) (f32.demote_f64 (f64.add (local.get $y) (local.get $top))))
+    (f32.store offset=16 (local.get $clip) (f32.demote_f64 (f64.add (f64.add (local.get $x) (local.get $left))
+      (f64.max (f64.const 0) (f64.sub (f64.sub (local.get $width) (local.get $left)) (local.get $right))))))
+    (f32.store offset=20 (local.get $clip) (f32.demote_f64 (f64.add (f64.add (local.get $y) (local.get $top))
+      (f64.max (f64.const 0) (f64.sub (f64.sub (local.get $height) (local.get $top)) (local.get $bottom))))))
+    (i32.const 1))
+
+  ;; The radius of coordinate $coordinate: closest-side, farthest-side, or
+  ;; a length against $basis.
+  (func $clipShapeRadius (param $coordinate i32) (param $closest f64) (param $farthest f64) (param $basis f64) (result f64)
+    (if (i32.eq (i32.load offset=20 (local.get $coordinate)) (i32.const 1)) (then (return (local.get $closest))))
+    (if (i32.eq (i32.load offset=20 (local.get $coordinate)) (i32.const 2)) (then (return (local.get $farthest))))
+    (f64.max (f64.const 0) (call $clipShapeValue (local.get $coordinate) (local.get $basis))))
+
+  ;; The smaller of $scale and $side / $sum.
+  (func $clipShapeFit (param $scale f64) (param $side f64) (param $sum f64) (result f64)
+    (if (f64.gt (local.get $sum) (local.get $side))
+      (then (return (f64.min (local.get $scale) (f64.div (local.get $side) (local.get $sum))))))
+    (local.get $scale))
+
+  ;; A clockwise quarter arc to ($x, $y), or a line when a radius is 0.
+  (func $clipShapeCorner (param $rx f64) (param $ry f64) (param $x f64) (param $y f64)
+    (if (i32.or (f64.le (local.get $rx) (f64.const 0)) (f64.le (local.get $ry) (f64.const 0)))
+      (then (call $svgPathTextPoint (i32.const 76) (local.get $x) (local.get $y)) (return)))
+    (call $svgPathTextArc (local.get $rx) (local.get $ry) (local.get $x) (local.get $y)))

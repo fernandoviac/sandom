@@ -1,0 +1,3012 @@
+  ;; CSS parsing uses internal pointers. Exported rule identities are validated
+  ;; generational handles; every retained rule owns its strings.
+  (global $cssDelimiter (mut i32) (i32.const 0))
+  (global $cssMalformed (mut i32) (i32.const 0))
+  (global $cssDecodedLength (mut i32) (i32.const 0))
+  (global $cssInvalidDeclarationCount (mut i32) (i32.const 0))
+  ;; 1 while the declarations of a style rule or a keyframe rule of a style
+  ;; sheet parse: each invalid one is dropped (CSS Syntax 3 §5.4.6).
+  (global $cssValidateDeclarations (mut i32) (i32.const 0))
+
+  ;; The diagnostics of a style sheet's parse: each declaration, style rule
+  ;; and at-rule that the parse dropped (plans/css/PLAN-complete-css-support.md,
+  ;; slice 2). A record: 0 next, 4 code, 8 text, 12 text length, 16 offset in
+  ;; the sheet's source. The list is in source order. Only
+  ;; $stylesheetReplaceOwned collects them ($cssDiagnosticSource is its
+  ;; source; 0 collects none).
+  (global $cssDiagnosticSource (mut i32) (i32.const 0))
+  (global $cssDiagnosticHead (mut i32) (i32.const 0))
+  (global $CSS_DIAGNOSTIC_INVALID_DECLARATION i32 (i32.const 1))
+  (global $CSS_DIAGNOSTIC_UNIMPLEMENTED_PROPERTY i32 (i32.const 2))
+  (global $CSS_DIAGNOSTIC_UNSUPPORTED_VALUE i32 (i32.const 3))
+  (global $CSS_DIAGNOSTIC_INVALID_SELECTOR i32 (i32.const 4))
+  (global $CSS_DIAGNOSTIC_UNIMPLEMENTED_SELECTOR i32 (i32.const 5))
+  (global $CSS_DIAGNOSTIC_INVALID_AT_RULE i32 (i32.const 6))
+  (global $CSS_DIAGNOSTIC_UNIMPLEMENTED_AT_RULE i32 (i32.const 7))
+
+  ;; Records a diagnostic for the text [$text, +$length) at $at, an address
+  ;; in the source of the sheet that is parsing; nothing outside a sheet
+  ;; parse.
+  (func $cssDiagnosticAdd (param $code i32) (param $text i32) (param $length i32) (param $at i32)
+    (local $entry i32) (local $offset i32) (local $previous i32) (local $current i32)
+    (if (i32.eqz (global.get $cssDiagnosticSource)) (then (return)))
+    (local.set $offset (i32.sub (local.get $at) (global.get $cssDiagnosticSource)))
+    (local.set $entry (call $allocate (i32.const 20)))
+    (i32.store offset=4 (local.get $entry) (local.get $code))
+    (i32.store offset=8 (local.get $entry) (call $copyString (local.get $text) (local.get $length) (i32.const 0)))
+    (i32.store offset=12 (local.get $entry) (local.get $length))
+    (i32.store offset=16 (local.get $entry) (local.get $offset))
+    (local.set $current (global.get $cssDiagnosticHead))
+    (block $placed (loop $entries
+      (br_if $placed (i32.eqz (local.get $current)))
+      (br_if $placed (i32.gt_u (i32.load offset=16 (local.get $current)) (local.get $offset)))
+      (local.set $previous (local.get $current))
+      (local.set $current (i32.load (local.get $current)))
+      (br $entries)))
+    (i32.store (local.get $entry) (local.get $current))
+    (if (local.get $previous)
+      (then (i32.store (local.get $previous) (local.get $entry)))
+      (else (global.set $cssDiagnosticHead (local.get $entry)))))
+
+  (func $cssDiagnosticsFree (param $entry i32)
+    (local $next i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $next (i32.load (local.get $entry)))
+      (call $free (i32.load offset=8 (local.get $entry)))
+      (call $free (local.get $entry))
+      (local.set $entry (local.get $next))
+      (br $entries))))
+
+  ;; Removes the declaration diagnostics of a dropped style rule, whose
+  ;; source is [$start, $end) as offsets: the rule's own diagnostic names it.
+  (func $cssDiagnosticsDropDeclarations (param $start i32) (param $end i32)
+    (local $previous i32) (local $current i32) (local $next i32) (local $offset i32)
+    (local.set $current (global.get $cssDiagnosticHead))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $current)))
+      (local.set $next (i32.load (local.get $current)))
+      (local.set $offset (i32.load offset=16 (local.get $current)))
+      (if (i32.and
+            (i32.and (i32.ge_u (local.get $offset) (local.get $start)) (i32.lt_u (local.get $offset) (local.get $end)))
+            (i32.le_u (i32.load offset=4 (local.get $current)) (global.get $CSS_DIAGNOSTIC_UNSUPPORTED_VALUE)))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $cssDiagnosticHead (local.get $next))))
+          (call $free (i32.load offset=8 (local.get $current)))
+          (call $free (local.get $current)))
+        (else (local.set $previous (local.get $current))))
+      (local.set $current (local.get $next))
+      (br $entries))))
+
+  ;; Whether the declaration of property [$pointer + $propertyStart,
+  ;; $pointer + $propertyEnd) and value [$valuePointer + $valueStart,
+  ;; $valuePointer + $valueEnd), which may end in !important, is kept: always
+  ;; outside $cssValidateDeclarations, else when $declarationSupported
+  ;; accepts it. A dropped one gets a diagnostic: an unknown property, a
+  ;; property of the reference set that Sandom does not implement, or a
+  ;; value that the property's parser rejects.
+  (func $cssDeclarationAccepted
+    (param $pointer i32) (param $propertyStart i32) (param $propertyEnd i32)
+    (param $valuePointer i32) (param $valueStart i32) (param $valueEnd i32) (result i32)
+    (local $name i32) (local $nameLength i32) (local $valueLength i32) (local $code i32) (local $idl i32)
+    (local $text i32)
+    (if (i32.eqz (global.get $cssValidateDeclarations)) (then (return (i32.const 1))))
+    (local.set $nameLength (i32.sub (local.get $propertyEnd) (local.get $propertyStart)))
+    (local.set $name (call $cssPropertyNameLower (i32.add (local.get $pointer) (local.get $propertyStart)) (local.get $nameLength)))
+    (local.set $valueLength (i32.sub (local.get $valueEnd) (local.get $valueStart)))
+    (if (i32.ge_u (local.get $valueLength) (i32.const 10))
+      (then
+        (if (call $htmlEqualInsensitive
+              (i32.add (local.get $valuePointer) (i32.sub (local.get $valueEnd) (i32.const 10))) (i32.const 10)
+              (i32.const 0x03600a60) (i32.const 10))
+          (then
+            (local.set $valueLength
+              (i32.sub (call $cssTrimEnd (local.get $valuePointer) (local.get $valueStart) (i32.sub (local.get $valueEnd) (i32.const 10)))
+                (local.get $valueStart)))))))
+    (if (call $declarationSupported (local.get $name) (local.get $nameLength)
+          (i32.add (local.get $valuePointer) (local.get $valueStart)) (local.get $valueLength))
+      (then (return (i32.const 1))))
+    ;; A sheet parses before it knows its document's mode: a declaration
+    ;; that quirks mode accepts (a unitless length) stays, and the cascade
+    ;; applies it only in a quirks-mode document.
+    (if (i32.eqz (global.get $cssQuirks))
+      (then
+        (global.set $cssQuirks (i32.const 1))
+        (local.set $code (call $declarationSupported (local.get $name) (local.get $nameLength)
+          (i32.add (local.get $valuePointer) (local.get $valueStart)) (local.get $valueLength)))
+        (global.set $cssQuirks (i32.const 0))
+        (if (local.get $code) (then (return (i32.const 1))))))
+    (local.set $idl (call $cascadeIdlName (local.get $name) (i32.const 0) (local.get $nameLength)))
+    (local.set $code
+      (if (result i32) (call $cascadePropertySupported (local.get $idl) (global.get $cascadeIdlLength))
+        (then (global.get $CSS_DIAGNOSTIC_UNSUPPORTED_VALUE))
+        (else
+          (select (global.get $CSS_DIAGNOSTIC_UNIMPLEMENTED_PROPERTY) (global.get $CSS_DIAGNOSTIC_INVALID_DECLARATION)
+            (call $selectorNameInTable (global.get $CSS_REFERENCE_PROPERTIES) (local.get $name) (local.get $nameLength))))))
+    (call $cssDeclarationDiagnostic (local.get $code) (local.get $name) (local.get $nameLength)
+      (i32.add (local.get $valuePointer) (local.get $valueStart)) (local.get $valueLength))
+    (i32.const 0))
+
+  ;; The diagnostic of a dropped declaration, its text "name: value", placed
+  ;; at its name in the sheet's source.
+  (func $cssDeclarationDiagnostic (param $code i32) (param $name i32) (param $nameLength i32) (param $value i32) (param $valueLength i32)
+    (local $text i32) (local $length i32)
+    (local.set $length (i32.add (i32.add (local.get $nameLength) (local.get $valueLength)) (i32.const 2)))
+    (local.set $text (call $allocateTransient (local.get $length)))
+    (memory.copy (local.get $text) (local.get $name) (local.get $nameLength))
+    (i32.store16 (i32.add (local.get $text) (local.get $nameLength)) (i32.const 0x203a))
+    (memory.copy (i32.add (local.get $text) (i32.add (local.get $nameLength) (i32.const 2))) (local.get $value) (local.get $valueLength))
+    (call $cssDiagnosticAdd (local.get $code) (local.get $text) (local.get $length) (local.get $name)))
+
+  ;; Sheet record: 0 source, 4 length, 8 rules, 12 rule count, 16 revision,
+  ;; 20 diagnostics (the head of the $cssDiagnosticAdd list of its last
+  ;; parse), 24 owner handle, 32 document handle, 40
+  ;; connected, 44 disabled, 48 media pointer, 52 media length, 56 next sheet
+  ;; in the registry, 60 core owned (a <style> element's sheet, parsed from
+  ;; its text), 64 owner text signature, 68 opaque (the sheet is not
+  ;; origin-clean: a script cannot read or change its rules), 72 the
+  ;; construction document (i64, 0 for none), 80 node owned (a linked
+  ;; sheet). The registry lists every live sheet so the cascade can find
+  ;; the sheet a style or link element owns.
+  (global $cssSheetRecordSize i32 (i32.const 88))
+  (global $cssSheetHead (mut i32) (i32.const 0))
+  (global $cssRuleRecordSize i32 (i32.const 108))
+  (global $cssDeclarationRecordSize i32 (i32.const 28))
+
+  ;; True when `/*` opens at $index. Every raw scan over sheet text needs
+  ;; this: a comment is not a string and not a block, and the bytes inside
+  ;; it are prose. A scanner that reads them as syntax loses the sheet —
+  ;; one apostrophe in a comment opened a string that never closed, and
+  ;; the whole stylesheet failed to parse.
+  (func $cssCommentOpens
+    (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (if (result i32) (i32.lt_u (i32.add (local.get $index) (i32.const 1)) (local.get $end))
+      (then
+        (i32.and
+          (i32.eq
+            (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))
+            (i32.const 47))
+          (i32.eq
+            (i32.load8_u
+              (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1))))
+            (i32.const 42))))
+      (else (i32.const 0))))
+
+  ;; The index just past the `*/` that closes the comment opening at
+  ;; $index, or $end for a comment the sheet never closes.
+  (func $cssSkipComment
+    (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local.set $index (i32.add (local.get $index) (i32.const 2)))
+    (block $closed
+      (loop $comment
+        (br_if $closed
+          (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+        (if
+          (i32.and
+            (i32.eq
+              (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))
+              (i32.const 42))
+            (i32.eq
+              (i32.load8_u
+                (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1))))
+              (i32.const 47)))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 2)))
+            (return (local.get $index))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $comment)))
+    (local.get $end))
+
+  (func $cssSkipTrivia
+    (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (block $done
+      (loop $trivia
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (if
+          (call $selectorWhitespace
+            (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $trivia)))
+        (if
+          (call $cssCommentOpens
+            (local.get $pointer) (local.get $index) (local.get $end))
+          (then
+            (local.set $index
+              (call $cssSkipComment
+                (local.get $pointer) (local.get $index) (local.get $end)))
+            (br $trivia)))
+        (br $done)))
+    (local.get $index))
+
+  (func $cssTrimStart
+    (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (call $selectorTrimStart (local.get $pointer) (local.get $start) (local.get $end)))
+
+  (func $cssTrimEnd
+    (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (call $selectorTrimEnd (local.get $pointer) (local.get $start) (local.get $end)))
+
+  (func $cssScanBoundary
+    (param $pointer i32) (param $index i32) (param $end i32)
+    (param $allowSemicolon i32) (result i32)
+    (local $parenthesisDepth i32)
+    (local $bracketDepth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (global.set $cssDelimiter (i32.const 0))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte
+          (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (local.get $quote)
+          (then
+            (if (i32.eq (local.get $byte) (i32.const 92))
+              (then
+                (local.set $index (i32.add (local.get $index) (i32.const 2)))
+                (br $bytes)))
+            (if (i32.eq (local.get $byte) (local.get $quote))
+              (then (local.set $quote (i32.const 0)))))
+          (else
+            (if
+              (call $cssCommentOpens
+                (local.get $pointer) (local.get $index) (local.get $end))
+              (then
+                (local.set $index
+                  (call $cssSkipComment
+                    (local.get $pointer) (local.get $index) (local.get $end)))
+                (br $bytes)))
+            ;; A backslash outside a string escapes the next code point, so
+            ;; the `\'` in a class selector Tailwind escaped
+            ;; (`.\[\&_svg\:not\(\[class\*\=\'size-\'\]\)\]\:size-3`) is an
+            ;; apostrophe, not the start of a string. Read as a string
+            ;; opener, it swallowed every rule that followed in the sheet.
+            (if (i32.eq (local.get $byte) (i32.const 92))
+              (then
+                (local.set $index (i32.add (local.get $index) (i32.const 2)))
+                (br $bytes)))
+            (if
+              (i32.or (i32.eq (local.get $byte) (i32.const 34))
+                (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte)))
+              (else
+                (if (i32.eq (local.get $byte) (i32.const 40))
+                  (then (local.set $parenthesisDepth
+                    (i32.add (local.get $parenthesisDepth) (i32.const 1)))))
+                (if (i32.eq (local.get $byte) (i32.const 41))
+                  (then (local.set $parenthesisDepth
+                    (i32.sub (local.get $parenthesisDepth) (i32.const 1)))))
+                (if (i32.eq (local.get $byte) (i32.const 91))
+                  (then (local.set $bracketDepth
+                    (i32.add (local.get $bracketDepth) (i32.const 1)))))
+                (if (i32.eq (local.get $byte) (i32.const 93))
+                  (then (local.set $bracketDepth
+                    (i32.sub (local.get $bracketDepth) (i32.const 1)))))
+                (if
+                  (i32.and
+                    (i32.and (i32.eqz (local.get $parenthesisDepth))
+                      (i32.eqz (local.get $bracketDepth)))
+                    (i32.or
+                      (i32.or (i32.eq (local.get $byte) (i32.const 123))
+                        (i32.eq (local.get $byte) (i32.const 125)))
+                      (i32.and (local.get $allowSemicolon)
+                        (i32.eq (local.get $byte) (i32.const 59)))))
+                  (then
+                    (global.set $cssDelimiter (local.get $byte))
+                    (br $done)))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (local.get $index))
+
+  (func $cssFindBlockEnd
+    (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $depth i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local.set $depth (i32.const 1))
+    (block $missing
+      (loop $bytes
+        (br_if $missing (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte
+          (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (local.get $quote)
+          (then
+            (if (i32.eq (local.get $byte) (i32.const 92))
+              (then
+                (local.set $index (i32.add (local.get $index) (i32.const 2)))
+                (br $bytes)))
+            (if (i32.eq (local.get $byte) (local.get $quote))
+              (then (local.set $quote (i32.const 0)))))
+          (else
+            (if
+              (call $cssCommentOpens
+                (local.get $pointer) (local.get $index) (local.get $end))
+              (then
+                (local.set $index
+                  (call $cssSkipComment
+                    (local.get $pointer) (local.get $index) (local.get $end)))
+                (br $bytes)))
+            ;; Same escape rule as $cssScanBoundary: an escaped apostrophe
+            ;; in a selector must not open a string, or the block's closing
+            ;; brace is never found.
+            (if (i32.eq (local.get $byte) (i32.const 92))
+              (then
+                (local.set $index (i32.add (local.get $index) (i32.const 2)))
+                (br $bytes)))
+            (if
+              (i32.or (i32.eq (local.get $byte) (i32.const 34))
+                (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte)))
+              (else
+                (if (i32.eq (local.get $byte) (i32.const 123))
+                  (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+                (if (i32.eq (local.get $byte) (i32.const 125))
+                  (then
+                    (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+                    (if (i32.eqz (local.get $depth))
+                      (then (return (local.get $index))))))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (global.set $cssMalformed (i32.const 1))
+    (local.get $end))
+
+  (func $cssHexDigit (param $byte i32) (result i32)
+    (if
+      (i32.and
+        (i32.ge_u (local.get $byte) (i32.const 48))
+        (i32.le_u (local.get $byte) (i32.const 57)))
+      (then
+        (return (i32.sub (local.get $byte) (i32.const 48)))))
+    (local.set $byte (call $htmlLowerByte (local.get $byte)))
+    (if
+      (i32.and
+        (i32.ge_u (local.get $byte) (i32.const 97))
+        (i32.le_u (local.get $byte) (i32.const 102)))
+      (then
+        (return (i32.sub (local.get $byte) (i32.const 87)))))
+    (i32.const -1))
+
+  ;; True when a comment opens anywhere in the span, outside a string.
+  ;; Values are short and comment-free in the ordinary case, so this scan
+  ;; is what keeps the value zero-copy: only a value that carries a comment
+  ;; pays for a stripped copy.
+  (func $cssValueHasComment
+    (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $quote i32)
+    (local $byte i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (local.set $byte
+          (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+        (if (local.get $quote)
+          (then
+            (if (i32.eq (local.get $byte) (i32.const 92))
+              (then
+                (local.set $start (i32.add (local.get $start) (i32.const 2)))
+                (br $bytes)))
+            (if (i32.eq (local.get $byte) (local.get $quote))
+              (then (local.set $quote (i32.const 0)))))
+          (else
+            (if
+              (call $cssCommentOpens
+                (local.get $pointer) (local.get $start) (local.get $end))
+              (then (return (i32.const 1))))
+            ;; An escaped apostrophe in a value (`font-family: A\'B`) is a
+            ;; literal, so it must not open a string here either.
+            (if (i32.eq (local.get $byte) (i32.const 92))
+              (then
+                (local.set $start (i32.add (local.get $start) (i32.const 2)))
+                (br $bytes)))
+            (if
+              (i32.or (i32.eq (local.get $byte) (i32.const 34))
+                (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte))))))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (br $bytes)))
+    (i32.const 0))
+
+  ;; A copy of the span with its comments removed and its ends trimmed,
+  ;; length in $cssDecodedLength. A comment is whitespace to the tokenizer,
+  ;; so `color: /* c */ red` is red; the comment left in the value made the
+  ;; declaration unparseable and the property went unset. Comment syntax
+  ;; inside a string is literal text, so this tracks quotes.
+  ;;
+  ;; The result begins at the allocation base, because a declaration record
+  ;; owns its value pointer and frees exactly that address: dropping a
+  ;; comment can leave whitespace at either end, and handing out an offset
+  ;; into the copy would free an interior address.
+  (func $cssStripComments
+    (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $output i32)
+    (local $writeIndex i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local $trimmedStart i32)
+    (local $trimmedEnd i32)
+    (local.set $output
+      (call $allocate (i32.sub (local.get $end) (local.get $start))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (if
+          (i32.and
+            (i32.eqz (local.get $quote))
+            (call $cssCommentOpens
+              (local.get $pointer) (local.get $start) (local.get $end)))
+          (then
+            (local.set $start
+              (call $cssSkipComment
+                (local.get $pointer) (local.get $start) (local.get $end)))
+            ;; A removed comment leaves the value one token shorter, not one
+            ;; token wider: `1px/*c*/solid` must not fuse, and
+            ;; `1px /*c*/ solid` must not gain a second space. So when the
+            ;; copy already ends in whitespace the following whitespace is
+            ;; dropped, and when neither side has any, one space stands in
+            ;; for the comment.
+            (if
+              (if (result i32) (i32.ne (local.get $writeIndex) (i32.const 0))
+                (then
+                  (call $selectorWhitespace
+                    (i32.load8_u
+                      (i32.add (local.get $output)
+                        (i32.sub (local.get $writeIndex) (i32.const 1))))))
+                (else (i32.const 0)))
+              (then
+                (block $spaceDone
+                  (loop $spaces
+                    (br_if $spaceDone (i32.ge_u (local.get $start) (local.get $end)))
+                    (br_if $spaceDone
+                      (i32.eqz
+                        (call $selectorWhitespace
+                          (i32.load8_u
+                            (i32.add (local.get $pointer) (local.get $start))))))
+                    (local.set $start (i32.add (local.get $start) (i32.const 1)))
+                    (br $spaces))))
+              (else
+                (if
+                  (if (result i32)
+                    (i32.and
+                      (i32.ne (local.get $writeIndex) (i32.const 0))
+                      (i32.lt_u (local.get $start) (local.get $end)))
+                    (then
+                      (i32.eqz
+                        (call $selectorWhitespace
+                          (i32.load8_u
+                            (i32.add (local.get $pointer) (local.get $start))))))
+                    (else (i32.const 0)))
+                  (then
+                    (i32.store8
+                      (i32.add (local.get $output) (local.get $writeIndex))
+                      (i32.const 32))
+                    (local.set $writeIndex
+                      (i32.add (local.get $writeIndex) (i32.const 1)))))))
+            (br $bytes)))
+        (local.set $byte
+          (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        ;; An escape pair is copied whole and never inspected: the escaped
+        ;; code point is a literal, not a quote and not a comment opener.
+        (if
+          (i32.and (i32.eqz (local.get $quote))
+            (i32.eq (local.get $byte) (i32.const 92)))
+          (then
+            (i32.store8
+              (i32.add (local.get $output) (local.get $writeIndex))
+              (local.get $byte))
+            (local.set $writeIndex
+              (i32.add (local.get $writeIndex) (i32.const 1)))
+            (if (i32.lt_u (local.get $start) (local.get $end))
+              (then
+                (i32.store8
+                  (i32.add (local.get $output) (local.get $writeIndex))
+                  (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+                (local.set $writeIndex
+                  (i32.add (local.get $writeIndex) (i32.const 1)))
+                (local.set $start (i32.add (local.get $start) (i32.const 1)))))
+            (br $bytes)))
+        (if (local.get $quote)
+          (then
+            (if (i32.eq (local.get $byte) (local.get $quote))
+              (then (local.set $quote (i32.const 0)))))
+          (else
+            (if
+              (i32.or (i32.eq (local.get $byte) (i32.const 34))
+                (i32.eq (local.get $byte) (i32.const 39)))
+              (then (local.set $quote (local.get $byte))))))
+        (i32.store8
+          (i32.add (local.get $output) (local.get $writeIndex))
+          (local.get $byte))
+        (local.set $writeIndex
+          (i32.add (local.get $writeIndex) (i32.const 1)))
+        (br $bytes)))
+    (local.set $trimmedStart
+      (call $cssTrimStart
+        (local.get $output) (i32.const 0) (local.get $writeIndex)))
+    (local.set $trimmedEnd
+      (call $cssTrimEnd
+        (local.get $output) (local.get $trimmedStart) (local.get $writeIndex)))
+    (if (local.get $trimmedStart)
+      (then
+        (memory.copy
+          (local.get $output)
+          (i32.add (local.get $output) (local.get $trimmedStart))
+          (i32.sub (local.get $trimmedEnd) (local.get $trimmedStart)))))
+    (global.set $cssDecodedLength
+      (i32.sub (local.get $trimmedEnd) (local.get $trimmedStart)))
+    (local.get $output))
+
+  ;; Consumes the escaped code point after a backslash (CSS Syntax 3, 4.3.7
+  ;; "consume an escaped code point"): one to six hex digits and one optional
+  ;; whitespace, with CR LF as one whitespace, or any other code point as
+  ;; itself. $index is just past the backslash and before $end; the caller
+  ;; rules out a newline there. Writes the UTF-8 bytes at $output, their
+  ;; count in $cssEscapeLength, and returns the index after the escape. Zero,
+  ;; a surrogate, or a value past U+10FFFF decodes to U+FFFD, so an escape
+  ;; of two bytes (`\0`) can decode to three.
+  (global $cssEscapeLength (mut i32) (i32.const 0))
+  (func $cssConsumeEscape
+    (param $pointer i32) (param $index i32) (param $end i32) (param $output i32)
+    (result i32)
+    (local $digit i32)
+    (local $codePoint i32)
+    (local $digitCount i32)
+    (block $hexDone
+      (loop $hex
+        (br_if $hexDone
+          (i32.or
+            (i32.ge_u (local.get $index) (local.get $end))
+            (i32.ge_u (local.get $digitCount) (i32.const 6))))
+        (local.set $digit
+          (call $cssHexDigit
+            (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+        (br_if $hexDone (i32.lt_s (local.get $digit) (i32.const 0)))
+        (local.set $codePoint
+          (i32.add (i32.shl (local.get $codePoint) (i32.const 4)) (local.get $digit)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (local.set $digitCount (i32.add (local.get $digitCount) (i32.const 1)))
+        (br $hex)))
+    (if (i32.eqz (local.get $digitCount))
+      (then
+        ;; The escaped byte stands for itself. The continuation bytes of a
+        ;; UTF-8 sequence follow it as ordinary bytes.
+        (i32.store8 (local.get $output)
+          (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (global.set $cssEscapeLength (i32.const 1))
+        (return (i32.add (local.get $index) (i32.const 1)))))
+    (if (i32.lt_u (local.get $index) (local.get $end))
+      (then
+        (if
+          (i32.and
+            (i32.eq
+              (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))
+              (i32.const 13))
+            (if (result i32) (i32.lt_u (i32.add (local.get $index) (i32.const 1)) (local.get $end))
+              (then
+                (i32.eq
+                  (i32.load8_u
+                    (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1))))
+                  (i32.const 10)))
+              (else (i32.const 0))))
+          (then (local.set $index (i32.add (local.get $index) (i32.const 2))))
+          (else
+            (if
+              (call $selectorWhitespace
+                (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+              (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))))))
+    (if
+      (i32.or
+        (i32.gt_u (local.get $codePoint) (i32.const 0x10ffff))
+        (i32.eq (i32.and (local.get $codePoint) (i32.const 0xfffff800)) (i32.const 0xd800)))
+      (then (local.set $codePoint (i32.const 0xfffd))))
+    (global.set $cssEscapeLength
+      (call $htmlWriteCodePoint (local.get $output) (local.get $codePoint)))
+    (local.get $index))
+
+  (func $cssDecodeValue
+    (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $output i32)
+    (local $writeIndex i32)
+    (local $byte i32)
+    (local $length i32)
+    ;; An escape decodes to at most half again its own length (`\0`).
+    (local.set $length (i32.sub (local.get $end) (local.get $start)))
+    (local.set $output
+      (call $allocate
+        (i32.add (local.get $length) (i32.shr_u (local.get $length) (i32.const 1)))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (local.set $byte
+          (i32.load8_u
+            (i32.add (local.get $pointer) (local.get $start))))
+        (local.set $start (i32.add (local.get $start) (i32.const 1)))
+        (if
+          (i32.and
+            (i32.eq (local.get $byte) (i32.const 92))
+            (i32.lt_u (local.get $start) (local.get $end)))
+          (then
+            (local.set $start
+              (call $cssConsumeEscape
+                (local.get $pointer) (local.get $start) (local.get $end)
+                (i32.add (local.get $output) (local.get $writeIndex))))
+            (local.set $writeIndex
+              (i32.add (local.get $writeIndex) (global.get $cssEscapeLength)))
+            (br $bytes)))
+        (i32.store8
+          (i32.add (local.get $output) (local.get $writeIndex))
+          (local.get $byte))
+        (local.set $writeIndex
+          (i32.add (local.get $writeIndex) (i32.const 1)))
+        (br $bytes)))
+    (global.set $cssDecodedLength (local.get $writeIndex))
+    (local.get $output))
+
+  ;; True for a CSS newline: LF, CR, or FF.
+  (func $cssNewline (param $byte i32) (result i32)
+    (i32.or
+      (i32.eq (local.get $byte) (i32.const 10))
+      (i32.or (i32.eq (local.get $byte) (i32.const 13)) (i32.eq (local.get $byte) (i32.const 12)))))
+
+  ;; The index after the string whose opening quote is at $index, stepping
+  ;; over escaped bytes, or $end for a string the text does not close. A
+  ;; scanner that looks for commas, parentheses, or whitespace steps over
+  ;; strings with this: a data: URL string holds all three.
+  (func $cssSkipString
+    (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $quote i32)
+    (local $byte i32)
+    (local.set $quote (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (local.set $index
+          (i32.add (local.get $index)
+            (select (i32.const 2) (i32.const 1) (i32.eq (local.get $byte) (i32.const 92)))))
+        (br_if $done (i32.eq (local.get $byte) (local.get $quote)))
+        (br $bytes)))
+    (select (local.get $end) (local.get $index) (i32.gt_u (local.get $index) (local.get $end))))
+
+  ;; Whether the bytes at $index start a valid escape (CSS Syntax 3
+  ;; §4.3.8): a "\" followed by a code point other than a newline. A
+  ;; scanner steps over the byte after it, which belongs to the identifier
+  ;; the escape is part of.
+  (func $cssValidEscapeAt
+    (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 92))
+      (then (return (i32.const 0))))
+    (if (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $end)) (then (return (i32.const 0))))
+    (i32.eqz (call $cssNewline (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1)))))))
+
+  ;; The index where the url() argument at $index ends, stepping over
+  ;; escaped bytes: after its closing quote when $quote is set, else at the
+  ;; first unescaped `)`. A url token ends earlier, at whitespace, but the
+  ;; whitespace after a hex escape belongs to the escape. The extent bounds
+  ;; a decoded copy of the argument, so the copy does not grow with the
+  ;; text that follows it.
+  (func $cssUrlValueExtent
+    (param $pointer i32) (param $index i32) (param $end i32) (param $quote i32)
+    (result i32)
+    (local $byte i32)
+    (if (local.get $quote)
+      (then
+        (return
+          (call $cssSkipString (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)) (local.get $end)))))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (br_if $done (i32.eq (local.get $byte) (i32.const 41)))
+        (local.set $index
+          (i32.add (local.get $index)
+            (select (i32.const 2) (i32.const 1) (i32.eq (local.get $byte) (i32.const 92)))))
+        (br $bytes)))
+    (select (local.get $end) (local.get $index) (i32.gt_u (local.get $index) (local.get $end))))
+
+  ;; The URL text of a url() argument (CSS Syntax 3, 4.3.5 and 4.3.6): a
+  ;; string when $quote is its opening quote and $index is just past it, or
+  ;; an unquoted url token when $quote is 0. Escapes decode here, once, for
+  ;; every consumer of a URL. Returns the index after the closing quote of a
+  ;; string, or the index of the whitespace or `)` that ends a url token;
+  ;; 0 for a bad string, a bad url, or text that ends first. The URL is at
+  ;; $cssUrlPointer with $cssUrlLength bytes: the source bytes when the
+  ;; value has no escape, else a transient decoded copy.
+  (global $cssUrlPointer (mut i32) (i32.const 0))
+  (global $cssUrlLength (mut i32) (i32.const 0))
+  (func $cssConsumeUrlValue
+    (param $pointer i32) (param $index i32) (param $end i32) (param $quote i32)
+    (result i32)
+    (local $byte i32)
+    (local $valueStart i32)
+    (local $valueEnd i32)
+    (local $output i32)
+    (local $writeIndex i32)
+    (local $extent i32)
+    (local.set $valueStart (local.get $index))
+    (block $valueDone
+      (loop $bytes
+        (if (i32.ge_u (local.get $index) (local.get $end)) (then (return (i32.const 0))))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (local.get $quote)
+          (then
+            (if (i32.eq (local.get $byte) (local.get $quote))
+              (then
+                (local.set $valueEnd (local.get $index))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br $valueDone)))
+            (if (call $cssNewline (local.get $byte)) (then (return (i32.const 0)))))
+          (else
+            (if
+              (i32.or (i32.eq (local.get $byte) (i32.const 41))
+                (call $selectorWhitespace (local.get $byte)))
+              (then
+                (local.set $valueEnd (local.get $index))
+                (br $valueDone)))
+            ;; A quote, `(`, or a non-printable code point makes a bad url.
+            (if
+              (i32.or
+                (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+                (i32.or
+                  (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 127)))
+                  (i32.or (i32.le_u (local.get $byte) (i32.const 8))
+                    (i32.or (i32.eq (local.get $byte) (i32.const 11))
+                      (i32.and (i32.ge_u (local.get $byte) (i32.const 14))
+                        (i32.le_u (local.get $byte) (i32.const 31)))))))
+              (then (return (i32.const 0))))))
+        (if (i32.eq (local.get $byte) (i32.const 92))
+          (then
+            (if (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $end))
+              (then (return (i32.const 0))))
+            (if (i32.eqz (local.get $output))
+              (then
+                ;; The first escape moves the value into a decoded copy. An
+                ;; escape decodes to at most half again its own length.
+                (local.set $extent
+                  (i32.sub
+                    (call $cssUrlValueExtent (local.get $pointer) (local.get $valueStart) (local.get $end) (local.get $quote))
+                    (local.get $valueStart)))
+                (local.set $output
+                  (call $allocateTransient
+                    (i32.add (local.get $extent) (i32.shr_u (local.get $extent) (i32.const 1)))))
+                (local.set $writeIndex (i32.sub (local.get $index) (local.get $valueStart)))
+                (memory.copy (local.get $output)
+                  (i32.add (local.get $pointer) (local.get $valueStart)) (local.get $writeIndex))))
+            (local.set $byte
+              (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 1)))))
+            (if (call $cssNewline (local.get $byte))
+              (then
+                ;; An escaped newline continues a string and decodes to
+                ;; nothing; in a url token it makes a bad url.
+                (if (i32.eqz (local.get $quote)) (then (return (i32.const 0))))
+                (local.set $index (i32.add (local.get $index) (i32.const 2)))
+                (if
+                  (i32.and (i32.eq (local.get $byte) (i32.const 13))
+                    (if (result i32) (i32.lt_u (local.get $index) (local.get $end))
+                      (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 10)))
+                      (else (i32.const 0))))
+                  (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+                (br $bytes)))
+            (local.set $index
+              (call $cssConsumeEscape
+                (local.get $pointer) (i32.add (local.get $index) (i32.const 1)) (local.get $end)
+                (i32.add (local.get $output) (local.get $writeIndex))))
+            (local.set $writeIndex (i32.add (local.get $writeIndex) (global.get $cssEscapeLength)))
+            (br $bytes)))
+        (if (local.get $output)
+          (then
+            (i32.store8 (i32.add (local.get $output) (local.get $writeIndex)) (local.get $byte))
+            (local.set $writeIndex (i32.add (local.get $writeIndex) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (if (local.get $output)
+      (then
+        (global.set $cssUrlPointer (local.get $output))
+        (global.set $cssUrlLength (local.get $writeIndex)))
+      (else
+        (global.set $cssUrlPointer (i32.add (local.get $pointer) (local.get $valueStart)))
+        (global.set $cssUrlLength (i32.sub (local.get $valueEnd) (local.get $valueStart)))))
+    (local.get $index))
+
+  ;; Whether the 4 bytes at $pointer start a url() or a src() (CSS Values 4
+  ;; §4.5: src() takes only a string, so var() can build its URL).
+  (data (i32.const 0x03603d90) "src(")
+  (func $cssUrlFunctionStarts (param $pointer i32) (result i32)
+    (i32.or (call $htmlEqualInsensitive (local.get $pointer) (i32.const 4) (i32.const 0x03607f00) (i32.const 4))
+      (call $htmlEqualInsensitive (local.get $pointer) (i32.const 4) (i32.const 0x03603d90) (i32.const 4))))
+
+  ;; The URL of a url() or src() whose `url(` or `src(` ends at $index: a
+  ;; string argument or (in a url()) a url token, with optional whitespace
+  ;; around either, then `)`. A string argument takes request URL
+  ;; modifiers after it (CSS Values 5 §4.1.1; $cssConsumeUrlModifiers).
+  ;; Returns the index after the `)`, or 0 when the text is not valid. The
+  ;; decoded URL is at $cssUrlPointer and $cssUrlLength; the modifiers are
+  ;; in the $cssUrlRequest globals.
+  (func $cssConsumeUrl
+    (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $quote i32) (local $source i32)
+    (call $cssUrlRequestReset)
+    (local.set $source (call $htmlEqualInsensitive (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 4)))
+      (i32.const 4) (i32.const 0x03603d90) (i32.const 4)))
+    (local.set $index (call $cssTrimStart (local.get $pointer) (local.get $index) (local.get $end)))
+    (if (i32.ge_u (local.get $index) (local.get $end)) (then (return (i32.const 0))))
+    (local.set $quote (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+    (if (i32.or (i32.eq (local.get $quote) (i32.const 34)) (i32.eq (local.get $quote) (i32.const 39)))
+      (then (local.set $index (i32.add (local.get $index) (i32.const 1))))
+      (else
+        (if (local.get $source) (then (return (i32.const 0))))
+        (local.set $quote (i32.const 0))))
+    (local.set $index
+      (call $cssConsumeUrlValue (local.get $pointer) (local.get $index) (local.get $end) (local.get $quote)))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (local.set $index (call $cssTrimStart (local.get $pointer) (local.get $index) (local.get $end)))
+    (if (local.get $quote)
+      (then
+        (local.set $index (call $cssConsumeUrlModifiers (local.get $pointer) (local.get $index) (local.get $end)))
+        (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))))
+    (if
+      (if (result i32) (i32.ge_u (local.get $index) (local.get $end))
+        (then (i32.const 1))
+        (else (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 41))))
+      (then (return (i32.const 0))))
+    (i32.add (local.get $index) (i32.const 1)))
+
+  ;; ---- Request URL modifiers (CSS Values 5 §4.1.1) ----------------------
+  ;; The request a url() names: $cssUrlRequestMode 1 for "cors" (0 for the
+  ;; destination's default), $cssUrlRequestCredentials 1 "same-origin" or 2
+  ;; "include" (0 default), $cssUrlRequestReferrerPolicy the index of the
+  ;; policy in the table at 0x03603cd0 counted from 1 (0 none), and the
+  ;; decoded integrity metadata (length 0 for none). The modifiers apply
+  ;; in order, so a later one of a kind replaces an earlier one.
+  (global $cssUrlRequestMode (mut i32) (i32.const 0))
+  (global $cssUrlRequestCredentials (mut i32) (i32.const 0))
+  (global $cssUrlRequestReferrerPolicy (mut i32) (i32.const 0))
+  (global $cssUrlRequestIntegrityPointer (mut i32) (i32.const 0))
+  (global $cssUrlRequestIntegrityLength (mut i32) (i32.const 0))
+  (data (i32.const 0x03603c80) "cross-origin")
+  (data (i32.const 0x03603c90) "integrity")
+  (data (i32.const 0x03603ca0) "referrer-policy")
+  (data (i32.const 0x03603cb0) "anonymous")
+  (data (i32.const 0x03603cc0) "use-credentials")
+  ;; The ReferrerPolicy values, each after its length byte.
+  (data (i32.const 0x03603cd0) "\0bno-referrer\1ano-referrer-when-downgrade\0bsame-origin\06origin\0dstrict-origin\18origin-when-cross-origin\1fstrict-origin-when-cross-origin\0aunsafe-url")
+  (global $CSS_REFERRER_POLICY_COUNT i32 (i32.const 8))
+
+  (func $cssUrlRequestReset
+    (global.set $cssUrlRequestMode (i32.const 0))
+    (global.set $cssUrlRequestCredentials (i32.const 0))
+    (global.set $cssUrlRequestReferrerPolicy (i32.const 0))
+    (global.set $cssUrlRequestIntegrityPointer (i32.const 0))
+    (global.set $cssUrlRequestIntegrityLength (i32.const 0)))
+
+  ;; Whether the url() names a modifier.
+  (func $cssUrlRequestModified (result i32)
+    (i32.or (i32.or (global.get $cssUrlRequestMode) (global.get $cssUrlRequestReferrerPolicy))
+      (i32.ne (global.get $cssUrlRequestIntegrityLength) (i32.const 0))))
+
+  ;; The referrer policy at $index of the table (counted from 1): its text
+  ;; at $cssReferrerPolicyPointer and its length as the result.
+  (global $cssReferrerPolicyPointer (mut i32) (i32.const 0))
+  (func $cssReferrerPolicyAt (param $index i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (i32.const 0x03603cd0))
+    (block $found (loop $entries
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $entry (i32.add (local.get $entry) (i32.add (i32.load8_u (local.get $entry)) (i32.const 1))))
+      (br $entries)))
+    (global.set $cssReferrerPolicyPointer (i32.add (local.get $entry) (i32.const 1)))
+    (i32.load8_u (local.get $entry)))
+
+  ;; The ReferrerPolicy name of index $index (1 to 8) as the string output,
+  ;; for a host request (resource_request).
+  (func (export "css_referrer_policy_name") (param $index i32) (result i32)
+    (local $length i32)
+    (if (i32.or (i32.eqz (local.get $index)) (i32.gt_u (local.get $index) (global.get $CSS_REFERRER_POLICY_COUNT)))
+      (then (return (i32.const 0))))
+    (local.set $length (call $cssReferrerPolicyAt (local.get $index)))
+    (call $setStringOutput (global.get $cssReferrerPolicyPointer) (local.get $length))
+    (i32.const 1))
+
+  ;; The end of the identifier that starts at $index: letters, digits and
+  ;; hyphens.
+  (func $cssUrlIdentifierEnd (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $byte (i32.or (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 32)))
+      (br_if $done (i32.eqz (i32.or (i32.eq (local.get $byte) (i32.const 45))
+        (i32.or (i32.and (i32.ge_u (local.get $byte) (i32.const 97)) (i32.le_u (local.get $byte) (i32.const 122)))
+          (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (local.get $index))
+
+  ;; The request URL modifiers from $index to the `)` of a url(), each
+  ;; with optional whitespace after it. Returns the index of the `)`, or 0
+  ;; for a modifier that is not one of the three or whose argument does
+  ;; not match its grammar.
+  (func $cssConsumeUrlModifiers (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $nameEnd i32) (local $argument i32) (local $argumentEnd i32) (local $quote i32)
+    (local $urlPointer i32) (local $urlLength i32) (local $policy i32) (local $policyLength i32) (local $length i32)
+    (block $done (loop $modifiers
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (br_if $done (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 41)))
+      (local.set $nameEnd (call $cssUrlIdentifierEnd (local.get $pointer) (local.get $index) (local.get $end)))
+      (if (if (result i32) (i32.ge_u (local.get $nameEnd) (local.get $end))
+            (then (i32.const 1))
+            (else (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40))))
+        (then (return (i32.const 0))))
+      (local.set $argument (call $cssTrimStart (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $end)))
+      (if (i32.ge_u (local.get $argument) (local.get $end)) (then (return (i32.const 0))))
+      (block $parsed
+        ;; integrity(<string>)
+        (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $index)) (i32.sub (local.get $nameEnd) (local.get $index))
+              (i32.const 0x03603c90) (i32.const 9))
+          (then
+            (local.set $quote (i32.load8_u (i32.add (local.get $pointer) (local.get $argument))))
+            (if (i32.and (i32.ne (local.get $quote) (i32.const 34)) (i32.ne (local.get $quote) (i32.const 39)))
+              (then (return (i32.const 0))))
+            ;; The string decodes through the url() value decoder; the URL
+            ;; it holds stays.
+            (local.set $urlPointer (global.get $cssUrlPointer))
+            (local.set $urlLength (global.get $cssUrlLength))
+            (local.set $argumentEnd (call $cssConsumeUrlValue (local.get $pointer) (i32.add (local.get $argument) (i32.const 1))
+              (local.get $end) (local.get $quote)))
+            (if (i32.eqz (local.get $argumentEnd)) (then (return (i32.const 0))))
+            (global.set $cssUrlRequestIntegrityPointer (global.get $cssUrlPointer))
+            (global.set $cssUrlRequestIntegrityLength (global.get $cssUrlLength))
+            (global.set $cssUrlPointer (local.get $urlPointer))
+            (global.set $cssUrlLength (local.get $urlLength))
+            (br $parsed)))
+        (local.set $argumentEnd (call $cssUrlIdentifierEnd (local.get $pointer) (local.get $argument) (local.get $end)))
+        (local.set $length (i32.sub (local.get $argumentEnd) (local.get $argument)))
+        ;; cross-origin(anonymous | use-credentials)
+        (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $index)) (i32.sub (local.get $nameEnd) (local.get $index))
+              (i32.const 0x03603c80) (i32.const 12))
+          (then
+            (global.set $cssUrlRequestMode (i32.const 1))
+            (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $argument)) (local.get $length) (i32.const 0x03603cb0) (i32.const 9))
+              (then (global.set $cssUrlRequestCredentials (i32.const 1)) (br $parsed)))
+            (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $argument)) (local.get $length) (i32.const 0x03603cc0) (i32.const 15))
+              (then (global.set $cssUrlRequestCredentials (i32.const 2)) (br $parsed)))
+            (return (i32.const 0))))
+        ;; referrer-policy(<policy>)
+        (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $index)) (i32.sub (local.get $nameEnd) (local.get $index))
+              (i32.const 0x03603ca0) (i32.const 15))
+          (then
+            (local.set $policy (i32.const 1))
+            (block $known (loop $policies
+              (if (i32.gt_u (local.get $policy) (global.get $CSS_REFERRER_POLICY_COUNT)) (then (return (i32.const 0))))
+              (local.set $policyLength (call $cssReferrerPolicyAt (local.get $policy)))
+              (br_if $known (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $argument)) (local.get $length)
+                (global.get $cssReferrerPolicyPointer) (local.get $policyLength)))
+              (local.set $policy (i32.add (local.get $policy) (i32.const 1)))
+              (br $policies)))
+            (global.set $cssUrlRequestReferrerPolicy (local.get $policy))
+            (br $parsed)))
+        (return (i32.const 0)))
+      ;; The argument closes the modifier.
+      (local.set $argumentEnd (call $cssTrimStart (local.get $pointer) (local.get $argumentEnd) (local.get $end)))
+      (if (if (result i32) (i32.ge_u (local.get $argumentEnd) (local.get $end))
+            (then (i32.const 1))
+            (else (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $argumentEnd))) (i32.const 41))))
+        (then (return (i32.const 0))))
+      (local.set $index (call $cssTrimStart (local.get $pointer) (i32.add (local.get $argumentEnd) (i32.const 1)) (local.get $end)))
+      (br $modifiers)))
+    (local.get $index))
+
+  ;; The modifiers of the last url() ($cssConsumeUrl) as CSS text, each
+  ;; after a space, in the order cross-origin(), integrity(),
+  ;; referrer-policy(): the request they make is the same in any order.
+  ;; Returns a transient copy; its length is in $cssUrlRequestTextLength.
+  (data (i32.const 0x03603d60) " cross-origin( integrity( referrer-policy()")
+  (global $cssUrlRequestTextLength (mut i32) (i32.const 0))
+  (func $cssUrlRequestText (result i32)
+    (local $output i32) (local $cursor i32) (local $quoted i32) (local $length i32)
+    (local.set $output (call $allocateTransient
+      (i32.add (i32.const 112) (i32.mul (global.get $cssUrlRequestIntegrityLength) (i32.const 4)))))
+    (local.set $cursor (local.get $output))
+    (if (global.get $cssUrlRequestMode)
+      (then
+        (memory.copy (local.get $cursor) (i32.const 0x03603d60) (i32.const 14))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 14)))
+        (if (i32.eq (global.get $cssUrlRequestCredentials) (i32.const 2))
+          (then
+            (memory.copy (local.get $cursor) (i32.const 0x03603cc0) (i32.const 15))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 15))))
+          (else
+            (memory.copy (local.get $cursor) (i32.const 0x03603cb0) (i32.const 9))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 9)))))
+        (i32.store8 (local.get $cursor) (i32.const 41))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))
+    (if (global.get $cssUrlRequestIntegrityLength)
+      (then
+        (memory.copy (local.get $cursor) (i32.const 0x03603d6e) (i32.const 11))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 11)))
+        (local.set $quoted (call $cssQuotedString (global.get $cssUrlRequestIntegrityPointer) (global.get $cssUrlRequestIntegrityLength)))
+        (memory.copy (local.get $cursor) (local.get $quoted) (global.get $cssQuotedLength))
+        (local.set $cursor (i32.add (local.get $cursor) (global.get $cssQuotedLength)))
+        (i32.store8 (local.get $cursor) (i32.const 41))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))
+    (if (global.get $cssUrlRequestReferrerPolicy)
+      (then
+        (memory.copy (local.get $cursor) (i32.const 0x03603d79) (i32.const 17))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 17)))
+        (local.set $length (call $cssReferrerPolicyAt (global.get $cssUrlRequestReferrerPolicy)))
+        (memory.copy (local.get $cursor) (global.get $cssReferrerPolicyPointer) (local.get $length))
+        (local.set $cursor (i32.add (local.get $cursor) (local.get $length)))
+        (i32.store8 (local.get $cursor) (i32.const 41))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))))
+    (global.set $cssUrlRequestTextLength (i32.sub (local.get $cursor) (local.get $output)))
+    (local.get $output))
+
+  ;; The value of a CSS string token (CSS Syntax 3, 4.3.5) that fills
+  ;; [$pointer, $pointer + $length) from its opening quote. The end of the
+  ;; text closes an open string, and a backslash at the end decodes to
+  ;; nothing. Returns 0 when text follows the closing quote or when the
+  ;; string holds an unescaped newline. The decoded value is a transient
+  ;; copy at $cssStringPointer with $cssStringLength bytes.
+  (global $cssStringPointer (mut i32) (i32.const 0))
+  (global $cssStringLength (mut i32) (i32.const 0))
+  (func $cssStringValue (param $pointer i32) (param $length i32) (result i32)
+    (local $quote i32) (local $index i32) (local $byte i32) (local $output i32) (local $writeIndex i32)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (local.set $quote (i32.load8_u (local.get $pointer)))
+    (if (i32.and (i32.ne (local.get $quote) (i32.const 34)) (i32.ne (local.get $quote) (i32.const 39)))
+      (then (return (i32.const 0))))
+    ;; An escape decodes to at most half again its own length.
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.shr_u (local.get $length) (i32.const 1)))))
+    (local.set $index (i32.const 1))
+    (block $closed
+      (loop $bytes
+        (br_if $closed (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (i32.eq (local.get $byte) (local.get $quote))
+          (then
+            (br_if $closed (i32.eq (i32.add (local.get $index) (i32.const 1)) (local.get $length)))
+            (return (i32.const 0))))
+        (if (call $cssNewline (local.get $byte)) (then (return (i32.const 0))))
+        (if (i32.eq (local.get $byte) (i32.const 92))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br_if $closed (i32.ge_u (local.get $index) (local.get $length)))
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (if (call $cssNewline (local.get $byte))
+              (then
+                ;; An escaped newline continues the string and decodes to
+                ;; nothing; CR LF is one newline.
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (if
+                  (i32.and (i32.eq (local.get $byte) (i32.const 13))
+                    (if (result i32) (i32.lt_u (local.get $index) (local.get $length))
+                      (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 10)))
+                      (else (i32.const 0))))
+                  (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+                (br $bytes)))
+            (local.set $index
+              (call $cssConsumeEscape (local.get $pointer) (local.get $index) (local.get $length)
+                (i32.add (local.get $output) (local.get $writeIndex))))
+            (local.set $writeIndex (i32.add (local.get $writeIndex) (global.get $cssEscapeLength)))
+            (br $bytes)))
+        (i32.store8 (i32.add (local.get $output) (local.get $writeIndex)) (local.get $byte))
+        (local.set $writeIndex (i32.add (local.get $writeIndex) (i32.const 1)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (global.set $cssStringPointer (local.get $output))
+    (global.set $cssStringLength (local.get $writeIndex))
+    (i32.const 1))
+
+  ;; The decoded string [$pointer, $pointer + $length) serialized as CSSOM
+  ;; serializes a string: in double quotes, with a backslash before `"` and
+  ;; `\`, and a control character as its hex escape and a space. Returns a
+  ;; transient copy; its length is in $cssQuotedLength.
+  (global $cssQuotedLength (mut i32) (i32.const 0))
+  (func $cssQuotedString (param $pointer i32) (param $length i32) (result i32)
+    (local $output i32) (local $index i32) (local $byte i32) (local $digit i32) (local $writeIndex i32)
+    ;; A control character takes at most four bytes (`\1f `).
+    (local.set $output (call $allocateTransient (i32.add (i32.shl (local.get $length) (i32.const 2)) (i32.const 2))))
+    (i32.store8 (local.get $output) (i32.const 34))
+    (local.set $writeIndex (i32.const 1))
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (i32.or (i32.lt_u (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 127)))
+          (then
+            (i32.store8 (i32.add (local.get $output) (local.get $writeIndex)) (i32.const 92))
+            (local.set $writeIndex (i32.add (local.get $writeIndex) (i32.const 1)))
+            (if (i32.ge_u (local.get $byte) (i32.const 16))
+              (then
+                (i32.store8 (i32.add (local.get $output) (local.get $writeIndex))
+                  (i32.add (i32.const 48) (i32.shr_u (local.get $byte) (i32.const 4))))
+                (local.set $writeIndex (i32.add (local.get $writeIndex) (i32.const 1)))))
+            (local.set $digit (i32.and (local.get $byte) (i32.const 15)))
+            (i32.store8 (i32.add (local.get $output) (local.get $writeIndex))
+              (i32.add (local.get $digit) (select (i32.const 87) (i32.const 48) (i32.gt_u (local.get $digit) (i32.const 9)))))
+            (local.set $byte (i32.const 32))
+            (local.set $writeIndex (i32.add (local.get $writeIndex) (i32.const 1))))
+          (else
+            (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 92)))
+              (then
+                (i32.store8 (i32.add (local.get $output) (local.get $writeIndex)) (i32.const 92))
+                (local.set $writeIndex (i32.add (local.get $writeIndex) (i32.const 1)))))))
+        (i32.store8 (i32.add (local.get $output) (local.get $writeIndex)) (local.get $byte))
+        (local.set $writeIndex (i32.add (local.get $writeIndex) (i32.const 1)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (i32.store8 (i32.add (local.get $output) (local.get $writeIndex)) (i32.const 34))
+    (global.set $cssQuotedLength (i32.add (local.get $writeIndex) (i32.const 1)))
+    (local.get $output))
+
+  (func $cssUrlEmitNumber (param $value i32)
+    (call $serializeEmitByte (i32.and (local.get $value) (i32.const 255)))
+    (call $serializeEmitByte (i32.and (i32.shr_u (local.get $value) (i32.const 8)) (i32.const 255)))
+    (call $serializeEmitByte (i32.and (i32.shr_u (local.get $value) (i32.const 16)) (i32.const 255)))
+    (call $serializeEmitByte (i32.shr_u (local.get $value) (i32.const 24))))
+
+  ;; One CSS_URL record, emitted in field order: the byte offsets where its
+  ;; token starts and ends, the decoded URL's byte length (u32
+  ;; little-endian), the request of its modifiers (CSS Values 5 §4.1.1: the
+  ;; credentials mode in byte 0, 0 the destination's default, 1
+  ;; "same-origin", 2 "include", either making the mode "cors"; the
+  ;; referrer policy in byte 1, an index of $cssReferrerPolicyAt, 0 none),
+  ;; the integrity metadata's byte length, then the decoded URL and the
+  ;; integrity metadata after CSS_URL_HEADER_SIZE. $cssUrlRecordSize steps
+  ;; over one record.
+  (global $CSS_URL_START i32 (i32.const 0))
+  (global $CSS_URL_END i32 (i32.const 4))
+  (global $CSS_URL_LENGTH i32 (i32.const 8))
+  (global $CSS_URL_REQUEST i32 (i32.const 12))
+  (global $CSS_URL_INTEGRITY_LENGTH i32 (i32.const 16))
+  (global $CSS_URL_HEADER_SIZE i32 (i32.const 20))
+  (func $cssUrlRecordSize (param $record i32) (result i32)
+    (i32.add (global.get $CSS_URL_HEADER_SIZE)
+      (i32.add (i32.load offset=$CSS_URL_LENGTH (local.get $record))
+        (i32.load offset=$CSS_URL_INTEGRITY_LENGTH (local.get $record)))))
+  ;; The record of the last url() ($cssConsumeUrl) or @import string.
+  (func $cssUrlEmitRecord (param $start i32) (param $end i32)
+    (call $cssUrlEmitNumber (local.get $start))
+    (call $cssUrlEmitNumber (local.get $end))
+    (call $cssUrlEmitNumber (global.get $cssUrlLength))
+    (call $cssUrlEmitNumber (i32.or (global.get $cssUrlRequestCredentials)
+      (i32.shl (global.get $cssUrlRequestReferrerPolicy) (i32.const 8))))
+    (call $cssUrlEmitNumber (global.get $cssUrlRequestIntegrityLength))
+    (call $serializeEmit (global.get $cssUrlPointer) (global.get $cssUrlLength))
+    (call $serializeEmit (global.get $cssUrlRequestIntegrityPointer) (global.get $cssUrlRequestIntegrityLength)))
+
+  ;; Loads the request of CSS_URL record $record into the $cssUrlRequest
+  ;; globals.
+  (func $cssUrlRecordRequestLoad (param $record i32)
+    (local $request i32)
+    (local.set $request (i32.load offset=$CSS_URL_REQUEST (local.get $record)))
+    (global.set $cssUrlRequestCredentials (i32.and (local.get $request) (i32.const 255)))
+    (global.set $cssUrlRequestMode (i32.ne (global.get $cssUrlRequestCredentials) (i32.const 0)))
+    (global.set $cssUrlRequestReferrerPolicy (i32.and (i32.shr_u (local.get $request) (i32.const 8)) (i32.const 255)))
+    (global.set $cssUrlRequestIntegrityLength (i32.load offset=$CSS_URL_INTEGRITY_LENGTH (local.get $record)))
+    (global.set $cssUrlRequestIntegrityPointer (i32.add (i32.add (local.get $record) (global.get $CSS_URL_HEADER_SIZE))
+      (i32.load offset=$CSS_URL_LENGTH (local.get $record)))))
+
+  ;; The URLs that CSS text names, emitted as records through
+  ;; $serializeEmit: each url(), and the string that an @import names.
+  ;; Comments and other strings are not searched, and a bad url() names
+  ;; nothing. Returns the record count.
+  (func $cssUrlTokens (param $pointer i32) (param $end i32) (result i32)
+    (local $index i32)
+    (local $byte i32)
+    (local $next i32)
+    (local $count i32)
+    (local $importing i32)
+    (block $done
+      (loop $bytes
+        (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+        (if (call $cssCommentOpens (local.get $pointer) (local.get $index) (local.get $end))
+          (then
+            (local.set $index (call $cssSkipComment (local.get $pointer) (local.get $index) (local.get $end)))
+            (br $bytes)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (call $selectorWhitespace (local.get $byte))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $bytes)))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+          (then
+            (local.set $next (call $cssSkipString (local.get $pointer) (local.get $index) (local.get $end)))
+            ;; The first component after @import is its URL when it is a
+            ;; string.
+            (if (local.get $importing)
+              (then
+                (if
+                  (call $cssConsumeUrlValue (local.get $pointer)
+                    (i32.add (local.get $index) (i32.const 1)) (local.get $end) (local.get $byte))
+                  (then
+                    (call $cssUrlRequestReset)
+                    (call $cssUrlEmitRecord (local.get $index) (local.get $next))
+                    (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+            (local.set $importing (i32.const 0))
+            (local.set $index (local.get $next))
+            (br $bytes)))
+        (local.set $importing (i32.const 0))
+        (if (i32.eq (local.get $byte) (i32.const 92))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 2)))
+            (br $bytes)))
+        ;; `url(` starts a url() only as a whole identifier.
+        (if
+          (if (result i32) (i32.le_u (i32.add (local.get $index) (i32.const 4)) (local.get $end))
+            (then
+              (i32.and
+                (call $cssUrlFunctionStarts (i32.add (local.get $pointer) (local.get $index)))
+                (if (result i32) (i32.eqz (local.get $index))
+                  (then (i32.const 1))
+                  (else
+                    (i32.eqz (call $computedNameByte
+                      (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1))))))))))
+            (else (i32.const 0)))
+          (then
+            (local.set $next
+              (call $cssConsumeUrl (local.get $pointer) (i32.add (local.get $index) (i32.const 4)) (local.get $end)))
+            (if (local.get $next)
+              (then
+                (call $cssUrlEmitRecord (local.get $index) (local.get $next))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))
+                (local.set $index (local.get $next)))
+              (else
+                ;; A bad url token runs to its `)`, quotes included; a
+                ;; url( function whose string argument fails leaves its
+                ;; tokens to the ordinary scan.
+                (local.set $next
+                  (call $cssTrimStart (local.get $pointer) (i32.add (local.get $index) (i32.const 4)) (local.get $end)))
+                (local.set $index (i32.add (local.get $index) (i32.const 4)))
+                (if
+                  (if (result i32) (i32.lt_u (local.get $next) (local.get $end))
+                    (then
+                      (i32.and
+                        (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $next))) (i32.const 34))
+                        (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $next))) (i32.const 39))))
+                    (else (i32.const 0)))
+                  (then
+                    (local.set $index
+                      (call $cssUrlValueExtent (local.get $pointer) (local.get $next) (local.get $end) (i32.const 0)))))))
+            (br $bytes)))
+        (if
+          (if (result i32) (i32.le_u (i32.add (local.get $index) (i32.const 7)) (local.get $end))
+            (then
+              (i32.and
+                (call $htmlEqualInsensitive
+                  (i32.add (local.get $pointer) (local.get $index)) (i32.const 7)
+                  (i32.const 0x036af100) (i32.const 7))
+                (if (result i32) (i32.eq (i32.add (local.get $index) (i32.const 7)) (local.get $end))
+                  (then (i32.const 1))
+                  (else
+                    (i32.eqz (call $computedNameByte
+                      (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $index) (i32.const 7))))))))))
+            (else (i32.const 0)))
+          (then
+            (local.set $importing (i32.const 1))
+            (local.set $index (i32.add (local.get $index) (i32.const 7)))
+            (br $bytes)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+    (local.get $count))
+
+  ;; The URLs that CSS text names, with their escapes decoded, for host code
+  ;; that reads URLs out of stylesheet text: records as $cssUrlTokens
+  ;; describes them, in the standard output.
+  (func (export "css_url_tokens") (param $pointer i32) (param $length i32) (result i32)
+    (local $count i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 25) (local.get $pointer) (local.get $length))
+        (return (i32.const 0))))
+    (global.set $serializeWriting (i32.const 0))
+    (global.set $serializeCursor (i32.const 0))
+    (drop (call $cssUrlTokens (local.get $pointer) (local.get $length)))
+    (global.set $serializeBuffer (call $allocateTransient (global.get $serializeCursor)))
+    (global.set $serializeWriting (i32.const 1))
+    (global.set $serializeCursor (i32.const 0))
+    (local.set $count (call $cssUrlTokens (local.get $pointer) (local.get $length)))
+    (call $setStringOutput (global.get $serializeBuffer) (global.get $serializeCursor))
+    (local.get $count))
+
+  (func $cssAllocateRule (result i32)
+    (local $record i32)
+    (local.set $record (call $allocate (global.get $cssRuleRecordSize)))
+    (memory.fill (local.get $record) (i32.const 0) (global.get $cssRuleRecordSize))
+    (local.get $record))
+
+  (func $cssAllocateDeclaration (result i32)
+    (local $record i32)
+    (local.set $record (call $allocate (global.get $cssDeclarationRecordSize)))
+    (memory.fill (local.get $record) (i32.const 0) (global.get $cssDeclarationRecordSize))
+    (local.get $record))
+
+  (func $cssAppendDeclaration
+    (param $head i32) (param $tail i32) (param $declaration i32) (result i32 i32)
+    (if (i32.eqz (local.get $head))
+      (then (local.set $head (local.get $declaration)))
+      (else (i32.store (local.get $tail) (local.get $declaration))))
+    (local.set $tail (local.get $declaration))
+    (local.get $head) (local.get $tail))
+
+  ;; Whether the block that $cssParseDeclarations parses holds nested
+  ;; at-rules (an @page block) that the rule parse reads after it.
+  (global $cssDeclarationsHoldAtRules (mut i32) (i32.const 0))
+
+  (func $cssParseDeclarations
+    (param $pointer i32) (param $start i32) (param $end i32)
+    (result i32 i32)
+    (local $head i32)
+    (local $tail i32)
+    (local $count i32)
+    (local $boundary i32)
+    (local $colon i32)
+    (local $index i32)
+    (local $propertyStart i32)
+    (local $propertyEnd i32)
+    (local $valueStart i32)
+    (local $valueEnd i32)
+    (local $declaration i32)
+    (local $importantStart i32)
+    (local $decodedValue i32)
+    (local $decodedProperty i32)
+    (local $valuePointer i32)
+    (local $strippedValue i32)
+    (block $done
+      (loop $declarations
+        (local.set $start (call $cssSkipTrivia (local.get $pointer) (local.get $start) (local.get $end)))
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (local.set $boundary (call $cssScanBoundary
+          (local.get $pointer) (local.get $start) (local.get $end) (i32.const 1)))
+        ;; A block before the next semicolon that does not belong to a
+        ;; custom property's value is a nested rule, which a declaration
+        ;; list drops whole (CSS Syntax 3 §5.4.4). An at-rule ends with its
+        ;; block, and so does a nested style rule in a style sheet. In a
+        ;; declaration list alone (cssText, the style attribute) a
+        ;; qualified rule takes the text up to the next semicolon after its
+        ;; block with it, so the declaration that follows the block goes too
+        ;; (WPT css/cssom/style-set-cssText.html).
+        (if (i32.and (i32.eq (global.get $cssDelimiter) (i32.const 123))
+              (i32.eqz (if (result i32) (i32.lt_u (i32.add (local.get $start) (i32.const 1)) (local.get $end))
+                (then (i32.eq (i32.load16_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 0x2d2d)))
+                (else (i32.const 0)))))
+          (then
+            (local.set $colon (i32.or (global.get $cssValidateDeclarations)
+              (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 64))))
+            (block $skipped
+              (loop $blocks
+                (local.set $start (call $cssFindBlockEnd (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+                (br_if $skipped (i32.ge_u (local.get $start) (local.get $end)))
+                (local.set $start (i32.add (local.get $start) (i32.const 1)))
+                (br_if $skipped (local.get $colon))
+                (br_if $skipped (i32.ge_u (local.get $start) (local.get $end)))
+                (local.set $boundary (call $cssScanBoundary
+                  (local.get $pointer) (local.get $start) (local.get $end) (i32.const 1)))
+                (br_if $blocks (i32.eq (global.get $cssDelimiter) (i32.const 123)))
+                (local.set $start (i32.add (local.get $boundary) (i32.const 1)))))
+            (if (i32.gt_u (local.get $start) (local.get $end)) (then (local.set $start (local.get $end))))
+            (br $declarations)))
+        (local.set $colon (local.get $start))
+        (block $colonDone
+          (loop $colonBytes
+            (br_if $colonDone (i32.ge_u (local.get $colon) (local.get $boundary)))
+            (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $colon))) (i32.const 58))
+              (then (br $colonDone)))
+            (local.set $colon (i32.add (local.get $colon) (i32.const 1)))
+            (br $colonBytes)))
+        ;; A declaration without a colon is dropped (CSS Syntax 3, 5.4.6);
+        ;; it leaves the rule boundaries as they are.
+        (if (i32.ge_u (local.get $colon) (local.get $boundary))
+          (then
+            (local.set $start (i32.add (local.get $boundary) (i32.const 1)))
+            (br $declarations)))
+        (local.set $propertyStart (call $cssTrimStart (local.get $pointer) (local.get $start) (local.get $colon)))
+        (local.set $propertyEnd (call $cssTrimEnd (local.get $pointer) (local.get $propertyStart) (local.get $colon)))
+        ;; A custom property's curly blocks are component values, not rule boundaries.
+        (if (i32.ge_u (i32.sub (local.get $propertyEnd) (local.get $propertyStart)) (i32.const 2))
+          (then
+            (if (i32.eq (i32.load16_u (i32.add (local.get $pointer) (local.get $propertyStart))) (i32.const 0x2d2d))
+              (then
+                (block $valueBoundary (loop $blocks
+                  (br_if $valueBoundary (i32.ne (global.get $cssDelimiter) (i32.const 123)))
+                  (local.set $boundary (call $cssFindBlockEnd (local.get $pointer)
+                    (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+                  (br_if $valueBoundary (i32.ge_u (local.get $boundary) (local.get $end)))
+                  (local.set $boundary (call $cssScanBoundary (local.get $pointer)
+                    (i32.add (local.get $boundary) (i32.const 1)) (local.get $end) (i32.const 1)))
+                  (br $blocks)))))))
+        (local.set $valueStart (call $cssTrimStart (local.get $pointer)
+          (i32.add (local.get $colon) (i32.const 1)) (local.get $boundary)))
+        (local.set $valueEnd (call $cssTrimEnd (local.get $pointer) (local.get $valueStart) (local.get $boundary)))
+        ;; A comment anywhere in the value is replaced by a stripped copy
+        ;; before anything reads the value: `!important` detection and every
+        ;; property parser then see the value CSS means, and the copy's
+        ;; ownership follows the existing rule — a value pointer outside the
+        ;; source range is freed with its declaration.
+        (local.set $valuePointer (local.get $pointer))
+        (local.set $strippedValue (i32.const 0))
+        (if
+          (if (result i32) (i32.lt_u (local.get $valueStart) (local.get $valueEnd))
+            (then
+              (call $cssValueHasComment
+                (local.get $pointer) (local.get $valueStart) (local.get $valueEnd)))
+            (else (i32.const 0)))
+          (then
+            (local.set $strippedValue
+              (call $cssStripComments
+                (local.get $pointer) (local.get $valueStart) (local.get $valueEnd)))
+            (local.set $valuePointer (local.get $strippedValue))
+            (local.set $valueStart (i32.const 0))
+            (local.set $valueEnd (global.get $cssDecodedLength))))
+        ;; A custom property may have an empty value (CSS Variables 2 §2:
+        ;; `--x: ;` declares the empty token sequence); another property
+        ;; may not.
+        (if
+          (if (result i32)
+            (i32.and (i32.lt_u (local.get $propertyStart) (local.get $propertyEnd))
+              (i32.or (i32.lt_u (local.get $valueStart) (local.get $valueEnd))
+                (if (result i32) (i32.gt_u (i32.sub (local.get $propertyEnd) (local.get $propertyStart)) (i32.const 2))
+                  (then (i32.eq (i32.load16_u (i32.add (local.get $pointer) (local.get $propertyStart))) (i32.const 0x2d2d)))
+                  (else (i32.const 0)))))
+            (then (call $cssDeclarationAccepted (local.get $pointer) (local.get $propertyStart) (local.get $propertyEnd)
+              (local.get $valuePointer) (local.get $valueStart) (local.get $valueEnd)))
+            (else (i32.const 0)))
+          (then
+            (local.set $declaration (call $cssAllocateDeclaration))
+            (local.set $decodedProperty
+              (i32.add (local.get $pointer) (local.get $propertyStart)))
+            (i32.store offset=4 (local.get $declaration) (local.get $decodedProperty))
+            (i32.store offset=8 (local.get $declaration)
+              (i32.sub (local.get $propertyEnd) (local.get $propertyStart)))
+            (local.set $importantStart
+              (if (result i32) (i32.ge_u (i32.sub (local.get $valueEnd) (local.get $valueStart)) (i32.const 10))
+                (then (i32.sub (local.get $valueEnd) (i32.const 10)))
+                (else (local.get $valueEnd))))
+            (if
+              (call $htmlEqualInsensitive
+                (i32.add (local.get $valuePointer) (local.get $importantStart))
+                (i32.sub (local.get $valueEnd) (local.get $importantStart))
+                (i32.const 0x03600a60) (i32.const 10))
+              (then
+                (i32.store offset=24 (local.get $declaration) (i32.const 1))
+                (local.set $valueEnd
+                  (call $cssTrimEnd (local.get $valuePointer) (local.get $valueStart) (local.get $importantStart)))))
+            (if
+              (call $htmlEqualInsensitive
+                (local.get $decodedProperty)
+                (i32.load offset=8 (local.get $declaration))
+                (i32.const 0x03600bb0) (i32.const 7))
+              (then
+                (local.set $decodedValue
+                  (call $cssDecodeValue
+                    (local.get $valuePointer) (local.get $valueStart) (local.get $valueEnd)))
+                (if (local.get $strippedValue)
+                  (then
+                    (call $free (local.get $strippedValue))
+                    (local.set $strippedValue (i32.const 0)))))
+              (else
+                (local.set $decodedValue
+                  (i32.add (local.get $valuePointer) (local.get $valueStart)))
+                (global.set $cssDecodedLength
+                  (i32.sub (local.get $valueEnd) (local.get $valueStart)))
+                ;; The declaration record owns the copy from here: the drop
+                ;; path below and cssFreeParsedDeclarations release a value
+                ;; pointer that lies outside the source text.
+                (local.set $strippedValue (i32.const 0))))
+            (i32.store offset=12 (local.get $declaration) (local.get $decodedValue))
+            (i32.store offset=16 (local.get $declaration) (global.get $cssDecodedLength))
+            (if
+              (i32.and
+                (i32.or
+                  (call $htmlEqualInsensitive
+                    (local.get $decodedProperty) (i32.load offset=8 (local.get $declaration))
+                    (i32.const 0x03600b50) (i32.const 25))
+                  (call $htmlEqualInsensitive
+                    (local.get $decodedProperty) (i32.load offset=8 (local.get $declaration))
+                    (i32.const 0x03600b70) (i32.const 26)))
+                (call $htmlEqualInsensitive
+                  (local.get $decodedValue) (global.get $cssDecodedLength)
+                  (i32.const 0x03600b90) (i32.const 19)))
+              (then
+                (global.set $cssInvalidDeclarationCount
+                  (i32.add (global.get $cssInvalidDeclarationCount) (i32.const 1)))
+                (call $cssDeclarationDiagnostic (global.get $CSS_DIAGNOSTIC_UNSUPPORTED_VALUE)
+                  (local.get $decodedProperty) (i32.load offset=8 (local.get $declaration))
+                  (local.get $decodedValue) (global.get $cssDecodedLength))
+                (call $cssFreeParsedDeclarations (local.get $declaration) (local.get $pointer) (local.get $end)))
+              (else
+                (call $cssAppendDeclaration
+                  (local.get $head) (local.get $tail) (local.get $declaration))
+                (local.set $tail)
+                (local.set $head)
+                (local.set $count
+                  (i32.add (local.get $count) (i32.const 1)))))))
+        ;; A stripped copy no declaration took (an empty property name, a
+        ;; value the content path already re-decoded) is released here.
+        (if (local.get $strippedValue)
+          (then
+            (call $free (local.get $strippedValue))
+            (local.set $strippedValue (i32.const 0))))
+        (local.set $start
+          (if (result i32) (i32.lt_u (local.get $boundary) (local.get $end))
+            (then (i32.add (local.get $boundary) (i32.const 1)))
+            (else (local.get $end))))
+        (br $declarations)))
+    (local.get $head) (local.get $count))
+
+  ;; Namespace bindings belong to one stylesheet. The compiler borrows this
+  ;; transient list only while compiling that sheet; DOM selector APIs use 0.
+  ;; Each entry holds next, prefix pointer/length, and URI pointer/length.
+  (global $selectorNamespaceBindings (mut i32) (i32.const 0))
+  (global $cssNamespacePrefix (mut i32) (i32.const 0))
+  (global $cssNamespacePrefixLength (mut i32) (i32.const 0))
+  (global $cssNamespaceUri (mut i32) (i32.const 0))
+  (global $cssNamespaceUriLength (mut i32) (i32.const 0))
+
+  (func $cssNamespacePrelude (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $nameEnd i32)
+    (local $name i32) (local $nameLength i32) (local $byte i32)
+    (global.set $cssNamespacePrefix (i32.const 0))
+    (global.set $cssNamespacePrefixLength (i32.const 0))
+    (local.set $start (call $cssSkipTrivia (local.get $pointer) (i32.const 0) (local.get $length)))
+    (if (i32.ge_u (local.get $start) (local.get $length)) (then (return (i32.const 0))))
+    (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $start) (local.get $length)))
+    (if (i32.gt_u (local.get $nameEnd) (local.get $start))
+      (then
+        (if (call $selectorIdentifierStartBad (local.get $pointer) (local.get $start) (local.get $nameEnd))
+          (then (return (i32.const 0))))
+        (local.set $name (call $selectorDecode (local.get $pointer) (local.get $start) (local.get $nameEnd)))
+        (local.set $nameLength (global.get $selectorDecodedLength))
+        (if (i32.eqz (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $length))
+              (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40)))
+              (else (i32.const 0))))
+          (then
+            (global.set $cssNamespacePrefix (local.get $name))
+            (global.set $cssNamespacePrefixLength (local.get $nameLength))
+            (local.set $start (call $cssSkipTrivia (local.get $pointer) (local.get $nameEnd) (local.get $length)))))))
+    (if (i32.ge_u (local.get $start) (local.get $length)) (then (return (i32.const 0))))
+    (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+    (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+      (then
+        (local.set $end (call $cssSkipString (local.get $pointer) (local.get $start) (local.get $length)))
+        (if (i32.ne (call $cssSkipTrivia (local.get $pointer) (local.get $end) (local.get $length)) (local.get $length))
+          (then (return (i32.const 0))))
+        (if (i32.eqz (call $cssStringValue (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start))))
+          (then (return (i32.const 0))))
+        (global.set $cssNamespaceUri (global.get $cssStringPointer))
+        (global.set $cssNamespaceUriLength (global.get $cssStringLength)))
+      (else
+        (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $start) (local.get $length)))
+        (if (i32.ge_u (local.get $nameEnd) (local.get $length)) (then (return (i32.const 0))))
+        (local.set $name (call $selectorDecode (local.get $pointer) (local.get $start) (local.get $nameEnd)))
+        (if (i32.eqz (i32.and (i32.eq (global.get $selectorDecodedLength) (i32.const 3))
+              (i32.and
+                (i32.eq (i32.or (i32.load16_u (local.get $name)) (i32.const 0x2020)) (i32.const 0x7275))
+                (i32.eq (call $htmlLowerByte (i32.load8_u offset=2 (local.get $name))) (i32.const 108)))))
+          (then (return (i32.const 0))))
+        (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40))
+          (then (return (i32.const 0))))
+        (local.set $end (call $cssConsumeUrl (local.get $pointer) (i32.add (local.get $nameEnd) (i32.const 1)) (local.get $length)))
+        (if (i32.eqz (local.get $end)) (then (return (i32.const 0))))
+        (if (i32.ne (call $cssSkipTrivia (local.get $pointer) (local.get $end) (local.get $length)) (local.get $length))
+          (then (return (i32.const 0))))
+        (global.set $cssNamespaceUri (global.get $cssUrlPointer))
+        (global.set $cssNamespaceUriLength (global.get $cssUrlLength))))
+    (i32.const 1))
+
+  (func $cssSheetNamespaceBindings (param $sheet i32) (result i32)
+    (local $rule i32) (local $head i32) (local $entry i32)
+    (if (i32.eqz (local.get $sheet)) (then (return (i32.const 0))))
+    (local.set $rule (i32.load offset=8 (local.get $sheet)))
+    (block $done (loop $rules
+      (br_if $done (i32.eqz (local.get $rule)))
+      (if (i32.eq (i32.load offset=4 (local.get $rule)) (i32.const 10))
+        (then
+          (if (i32.eqz (call $cssNamespacePrelude (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule))))
+            (then (unreachable)))
+          (local.set $entry (call $allocateTransient (i32.const 20)))
+          (i32.store (local.get $entry) (local.get $head))
+          (i32.store offset=4 (local.get $entry) (global.get $cssNamespacePrefix))
+          (i32.store offset=8 (local.get $entry) (global.get $cssNamespacePrefixLength))
+          (i32.store offset=12 (local.get $entry) (global.get $cssNamespaceUri))
+          (i32.store offset=16 (local.get $entry) (global.get $cssNamespaceUriLength))
+          (local.set $head (local.get $entry))))
+      (local.set $rule (i32.load (local.get $rule)))
+      (br $rules)))
+    (local.get $head))
+
+  (func $cssRuleKind
+    (param $pointer i32) (param $start i32) (param $end i32) (param $keyframeChild i32)
+    (result i32)
+    (if (local.get $keyframeChild) (then (return (i32.const 8))))
+    ;; ASCII-insensitive "namespace", without another static string copy.
+    (if (i32.eq (i32.sub (local.get $end) (local.get $start)) (i32.const 9))
+      (then
+        (if (i32.and
+              (i64.eq (i64.or (i64.load (i32.add (local.get $pointer) (local.get $start))) (i64.const 0x2020202020202020))
+                (i64.const 0x63617073656d616e))
+              (i32.eq (call $htmlLowerByte (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (i32.const 8))))) (i32.const 101)))
+          (then (return (i32.const 10))))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+      (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03600a70) (i32.const 5))
+      (then (return (i32.const 4))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+      (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03600a78) (i32.const 8))
+      (then (return (i32.const 12))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+      (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03600a88) (i32.const 9))
+      (then (return (i32.const 5))))
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+      (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03600a98) (i32.const 9))
+      (then (return (i32.const 7))))
+    ;; @font-feature-values (CSS Fonts 4, 6.9), CSSRule type 14.
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+      (i32.sub (local.get $end) (local.get $start)) (i32.const 0x036b7300) (i32.const 19))
+      (then (return (i32.const 14))))
+    ;; @counter-style (CSS Counter Styles 3 §3), CSSRule type 11.
+    (if (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+      (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03603580) (i32.const 13))
+      (then (return (i32.const 11))))
+    (i32.const 0))
+  (data (i32.const 0x03603580) "counter-style")
+
+  ;; Whether the core implements the at-rule named [$start, $end) that
+  ;; $cssRuleKind gives no kind: @layer, @container, @property, @page and
+  ;; @import, which the cascade and CSSOM read by name.
+  (func $cssAtRuleImplemented (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $name i32) (local $length i32)
+    (local.set $name (i32.add (local.get $pointer) (local.get $start)))
+    (local.set $length (i32.sub (local.get $end) (local.get $start)))
+    (i32.or
+      (i32.or
+        (call $htmlEqualInsensitive (local.get $name) (local.get $length) (i32.const 0x03600aa8) (i32.const 5))
+        (call $htmlEqualInsensitive (local.get $name) (local.get $length) (i32.const 0x03600ab0) (i32.const 9)))
+      (i32.or
+        (i32.or
+          (call $htmlEqualInsensitive (local.get $name) (local.get $length) (i32.const 0x03605ac0) (i32.const 8))
+          (call $htmlEqualInsensitive (local.get $name) (local.get $length) (i32.const 0x036ebfc0) (i32.const 4)))
+        (call $htmlEqualInsensitive (local.get $name) (local.get $length) (i32.const 0x036eac30) (i32.const 6)))))
+
+  (func $cssGroupingKind (param $kind i32) (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (i32.or
+      (i32.or (i32.eq (local.get $kind) (i32.const 4))
+        (i32.eq (local.get $kind) (i32.const 12)))
+      (i32.or
+        (i32.eq (local.get $kind) (i32.const 7))
+        (i32.or
+          (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+            (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03600aa8) (i32.const 5))
+          (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $start))
+            (i32.sub (local.get $end) (local.get $start)) (i32.const 0x03600ab0) (i32.const 9))))))
+
+  (func $cssAppendRule
+    (param $head i32) (param $tail i32) (param $rule i32) (result i32 i32)
+    (if (i32.eqz (local.get $head))
+      (then (local.set $head (local.get $rule)))
+      (else (i32.store (local.get $tail) (local.get $rule))))
+    (local.set $tail (local.get $rule))
+    (local.get $head) (local.get $tail))
+
+  ;; The at-rules of a declaration block (a @page block's margin rules), in
+  ;; order; the declarations between them are skipped here. Their parent
+  ;; reads them by name ($cssNestedAtRules).
+  (global $cssNestedAtRules (mut i32) (i32.const 0))
+  (func $cssParseNestedAtRules
+    (param $pointer i32) (param $start i32) (param $end i32)
+    (result i32 i32)
+    (local $head i32) (local $tail i32) (local $count i32) (local $open i32)
+    (local $blockEnd i32) (local $ruleEnd i32) (local $childHead i32) (local $childCount i32)
+    (block $done
+      (loop $items
+        (local.set $start (call $cssSkipTrivia (local.get $pointer) (local.get $start) (local.get $end)))
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 64))
+          (then
+            (local.set $open (call $cssScanBoundary (local.get $pointer) (local.get $start) (local.get $end) (i32.const 1)))
+            (if (i32.ne (global.get $cssDelimiter) (i32.const 123))
+              (then
+                ;; An at-rule without a block ends at its semicolon.
+                (local.set $start (i32.add (local.get $open) (i32.const 1)))
+                (br $items)))
+            (local.set $blockEnd (call $cssFindBlockEnd (local.get $pointer) (i32.add (local.get $open) (i32.const 1)) (local.get $end)))
+            (local.set $ruleEnd (select (i32.add (local.get $blockEnd) (i32.const 1)) (local.get $end)
+              (i32.lt_u (local.get $blockEnd) (local.get $end))))
+            (global.set $cssNestedAtRules (i32.const 1))
+            (call $cssParseRuleList (local.get $pointer) (local.get $start) (local.get $ruleEnd) (i32.const 0) (i32.const 0))
+            (global.set $cssNestedAtRules (i32.const 0))
+            (local.set $childCount)
+            (local.set $childHead)
+            (if (local.get $childCount)
+              (then
+                (if (i32.eqz (local.get $head))
+                  (then (local.set $head (local.get $childHead)))
+                  (else (i32.store (local.get $tail) (local.get $childHead))))
+                (local.set $tail (local.get $childHead))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+            (local.set $start (local.get $ruleEnd))
+            (br $items)))
+        ;; A declaration: to its semicolon.
+        (local.set $open (call $cssScanBoundary (local.get $pointer) (local.get $start) (local.get $end) (i32.const 1)))
+        (local.set $start (i32.add (local.get $open) (i32.const 1)))
+        (br $items)))
+    (local.get $head) (local.get $count))
+
+  ;; ---- CSS Nesting (plans/css/PLAN-css-nesting.md) ---------------------
+  ;; A style rule's block is a list of declarations and nested rules (CSS
+  ;; Nesting 1 §2; CSS Syntax 3 §5.4.5). While $cssNestActive is set, the
+  ;; rule list parse reads a nested rule of the style rule whose resolved
+  ;; selector list is [$cssNestSelector, +$cssNestSelectorLength): a
+  ;; qualified rule is a nested style rule, and @media, @supports,
+  ;; @container and @layer blocks hold declarations and nested rules in
+  ;; turn. Another at-rule is invalid there and dropped.
+  ;;
+  ;; A nested style rule's prelude is its selector list with `& ` before
+  ;; each complex selector that holds no `&` (§2.1: a relative selector,
+  ;; or one without `&`, is relative to the parent), as CSSOM serializes
+  ;; it. Its resolved selector list (rule @100, length @104, owned) puts
+  ;; :is(parent list) in place of each `&` (§3), which gives the
+  ;; specificity of :is(). The declarations after a nested rule form a
+  ;; nested declarations rule (kind 23, CSSNestedDeclarations, §3.2),
+  ;; whose resolved selector list is its parent's, so it keeps its
+  ;; parent's specificity.
+  (global $cssNestActive (mut i32) (i32.const 0))
+  (global $cssNestSelector (mut i32) (i32.const 0))
+  (global $cssNestSelectorLength (mut i32) (i32.const 0))
+  (global $cssNestTextLength (mut i32) (i32.const 0))
+  (data (i32.const 0x03603590) ":is(")
+
+  ;; The end of the complex selector from $index in [$pointer + $index,
+  ;; $pointer + $end): the next comma outside parentheses, brackets and
+  ;; strings, or $end.
+  (func $cssNestSelectorEnd (param $pointer i32) (param $index i32) (param $end i32) (result i32)
+    (local $depth i32) (local $byte i32)
+    (block $found (loop $bytes
+      (br_if $found (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (br_if $found (i32.and (i32.eqz (local.get $depth)) (i32.eq (local.get $byte) (i32.const 44))))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+        (then (local.set $index (call $cssSkipString (local.get $pointer) (local.get $index) (local.get $end))) (br $bytes)))
+      (if (i32.eq (local.get $byte) (i32.const 92))
+        (then (local.set $index (i32.add (local.get $index) (i32.const 2))) (br $bytes)))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+        (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.and (i32.or (i32.eq (local.get $byte) (i32.const 41)) (i32.eq (local.get $byte) (i32.const 93)))
+            (i32.ne (local.get $depth) (i32.const 0)))
+        (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (local.get $index))
+
+  ;; Whether [$pointer + $start, $pointer + $end) holds a nesting selector
+  ;; `&` outside strings and escapes.
+  (func $cssNestHasAmpersand (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $start))))
+      (if (i32.eq (local.get $byte) (i32.const 38)) (then (return (i32.const 1))))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+        (then (local.set $start (call $cssSkipString (local.get $pointer) (local.get $start) (local.get $end))) (br $bytes)))
+      (local.set $start (i32.add (local.get $start)
+        (select (i32.const 2) (i32.const 1) (i32.eq (local.get $byte) (i32.const 92)))))
+      (br $bytes)))
+    (i32.const 0))
+
+  ;; The prelude of a nested style rule, [$pointer, +$length): its complex
+  ;; selectors trimmed and joined by ", ", each without `&` written after
+  ;; `& `. Transient; its length in $cssNestTextLength. 0 for a list with an
+  ;; empty complex selector, which is invalid (Selectors 4 §3.1).
+  (func $cssNestNormalize (param $pointer i32) (param $length i32) (result i32)
+    (local $out i32) (local $written i32) (local $cursor i32) (local $selectorEnd i32) (local $start i32) (local $end i32)
+    ;; Each complex selector adds at most ", " and "& " to its text, and
+    ;; there are at most $length + 1 of them: 5 * $length + 4 bytes.
+    (local.set $out (call $allocateTransient (i32.add (i32.mul (local.get $length) (i32.const 5)) (i32.const 8))))
+    (loop $selectors
+      (local.set $selectorEnd (call $cssNestSelectorEnd (local.get $pointer) (local.get $cursor) (local.get $length)))
+      (local.set $start (call $cssTrimStart (local.get $pointer) (local.get $cursor) (local.get $selectorEnd)))
+      (local.set $end (call $cssTrimEnd (local.get $pointer) (local.get $start) (local.get $selectorEnd)))
+      (if (i32.eq (local.get $start) (local.get $end)) (then (return (i32.const 0))))
+      (if (local.get $written)
+        (then
+          (i32.store16 (i32.add (local.get $out) (local.get $written)) (i32.const 0x202c))
+          (local.set $written (i32.add (local.get $written) (i32.const 2)))))
+      (if (i32.eqz (call $cssNestHasAmpersand (local.get $pointer) (local.get $start) (local.get $end)))
+        (then
+          (i32.store16 (i32.add (local.get $out) (local.get $written)) (i32.const 0x2026))
+          (local.set $written (i32.add (local.get $written) (i32.const 2)))))
+      (memory.copy (i32.add (local.get $out) (local.get $written)) (i32.add (local.get $pointer) (local.get $start))
+        (i32.sub (local.get $end) (local.get $start)))
+      (local.set $written (i32.add (local.get $written) (i32.sub (local.get $end) (local.get $start))))
+      (local.set $cursor (i32.add (local.get $selectorEnd) (i32.const 1)))
+      (br_if $selectors (i32.lt_u (local.get $selectorEnd) (local.get $length))))
+    (global.set $cssNestTextLength (local.get $written))
+    (local.get $out))
+
+  ;; The resolved selector list of normalized prelude [$pointer, +$length)
+  ;; under the parent list [$parent, +$parentLength): each `&` outside
+  ;; strings and escapes becomes :is(parent list). Owned; its length in
+  ;; $cssNestTextLength.
+  (func $cssNestResolve (param $pointer i32) (param $length i32) (param $parent i32) (param $parentLength i32) (result i32)
+    (local $count i32) (local $index i32) (local $byte i32) (local $out i32) (local $written i32) (local $next i32)
+    (local.set $index (i32.const 0))
+    (block $counted (loop $bytes
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 38))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (local.set $out (call $allocate (i32.add (local.get $length)
+      (i32.mul (local.get $count) (i32.add (local.get $parentLength) (i32.const 5))))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (local.set $next (i32.add (local.get $index) (i32.const 1)))
+      (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+        (then (local.set $next (call $cssSkipString (local.get $pointer) (local.get $index) (local.get $length)))))
+      (if (i32.eq (local.get $byte) (i32.const 92))
+        (then (local.set $next (select (local.get $length) (i32.add (local.get $index) (i32.const 2))
+          (i32.ge_u (i32.add (local.get $index) (i32.const 2)) (local.get $length))))))
+      (if (i32.eq (local.get $byte) (i32.const 38))
+        (then
+          (memory.copy (i32.add (local.get $out) (local.get $written)) (i32.const 0x03603590) (i32.const 4))
+          (memory.copy (i32.add (local.get $out) (i32.add (local.get $written) (i32.const 4))) (local.get $parent) (local.get $parentLength))
+          (local.set $written (i32.add (local.get $written) (i32.add (local.get $parentLength) (i32.const 4))))
+          (i32.store8 (i32.add (local.get $out) (local.get $written)) (i32.const 41))
+          (local.set $written (i32.add (local.get $written) (i32.const 1))))
+        (else
+          (memory.copy (i32.add (local.get $out) (local.get $written)) (i32.add (local.get $pointer) (local.get $index))
+            (i32.sub (local.get $next) (local.get $index)))
+          (local.set $written (i32.add (local.get $written) (i32.sub (local.get $next) (local.get $index))))))
+      (local.set $index (local.get $next))
+      (br $bytes)))
+    (global.set $cssNestTextLength (local.get $written))
+    (local.get $out))
+
+  ;; Appends declaration list $head ($count records) to rule $rule's own.
+  (func $cssNestAppendDeclarations (param $rule i32) (param $head i32) (param $count i32)
+    (local $tail i32)
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $tail (i32.load offset=24 (local.get $rule)))
+    (if (i32.eqz (local.get $tail))
+      (then (i32.store offset=24 (local.get $rule) (local.get $head)))
+      (else
+        (block $last (loop $walk
+          (br_if $last (i32.eqz (i32.load (local.get $tail))))
+          (local.set $tail (i32.load (local.get $tail)))
+          (br $walk)))
+        (i32.store (local.get $tail) (local.get $head))))
+    (i32.store offset=28 (local.get $rule) (i32.add (i32.load offset=28 (local.get $rule)) (local.get $count))))
+
+  ;; Parses the block [$start, $end) of $pointer as a style block of rule
+  ;; $rule whose resolved selector list is [$selector, +$selectorLength):
+  ;; declarations and nested rules in source order. The declarations
+  ;; before the first nested rule are the rule's own unless $grouping (a
+  ;; nested group rule holds no declarations of its own); every later run
+  ;; of them is a nested declarations rule. The nested rules are the
+  ;; rule's children (@36, count @40); one that the parse drops leaves the
+  ;; declarations around it in one run.
+  (func $cssParseStyleBlock (param $pointer i32) (param $start i32) (param $end i32) (param $rule i32)
+    (param $selector i32) (param $selectorLength i32) (param $grouping i32)
+    (local $cursor i32) (local $runStart i32) (local $boundary i32) (local $isRule i32) (local $ruleEnd i32)
+    (local $childTail i32) (local $childCount i32) (local $head i32) (local $count i32) (local $nested i32)
+    (local $savedActive i32) (local $savedSelector i32) (local $savedLength i32) (local $savedValidate i32)
+    (local.set $cursor (local.get $start))
+    (local.set $runStart (local.get $start))
+    (block $done (loop $items
+      (local.set $cursor (call $cssSkipTrivia (local.get $pointer) (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $boundary (call $cssScanBoundary (local.get $pointer) (local.get $cursor) (local.get $end) (i32.const 1)))
+      (local.set $isRule (i32.or
+        (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $cursor))) (i32.const 64))
+        (i32.and (i32.eq (global.get $cssDelimiter) (i32.const 123))
+          (i32.eqz (if (result i32) (i32.lt_u (i32.add (local.get $cursor) (i32.const 1)) (local.get $end))
+            (then (i32.eq (i32.load16_u (i32.add (local.get $pointer) (local.get $cursor))) (i32.const 0x2d2d)))
+            (else (i32.const 0)))))))
+      (if (local.get $isRule)
+        (then
+          (local.set $ruleEnd (select (local.get $end) (i32.add (local.get $boundary) (i32.const 1))
+            (i32.ge_u (local.get $boundary) (local.get $end))))
+          (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+            (then
+              (local.set $ruleEnd (call $cssFindBlockEnd (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+              (local.set $ruleEnd (select (local.get $end) (i32.add (local.get $ruleEnd) (i32.const 1))
+                (i32.ge_u (local.get $ruleEnd) (local.get $end))))))
+          (call $cssParseStyleRun (local.get $pointer) (local.get $runStart) (local.get $cursor) (local.get $rule)
+            (local.get $selector) (local.get $selectorLength) (i32.or (local.get $grouping) (i32.ne (local.get $childCount) (i32.const 0)))
+            (local.get $childTail) (local.get $end))
+          (if (global.get $cssNestRunRule)
+            (then (local.set $childTail (global.get $cssNestRunRule)) (local.set $childCount (i32.add (local.get $childCount) (i32.const 1)))))
+          (local.set $savedActive (global.get $cssNestActive))
+          (local.set $savedSelector (global.get $cssNestSelector))
+          (local.set $savedLength (global.get $cssNestSelectorLength))
+          (global.set $cssNestActive (i32.const 1))
+          (global.set $cssNestSelector (local.get $selector))
+          (global.set $cssNestSelectorLength (local.get $selectorLength))
+          (call $cssParseRuleList (local.get $pointer) (local.get $cursor) (local.get $ruleEnd) (i32.const 0) (i32.const 0))
+          (global.set $cssNestActive (local.get $savedActive))
+          (global.set $cssNestSelector (local.get $savedSelector))
+          (global.set $cssNestSelectorLength (local.get $savedLength))
+          (local.set $count)
+          (local.set $nested)
+          (if (local.get $count)
+            (then
+              (if (local.get $childTail)
+                (then (i32.store (local.get $childTail) (local.get $nested)))
+                (else (i32.store offset=36 (local.get $rule) (local.get $nested))))
+              (local.set $childTail (local.get $nested))
+              (local.set $childCount (i32.add (local.get $childCount) (local.get $count)))))
+          (local.set $cursor (local.get $ruleEnd))
+          (local.set $runStart (local.get $ruleEnd))
+          (br $items)))
+      ;; A declaration ends at its semicolon; a custom property's value
+      ;; holds its curly blocks.
+      (block $valueBoundary (loop $blocks
+        (br_if $valueBoundary (i32.ne (global.get $cssDelimiter) (i32.const 123)))
+        (local.set $boundary (call $cssFindBlockEnd (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+        (br_if $valueBoundary (i32.ge_u (local.get $boundary) (local.get $end)))
+        (local.set $boundary (call $cssScanBoundary (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end) (i32.const 1)))
+        (br $blocks)))
+      (local.set $cursor (select (local.get $end) (i32.add (local.get $boundary) (i32.const 1))
+        (i32.ge_u (local.get $boundary) (local.get $end))))
+      (br $items)))
+    (call $cssParseStyleRun (local.get $pointer) (local.get $runStart) (local.get $end) (local.get $rule)
+      (local.get $selector) (local.get $selectorLength) (i32.or (local.get $grouping) (i32.ne (local.get $childCount) (i32.const 0)))
+      (local.get $childTail) (local.get $end))
+    (if (global.get $cssNestRunRule) (then (local.set $childCount (i32.add (local.get $childCount) (i32.const 1)))))
+    (i32.store offset=40 (local.get $rule) (local.get $childCount)))
+
+  ;; The declarations [$start, $end) of a style block of $rule: its own
+  ;; unless $asChild, else a nested declarations rule appended after
+  ;; child $childTail (or first), which $cssNestRunRule names (0 for none:
+  ;; the run holds no valid declaration).
+  (global $cssNestRunRule (mut i32) (i32.const 0))
+  (func $cssParseStyleRun (param $pointer i32) (param $start i32) (param $end i32) (param $rule i32)
+    (param $selector i32) (param $selectorLength i32) (param $asChild i32) (param $childTail i32) (param $sourceEnd i32)
+    (local $head i32) (local $count i32) (local $nested i32) (local $saved i32)
+    (global.set $cssNestRunRule (i32.const 0))
+    (local.set $saved (global.get $cssValidateDeclarations))
+    (global.set $cssValidateDeclarations (i32.const 1))
+    (call $cssParseDeclarations (local.get $pointer) (local.get $start) (local.get $end))
+    (global.set $cssValidateDeclarations (local.get $saved))
+    (local.set $count)
+    (local.set $head)
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (if (i32.eqz (local.get $asChild))
+      (then (call $cssNestAppendDeclarations (local.get $rule) (local.get $head) (local.get $count)) (return)))
+    (local.set $nested (call $cssAllocateRule))
+    (i32.store offset=4 (local.get $nested) (i32.const 23))
+    (i32.store offset=24 (local.get $nested) (local.get $head))
+    (i32.store offset=28 (local.get $nested) (local.get $count))
+    (local.set $start (call $cssSkipTrivia (local.get $pointer) (local.get $start) (local.get $end)))
+    (i32.store offset=48 (local.get $nested) (i32.add (local.get $pointer) (local.get $start)))
+    (i32.store offset=52 (local.get $nested) (i32.sub (local.get $end) (local.get $start)))
+    (i32.store offset=96 (local.get $nested) (i32.add (local.get $pointer) (local.get $start)))
+    (i32.store offset=100 (local.get $nested) (call $copyString (local.get $selector) (local.get $selectorLength) (i32.const 0)))
+    (i32.store offset=104 (local.get $nested) (local.get $selectorLength))
+    (call $cssOwnRule (local.get $nested) (local.get $pointer) (local.get $sourceEnd))
+    (if (local.get $childTail)
+      (then (i32.store (local.get $childTail) (local.get $nested)))
+      (else (i32.store offset=36 (local.get $rule) (local.get $nested))))
+    (global.set $cssNestRunRule (local.get $nested)))
+
+  ;; Set when a statement at-rule ended at the end of its input rather than
+  ;; at a semicolon; insertRule then adds the semicolon before splicing.
+  (global $cssAtRuleEndedAtEnd (mut i32) (i32.const 0))
+  ;; Whether a @keyframes rule whose prelude is not a name it may define is
+  ;; dropped; the parse of a sheet's reconstruction clears it
+  ;; ($cssReplaceReconstructed).
+  (global $cssKeyframesNamesChecked (mut i32) (i32.const 1))
+  (func $cssParseRuleList
+    (param $pointer i32) (param $start i32) (param $end i32) (param $keyframeChildren i32)
+    (param $namespaceAllowed i32)
+    (result i32 i32)
+    (local $head i32)
+    (local $tail i32)
+    (local $count i32)
+    (local $rule i32)
+    (local $atRule i32)
+    (local $nameStart i32)
+    (local $nameEnd i32)
+    (local $preludeStart i32)
+    (local $preludeEnd i32)
+    (local $boundary i32)
+    (local $blockEnd i32)
+    (local $kind i32)
+    (local $childHead i32)
+    (local $childCount i32)
+    (local $declarationHead i32)
+    (local $declarationCount i32)
+    (local $ruleStart i32)
+    (block $done
+      (loop $rules
+        (local.set $start (call $cssSkipTrivia (local.get $pointer) (local.get $start) (local.get $end)))
+        (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+        (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 125))
+          (then (br $done)))
+        (local.set $ruleStart (local.get $start))
+        (local.set $atRule
+          (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 64)))
+        (if (local.get $atRule)
+          (then
+            (local.set $nameStart (i32.add (local.get $start) (i32.const 1)))
+            (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer) (local.get $nameStart) (local.get $end)))
+            (local.set $preludeStart (call $cssTrimStart (local.get $pointer) (local.get $nameEnd) (local.get $end))))
+          (else
+            (local.set $nameStart (i32.const 0))
+            (local.set $nameEnd (i32.const 0))
+            (local.set $preludeStart (local.get $start))))
+        (local.set $boundary (call $cssScanBoundary
+          (local.get $pointer) (local.get $preludeStart) (local.get $end) (local.get $atRule)))
+        (local.set $preludeEnd (call $cssTrimEnd (local.get $pointer) (local.get $preludeStart) (local.get $boundary)))
+        ;; CSS Syntax 3, "consume an at-rule": the end of input ends a
+        ;; statement at-rule as its semicolon would.
+        (if (i32.and (local.get $atRule) (i32.eqz (global.get $cssDelimiter)))
+          (then
+            (global.set $cssDelimiter (i32.const 59))
+            (global.set $cssAtRuleEndedAtEnd (i32.const 1))
+            (local.set $boundary (i32.sub (local.get $end) (i32.const 1)))
+            (local.set $preludeEnd (call $cssTrimEnd (local.get $pointer) (local.get $preludeStart) (local.get $end)))))
+        (if (i32.eqz (global.get $cssDelimiter))
+          (then
+            (global.set $cssMalformed (i32.const 1))
+            (br $done)))
+        ;; An @font-feature-values rule whose prelude is not a family
+        ;; list is dropped, as in Chrome, an @counter-style rule whose
+        ;; prelude is not a name it may define, or without a block (CSS
+        ;; Counter Styles 3 §3), and a @keyframes rule whose prelude is not
+        ;; a <keyframes-name> it may define (CSS Animations 1 §3). A keyframe
+        ;; block whose selector list is invalid is ignored (CSS Animations 1
+        ;; §3, $cssKeyframeSelectorCanonical). An @container rule without a
+        ;; block or whose prelude is no <container-condition> is dropped
+        ;; (CSS Conditional 5 §4, container-queries.watpart).
+        (if (i32.or (i32.or
+              (i32.and (i32.and (local.get $atRule)
+                  (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                    (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x03600ab0) (i32.const 9)))
+                (i32.or (i32.ne (global.get $cssDelimiter) (i32.const 123))
+                  (i32.eqz (call $containerConditionValid (i32.add (local.get $pointer) (local.get $preludeStart))
+                    (i32.sub (local.get $preludeEnd) (local.get $preludeStart))))))
+              (i32.and (local.get $atRule)
+                (i32.or
+                  (i32.or
+                    (i32.and
+                      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x036b7300) (i32.const 19))
+                      (i32.eqz (call $fontFamilyValid (i32.add (local.get $pointer) (local.get $preludeStart))
+                        (i32.add (local.get $pointer) (local.get $preludeEnd)))))
+                    (i32.and
+                      (i32.and (global.get $cssKeyframesNamesChecked)
+                        (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                          (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x03600a98) (i32.const 9)))
+                      (i32.eqz (call $fieldIsKeyframesRuleName (i32.add (local.get $pointer) (local.get $preludeStart))
+                        (i32.sub (local.get $preludeEnd) (local.get $preludeStart))))))
+                  (i32.and
+                    (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                      (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x03603580) (i32.const 13))
+                    (i32.or (i32.ne (global.get $cssDelimiter) (i32.const 123))
+                      (i32.eqz (call $counterStyleRuleNameValid (i32.add (local.get $pointer) (local.get $preludeStart))
+                        (i32.sub (local.get $preludeEnd) (local.get $preludeStart))))))))
+              (i32.and (i32.and (local.get $keyframeChildren) (i32.eqz (local.get $atRule)))
+                (i32.eqz (call $cssKeyframeSelectorCanonical (i32.add (local.get $pointer) (local.get $preludeStart))
+                  (i32.sub (local.get $preludeEnd) (local.get $preludeStart)))))))
+          (then
+            (local.set $start (i32.add (local.get $boundary) (i32.const 1)))
+            (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+              (then
+                (local.set $blockEnd (call $cssFindBlockEnd
+                  (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+                (local.set $start (select (i32.add (local.get $blockEnd) (i32.const 1)) (local.get $end)
+                  (i32.lt_u (local.get $blockEnd) (local.get $end))))))
+            (br $rules)))
+        (local.set $kind
+          (if (result i32) (local.get $atRule)
+            (then (call $cssRuleKind (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0)))
+            (else
+              (if (result i32) (local.get $keyframeChildren)
+                (then (i32.const 8))
+                (else (i32.const 1))))))
+        ;; In a style block only the conditional group rules and @layer
+        ;; blocks nest (CSS Nesting 1 §2.2); another at-rule is dropped.
+        (if (i32.and (global.get $cssNestActive)
+              (i32.and (local.get $atRule)
+                (i32.eqz (i32.and (i32.eq (global.get $cssDelimiter) (i32.const 123))
+                  (i32.and (i32.ne (local.get $kind) (i32.const 7))
+                    (call $cssGroupingKind (local.get $kind) (local.get $pointer) (local.get $nameStart) (local.get $nameEnd)))))))
+          (then
+            (local.set $start (select (local.get $end) (i32.add (local.get $boundary) (i32.const 1))
+              (i32.ge_u (local.get $boundary) (local.get $end))))
+            (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+              (then
+                (local.set $blockEnd (call $cssFindBlockEnd
+                  (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+                (local.set $start (select (i32.add (local.get $blockEnd) (i32.const 1)) (local.get $end)
+                  (i32.lt_u (local.get $blockEnd) (local.get $end))))))
+            (br $rules)))
+        ;; An at-rule that the core does not implement is invalid and
+        ;; dropped (CSS Syntax 3 §9; plans/css/PLAN-complete-css-support.md).
+        (if (i32.and (i32.and (local.get $atRule) (i32.eqz (global.get $cssNestedAtRules)))
+              (i32.and (i32.eqz (local.get $kind))
+                (i32.eqz (call $cssAtRuleImplemented (local.get $pointer) (local.get $nameStart) (local.get $nameEnd)))))
+          (then
+            (call $cssDiagnosticAdd
+              (select (global.get $CSS_DIAGNOSTIC_UNIMPLEMENTED_AT_RULE) (global.get $CSS_DIAGNOSTIC_INVALID_AT_RULE)
+                (call $selectorNameInTable (global.get $CSS_REFERENCE_AT_RULES)
+                  (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))))
+              (i32.add (local.get $pointer) (i32.sub (local.get $nameStart) (i32.const 1)))
+              (i32.add (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 1))
+              (i32.add (local.get $pointer) (i32.sub (local.get $nameStart) (i32.const 1))))
+            (local.set $start (i32.add (local.get $boundary) (i32.const 1)))
+            (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+              (then
+                (local.set $blockEnd (call $cssFindBlockEnd
+                  (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+                (local.set $start (select (i32.add (local.get $blockEnd) (i32.const 1)) (local.get $end)
+                  (i32.lt_u (local.get $blockEnd) (local.get $end))))))
+            (br $rules)))
+        (if (i32.eq (local.get $kind) (i32.const 10))
+          (then
+            (if (i32.eqz (i32.and (local.get $namespaceAllowed)
+                  (i32.and (i32.eq (global.get $cssDelimiter) (i32.const 59))
+                    (call $cssNamespacePrelude (i32.add (local.get $pointer) (local.get $preludeStart))
+                      (i32.sub (local.get $preludeEnd) (local.get $preludeStart))))))
+              (then
+                (local.set $start (i32.add (local.get $boundary) (i32.const 1)))
+                (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+                  (then
+                    (local.set $blockEnd (call $cssFindBlockEnd
+                      (local.get $pointer) (local.get $start) (local.get $end)))
+                    (local.set $start (select (i32.add (local.get $blockEnd) (i32.const 1)) (local.get $end)
+                      (i32.lt_u (local.get $blockEnd) (local.get $end))))))
+                (br $rules))))
+          (else
+            ;; Ignored at-rules and layer statements do not close the
+            ;; namespace prelude; style rules and supported blocks do.
+            (if (i32.or (local.get $kind)
+                  (i32.or
+                    (i32.and (i32.eq (global.get $cssDelimiter) (i32.const 123))
+                      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x03600aa8) (i32.const 5)))
+                    (i32.or
+                      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x03605ac0) (i32.const 8))
+                      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x036ebfc0) (i32.const 4)))))
+              (then (local.set $namespaceAllowed (i32.const 0))))))
+        (local.set $rule (call $cssAllocateRule))
+        (i32.store offset=4 (local.get $rule) (local.get $kind))
+        (i32.store offset=8 (local.get $rule)
+          (if (result i32) (local.get $atRule)
+            (then (i32.add (local.get $pointer) (local.get $nameStart)))
+            (else (i32.const 0))))
+        (i32.store offset=12 (local.get $rule) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+        (i32.store offset=16 (local.get $rule) (i32.add (local.get $pointer) (local.get $preludeStart)))
+        (i32.store offset=20 (local.get $rule) (i32.sub (local.get $preludeEnd) (local.get $preludeStart)))
+        ;; A nested style rule: its normalized prelude and its resolved
+        ;; selector list, which must compile, else the rule is dropped.
+        (if (i32.and (global.get $cssNestActive) (i32.and (i32.eqz (local.get $atRule)) (i32.eq (local.get $kind) (i32.const 1))))
+          (then
+            (i32.store offset=16 (local.get $rule)
+              (call $cssNestNormalize (i32.add (local.get $pointer) (local.get $preludeStart)) (i32.sub (local.get $preludeEnd) (local.get $preludeStart))))
+            (i32.store offset=20 (local.get $rule) (global.get $cssNestTextLength))
+            (if (i32.load offset=16 (local.get $rule))
+              (then
+                (i32.store offset=100 (local.get $rule)
+                  (call $cssNestResolve (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule))
+                    (global.get $cssNestSelector) (global.get $cssNestSelectorLength)))
+                (i32.store offset=104 (local.get $rule) (global.get $cssNestTextLength))))
+            (if (if (result i32) (i32.or (i32.eqz (i32.load offset=16 (local.get $rule))) (i32.ne (global.get $cssDelimiter) (i32.const 123)))
+                  (then (i32.const 1))
+                  (else (i32.lt_s (call $selectorCompileList (i32.load offset=100 (local.get $rule)) (i32.load offset=104 (local.get $rule))) (i32.const 0))))
+              (then
+                (call $free (i32.load offset=100 (local.get $rule)))
+                (call $free (local.get $rule))
+                (local.set $start (select (local.get $end) (i32.add (local.get $boundary) (i32.const 1))
+                  (i32.ge_u (local.get $boundary) (local.get $end))))
+                (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+                  (then
+                    (local.set $blockEnd (call $cssFindBlockEnd
+                      (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+                    (local.set $start (select (i32.add (local.get $blockEnd) (i32.const 1)) (local.get $end)
+                      (i32.lt_u (local.get $blockEnd) (local.get $end))))))
+                (br $rules)))))
+        (i32.store offset=48 (local.get $rule) (i32.add (local.get $pointer) (local.get $ruleStart)))
+        ;; The rule's address in the text that parsed it, which offset 48
+        ;; leaves once the rule owns a copy ($cssOwnRule): the diagnostics
+        ;; of a sheet's parse place the rule by it.
+        (i32.store offset=96 (local.get $rule) (i32.add (local.get $pointer) (local.get $ruleStart)))
+        (if (i32.eq (global.get $cssDelimiter) (i32.const 59))
+          (then
+            (i32.store offset=52 (local.get $rule)
+              (i32.sub (i32.add (local.get $boundary) (i32.const 1)) (local.get $ruleStart)))
+            (local.set $start (i32.add (local.get $boundary) (i32.const 1))))
+          (else
+            (if (i32.eq (global.get $cssDelimiter) (i32.const 125))
+              (then
+                (global.set $cssMalformed (i32.const 1))
+                (call $free (local.get $rule))
+                (br $done)))
+            (local.set $blockEnd (call $cssFindBlockEnd
+              (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $end)))
+            (i32.store offset=52 (local.get $rule)
+              (i32.sub
+                (if (result i32) (i32.lt_u (local.get $blockEnd) (local.get $end))
+                  (then (i32.add (local.get $blockEnd) (i32.const 1)))
+                  (else (local.get $blockEnd)))
+                (local.get $ruleStart)))
+            (if
+              (i32.and (local.get $atRule)
+                (call $cssGroupingKind (local.get $kind) (local.get $pointer)
+                  (local.get $nameStart) (local.get $nameEnd)))
+              (then
+                (if (global.get $cssNestActive)
+                  (then
+                    ;; A group rule nested in a style block holds
+                    ;; declarations and nested rules of its style rule.
+                    (call $cssParseStyleBlock (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $blockEnd)
+                      (local.get $rule) (global.get $cssNestSelector) (global.get $cssNestSelectorLength) (i32.const 1)))
+                  (else
+                    (call $cssParseRuleList
+                      (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1))
+                      (local.get $blockEnd) (i32.eq (local.get $kind) (i32.const 7)) (i32.const 0))
+                    (local.set $childCount)
+                    (local.set $childHead)
+                    (i32.store offset=36 (local.get $rule) (local.get $childHead))
+                    (i32.store offset=40 (local.get $rule) (local.get $childCount)))))
+              (else (if (i32.and (i32.eqz (local.get $atRule)) (i32.eq (local.get $kind) (i32.const 1)))
+                (then
+                  ;; A style rule's block holds declarations and nested
+                  ;; rules, which resolve against its selector list.
+                  (if (i32.load offset=100 (local.get $rule))
+                    (then (call $cssParseStyleBlock (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $blockEnd)
+                      (local.get $rule) (i32.load offset=100 (local.get $rule)) (i32.load offset=104 (local.get $rule)) (i32.const 0)))
+                    (else (call $cssParseStyleBlock (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $blockEnd)
+                      (local.get $rule) (i32.add (local.get $pointer) (local.get $preludeStart))
+                      (i32.sub (local.get $preludeEnd) (local.get $preludeStart)) (i32.const 0)))))
+              (else
+                ;; @page holds its margin rules (@top-center, ...) among
+                ;; its declarations (CSS Paged Media 3, 5.2), and
+                ;; @font-feature-values its feature blocks (@styleset, ...).
+                (global.set $cssDeclarationsHoldAtRules
+                  (i32.and (local.get $atRule)
+                    (i32.or (i32.eq (local.get $kind) (i32.const 14))
+                      (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart))
+                        (i32.sub (local.get $nameEnd) (local.get $nameStart)) (i32.const 0x036ebfc0) (i32.const 4)))))
+                ;; The declarations of a style rule and a keyframe rule are
+                ;; properties, each validated as it parses.
+                (global.set $cssValidateDeclarations
+                  (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 8))))
+                (call $cssParseDeclarations
+                  (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $blockEnd))
+                (global.set $cssValidateDeclarations (i32.const 0))
+                (local.set $declarationCount)
+                (local.set $declarationHead)
+                (i32.store offset=24 (local.get $rule) (local.get $declarationHead))
+                (i32.store offset=28 (local.get $rule) (local.get $declarationCount))
+                (if (global.get $cssDeclarationsHoldAtRules)
+                  (then
+                    (global.set $cssDeclarationsHoldAtRules (i32.const 0))
+                    (call $cssParseNestedAtRules
+                      (local.get $pointer) (i32.add (local.get $boundary) (i32.const 1)) (local.get $blockEnd))
+                    (local.set $childCount)
+                    (local.set $childHead)
+                    (i32.store offset=36 (local.get $rule) (local.get $childHead))
+                    (i32.store offset=40 (local.get $rule) (local.get $childCount))))))))
+            (local.set $start
+              (if (result i32) (i32.lt_u (local.get $blockEnd) (local.get $end))
+                (then (i32.add (local.get $blockEnd) (i32.const 1)))
+                (else (local.get $end))))))
+        (call $cssOwnRule (local.get $rule) (local.get $pointer) (local.get $end))
+        (call $cssAppendRule (local.get $head) (local.get $tail) (local.get $rule))
+        (local.set $tail)
+        (local.set $head)
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (br $rules)))
+    (local.get $head) (local.get $count))
+
+  (func $cssRequireSheet (param $sheet i32) (result i32)
+    (local $current i32)
+    (local.set $current (global.get $cssSheetHead))
+    (block $missing
+      (loop $sheets
+        (br_if $missing (i32.eqz (local.get $current)))
+        (if (i32.eq (local.get $sheet) (local.get $current))
+          (then (return (local.get $sheet))))
+        (local.set $current (i32.load offset=56 (local.get $current)))
+        (br $sheets)))
+    (call $setError (i32.const 1) (i32.const 0x03600ac0) (i32.const 31)
+      (local.get $sheet) (i32.const 0))
+    (i32.const 0))
+
+  (func $cssRuleAt (param $head i32) (param $index i32) (result i32)
+    (block $missing
+      (loop $rules
+        (br_if $missing (i32.eqz (local.get $head)))
+        (if (i32.eqz (local.get $index)) (then (return (local.get $head))))
+        (local.set $head (i32.load (local.get $head)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (br $rules)))
+    (call $setError (i32.const 8) (i32.const 0x03600ae0) (i32.const 27)
+      (local.get $index) (i32.const 0))
+    (i32.const 0))
+
+  (func $cssDeclarationAt (param $head i32) (param $index i32) (result i32)
+    (block $missing
+      (loop $declarations
+        (br_if $missing (i32.eqz (local.get $head)))
+        (if (i32.eqz (local.get $index)) (then (return (local.get $head))))
+        (local.set $head (i32.load (local.get $head)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (br $declarations)))
+    (call $setError (i32.const 8) (i32.const 0x03600b00) (i32.const 34)
+      (local.get $index) (i32.const 0))
+    (i32.const 0))
+
+  ;; Detach replaced roots. Retained wrappers (including descendants) keep the
+  ;; detached tree alive; its owned strings no longer borrow the sheet source.
+  (func $cssReleaseRules
+    (param $rule i32) (param $sourcePointer i32) (param $sourceLength i32)
+    (local $next i32)
+    (block $done
+      (loop $rules
+        (br_if $done (i32.eqz (local.get $rule)))
+        (local.set $next (i32.load (local.get $rule)))
+        (i32.store (local.get $rule) (i32.const 0))
+        (i32.store offset=88 (local.get $rule) (i32.const 0))
+        (call $cssAdoptRules (local.get $rule) (i32.const 0) (i32.const 0))
+        (if (i32.eqz (i32.load offset=76 (local.get $rule)))
+          (then (call $cssDestroyRule (local.get $rule))))
+        (local.set $rule (local.get $next))
+        (br $rules))))
+
+  (func (export "stylesheet_create") (export "css_sheet_create") (result i32)
+    (call $beginOperation)
+    (call $stylesheetCreate))
+
+  ;; A sheet of the bindings: a constructed sheet of document $document
+  ;; (0 for none yet), or with $owned a linked sheet, which a node owns.
+  (func (export "stylesheet_create_bound") (param $document i64) (param $owned i32) (result i32)
+    (local $sheet i32)
+    (call $beginOperation)
+    (local.set $sheet (call $stylesheetCreate))
+    (i64.store offset=72 (local.get $sheet) (local.get $document))
+    (i32.store offset=80 (local.get $sheet) (i32.ne (local.get $owned) (i32.const 0)))
+    (local.get $sheet))
+
+  (func $stylesheetCreate (result i32)
+    (local $sheet i32)
+    (local.set $sheet (call $allocate (global.get $cssSheetRecordSize)))
+    (memory.fill (local.get $sheet) (i32.const 0) (global.get $cssSheetRecordSize))
+    (i32.store offset=56 (local.get $sheet) (global.get $cssSheetHead))
+    (global.set $cssSheetHead (local.get $sheet))
+    (local.get $sheet))
+
+  (func $cssUnregisterSheet (param $sheet i32)
+    (local $current i32)
+    (if (i32.eq (global.get $cssSheetHead) (local.get $sheet))
+      (then
+        (global.set $cssSheetHead (i32.load offset=56 (local.get $sheet)))
+        (return)))
+    (local.set $current (global.get $cssSheetHead))
+    (block $done
+      (loop $sheets
+        (br_if $done (i32.eqz (local.get $current)))
+        (if (i32.eq (i32.load offset=56 (local.get $current)) (local.get $sheet))
+          (then
+            (i32.store offset=56 (local.get $current) (i32.load offset=56 (local.get $sheet)))
+            (return)))
+        (local.set $current (i32.load offset=56 (local.get $current)))
+        (br $sheets))))
+
+  (func (export "stylesheet_set_disabled") (param $sheet i32) (param $disabled i32) (result i32)
+    (call $beginOperation)
+    ;; The document log has no operation for this change
+    ;; (document-log.watpart): a recording or gated document refuses it.
+    (if (call $logRefusesUnlogged (call $logSheetOwner (local.get $sheet))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (local.set $disabled (i32.ne (local.get $disabled) (i32.const 0)))
+    (if (i32.eq (i32.load offset=44 (local.get $sheet)) (local.get $disabled))
+      (then (return (i32.const 1))))
+    (i32.store offset=44 (local.get $sheet) (local.get $disabled))
+    (call $scopeSheetChanged (local.get $sheet))
+    (i32.const 1))
+
+  (func (export "stylesheet_set_media") (param $sheet i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $copy i32)
+    (call $beginOperation)
+    ;; The document log has no operation for this change
+    ;; (document-log.watpart): a recording or gated document refuses it.
+    (if (call $logRefusesUnlogged (call $logSheetOwner (local.get $sheet))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (if (call $stringsEqual (i32.load offset=48 (local.get $sheet)) (i32.load offset=52 (local.get $sheet))
+        (local.get $pointer) (local.get $length))
+      (then (return (i32.const 1))))
+    (local.set $copy (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (i32.load offset=48 (local.get $sheet)) (then (call $free (i32.load offset=48 (local.get $sheet)))))
+    (i32.store offset=48 (local.get $sheet) (local.get $copy))
+    (i32.store offset=52 (local.get $sheet) (local.get $length))
+    (call $scopeSheetChanged (local.get $sheet))
+    (i32.const 1))
+
+  (func (export "stylesheet_dispose") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (call $stylesheetDispose (local.get $sheet)))
+
+  ;; A constructed sheet whose binding released it (record offset 84): it
+  ;; lives while a document or shadow root adopts it, and its last adopter
+  ;; that drops it disposes it ($cssReleasedSheetsUnadopted). A sheet that
+  ;; an element owns (offsets 60 and 80) stays with its element.
+  (func (export "stylesheet_release") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (if (i32.or (i32.load offset=60 (local.get $sheet)) (i32.load offset=80 (local.get $sheet))) (then (return (i32.const 1))))
+    (if (call $cssSheetAdopted (local.get $sheet))
+      (then
+        (i32.store offset=84 (local.get $sheet) (i32.const 1))
+        (return (i32.const 1))))
+    (call $stylesheetDispose (local.get $sheet)))
+
+  ;; Whether a document or a shadow root adopts $sheet.
+  (func $cssSheetAdopted (param $sheet i32) (result i32)
+    (local $record i32)
+    (local.set $record (global.get $scopeRootHead))
+    (block $done (loop $records
+      (br_if $done (i32.eqz (local.get $record)))
+      (if (call $scopeRootAdopts (local.get $record) (local.get $sheet)) (then (return (i32.const 1))))
+      (local.set $record (i32.load (local.get $record)))
+      (br $records)))
+    (i32.const 0))
+
+  ;; Whether $sheet is a live sheet of the registry.
+  (func $cssSheetLive (param $sheet i32) (result i32)
+    (local $current i32)
+    (local.set $current (global.get $cssSheetHead))
+    (block $done (loop $sheets
+      (br_if $done (i32.eqz (local.get $current)))
+      (if (i32.eq (local.get $current) (local.get $sheet)) (then (return (i32.const 1))))
+      (local.set $current (i32.load offset=56 (local.get $current)))
+      (br $sheets)))
+    (i32.const 0))
+
+  ;; A root dropped the $count sheets of $list: each released sheet that no
+  ;; root adopts goes.
+  (func $cssReleasedSheetsUnadopted (param $list i32) (param $count i32)
+    (local $index i32) (local $sheet i32)
+    (block $done (loop $sheets
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $sheet (i32.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))))
+      (if (call $cssSheetLive (local.get $sheet))
+        (then
+          (if (i32.and (i32.ne (i32.load offset=84 (local.get $sheet)) (i32.const 0))
+                (i32.eqz (call $cssSheetAdopted (local.get $sheet))))
+            (then (drop (call $stylesheetDispose (local.get $sheet)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sheets))))
+
+  ;; `new CSSStyleSheet()`: an empty constructed sheet of $document.
+  (func (export "stylesheet_create_constructed") (param $document i64) (result i32)
+    (local $sheet i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))
+    (local.set $sheet (call $stylesheetCreate))
+    (i64.store offset=72 (local.get $sheet) (local.get $document))
+    (drop (call $stylesheetReplace (local.get $sheet) (i32.const 0) (i32.const 0) (i32.const 1)))
+    (local.get $sheet))
+
+  ;; Whether `new CSSStyleSheet()` made $sheet: no element owns it and a
+  ;; document bound it.
+  (func (export "stylesheet_is_constructed") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (call $stylesheetConstructed (local.get $sheet)))
+  (func $stylesheetConstructed (param $sheet i32) (result i32)
+    (i32.and
+      (i32.and (i32.eqz (i32.load offset=60 (local.get $sheet))) (i32.eqz (i32.load offset=80 (local.get $sheet))))
+      (i64.ne (i64.load offset=72 (local.get $sheet)) (i64.const 0))))
+
+  ;; CSSStyleSheet replaceSync() and replace() (CSSOM): 0 without a change
+  ;; for a sheet that `new CSSStyleSheet()` did not make (the binding throws
+  ;; NotAllowedError), else 1 after the replace of a constructed sheet.
+  (func (export "stylesheet_replace_if_constructed") (param $sheet i32) (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $stylesheetConstructed (local.get $sheet))) (then (return (i32.const 0))))
+    (drop (call $stylesheetReplace (local.get $sheet) (local.get $pointer) (local.get $length) (i32.const 1)))
+    (i32.eqz (global.get $errorKind)))
+
+  (func $stylesheetDispose (param $sheet i32) (result i32)
+    (call $scopeSheetDisposed (local.get $sheet))
+    (call $cssUnregisterSheet (local.get $sheet))
+    (if (i32.load offset=48 (local.get $sheet)) (then (call $free (i32.load offset=48 (local.get $sheet)))))
+    (call $cssReleaseRules
+      (i32.load offset=8 (local.get $sheet))
+      (i32.load offset=0 (local.get $sheet)) (i32.load offset=4 (local.get $sheet)))
+    (call $free (i32.load offset=0 (local.get $sheet)))
+    (call $cssDiagnosticsFree (i32.load offset=20 (local.get $sheet)))
+    (call $free (local.get $sheet))
+    (i32.const 1))
+
+  (func (export "stylesheet_replace") (export "css_sheet_parse")
+    (param $sheet i32) (param $sourcePointer i32) (param $sourceLength i32)
+    (param $constructed i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (call $stylesheetReplace (local.get $sheet) (local.get $sourcePointer) (local.get $sourceLength) (local.get $constructed)))
+
+  (func (export "stylesheet_source") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=0 (local.get $sheet)) (i32.load offset=4 (local.get $sheet)))
+    (i32.const 1))
+
+  (func (export "stylesheet_is_disabled") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (i32.load offset=44 (local.get $sheet)))
+
+  (func (export "stylesheet_media") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=48 (local.get $sheet)) (i32.load offset=52 (local.get $sheet)))
+    (i32.const 1))
+
+  (func (export "stylesheet_owner") (param $sheet i32) (result i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i64.const 0))))
+    (if (i32.eqz (i32.load offset=40 (local.get $sheet))) (then (return (i64.const 0))))
+    (i64.load offset=24 (local.get $sheet)))
+
+  (func (export "stylesheet_revision") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (i32.load offset=16 (local.get $sheet)))
+
+  ;; $constructed: the replace of a constructed sheet (CSSOM replaceSync()
+  ;; and replace()), whose top-level @import rules are ignored and whose
+  ;; rules are all new objects (CSSOM: the sheet's CSS rules are set to the
+  ;; parse).
+  (func $stylesheetReplace
+    (param $sheet i32) (param $sourcePointer i32) (param $sourceLength i32)
+    (param $constructed i32) (result i32)
+    (local $source i32)
+    (local.set $source (call $copyString (local.get $sourcePointer) (local.get $sourceLength) (i32.const 0)))
+    (if (local.get $constructed)
+      (then
+        (local.set $source (call $cssDropImports (local.get $source) (local.get $sourceLength)))
+        (local.set $sourceLength (global.get $cssImportFreeLength))))
+    (call $stylesheetReplaceOwned (local.get $sheet) (local.get $source)
+      (local.get $sourceLength) (i32.const 0)
+      (select (global.get $CSS_RULE_PAIRING_NONE) (global.get $CSS_RULE_PAIRING_TEXT) (local.get $constructed))))
+
+  ;; The source without its top-level @import rules, found with the rule
+  ;; boundaries of $cssParseRuleList. Takes ownership of $source and
+  ;; returns the source to keep, with its length in $cssImportFreeLength.
+  (global $cssImportFreeLength (mut i32) (i32.const 0))
+  (func $cssDropImports (param $source i32) (param $length i32) (result i32)
+    (local $start i32) (local $nameEnd i32) (local $atRule i32) (local $boundary i32)
+    (local $ruleEnd i32) (local $text i32) (local $kept i32) (local $cursor i32)
+    (global.set $cssImportFreeLength (local.get $length))
+    (block $done (loop $rules
+      (local.set $start (call $cssSkipTrivia (local.get $source) (local.get $start) (local.get $length)))
+      (br_if $done (i32.ge_u (local.get $start) (local.get $length)))
+      (br_if $done (i32.eq (i32.load8_u (i32.add (local.get $source) (local.get $start))) (i32.const 125)))
+      (local.set $atRule (i32.eq (i32.load8_u (i32.add (local.get $source) (local.get $start))) (i32.const 64)))
+      (local.set $nameEnd (local.get $start))
+      (if (local.get $atRule)
+        (then (local.set $nameEnd (call $selectorIdentifierEnd (local.get $source)
+          (i32.add (local.get $start) (i32.const 1)) (local.get $length)))))
+      (local.set $boundary (call $cssScanBoundary (local.get $source)
+        (call $cssTrimStart (local.get $source) (local.get $nameEnd) (local.get $length))
+        (local.get $length) (local.get $atRule)))
+      (br_if $done (i32.eqz (global.get $cssDelimiter)))
+      (br_if $done (i32.eq (global.get $cssDelimiter) (i32.const 125)))
+      (local.set $ruleEnd (i32.add (local.get $boundary) (i32.const 1)))
+      (if (i32.eq (global.get $cssDelimiter) (i32.const 123))
+        (then
+          (local.set $ruleEnd (call $cssFindBlockEnd (local.get $source) (local.get $ruleEnd) (local.get $length)))
+          (local.set $ruleEnd (select (i32.add (local.get $ruleEnd) (i32.const 1)) (local.get $length)
+            (i32.lt_u (local.get $ruleEnd) (local.get $length))))))
+      (if (i32.and (local.get $atRule)
+            (call $htmlEqualInsensitive (i32.add (local.get $source) (i32.add (local.get $start) (i32.const 1)))
+              (i32.sub (local.get $nameEnd) (i32.add (local.get $start) (i32.const 1)))
+              (i32.const 0x036af101) (i32.const 6)))
+        (then
+          (if (i32.eqz (local.get $text))
+            (then (local.set $text (call $allocate (local.get $length)))))
+          (memory.copy (i32.add (local.get $text) (local.get $kept)) (i32.add (local.get $source) (local.get $cursor))
+            (i32.sub (local.get $start) (local.get $cursor)))
+          (local.set $kept (i32.add (local.get $kept) (i32.sub (local.get $start) (local.get $cursor))))
+          (local.set $cursor (local.get $ruleEnd))))
+      (local.set $start (local.get $ruleEnd))
+      (br $rules)))
+    (if (i32.eqz (local.get $text)) (then (return (local.get $source))))
+    (memory.copy (i32.add (local.get $text) (local.get $kept)) (i32.add (local.get $source) (local.get $cursor))
+      (i32.sub (local.get $length) (local.get $cursor)))
+    (global.set $cssImportFreeLength
+      (i32.add (local.get $kept) (i32.sub (local.get $length) (local.get $cursor))))
+    (call $free (local.get $source))
+    (local.get $text))
+
+  ;; Removes the style rules of the list at $head, and of the grouping rules
+  ;; in it, whose selector list does not compile ($selectorCompileValidate,
+  ;; under the current namespace bindings). Rules nested in a style rule
+  ;; keep their relative selectors. Returns the list's head and count.
+  (func $cssDropInvalidStyleRules (param $head i32) (param $source i32) (param $sourceLength i32) (result i32 i32)
+    (local $rule i32) (local $next i32) (local $previous i32) (local $count i32) (local $kind i32)
+    (local $childHead i32) (local $childCount i32)
+    (local.set $rule (local.get $head))
+    (block $done (loop $rules
+      (br_if $done (i32.eqz (local.get $rule)))
+      (local.set $next (i32.load (local.get $rule)))
+      (local.set $kind (i32.load offset=4 (local.get $rule)))
+      (if (i32.and (i32.eq (local.get $kind) (i32.const 1))
+            (i32.eqz (call $selectorCompileValidate (i32.load offset=16 (local.get $rule)) (i32.const 0)
+              (i32.load offset=20 (local.get $rule)))))
+        (then
+          (call $cssDropInvalidStyleRuleDiagnostic (local.get $rule) (local.get $source))
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (local.set $head (local.get $next))))
+          (i32.store (local.get $rule) (i32.const 0))
+          (call $cssReleaseRules (local.get $rule) (local.get $source) (local.get $sourceLength)))
+        (else
+          (if (i32.and (i32.ne (local.get $kind) (i32.const 1)) (i32.ne (i32.load offset=36 (local.get $rule)) (i32.const 0)))
+            (then
+              (call $cssDropInvalidStyleRules (i32.load offset=36 (local.get $rule)) (local.get $source) (local.get $sourceLength))
+              (local.set $childCount)
+              (local.set $childHead)
+              (i32.store offset=36 (local.get $rule) (local.get $childHead))
+              (i32.store offset=40 (local.get $rule) (local.get $childCount))))
+          (local.set $previous (local.get $rule))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $rule (local.get $next))
+      (br $rules)))
+    (local.get $head) (local.get $count))
+
+  ;; The diagnostic of a style rule whose selector list is invalid: it
+  ;; names the selector, and it is "unimplemented" when the pseudo-class or
+  ;; pseudo-element that the compile rejected is in the reference set. It
+  ;; replaces the diagnostics of the rule's declarations.
+  (func $cssDropInvalidStyleRuleDiagnostic (param $rule i32) (param $source i32)
+    (local $start i32) (local $unimplemented i32)
+    (if (i32.eqz (global.get $cssDiagnosticSource)) (then (return)))
+    (local.set $start (i32.sub (i32.load offset=96 (local.get $rule)) (global.get $cssDiagnosticSource)))
+    (call $cssDiagnosticsDropDeclarations (local.get $start) (i32.add (local.get $start) (i32.load offset=52 (local.get $rule))))
+    (if (global.get $selectorRejectedLength)
+      (then
+        (local.set $unimplemented
+          (call $selectorNameInTable
+            (select (global.get $CSS_REFERENCE_PSEUDO_ELEMENTS) (global.get $CSS_REFERENCE_PSEUDO_CLASSES) (global.get $selectorRejectedElement))
+            (global.get $selectorRejectedPointer) (global.get $selectorRejectedLength)))))
+    (call $cssDiagnosticAdd
+      (select (global.get $CSS_DIAGNOSTIC_UNIMPLEMENTED_SELECTOR) (global.get $CSS_DIAGNOSTIC_INVALID_SELECTOR) (local.get $unimplemented))
+      (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule)) (i32.load offset=96 (local.get $rule))))
+
+  ;; How a replaced sheet's rules keep their objects ($stylesheetReplaceOwned):
+  ;; where the new source has the same text at the same position; by
+  ;; position, for the reconstruction of the sheet's own rules
+  ;; ($cssReplaceReconstructed, $cssReconcileRules); or not at all.
+  (global $CSS_RULE_PAIRING_TEXT i32 (i32.const 0))
+  (global $CSS_RULE_PAIRING_POSITION i32 (i32.const 1))
+  (global $CSS_RULE_PAIRING_NONE i32 (i32.const 2))
+  ;; Replaces the rules of $sheet with the parse of $sourceCopy, which it
+  ;; takes; its old rules keep their objects as $pairing says.
+  (func $stylesheetReplaceOwned
+    (param $sheet i32) (param $sourceCopy i32) (param $sourceLength i32)
+    (param $rejectMalformed i32) (param $pairing i32) (result i32)
+    (local $ruleHead i32)
+    (local $ruleCount i32)
+    (local $oldHead i32) (local $bindings i32) (local $savedBindings i32)
+    (global.set $cssMalformed (i32.const 0))
+    (global.set $cssInvalidDeclarationCount (i32.const 0))
+    (global.set $cssDiagnosticSource (local.get $sourceCopy))
+    (global.set $cssDiagnosticHead (i32.const 0))
+    (call $cssParseRuleList (local.get $sourceCopy) (i32.const 0) (local.get $sourceLength) (i32.const 0) (i32.const 1))
+    (local.set $ruleCount)
+    (local.set $ruleHead)
+    ;; CSS Syntax 3, "consume a qualified rule" and CSSOM's insertRule: a
+    ;; style rule whose selector list does not parse is invalid and absent.
+    (local.set $bindings (call $allocateTransient (i32.const 12)))
+    (i32.store offset=8 (local.get $bindings) (local.get $ruleHead))
+    (local.set $savedBindings (global.get $selectorNamespaceBindings))
+    (global.set $selectorNamespaceBindings (call $cssSheetNamespaceBindings (local.get $bindings)))
+    (call $cssDropInvalidStyleRules (local.get $ruleHead) (local.get $sourceCopy) (local.get $sourceLength))
+    (local.set $ruleCount)
+    (local.set $ruleHead)
+    (global.set $selectorNamespaceBindings (local.get $savedBindings))
+    (global.set $cssDiagnosticSource (i32.const 0))
+    (if (i32.and (local.get $rejectMalformed) (global.get $cssMalformed))
+      (then
+        (call $setError (i32.const 7) (i32.const 0x03600b28) (i32.const 31)
+          (local.get $sourceLength) (i32.const 0))
+        (call $cssReleaseRules (local.get $ruleHead) (local.get $sourceCopy) (local.get $sourceLength))
+        (call $free (local.get $sourceCopy))
+        (call $cssDiagnosticsFree (global.get $cssDiagnosticHead))
+        (global.set $cssDiagnosticHead (i32.const 0))
+        (return (i32.const 0))))
+    (if (i32.eq (local.get $pairing) (global.get $CSS_RULE_PAIRING_NONE))
+      (then (local.set $oldHead (i32.load offset=8 (local.get $sheet))))
+      (else
+        (call $cssReconcileRules (i32.load offset=8 (local.get $sheet)) (local.get $ruleHead) (local.get $pairing)
+          (global.get $cssReconstructionRemoved) (global.get $cssReconstructionInserted))
+        (local.set $ruleHead)
+        (local.set $oldHead)))
+    (call $cssReleaseRules
+      (local.get $oldHead)
+      (i32.load offset=0 (local.get $sheet)) (i32.load offset=4 (local.get $sheet)))
+    (call $free (i32.load offset=0 (local.get $sheet)))
+    (i32.store offset=0 (local.get $sheet) (local.get $sourceCopy))
+    (i32.store offset=4 (local.get $sheet) (local.get $sourceLength))
+    (i32.store offset=8 (local.get $sheet) (local.get $ruleHead))
+    (i32.store offset=12 (local.get $sheet) (local.get $ruleCount))
+    (call $cssAdoptRules (local.get $ruleHead) (local.get $sheet) (i32.const 0))
+    (i32.store offset=16 (local.get $sheet)
+      (i32.add (i32.load offset=16 (local.get $sheet)) (i32.const 1)))
+    (call $cssDiagnosticsFree (i32.load offset=20 (local.get $sheet)))
+    (i32.store offset=20 (local.get $sheet) (global.get $cssDiagnosticHead))
+    (global.set $cssDiagnosticHead (i32.const 0))
+    (if (i32.load offset=40 (local.get $sheet))
+      (then (call $frameStyleScopeChanged (call $scopeSheetScope (local.get $sheet)))))
+    (i32.const 1))
+
+  (func (export "stylesheet_connect")
+    (param $sheet i32) (param $ownerHandle i64) (param $documentHandle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $ownerHandle)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $documentHandle)))
+      (then (return (i32.const 0))))
+    ;; Re-synchronizing an unchanged connection is not a style change.
+    (if
+      (i32.and (i32.load offset=40 (local.get $sheet))
+        (i32.and
+          (i64.eq (i64.load offset=24 (local.get $sheet)) (local.get $ownerHandle))
+          (i64.eq (i64.load offset=32 (local.get $sheet)) (local.get $documentHandle))))
+      (then (return (i32.const 1))))
+    (i64.store offset=24 (local.get $sheet) (local.get $ownerHandle))
+    (i64.store offset=32 (local.get $sheet) (local.get $documentHandle))
+    (i32.store offset=40 (local.get $sheet) (i32.const 1))
+    (call $frameStyleScopeChanged (call $scopeSheetScope (local.get $sheet)))
+    (i32.const 1))
+
+  (func (export "stylesheet_disconnect") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet)))
+      (then (return (i32.const 0))))
+    (if (i32.load offset=40 (local.get $sheet))
+      (then (call $frameStyleScopeChanged (call $scopeSheetScope (local.get $sheet)))))
+    (i32.store offset=40 (local.get $sheet) (i32.const 0))
+    (i32.const 1))
+
+  (func (export "stylesheet_is_connected") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet)))
+      (then (return (i32.const 0))))
+    (i32.load offset=40 (local.get $sheet)))
+
+  ;; The diagnostics of a sheet's last parse ($cssDiagnosticAdd).
+  (func $cssSheetDiagnosticAt (param $sheet i32) (param $index i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (i32.load offset=20 (local.get $sheet)))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (local.get $entry))
+
+  (func (export "css_sheet_diagnostic_count") (param $sheet i32) (result i32)
+    (local $entry i32) (local $count i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (local.set $entry (i32.load offset=20 (local.get $sheet)))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $entries)))
+    (local.get $count))
+
+  ;; The code of diagnostic $index, with its text in the output, its line
+  ;; and column (1-based, in UTF-8 bytes within the line) in
+  ;; css_sheet_diagnostic_line and css_sheet_diagnostic_column.
+  (global $cssDiagnosticLine (mut i32) (i32.const 0))
+  (global $cssDiagnosticColumn (mut i32) (i32.const 0))
+  (func (export "css_sheet_diagnostic_at") (param $sheet i32) (param $index i32) (result i32)
+    (local $entry i32) (local $source i32) (local $cursor i32) (local $end i32) (local $lineStart i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (local.set $entry (call $cssSheetDiagnosticAt (local.get $sheet) (local.get $index)))
+    (if (i32.eqz (local.get $entry))
+      (then (call $setError (i32.const 8) (i32.const 0x03600ae0) (i32.const 27) (local.get $index) (i32.const 0)) (return (i32.const 0))))
+    (local.set $source (i32.load (local.get $sheet)))
+    (local.set $end (i32.add (local.get $source) (i32.load offset=16 (local.get $entry))))
+    (global.set $cssDiagnosticLine (i32.const 1))
+    (local.set $cursor (local.get $source))
+    (local.set $lineStart (local.get $source))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 10))
+        (then
+          (global.set $cssDiagnosticLine (i32.add (global.get $cssDiagnosticLine) (i32.const 1)))
+          (local.set $lineStart (i32.add (local.get $cursor) (i32.const 1)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (global.set $cssDiagnosticColumn (i32.add (i32.sub (local.get $end) (local.get $lineStart)) (i32.const 1)))
+    (call $setStringOutput (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))
+    (i32.load offset=4 (local.get $entry)))
+
+  (func (export "css_sheet_diagnostic_line") (result i32) (global.get $cssDiagnosticLine))
+  (func (export "css_sheet_diagnostic_column") (result i32) (global.get $cssDiagnosticColumn))
+
+  (func (export "css_sheet_rule_count") (param $sheet i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i32.const 0))))
+    (i32.load offset=12 (local.get $sheet)))
+
+  (func (export "css_sheet_rule_at") (param $sheet i32) (param $index i32) (result i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $cssRequireSheet (local.get $sheet))) (then (return (i64.const 0))))
+    (call $cssRuleHandle (call $cssRuleAt (i32.load offset=8 (local.get $sheet)) (local.get $index))))
+
+  (func (export "css_rule_kind") (param $handle i64) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (i32.load offset=4 (local.get $rule)))
+
+  (func (export "css_rule_name") (param $handle i64) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=8 (local.get $rule)) (i32.load offset=12 (local.get $rule)))
+    (i32.const 1))
+
+  (func (export "css_rule_prelude") (param $handle i64) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule)))
+    (i32.const 1))
+
+  (func (export "css_rule_text") (param $handle i64) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (call $cssRuleText (local.get $rule)))
+
+  (func (export "css_rule_source_text") (param $handle i64) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=48 (local.get $rule)) (i32.load offset=52 (local.get $rule)))
+    (i32.const 1))
+
+  (func $cssRuleDeclarationCountOperation (export "css_rule_declaration_count") (param $handle i64) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (i32.load offset=28 (local.get $rule)))
+
+  (func (export "css_rule_child_count") (param $handle i64) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (i32.load offset=40 (local.get $rule)))
+
+  (func (export "css_rule_child_at") (param $handle i64) (param $index i32) (result i64)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i64.const 0))))
+    (call $cssRuleHandle (call $cssRuleAt (i32.load offset=36 (local.get $rule)) (local.get $index))))
+
+  (func $cssRuleDeclarationPropertyOperation (export "css_rule_declaration_property") (param $handle i64) (param $index i32) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (local.set $rule (call $cssDeclarationAt (i32.load offset=24 (local.get $rule)) (local.get $index)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=4 (local.get $rule)) (i32.load offset=8 (local.get $rule)))
+    (i32.const 1))
+
+  (func $cssRuleDeclarationValueOperation (export "css_rule_declaration_value") (param $handle i64) (param $index i32) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (local.set $rule (call $cssDeclarationAt (i32.load offset=24 (local.get $rule)) (local.get $index)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=12 (local.get $rule)) (i32.load offset=16 (local.get $rule)))
+    (i32.const 1))
+
+  (func (export "css_rule_declaration_important") (param $handle i64) (param $index i32) (result i32)
+    (local $rule i32)
+    (call $beginOperation)
+    (local.set $rule (call $cssRequireRule (local.get $handle)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (local.set $rule (call $cssDeclarationAt (i32.load offset=24 (local.get $rule)) (local.get $index)))
+    (if (i32.eqz (local.get $rule)) (then (return (i32.const 0))))
+    (i32.load offset=24 (local.get $rule)))
+
+  (data (i32.const 0x03600a60) "!important")
+  (data (i32.const 0x03600a70) "media")
+  (data (i32.const 0x03600a78) "supports")
+  (data (i32.const 0x03600a88) "font-face")
+  (data (i32.const 0x03600a98) "keyframes")
+  (data (i32.const 0x03600aa8) "layer")
+  (data (i32.const 0x03600ab0) "container")
+  (data (i32.const 0x03600ac0) "invalid stylesheet arena handle")
+  (data (i32.const 0x03600ae0) "rule index is outside range")
+  (data (i32.const 0x03600b00) "declaration index is outside range")
+  (data (i32.const 0x03600b28) "Invalid stylesheet syntax input")
+  (data (i32.const 0x03600b50) "animation-timing-function")
+  (data (i32.const 0x03600b70) "transition-timing-function")
+  (data (i32.const 0x03600b90) "steps(1, jump-none)")
+  (data (i32.const 0x03600bb0) "content")
+
+  ;; CSS.escape (CSSOM "serialize an identifier") of the UTF-8 text
+  ;; [$pointer, $pointer + $length), as standard output: U+0000 is U+FFFD;
+  ;; a control character, a leading digit, and a digit after a leading "-"
+  ;; are code point escapes; a lone "-" is "\-"; non-ASCII, "-", "_" and
+  ;; ASCII alphanumerics stay; every other character is escaped.
+  (func (export "css_escape") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $pointer) (local.get $length)) (return (i32.const 0))))
+    (call $textBegin)
+    (call $cssSerializeIdentifier (local.get $pointer) (local.get $length))
+    (call $textOutput)
+    (i32.const 1))
+
+  (func $cssSerializeIdentifier (param $pointer i32) (param $length i32)
+    (local $at i32) (local $byte i32) (local $digit i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $at) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $at))))
+      (local.set $digit (i32.le_u (i32.sub (local.get $byte) (i32.const 48)) (i32.const 9)))
+      (block $next
+        (if (i32.eqz (local.get $byte))
+          (then (call $textAppendByte (i32.const 0xef)) (call $textAppendByte (i32.const 0xbf)) (call $textAppendByte (i32.const 0xbd)) (br $next)))
+        (if (i32.or (i32.or (i32.lt_u (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 127)))
+              (i32.and (local.get $digit)
+                (i32.or (i32.eqz (local.get $at))
+                  (i32.and (i32.eq (local.get $at) (i32.const 1)) (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 45))))))
+          (then
+            (call $textAppendByte (i32.const 92))
+            (if (i32.ge_u (local.get $byte) (i32.const 16))
+              (then (call $textAppendByte (call $cssEscapeHexDigit (i32.shr_u (local.get $byte) (i32.const 4))))))
+            (call $textAppendByte (call $cssEscapeHexDigit (i32.and (local.get $byte) (i32.const 15))))
+            (call $textAppendByte (i32.const 32))
+            (br $next)))
+        (if (i32.and (i32.eq (local.get $byte) (i32.const 45)) (i32.eq (local.get $length) (i32.const 1)))
+          (then (call $textAppendByte (i32.const 92)) (call $textAppendByte (i32.const 45)) (br $next)))
+        (if (i32.or (i32.or (i32.ge_u (local.get $byte) (i32.const 128)) (local.get $digit))
+              (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 45)) (i32.eq (local.get $byte) (i32.const 95)))
+                (i32.le_u (i32.sub (i32.or (local.get $byte) (i32.const 32)) (i32.const 97)) (i32.const 25))))
+          (then (call $textAppendByte (local.get $byte)) (br $next)))
+        (call $textAppendByte (i32.const 92))
+        (call $textAppendByte (local.get $byte)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $bytes)))
+  )
+  (func $cssEscapeHexDigit (param $value i32) (result i32)
+    (i32.add (local.get $value) (select (i32.const 48) (i32.const 87) (i32.lt_u (local.get $value) (i32.const 10)))))

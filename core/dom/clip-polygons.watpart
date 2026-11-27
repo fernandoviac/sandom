@@ -1,0 +1,267 @@
+  ;; Computed polygon definitions are interned, immutable core resources.
+  ;; Header: next/bytes/rule/reference-box/coordinate-count/reserved (u32).
+  ;; Each coordinate: pixels f64, percentage fraction f64, expression u32, pad.
+  ;; A clip pool record keeps the definition pointer at 32. Its resolved path
+  ;; and bounds use the ordinary path-mask fields; 48..63 cache its reference box.
+  (data (i32.const 0x036afc00) "polygon(")
+  (data (i32.const 0x036afc20) "evenodd")
+  (data (i32.const 0x036afc40) "nonzero")
+  (data (i32.const 0x036afc60) "clipPolygon")
+  (data (i32.const 0x036afc80) "px")
+  (data (i32.const 0x036afca0) "calc(")
+  (data (i32.const 0x036afcc0) " + ")
+  (data (i32.const 0x036afce0) " - ")
+  (data (i32.const 0x036afd00) "\0aborder-box\0bpadding-box\0bcontent-box\0amargin-box\08fill-box\0astroke-box\08view-box")
+  (global $clipPolygonScratch (mut i32) (i32.const 0))
+  (global $clipPolygonScratchCapacity (mut i32) (i32.const 0))
+  (global $clipPolygonDefinitions (mut i32) (i32.const 0))
+
+  (func $clipPolygonText (param $pointer i32) (param $length i32)
+    (memory.copy (call $svgPathTextReserve (local.get $length)) (local.get $pointer) (local.get $length)))
+
+  (func $clipPolygonCoordinate (param $pointer i32) (param $length i32) (param $target i32) (result i32)
+    (local $kind i32)
+    (local.set $kind (call $lengthResolve (local.get $pointer) (local.get $length)))
+    (if (i32.or (i32.lt_u (local.get $kind) (i32.const 2))
+      (i32.and (global.get $lengthUnitless) (f64.ne (global.get $lengthPixels) (f64.const 0))))
+      (then (return (i32.const 0))))
+    (memory.fill (local.get $target) (i32.const 0) (i32.const 24))
+    (if (i32.eq (local.get $kind) (i32.const 5)) (then
+      (i32.store offset=16 (local.get $target) (global.get $lengthExpression))
+      (call $clipPolygonText (global.get $lengthExpressionText) (global.get $lengthExpressionTextLength)))
+    (else
+      (f64.store (local.get $target) (global.get $lengthPixels))
+      (f64.store offset=8 (local.get $target) (call $lengthPercentFraction))
+      (if (i32.eq (local.get $kind) (i32.const 4)) (then
+        (call $clipPolygonText (i32.const 0x036afca0) (i32.const 5))))
+      (if (i32.ne (local.get $kind) (i32.const 2)) (then
+        (call $svgPathTextAppendNumber (global.get $lengthPercentage))
+        (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 37))))
+      (if (i32.eq (local.get $kind) (i32.const 4)) (then
+        (call $clipPolygonText (select (i32.const 0x036afce0) (i32.const 0x036afcc0)
+          (f64.lt (global.get $lengthPixels) (f64.const 0))) (i32.const 3))))
+      (if (i32.ne (local.get $kind) (i32.const 3)) (then
+        (call $svgPathTextAppendNumber (select (f64.abs (global.get $lengthPixels)) (global.get $lengthPixels)
+          (i32.eq (local.get $kind) (i32.const 4))))
+        (call $clipPolygonText (i32.const 0x036afc80) (i32.const 2))))
+      (if (i32.eq (local.get $kind) (i32.const 4)) (then
+        (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 41))))))
+    (i32.const 1))
+
+  ;; Parse one complete polygon declaration. Empty comma items, unmatched
+  ;; parentheses, non-length coordinates and unknown reference boxes fail.
+  (func $clipPolygonParse (param $pointer i32) (param $length i32) (result i32)
+    (local $end i32) (local $cursor i32) (local $start i32) (local $itemEnd i32)
+    (local $depth i32) (local $byte i32) (local $count i32) (local $rule i32)
+    (local $reference i32) (local $axis i32) (local $bytes i32) (local $entry i32)
+    (local $suffix i32) (local $suffixLength i32) (local $target i32)
+    (if (i32.lt_u (local.get $length) (i32.const 10)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $htmlEqualInsensitive (local.get $pointer) (i32.const 8) (i32.const 0x036afc00) (i32.const 8)))
+      (then (return (i32.const 0))))
+    (local.set $bytes (i32.add (i32.const 24) (i32.mul (local.get $length) (i32.const 24))))
+    (if (i32.gt_u (local.get $bytes) (global.get $clipPolygonScratchCapacity)) (then
+      (call $free (global.get $clipPolygonScratch))
+      (global.set $clipPolygonScratchCapacity (local.get $bytes))
+      (global.set $clipPolygonScratch (call $allocate (local.get $bytes)))))
+    (memory.fill (global.get $clipPolygonScratch) (i32.const 0) (i32.const 24))
+    (global.set $svgPathTextLength (i32.const 0))
+    (call $clipPolygonText (i32.const 0x036afc00) (i32.const 8))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (local.set $cursor (i32.add (local.get $pointer) (i32.const 8)))
+    (local.set $start (call $computedTrimStart (local.get $cursor) (local.get $end)))
+    (local.set $cursor (local.get $start))
+    (block $closed (loop $scan
+      (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))
+      (local.set $byte (i32.load8_u (local.get $cursor)))
+      (if (i32.and (i32.eqz (local.get $depth))
+        (i32.or (i32.eq (local.get $byte) (i32.const 44)) (i32.eq (local.get $byte) (i32.const 41)))) (then
+        (local.set $itemEnd (call $computedTrimEnd (local.get $start) (local.get $cursor)))
+        (if (i32.eq (local.get $itemEnd) (local.get $start)) (then (return (i32.const 0))))
+        (if (i32.and (i32.eqz (local.get $count)) (i32.eqz (local.get $rule))) (then
+          (if (call $htmlEqualInsensitive (local.get $start) (i32.sub (local.get $itemEnd) (local.get $start)) (i32.const 0x036afc20) (i32.const 7))
+            (then (local.set $rule (i32.const 2))))
+          (if (call $htmlEqualInsensitive (local.get $start) (i32.sub (local.get $itemEnd) (local.get $start)) (i32.const 0x036afc40) (i32.const 7))
+            (then (local.set $rule (i32.const 1))))
+          (if (local.get $rule) (then
+            (if (i32.eq (local.get $byte) (i32.const 41)) (then (return (i32.const 0))))
+            (if (i32.eq (local.get $rule) (i32.const 2)) (then
+              (call $clipPolygonText (i32.const 0x036afc20) (i32.const 7))
+              (i32.store16 (call $svgPathTextReserve (i32.const 2)) (i32.const 0x202c))))
+            (local.set $cursor (call $computedTrimStart (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))
+            (local.set $start (local.get $cursor))
+            (br $scan)))))
+        (if (i32.ne (call $fieldSplitParts (local.get $start) (local.get $itemEnd)) (i32.const 2))
+          (then (return (i32.const 0))))
+        (if (local.get $count) (then
+          (i32.store16 (call $svgPathTextReserve (i32.const 2)) (i32.const 0x202c))))
+        (local.set $axis (i32.const 0))
+        (loop $coordinates
+          (if (local.get $axis) (then (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 32))))
+          (local.set $target (i32.add (global.get $clipPolygonScratch) (i32.add (i32.const 24) (i32.mul (local.get $count) (i32.const 24)))))
+          (if (i32.eqz (call $clipPolygonCoordinate (call $fieldPart (local.get $axis)) (call $fieldPartLength (local.get $axis)) (local.get $target)))
+            (then (return (i32.const 0))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (local.set $axis (i32.add (local.get $axis) (i32.const 1)))
+          (br_if $coordinates (i32.lt_u (local.get $axis) (i32.const 2))))
+        (br_if $closed (i32.eq (local.get $byte) (i32.const 41)))
+        (local.set $cursor (call $computedTrimStart (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))
+        (local.set $start (local.get $cursor))
+        (br $scan)))
+      (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.eq (local.get $byte) (i32.const 41)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1))) (br $scan)))
+    (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 41))
+    (local.set $suffix (call $computedTrimStart (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))
+    (local.set $suffixLength (i32.sub (call $computedTrimEnd (local.get $suffix) (local.get $end)) (local.get $suffix)))
+    (if (local.get $suffixLength) (then
+      (local.set $reference (call $fieldMatchIndex (i32.const 0x036afd00) (i32.const 7) (local.get $suffix) (local.get $suffixLength) (i32.const 1)))
+      (if (i32.lt_s (local.get $reference) (i32.const 0)) (then (return (i32.const 0))))
+      ;; border-box, the default, is omitted; the others are lowercase.
+      (if (local.get $reference) (then
+        (i32.store8 (call $svgPathTextReserve (i32.const 1)) (i32.const 32))
+        (call $shapeLower (local.get $suffix) (local.get $suffixLength))))
+      (if (i32.eq (local.get $reference) (i32.const 4)) (then (local.set $reference (i32.const 2))))
+      (if (i32.ge_u (local.get $reference) (i32.const 5)) (then (local.set $reference (i32.const 0))))))
+    (i32.store offset=8 (global.get $clipPolygonScratch) (i32.eq (local.get $rule) (i32.const 2)))
+    (i32.store offset=12 (global.get $clipPolygonScratch) (local.get $reference))
+    (i32.store offset=16 (global.get $clipPolygonScratch) (local.get $count))
+    (call $clipPolygonIntern (local.get $count)))
+
+  ;; The interned copy of the polygon of $count points in $clipPolygonScratch.
+  (func $clipPolygonIntern (param $count i32) (result i32)
+    (call $clipDefinitionIntern (global.get $clipPolygonScratch) (i32.add (i32.const 24) (i32.mul (local.get $count) (i32.const 24)))))
+
+  ;; The interned copy of the definition of $bytes bytes at $scratch (its
+  ;; next and size words are written here).
+  (func $clipDefinitionIntern (param $scratch i32) (param $bytes i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (global.get $clipPolygonDefinitions))
+    (block $new (loop $interned
+      (br_if $new (i32.eqz (local.get $entry)))
+      (if (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $bytes)) (then
+        (if (call $stringsEqual (i32.add (local.get $entry) (i32.const 8)) (i32.sub (local.get $bytes) (i32.const 8))
+          (i32.add (local.get $scratch) (i32.const 8)) (i32.sub (local.get $bytes) (i32.const 8)))
+          (then (return (local.get $entry))))))
+      (local.set $entry (i32.load (local.get $entry))) (br $interned)))
+    (local.set $entry (call $allocate (local.get $bytes)))
+    (memory.copy (local.get $entry) (local.get $scratch) (local.get $bytes))
+    (i32.store (local.get $entry) (global.get $clipPolygonDefinitions))
+    (i32.store offset=4 (local.get $entry) (local.get $bytes))
+    (global.set $clipPolygonDefinitions (local.get $entry))
+    (local.get $entry))
+
+  (func $paintWriteClipPolygon (result i32)
+    (local $slot i32) (local $entry i32) (local $definition i32)
+    (local.set $slot (call $engineScalar (i32.const 0x036afc60) (i32.const 11)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 1))))
+    (local.set $definition (i32.trunc_f64_u (f64.load offset=8 (local.get $slot))))
+    (local.set $entry (call $engineBlockBegin (i32.const 7)))
+    (if (i32.eqz (call $engineBlockReserve (local.get $entry) (i32.const 64))) (then (return (i32.const 0))))
+    (memory.fill (local.get $entry) (i32.const 0) (i32.const 64))
+    (i32.store8 (local.get $entry) (i32.const 4))
+    (i32.store16 offset=2 (local.get $entry) (i32.const 65535))
+    (f32.store offset=24 (local.get $entry) (f32.const 1))
+    (i32.store offset=32 (local.get $entry) (local.get $definition))
+    (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_CLIP_PATH_INDEX) (i32.const 1))
+    (call $engineBlockEnd (local.get $entry) (i32.const 64))
+    (i32.const 1))
+
+  (func $clipPolygonValue (param $coordinate i32) (param $basis f64) (result f64)
+    (if (i32.load offset=16 (local.get $coordinate)) (then
+      (return (call $lengthExpressionEvaluate (i32.load offset=16 (local.get $coordinate)) (local.get $basis)))))
+    (f64.add (f64.load (local.get $coordinate)) (f64.mul (f64.load offset=8 (local.get $coordinate)) (local.get $basis))))
+
+  ;; Writes in $svgPathText the outline of polygon $definition in the
+  ;; reference box ($x, $y, $width, $height).
+  (func $clipPolygonOutline (param $definition i32) (param $x f64) (param $y f64) (param $width f64) (param $height f64)
+    (local $coordinate i32) (local $count i32)
+    (local.set $count (i32.load offset=16 (local.get $definition)))
+    (block $pointsDone (loop $points
+      (br_if $pointsDone (i32.ge_u (local.get $coordinate) (local.get $count)))
+      (call $svgPathTextPoint (select (i32.const 77) (i32.const 76) (i32.eqz (local.get $coordinate)))
+        (f64.add (local.get $x) (call $clipPolygonValue
+          (i32.add (local.get $definition) (i32.add (i32.const 24) (i32.mul (local.get $coordinate) (i32.const 24)))) (local.get $width)))
+        (f64.add (local.get $y) (call $clipPolygonValue
+          (i32.add (local.get $definition) (i32.add (i32.const 48) (i32.mul (local.get $coordinate) (i32.const 24)))) (local.get $height))))
+      (local.set $coordinate (i32.add (local.get $coordinate) (i32.const 2))) (br $points)))
+    (call $svgPathTextCommand (i32.const 90)))
+
+  ;; Called by native layout, including a restored layout pass. No DOM stores
+  ;; are consulted: retained publications keep their immutable definition.
+  (func $renderer_engine_domPolygonLayout (param $nodeCount i32)
+    (local $index i32) (local $node i32) (local $box i32) (local $clip i32) (local $definition i32)
+    (local $reference i32) (local $coordinate i32) (local $count i32) (local $path i32) (local $request i32)
+    (local $x f32) (local $y f32) (local $width f32) (local $height f32) (local $right f32) (local $bottom f32)
+    (block $done (loop $nodes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $nodeCount)))
+      (local.set $node (i32.add (global.get $renderer_engine_LAYOUT_BUFFER_BASE) (i32.mul (local.get $index) (global.get $renderer_engine_NODE_SIZE))))
+      (local.set $clip (i32.load16_u (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CLIP_PATH_INDEX))))
+      (if (local.get $clip) (then
+        (local.set $clip (i32.add (global.get $ENGINE_CLIP_PATH_POOL_BASE) (i32.mul (i32.sub (local.get $clip) (i32.const 1)) (i32.const 64))))
+        (if (i32.eq (i32.load8_u (local.get $clip)) (i32.const 4)) (then
+          (local.set $definition (i32.load offset=32 (local.get $clip)))
+          (if (local.get $definition) (then
+            (local.set $box (i32.add (global.get $renderer_engine_COMPUTED_BOX_BUFFER_BASE) (i32.mul (local.get $index) (global.get $renderer_engine_BOX_SIZE))))
+            (local.set $width (call $renderer_engine_luToPx (i32.load offset=8 (local.get $box))))
+            (local.set $height (call $renderer_engine_luToPx (i32.load offset=12 (local.get $box))))
+            (local.set $x (f32.const 0)) (local.set $y (f32.const 0))
+            (local.set $right (f32.const 0)) (local.set $bottom (f32.const 0))
+            (local.set $reference (i32.load offset=12 (local.get $definition)))
+            (if (local.get $reference) (then
+              (if (i32.eq (local.get $reference) (i32.const 3)) (then
+                (local.set $x (f32.neg (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_LEFT)))))
+                (local.set $y (f32.neg (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_TOP)))))
+                (local.set $right (f32.neg (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_RIGHT)))))
+                (local.set $bottom (f32.neg (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_BOTTOM))))))
+              (else
+                (local.set $x (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_LEFT))))
+                (local.set $y (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_TOP))))
+                (local.set $right (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_RIGHT))))
+                (local.set $bottom (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_BOTTOM))))
+                (if (i32.eq (local.get $reference) (i32.const 2)) (then
+                  (local.set $x (f32.add (local.get $x) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_LEFT)))))
+                  (local.set $y (f32.add (local.get $y) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_TOP)))))
+                  (local.set $right (f32.add (local.get $right) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_RIGHT)))))
+                  (local.set $bottom (f32.add (local.get $bottom) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_BOTTOM)))))))))
+              (local.set $width (f32.max (f32.const 0) (f32.sub (local.get $width) (f32.add (local.get $x) (local.get $right)))))
+              (local.set $height (f32.max (f32.const 0) (f32.sub (local.get $height) (f32.add (local.get $y) (local.get $bottom)))))))
+            (if (i32.or (i32.eq (i32.load16_u offset=2 (local.get $clip)) (i32.const 65535))
+              (i32.or (i32.or (f32.ne (local.get $x) (f32.load offset=48 (local.get $clip))) (f32.ne (local.get $y) (f32.load offset=52 (local.get $clip))))
+                (i32.or (f32.ne (local.get $width) (f32.load offset=56 (local.get $clip))) (f32.ne (local.get $height) (f32.load offset=60 (local.get $clip)))))) (then
+              (global.set $svgPathTextLength (i32.const 0))
+              (local.set $coordinate (i32.const 0))
+              (local.set $count (i32.load offset=16 (local.get $definition)))
+              ;; A shape other than a polygon (clip-shapes.watpart); an inset
+              ;; without radii is a rectangle, with no path.
+              (if (call $clipShapeRectangle (local.get $definition) (local.get $clip)
+                    (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
+                    (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height)))
+                (then
+                  (f32.store offset=48 (local.get $clip) (local.get $x)) (f32.store offset=52 (local.get $clip) (local.get $y))
+                  (f32.store offset=56 (local.get $clip) (local.get $width)) (f32.store offset=60 (local.get $clip) (local.get $height))
+                  (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                  (br $nodes)))
+              (i32.store8 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_RECTANGLE)) (i32.const 0))
+              (if (i32.load offset=20 (local.get $definition))
+                (then
+                  (call $clipShapeOutline (local.get $definition) (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
+                    (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height))))
+                (else
+                  (call $clipPolygonOutline (local.get $definition) (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
+                    (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height)))))
+              (local.set $request (call $svgPathOutputReserve (global.get $EngineSvgRequest_SIZE)))
+              (memory.fill (local.get $request) (i32.const 0) (global.get $EngineSvgRequest_SIZE))
+              (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule)) (i32.load offset=8 (local.get $definition)))
+              (local.set $path (call $svgPathEntryFor (global.get $svgPathText) (global.get $svgPathTextLength) (local.get $request) (i32.const 0)))
+              (if (i32.lt_s (local.get $path) (i32.const 0)) (then (unreachable)))
+              (i32.store16 offset=2 (local.get $clip) (local.get $path))
+              (local.set $path (call $svgPathEntry (local.get $path)))
+              (f32.store offset=8 (local.get $clip) (f32.demote_f64 (f64.load offset=48 (local.get $path))))
+              (f32.store offset=12 (local.get $clip) (f32.demote_f64 (f64.load offset=56 (local.get $path))))
+              (f32.store offset=16 (local.get $clip) (f32.demote_f64 (f64.load offset=64 (local.get $path))))
+              (f32.store offset=20 (local.get $clip) (f32.demote_f64 (f64.load offset=72 (local.get $path))))
+              (f32.store offset=48 (local.get $clip) (local.get $x)) (f32.store offset=52 (local.get $clip) (local.get $y))
+              (f32.store offset=56 (local.get $clip) (local.get $width)) (f32.store offset=60 (local.get $clip) (local.get $height))))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $nodes)))
+    ;; The motion paths (offset-motion.watpart) follow the same layout.
+    (call $motionLayout (local.get $nodeCount)))

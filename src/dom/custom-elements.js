@@ -37,10 +37,6 @@ const CUSTOM_CONSTRUCTION_STATES = new Map([
   [layoutConstant("CUSTOM_CONSTRUCTION_COMPLETED"), "completed"],
   [layoutConstant("CUSTOM_CONSTRUCTION_ABORTED"), "aborted"],
 ]);
-const CUSTOM_HOST_QUEUE_ACTIVE = layoutConstant("CUSTOM_HOST_QUEUE_ACTIVE");
-const CUSTOM_HOST_UNFINISHED_CONSTRUCTIONS = layoutConstant("CUSTOM_HOST_UNFINISHED_CONSTRUCTIONS");
-const CUSTOM_HOST_PENDING_REACTIONS = layoutConstant("CUSTOM_HOST_PENDING_REACTIONS");
-const CUSTOM_HOST_CONTEXT_GENERATION = layoutConstant("CUSTOM_HOST_CONTEXT_GENERATION");
 const CUSTOM_OUTCOME_CONSTRUCTED = layoutConstant("CUSTOM_OUTCOME_CONSTRUCTED");
 const CUSTOM_OUTCOME_THREW = layoutConstant("CUSTOM_OUTCOME_THREW");
 const CUSTOM_OUTCOME_OTHER_OBJECT = layoutConstant("CUSTOM_OUTCOME_OTHER_OBJECT");
@@ -51,14 +47,10 @@ const CUSTOM_CONSTRUCTION_INVALID_ELEMENT = layoutConstant("CUSTOM_CONSTRUCTION_
 const CUSTOM_CONSTRUCTION_RESETS = new Set([
   CUSTOM_CONSTRUCTION_FAILED_RESET, CUSTOM_CONSTRUCTION_NOT_SUPPORTED, CUSTOM_CONSTRUCTION_INVALID_ELEMENT,
 ]);
-const CUSTOM_RETURN_COMPLETED = layoutConstant("CUSTOM_RETURN_COMPLETED");
-const CUSTOM_RETURN_FINISHED = layoutConstant("CUSTOM_RETURN_FINISHED");
-const CUSTOM_RETURN_FINISHED_FAILED = layoutConstant("CUSTOM_RETURN_FINISHED_FAILED");
 
 const constructors = new WeakMap();
 const constructorCores = new WeakMap();
 const coreStates = new WeakMap();
-const contexts = new WeakMap();
 const constructions = new WeakMap();
 let constructionCore = sharedDomCore;
 let nextConstructor = 1;
@@ -68,9 +60,6 @@ function coreState(core) {
   if (!state) {
     state = {
       definitions: new Map(),
-      constructionObjects: new Map(),
-      contextObjects: new Map(),
-      hostWaiters: new Map(),
     };
     coreStates.set(core, state);
   }
@@ -104,11 +93,6 @@ function constructorIdentity(constructor) {
     constructors.set(constructor, id);
   }
   return id;
-}
-
-function contextHandle(context, core) {
-  requireCore(core, context?.registry);
-  return contexts.get(context) ?? 0n;
 }
 
 function definitionText(core, id, field) {
@@ -198,6 +182,38 @@ function nextReaction(core, handle, registry) {
   };
 }
 
+// The next reaction of host context `handle` of registry `registry` as
+// [kind, element, definition, name, oldValue, newValue, oldDocument,
+// newDocument, token], with the handles as numbers, or null at the end of
+// the queue. The `dom` swarm module drains its host definitions' reactions
+// through it (src/dom/page.js): with `owner`, the reactions of
+// that owner's definitions (custom_reaction_next_owner).
+export function hostReactionRecord(core, handle, registry, owner = null) {
+  const operation = owner === null ? "custom_reaction_next" : "custom_reaction_next_owner";
+  const pointer = owner === null
+    ? core.status(operation, BigInt(handle), registry)
+    : core.status(operation, BigInt(handle), registry, owner);
+  if (!pointer) return null;
+  const view = core.resultMemory(operation);
+  const string = (field) => {
+    const length = view.getInt32(pointer + field + CUSTOM.STRING_LENGTH, true);
+    if (length === -1) return null;
+    return view.memoryText(core.decoder, view.getUint32(pointer + field + CUSTOM.STRING_POINTER, true), length);
+  };
+  const record = [
+    view.getUint32(pointer + CUSTOM.REACTION_KIND, true),
+    Number(view.getBigUint64(pointer + CUSTOM.REACTION_ELEMENT, true)),
+    view.getUint32(pointer + CUSTOM.REACTION_DEFINITION, true),
+    string(CUSTOM.REACTION_NAME),
+    string(CUSTOM.REACTION_OLD_VALUE),
+    string(CUSTOM.REACTION_NEW_VALUE),
+    Number(view.getBigUint64(pointer + CUSTOM.REACTION_OLD_DOCUMENT, true)),
+    Number(view.getBigUint64(pointer + CUSTOM.REACTION_NEW_DOCUMENT, true)),
+  ];
+  record.push(Number(core.handle("custom_reaction_token", BigInt(handle), registry)));
+  return record;
+}
+
 // The lifecycle callback of each callback reaction kind.
 const callbackNames = new Map([
   [CUSTOM_REACTION_CONNECTED, "connectedCallback"],
@@ -212,27 +228,16 @@ const callbackNames = new Map([
 ]);
 
 // Runs a reaction as component code of its element's document.
-function invokeReaction(reaction, context = null) {
-  return enterComponentCode(reaction.element?.ownerDocument, runReaction, null, [reaction, context]);
+function invokeReaction(reaction) {
+  return enterComponentCode(reaction.element?.ownerDocument, runReaction, null, [reaction]);
 }
 
-function runReaction(reaction, context) {
+function runReaction(reaction) {
   const { definition, element, kind, argumentsList } = reaction;
-  if (kind === CUSTOM_REACTION_UPGRADE) {
-    return definition.host
-      ? definition.registry._constructHostElement(
-        element.ownerDocument,
-        definition,
-        context,
-        element,
-      )
-      : definition.registry._upgradeElement(element, definition);
-  }
+  if (kind === CUSTOM_REACTION_UPGRADE) return definition.registry._upgradeElement(element, definition);
   const name = callbackNames.get(kind);
-  const callbackOf = (callbackName) => definition.host ? definition.callbacks[callbackName] : element[callbackName];
-  const call = (callback) => definition.host
-    ? callback(element, ...argumentsList, context, definition.participant)
-    : callback.apply(element, argumentsList);
+  const callbackOf = (callbackName) => element[callbackName];
+  const call = (callback) => callback.apply(element, argumentsList);
   const callback = callbackOf(name);
   if (typeof callback === "function") return call(callback);
   // HTML "enqueue a custom element callback reaction": without
@@ -483,7 +488,7 @@ function tokenState(token) {
     "custom_construction_state",
     binding.handle,
     binding.registry._coreRegistry,
-    contextHandle(binding.context, core),
+    0n,
   ));
 }
 
@@ -558,122 +563,7 @@ class CustomElementRegistryRuntime {
     }
   }
 
-  _activeReactionContext() {
-    const core = this._domCore;
-    const { contextObjects } = coreState(core);
-    return contextObjects.get(
-      core.handle("custom_host_active", this._coreRegistry),
-    ) ?? null;
-  }
-
-  _validateReactionContext(context) {
-    const core = this._domCore;
-    core.status(
-      "custom_host_validate",
-      this._coreRegistry,
-      contextHandle(context, core),
-    );
-  }
-
-  async _drainHostReactions(context) {
-    const core = this._domCore;
-    const handle = contextHandle(context, core);
-    for (let reaction; (reaction = nextReaction(core, handle, this._coreRegistry));) {
-      let failure;
-      try {
-        await invokeReaction(reaction, context);
-      } catch (error) {
-        failure = { error };
-      }
-      completeReaction(core, handle, this._coreRegistry, reaction, failure);
-    }
-  }
-
-  _setHostDefinitionParticipant(definition, participant) {
-    const core = this._domCore;
-    core.status(
-      "custom_definition_validate",
-      this._coreRegistry,
-      definitionId(core, definition),
-      1,
-    );
-    if (participant === null || participant === undefined) {
-      throw new TypeError("Host custom-element participant binding is invalid");
-    }
-    definition.participant = participant;
-  }
-
-  async _bindingRunHostOperation(callback, reactionContext = null) {
-    const core = this._domCore;
-    const { constructionObjects, contextObjects, hostWaiters } = coreState(core);
-    if (reactionContext !== null) {
-      this._validateReactionContext(reactionContext);
-      return await callback(reactionContext);
-    }
-    const handle = core.handle("custom_host_reserve", this._coreRegistry);
-    let context;
-    let closed = false;
-    try {
-      if (core.handle("custom_host_ready", this._coreRegistry) !== handle) {
-        await new Promise((resolve) => hostWaiters.set(handle, resolve));
-      }
-      core.status("custom_host_begin", this._coreRegistry, handle);
-      hostWaiters.delete(handle);
-      context = Object.freeze({
-        registry: this,
-        generation: Number(handle >> 32n),
-        get closed() {
-          return closed;
-        },
-      });
-      contexts.set(context, handle);
-      contextObjects.set(handle, context);
-      try {
-        return await callback(context);
-      } finally {
-        try {
-          for (
-            let unfinished;
-            (unfinished = core.handle(
-              "custom_host_unfinished",
-              this._coreRegistry,
-              handle,
-            ));
-          ) {
-            this._abortHostToken(constructionObjects.get(unfinished), context);
-          }
-        } finally {
-          await this._drainHostReactions(context);
-        }
-      }
-    } finally {
-      try {
-        if (context) {
-          core.status(
-            "custom_reactions_end",
-            contextHandle(context, core),
-            this._coreRegistry,
-          );
-        } else core.status("custom_host_cancel", this._coreRegistry, handle);
-      } finally {
-        closed = true;
-        if (context) contextObjects.delete(contextHandle(context, core));
-        hostWaiters.delete(handle);
-        const ready = core.handle("custom_host_ready", this._coreRegistry);
-        hostWaiters.get(ready)?.();
-      }
-    }
-  }
-
-  _installDefinition(
-    name,
-    constructor,
-    extendedTag,
-    observedAttributes,
-    host,
-    callbacks,
-    participant,
-  ) {
+  _installDefinition(name, constructor, extendedTag, observedAttributes) {
     const core = this._domCore;
     const { definitions } = coreState(core);
     const id = core.status(
@@ -681,20 +571,17 @@ class CustomElementRegistryRuntime {
       this._coreRegistry,
       ...core.input(name),
       ...core.nullableInput(extendedTag),
-      constructor === null ? 0 : constructorIdentity(constructor),
-      host ? 1 : 0,
+      constructorIdentity(constructor),
+      0,
     );
-    if (constructor !== null) constructorCores.set(constructor, core);
+    constructorCores.set(constructor, core);
     for (const attribute of observedAttributes) {
       core.status("custom_definition_observe", id, ...core.input(attribute));
     }
     const definition = {
       id,
       constructor,
-      host,
-      callbacks,
       registry: this,
-      participant,
       get name() {
         return definitionText(core, id, false);
       },
@@ -705,51 +592,21 @@ class CustomElementRegistryRuntime {
     definitions.set(id, definition);
     const waiting = this._waiting.get(name);
     if (waiting) {
-      waiting.resolve(host ? definition : constructor);
+      waiting.resolve(constructor);
       this._waiting.delete(name);
     }
     return definition;
   }
 
-  async _bindingDefineHost(input, reactionContext = null) {
-    return await this.runHostOperation(async (context) => {
-      if (input.participant === null || input.participant === undefined) {
-        throw new TypeError(
-          "Host custom-element definitions require a participant",
-        );
-      }
-      const definition = this._installDefinition(
-        String(input.name),
-        null,
-        null,
-        input.observedAttributes.map(String),
-        true,
-        {
-          construct: input.construct,
-          connectedCallback: input.connected,
-          disconnectedCallback: input.disconnected,
-          attributeChangedCallback: input.attributeChanged,
-          adoptedCallback: input.adopted,
-        },
-        input.participant,
-      );
-      for (const document of this._documents()) {
-        await this.upgradeHost(document, context);
-      }
-      return definition;
-    }, reactionContext);
-  }
-
-  _beginConstruction(element, definition, context, mode) {
+  _beginConstruction(element, definition, mode) {
     const core = this._domCore;
-    const { constructionObjects } = coreState(core);
     requireCore(core, element);
     const handle = core.handle(
       "custom_construction_begin",
       this._coreRegistry,
       definitionId(core, definition),
       element._coreHandle,
-      contextHandle(context, core),
+      0n,
       mode,
     );
     if (!handle) return null;
@@ -758,7 +615,6 @@ class CustomElementRegistryRuntime {
       registry: this,
       definition,
       element,
-      context,
       claim: 0n,
       originalPrototype: Object.getPrototypeOf(element),
     };
@@ -768,242 +624,20 @@ class CustomElementRegistryRuntime {
       },
     });
     constructions.set(token, binding);
-    constructionObjects.set(handle, token);
     element._notifyMutation("state", "defined");
     return token;
   }
 
   _releaseConstruction(token) {
     const core = this._domCore;
-    const { constructionObjects } = coreState(core);
     const binding = constructionBinding(token, this);
     binding.terminal = tokenState(token);
     core.status(
       "custom_construction_release",
       binding.handle,
       this._coreRegistry,
-      contextHandle(binding.context, core),
+      0n,
     );
-    constructionObjects.delete(binding.handle);
-  }
-
-  async _constructHostElement(
-    document,
-    definition,
-    reactionContext,
-    existingElement = null,
-  ) {
-    const core = this._domCore;
-    requireCore(core, document);
-    this._validateReactionContext(reactionContext);
-    const element = existingElement ??
-      document._createUncustomizedElement(definition.name);
-    const token = this._beginConstruction(
-      element,
-      definition,
-      reactionContext,
-      2,
-    );
-    if (!token) return element;
-    const binding = constructions.get(token);
-    binding.invoked = true;
-    let failure;
-    try {
-      await definition.callbacks.construct({
-        definition,
-        constructionToken: token,
-        node: element,
-        reactionContext,
-        participant: definition.participant,
-      });
-    } catch (error) {
-      failure = { error };
-    }
-    try {
-      const result = core.status(
-        "custom_construction_return",
-        binding.handle,
-        this._coreRegistry,
-        contextHandle(reactionContext, core),
-        failure ? CUSTOM_OUTCOME_THREW : CUSTOM_OUTCOME_CONSTRUCTED,
-      );
-      if (result === CUSTOM_RETURN_FINISHED || result === CUSTOM_RETURN_FINISHED_FAILED) {
-        applyConstructionResult(binding, CUSTOM_CONSTRUCTION_FAILED_RESET);
-      }
-      if (result !== CUSTOM_RETURN_COMPLETED) {
-        this._reportException(
-          failure ? failure.error : new Error(
-            "Host custom-element constructor did not complete its token",
-          ),
-        );
-      }
-    } finally {
-      this._releaseConstruction(token);
-    }
-    return element;
-  }
-
-  _completeHostToken(token, reactionContext) {
-    const core = this._domCore;
-    const binding = constructionBinding(token, this);
-    const result = core.status(
-      "custom_construction_complete",
-      binding?.handle ?? 0n,
-      this._coreRegistry,
-      contextHandle(reactionContext, core),
-      binding?.claim ?? 0n,
-      CUSTOM_OUTCOME_CONSTRUCTED,
-    );
-    applyConstructionResult(binding, result);
-    // The invoking host constructor still owns its continuation until it returns.
-    if (!binding.invoked) this._releaseConstruction(token);
-  }
-
-  _abortHostToken(token, reactionContext) {
-    const core = this._domCore;
-    const binding = constructionBinding(token, this);
-    const result = core.status(
-      "custom_construction_abort",
-      binding?.handle ?? 0n,
-      this._coreRegistry,
-      contextHandle(reactionContext, core),
-      binding?.claim ?? 0n,
-    );
-    applyConstructionResult(binding, result);
-    if (!binding.invoked) this._releaseConstruction(token);
-  }
-
-  async _bindingCreateHostElement(document, localName, reactionContext) {
-    const core = this._domCore;
-    const { definitions } = coreState(core);
-    requireCore(core, document);
-    const id = core.status(
-      "custom_registry_match",
-      this._coreRegistry,
-      ...core.input(localName),
-      0,
-      0,
-      1,
-    );
-    const definition = definitions.get(id);
-    return definition
-      ? await this._constructHostElement(document, definition, reactionContext)
-      : document.createElement(localName);
-  }
-
-  _bindingUpgradeHost(root, reactionContext) {
-    this._validateReactionContext(reactionContext);
-    this.upgrade(root);
-  }
-
-  async _bindingBeginHostConstruction(definition, reactionContext = null) {
-    const core = this._domCore;
-    core.status(
-      "custom_definition_validate",
-      this._coreRegistry,
-      definitionId(core, definition),
-      1,
-    );
-    if (reactionContext !== null) {
-      this._validateReactionContext(reactionContext);
-      const document = core.wrapperFor(
-        core.handle("custom_registry_first_document", this._coreRegistry),
-      );
-      const element = document._createUncustomizedElement(definition.name);
-      const token = this._beginConstruction(
-        element,
-        definition,
-        reactionContext,
-        2,
-      );
-      this.claimHostConstruction(token, definition, reactionContext);
-      return {
-        definition,
-        constructionToken: token,
-        node: element,
-        reactionContext,
-      };
-    }
-    let reserve;
-    const result = new Promise((resolve, reject) =>
-      reserve = { resolve, reject }
-    );
-    let finish;
-    const finished = new Promise((resolve, reject) =>
-      finish = { resolve, reject }
-    );
-    this.runHostOperation(async (context) => {
-      const started = await this.beginHostConstruction(definition, context);
-      const binding = constructions.get(started.constructionToken);
-      binding.splitOwner = true;
-      binding.operationFinished = finished;
-      const completion = new Promise((resolve) =>
-        binding.finishSplit = resolve
-      );
-      reserve.resolve(started);
-      await completion;
-    }).then(finish.resolve, (error) => {
-      finish.reject(error);
-      reserve.reject(error);
-    });
-    return await result;
-  }
-
-  _bindingClaimHostConstruction(token, definition, reactionContext) {
-    const core = this._domCore;
-    const binding = constructionBinding(token, this);
-    const claim = core.handle(
-      "custom_construction_claim",
-      binding?.handle ?? 0n,
-      this._coreRegistry,
-      definitionId(core, definition),
-      contextHandle(reactionContext, core),
-    );
-    binding.claim = claim;
-    return {
-      definition,
-      constructionToken: token,
-      node: binding.element,
-      reactionContext,
-    };
-  }
-
-  async _bindingCompleteHostConstruction(token, reactionContext) {
-    this._completeHostToken(token, reactionContext);
-    const binding = constructions.get(token);
-    if (binding.splitOwner) {
-      binding.finishSplit();
-      await binding.operationFinished;
-    }
-  }
-
-  async _bindingAbortHostConstruction(token, reactionContext) {
-    this._abortHostToken(token, reactionContext);
-    const binding = constructions.get(token);
-    if (binding.splitOwner) {
-      binding.finishSplit();
-      await binding.operationFinished;
-    }
-  }
-
-  _bindingInspectHostOperations() {
-    const core = this._domCore;
-    return Object.freeze({
-      queueDepth: core.status("custom_host_inspect", this._coreRegistry, CUSTOM_HOST_QUEUE_ACTIVE),
-      activeContextGeneration:
-        (core.status("custom_host_inspect", this._coreRegistry, CUSTOM_HOST_CONTEXT_GENERATION) >>> 0) ||
-        null,
-      unfinishedConstructionCount: core.status(
-        "custom_host_inspect",
-        this._coreRegistry,
-        CUSTOM_HOST_UNFINISHED_CONSTRUCTIONS,
-      ),
-      pendingReactionCount: core.status(
-        "custom_host_inspect",
-        this._coreRegistry,
-        CUSTOM_HOST_PENDING_REACTIONS,
-      ),
-    });
   }
 
   _bindingDefine(normalizedName, constructor, options) {
@@ -1019,9 +653,6 @@ class CustomElementRegistryRuntime {
       constructor,
       extendedTag,
       Array.isArray(observed) ? observed.map(String) : [],
-      false,
-      null,
-      null,
     );
     if (formAssociated) this._domCore.status("custom_definition_form_associated", definition.id);
     for (const document of this._documents()) this.upgrade(document);
@@ -1083,7 +714,7 @@ class CustomElementRegistryRuntime {
     if (id) {
       const definition = definitions.get(id);
       return Promise.resolve(
-        definition.host ? definition : definition.constructor,
+        definition.constructor,
       );
     }
     let waiting = this._waiting.get(normalizedName);
@@ -1116,7 +747,6 @@ class CustomElementRegistryRuntime {
       const token = this._beginConstruction(
         element,
         definition,
-        null,
         construction ? 1 : 0,
       );
       if (!token) return element;

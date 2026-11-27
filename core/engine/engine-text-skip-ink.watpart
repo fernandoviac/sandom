@@ -1,0 +1,310 @@
+  ;; ---- text-decoration-skip-ink (CSS Text Decoration 4, 2.6) ----
+  ;;
+  ;; An underline or an overline of skip-ink auto or all has a gap where a
+  ;; glyph outline crosses the line's band, as Blink's
+  ;; TextPainter::ClipDecorationLine paints it. The band is the bounds of
+  ;; the painted decoration (both lines of double, the waves of wavy; the
+  ;; middle row of a dotted or dashed stroke), less half a pixel at the
+  ;; top and at the bottom. Each glyph gives one intercept: the leftmost
+  ;; and the rightmost x of its outline inside the band (Skia's
+  ;; SkTextBlob::getIntercepts). The gap is the intercept widened on each
+  ;; side by the decoration's resolved thickness (a tenth of the font size
+  ;; for auto), at most 13 px (kDecorationClipMaxDilation), its edges
+  ;; rounded to whole pixels (Blink clips the decoration out of a
+  ;; rectangle without antialiasing). For auto, a glyph of a character
+  ;; that CanTextDecorationSkipInk refuses gives no intercept: a solidus,
+  ;; a reverse solidus, a low line, a CJK ideograph or symbol (the CJK
+  ;; class of engine-justification-data.watpart), Hangul and Linear B
+  ;; ideograms; all takes the intercepts of every glyph. A line-through
+  ;; has no gaps.
+  ;;
+  ;; $emitTextDecorations sets the glyph context of the span; the
+  ;; decoration painters of $emitTextDecorationLine collect the gaps
+  ;; ($skipInkCollect) and paint around them ($skipInkRect,
+  ;; $skipInkStrokeSegment).
+
+  ;; The glyph context: the span's glyph buffer entries (positions in the
+  ;; units of the node's primary face), its node, its origin and baseline,
+  ;; its font size and the raw upem of its primary face.
+  (global $skipInkNode (mut i32) (i32.const 0))
+  (global $skipInkGlyphStart (mut i32) (i32.const 0))
+  (global $skipInkGlyphCount (mut i32) (i32.const 0))
+  (global $skipInkOriginX (mut f32) (f32.const 0))
+  (global $skipInkBaselineY (mut f32) (f32.const 0))
+  (global $skipInkFontSize (mut f32) (f32.const 0))
+  (global $skipInkPrimaryUpem (mut f32) (f32.const 0))
+
+  ;; The gaps of the line being painted: $skipInkGapCount pairs of f32
+  ;; (left, right), ordered by left, none overlapping.
+  (global $skipInkGaps (mut i32) (i32.const 0))
+  (global $skipInkGapCapacity (mut i32) (i32.const 0))
+  (global $skipInkGapCount (mut i32) (i32.const 0))
+
+  ;; While $skipInkActive, the outline draw callbacks
+  ;; (engine-color-glyph.watpart) measure the outline inside the band
+  ;; [$skipInkLow, $skipInkHigh] (outline units, y up) instead of its box:
+  ;; the least and the greatest x + $skipInkLean y of the outline there.
+  (global $skipInkActive (mut i32) (i32.const 0))
+  (global $skipInkLow (mut f64) (f64.const 0))
+  (global $skipInkHigh (mut f64) (f64.const 0))
+  (global $skipInkLean (mut f64) (f64.const 0))
+  (global $skipInkHit (mut i32) (i32.const 0))
+  (global $skipInkMinX (mut f64) (f64.const 0))
+  (global $skipInkMaxX (mut f64) (f64.const 0))
+
+  ;; Adds the part of the segment (x0, y0)-(x1, y1) inside the band.
+  (func $skipInkSegment (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64)
+    (local $dy f64) (local $from f64) (local $to f64) (local $a f64) (local $b f64)
+    (if (i32.and (f64.lt (local.get $y0) (global.get $skipInkLow)) (f64.lt (local.get $y1) (global.get $skipInkLow)))
+      (then (return)))
+    (if (i32.and (f64.gt (local.get $y0) (global.get $skipInkHigh)) (f64.gt (local.get $y1) (global.get $skipInkHigh)))
+      (then (return)))
+    (local.set $dy (f64.sub (local.get $y1) (local.get $y0)))
+    (local.set $to (f64.const 1))
+    (if (f64.ne (local.get $dy) (f64.const 0))
+      (then
+        (local.set $a (f64.div (f64.sub (global.get $skipInkLow) (local.get $y0)) (local.get $dy)))
+        (local.set $b (f64.div (f64.sub (global.get $skipInkHigh) (local.get $y0)) (local.get $dy)))
+        (local.set $from (f64.max (f64.const 0) (f64.min (local.get $a) (local.get $b))))
+        (local.set $to (f64.min (f64.const 1) (f64.max (local.get $a) (local.get $b))))
+        (if (f64.gt (local.get $from) (local.get $to)) (then (return)))))
+    (call $skipInkPoint
+      (f64.add (local.get $x0) (f64.mul (f64.sub (local.get $x1) (local.get $x0)) (local.get $from)))
+      (f64.add (local.get $y0) (f64.mul (local.get $dy) (local.get $from))))
+    (call $skipInkPoint
+      (f64.add (local.get $x0) (f64.mul (f64.sub (local.get $x1) (local.get $x0)) (local.get $to)))
+      (f64.add (local.get $y0) (f64.mul (local.get $dy) (local.get $to)))))
+  (func $skipInkPoint (param $x f64) (param $y f64)
+    (local $value f64)
+    (local.set $value (f64.add (local.get $x) (f64.mul (global.get $skipInkLean) (local.get $y))))
+    (if (i32.eqz (global.get $skipInkHit))
+      (then
+        (global.set $skipInkHit (i32.const 1))
+        (global.set $skipInkMinX (local.get $value))
+        (global.set $skipInkMaxX (local.get $value))
+        (return)))
+    (global.set $skipInkMinX (f64.min (global.get $skipInkMinX) (local.get $value)))
+    (global.set $skipInkMaxX (f64.max (global.get $skipInkMaxX) (local.get $value))))
+  ;; A quadratic (cubic when $cubic) curve from the current point, as 16
+  ;; straight segments.
+  (func $skipInkCurve (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64)
+    (param $x3 f64) (param $y3 f64) (param $cubic i32)
+    (local $step i32) (local $t f64) (local $x f64) (local $y f64) (local $px f64) (local $py f64)
+    (local.set $px (global.get $cgCurX))
+    (local.set $py (global.get $cgCurY))
+    (loop $steps
+      (local.set $step (i32.add (local.get $step) (i32.const 1)))
+      (local.set $t (f64.div (f64.convert_i32_u (local.get $step)) (f64.const 16)))
+      (if (local.get $cubic)
+        (then
+          (local.set $x (call $cgCubic (global.get $cgCurX) (local.get $x1) (local.get $x2) (local.get $x3) (local.get $t)))
+          (local.set $y (call $cgCubic (global.get $cgCurY) (local.get $y1) (local.get $y2) (local.get $y3) (local.get $t))))
+        (else
+          (local.set $x (call $cgQuadratic (global.get $cgCurX) (local.get $x1) (local.get $x2) (local.get $t)))
+          (local.set $y (call $cgQuadratic (global.get $cgCurY) (local.get $y1) (local.get $y2) (local.get $t)))))
+      (call $skipInkSegment (local.get $px) (local.get $py) (local.get $x) (local.get $y))
+      (local.set $px (local.get $x))
+      (local.set $py (local.get $y))
+      (br_if $steps (i32.lt_u (local.get $step) (i32.const 16)))))
+
+  ;; Whether Blink's CanTextDecorationSkipInk accepts the character.
+  (func $skipInkCharacter (param $scalar i32) (result i32)
+    (if (i32.or (i32.or (i32.eq (local.get $scalar) (i32.const 0x2F)) (i32.eq (local.get $scalar) (i32.const 0x5C)))
+          (i32.eq (local.get $scalar) (i32.const 0x5F)))
+      (then (return (i32.const 0))))
+    (if (i32.eq (call $justificationClass (local.get $scalar)) (global.get $JUSTIFY_CLASS_CJK))
+      (then (return (i32.const 0))))
+    ;; Hangul Jamo, Hangul Compatibility Jamo, Hangul Jamo Extended-A,
+    ;; Hangul Syllables with Hangul Jamo Extended-B, Linear B Ideograms.
+    (i32.eqz (i32.or
+      (i32.or
+        (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x1100)) (i32.const 0x100))
+        (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x3130)) (i32.const 0x60)))
+      (i32.or
+        (i32.or
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0xA960)) (i32.const 0x20))
+          (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0xAC00)) (i32.const 0x2C00)))
+        (i32.lt_u (i32.sub (local.get $scalar) (i32.const 0x10080)) (i32.const 0x80))))))
+
+  ;; Sets the glyph context: the $count glyphs from the glyph cursor of
+  ;; the text node at $nodePtr, at $originX on the baseline $baselineY.
+  (func $skipInkSpan (param $nodePtr i32) (param $count i32) (param $originX f32) (param $baselineY f32)
+    (param $fontSize f32) (param $upem i32)
+    (global.set $skipInkNode (local.get $nodePtr))
+    (global.set $skipInkGlyphStart (global.get $glyphCursor))
+    (global.set $skipInkGlyphCount (local.get $count))
+    (global.set $skipInkOriginX (local.get $originX))
+    (global.set $skipInkBaselineY (local.get $baselineY))
+    (global.set $skipInkFontSize (local.get $fontSize))
+    (global.set $skipInkPrimaryUpem (f32.div (f32.convert_i32_u (local.get $upem))
+      (f32.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION)))))
+
+  ;; Collects the gaps of decoration line $line (0 underline, 2 overline)
+  ;; of the span, whose painted bounds run from $top to $bottom, of
+  ;; thickness $thickness. A line-through, a line of skip-ink none and a
+  ;; span without glyphs have none.
+  (func $skipInkCollect (param $line i32) (param $top f32) (param $bottom f32) (param $thickness f32)
+    (local $mode i32) (local $text i32) (local $index i32) (local $glyph i32) (local $glyphId i32)
+    (local $font i32) (local $face i32) (local $entry i32) (local $size f32) (local $scale f32)
+    (local $origin f32) (local $dilation f32) (local $left f32) (local $right f32) (local $inkX f32) (local $inkY f32)
+    (global.set $skipInkGapCount (i32.const 0))
+    (if (i32.eq (local.get $line) (i32.const 1)) (then (return)))
+    (local.set $mode (i32.load8_u (i32.add (global.get $skipInkNode) (global.get $NODE_TEXT_DECORATION_SKIP_INK))))
+    (if (i32.eq (local.get $mode) (global.get $TEXT_DECORATION_SKIP_INK_NONE)) (then (return)))
+    (if (i32.eqz (global.get $skipInkGlyphCount)) (then (return)))
+    ;; Blink's band: the bounds less half a pixel at each edge.
+    (local.set $top (f32.add (local.get $top) (f32.const 0.5)))
+    (local.set $bottom (f32.sub (local.get $bottom) (f32.const 0.5)))
+    (if (f32.lt (local.get $bottom) (local.get $top)) (then (return)))
+    (local.set $dilation (f32.min (local.get $thickness) (f32.const 13)))
+    (local.set $text (i32.load (i32.add
+      (call $textRunPtrOf (i32.div_u (i32.sub (global.get $skipInkNode) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE)))
+      (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (global.get $skipInkGlyphCount)))
+      (local.set $glyph (i32.add (global.get $skipInkGlyphStart) (i32.mul (local.get $index) (global.get $GLYPH_ENTRY_SIZE))))
+      (local.set $glyphId (i32.load16_u (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_ID))))
+      (block $skip
+        (br_if $skip (i32.eq (local.get $glyphId) (global.get $GLYPH_ID_INVISIBLE)))
+        (br_if $skip (i32.and (i32.ne (local.get $mode) (global.get $TEXT_DECORATION_SKIP_INK_ALL))
+          (i32.eqz (call $skipInkCharacter (call $bidiUtf8CodePoint (i32.add (local.get $text)
+            (i32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_START)))))))))
+        (local.set $font (call $nodePrimaryFont (global.get $skipInkNode)))
+        (if (call $nodeHasGlyphFaces (global.get $skipInkNode))
+          (then (local.set $font (call $glyphFontAt (local.get $index)))))
+        (local.set $face (i32.and (local.get $font) (global.get $SHAPED_GLYPH_FONT_INDEX)))
+        (local.set $entry (call $fontTableEntry (local.get $face)))
+        ;; The size the glyph paints at: a synthesized small capital has its
+        ;; own (as $emitTextCommandParts paints it).
+        (local.set $size (call $usedFontSizeForFace (global.get $skipInkNode) (local.get $face)))
+        (if (i32.and (local.get $font) (global.get $SHAPED_GLYPH_FONT_SYNTHESIZED))
+          (then (local.set $size (call $effectiveFontSize (call $shapeCapsSynthesizedSize (global.get $skipInkNode))))))
+        ;; Pixels per outline unit.
+        (local.set $scale (f32.div (local.get $size)
+          (f32.convert_i32_u (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_UPEM))))))
+        (br_if $skip (i32.eqz (f32.gt (local.get $scale) (f32.const 0))))
+        ;; The glyph sits at its pen plus its ink offset (y up).
+        (local.set $inkX (f32.div (f32.mul (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_X)))
+          (global.get $skipInkFontSize)) (global.get $skipInkPrimaryUpem)))
+        (local.set $inkY (f32.div (f32.mul (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_Y)))
+          (global.get $skipInkFontSize)) (global.get $skipInkPrimaryUpem)))
+        (global.set $skipInkLow (f64.promote_f32 (f32.div
+          (f32.sub (f32.sub (global.get $skipInkBaselineY) (local.get $inkY)) (local.get $bottom)) (local.get $scale))))
+        (global.set $skipInkHigh (f64.promote_f32 (f32.div
+          (f32.sub (f32.sub (global.get $skipInkBaselineY) (local.get $inkY)) (local.get $top)) (local.get $scale))))
+        ;; The raster plan's synthetic oblique leans a styled run of a face
+        ;; without an italic by a quarter of the height.
+        (global.set $skipInkLean (f64.const 0))
+        (if (i32.and
+              (i32.eq (call $paintFontStyle (global.get $skipInkNode)) (i32.const 1))
+              (i32.eqz (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_ITALIC)))))
+          (then (global.set $skipInkLean (f64.const 0.25))))
+        (global.set $skipInkHit (i32.const 0))
+        (global.set $skipInkActive (i32.const 1))
+        (call $hb_font_draw_glyph (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR)))
+          (local.get $glyphId) (global.get $colorDrawFunctions) (i32.const 0))
+        (global.set $skipInkActive (i32.const 0))
+        (br_if $skip (i32.eqz (global.get $skipInkHit)))
+        ;; The lean is about the baseline: a raised glyph moves right.
+        (local.set $origin (f32.add (f32.add (global.get $skipInkOriginX)
+          (f32.div (f32.mul (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET))) (global.get $skipInkFontSize))
+            (global.get $skipInkPrimaryUpem)))
+          (f32.add (local.get $inkX) (f32.mul (f32.demote_f64 (global.get $skipInkLean)) (local.get $inkY)))))
+        ;; Skia rounds the edges of a clip without antialiasing half up.
+        (local.set $left (f32.floor (f32.add (f32.sub
+          (f32.add (local.get $origin) (f32.mul (f32.demote_f64 (global.get $skipInkMinX)) (local.get $scale)))
+          (local.get $dilation)) (f32.const 0.5))))
+        (local.set $right (f32.floor (f32.add (f32.add
+          (f32.add (local.get $origin) (f32.mul (f32.demote_f64 (global.get $skipInkMaxX)) (local.get $scale)))
+          (local.get $dilation)) (f32.const 0.5))))
+        (call $skipInkAddGap (local.get $left) (local.get $right)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs))))
+
+  ;; Adds the gap [$left, $right], merged with the gaps it overlaps, in
+  ;; the order of the left edges.
+  (func $skipInkAddGap (param $left f32) (param $right f32)
+    (local $at i32) (local $pair i32) (local $next i32) (local $grown i32)
+    (if (i32.ge_u (global.get $skipInkGapCount) (global.get $skipInkGapCapacity))
+      (then
+        (local.set $grown (call $cgAllocate (i32.shl (i32.add (global.get $skipInkGapCapacity) (i32.const 64)) (i32.const 3))))
+        (if (global.get $skipInkGaps)
+          (then
+            (memory.copy (local.get $grown) (global.get $skipInkGaps) (i32.shl (global.get $skipInkGapCount) (i32.const 3)))
+            (call $hb_free (global.get $skipInkGaps))))
+        (global.set $skipInkGaps (local.get $grown))
+        (global.set $skipInkGapCapacity (i32.add (global.get $skipInkGapCapacity) (i32.const 64)))))
+    ;; The first gap whose left edge is past $left.
+    (block $found (loop $scan
+      (br_if $found (i32.ge_u (local.get $at) (global.get $skipInkGapCount)))
+      (br_if $found (f32.gt (f32.load (i32.add (global.get $skipInkGaps) (i32.shl (local.get $at) (i32.const 3)))) (local.get $left)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $scan)))
+    (local.set $pair (i32.add (global.get $skipInkGaps) (i32.shl (local.get $at) (i32.const 3))))
+    (memory.copy (i32.add (local.get $pair) (i32.const 8)) (local.get $pair)
+      (i32.shl (i32.sub (global.get $skipInkGapCount) (local.get $at)) (i32.const 3)))
+    (f32.store (local.get $pair) (local.get $left))
+    (f32.store offset=4 (local.get $pair) (local.get $right))
+    (global.set $skipInkGapCount (i32.add (global.get $skipInkGapCount) (i32.const 1)))
+    ;; Merge from the gap before the new one.
+    (if (local.get $at) (then (local.set $at (i32.sub (local.get $at) (i32.const 1)))))
+    (block $merged (loop $merge
+      (local.set $next (i32.add (local.get $at) (i32.const 1)))
+      (br_if $merged (i32.ge_u (local.get $next) (global.get $skipInkGapCount)))
+      (local.set $pair (i32.add (global.get $skipInkGaps) (i32.shl (local.get $at) (i32.const 3))))
+      (if (f32.lt (f32.load offset=4 (local.get $pair)) (f32.load offset=8 (local.get $pair)))
+        (then
+          (local.set $at (local.get $next))
+          (br $merge)))
+      (f32.store offset=4 (local.get $pair) (f32.max (f32.load offset=4 (local.get $pair)) (f32.load offset=12 (local.get $pair))))
+      (memory.copy (i32.add (local.get $pair) (i32.const 8)) (i32.add (local.get $pair) (i32.const 16))
+        (i32.shl (i32.sub (global.get $skipInkGapCount) (i32.add (local.get $next) (i32.const 1))) (i32.const 3)))
+      (global.set $skipInkGapCount (i32.sub (global.get $skipInkGapCount) (i32.const 1)))
+      (br $merge))))
+
+  ;; Paints the decoration rectangle around the gaps.
+  (func $skipInkRect (param $nodePtr i32) (param $x f32) (param $y f32) (param $w f32) (param $h f32) (param $color i32)
+    (local $cursor f32) (local $end f32) (local $index i32) (local $pair i32)
+    (local.set $cursor (local.get $x))
+    (local.set $end (f32.add (local.get $x) (local.get $w)))
+    (block $done (loop $gaps
+      (br_if $done (i32.ge_u (local.get $index) (global.get $skipInkGapCount)))
+      (local.set $pair (i32.add (global.get $skipInkGaps) (i32.shl (local.get $index) (i32.const 3))))
+      (br_if $done (f32.ge (f32.load (local.get $pair)) (local.get $end)))
+      (if (f32.gt (f32.load (local.get $pair)) (local.get $cursor))
+        (then (call $emitTextDecorationRectColor (local.get $nodePtr) (local.get $cursor) (local.get $y)
+          (f32.sub (f32.load (local.get $pair)) (local.get $cursor)) (local.get $h) (local.get $color))))
+      (local.set $cursor (f32.max (local.get $cursor) (f32.load offset=4 (local.get $pair))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $gaps)))
+    (if (f32.lt (local.get $cursor) (local.get $end))
+      (then (call $emitTextDecorationRectColor (local.get $nodePtr) (local.get $cursor) (local.get $y)
+        (f32.sub (local.get $end) (local.get $cursor)) (local.get $h) (local.get $color)))))
+
+  ;; Paints the wave segment (x0, y0)-(x1, y1), x0 <= x1, around the gaps.
+  (func $skipInkStrokeSegment (param $x0 f32) (param $y0 f32) (param $x1 f32) (param $y1 f32) (param $width f32) (param $color i32)
+    (local $cursor f32) (local $index i32) (local $pair i32) (local $slope f32)
+    (local.set $cursor (local.get $x0))
+    (if (f32.gt (local.get $x1) (local.get $x0))
+      (then (local.set $slope (f32.div (f32.sub (local.get $y1) (local.get $y0)) (f32.sub (local.get $x1) (local.get $x0))))))
+    (block $done (loop $gaps
+      (br_if $done (i32.ge_u (local.get $index) (global.get $skipInkGapCount)))
+      (local.set $pair (i32.add (global.get $skipInkGaps) (i32.shl (local.get $index) (i32.const 3))))
+      (br_if $done (f32.ge (f32.load (local.get $pair)) (local.get $x1)))
+      (if (f32.gt (f32.load (local.get $pair)) (local.get $cursor))
+        (then (call $skipInkStrokePart (local.get $x0) (local.get $y0) (local.get $slope)
+          (local.get $cursor) (f32.load (local.get $pair)) (local.get $width) (local.get $color))))
+      (local.set $cursor (f32.max (local.get $cursor) (f32.load offset=4 (local.get $pair))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $gaps)))
+    (if (f32.lt (local.get $cursor) (local.get $x1))
+      (then (call $skipInkStrokePart (local.get $x0) (local.get $y0) (local.get $slope)
+        (local.get $cursor) (local.get $x1) (local.get $width) (local.get $color)))))
+  (func $skipInkStrokePart (param $x0 f32) (param $y0 f32) (param $slope f32) (param $from f32) (param $to f32)
+    (param $width f32) (param $color i32)
+    (call $paintStrokeSegment
+      (local.get $from) (f32.add (local.get $y0) (f32.mul (local.get $slope) (f32.sub (local.get $from) (local.get $x0))))
+      (local.get $to) (f32.add (local.get $y0) (f32.mul (local.get $slope) (f32.sub (local.get $to) (local.get $x0))))
+      (local.get $width)
+      (f32.load (local.get $color)) (f32.load offset=4 (local.get $color))
+      (f32.load offset=8 (local.get $color)) (f32.load offset=12 (local.get $color))))

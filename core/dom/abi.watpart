@@ -1,0 +1,263 @@
+  (global $abiVersion i32 (i32.const 1))
+  ;; The error kind and the output registers are also exported as globals,
+  ;; so a host reads them after each operation without a call.
+  (global $errorKind (export "abi_error_kind_value") (mut i32) (i32.const 0))
+  (global $errorPointer (mut i32) (i32.const 0))
+  (global $errorLength (mut i32) (i32.const 0))
+  (global $errorDetailA (mut i32) (i32.const 0))
+  (global $errorDetailB (mut i32) (i32.const 0))
+  ;; 1 when the error message is complete: abi_error_report adds no details.
+  (global $errorRaw (mut i32) (i32.const 0))
+  ;; The output registers. An operation begins with no output: the pointer
+  ;; holds $OUTPUT_NONE, an address that no output starts at, and the
+  ;; length 0. An operation that sets its output, empty or not, replaces
+  ;; the pointer, so a host tells an operation that produced no output from
+  ;; one that produced an empty one.
+  (global $OUTPUT_NONE (export "abi_output_none_value") i32 (i32.const 0x36a5138))
+  (global $outputPointer (export "abi_output_pointer_value") (mut i32) (i32.const 0x36a5138))
+  (global $outputLength (export "abi_output_length_value") (mut i32) (i32.const 0))
+  ;; A TEXT_ROW names UTF-8 text the host and the core exchange: u32
+  ;; pointer, u32 byte length.
+  (global $TEXT_ROW_SIZE i32 (i32.const 8))
+  (global $TEXT_ROW_POINTER i32 (i32.const 0))
+  (global $TEXT_ROW_LENGTH i32 (i32.const 4))
+
+  (func (export "abi_version") (result i32)
+    (global.get $abiVersion))
+
+  (func (export "abi_error_kind") (result i32)
+    (global.get $errorKind))
+
+  (func (export "abi_error_pointer") (result i32)
+    (global.get $errorPointer))
+
+  (func (export "abi_error_length") (result i32)
+    (global.get $errorLength))
+  (func (export "abi_error_detail_a") (result i32)
+    (global.get $errorDetailA))
+
+  (func (export "abi_error_detail_b") (result i32)
+    (global.get $errorDetailB))
+
+
+  (func (export "abi_output_pointer") (result i32)
+    (global.get $outputPointer))
+
+  (func (export "abi_output_length") (result i32)
+    (global.get $outputLength))
+
+  ;; Entry of one host-visible operation. Internal callers of operation
+  ;; bodies use $clearTransientState, which does not rotate transient memory.
+  ;; A wrapper release (node_release) marks the collection due instead
+  ;; of running it: the host's finalizers arrive in batches of thousands
+  ;; between turns, and the mark-sweep walks every node. The next
+  ;; operation collects once.
+  (global $collectDeferred (mut i32) (i32.const 0))
+  ;; A composite operation (font-composite.watpart) calls other exports. Its
+  ;; nested operations clear the error and output registers, and keep the
+  ;; transient memory of the host's inputs and of the composite operation:
+  ;; they neither rotate it nor collect nodes.
+  (global $operationNested (mut i32) (i32.const 0))
+  ;; A change since the last operation (a boundary set, an adoption) can
+  ;; have moved the last boundary out of a document whose disposal waits
+  ;; ($documentDisposalsResume).
+  (func $beginOperation
+    (if (global.get $operationNested) (then (call $clearTransientState) (return)))
+    (call $beginOperationDeferringCollection)
+    (if (global.get $documentDisposalCount) (then (call $documentDisposalsResume)))
+    (if (global.get $collectDeferred)
+      (then
+        (global.set $collectDeferred (i32.const 0))
+        (call $collectUnretainedNodes))))
+  (func $beginOperationDeferringCollection
+    (if (global.get $operationNested) (then (call $clearTransientState) (return)))
+    (global.set $computedPass (i32.add (global.get $computedPass) (i32.const 1)))
+    (global.set $fontResolutionFace (i32.const 0))
+    (global.set $engineBoxNeedsFont (i32.const 0))
+    ;; Declarations parse in no-quirks mode until an entry names the
+    ;; document they belong to ($cssNodeQuirks).
+    (global.set $cssQuirks (i32.const 0))
+    (call $rotateTransient)
+    (call $clearTransientState))
+
+  ;; Counts the clears of the output registers: an output, and every view of
+  ;; it, is valid while this count is the one its operation left.
+  (global $operationSerial (export "abi_operation_serial_value") (mut i32) (i32.const 0))
+  (func $clearTransientState
+    (global.set $operationSerial (i32.add (global.get $operationSerial) (i32.const 1)))
+    ;; Author counter style records are transient (counter-style-rules.watpart).
+    (global.set $counterStyleScope (i32.const 0))
+    (global.set $selectorTargetDocument (i32.const 0))
+    ;; Table column models are transient (selector-columns.watpart).
+    (global.set $selectorColumnTables (i32.const 0))
+    (global.set $errorKind (i32.const 0))
+    (global.set $errorPointer (i32.const 0))
+    (global.set $errorLength (i32.const 0))
+    (global.set $errorDetailA (i32.const 0))
+    (global.set $errorDetailB (i32.const 0))
+    (global.set $errorRaw (i32.const 0))
+    (global.set $outputPointer (global.get $OUTPUT_NONE))
+    (global.set $outputLength (i32.const 0))
+    ;; A query's scoping root lasts for its operation (selectors.watpart).
+    (global.set $selectorScopeRoot (i64.const 0)))
+
+  (func $setError
+    (param $kind i32)
+    (param $pointer i32)
+    (param $length i32)
+    (param $detailA i32)
+    (param $detailB i32)
+    (global.set $errorKind (local.get $kind))
+    (global.set $errorPointer (local.get $pointer))
+    (global.set $errorLength (local.get $length))
+    (global.set $errorDetailA (local.get $detailA))
+    (global.set $errorDetailB (local.get $detailB))
+    (global.set $errorRaw (i32.const 0)))
+
+  ;; As $setError, for a message that is complete without details.
+  (func $setErrorRaw (param $kind i32) (param $pointer i32) (param $length i32)
+    (call $setError (local.get $kind) (local.get $pointer) (local.get $length) (i32.const 0) (i32.const 0))
+    (global.set $errorRaw (i32.const 1)))
+
+  (func (export "abi_clear_transient_state")
+    (call $clearTransientState))
+
+  ;; Error kinds (docs/design/dom-webassembly-core.md#errors).
+  (global $ERROR_KIND_INVALID_ARGUMENT i32 (i32.const 1))
+  (global $ERROR_KIND_INVALID_HANDLE i32 (i32.const 2))
+  (global $ERROR_KIND_STALE_HANDLE i32 (i32.const 3))
+  (global $ERROR_KIND_WRONG_DOCUMENT i32 (i32.const 4))
+  (global $ERROR_KIND_HIERARCHY_REQUEST i32 (i32.const 5))
+  (global $ERROR_KIND_NOT_FOUND i32 (i32.const 6))
+  (global $ERROR_KIND_SYNTAX i32 (i32.const 7))
+  (global $ERROR_KIND_INDEX_SIZE i32 (i32.const 8))
+  (global $ERROR_KIND_INVALID_STATE i32 (i32.const 9))
+  (global $ERROR_KIND_MISSING_RESOURCE i32 (i32.const 10))
+  (global $ERROR_KIND_LIMIT_EXCEEDED i32 (i32.const 11))
+  (global $ERROR_KIND_NAMESPACE i32 (i32.const 12))
+  (global $ERROR_KIND_NOT_SUPPORTED i32 (i32.const 13))
+  (global $ERROR_KIND_RANGE i32 (i32.const 14))
+  (global $ERROR_KIND_NOT_ALLOWED i32 (i32.const 15))
+  (global $ERROR_KIND_BINDING_WRONG_DOCUMENT i32 (i32.const 16))
+  (global $ERROR_KIND_INVALID_NODE_TYPE i32 (i32.const 17))
+  (global $ERROR_KIND_ERROR i32 (i32.const 18))
+  (global $ERROR_KIND_NO_MODIFICATION_ALLOWED i32 (i32.const 19))
+  (global $ERROR_KIND_INVALID_CHARACTER i32 (i32.const 20))
+  (global $ERROR_KIND_IN_USE_ATTRIBUTE i32 (i32.const 21))
+  (global $ERROR_KIND_INVALID_ACCESS i32 (i32.const 22))
+  (global $ERROR_KIND_NOT_FOUND_COMPLETE i32 (i32.const 23))
+  (global $ERROR_KIND_INVALID_STATE_COMPLETE i32 (i32.const 24))
+  (global $ERROR_KIND_SECURITY i32 (i32.const 25))
+
+  ;; The exception a host throws for the error of the last operation.
+  (global $ERROR_CLASS_ERROR i32 (i32.const 0))
+  (global $ERROR_CLASS_TYPE_ERROR i32 (i32.const 1))
+  (global $ERROR_CLASS_RANGE_ERROR i32 (i32.const 2))
+  (global $ERROR_CLASS_DOM_EXCEPTION i32 (i32.const 3))
+
+  (data (i32.const 0x36a5000) ": supplied ")
+  (data (i32.const 0x36a500b) ", live ")
+  (data (i32.const 0x36a5012) ": observed ")
+  (data (i32.const 0x36a501d) ", limit ")
+  (data (i32.const 0x36a5025) "HierarchyRequestError")
+  (data (i32.const 0x36a503a) "InUseAttributeError")
+  (data (i32.const 0x36a504d) "IndexSizeError")
+  (data (i32.const 0x36a505b) "InvalidAccessError")
+  (data (i32.const 0x36a506d) "InvalidCharacterError")
+  (data (i32.const 0x36a5082) "InvalidNodeTypeError")
+  (data (i32.const 0x36a5096) "InvalidStateError")
+  (data (i32.const 0x36a50a7) "NamespaceError")
+  (data (i32.const 0x36a50b5) "NoModificationAllowedError")
+  (data (i32.const 0x36a50cf) "NotAllowedError")
+  (data (i32.const 0x36a50de) "NotFoundError")
+  (data (i32.const 0x36a50eb) "NotSupportedError")
+  (data (i32.const 0x36a50fc) "QuotaExceededError")
+  (data (i32.const 0x36a510e) "SyntaxError")
+  (data (i32.const 0x36a5119) "WrongDocumentError")
+  (data (i32.const 0x36a512b) "SecurityError")
+  ;; $OUTPUT_NONE: a reserved byte, so no other data starts there.
+  (data (i32.const 0x36a5138) "\00")
+
+  ;; Writes the DOMException name of an error kind to the output
+  ;; registers; 0 for a kind without one.
+  (func $abiErrorName (param $kind i32) (result i32)
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_HIERARCHY_REQUEST)) (then (call $setStringOutput (i32.const 0x36a5025) (i32.const 21)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_NOT_FOUND)) (then (call $setStringOutput (i32.const 0x36a50de) (i32.const 13)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_SYNTAX)) (then (call $setStringOutput (i32.const 0x36a510e) (i32.const 11)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_INDEX_SIZE)) (then (call $setStringOutput (i32.const 0x36a504d) (i32.const 14)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_STATE)) (then (call $setStringOutput (i32.const 0x36a5096) (i32.const 17)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_MISSING_RESOURCE)) (then (call $setStringOutput (i32.const 0x36a5096) (i32.const 17)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_LIMIT_EXCEEDED)) (then (call $setStringOutput (i32.const 0x36a50fc) (i32.const 18)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_NAMESPACE)) (then (call $setStringOutput (i32.const 0x36a50a7) (i32.const 14)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_NOT_SUPPORTED)) (then (call $setStringOutput (i32.const 0x36a50eb) (i32.const 17)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_NOT_ALLOWED)) (then (call $setStringOutput (i32.const 0x36a50cf) (i32.const 15)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_BINDING_WRONG_DOCUMENT)) (then (call $setStringOutput (i32.const 0x36a5119) (i32.const 18)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_NODE_TYPE)) (then (call $setStringOutput (i32.const 0x36a5082) (i32.const 20)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_NO_MODIFICATION_ALLOWED)) (then (call $setStringOutput (i32.const 0x36a50b5) (i32.const 26)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_CHARACTER)) (then (call $setStringOutput (i32.const 0x36a506d) (i32.const 21)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_IN_USE_ATTRIBUTE)) (then (call $setStringOutput (i32.const 0x36a503a) (i32.const 19)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_ACCESS)) (then (call $setStringOutput (i32.const 0x36a505b) (i32.const 18)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_NOT_FOUND_COMPLETE)) (then (call $setStringOutput (i32.const 0x36a50de) (i32.const 13)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_STATE_COMPLETE)) (then (call $setStringOutput (i32.const 0x36a5096) (i32.const 17)) (return (i32.const 1))))
+    (if (i32.eq (local.get $kind) (global.get $ERROR_KIND_SECURITY)) (then (call $setStringOutput (i32.const 0x36a512b) (i32.const 13)) (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; Writes a signed decimal at $pointer; returns its byte length.
+  (func $abiWriteSigned (param $pointer i32) (param $value i32) (result i32)
+    (if (i32.ge_s (local.get $value) (i32.const 0))
+      (then (return (call $cascadeWriteDecimal (local.get $pointer) (local.get $value)))))
+    (i32.store8 (local.get $pointer) (i32.const 45))
+    (i32.add (i32.const 1)
+      (call $cascadeWriteDecimal (i32.add (local.get $pointer) (i32.const 1)) (i32.sub (i32.const 0) (local.get $value)))))
+
+  (func $abiAppend (param $pointer i32) (param $source i32) (param $length i32) (result i32)
+    (memory.copy (local.get $pointer) (local.get $source) (local.get $length))
+    (i32.add (local.get $pointer) (local.get $length)))
+
+  ;; The report of the error of the last operation: writes its message to
+  ;; the output registers and returns its ERROR_CLASS. The message names
+  ;; its two details ("supplied, live" for a stale handle, else "observed,
+  ;; limit"), except a RangeError, an ERROR_KIND_ERROR, a kind whose
+  ;; message is complete (13, 16, 17, 19, 23, 24, 25), and a $raw report, whose caller
+  ;; adds the subject itself. Reading leaves the error registers.
+  (func (export "abi_error_report") (param $raw i32) (result i32)
+    (local $kind i32) (local $class i32) (local $start i32) (local $end i32)
+    (local.set $kind (global.get $errorKind))
+    (local.set $class
+      (if (result i32) (i32.or (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_ARGUMENT)) (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_HANDLE)))
+        (then (global.get $ERROR_CLASS_TYPE_ERROR))
+        (else (if (result i32) (i32.eq (local.get $kind) (global.get $ERROR_KIND_RANGE))
+          (then (global.get $ERROR_CLASS_RANGE_ERROR))
+          (else (if (result i32) (i32.eq (local.get $kind) (global.get $ERROR_KIND_ERROR))
+            (then (global.get $ERROR_CLASS_ERROR))
+            (else (select (global.get $ERROR_CLASS_DOM_EXCEPTION) (global.get $ERROR_CLASS_ERROR)
+              (call $abiErrorName (local.get $kind))))))))))
+    (if (i32.or (i32.or (local.get $raw) (global.get $errorRaw))
+        (i32.or (i32.eq (local.get $class) (global.get $ERROR_CLASS_RANGE_ERROR))
+          (i32.or (i32.eq (local.get $kind) (global.get $ERROR_KIND_ERROR))
+            (i32.or (i32.or (i32.eq (local.get $kind) (global.get $ERROR_KIND_BINDING_WRONG_DOCUMENT)) (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_NODE_TYPE)))
+              (i32.or (i32.or (i32.eq (local.get $kind) (global.get $ERROR_KIND_NO_MODIFICATION_ALLOWED)) (i32.eq (local.get $kind) (global.get $ERROR_KIND_NOT_FOUND_COMPLETE)))
+                (i32.or (i32.or (i32.eq (local.get $kind) (global.get $ERROR_KIND_SECURITY)) (i32.eq (local.get $kind) (global.get $ERROR_KIND_NOT_SUPPORTED)))
+                  (i32.eq (local.get $kind) (global.get $ERROR_KIND_INVALID_STATE_COMPLETE))))))))
+      (then
+        (call $setStringOutput (global.get $errorPointer) (global.get $errorLength))
+        (return (local.get $class))))
+    ;; The message, two labels of at most 11 bytes and two signed decimals
+    ;; of at most 11 bytes.
+    (local.set $start (call $allocateTransient (i32.add (global.get $errorLength) (i32.const 44))))
+    (local.set $end (call $abiAppend (local.get $start) (global.get $errorPointer) (global.get $errorLength)))
+    (local.set $end (call $abiAppend (local.get $end)
+      (select (i32.const 0x36a5000) (i32.const 0x36a5012) (i32.eq (local.get $kind) (global.get $ERROR_KIND_STALE_HANDLE))) (i32.const 11)))
+    (local.set $end (i32.add (local.get $end) (call $abiWriteSigned (local.get $end) (global.get $errorDetailA))))
+    (local.set $end
+      (if (result i32) (i32.eq (local.get $kind) (global.get $ERROR_KIND_STALE_HANDLE))
+        (then (call $abiAppend (local.get $end) (i32.const 0x36a500b) (i32.const 7)))
+        (else (call $abiAppend (local.get $end) (i32.const 0x36a501d) (i32.const 8)))))
+    (local.set $end (i32.add (local.get $end) (call $abiWriteSigned (local.get $end) (global.get $errorDetailB))))
+    (call $setStringOutput (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+    (local.get $class))
+
+  ;; Writes the DOMException name of the last operation's error to the
+  ;; output registers.
+  (func (export "abi_error_name") (result i32)
+    (call $abiErrorName (global.get $errorKind)))

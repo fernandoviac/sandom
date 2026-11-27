@@ -6,6 +6,7 @@ import { resetOutput } from "./form-dom.js";
 import { nodeMember } from "./node-members.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 import { activationClock } from "./local-time.js";
+import { inputRunDriver } from "./input-run-driver.js";
 
 const INPUT_ACTIVATION_BLUR = layoutConstant("INPUT_ACTIVATION_BLUR");
 const INPUT_ACTIVATION_REQUEST_SUBMIT = layoutConstant("INPUT_ACTIVATION_REQUEST_SUBMIT");
@@ -89,27 +90,37 @@ function toggleEventInit(core, notification) {
   };
 }
 
+// Claims the core's top layer task `token` (top_layer_task_claim): null
+// when a later change replaced it, else its TOP_LAYER_TASK_* kind, its
+// element and source handles, and its old and new TOGGLE_STATE_* states.
+export function claimTopLayerTask(core, token) {
+  const kind = core.status("top_layer_task_claim", token);
+  if (kind === 0) return null;
+  const view = core.output("top_layer_task_claim");
+  return {
+    kind, element: view.getBigUint64(TOP_LAYER_CLAIM.ELEMENT, true), source: view.getBigUint64(TOP_LAYER_CLAIM.SOURCE, true),
+    oldState: view.getUint32(TOP_LAYER_CLAIM.OLD_STATE, true), newState: view.getUint32(TOP_LAYER_CLAIM.NEW_STATE, true),
+  };
+}
+
 // A task of the core's top layer task queue (a queue task notification,
 // or a details toggle task of details.watpart): the task runs on the
 // document's task queue and asks the core whether it fires.
 export function queueTopLayerTask(core, element, token) {
   documentScripts(nodeMember(element, "ownerDocument")).queueTask(() => {
-    const kind = core.status("top_layer_task_claim", token);
-    if (kind === 0) return;
     // Capture the claim before resolving a wrapper can reenter the core.
-    const view = core.output("top_layer_task_claim");
-    const element = view.getBigUint64(TOP_LAYER_CLAIM.ELEMENT, true);
-    const sourceHandle = view.getBigUint64(TOP_LAYER_CLAIM.SOURCE, true);
-    const oldState = TOGGLE_STATES.get(view.getUint32(TOP_LAYER_CLAIM.OLD_STATE, true));
-    const newState = TOGGLE_STATES.get(view.getUint32(TOP_LAYER_CLAIM.NEW_STATE, true));
-    const target = core.wrapperFor(element);
-    const source = core.wrapperFor(sourceHandle);
-    if (kind === TOP_LAYER_TASK_TOGGLE) {
+    const claim = claimTopLayerTask(core, token);
+    if (claim === null) return;
+    const oldState = TOGGLE_STATES.get(claim.oldState);
+    const newState = TOGGLE_STATES.get(claim.newState);
+    const target = core.wrapperFor(claim.element);
+    const source = core.wrapperFor(claim.source);
+    if (claim.kind === TOP_LAYER_TASK_TOGGLE) {
       dispatchEvent(target, createEvent("toggle", { oldState, newState, source }));
-    } else if (kind === TOP_LAYER_TASK_CLOSE) {
+    } else if (claim.kind === TOP_LAYER_TASK_CLOSE) {
       dispatchEvent(target, createEvent("close"));
     } else {
-      throw new Error(`Unknown top layer task kind ${kind}`);
+      throw new Error(`Unknown top layer task kind ${claim.kind}`);
     }
   });
 }
@@ -118,7 +129,7 @@ export function queueTopLayerTask(core, element, token) {
 const NOTIFICATION = Object.freeze(Object.fromEntries(["SIZE", "KIND", "CODE", "FLAGS", "AUX", "TARGET", "RELATED", "A",
   "B", "C", "D", "RECORD", "SOURCE", "TOKEN"].map((name) => [name, layoutConstant(`INPUT_NOTIFICATION_${name}`)])));
 
-function readNotification(core) {
+export function readNotification(core) {
   const view = core.output("input_run_next");
   // Capture the borrowed record before resolving a wrapper can reenter the core.
   return {
@@ -184,7 +195,7 @@ function followRunHyperlink(core, notification) {
 // Executes one notification; returns its INPUT_OUTCOME.
 // `host` answers what only an input batch's host knows: its events, the
 // scroll owner's surface, the clipboard text and the record hooks.
-function executeNotification(core, notification, host) {
+export function executeNotification(core, notification, host) {
   const { kind, code } = notification;
   if (kind === NOTIFY.EVENT) {
     if (notification.source === SOURCE_BATCH) return host.batchEvent(notification);
@@ -235,7 +246,10 @@ function executeNotification(core, notification, host) {
     } else if (code === EFFECT_FORM_NAVIGATION) {
       queueFormNavigation(core.wrapperFor(notification.target), notification.a);
     } else if (code === EFFECT_TOP_LAYER_TASK) {
-      queueTopLayerTask(core, core.wrapperFor(notification.target), BigInt(notification.a));
+      // A host that dispatches the task's event itself takes the task (the
+      // page of src/dom/page.js).
+      if (host.topLayerTask) host.topLayerTask(notification);
+      else queueTopLayerTask(core, core.wrapperFor(notification.target), BigInt(notification.a));
     } else if (code === EFFECT_RESET_OUTPUT) {
       resetOutput(core.wrapperFor(notification.target));
     } else if (code === EFFECT_SCROLL_INTO_VIEW) {
@@ -304,7 +318,7 @@ export function executeInputRun(core, run, host) {
   }
 }
 
-const activationHost = {
+export const activationHost = {
   batchEvent() { throw new Error("An activation run has no input batch event"); },
   scrolled() { throw new Error("An activation run does not scroll"); },
   clipboard() { throw new Error("An activation run has no clipboard text"); },
@@ -325,10 +339,18 @@ export function executeActivationRun(core, run) {
   executeInputRun(core, run, activationHost);
 }
 
+// A document with a run driver (src/dom/input-run-driver.js) gives the run
+// to it: the focus fixup's blur and system focus of a drone's page.
 export function runInputActivation(node, operation) {
   const core = node._domCore;
-  executeInputRun(core, core.status("input_run_activation_begin", node._coreHandle, operation, activationClock(node)),
-    operation === INPUT_ACTIVATION_CLICK ? clickMethodHost : activationHost);
+  const run = core.status("input_run_activation_begin", node._coreHandle, operation, activationClock(node));
+  const host = operation === INPUT_ACTIVATION_CLICK ? clickMethodHost : activationHost;
+  const driver = inputRunDriver(node.nodeType === 9 ? node : nodeMember(node, "ownerDocument"));
+  if (driver !== null) {
+    driver.start(run, { ...host, ended() {} });
+    return;
+  }
+  executeInputRun(core, run, host);
 }
 
 // The host gives document system focus or takes it away

@@ -1,0 +1,489 @@
+  ;; ---- font-variant-caps synthesis (design/text-rendering.md, "Font features") ----
+  ;; Blink's OpenTypeCapsSupport and HarfBuzzShaper. When the face that
+  ;; shapes a range has the OpenType features of the node's
+  ;; font-variant-caps, the caps pairs of the node's features apply as they
+  ;; are. Else the range shapes as case runs (SmallCapsIterator): a run of
+  ;; characters that change when uppercased, and a run of the other
+  ;; characters. A combining mark stays in the run of the character before
+  ;; it. Each run takes the caps features that the face has in place of
+  ;; the requested ones, an optional case mapping, and an optional
+  ;; synthesized size: the face at round(0.7 × font size) px, the size of
+  ;; Blink's SimpleFontData::SmallCapsFontData. font-synthesis-small-caps:
+  ;; none turns the case runs and the synthesized size off. titling-caps is
+  ;; never synthesized.
+
+  (global $TAG_GSUB i32 (i32.const 0x47535542))   ;; HB_TAG('G','S','U','B')
+  (global $TAG_SMCP i32 (i32.const 0x736D6370))   ;; HB_TAG('s','m','c','p')
+  (global $TAG_C2SC i32 (i32.const 0x63327363))   ;; HB_TAG('c','2','s','c')
+  (global $TAG_PCAP i32 (i32.const 0x70636170))   ;; HB_TAG('p','c','a','p')
+  (global $TAG_C2PC i32 (i32.const 0x63327063))   ;; HB_TAG('c','2','p','c')
+  (global $TAG_UNIC i32 (i32.const 0x756E6963))   ;; HB_TAG('u','n','i','c')
+  (global $TAG_TITL i32 (i32.const 0x7469746C))   ;; HB_TAG('t','i','t','l')
+
+  ;; The caps tags as bits ($shapeCapsTagBit), and each font-variant-caps
+  ;; value as the bits of its pairs.
+  (global $CAPS_SMCP i32 (i32.const 1))
+  (global $CAPS_C2SC i32 (i32.const 2))
+  (global $CAPS_PCAP i32 (i32.const 4))
+  (global $CAPS_C2PC i32 (i32.const 8))
+  (global $CAPS_UNIC i32 (i32.const 16))
+  (global $CAPS_TITL i32 (i32.const 32))
+  (global $CAPS_NORMAL i32 (i32.const 0))
+  (global $CAPS_SMALL i32 (i32.const 1))
+  (global $CAPS_ALL_SMALL i32 (i32.const 3))
+  (global $CAPS_PETITE i32 (i32.const 4))
+  (global $CAPS_ALL_PETITE i32 (i32.const 12))
+  (global $CAPS_UNICASE i32 (i32.const 16))
+  (global $CAPS_TITLING i32 (i32.const 32))
+
+  ;; How the face supports the requested value (Blink's FontSupport), and
+  ;; which case runs take the synthesized size (Blink's CapsSynthesis).
+  (global $CAPS_SUPPORT_FULL i32 (i32.const 0))
+  (global $CAPS_SUPPORT_FALLBACK i32 (i32.const 1))
+  (global $CAPS_SUPPORT_NONE i32 (i32.const 2))
+  (global $CAPS_SYNTHESIS_LOWER i32 (i32.const 1))
+  (global $CAPS_SYNTHESIS_UPPER i32 (i32.const 2))
+  (global $CAPS_SYNTHESIS_BOTH i32 (i32.const 3))
+  ;; Case runs: characters that change when uppercased, or the others.
+  (global $CAPS_RUN_SAME_CASE i32 (i32.const 0))
+  (global $CAPS_RUN_UPPERCASE_NEEDED i32 (i32.const 1))
+  (global $CAPS_MAP_KEEP i32 (i32.const 0))
+  (global $CAPS_MAP_UPPER i32 (i32.const 1))
+  (global $CAPS_MAP_LOWER i32 (i32.const 2))
+  ;; The size of a synthesized small capital, as a fraction of the font
+  ;; size (Blink's kSmallCapsFontSizeMultiplier).
+  (global $CAPS_SYNTHESIZED_SCALE f32 (f32.const 0.7))
+
+  ;; The core's case mapping tables, which the core sets when it writes the
+  ;; font features of a node with a font-variant-caps value
+  ;; (font-features.watpart, $fontCapsTablesPublish). Uppercase: 20 B
+  ;; entries {scalar, mapping count, up to three scalars}, sorted by
+  ;; scalar. Lowercase: 12 B entries {scalar, lowercase scalar, second
+  ;; scalar or 0}, sorted by scalar.
+  (global $shapeCapsUpperTable (mut i32) (i32.const 0))
+  (global $shapeCapsUpperCount (mut i32) (i32.const 0))
+  (global $shapeCapsLowerTable (mut i32) (i32.const 0))
+  (global $shapeCapsLowerCount (mut i32) (i32.const 0))
+
+  ;; The caps pairs of the features that $shapeFeaturesBuild wrote: their
+  ;; bits, the index of the first and their count. Whether
+  ;; font-synthesis-small-caps allows synthesis.
+  (global $shapeCapsAllowed (mut i32) (i32.const 1))
+  (global $shapeCapsBits (mut i32) (i32.const 0))
+  (global $shapeCapsFirst (mut i32) (i32.const 0))
+  (global $shapeCapsCount (mut i32) (i32.const 0))
+  ;; The plan of the face that shapes ($shapeCapsPlan).
+  (global $shapeCapsSupport (mut i32) (i32.const 0))
+  (global $shapeCapsSynthesis (mut i32) (i32.const 0))
+  ;; The case of the run that $shapeCapsRunEnd found.
+  (global $shapeCapsRunCase (mut i32) (i32.const 0))
+
+  (func $shapeCapsReset (param $allowed i32)
+    (global.set $shapeCapsAllowed (local.get $allowed))
+    (global.set $shapeCapsBits (i32.const 0))
+    (global.set $shapeCapsFirst (i32.const 0))
+    (global.set $shapeCapsCount (i32.const 0)))
+
+  (func $shapeCapsTagBit (param $tag i32) (result i32)
+    (if (i32.eq (local.get $tag) (global.get $TAG_SMCP)) (then (return (global.get $CAPS_SMCP))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_C2SC)) (then (return (global.get $CAPS_C2SC))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_PCAP)) (then (return (global.get $CAPS_PCAP))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_C2PC)) (then (return (global.get $CAPS_C2PC))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_UNIC)) (then (return (global.get $CAPS_UNIC))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_TITL)) (then (return (global.get $CAPS_TITL))))
+    (i32.const 0))
+
+  ;; Whether the features of $nodePtr have caps pairs: the first stored
+  ;; pair is one ($fontShapingContextKey writes the caps pairs first).
+  (func $nodeHasCapsPairs (param $nodePtr i32) (result i32)
+    (local $entry i32) (local $pairs i32)
+    (local.set $entry (i32.add (global.get $LANGUAGE_TABLE_FEATURES_BASE)
+      (i32.mul (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE)))
+        (global.get $LANGUAGE_TABLE_FEATURES_ENTRY_SIZE))))
+    (local.set $pairs (i32.load (local.get $entry)))
+    (if (i32.or (i32.eqz (local.get $pairs))
+          (i32.eqz (i32.and (i32.load16_u (i32.add (local.get $entry) (global.get $LANGUAGE_TABLE_FEATURES_OFFSET_VARIANT_COUNT)))
+            (i32.xor (global.get $LANGUAGE_TABLE_FEATURES_NO_CAPS_SYNTHESIS) (i32.const -1)))))
+      (then (return (i32.const 0))))
+    (i32.ne (call $shapeCapsTagBit (i32.load (local.get $pairs))) (i32.const 0)))
+
+  ;; Records a variant pair that $shapeFeaturesBuild writes next. The caps
+  ;; pairs come first among the variant pairs, so they are adjacent.
+  (func $shapeCapsNote (param $tag i32)
+    (local $bit i32)
+    (local.set $bit (call $shapeCapsTagBit (local.get $tag)))
+    (if (i32.eqz (local.get $bit)) (then (return)))
+    (if (i32.eqz (global.get $shapeCapsCount))
+      (then (global.set $shapeCapsFirst (global.get $shapeFeatureCount))))
+    (global.set $shapeCapsBits (i32.or (global.get $shapeCapsBits) (local.get $bit)))
+    (global.set $shapeCapsCount (i32.add (global.get $shapeCapsCount) (i32.const 1))))
+
+  ;; The caps tags of the GSUB table of $font, as bits.
+  (func $shapeCapsFaceBits (param $font i32) (result i32)
+    (local $face i32) (local $countPointer i32) (local $total i32) (local $tags i32) (local $index i32) (local $bits i32)
+    (local.set $face (call $hb_font_get_face
+      (i32.load (i32.add (call $fontTableEntry (local.get $font)) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR)))))
+    (local.set $countPointer (call $hb_malloc (i32.const 4)))
+    (if (i32.eqz (local.get $countPointer)) (then (unreachable)))
+    (i32.store (local.get $countPointer) (i32.const 0))
+    (local.set $total (call $hb_ot_layout_table_get_feature_tags (local.get $face) (global.get $TAG_GSUB)
+      (i32.const 0) (local.get $countPointer) (i32.const 0)))
+    (local.set $tags (call $hb_malloc (i32.add (i32.shl (local.get $total) (i32.const 2)) (i32.const 4))))
+    (if (i32.eqz (local.get $tags)) (then (unreachable)))
+    (i32.store (local.get $countPointer) (local.get $total))
+    (drop (call $hb_ot_layout_table_get_feature_tags (local.get $face) (global.get $TAG_GSUB)
+      (i32.const 0) (local.get $countPointer) (local.get $tags)))
+    (block $scanned (loop $scan
+      (br_if $scanned (i32.ge_u (local.get $index) (i32.load (local.get $countPointer))))
+      (local.set $bits (i32.or (local.get $bits)
+        (call $shapeCapsTagBit (i32.load (i32.add (local.get $tags) (i32.shl (local.get $index) (i32.const 2)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $scan)))
+    (call $hb_free (local.get $tags))
+    (call $hb_free (local.get $countPointer))
+    (local.get $bits))
+
+  ;; Blink's OpenTypeCapsSupport::DetermineFontSupport for the face $font
+  ;; and the requested value of the last $shapeFeaturesBuild. Returns 1
+  ;; when the face does not have the features of the value: the range then
+  ;; shapes as case runs ($shapeCapsRuns). A face has a feature when its
+  ;; GSUB table lists it for any script.
+  (func $shapeCapsPlan (param $font i32) (result i32)
+    (local $requested i32) (local $face i32)
+    (local.set $requested (global.get $shapeCapsBits))
+    (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_FULL))
+    (global.set $shapeCapsSynthesis (i32.const 0))
+    (if (i32.eq (local.get $requested) (global.get $CAPS_NORMAL)) (then (return (i32.const 0))))
+    (local.set $face (call $shapeCapsFaceBits (local.get $font)))
+    (if (i32.eq (local.get $requested) (global.get $CAPS_SMALL))
+      (then
+        (if (i32.eqz (i32.and (local.get $face) (global.get $CAPS_SMCP)))
+          (then
+            (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_NONE))
+            (global.set $shapeCapsSynthesis (global.get $CAPS_SYNTHESIS_LOWER))))))
+    (if (i32.eq (local.get $requested) (global.get $CAPS_ALL_SMALL))
+      (then
+        (if (i32.ne (i32.and (local.get $face) (global.get $CAPS_ALL_SMALL)) (global.get $CAPS_ALL_SMALL))
+          (then
+            (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_NONE))
+            (global.set $shapeCapsSynthesis (global.get $CAPS_SYNTHESIS_BOTH))))))
+    (if (i32.eq (local.get $requested) (global.get $CAPS_PETITE))
+      (then
+        (if (i32.eqz (i32.and (local.get $face) (global.get $CAPS_PCAP)))
+          (then
+            (if (i32.and (local.get $face) (global.get $CAPS_SMCP))
+              (then (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_FALLBACK)))
+              (else
+                (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_NONE))
+                (global.set $shapeCapsSynthesis (global.get $CAPS_SYNTHESIS_LOWER))))))))
+    (if (i32.eq (local.get $requested) (global.get $CAPS_ALL_PETITE))
+      (then
+        (if (i32.ne (i32.and (local.get $face) (global.get $CAPS_ALL_PETITE)) (global.get $CAPS_ALL_PETITE))
+          (then
+            (if (i32.eq (i32.and (local.get $face) (global.get $CAPS_ALL_SMALL)) (global.get $CAPS_ALL_SMALL))
+              (then (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_FALLBACK)))
+              (else
+                (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_NONE))
+                (global.set $shapeCapsSynthesis (global.get $CAPS_SYNTHESIS_BOTH))))))))
+    (if (i32.eq (local.get $requested) (global.get $CAPS_UNICASE))
+      (then
+        (if (i32.eqz (i32.and (local.get $face) (global.get $CAPS_UNIC)))
+          (then
+            (global.set $shapeCapsSynthesis (global.get $CAPS_SYNTHESIS_UPPER))
+            (global.set $shapeCapsSupport
+              (select (global.get $CAPS_SUPPORT_FALLBACK) (global.get $CAPS_SUPPORT_NONE)
+                (i32.and (local.get $face) (global.get $CAPS_SMCP))))))))
+    (if (i32.eq (local.get $requested) (global.get $CAPS_TITLING))
+      (then
+        (if (i32.eqz (i32.and (local.get $face) (global.get $CAPS_TITL)))
+          (then (global.set $shapeCapsSupport (global.get $CAPS_SUPPORT_NONE))))))
+    (i32.ne (global.get $shapeCapsSupport) (global.get $CAPS_SUPPORT_FULL)))
+
+  ;; Blink's NeedsRunCaseSplitting, for a plan without full support.
+  (func $shapeCapsSplits (result i32)
+    (i32.and (global.get $shapeCapsAllowed) (i32.ne (global.get $shapeCapsBits) (global.get $CAPS_TITLING))))
+
+  ;; Blink's NeedsSyntheticFont for a case run.
+  (func $shapeCapsSynthesized (param $case i32) (result i32)
+    (if (i32.eqz (call $shapeCapsSplits)) (then (return (i32.const 0))))
+    (if (i32.ne (global.get $shapeCapsSupport) (global.get $CAPS_SUPPORT_NONE)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $case) (global.get $CAPS_RUN_UPPERCASE_NEEDED))
+      (then (return (i32.ne (i32.and (global.get $shapeCapsSynthesis) (global.get $CAPS_SYNTHESIS_LOWER)) (i32.const 0)))))
+    (i32.ne (i32.and (global.get $shapeCapsSynthesis) (global.get $CAPS_SYNTHESIS_UPPER)) (i32.const 0)))
+
+  ;; Blink's NeedsCaseChange for a case run.
+  (func $shapeCapsMapping (param $case i32) (result i32)
+    (if (i32.eqz (global.get $shapeCapsAllowed)) (then (return (global.get $CAPS_MAP_KEEP))))
+    (if (i32.eq (local.get $case) (global.get $CAPS_RUN_UPPERCASE_NEEDED))
+      (then
+        (return (select (global.get $CAPS_MAP_UPPER) (global.get $CAPS_MAP_KEEP)
+          (i32.and (i32.ne (global.get $shapeCapsSupport) (global.get $CAPS_SUPPORT_FALLBACK))
+            (i32.ne (i32.and (global.get $shapeCapsSynthesis) (global.get $CAPS_SYNTHESIS_LOWER)) (i32.const 0)))))))
+    (select (global.get $CAPS_MAP_LOWER) (global.get $CAPS_MAP_KEEP)
+      (i32.and (i32.eq (global.get $shapeCapsSupport) (global.get $CAPS_SUPPORT_FALLBACK))
+        (i32.ne (i32.and (global.get $shapeCapsSynthesis) (global.get $CAPS_SYNTHESIS_UPPER)) (i32.const 0)))))
+
+  ;; Blink's FontFeatureToUse for a case run, as the bits of its pairs.
+  (func $shapeCapsFeatureBits (param $case i32) (result i32)
+    (if (i32.ne (global.get $shapeCapsSupport) (global.get $CAPS_SUPPORT_FALLBACK))
+      (then (return (global.get $CAPS_NORMAL))))
+    (if (i32.eq (global.get $shapeCapsBits) (global.get $CAPS_ALL_PETITE)) (then (return (global.get $CAPS_ALL_SMALL))))
+    (if (i32.or (i32.eq (global.get $shapeCapsBits) (global.get $CAPS_PETITE))
+          (i32.and (i32.eq (global.get $shapeCapsBits) (global.get $CAPS_UNICASE))
+            (i32.eq (local.get $case) (global.get $CAPS_RUN_SAME_CASE))))
+      (then (return (global.get $CAPS_SMALL))))
+    (global.get $CAPS_NORMAL))
+
+  ;; Writes the features of a case run at $run: the pairs of the caps
+  ;; $bits, then the $count features at $features without the requested
+  ;; caps pairs. Returns their count.
+  (func $shapeCapsRunFeatures (param $run i32) (param $bits i32) (param $features i32) (param $count i32) (result i32)
+    (local $written i32) (local $after i32)
+    (if (i32.and (local.get $bits) (global.get $CAPS_SMCP))
+      (then
+        (call $shapeFeatureSet (i32.add (local.get $run) (i32.shl (local.get $written) (i32.const 4)))
+          (global.get $TAG_SMCP) (i32.const 0) (i32.const -1))
+        (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+    (if (i32.and (local.get $bits) (global.get $CAPS_C2SC))
+      (then
+        (call $shapeFeatureSet (i32.add (local.get $run) (i32.shl (local.get $written) (i32.const 4)))
+          (global.get $TAG_C2SC) (i32.const 0) (i32.const -1))
+        (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+    (memory.copy (i32.add (local.get $run) (i32.shl (local.get $written) (i32.const 4)))
+      (local.get $features) (i32.shl (global.get $shapeCapsFirst) (i32.const 4)))
+    (local.set $written (i32.add (local.get $written) (global.get $shapeCapsFirst)))
+    (local.set $after (i32.add (global.get $shapeCapsFirst) (global.get $shapeCapsCount)))
+    (memory.copy (i32.add (local.get $run) (i32.shl (local.get $written) (i32.const 4)))
+      (i32.add (local.get $features) (i32.shl (local.get $after) (i32.const 4)))
+      (i32.shl (i32.sub (local.get $count) (local.get $after)) (i32.const 4)))
+    (i32.add (local.get $written) (i32.sub (local.get $count) (local.get $after))))
+
+  ;; The entry of $scalar in a sorted table of $count entries of $size
+  ;; bytes that start with their scalar, or 0.
+  (func $shapeCapsTableEntry (param $table i32) (param $count i32) (param $size i32) (param $scalar i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32) (local $entry i32)
+    (local.set $high (local.get $count))
+    (block $missing (loop $search
+      (br_if $missing (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (local.get $table) (i32.mul (local.get $middle) (local.get $size))))
+      (if (i32.eq (i32.load (local.get $entry)) (local.get $scalar)) (then (return (local.get $entry))))
+      (if (i32.lt_u (i32.load (local.get $entry)) (local.get $scalar))
+        (then (local.set $low (i32.add (local.get $middle) (i32.const 1))))
+        (else (local.set $high (local.get $middle))))
+      (br $search)))
+    (i32.const 0))
+
+  (func $shapeCapsUpperEntry (param $scalar i32) (result i32)
+    (call $shapeCapsTableEntry (global.get $shapeCapsUpperTable) (global.get $shapeCapsUpperCount)
+      (i32.const 20) (local.get $scalar)))
+
+  ;; The end of the case run that starts at byte $position of $text, before
+  ;; $end; sets $shapeCapsRunCase. A combining mark (Bidi_Class NSM) takes
+  ;; the case of the character before it (Blink's SmallCapsIterator).
+  (func $shapeCapsRunEnd (param $text i32) (param $position i32) (param $end i32) (result i32)
+    (local $current i32) (local $case i32) (local $scalar i32)
+    (local.set $current (i32.const -1))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $position) (local.get $end)))
+      (local.set $scalar (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $position))))
+      (local.set $case (local.get $current))
+      (if (i32.ne (call $bidiClass (local.get $scalar)) (global.get $BIDI_CLASS_NSM))
+        (then (local.set $case (i32.ne (call $shapeCapsUpperEntry (local.get $scalar)) (i32.const 0)))))
+      (br_if $done (i32.and (i32.ge_s (local.get $current) (i32.const 0)) (i32.ne (local.get $case) (local.get $current))))
+      (local.set $current (local.get $case))
+      (local.set $position (i32.add (local.get $position)
+        (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $position))))))
+      (br $scalars)))
+    (global.set $shapeCapsRunCase
+      (select (local.get $current) (global.get $CAPS_RUN_SAME_CASE) (i32.ge_s (local.get $current) (i32.const 0))))
+    (local.get $position))
+
+  ;; Shapes [$start, $end) of $text as case runs, for a face without full
+  ;; support of the requested font-variant-caps ($shapeCapsPlan). $features
+  ;; holds the $count features of the node.
+  (func $shapeCapsRuns
+    (param $list i32) (param $nodePtr i32) (param $text i32) (param $textLength i32)
+    (param $start i32) (param $end i32) (param $levelByte i32) (param $font i32)
+    (param $features i32) (param $count i32) (result i32)
+    (local $run i32) (local $runCount i32) (local $position i32) (local $runEnd i32) (local $case i32)
+    (local $mapping i32) (local $first i32)
+    ;; Room for two caps pairs, the node's features and 'halt'.
+    (local.set $run (call $hb_malloc (i32.shl (i32.add (local.get $count) (i32.const 3)) (i32.const 4))))
+    (if (i32.eqz (local.get $run)) (then (unreachable)))
+    (local.set $position (local.get $start))
+    (block $done (loop $runs
+      (br_if $done (i32.ge_u (local.get $position) (local.get $end)))
+      (local.set $runEnd (local.get $end))
+      (local.set $case (global.get $CAPS_RUN_SAME_CASE))
+      (if (call $shapeCapsSplits)
+        (then
+          (local.set $runEnd (call $shapeCapsRunEnd (local.get $text) (local.get $position) (local.get $end)))
+          (local.set $case (global.get $shapeCapsRunCase))))
+      (local.set $runCount (call $shapeCapsRunFeatures (local.get $run)
+        (call $shapeCapsFeatureBits (local.get $case)) (local.get $features) (local.get $count)))
+      (local.set $first (i32.load (local.get $list)))
+      (local.set $mapping (call $shapeCapsMapping (local.get $case)))
+      (if (i32.eq (local.get $mapping) (global.get $CAPS_MAP_KEEP))
+        (then (local.set $list (call $shapeRangeKerned (local.get $list) (local.get $nodePtr) (local.get $text) (local.get $textLength)
+          (local.get $position) (local.get $runEnd) (local.get $levelByte) (local.get $font) (local.get $run) (local.get $runCount))))
+        (else (local.set $list (call $shapeCapsMapped (local.get $list) (local.get $nodePtr) (local.get $text) (local.get $textLength)
+          (local.get $position) (local.get $runEnd) (local.get $levelByte) (local.get $font) (local.get $run) (local.get $runCount)
+          (local.get $mapping)))))
+      (if (call $shapeCapsSynthesized (local.get $case))
+        (then (call $shapeCapsScale (local.get $list) (local.get $first) (local.get $nodePtr) (local.get $font))))
+      (local.set $position (local.get $runEnd))
+      (br $runs)))
+    (call $hb_free (local.get $run))
+    (local.get $list))
+
+  ;; Appends the case mapping of $scalar to $copy at $cursor, and the source
+  ;; byte $source of each mapped byte to $map ($map holds one i32 per byte
+  ;; after $base). Returns the new cursor.
+  (func $shapeCapsWrite (param $copy i32) (param $cursor i32) (param $map i32) (param $base i32)
+    (param $scalar i32) (param $source i32) (result i32)
+    (local $length i32) (local $index i32)
+    (local.set $length (call $shapeCapsUtf8Write (i32.add (local.get $copy) (local.get $cursor)) (local.get $scalar)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (i32.store (i32.add (local.get $map)
+        (i32.shl (i32.sub (i32.add (local.get $cursor) (local.get $index)) (local.get $base)) (i32.const 2)))
+        (local.get $source))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.add (local.get $cursor) (local.get $length)))
+
+  ;; Writes $scalar as UTF-8 at $output; returns its byte count.
+  (func $shapeCapsUtf8Write (param $output i32) (param $scalar i32) (result i32)
+    (if (i32.lt_u (local.get $scalar) (i32.const 0x80))
+      (then (i32.store8 (local.get $output) (local.get $scalar)) (return (i32.const 1))))
+    (if (i32.lt_u (local.get $scalar) (i32.const 0x800))
+      (then
+        (i32.store8 (local.get $output) (i32.or (i32.const 0xC0) (i32.shr_u (local.get $scalar) (i32.const 6))))
+        (i32.store8 offset=1 (local.get $output) (i32.or (i32.const 0x80) (i32.and (local.get $scalar) (i32.const 0x3F))))
+        (return (i32.const 2))))
+    (if (i32.lt_u (local.get $scalar) (i32.const 0x10000))
+      (then
+        (i32.store8 (local.get $output) (i32.or (i32.const 0xE0) (i32.shr_u (local.get $scalar) (i32.const 12))))
+        (i32.store8 offset=1 (local.get $output)
+          (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $scalar) (i32.const 6)) (i32.const 0x3F))))
+        (i32.store8 offset=2 (local.get $output) (i32.or (i32.const 0x80) (i32.and (local.get $scalar) (i32.const 0x3F))))
+        (return (i32.const 3))))
+    (i32.store8 (local.get $output) (i32.or (i32.const 0xF0) (i32.shr_u (local.get $scalar) (i32.const 18))))
+    (i32.store8 offset=1 (local.get $output)
+      (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $scalar) (i32.const 12)) (i32.const 0x3F))))
+    (i32.store8 offset=2 (local.get $output)
+      (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $scalar) (i32.const 6)) (i32.const 0x3F))))
+    (i32.store8 offset=3 (local.get $output) (i32.or (i32.const 0x80) (i32.and (local.get $scalar) (i32.const 0x3F))))
+    (i32.const 4))
+
+  ;; Shapes the case run [$start, $end) of $text with each character
+  ;; mapped to upper or lower case ($mapping), the rest of $text as
+  ;; context, as Blink's CaseMappingHarfBuzzBufferFiller fills the buffer
+  ;; character by character. The glyphs of a mapped character take its
+  ;; byte offset in $text as their cluster.
+  (func $shapeCapsMapped
+    (param $list i32) (param $nodePtr i32) (param $text i32) (param $textLength i32)
+    (param $start i32) (param $end i32) (param $levelByte i32) (param $font i32)
+    (param $features i32) (param $count i32) (param $mapping i32) (result i32)
+    (local $copy i32) (local $map i32) (local $cursor i32) (local $position i32) (local $scalar i32)
+    (local $entry i32) (local $index i32) (local $mappedEnd i32) (local $first i32) (local $cluster i32)
+    ;; A character maps to at most three scalars of four bytes each.
+    (local.set $copy (call $hb_malloc (i32.add (local.get $textLength)
+      (i32.mul (i32.sub (local.get $end) (local.get $start)) (i32.const 12)))))
+    (if (i32.eqz (local.get $copy)) (then (unreachable)))
+    (local.set $map (call $hb_malloc (i32.mul (i32.sub (local.get $end) (local.get $start)) (i32.const 48))))
+    (if (i32.eqz (local.get $map)) (then (unreachable)))
+    (memory.copy (local.get $copy) (local.get $text) (local.get $start))
+    (local.set $cursor (local.get $start))
+    (local.set $position (local.get $start))
+    (block $mapped (loop $scalars
+      (br_if $mapped (i32.ge_u (local.get $position) (local.get $end)))
+      (local.set $scalar (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $position))))
+      (if (i32.eq (local.get $mapping) (global.get $CAPS_MAP_UPPER))
+        (then
+          (local.set $entry (call $shapeCapsUpperEntry (local.get $scalar)))
+          (if (local.get $entry)
+            (then
+              (local.set $index (i32.const 0))
+              (block $written (loop $write
+                (br_if $written (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $entry))))
+                (local.set $cursor (call $shapeCapsWrite (local.get $copy) (local.get $cursor) (local.get $map) (local.get $start)
+                  (i32.load (i32.add (local.get $entry) (i32.add (i32.const 8) (i32.shl (local.get $index) (i32.const 2)))))
+                  (local.get $position)))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br $write))))
+            (else (local.set $cursor (call $shapeCapsWrite (local.get $copy) (local.get $cursor) (local.get $map) (local.get $start)
+              (local.get $scalar) (local.get $position))))))
+        (else
+          (local.set $entry (call $shapeCapsTableEntry (global.get $shapeCapsLowerTable) (global.get $shapeCapsLowerCount)
+            (i32.const 12) (local.get $scalar)))
+          (if (i32.and (i32.ne (local.get $entry) (i32.const 0)) (i32.ne (i32.load offset=4 (local.get $entry)) (i32.const 0)))
+            (then
+              (local.set $cursor (call $shapeCapsWrite (local.get $copy) (local.get $cursor) (local.get $map) (local.get $start)
+                (i32.load offset=4 (local.get $entry)) (local.get $position)))
+              (if (i32.load offset=8 (local.get $entry))
+                (then (local.set $cursor (call $shapeCapsWrite (local.get $copy) (local.get $cursor) (local.get $map) (local.get $start)
+                  (i32.load offset=8 (local.get $entry)) (local.get $position))))))
+            (else (local.set $cursor (call $shapeCapsWrite (local.get $copy) (local.get $cursor) (local.get $map) (local.get $start)
+              (local.get $scalar) (local.get $position)))))))
+      (local.set $position (i32.add (local.get $position)
+        (call $utf8SequenceLength (i32.load8_u (i32.add (local.get $text) (local.get $position))))))
+      (br $scalars)))
+    (local.set $mappedEnd (local.get $cursor))
+    (memory.copy (i32.add (local.get $copy) (local.get $mappedEnd)) (i32.add (local.get $text) (local.get $end))
+      (i32.sub (local.get $textLength) (local.get $end)))
+    (local.set $first (i32.load (local.get $list)))
+    (local.set $list (call $shapeRangeKerned (local.get $list) (local.get $nodePtr) (local.get $copy)
+      (i32.add (local.get $mappedEnd) (i32.sub (local.get $textLength) (local.get $end)))
+      (local.get $start) (local.get $mappedEnd) (local.get $levelByte) (local.get $font) (local.get $features) (local.get $count)))
+    (local.set $index (local.get $first))
+    (block $remapped (loop $remap
+      (br_if $remapped (i32.ge_u (local.get $index) (i32.load (local.get $list))))
+      (local.set $entry (call $shapeListEntry (local.get $list) (local.get $index)))
+      (local.set $cluster (i32.load offset=4 (local.get $entry)))
+      (if (i32.and (i32.ge_u (local.get $cluster) (local.get $start)) (i32.lt_u (local.get $cluster) (local.get $mappedEnd)))
+        (then (i32.store offset=4 (local.get $entry)
+          (i32.load (i32.add (local.get $map) (i32.shl (i32.sub (local.get $cluster) (local.get $start)) (i32.const 2)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $remap)))
+    (call $hb_free (local.get $map))
+    (call $hb_free (local.get $copy))
+    (local.get $list))
+
+  ;; The size of a synthesized small capital for the font size $size in
+  ;; px: Blink's lroundf(size × 0.7f), in f32 as Blink computes it. Canvas
+  ;; text reads it (canvas-text-layout.watpart).
+  (func $capsSynthesizedSize (export "caps_synthesized_size") (param $size f32) (result f32)
+    (local $scaled f32) (local $floor f32)
+    (local.set $scaled (f32.mul (local.get $size) (global.get $CAPS_SYNTHESIZED_SCALE)))
+    (local.set $floor (f32.floor (local.get $scaled)))
+    (select (f32.add (local.get $floor) (f32.const 1)) (local.get $floor)
+      (f32.ge (f32.sub (local.get $scaled) (local.get $floor)) (f32.const 0.5))))
+
+  (func $shapeCapsSynthesizedSize (param $nodePtr i32) (result f32)
+    (call $capsSynthesizedSize (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_FONT_SIZE)))))
+
+  ;; Scales the entries of $list from $first on to the synthesized size and
+  ;; marks them synthesized.
+  (func $shapeCapsScale (param $list i32) (param $first i32) (param $nodePtr i32) (param $font i32)
+    (local $size f32) (local $ratio f64) (local $entry i32)
+    (local.set $size (call $usedFontSizeForFace (local.get $nodePtr) (local.get $font)))
+    (local.set $ratio (f64.const 0))
+    (if (f32.gt (local.get $size) (f32.const 0))
+      (then (local.set $ratio (f64.div (f64.promote_f32 (call $shapeCapsSynthesizedSize (local.get $nodePtr)))
+        (f64.promote_f32 (local.get $size))))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $first) (i32.load (local.get $list))))
+      (local.set $entry (call $shapeListEntry (local.get $list) (local.get $first)))
+      (i32.store offset=28 (local.get $entry) (i32.load offset=8 (local.get $entry)))
+      (i32.store offset=8 (local.get $entry) (call $shapeCapsScaled (i32.load offset=8 (local.get $entry)) (local.get $ratio)))
+      (i32.store offset=16 (local.get $entry) (call $shapeCapsScaled (i32.load offset=16 (local.get $entry)) (local.get $ratio)))
+      (i32.store offset=20 (local.get $entry) (call $shapeCapsScaled (i32.load offset=20 (local.get $entry)) (local.get $ratio)))
+      (i32.store offset=32 (local.get $entry) (call $shapeCapsScaled (i32.load offset=32 (local.get $entry)) (local.get $ratio)))
+      (i32.store8 offset=25 (local.get $entry) (i32.const 1))
+      (local.set $first (i32.add (local.get $first) (i32.const 1)))
+      (br $entries))))
+
+  (func $shapeCapsScaled (param $units i32) (param $ratio f64) (result i32)
+    (i32.trunc_sat_f64_s (f64.nearest (f64.mul (f64.convert_i32_s (local.get $units)) (local.get $ratio)))))

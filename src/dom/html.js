@@ -21,12 +21,10 @@ function templatesIn(root) {
 
 // A template on the stack of open elements of a paused parser (isOpen) has
 // not closed yet and does not activate.
-function activateDeclarativeShadowRoots(root, fragmentHost = null, isOpen = null) {
+function activateDeclarativeShadowRoots(root, isOpen = null) {
   for (const template of templatesIn(root)) {
     const mode = template.getAttribute("shadowrootmode");
-    const host = template.parentElement ?? (
-      template.parentNode === root ? fragmentHost : null
-    );
+    const host = template.parentElement;
     if (
       (mode !== "open" && mode !== "closed") ||
       !host ||
@@ -162,7 +160,6 @@ class HTMLDocumentParser {
     }
     activateDeclarativeShadowRoots(
       this._document,
-      null,
       (template) => this._core.htmlParserOpen(parser, template._coreHandle),
     );
     if (status === HTML_RUN_SCRIPT) {
@@ -200,9 +197,11 @@ export function beginHTMLDocumentParse(document, { scripting = false } = {}) {
   return new HTMLDocumentParser(document, scripting);
 }
 
-// Fragment parsing (innerHTML, outerHTML, insertAdjacentHTML) is one call
-// and never pauses. Its scripts are inert here; the script processing model
-// marks them "already started".
+// Fragment parsing (innerHTML, outerHTML, insertAdjacentHTML,
+// createContextualFragment) is one call and never pauses. Its scripts are
+// inert here; the script processing model marks them "already started".
+// Declarative shadow roots stay templates, as in browsers: only document
+// parsing attaches them.
 export function parseHTMLFragment(context, source) {
   const document = context.ownerDocument;
   if (!document) {
@@ -217,7 +216,7 @@ export function parseHTMLFragment(context, source) {
     fragment._coreHandle,
     String(source),
   );
-  return activateDeclarativeShadowRoots(fragment, context);
+  return fragment;
 }
 
 export function serializeNodeContents(node) {

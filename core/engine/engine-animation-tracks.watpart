@@ -1,0 +1,1361 @@
+  ;; ==========================================================================
+  ;; Animation track declaration and release
+  ;;
+  ;; animation_track_declare takes one declaration envelope in memory, takes
+  ;; the pool entries the track needs, writes its record, keyframes,
+  ;; transform components and linear easing points, links it into its
+  ;; effect stack and publishes it (state 1, written last).
+  ;;
+  ;; Declaration envelope (144 bytes):
+  ;;   0 u32 node            4 u32 property        8 u32 fill
+  ;;  12 u32 direction      16 u32 transition (1: a transition, which
+  ;;     also fills backwards)                    20 u32 composite
+  ;;  24 u32 value kind     28 u32 frame count
+  ;;  32 f64 start time     40 f64 duration       48 f64 delay
+  ;;  56 f64 iterations (+Infinity for infinite)
+  ;;  64 easing block (32 bytes): u32 kind, f32 payload[4], u32 linear
+  ;;     point count, u32 pointer to the points (f32 input, f32 output)
+  ;;  92 u32 base tag       96 f32 base values[6] (of a new stack; a track
+  ;;     of an existing stack takes the stack's base)
+  ;; 120 u32 effect stack (0xFFFF: a new stack)
+  ;; 124 u32 count of the tracks the new track precedes
+  ;; 128 u32 owner (animation_owner_create)
+  ;; 132 u32 pointer to the frames
+  ;; 136 u32 pointer to the tracks the new track precedes (u32 each)
+  ;; 140 u32 flags: 1 the base waits until the owner's rows fill the
+  ;;     buffer (animation_owner_read_bases)
+  ;;
+  ;; The track's declaration sequence orders the owner's tracks: a new
+  ;; track follows every other, or comes just before the earliest of the
+  ;; tracks it precedes, and in its stack before the first of them.
+  ;; Frame (104 bytes): 0 f64 offset, 8 easing block, 40 f64 values[6],
+  ;;   88 u32 transform component count, 92 u32 pointer to the components
+  ;;   (28 bytes each: u32 kind, f32 parameters[6]); 96 u32 composition
+  ;;   (0 inherits the effect, 1 replace, 2 add, 3 accumulate).
+  ;;
+  ;; Result: the track index, or a negative code:
+  ;;   -1 the track table is full          -2 no keyframe span fits
+  ;;   -3 no transform component span fits -4 no linear easing span fits
+  ;;   -5 the effect stack table is full
+  ;;   -6 start, duration or delay is not finite
+  ;;   -7 iterations is negative or NaN
+  ;;   -8 fill, direction, transition, composite or value kind is out of
+  ;;      range, or there are fewer than two frames
+  ;; A failed declaration leaves every pool as it was.
+  ;; ==========================================================================
+
+  (func $animationTrackRecord (param $track i32) (result i32)
+    (i32.add (global.get $ANIMATION_TABLE_BASE)
+      (i32.mul (local.get $track) (global.get $ANIMATION_RECORD_SIZE))))
+
+  (func $animationStackEntry (param $stack i32) (result i32)
+    (i32.add (global.get $EFFECT_STACK_TABLE_BASE)
+      (i32.mul (local.get $stack) (global.get $EFFECT_STACK_ENTRY_SIZE))))
+
+  (func $animationFiniteF64 (param $value f64) (result i32)
+    (f64.eq (f64.sub (local.get $value) (local.get $value)) (f64.const 0)))
+
+  ;; Writes an easing block into an easing kind byte at $kindAddress and a
+  ;; 16-byte payload at $payloadAddress. A linear easing takes a span of the
+  ;; linear easing pool for its points. 0 when no span fits.
+  (func $animationWriteEasing (param $block i32) (param $kindAddress i32) (param $payloadAddress i32) (result i32)
+    (local $count i32) (local $first i32) (local $index i32) (local $point i32)
+    (i32.store8 (local.get $kindAddress) (i32.load (local.get $block)))
+    (memory.copy (local.get $payloadAddress) (i32.add (local.get $block) (i32.const 4)) (i32.const 16))
+    (if (i32.ne (i32.load (local.get $block)) (i32.const 3)) (then (return (i32.const 1))))
+    (local.set $count (i32.load offset=20 (local.get $block)))
+    (local.set $first (call $animationSpanReserve (i32.const 2) (local.get $count)))
+    (if (i32.lt_s (local.get $first) (i32.const 0))
+      (then
+        ;; Linear without points holds no span to give back.
+        (i32.store8 (local.get $kindAddress) (i32.const 0))
+        (return (i32.const 0))))
+    (block $done (loop $points
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $point (i32.add (global.get $LINEAR_EASING_POOL_BASE)
+        (i32.mul (i32.add (local.get $first) (local.get $index)) (global.get $LINEAR_EASING_ENTRY_SIZE))))
+      (i64.store (local.get $point)
+        (i64.load (i32.add (i32.load offset=24 (local.get $block)) (i32.mul (local.get $index) (i32.const 8)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $points)))
+    (i32.store (local.get $payloadAddress) (i32.mul (local.get $first) (global.get $LINEAR_EASING_ENTRY_SIZE)))
+    (i32.store offset=4 (local.get $payloadAddress) (local.get $count))
+    (i32.const 1))
+
+  ;; Gives back the linear easing span an easing kind byte and payload hold.
+  (func $animationReleaseEasing (param $kindAddress i32) (param $payloadAddress i32)
+    (if (i32.eq (i32.load8_u (local.get $kindAddress)) (i32.const 3))
+      (then
+        (call $animationSpanRelease (i32.const 2)
+          (i32.div_u (i32.load (local.get $payloadAddress)) (global.get $LINEAR_EASING_ENTRY_SIZE))
+          (i32.load offset=4 (local.get $payloadAddress)))
+        (i32.store8 (local.get $kindAddress) (i32.const 0)))))
+
+  ;; Gives back every pool entry of a track except its stack: its
+  ;; keyframes, their transform components and easing points, its own
+  ;; easing points and its slot. Keyframes that were never written hold
+  ;; zeros and give back nothing.
+  (func $animationReleaseTrackSpans (param $track i32)
+    (local $record i32) (local $first i32) (local $count i32) (local $index i32) (local $frame i32)
+    (local.set $record (call $animationTrackRecord (local.get $track)))
+    (local.set $first (i32.div_u (i32.load offset=52 (local.get $record)) (global.get $KEYFRAME_ENTRY_SIZE)))
+    (local.set $count (i32.load16_u offset=56 (local.get $record)))
+    (block $done (loop $frames
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $frame (i32.add (global.get $KEYFRAME_POOL_BASE)
+        (i32.mul (i32.add (local.get $first) (local.get $index)) (global.get $KEYFRAME_ENTRY_SIZE))))
+      (if (i32.load16_u offset=52 (local.get $frame))
+        (then
+          (call $animationSpanRelease (i32.const 1)
+            (i32.div_u (i32.load offset=48 (local.get $frame)) (global.get $TRANSFORM_COMPONENT_ENTRY_SIZE))
+            (i32.load16_u offset=52 (local.get $frame)))
+          (i32.store16 offset=52 (local.get $frame) (i32.const 0))))
+      (call $animationReleaseEasing (i32.add (local.get $frame) (i32.const 4)) (i32.add (local.get $frame) (i32.const 8)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $frames)))
+    (call $animationSpanRelease (i32.const 0) (local.get $first) (local.get $count))
+    (call $animationReleaseEasing (i32.add (local.get $record) (i32.const 7)) (i32.add (local.get $record) (i32.const 8)))
+    (call $animationSpanRelease (i32.const 4) (local.get $track) (i32.const 1)))
+
+  ;; Links $track into $stack before $before (0xFFFF: at the end).
+  (func $animationStackLink (param $stack i32) (param $track i32) (param $before i32)
+    (local $entry i32) (local $cursor i32) (local $previous i32)
+    (local.set $entry (call $animationStackEntry (local.get $stack)))
+    (i32.store16 offset=110 (call $animationTrackRecord (local.get $track)) (local.get $stack))
+    (if (i32.eqz (i32.load8_u offset=6 (local.get $entry)))
+      (then
+        (i32.store16 offset=92 (call $animationTrackRecord (local.get $track)) (i32.const 0xFFFF))
+        (i32.store16 offset=32 (local.get $entry) (local.get $track))
+        (i32.store16 offset=34 (local.get $entry) (local.get $track))
+        (i32.store8 offset=6 (local.get $entry) (i32.const 1))
+        (return)))
+    (local.set $previous (i32.const 0xFFFF))
+    (local.set $cursor (i32.load16_u offset=32 (local.get $entry)))
+    (block $found (loop $walk
+      (br_if $found (i32.or (i32.eq (local.get $cursor) (i32.const 0xFFFF))
+        (i32.eq (local.get $cursor) (local.get $before))))
+      (local.set $previous (local.get $cursor))
+      (local.set $cursor (i32.load16_u offset=92 (call $animationTrackRecord (local.get $cursor))))
+      (br $walk)))
+    (i32.store16 offset=92 (call $animationTrackRecord (local.get $track)) (local.get $cursor))
+    (if (i32.eq (local.get $previous) (i32.const 0xFFFF))
+      (then (i32.store16 offset=32 (local.get $entry) (local.get $track)))
+      (else (i32.store16 offset=92 (call $animationTrackRecord (local.get $previous)) (local.get $track))))
+    (if (i32.eq (local.get $cursor) (i32.const 0xFFFF))
+      (then (i32.store16 offset=34 (local.get $entry) (local.get $track)))))
+
+  ;; Unlinks $track from its stack. 1 when the stack is left empty: it is
+  ;; inactive and its slot is given back.
+  (func $animationStackUnlink (param $track i32) (result i32)
+    (local $record i32) (local $stack i32) (local $entry i32) (local $cursor i32) (local $previous i32) (local $next i32)
+    (local.set $record (call $animationTrackRecord (local.get $track)))
+    (local.set $stack (i32.load16_u offset=110 (local.get $record)))
+    (local.set $entry (call $animationStackEntry (local.get $stack)))
+    (local.set $next (i32.load16_u offset=92 (local.get $record)))
+    (local.set $previous (i32.const 0xFFFF))
+    (local.set $cursor (i32.load16_u offset=32 (local.get $entry)))
+    (block $found (loop $walk
+      (br_if $found (i32.eq (local.get $cursor) (local.get $track)))
+      ;; A track that is not in its stack's chain is a broken link.
+      (if (i32.eq (local.get $cursor) (i32.const 0xFFFF)) (then (unreachable)))
+      (local.set $previous (local.get $cursor))
+      (local.set $cursor (i32.load16_u offset=92 (call $animationTrackRecord (local.get $cursor))))
+      (br $walk)))
+    (if (i32.eq (local.get $previous) (i32.const 0xFFFF))
+      (then (i32.store16 offset=32 (local.get $entry) (local.get $next)))
+      (else (i32.store16 offset=92 (call $animationTrackRecord (local.get $previous)) (local.get $next))))
+    (if (i32.eq (i32.load16_u offset=34 (local.get $entry)) (local.get $track))
+      (then (i32.store16 offset=34 (local.get $entry) (local.get $previous))))
+    (i32.store16 offset=92 (local.get $record) (i32.const 0xFFFF))
+    (if (i32.eq (i32.load16_u offset=32 (local.get $entry)) (i32.const 0xFFFF))
+      (then
+        (i32.store8 offset=6 (local.get $entry) (i32.const 0))
+        (call $keyIndexRemove (call $animationStackIndex) (call $animationStackKey (local.get $entry)))
+        (call $animationSpanRelease (i32.const 3) (local.get $stack) (i32.const 1))
+        (return (i32.const 1))))
+    (i32.const 0))
+
+  (func $animationTrackDeclare (export "animation_track_declare") (param $envelope i32) (result i32)
+    (local $track i32) (local $record i32) (local $count i32) (local $first i32)
+    (local $index i32) (local $source i32) (local $frame i32) (local $components i32)
+    (local $componentFirst i32) (local $component i32) (local $parameter i32)
+    (local $stack i32) (local $entry i32) (local $iterations f64) (local $value i32)
+    (if (i32.eqz (i32.and
+          (call $animationFiniteF64 (f64.load offset=32 (local.get $envelope)))
+          (i32.and (call $animationFiniteF64 (f64.load offset=40 (local.get $envelope)))
+            (call $animationFiniteF64 (f64.load offset=48 (local.get $envelope))))))
+      (then (return (i32.const -6))))
+    (local.set $iterations (f64.load offset=56 (local.get $envelope)))
+    (if (i32.or (f64.ne (local.get $iterations) (local.get $iterations))
+          (f64.lt (local.get $iterations) (f64.const 0)))
+      (then (return (i32.const -7))))
+    (if (i32.or
+          (i32.or (i32.gt_u (i32.load offset=8 (local.get $envelope)) (i32.const 3))
+            (i32.gt_u (i32.load offset=12 (local.get $envelope)) (i32.const 3)))
+          (i32.or
+            (i32.or (i32.gt_u (i32.load offset=16 (local.get $envelope)) (i32.const 1))
+              (i32.gt_u (i32.load offset=20 (local.get $envelope)) (i32.const 2)))
+            (i32.or
+              (i32.or (i32.eqz (i32.load offset=24 (local.get $envelope)))
+                (i32.gt_u (i32.load offset=24 (local.get $envelope)) (i32.const 10)))
+              (i32.lt_u (i32.load offset=28 (local.get $envelope)) (i32.const 2)))))
+      (then (return (i32.const -8))))
+    (local.set $count (i32.load offset=28 (local.get $envelope)))
+    (local.set $track (call $animationSpanReserve (i32.const 4) (i32.const 1)))
+    (if (i32.lt_s (local.get $track) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $first (call $animationSpanReserve (i32.const 0) (local.get $count)))
+    (if (i32.lt_s (local.get $first) (i32.const 0))
+      (then
+        (call $animationSpanRelease (i32.const 4) (local.get $track) (i32.const 1))
+        (return (i32.const -2))))
+    ;; The record and its keyframes start at zero, so a failure part way
+    ;; through gives back exactly what was taken.
+    (local.set $record (call $animationTrackRecord (local.get $track)))
+    (memory.fill (local.get $record) (i32.const 0) (global.get $ANIMATION_RECORD_SIZE))
+    (i32.store offset=52 (local.get $record) (i32.mul (local.get $first) (global.get $KEYFRAME_ENTRY_SIZE)))
+    (i32.store16 offset=56 (local.get $record) (local.get $count))
+    (memory.fill
+      (i32.add (global.get $KEYFRAME_POOL_BASE) (i32.mul (local.get $first) (global.get $KEYFRAME_ENTRY_SIZE)))
+      (i32.const 0) (i32.mul (local.get $count) (global.get $KEYFRAME_ENTRY_SIZE)))
+    ;; Keyframes.
+    (block $framesDone (loop $frames
+      (br_if $framesDone (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $source (i32.add (i32.load offset=132 (local.get $envelope)) (i32.mul (local.get $index) (i32.const 104))))
+      (local.set $frame (i32.add (global.get $KEYFRAME_POOL_BASE)
+        (i32.mul (i32.add (local.get $first) (local.get $index)) (global.get $KEYFRAME_ENTRY_SIZE))))
+      (f32.store (local.get $frame) (f32.demote_f64 (f64.load (local.get $source))))
+      (if (i32.gt_u (i32.load offset=$ANIMATION_FRAME_COMPOSITE (local.get $source)) (i32.const 3))
+        (then (call $animationReleaseTrackSpans (local.get $track)) (return (i32.const -8))))
+      (i32.store8 offset=$KEYFRAME_COMPOSITE (local.get $frame)
+        (i32.load offset=$ANIMATION_FRAME_COMPOSITE (local.get $source)))
+      (local.set $value (i32.const 0))
+      (block $valuesDone (loop $values
+        (br_if $valuesDone (i32.ge_u (local.get $value) (i32.const 6)))
+        (f32.store (i32.add (i32.add (local.get $frame) (i32.const 24)) (i32.mul (local.get $value) (i32.const 4)))
+          (f32.demote_f64 (f64.load (i32.add (i32.add (local.get $source) (i32.const 40)) (i32.mul (local.get $value) (i32.const 8))))))
+        (local.set $value (i32.add (local.get $value) (i32.const 1)))
+        (br $values)))
+      (local.set $components (i32.load offset=88 (local.get $source)))
+      (if (local.get $components)
+        (then
+          (local.set $componentFirst (call $animationSpanReserve (i32.const 1) (local.get $components)))
+          (if (i32.lt_s (local.get $componentFirst) (i32.const 0))
+            (then (call $animationReleaseTrackSpans (local.get $track)) (return (i32.const -3))))
+          (i32.store offset=48 (local.get $frame) (i32.mul (local.get $componentFirst) (global.get $TRANSFORM_COMPONENT_ENTRY_SIZE)))
+          (i32.store16 offset=52 (local.get $frame) (local.get $components))
+          (local.set $component (i32.const 0))
+          (block $componentsDone (loop $each
+            (br_if $componentsDone (i32.ge_u (local.get $component) (local.get $components)))
+            (call $animationWriteComponent
+              (i32.add (global.get $TRANSFORM_COMPONENT_POOL_BASE)
+                (i32.mul (i32.add (local.get $componentFirst) (local.get $component)) (global.get $TRANSFORM_COMPONENT_ENTRY_SIZE)))
+              (i32.add (i32.load offset=92 (local.get $source)) (i32.mul (local.get $component) (i32.const 28))))
+            (local.set $component (i32.add (local.get $component) (i32.const 1)))
+            (br $each)))))
+      (if (i32.eqz (call $animationWriteEasing (i32.add (local.get $source) (i32.const 8))
+            (i32.add (local.get $frame) (i32.const 4)) (i32.add (local.get $frame) (i32.const 8))))
+        (then (call $animationReleaseTrackSpans (local.get $track)) (return (i32.const -4))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $frames)))
+    ;; The track's own easing.
+    (if (i32.eqz (call $animationWriteEasing (i32.add (local.get $envelope) (i32.const 64))
+          (i32.add (local.get $record) (i32.const 7)) (i32.add (local.get $record) (i32.const 8))))
+      (then (call $animationReleaseTrackSpans (local.get $track)) (return (i32.const -4))))
+    ;; Its effect stack.
+    (local.set $stack (i32.load offset=120 (local.get $envelope)))
+    (if (i32.eq (local.get $stack) (i32.const 0xFFFF))
+      (then
+        (local.set $stack (call $animationSpanReserve (i32.const 3) (i32.const 1)))
+        (if (i32.lt_s (local.get $stack) (i32.const 0))
+          (then (call $animationReleaseTrackSpans (local.get $track)) (return (i32.const -5))))
+        (local.set $entry (call $animationStackEntry (local.get $stack)))
+        (memory.fill (local.get $entry) (i32.const 0) (global.get $EFFECT_STACK_ENTRY_SIZE))
+        (call $animationForgetCapture (local.get $stack))
+        (i32.store16 (local.get $entry) (i32.load (local.get $envelope)))
+        (i32.store16 offset=2 (local.get $entry) (i32.load offset=4 (local.get $envelope)))
+        (i32.store8 offset=4 (local.get $entry) (i32.load offset=92 (local.get $envelope)))
+        (i32.store8 offset=5 (local.get $entry) (i32.load offset=24 (local.get $envelope)))
+        (i32.store8 offset=7 (local.get $entry) (i32.and (i32.load offset=140 (local.get $envelope)) (i32.const 1)))
+        (memory.copy (i32.add (local.get $entry) (i32.const 8)) (i32.add (local.get $envelope) (i32.const 96)) (i32.const 24))
+        (i32.store offset=36 (local.get $entry) (i32.load offset=128 (local.get $envelope)))
+        (call $keyIndexSet (call $animationStackIndex) (call $animationStackKey (local.get $entry)) (i32.add (local.get $stack) (i32.const 1)))
+        (if (i32.load8_u offset=7 (local.get $entry)) (then (call $animationPendingBaseAdd (local.get $stack))))))
+    (local.set $entry (call $animationStackEntry (local.get $stack)))
+    ;; The record.
+    (i32.store16 offset=$ANIMATION_RECORD_NODE (local.get $record) (i32.load (local.get $envelope)))
+    (i32.store16 offset=$ANIMATION_RECORD_PROPERTY (local.get $record) (i32.load offset=4 (local.get $envelope)))
+    ;; A transition fills backwards (css-transitions-2 section 6.1): during
+    ;; its delay its value is its start value.
+    (i32.store8 offset=$ANIMATION_RECORD_FLAGS (local.get $record) (i32.or
+      (i32.or (i32.load offset=8 (local.get $envelope)) (i32.shl (i32.load offset=16 (local.get $envelope)) (i32.const 1)))
+      (i32.or (i32.shl (i32.load offset=12 (local.get $envelope)) (i32.const 2))
+        (i32.shl (i32.load offset=16 (local.get $envelope)) (i32.const 4)))))
+    (i32.store8 offset=$ANIMATION_RECORD_COMPOSITE (local.get $record) (i32.load offset=20 (local.get $envelope)))
+    (f64.store offset=24 (local.get $record) (f64.load offset=32 (local.get $envelope)))
+    (f64.store offset=32 (local.get $record) (f64.max (f64.const 0) (f64.load offset=40 (local.get $envelope))))
+    (f64.store offset=40 (local.get $record) (f64.load offset=48 (local.get $envelope)))
+    (f32.store offset=48 (local.get $record) (f32.demote_f64
+      (select (f64.const -1) (local.get $iterations) (f64.eq (local.get $iterations) (f64.const inf)))))
+    (i32.store8 offset=58 (local.get $record) (i32.load8_u offset=4 (local.get $entry)))
+    (memory.copy (i32.add (local.get $record) (i32.const 60)) (i32.add (local.get $entry) (i32.const 8)) (i32.const 24))
+    (i32.store8 offset=94 (local.get $record) (i32.load offset=24 (local.get $envelope)))
+    (i32.store offset=$ANIMATION_RECORD_SEQUENCE (local.get $record)
+      (call $animationSequence (i32.load offset=128 (local.get $envelope))
+        (i32.load offset=136 (local.get $envelope)) (i32.load offset=124 (local.get $envelope))))
+    (i32.store offset=104 (local.get $record) (i32.load offset=128 (local.get $envelope)))
+    (call $animationStackLink (local.get $stack) (local.get $track)
+      (call $animationFirstListed (local.get $stack)
+        (i32.load offset=136 (local.get $envelope)) (i32.load offset=124 (local.get $envelope))))
+    ;; Published last.
+    (i32.store8 offset=$ANIMATION_RECORD_STATE (local.get $record) (i32.const 1))
+    (local.get $track))
+
+  (func $animationWriteComponent (param $destination i32) (param $source i32)
+    (memory.fill (local.get $destination) (i32.const 0) (global.get $TRANSFORM_COMPONENT_ENTRY_SIZE))
+    (i32.store8 (local.get $destination) (i32.load (local.get $source)))
+    (memory.copy (i32.add (local.get $destination) (i32.const 4)) (i32.add (local.get $source) (i32.const 4)) (i32.const 24)))
+
+  ;; Writes a stack's base (tag and six values) into its entry and into
+  ;; every track of its chain.
+  (func $animationStackWriteBase (export "animation_stack_write_base") (param $stack i32) (param $values i32)
+    (local $entry i32) (local $cursor i32) (local $record i32)
+    (local.set $entry (call $animationStackEntry (local.get $stack)))
+    (i32.store8 offset=7 (local.get $entry) (i32.const 0))
+    (i32.store8 offset=4 (local.get $entry) (i32.load (local.get $values)))
+    (memory.copy (i32.add (local.get $entry) (i32.const 8)) (i32.add (local.get $values) (i32.const 4)) (i32.const 24))
+    (local.set $cursor (i32.load16_u offset=32 (local.get $entry)))
+    (block $done (loop $tracks
+      (br_if $done (i32.eq (local.get $cursor) (i32.const 0xFFFF)))
+      (local.set $record (call $animationTrackRecord (local.get $cursor)))
+      (i32.store8 offset=58 (local.get $record) (i32.load (local.get $values)))
+      (memory.copy (i32.add (local.get $record) (i32.const 60)) (i32.add (local.get $values) (i32.const 4)) (i32.const 24))
+      (local.set $cursor (i32.load16_u offset=92 (local.get $record)))
+      (br $tracks))))
+
+  ;; ==========================================================================
+  ;; Ended tracks
+  ;;
+  ;; A track that a tick ends, a cancel ends or an advance ends is freed at
+  ;; once and its index is noted. The controller takes the noted indices
+  ;; after the operation (animation_ended_count, animation_ended_track) and
+  ;; clears them (animation_ended_clear) before it runs host code, so a
+  ;; freed slot is never declared again before its controller has let go
+  ;; of it.
+  ;; ==========================================================================
+
+  (global $animationEndedTracks (mut i32) (i32.const 0))
+  (global $animationEndedCount (mut i32) (i32.const 0))
+
+  (func $animationTrackIndexOf (param $record i32) (result i32)
+    (i32.div_u (i32.sub (local.get $record) (global.get $ANIMATION_TABLE_BASE)) (global.get $ANIMATION_RECORD_SIZE)))
+
+  ;; Frees the unpublished track at $record and notes it.
+  (func $animationEndTrack (param $record i32)
+    (local $track i32)
+    (if (i32.eqz (global.get $animationEndedTracks))
+      (then
+        (global.set $animationEndedTracks (call $hb_malloc (i32.const 512)))
+        (if (i32.eqz (global.get $animationEndedTracks)) (then (unreachable)))))
+    (if (i32.ge_u (global.get $animationEndedCount) (global.get $animationTrackCapacity)) (then (unreachable)))
+    (local.set $track (call $animationTrackIndexOf (local.get $record)))
+    (drop (call $animationStackUnlink (local.get $track)))
+    (call $animationReleaseTrackSpans (local.get $track))
+    (i32.store16 (i32.add (global.get $animationEndedTracks) (i32.shl (global.get $animationEndedCount) (i32.const 1)))
+      (local.get $track))
+    (global.set $animationEndedCount (i32.add (global.get $animationEndedCount) (i32.const 1))))
+
+  (func (export "animation_ended_count") (result i32) (global.get $animationEndedCount))
+  (func (export "animation_ended_track") (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $animationEndedCount)) (then (unreachable)))
+    (i32.load16_u (i32.add (global.get $animationEndedTracks) (i32.shl (local.get $index) (i32.const 1)))))
+  (func (export "animation_ended_clear") (global.set $animationEndedCount (i32.const 0)))
+
+  ;; Ends the published transition tracks that $time reaches without
+  ;; sampling them: the layout buffer holds another scene's rows. Each one
+  ;; reports transitionstart when it never started, then transitionend
+  ;; (the end test of tick).
+  (func $animationAdvance (export "animation_advance") (param $time f64)
+    (local $track i32) (local $record i32) (local $localTime f64) (local $iterations f32) (local $total f64)
+    (block $done (loop $tracks
+      (br_if $done (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)))
+      (local.set $record (call $animationTrackRecord (local.get $track)))
+      (if (i32.and (i32.eq (i32.load8_u offset=4 (local.get $record)) (i32.const 1))
+            (i32.ne (i32.and (i32.load8_u offset=5 (local.get $record)) (i32.const 16)) (i32.const 0)))
+        (then
+          (local.set $localTime (f64.sub (f64.sub (local.get $time) (f64.load offset=24 (local.get $record)))
+            (f64.load offset=40 (local.get $record))))
+          (local.set $iterations (f32.load offset=48 (local.get $record)))
+          (local.set $total (if (result f64) (f32.lt (local.get $iterations) (f32.const 0))
+            (then (f64.const inf))
+            (else (f64.mul (f64.load offset=32 (local.get $record)) (f64.promote_f32 (local.get $iterations))))))
+          (if (f64.ge (local.get $localTime) (local.get $total))
+            (then
+              (if (i32.eqz (i32.load8_u offset=$ANIMATION_RECORD_STARTED (local.get $record)))
+                (then (call $animationEnqueueEvent (local.get $record) (i32.const 4))))
+              (call $animationEnqueueEvent (local.get $record) (i32.const 5))
+              (i32.store8 offset=4 (local.get $record) (i32.const 0))
+              (call $animationEndTrack (local.get $record))))))
+      (local.set $track (i32.add (local.get $track) (i32.const 1)))
+      (br $tracks))))
+
+  ;; ==========================================================================
+  ;; Effect stack bases
+  ;;
+  ;; A stack's base is the value its node holds beneath every effect: what
+  ;; the stack restores when its last track ends. animation_node_base
+  ;; reads it from the node row in the shape the track records keep (a tag
+  ;; and six f32 values) and returns a pointer to it, valid until the next
+  ;; call.
+  ;;   lengths (properties 1-11): tag, then pixels, fraction, stored value;
+  ;;     a percentage stores percent in its value slot
+  ;;   opacity, spacing, gaps, font-size (12, 18-24): the value
+  ;;   colors (13, 16, 27-31): four channels    transform (15): six matrix values
+  ;;   visibility (14): tag and value are the hidden byte
+  ;;   box-shadow (17): span offset, shadow count, whether it paints
+  ;;   line-height (25): value, then the tag as a number
+  ;;   translate (26): the four coefficients    scale (32): x and y
+  ;;   rotate (33): the angle in radians
+  ;;   margins (34-37): pixels, then 1 for auto
+  ;; ==========================================================================
+
+  (global $animationBaseScratch (mut i32) (i32.const 0))
+
+  (func $animationNodeBase (export "animation_node_base") (param $nodeIndex i32) (param $property i32) (result i32)
+    (call $animationRowBase
+      (i32.add (global.get $LAYOUT_BUFFER_BASE) (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE)))
+      (local.get $property)))
+
+  ;; The value of $property in the row at $node, in the base form above.
+  (func $animationRowBase (param $node i32) (param $property i32) (result i32)
+    (local $base i32) (local $value i32) (local $tag i32) (local $stored f32) (local $index i32)
+    (if (i32.eqz (global.get $animationBaseScratch))
+      (then
+        (global.set $animationBaseScratch (call $hb_malloc (i32.const 28)))
+        (if (i32.eqz (global.get $animationBaseScratch)) (then (unreachable)))))
+    (local.set $base (global.get $animationBaseScratch))
+    (memory.fill (local.get $base) (i32.const 0) (i32.const 28))
+    (local.set $value (i32.add (local.get $node) (call $animationPropertyValueOffset (local.get $property))))
+    (if (i32.le_u (local.get $property) (i32.const 11))
+      (then
+        (local.set $tag (i32.load8_u (i32.add (local.get $node) (call $animationPropertyTagOffset (local.get $property)))))
+        (local.set $stored (f32.load (local.get $value)))
+        (i32.store (local.get $base) (local.get $tag))
+        (f32.store offset=12 (local.get $base) (local.get $stored))
+        (if (i32.eq (local.get $tag) (global.get $TAG_LENGTH))
+          (then (f32.store offset=4 (local.get $base) (local.get $stored))))
+        (if (i32.eq (local.get $tag) (global.get $TAG_PERCENT))
+          (then (f32.store offset=8 (local.get $base) (f32.div (local.get $stored) (f32.const 100)))))
+        (if (i32.eq (local.get $tag) (global.get $TAG_CALC_PAIR))
+          (then
+            (f32.store offset=4 (local.get $base) (local.get $stored))
+            (f32.store offset=8 (local.get $base)
+              (f32.load (i32.add (local.get $node) (call $animationPropertyPercentageOffset (local.get $property)))))))
+        ;; A calc-size() size keeps its program and flag ($animationRestoreBase).
+        (local.set $index (i32.sub (call $animationPropertyTagOffset (local.get $property)) (global.get $NODE_WIDTH_TAG)))
+        (if (i32.le_u (local.get $index) (i32.const 5))
+          (then
+            (if (i32.and (i32.load8_u (i32.add (local.get $node) (global.get $NODE_CALC_SIZE_FLAGS))) (i32.shl (i32.const 1) (local.get $index)))
+              (then
+                (f32.store offset=8 (local.get $base)
+                  (f32.load (i32.add (local.get $node) (call $animationPropertyPercentageOffset (local.get $property)))))
+                (f32.store offset=16 (local.get $base) (f32.const 1))))))
+        (return (local.get $base))))
+    (if (i32.eq (call $transitionPropertyKind (local.get $property)) (i32.const 3))
+      (then (memory.copy (i32.add (local.get $base) (i32.const 4)) (local.get $value) (i32.const 16)) (return (local.get $base))))
+    (if (i32.eq (local.get $property) (i32.const 15))
+      (then (memory.copy (i32.add (local.get $base) (i32.const 4)) (local.get $value) (i32.const 24)) (return (local.get $base))))
+    ;; The individual transforms, identity in a row without them.
+    (if (call $animationIndividualTransformProperty (local.get $property))
+      (then
+        (if (i32.load8_u (i32.add (local.get $node) (global.get $NODE_INDIVIDUAL_TRANSFORM)))
+          (then (memory.copy (i32.add (local.get $base) (i32.const 4)) (local.get $value)
+            (call $animationValueLength (call $transitionPropertyKind (local.get $property)))))
+          (else
+            (if (i32.eq (local.get $property) (i32.const 32))
+              (then
+                (f32.store offset=4 (local.get $base) (f32.const 1))
+                (f32.store offset=8 (local.get $base) (f32.const 1))))))
+        (return (local.get $base))))
+    (if (i32.eq (local.get $property) (i32.const 14))
+      (then
+        (i32.store (local.get $base) (i32.load8_u (local.get $value)))
+        (f32.store offset=4 (local.get $base) (f32.convert_i32_u (i32.load8_u (local.get $value))))
+        (return (local.get $base))))
+    (if (i32.or (i32.eq (local.get $property) (i32.const 17)) (i32.eq (local.get $property) (i32.const 38)))
+      (then
+        (f32.store offset=4 (local.get $base) (f32.convert_i32_u (i32.load (local.get $value))))
+        (f32.store offset=8 (local.get $base)
+          (f32.convert_i32_u (i32.load8_u (i32.add (local.get $node) (call $animationShadowCountField (local.get $property))))))
+        (f32.store offset=12 (local.get $base)
+          (f32.convert_i32_u (i32.ne (i32.const 0)
+            (i32.and (i32.load16_u (i32.add (local.get $node) (global.get $NODE_FLAGS))) (call $animationShadowFlag (local.get $property))))))
+        (return (local.get $base))))
+    (if (i32.eq (local.get $property) (i32.const 25))
+      (then
+        (local.set $tag (i32.load8_u (i32.add (local.get $node) (global.get $NODE_LINE_HEIGHT_TAG))))
+        (i32.store (local.get $base) (local.get $tag))
+        (f32.store offset=4 (local.get $base) (f32.load (local.get $value)))
+        (f32.store offset=8 (local.get $base) (f32.convert_i32_u (local.get $tag)))
+        (return (local.get $base))))
+    (f32.store offset=4 (local.get $base) (f32.load (local.get $value)))
+    (if (call $animationMarginAutoBit (local.get $property))
+      (then (f32.store offset=8 (local.get $base) (f32.convert_i32_u (i32.ne (i32.const 0)
+        (i32.and (i32.load8_u (i32.add (local.get $node) (global.get $NODE_MARGIN_AUTO)))
+          (call $animationMarginAutoBit (local.get $property))))))))
+    (local.get $base))
+
+  ;; ==========================================================================
+  ;; Owners
+  ;;
+  ;; Every controller that declares tracks is an owner. A track record keeps
+  ;; its owner at +104 and a stack entry at +36; a stack whose base waits
+  ;; for its owner's rows has entry+7 set. Owner identities are never
+  ;; reused.
+  ;; ==========================================================================
+
+  (global $animationLastOwner (mut i32) (i32.const 0))
+
+  (func $animationOwnerCreate (export "animation_owner_create") (result i32)
+    (if (i32.eq (global.get $animationLastOwner) (i32.const -1)) (then (unreachable)))
+    (global.set $animationLastOwner (i32.add (global.get $animationLastOwner) (i32.const 1)))
+    (global.get $animationLastOwner))
+
+  ;; Whether $track is a declared track of $owner.
+  (func $animationOwnsTrack (param $track i32) (param $owner i32) (result i32)
+    (i32.and
+      (i32.ne (i32.load8_u (i32.add (call $animationPoolStart (i32.const 4)) (local.get $track))) (i32.const 0))
+      (i32.eq (i32.load offset=104 (call $animationTrackRecord (local.get $track))) (local.get $owner))))
+
+  ;; Whether $track is among the $count u32 track indices at $list.
+  (func $animationListed (param $track i32) (param $list i32) (param $count i32) (result i32)
+    (local $index i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (if (i32.eq (i32.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))) (local.get $track))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (i32.const 0))
+
+  ;; The first track of $stack's chain that is listed, or 0xFFFF.
+  (func $animationFirstListed (param $stack i32) (param $list i32) (param $count i32) (result i32)
+    (local $cursor i32)
+    (if (i32.eqz (i32.load8_u offset=6 (call $animationStackEntry (local.get $stack))))
+      (then (return (i32.const 0xFFFF))))
+    (local.set $cursor (i32.load16_u offset=32 (call $animationStackEntry (local.get $stack))))
+    (block $done (loop $walk
+      (br_if $done (i32.eq (local.get $cursor) (i32.const 0xFFFF)))
+      (br_if $done (call $animationListed (local.get $cursor) (local.get $list) (local.get $count)))
+      (local.set $cursor (i32.load16_u offset=92 (call $animationTrackRecord (local.get $cursor))))
+      (br $walk)))
+    (local.get $cursor))
+
+  ;; Renumbers $owner's tracks 1024, 2048, ... in their sequence order: one
+  ;; sort of (sequence, slot) keys in the tick order buffers.
+  (func $animationCompactSequences (param $owner i32)
+    (local $track i32) (local $count i32) (local $index i32)
+    (call $animationTickOrderReserve)
+    (block $done (loop $tracks
+      (br_if $done (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)))
+      (if (call $animationOwnsTrack (local.get $track) (local.get $owner))
+        (then
+          (i64.store (i32.add (global.get $animationTickOrder) (i32.shl (local.get $count) (i32.const 3)))
+            (i64.or (i64.shl (i64.extend_i32_u (i32.load offset=96 (call $animationTrackRecord (local.get $track)))) (i64.const 32))
+              (i64.extend_i32_u (local.get $track))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $track (i32.add (local.get $track) (i32.const 1)))
+      (br $tracks)))
+    (call $animationSortKeys (global.get $animationTickOrder) (global.get $animationTickOrderSpare) (local.get $count))
+    (block $written (loop $write
+      (br_if $written (i32.ge_u (local.get $index) (local.get $count)))
+      (i32.store offset=96
+        (call $animationTrackRecord (i32.wrap_i64 (i64.load (i32.add (global.get $animationTickOrder) (i32.shl (local.get $index) (i32.const 3))))))
+        (i32.mul (i32.add (local.get $index) (i32.const 1)) (i32.const 1024)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $write)))
+    (i32.store (call $animationOwnerHighest (local.get $owner)) (i32.mul (local.get $count) (i32.const 1024))))
+
+  ;; Each owner's highest sequence given out, at least the sequence of its
+  ;; last track: a u32 per owner, by owner id, in a block that grows with
+  ;; the owners. A new track after every track of its owner takes the next
+  ;; sequence above it without a walk of the table.
+  (global $animationOwnerHighestBlock (mut i32) (i32.const 0))
+  (global $animationOwnerHighestCapacity (mut i32) (i32.const 0))
+  (func $animationOwnerHighest (param $owner i32) (result i32)
+    (local $capacity i32) (local $block i32)
+    (if (i32.ge_u (local.get $owner) (global.get $animationOwnerHighestCapacity))
+      (then
+        (local.set $capacity (select (i32.const 64) (global.get $animationOwnerHighestCapacity)
+          (i32.eqz (global.get $animationOwnerHighestCapacity))))
+        (block $enough (loop $double
+          (br_if $enough (i32.gt_u (local.get $capacity) (local.get $owner)))
+          (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+          (br $double)))
+        (local.set $block (call $animationGrownBlock (global.get $animationOwnerHighestBlock)
+          (i32.shl (global.get $animationOwnerHighestCapacity) (i32.const 2)) (i32.shl (local.get $capacity) (i32.const 2))))
+        (if (i32.eqz (local.get $block)) (then (unreachable)))
+        (call $animationFreeGrown (global.get $animationOwnerHighestBlock) (i32.const 0))
+        (global.set $animationOwnerHighestBlock (local.get $block))
+        (global.set $animationOwnerHighestCapacity (local.get $capacity))))
+    (i32.add (global.get $animationOwnerHighestBlock) (i32.shl (local.get $owner) (i32.const 2))))
+
+  ;; The bounds a new track's sequence falls between: the smallest sequence
+  ;; of the listed tracks $owner holds (0xFFFFFFFF when none), and the
+  ;; largest of the owner's sequences below it.
+  (global $animationFollowing (mut i32) (i32.const 0))
+  (global $animationPrevious (mut i32) (i32.const 0))
+  (func $animationSequenceBounds (param $owner i32) (param $list i32) (param $count i32)
+    (local $track i32) (local $sequence i32)
+    (global.set $animationFollowing (i32.const -1))
+    (global.set $animationPrevious (i32.const 0))
+    (block $done (loop $listed
+      (br_if $done (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)))
+      (if (i32.and (call $animationOwnsTrack (local.get $track) (local.get $owner))
+            (call $animationListed (local.get $track) (local.get $list) (local.get $count)))
+        (then
+          (local.set $sequence (i32.load offset=96 (call $animationTrackRecord (local.get $track))))
+          (if (i32.lt_u (local.get $sequence) (global.get $animationFollowing))
+            (then (global.set $animationFollowing (local.get $sequence))))))
+      (local.set $track (i32.add (local.get $track) (i32.const 1)))
+      (br $listed)))
+    (local.set $track (i32.const 0))
+    (block $below (loop $owned
+      (br_if $below (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)))
+      (if (call $animationOwnsTrack (local.get $track) (local.get $owner))
+        (then
+          (local.set $sequence (i32.load offset=96 (call $animationTrackRecord (local.get $track))))
+          (if (i32.and (i32.lt_u (local.get $sequence) (global.get $animationFollowing))
+                (i32.gt_u (local.get $sequence) (global.get $animationPrevious)))
+            (then (global.set $animationPrevious (local.get $sequence))))))
+      (local.set $track (i32.add (local.get $track) (i32.const 1)))
+      (br $owned))))
+
+  ;; The declaration sequence of $owner's next track: just before the
+  ;; earliest of the $count listed tracks it holds, or after all of its
+  ;; tracks. A gap too small for a sequence renumbers the owner's tracks.
+  (func $animationSequence (param $owner i32) (param $list i32) (param $count i32) (result i32)
+    (local $highest i32) (local $sequence i32)
+    (if (local.get $count)
+      (then
+        (call $animationSequenceBounds (local.get $owner) (local.get $list) (local.get $count))
+        (if (i32.ne (global.get $animationFollowing) (i32.const -1))
+          (then
+            (if (i32.le_u (i32.sub (global.get $animationFollowing) (global.get $animationPrevious)) (i32.const 1))
+              (then
+                (call $animationCompactSequences (local.get $owner))
+                (call $animationSequenceBounds (local.get $owner) (local.get $list) (local.get $count))))
+            (return (i32.add (global.get $animationPrevious)
+              (i32.shr_u (i32.sub (global.get $animationFollowing) (global.get $animationPrevious)) (i32.const 1))))))))
+    ;; After every track of the owner.
+    (local.set $highest (call $animationOwnerHighest (local.get $owner)))
+    (if (i32.gt_u (i32.load (local.get $highest)) (i32.const 0xFFFFF7FF))
+      (then (call $animationCompactSequences (local.get $owner))))
+    (local.set $sequence (i32.add (i32.load (local.get $highest)) (i32.const 1024)))
+    (i32.store (local.get $highest) (local.get $sequence))
+    (local.get $sequence))
+
+  ;; ==========================================================================
+  ;; Table occupancy
+  ;;
+  ;; The tick samples every published track, so the table publishes the
+  ;; tracks of one owner only: the occupant's. Another owner's tracks are
+  ;; suspended: state 0, with their state kept in their slot's occupancy
+  ;; byte (1 | state << 1), so the slot stays taken. Progress is a function
+  ;; of the tick time alone, so a suspension loses nothing.
+  ;; ==========================================================================
+
+  (global $animationOccupant (mut i32) (i32.const 0))
+
+  ;; Makes $owner the occupant: suspends the previous occupant's published
+  ;; tracks and publishes $owner's suspended ones.
+  (func $animationAcquire (export "animation_acquire") (param $owner i32)
+    (local $track i32) (local $record i32) (local $slot i32) (local $state i32)
+    (if (i32.eq (global.get $animationOccupant) (local.get $owner)) (then (return)))
+    (block $done (loop $tracks
+      (br_if $done (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)))
+      (local.set $record (call $animationTrackRecord (local.get $track)))
+      (local.set $slot (i32.add (call $animationPoolStart (i32.const 4)) (local.get $track)))
+      (if (i32.load8_u (local.get $slot))
+        (then
+          (local.set $state (i32.load8_u offset=4 (local.get $record)))
+          (if (i32.and (i32.eq (i32.load offset=104 (local.get $record)) (global.get $animationOccupant))
+                (i32.ne (local.get $state) (i32.const 0)))
+            (then
+              (i32.store8 (local.get $slot) (i32.or (i32.const 1) (i32.shl (local.get $state) (i32.const 1))))
+              (i32.store8 offset=4 (local.get $record) (i32.const 0))))
+          (if (i32.and (i32.eq (i32.load offset=104 (local.get $record)) (local.get $owner))
+                (i32.gt_u (i32.load8_u (local.get $slot)) (i32.const 1)))
+            (then
+              (i32.store8 offset=4 (local.get $record) (i32.shr_u (i32.load8_u (local.get $slot)) (i32.const 1)))
+              (i32.store8 (local.get $slot) (i32.const 1))))))
+      (local.set $track (i32.add (local.get $track) (i32.const 1)))
+      (br $tracks)))
+    (global.set $animationOccupant (local.get $owner)))
+
+  ;; An owner that holds no tracks gives the table up.
+  (func (export "animation_owner_release") (param $owner i32)
+    (local $track i32)
+    (block $done (loop $tracks
+      (br_if $done (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)))
+      (if (call $animationOwnsTrack (local.get $track) (local.get $owner)) (then (unreachable)))
+      (local.set $track (i32.add (local.get $track) (i32.const 1)))
+      (br $tracks)))
+    (if (i32.eq (global.get $animationOccupant) (local.get $owner))
+      (then (global.set $animationOccupant (i32.const 0)))))
+
+  ;; The stacks declared waiting for their owner's rows (entry+7), in
+  ;; declaration order: u16 stack indices, $animationPendingBaseCount of
+  ;; them, in a block that grows. An entry whose stack has read its base,
+  ;; or has been given back, leaves at the next read.
+  (global $animationPendingBases (mut i32) (i32.const 0))
+  (global $animationPendingBaseCount (mut i32) (i32.const 0))
+  (global $animationPendingBaseCapacity (mut i32) (i32.const 0))
+  (func $animationPendingBaseAdd (param $stack i32)
+    (local $block i32) (local $capacity i32)
+    (if (i32.ge_u (global.get $animationPendingBaseCount) (global.get $animationPendingBaseCapacity))
+      (then
+        (local.set $capacity (select (i32.const 64) (i32.shl (global.get $animationPendingBaseCapacity) (i32.const 1))
+          (i32.eqz (global.get $animationPendingBaseCapacity))))
+        (local.set $block (call $animationGrownBlock (global.get $animationPendingBases)
+          (i32.shl (global.get $animationPendingBaseCount) (i32.const 1)) (i32.shl (local.get $capacity) (i32.const 1))))
+        (if (i32.eqz (local.get $block)) (then (unreachable)))
+        (call $animationFreeGrown (global.get $animationPendingBases) (i32.const 0))
+        (global.set $animationPendingBases (local.get $block))
+        (global.set $animationPendingBaseCapacity (local.get $capacity))))
+    (i32.store16 (i32.add (global.get $animationPendingBases) (i32.shl (global.get $animationPendingBaseCount) (i32.const 1)))
+      (local.get $stack))
+    (global.set $animationPendingBaseCount (i32.add (global.get $animationPendingBaseCount) (i32.const 1))))
+
+  ;; Reads the base of every stack of $owner that waits for its owner's
+  ;; rows. The caller guarantees that $owner's rows fill the buffer.
+  (func $animationOwnerReadBases (export "animation_owner_read_bases") (param $owner i32)
+    (local $index i32) (local $kept i32) (local $stack i32) (local $entry i32)
+    (block $done (loop $pending
+      (br_if $done (i32.ge_u (local.get $index) (global.get $animationPendingBaseCount)))
+      (local.set $stack (i32.load16_u (i32.add (global.get $animationPendingBases) (i32.shl (local.get $index) (i32.const 1)))))
+      (local.set $entry (call $animationStackEntry (local.get $stack)))
+      (block $next
+        ;; Given back, or read already: the entry leaves.
+        (br_if $next (i32.or (i32.eqz (i32.load8_u (i32.add (call $animationPoolStart (i32.const 3)) (local.get $stack))))
+          (i32.eqz (i32.load8_u offset=7 (local.get $entry)))))
+        (if (i32.eq (i32.load offset=36 (local.get $entry)) (local.get $owner))
+          (then
+            (call $animationStackWriteBase (local.get $stack)
+              (call $animationNodeBase (i32.load16_u (local.get $entry)) (i32.load16_u offset=2 (local.get $entry))))
+            (br $next)))
+        ;; Another owner's: it stays.
+        (i32.store16 (i32.add (global.get $animationPendingBases) (i32.shl (local.get $kept) (i32.const 1))) (local.get $stack))
+        (local.set $kept (i32.add (local.get $kept) (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $pending)))
+    (global.set $animationPendingBaseCount (local.get $kept)))
+
+  ;; ==========================================================================
+  ;; Node remapping
+  ;;
+  ;; animation_owner_remap moves $owner's tracks and stacks to the node
+  ;; indices of a rebuilt scene. The map holds $count pairs of u32 (previous
+  ;; index, next index). A track whose node the map omits is cancelled,
+  ;; restoring its base when $restoreBase is 1; its stack ends with its last
+  ;; track. Result: the count of row writes the cancels made.
+  ;; ==========================================================================
+
+  ;; The node map as a key index from previous index + 1 to next index + 1
+  ;; (an index keeps no zero key or value): the first pair of a previous
+  ;; index holds. The caller frees it.
+  (func $animationRemapIndex (param $map i32) (param $count i32) (result i32)
+    (local $index i32) (local $pair i32) (local $remap i32) (local $key i64)
+    (local.set $remap (call $keyIndexCreate))
+    (block $done (loop $pairs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $pair (i32.add (local.get $map) (i32.shl (local.get $index) (i32.const 3))))
+      (local.set $key (i64.add (i64.extend_i32_u (i32.load (local.get $pair))) (i64.const 1)))
+      (if (i32.eqz (call $keyIndexGet (local.get $remap) (local.get $key)))
+        (then (call $keyIndexSet (local.get $remap) (local.get $key) (i32.add (i32.load offset=4 (local.get $pair)) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $pairs)))
+    (local.get $remap))
+  ;; The next index of $node in remap index $remap, or -1 when the map
+  ;; omits it.
+  (func $animationRemappedNode (param $node i32) (param $remap i32) (result i32)
+    (i32.sub (call $keyIndexGet (local.get $remap) (i64.add (i64.extend_i32_u (local.get $node)) (i64.const 1))) (i32.const 1)))
+
+  (func $animationOwnerRemap (export "animation_owner_remap") (param $owner i32) (param $map i32) (param $count i32) (param $restoreBase i32) (result i32)
+    (local $track i32) (local $stack i32) (local $record i32) (local $entry i32) (local $next i32) (local $writes i32)
+    (local $remap i32)
+    (local.set $remap (call $animationRemapIndex (local.get $map) (local.get $count)))
+    (block $done (loop $tracks
+      (br_if $done (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)))
+      (if (call $animationOwnsTrack (local.get $track) (local.get $owner))
+        (then
+          (local.set $record (call $animationTrackRecord (local.get $track)))
+          (local.set $next (call $animationRemappedNode (i32.load16_u (local.get $record)) (local.get $remap)))
+          (if (i32.eq (local.get $next) (i32.const -1))
+            (then (local.set $writes (i32.add (local.get $writes)
+              (call $cancelAnimation (local.get $track) (local.get $restoreBase)))))
+            (else (i32.store16 (local.get $record) (local.get $next))))))
+      (local.set $track (i32.add (local.get $track) (i32.const 1)))
+      (br $tracks)))
+    ;; The owner's stacks leave the stack index under their old nodes, then
+    ;; join it under their new ones, so a stack never takes the key that
+    ;; another stack has not left yet.
+    (block $stacked (loop $stacks
+      (br_if $stacked (i32.ge_u (local.get $stack) (global.get $animationStackCapacity)))
+      (local.set $entry (call $animationStackEntry (local.get $stack)))
+      (if (i32.and (i32.ne (i32.load8_u (i32.add (call $animationPoolStart (i32.const 3)) (local.get $stack))) (i32.const 0))
+            (i32.eq (i32.load offset=36 (local.get $entry)) (local.get $owner)))
+        (then
+          (call $keyIndexRemove (call $animationStackIndex) (call $animationStackKey (local.get $entry)))
+          (local.set $next (call $animationRemappedNode (i32.load16_u (local.get $entry)) (local.get $remap)))
+          (if (i32.ne (local.get $next) (i32.const -1))
+            (then (i32.store16 (local.get $entry) (local.get $next))))))
+      (local.set $stack (i32.add (local.get $stack) (i32.const 1)))
+      (br $stacks)))
+    (local.set $stack (i32.const 0))
+    (block $rekeyed (loop $rekey
+      (br_if $rekeyed (i32.ge_u (local.get $stack) (global.get $animationStackCapacity)))
+      (local.set $entry (call $animationStackEntry (local.get $stack)))
+      (if (i32.and (i32.ne (i32.load8_u (i32.add (call $animationPoolStart (i32.const 3)) (local.get $stack))) (i32.const 0))
+            (i32.eq (i32.load offset=36 (local.get $entry)) (local.get $owner)))
+        (then (call $keyIndexSet (call $animationStackIndex) (call $animationStackKey (local.get $entry))
+          (i32.add (local.get $stack) (i32.const 1)))))
+      (local.set $stack (i32.add (local.get $stack) (i32.const 1)))
+      (br $rekey)))
+    (call $keyIndexFree (local.get $remap))
+    (local.get $writes))
+
+  ;; The effect stacks by owner, node and property ($animationStackKey), as
+  ;; stack + 1: a stack joins when its declaration takes it, leaves when it
+  ;; is given back ($animationStackUnlink), and moves with a node remap.
+  (global $animationStackIndexBlock (mut i32) (i32.const 0))
+  (func $animationStackIndex (result i32)
+    (if (i32.eqz (global.get $animationStackIndexBlock))
+      (then (global.set $animationStackIndexBlock (call $keyIndexCreate))))
+    (global.get $animationStackIndexBlock))
+  (func $animationStackKey (param $entry i32) (result i64)
+    (call $animationStackKeyOf (i32.load offset=36 (local.get $entry))
+      (i32.load16_u (local.get $entry)) (i32.load16_u offset=2 (local.get $entry))))
+  ;; Owner ids start at 1, so no key is 0.
+  (func $animationStackKeyOf (param $owner i32) (param $node i32) (param $property i32) (result i64)
+    (i64.or (i64.shl (i64.extend_i32_u (local.get $owner)) (i64.const 32))
+      (i64.extend_i32_u (i32.or (i32.shl (i32.and (local.get $node) (i32.const 0xFFFF)) (i32.const 16))
+        (i32.and (local.get $property) (i32.const 0xFFFF))))))
+
+  ;; The effect stack of $owner on $node's $property, or ANIMATION_NO_STACK
+  ;; when the owner runs no effect there. A track's node field is 16 bits:
+  ;; node indices up to ANIMATION_TRACK_NODE_LIMIT.
+  (global $ANIMATION_NO_STACK i32 (i32.const 0xFFFF))
+  (global $ANIMATION_TRACK_NODE_LIMIT i32 (i32.const 0xFFFF))
+  (func $animationOwnerStack (export "animation_owner_stack") (param $owner i32) (param $node i32) (param $property i32) (result i32)
+    (local $stack i32)
+    (local.set $stack (call $keyIndexGet (call $animationStackIndex)
+      (call $animationStackKeyOf (local.get $owner) (local.get $node) (local.get $property))))
+    (if (i32.eqz (local.get $stack)) (then (return (global.get $ANIMATION_NO_STACK))))
+    (i32.sub (local.get $stack) (i32.const 1)))
+
+  ;; The first track of $stack's chain, and the track after $track in its
+  ;; stack's chain; 0xFFFF for none. A host walks the tracks of one owner
+  ;; on one element's property (animation_owner_stack) without reading
+  ;; every held track.
+  (func $animationStackFirstTrack (export "animation_stack_first_track") (param $stack i32) (result i32)
+    (if (i32.ge_u (local.get $stack) (global.get $animationStackCapacity)) (then (unreachable)))
+    (if (i32.eqz (i32.load8_u offset=6 (call $animationStackEntry (local.get $stack)))) (then (return (i32.const 0xFFFF))))
+    (i32.load16_u offset=32 (call $animationStackEntry (local.get $stack))))
+  (func $animationStackNextTrack (export "animation_stack_next_track") (param $track i32) (result i32)
+    (if (i32.ge_u (local.get $track) (global.get $animationTrackCapacity)) (then (unreachable)))
+    (i32.load16_u offset=92 (call $animationTrackRecord (local.get $track))))
+
+  ;; ==========================================================================
+  ;; Stack samples at a time
+  ;;
+  ;; A style change that interrupts a running effect starts its transition
+  ;; from the effect's value at the change's time. $animationStackSampleAt
+  ;; composes a stack at a time into a scratch copy of its node's row and
+  ;; writes no row, stamp, damage or event.
+  ;;
+  ;; The row and box size come from the last layout of the stack's owner
+  ;; (animation_owner_capture): a synchronous layout getter since then can
+  ;; have written the after-change scene into the rows, and another
+  ;; owner's scene can fill them. A stack declared since that layout uses
+  ;; the current row, which only an owner of the rows can read.
+  ;;
+  ;; Capture entry (NODE_SIZE + 16 bytes per stack): the row, then at
+  ;; NODE_SIZE f32 box width, f32 box height, and u32 1 when captured.
+  ;; ==========================================================================
+
+  (global $animationCaptures (mut i32) (i32.const 0))
+  (global $animationSampleRow (mut i32) (i32.const 0))
+  (global $animationSampleShadowSpan (mut i32) (i32.const 0))
+  (global $animationSampleResult (mut i32) (i32.const 0))
+
+  ;; The capture's box size and captured flag, after its row.
+  (func $animationCaptureTail (param $capture i32) (result i32)
+    (i32.add (local.get $capture) (global.get $NODE_SIZE)))
+  (func $animationCapture (param $stack i32) (result i32)
+    (local $bytes i32)
+    (local.set $bytes (i32.mul (global.get $animationStackCapacity) (i32.add (global.get $NODE_SIZE) (i32.const 16))))
+    (if (i32.eqz (global.get $animationCaptures))
+      (then
+        (global.set $animationCaptures (call $hb_malloc (local.get $bytes)))
+        (if (i32.eqz (global.get $animationCaptures)) (then (unreachable)))
+        (memory.fill (global.get $animationCaptures) (i32.const 0) (local.get $bytes))))
+    (i32.add (global.get $animationCaptures) (i32.mul (local.get $stack) (i32.add (global.get $NODE_SIZE) (i32.const 16)))))
+
+  ;; A new stack has no capture and no transition reversal state.
+  (func $animationForgetCapture (param $stack i32)
+    (i32.store offset=8 (call $animationCaptureTail (call $animationCapture (local.get $stack))) (i32.const 0))
+    (i32.store offset=12 (call $animationReversalState (local.get $stack)) (i32.const 0)))
+
+  ;; Copies the row and box size of each of $owner's stacks. The caller
+  ;; guarantees that $owner's rows fill the buffer, laid out.
+  (func $animationOwnerCapture (export "animation_owner_capture") (param $owner i32)
+    (local $stack i32) (local $entry i32) (local $capture i32) (local $node i32) (local $box i32)
+    (block $done (loop $stacks
+      (br_if $done (i32.ge_u (local.get $stack) (global.get $animationStackCapacity)))
+      (local.set $entry (call $animationStackEntry (local.get $stack)))
+      (if (i32.and (i32.ne (i32.load8_u (i32.add (call $animationPoolStart (i32.const 3)) (local.get $stack))) (i32.const 0))
+            (i32.eq (i32.load offset=36 (local.get $entry)) (local.get $owner)))
+        (then
+          (local.set $capture (call $animationCapture (local.get $stack)))
+          (local.set $node (i32.load16_u (local.get $entry)))
+          (local.set $box (call $boxPtrOf (local.get $node)))
+          (memory.copy (local.get $capture)
+            (i32.add (global.get $LAYOUT_BUFFER_BASE) (i32.mul (local.get $node) (global.get $NODE_SIZE)))
+            (global.get $NODE_SIZE))
+          (f32.store (call $animationCaptureTail (local.get $capture)) (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_WIDTH)))))
+          (f32.store offset=4 (call $animationCaptureTail (local.get $capture)) (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT)))))
+          (i32.store offset=8 (call $animationCaptureTail (local.get $capture)) (i32.const 1))))
+      (local.set $stack (i32.add (local.get $stack) (i32.const 1)))
+      (br $stacks))))
+
+  ;; Composes $stack at $time, through the track $through (0xFFFF: every
+  ;; track). $rowsOwned is 1 while the stack owner's rows fill the buffer.
+  ;; Result: 0 when the stack has no capture and the rows are another
+  ;; scene's, or a pointer to the value in the base form (28 bytes)
+  ;; followed by, for a box-shadow, u32 a pointer to its shadow entries and
+  ;; u32 their count.
+  (func $animationStackSampleAt (param $stack i32) (param $time f64) (param $rowsOwned i32) (param $through i32) (result i32)
+    (local $entry i32) (local $capture i32) (local $row i32) (local $node i32) (local $box i32)
+    (local $boxW f32) (local $boxH f32) (local $cursor i32) (local $record i32) (local $phase i32)
+    (local $spanProgress f32) (local $kind i32) (local $destination i32) (local $result i32)
+    (local $previous i32)
+    (local.set $previous (i32.const 0xFFFE))
+    (if (i32.eqz (global.get $animationSampleRow))
+      (then
+        (global.set $animationSampleRow (call $hb_malloc (global.get $NODE_SIZE)))
+        (global.set $animationSampleShadowSpan (call $hb_malloc (global.get $ANIMATED_SHADOW_SPAN_SIZE)))
+        (global.set $animationSampleResult (call $hb_malloc (i32.const 36)))
+        (if (i32.or (i32.eqz (global.get $animationSampleRow))
+              (i32.or (i32.eqz (global.get $animationSampleShadowSpan)) (i32.eqz (global.get $animationSampleResult))))
+          (then (unreachable)))))
+    (local.set $entry (call $animationStackEntry (local.get $stack)))
+    (local.set $capture (call $animationCapture (local.get $stack)))
+    (local.set $row (global.get $animationSampleRow))
+    (local.set $node (i32.load16_u (local.get $entry)))
+    (if (i32.load offset=8 (call $animationCaptureTail (local.get $capture)))
+      (then
+        (memory.copy (local.get $row) (local.get $capture) (global.get $NODE_SIZE))
+        (local.set $boxW (f32.load (call $animationCaptureTail (local.get $capture))))
+        (local.set $boxH (f32.load offset=4 (call $animationCaptureTail (local.get $capture)))))
+      (else
+        (if (i32.eqz (local.get $rowsOwned)) (then (return (i32.const 0))))
+        (memory.copy (local.get $row)
+          (i32.add (global.get $LAYOUT_BUFFER_BASE) (i32.mul (local.get $node) (global.get $NODE_SIZE)))
+          (global.get $NODE_SIZE))
+        (local.set $box (call $boxPtrOf (local.get $node)))
+        (local.set $boxW (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_WIDTH)))))
+        (local.set $boxH (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT)))))))
+    ;; The copy has no children, so no sample reaches a descendant.
+    (i32.store16 (i32.add (local.get $row) (global.get $NODE_CHILD_COUNT)) (i32.const 0))
+    (local.set $cursor (i32.load16_u offset=32 (local.get $entry)))
+    ;; The base beneath every effect of the stack.
+    (if (i32.ne (local.get $cursor) (i32.const 0xFFFF))
+      (then (drop (call $animationRestoreBase (call $animationTrackRecord (local.get $cursor)) (local.get $row)))))
+    (block $done (loop $tracks
+      (br_if $done (i32.eq (local.get $cursor) (i32.const 0xFFFF)))
+      (br_if $done (i32.eq (local.get $previous) (local.get $through)))
+      (local.set $previous (local.get $cursor))
+      (local.set $record (call $animationTrackRecord (local.get $cursor)))
+      (local.set $cursor (i32.load16_u offset=92 (local.get $record)))
+      (br_if $tracks (i32.eqz (i32.load8_u offset=4 (local.get $record))))
+      (local.set $phase (call $animationTiming (local.get $record) (local.get $time)))
+      (br_if $tracks (i32.or (i32.eqz (local.get $phase)) (i32.eq (local.get $phase) (i32.const 4))))
+      (local.set $spanProgress (call $animationLocateSpan (local.get $record) (global.get $animationEasedProgress)))
+      (local.set $kind (i32.load8_u offset=94 (local.get $record)))
+      (if (i32.eq (local.get $kind) (i32.const 4))
+        (then
+          (call $animationComposeTransformTrack (local.get $record) (local.get $row)
+            (global.get $animationSpanKey) (local.get $spanProgress) (local.get $boxW) (local.get $boxH))
+          (local.set $destination (i32.add (local.get $row) (global.get $NODE_TRANSFORM)))
+          (f32.store (local.get $destination) (global.get $animationA))
+          (f32.store offset=4 (local.get $destination) (global.get $animationB))
+          (f32.store offset=8 (local.get $destination) (global.get $animationC))
+          (f32.store offset=12 (local.get $destination) (global.get $animationD))
+          (f32.store offset=16 (local.get $destination) (global.get $animationE))
+          (f32.store offset=20 (local.get $destination) (global.get $animationF)))
+        (else
+          (drop (call $animationWriteSample (local.get $record) (global.get $animationSpanFrom)
+            (global.get $animationSpanTo) (local.get $spanProgress) (local.get $row)
+            (global.get $animationSampleShadowSpan)))))
+      (br $tracks)))
+    (local.set $result (global.get $animationSampleResult))
+    (memory.copy (local.get $result)
+      (call $animationRowBase (local.get $row) (i32.load16_u offset=2 (local.get $entry))) (i32.const 28))
+    (call $animationRowShadows (local.get $result) (local.get $row) (i32.load16_u offset=2 (local.get $entry)) (i32.const 0))
+    (local.get $result))
+
+  ;; The value of the stack of track $track at $time, composed through that
+  ;; track: the base and the effects below it, then its own (commitStyles(),
+  ;; Web Animations 1, section 6.4). The result is that of
+  ;; $animationStackSampleAt.
+  (func (export "animation_stack_sample_through") (param $track i32) (param $time f64) (param $rowsOwned i32) (result i32)
+    (call $animationStackSampleAt
+      (i32.load16_u offset=110 (call $animationTrackRecord (local.get $track)))
+      (local.get $time) (local.get $rowsOwned) (local.get $track)))
+
+  ;; The row of the node of track $track with every effect of its stack
+  ;; composed at $time: the computed value that a style read sees between
+  ;; frames after a control call declared, paused, resumed or seeked the
+  ;; track. Result: a pointer to the scratch row of $animationStackSampleAt,
+  ;; or 0 when the stack has no capture and the rows are another scene's.
+  (func $animationTrackStackRow (export "animation_track_stack_row") (param $track i32) (param $time f64) (param $rowsOwned i32) (result i32)
+    (if (i32.eqz (call $animationStackSampleAt
+        (i32.load16_u offset=110 (call $animationTrackRecord (local.get $track)))
+        (local.get $time) (local.get $rowsOwned) (i32.const 0xFFFF)))
+      (then (return (i32.const 0))))
+    (global.get $animationSampleRow))
+
+  ;; The eased progress at $time of the last running transition of $stack,
+  ;; or -1 when it has none.
+  (func $animationStackTransitionProgress (param $stack i32) (param $time f64) (result f64)
+    (local $cursor i32) (local $record i32) (local $progress f64) (local $phase i32)
+    (local.set $progress (f64.const -1))
+    (local.set $cursor (i32.load16_u offset=32 (call $animationStackEntry (local.get $stack))))
+    (block $done (loop $tracks
+      (br_if $done (i32.eq (local.get $cursor) (i32.const 0xFFFF)))
+      (local.set $record (call $animationTrackRecord (local.get $cursor)))
+      (local.set $cursor (i32.load16_u offset=92 (local.get $record)))
+      (if (i32.and (i32.ne (i32.load8_u offset=4 (local.get $record)) (i32.const 0))
+            (i32.ne (i32.and (i32.load8_u offset=5 (local.get $record)) (i32.const 16)) (i32.const 0)))
+        (then
+          (local.set $phase (call $animationTiming (local.get $record) (local.get $time)))
+          (local.set $progress
+            (if (result f64) (i32.eq (local.get $phase) (i32.const 4))
+              (then (f64.const 1))
+              (else (if (result f64) (i32.eqz (local.get $phase))
+                (then (f64.const 0))
+                (else (f64.promote_f32 (global.get $animationEasedProgress)))))))))
+      (br $tracks)))
+    (local.get $progress))
+
+  ;; ==========================================================================
+  ;; Transition changes
+  ;;
+  ;; A style change that starts a transition runs in three calls, around
+  ;; the cancellation of the tracks it replaces:
+  ;;
+  ;; 1. animation_transition_begin, before the cancellation, takes the start
+  ;;    and the reversing shortening factor at the change's time while the
+  ;;    running effect still exists, and keeps them pending.
+  ;; 2. animation_transition_apply puts the pending start into frame 0 of
+  ;;    the declaration envelope and shortens its duration.
+  ;; 3. animation_transition_commit, after animation_track_declare, keeps
+  ;;    the reversal state in the track's stack and makes the end the
+  ;;    stack's base.
+  ;;
+  ;; css-transitions-1 §3: a change that interrupts a running effect starts
+  ;; from the effect's value at the change's time ($animationStackSampleAt).
+  ;; A change whose end is the running transition's reversing-adjusted start
+  ;; reverses it: its factor is |progress * factor + 1 - factor| clamped to
+  ;; [0, 1], with the running transition's eased progress at the change's
+  ;; time, and its reversing-adjusted start is the running transition's
+  ;; end. Any other change has factor 1.
+  ;;
+  ;; Begin input (128 bytes):
+  ;;   0 u32 stack (0xFFFF: none)   4 u32 node      8 u32 property
+  ;;  12 u32 value kind            16 f64 time     24 u32 flags: 1 the
+  ;;     caller gives the start, 2 the owner's rows fill the buffer
+  ;;  28 u32 count of the reversal values
+  ;;  32 f64 reversal target[6]: the end's values, a transform's matrix
+  ;;  80 f64 the caller's start values[6]
+  ;; Result: a pointer to the pending change, or 0 when the start cannot be
+  ;; known: a running effect not laid out in the owner's rows while another
+  ;; scene's rows fill the buffer (a caller's start stands, except for a
+  ;; transform, whose reversal needs its matrix), or no caller start while
+  ;; another scene's rows fill the buffer.
+  ;;
+  ;; Pending change (672 bytes):
+  ;;   0 f64 factor       8 u32 count       12 u32 1 the engine took the
+  ;;     start (frame 0 from 112), 0 the caller's start stands
+  ;;  16 f64 reversing-adjusted start[6]    64 f64 reversal end[6]
+  ;; 112 f64 start values[6]  160 u32 start component count
+  ;; 168 the start in the base form (28 bytes), 196 u32 a pointer to its
+  ;;     shadow entries, 200 u32 their count
+  ;; 208 start components (28 bytes each, at most 16)
+  ;;
+  ;; Reversal state, per stack (112 bytes): 0 f64 factor, 8 u32 count,
+  ;; 12 u32 1 when valid, 16 f64 reversing-adjusted start[6], 64 f64 end[6].
+  ;; ==========================================================================
+
+  (global $animationReversalStates (mut i32) (i32.const 0))
+  (global $animationPending (mut i32) (i32.const 0))
+
+  (func $animationReversalState (param $stack i32) (result i32)
+    (if (i32.eqz (global.get $animationReversalStates))
+      (then
+        (global.set $animationReversalStates (call $hb_malloc (i32.const 28672)))
+        (if (i32.eqz (global.get $animationReversalStates)) (then (unreachable)))
+        (memory.fill (global.get $animationReversalStates) (i32.const 0) (i32.const 28672))))
+    (i32.add (global.get $animationReversalStates) (i32.mul (local.get $stack) (i32.const 112))))
+
+  ;; Writes the start at $sample (the base form, then the shadow pointer
+  ;; and count) as frame values and components of a value of $kind.
+  (func $animationPendingStart (param $pending i32) (param $sample i32) (param $kind i32)
+    (local $values i32) (local $index i32) (local $count i32) (local $shadow i32) (local $component i32)
+    (local.set $values (i32.add (local.get $pending) (i32.const 112)))
+    (memory.fill (local.get $values) (i32.const 0) (i32.const 48))
+    (i32.store offset=160 (local.get $pending) (i32.const 0))
+    (memory.copy (i32.add (local.get $pending) (i32.const 168)) (local.get $sample) (i32.const 36))
+    ;; Lengths: pixels, percentage, then pixels again (the calc pair).
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then
+        ;; A sampled calc-size() interpolation: its basis and its program
+        ;; at its progress ($lengthCalcSizeBake).
+        (if (f32.ne (f32.load offset=16 (local.get $sample)) (f32.const 0))
+          (then
+            (f64.store offset=16 (local.get $values) (f64.const inf))
+            (f64.store offset=32 (local.get $values) (f64.convert_i32_u (i32.add (i32.load (local.get $sample)) (i32.const 1))))
+            (f64.store offset=40 (local.get $values) (f64.promote_f32
+              (call $lengthCalcSizeBake (f32.load offset=8 (local.get $sample)) (f32.load offset=12 (local.get $sample)))))
+            (return)))
+        (f64.store (local.get $values) (f64.promote_f32 (f32.load offset=4 (local.get $sample))))
+        (f64.store offset=8 (local.get $values) (f64.promote_f32 (f32.load offset=8 (local.get $sample))))
+        (f64.store offset=16 (local.get $values) (f64.promote_f32 (f32.load offset=4 (local.get $sample))))
+        (return)))
+    ;; A line height: the value, then its unit tag.
+    (if (i32.eq (local.get $kind) (i32.const 8))
+      (then
+        (f64.store (local.get $values) (f64.promote_f32 (f32.load offset=4 (local.get $sample))))
+        (f64.store offset=8 (local.get $values) (f64.convert_i32_u (i32.load (local.get $sample))))
+        (return)))
+    ;; A transform: one matrix component.
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then
+        (local.set $component (i32.add (local.get $pending) (i32.const 208)))
+        (i32.store (local.get $component) (i32.const 5))
+        (memory.copy (i32.add (local.get $component) (i32.const 4)) (i32.add (local.get $sample) (i32.const 4)) (i32.const 24))
+        (i32.store offset=160 (local.get $pending) (i32.const 1))
+        (return)))
+    ;; A shadow list: a geometry and a colour component per shadow, and the
+    ;; first shadow's numbers as the values.
+    (if (i32.eq (local.get $kind) (i32.const 7))
+      (then
+        (local.set $count (i32.load offset=32 (local.get $sample)))
+        (if (i32.gt_u (local.get $count) (i32.const 8)) (then (unreachable)))
+        (block $done (loop $shadows
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (local.set $shadow (i32.add (i32.load offset=28 (local.get $sample)) (i32.mul (local.get $index) (global.get $SHADOW_ENTRY_SIZE))))
+          (local.set $component (i32.add (i32.add (local.get $pending) (i32.const 208)) (i32.mul (local.get $index) (i32.const 56))))
+          (i32.store (local.get $component)
+            (i32.or (i32.const 0x40) (i32.load8_u (i32.add (local.get $shadow) (global.get $SHADOW_OFFSET_INSET)))))
+          (memory.copy (i32.add (local.get $component) (i32.const 4)) (local.get $shadow) (i32.const 16))
+          (i64.store offset=20 (local.get $component) (i64.const 0))
+          (i32.store offset=28 (local.get $component) (i32.const 0x41))
+          (memory.copy (i32.add (local.get $component) (i32.const 32))
+            (i32.add (local.get $shadow) (global.get $SHADOW_OFFSET_COLOR)) (i32.const 16))
+          (i64.store offset=48 (local.get $component) (i64.const 0))
+          (if (i32.eqz (local.get $index))
+            (then
+              (f64.store (local.get $values) (f64.promote_f32 (f32.load (local.get $shadow))))
+              (f64.store offset=8 (local.get $values) (f64.promote_f32 (f32.load offset=4 (local.get $shadow))))
+              (f64.store offset=16 (local.get $values) (f64.promote_f32 (f32.load offset=8 (local.get $shadow))))
+              (f64.store offset=24 (local.get $values) (f64.promote_f32 (f32.load offset=12 (local.get $shadow))))
+              (f64.store offset=32 (local.get $values)
+                (f64.promote_f32 (f32.load (i32.add (local.get $shadow) (i32.add (global.get $SHADOW_OFFSET_COLOR) (i32.const 12))))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $shadows)))
+        (i32.store offset=160 (local.get $pending) (i32.shl (local.get $count) (i32.const 1)))
+        (return)))
+    ;; Scalars, colours, visibility and translate: the values in order.
+    (block $done (loop $copy
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+      (f64.store (i32.add (local.get $values) (i32.shl (local.get $index) (i32.const 3)))
+        (f64.promote_f32 (f32.load (i32.add (i32.add (local.get $sample) (i32.const 4)) (i32.shl (local.get $index) (i32.const 2))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $copy))))
+
+  (func $animationTransitionBegin (export "animation_transition_begin") (param $input i32) (result i32)
+    (local $pending i32) (local $stack i32) (local $kind i32) (local $flags i32) (local $sample i32)
+    (local $count i32) (local $state i32) (local $progress f64) (local $same i32) (local $index i32)
+    (local $reversalStart i32) (local $node i32)
+    (if (i32.eqz (global.get $animationPending))
+      (then
+        (global.set $animationPending (call $hb_malloc (i32.const 672)))
+        (if (i32.eqz (global.get $animationPending)) (then (unreachable)))))
+    (local.set $pending (global.get $animationPending))
+    (memory.fill (local.get $pending) (i32.const 0) (i32.const 672))
+    (local.set $stack (i32.load (local.get $input)))
+    (local.set $kind (i32.load offset=12 (local.get $input)))
+    (local.set $flags (i32.load offset=24 (local.get $input)))
+    (local.set $count (i32.load offset=28 (local.get $input)))
+    (if (i32.gt_u (local.get $count) (i32.const 6)) (then (unreachable)))
+    (local.set $node (i32.add (global.get $LAYOUT_BUFFER_BASE) (i32.mul (i32.load offset=4 (local.get $input)) (global.get $NODE_SIZE))))
+    ;; The start: the running effect's value at the change's time, the
+    ;; caller's start, or the node's row.
+    (if (i32.ne (local.get $stack) (i32.const 0xFFFF))
+      (then
+        (local.set $sample (call $animationStackSampleAt (local.get $stack) (f64.load offset=16 (local.get $input))
+          (i32.shr_u (i32.and (local.get $flags) (i32.const 2)) (i32.const 1)) (i32.const 0xFFFF)))
+        (if (i32.and (i32.eqz (local.get $sample))
+              (i32.or (i32.eqz (i32.and (local.get $flags) (i32.const 1))) (i32.eq (local.get $kind) (i32.const 4))))
+          (then (return (i32.const 0)))))
+      (else
+        (if (i32.eqz (i32.and (local.get $flags) (i32.const 1)))
+          (then
+            (if (i32.eqz (i32.and (local.get $flags) (i32.const 2))) (then (return (i32.const 0))))
+            (local.set $sample (call $animationRowSample (local.get $node) (i32.load offset=8 (local.get $input))))))))
+    (local.set $reversalStart (i32.add (local.get $pending) (i32.const 16)))
+    (if (local.get $sample)
+      (then
+        (i32.store offset=12 (local.get $pending) (i32.const 1))
+        (call $animationPendingStart (local.get $pending) (local.get $sample) (local.get $kind))
+        (if (i32.eq (local.get $kind) (i32.const 4))
+          (then
+            (local.set $index (i32.const 0))
+            (block $done (loop $matrix
+              (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+              (f64.store (i32.add (local.get $reversalStart) (i32.shl (local.get $index) (i32.const 3)))
+                (f64.promote_f32 (f32.load (i32.add (i32.add (local.get $sample) (i32.const 4)) (i32.shl (local.get $index) (i32.const 2))))))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))
+              (br $matrix))))
+          (else (memory.copy (local.get $reversalStart) (i32.add (local.get $pending) (i32.const 112)) (i32.const 48)))))
+      (else
+        (if (i32.eq (local.get $kind) (i32.const 4))
+          (then
+            ;; A transform's caller start is a function list: the reversal
+            ;; compares the node's matrix.
+            (local.set $sample (call $animationRowBase (local.get $node) (i32.const 15)))
+            (local.set $index (i32.const 0))
+            (block $done (loop $matrix
+              (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+              (f64.store (i32.add (local.get $reversalStart) (i32.shl (local.get $index) (i32.const 3)))
+                (f64.promote_f32 (f32.load (i32.add (i32.add (local.get $sample) (i32.const 4)) (i32.shl (local.get $index) (i32.const 2))))))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))
+              (br $matrix))))
+          (else (memory.copy (local.get $reversalStart) (i32.add (local.get $input) (i32.const 80)) (i32.const 48))))))
+    ;; The reversal.
+    (f64.store (local.get $pending) (f64.const 1))
+    (i32.store offset=8 (local.get $pending) (local.get $count))
+    (memory.copy (i32.add (local.get $pending) (i32.const 64)) (i32.add (local.get $input) (i32.const 32)) (i32.const 48))
+    (if (i32.ne (local.get $stack) (i32.const 0xFFFF))
+      (then
+        (local.set $state (call $animationReversalState (local.get $stack)))
+        (local.set $progress (call $animationStackTransitionProgress (local.get $stack) (f64.load offset=16 (local.get $input))))
+        (local.set $same (i32.and (i32.load offset=12 (local.get $state))
+          (i32.and (i32.eq (i32.load offset=8 (local.get $state)) (local.get $count))
+            (f64.ge (local.get $progress) (f64.const 0)))))
+        (local.set $index (i32.const 0))
+        (block $compared (loop $compare
+          (br_if $compared (i32.ge_u (local.get $index) (local.get $count)))
+          ;; A calc-size() interpolation's sides compare by their lengths
+          ;; and basis; its progress (3) and program (5) name the pairing.
+          (if (i32.and
+                (f64.ne (f64.load (i32.add (i32.add (local.get $input) (i32.const 32)) (i32.shl (local.get $index) (i32.const 3))))
+                  (f64.load (i32.add (i32.add (local.get $state) (i32.const 16)) (i32.shl (local.get $index) (i32.const 3)))))
+                (i32.eqz (i32.and (i32.and (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (i32.and (local.get $index) (i32.const 1)) (i32.const 1)))
+                  (i32.ge_u (local.get $index) (i32.const 3)))))
+            (then (local.set $same (i32.const 0))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $compare)))
+        (if (local.get $same)
+          (then
+            (f64.store (local.get $pending) (f64.min (f64.const 1) (f64.max (f64.const 0) (f64.abs
+              (f64.add (f64.mul (local.get $progress) (f64.load (local.get $state)))
+                (f64.sub (f64.const 1) (f64.load (local.get $state))))))))
+            (memory.copy (local.get $reversalStart) (i32.add (local.get $state) (i32.const 64)) (i32.const 48))))))
+    (i32.store offset=164 (local.get $pending) (i32.const 1))
+    (local.get $pending))
+
+  ;; The value in the base form of $property in the row at $node, followed
+  ;; by its shadow pointer and count.
+  (func $animationRowSample (param $node i32) (param $property i32) (result i32)
+    (local $result i32)
+    (if (i32.eqz (global.get $animationSampleResult))
+      (then
+        (global.set $animationSampleResult (call $hb_malloc (i32.const 36)))
+        (if (i32.eqz (global.get $animationSampleResult)) (then (unreachable)))))
+    (local.set $result (global.get $animationSampleResult))
+    (memory.copy (local.get $result) (call $animationRowBase (local.get $node) (local.get $property)) (i32.const 28))
+    (call $animationRowShadows (local.get $result) (local.get $node) (local.get $property) (i32.const 1))
+    (local.get $result))
+
+  ;; Writes the shadow pointer (at 28) and count (at 32) of the shadow list
+  ;; of $property (text-shadow 38, else box-shadow) in the row at $node
+  ;; after a sample result. With $flagged, a box shadow without its paint
+  ;; flag counts 0.
+  (func $animationRowShadows (param $result i32) (param $node i32) (param $property i32) (param $flagged i32)
+    (local $shadow i32) (local $flag i32)
+    (local.set $shadow (select (i32.const 38) (i32.const 17) (i32.eq (local.get $property) (i32.const 38))))
+    (local.set $flag (select (call $animationShadowFlag (local.get $shadow)) (i32.const 0) (local.get $flagged)))
+    (i32.store offset=28 (local.get $result)
+      (i32.add (global.get $SHADOW_POOL_BASE)
+        (i32.load (i32.add (local.get $node) (call $animationPropertyValueOffset (local.get $shadow))))))
+    (i32.store offset=32 (local.get $result)
+      (select (i32.load8_u (i32.add (local.get $node) (call $animationShadowCountField (local.get $shadow)))) (i32.const 0)
+        (i32.eq (local.get $flag)
+          (i32.and (i32.load16_u (i32.add (local.get $node) (global.get $NODE_FLAGS))) (local.get $flag))))))
+
+  ;; Puts the pending start into frame 0 of $envelope and shortens its
+  ;; duration by the pending factor.
+  ;; A size interpolating with a keyword or a calc-size() starts from the
+  ;; pending start: both frames take the program that interpolates it with
+  ;; the end ($lengthCalcSizeLerp).
+  (func $animationTransitionApply (export "animation_transition_apply") (param $envelope i32)
+    (local $pending i32) (local $frame i32) (local $end i32) (local $basis f64) (local $lerp f64)
+    (local.set $pending (global.get $animationPending))
+    (if (i32.or (i32.eqz (local.get $pending)) (i32.eqz (i32.load offset=164 (local.get $pending))))
+      (then (unreachable)))
+    (f64.store offset=40 (local.get $envelope)
+      (f64.mul (f64.max (f64.const 0) (f64.load offset=40 (local.get $envelope))) (f64.load (local.get $pending))))
+    (if (i32.eqz (i32.load offset=12 (local.get $pending))) (then (return)))
+    (local.set $frame (i32.load offset=132 (local.get $envelope)))
+    (memory.copy (i32.add (local.get $frame) (i32.const 40)) (i32.add (local.get $pending) (i32.const 112)) (i32.const 48))
+    (i32.store offset=88 (local.get $frame) (i32.load offset=160 (local.get $pending)))
+    (i32.store offset=92 (local.get $frame) (i32.add (local.get $pending) (i32.const 208)))
+    (local.set $end (i32.add (local.get $frame) (i32.const 104)))
+    (local.set $basis (f64.max (f64.load offset=72 (local.get $end)) (f64.load offset=72 (local.get $frame))))
+    (if (i32.and (i32.eq (i32.load offset=24 (local.get $envelope)) (i32.const 2)) (f64.ne (local.get $basis) (f64.const 0)))
+      (then
+        (local.set $lerp (f64.promote_f32 (call $lengthCalcSizeLerp
+          (f32.demote_f64 (select (f64.load offset=80 (local.get $frame)) (f64.const 0)
+            (f64.ne (f64.load offset=72 (local.get $frame)) (f64.const 0))))
+          (f32.demote_f64 (f64.load offset=40 (local.get $frame))) (f32.demote_f64 (f64.load offset=48 (local.get $frame)))
+          (if (result f32) (f64.ne (f64.load offset=72 (local.get $end)) (f64.const 0))
+            (then (call $lengthCalcSizeBake (f32.demote_f64 (f64.load offset=80 (local.get $end))) (f32.const 1)))
+            (else (f32.const 0)))
+          (f32.demote_f64 (f64.load offset=40 (local.get $end))) (f32.demote_f64 (f64.load offset=48 (local.get $end))))))
+        (f64.store offset=64 (local.get $frame) (f64.const 0))
+        (f64.store offset=72 (local.get $frame) (local.get $basis))
+        (f64.store offset=80 (local.get $frame) (local.get $lerp))
+        (f64.store offset=64 (local.get $end) (f64.const 1))
+        (f64.store offset=72 (local.get $end) (local.get $basis))
+        (f64.store offset=80 (local.get $end) (local.get $lerp)))))
+
+  ;; Keeps the pending reversal state in $track's stack and makes the base
+  ;; at $base (u32 tag, f32 values[6]) the stack's base, except for a
+  ;; box-shadow, whose base is the node's own span.
+  (func $animationTransitionCommit (export "animation_transition_commit") (param $track i32) (param $base i32)
+    (local $pending i32) (local $record i32) (local $stack i32) (local $state i32)
+    (local.set $pending (global.get $animationPending))
+    (if (i32.or (i32.eqz (local.get $pending)) (i32.eqz (i32.load offset=164 (local.get $pending))))
+      (then (unreachable)))
+    (local.set $record (call $animationTrackRecord (local.get $track)))
+    (local.set $stack (i32.load16_u offset=110 (local.get $record)))
+    (local.set $state (call $animationReversalState (local.get $stack)))
+    (f64.store (local.get $state) (f64.load (local.get $pending)))
+    (i32.store offset=8 (local.get $state) (i32.load offset=8 (local.get $pending)))
+    (i32.store offset=12 (local.get $state) (i32.const 1))
+    (memory.copy (i32.add (local.get $state) (i32.const 16)) (i32.add (local.get $pending) (i32.const 16)) (i32.const 96))
+    (if (i32.ne (i32.load8_u offset=94 (local.get $record)) (i32.const 7))
+      (then (call $animationStackWriteBase (local.get $stack) (local.get $base))))
+    (i32.store offset=164 (local.get $pending) (i32.const 0)))

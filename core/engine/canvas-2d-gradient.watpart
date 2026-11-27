@@ -1,0 +1,740 @@
+  ;; CanvasGradient definitions (HTML "Fill and stroke styles"): the shader
+  ;; that Chrome's GPU canvas (Graphite) builds for a gradient, computed as
+  ;; Chrome computes it; the rasterizer (gradientColor in
+  ;; src/shaders/canvas-raster.wgsl) evaluates it per pixel.
+  ;;
+  ;; The definition follows Chrome through three layers:
+  ;;
+  ;;   Blink (platform/graphics/gradient.cc): stops sort by offset, stably; a
+  ;;     gradient with no stops is one transparent black stop; the first stop
+  ;;     repeats at offset 0 and the last at offset 1 when they are not there.
+  ;;     A linear gradient with equal points and a radial gradient with equal
+  ;;     circles draw nothing. A conic gradient is a sweep from 0 to 360
+  ;;     degrees, rotated by its start angle.
+  ;;   Skia (src/shaders/gradients): nearly degenerate geometry becomes a solid
+  ;;     color or a simpler gradient; stops that are evenly spaced within
+  ;;     1/4096 become exactly even; three or more stops at one offset keep
+  ;;     only the first and the last. Each gradient maps local coordinates to
+  ;;     its unit space with a matrix, computed in single precision.
+  ;;   Graphite (KeyHelpers.cpp, sksl_graphite_frag.sksl): up to 4 and up to 8
+  ;;     stops are evaluated by an unrolled search, more stops by a binary
+  ;;     search; colors interpolate unpremultiplied, then premultiply.
+  ;;
+  ;; Colors interpolate in sRGB when every stop is a legacy sRGB color; one
+  ;; stop of another syntax makes Blink interpolate the whole gradient in
+  ;; OKLab. The facade hands each stop's colors in Chrome's precision (the
+  ;; DOM core parses them): its sRGB color, its color through OKLab and
+  ;; back, and the first stop's own sRGB that Blink adds at offset 0. Skia
+  ;; then converts each stop to linear sRGB with its raster pipeline's
+  ;; approximate power function and to OKLab.
+  ;;
+  ;; The facade writes the stops (gradient_stops), 64 bytes each: the offset
+  ;; (f64, a single-precision value), 1 for a legacy sRGB color (i32 at 8),
+  ;; the color, the OKLab stop and the OKLab padding (f32 r, g, b, a at 16,
+  ;; 32 and 48).
+  ;;
+  ;; The definition words (f32): kind, stop count, solid (1: a solid color,
+  ;; not dithered), interpolation space (0 sRGB, 1 OKLab); the gradient
+  ;; matrix (scale x, skew y, skew x, scale y, translate x, translate y), 0,
+  ;; 1 for a Display P3 canvas; four parameters of the kind; the offsets
+  ;; (padded to 4, 8 or a multiple of 4 by repeating the last), then the
+  ;; colors in the interpolation space.
+
+  (global $GRADIENT i32 (i32.const 0x1C70))
+  (global $GRADIENT_LINEAR i32 (i32.const 1))
+  (global $GRADIENT_CONICAL i32 (i32.const 2))
+  (global $GRADIENT_SWEEP i32 (i32.const 3))
+  (global $GM_TRANSLATE i32 (i32.const 1))
+  (global $GM_SCALE i32 (i32.const 2))
+  (global $GM_AFFINE i32 (i32.const 4))
+  (global $GM_UNKNOWN i32 (i32.const 0x80))
+  ;; SkGradientBaseShader::kDegenerateThreshold and SK_ScalarNearlyZero.
+  (global $GRADIENT_DEGENERATE f64 (f64.const 0.000030517578125))
+  (global $GRADIENT_NEARLY_ZERO f64 (f64.const 0.000244140625))
+
+  ;; A stop record the facade writes: the offset (f64), 1 for a legacy sRGB
+  ;; color (i32), then the color, the OKLab stop and the OKLab padding as
+  ;; four f32 each.
+  (global $GRADIENT_STOP_SIZE i32 (i32.const 64))
+  (global $GRADIENT_STOP_OFFSET i32 (i32.const 0))
+  (global $GRADIENT_STOP_LEGACY i32 (i32.const 8))
+  (global $GRADIENT_STOP_COLOR i32 (i32.const 16))
+  (global $GRADIENT_STOP_OKLAB i32 (i32.const 32))
+  (global $GRADIENT_STOP_OKLAB_PADDING i32 (i32.const 48))
+  ;; The computation: the stop records, the Blink and Skia stop lists (40
+  ;; bytes each: the position f64, the color as 4 f64), the words.
+  (global $gStops (mut i32) (i32.const 0))
+  (global $gStopCount (mut i32) (i32.const 0))
+  (global $gBlink (mut i32) (i32.const 0))
+  (global $gBlinkCount (mut i32) (i32.const 0))
+  (global $gSkia (mut i32) (i32.const 0))
+  (global $gSkiaCount (mut i32) (i32.const 0))
+  (global $gSkiaUniform (mut i32) (i32.const 0))
+  (global $gSpace (mut i32) (i32.const 0))
+  (global $gWords (mut i32) (i32.const 0))
+  (global $gWordCount (mut i32) (i32.const 0))
+  ;; Matrices (64 bytes: six f64, the type mask at 48) in the input area.
+  (global $gMatrixNext (mut i32) (i32.const 0))
+
+  (func $gf (param $value f64) (result f64) (f64.promote_f32 (f32.demote_f64 (local.get $value))))
+
+  (func $gNearlyZero (param $value f64) (param $tolerance f64) (result i32)
+    (f64.le (f64.abs (local.get $value)) (local.get $tolerance)))
+
+  (func $gFinite (param $value f64) (result i32)
+    (f64.eq (f64.sub (local.get $value) (local.get $value)) (f64.const 0)))
+
+  ;; SkPoint::Length in single precision.
+  (func $gLength (param $dx f64) (param $dy f64) (result f64)
+    (local $squared f64)
+    (local.set $squared (call $gf (f64.add (call $gf (f64.mul (local.get $dx) (local.get $dx)))
+      (call $gf (f64.mul (local.get $dy) (local.get $dy))))))
+    (if (call $gFinite (local.get $squared)) (then (return (call $gf (f64.sqrt (local.get $squared))))))
+    (call $gf (f64.sqrt (f64.add (f64.mul (local.get $dx) (local.get $dx)) (f64.mul (local.get $dy) (local.get $dy))))))
+
+  ;; ------------------------------------------------------------ SkMatrix
+
+  (func $gMatrix (param $s f64) (param $k f64) (param $t f64) (param $y f64) (param $c f64) (param $u f64)
+    (param $mask i32) (result i32)
+    (local $m i32)
+    (local.set $m (global.get $gMatrixNext))
+    (global.set $gMatrixNext (i32.add (local.get $m) (i32.const 64)))
+    (f64.store (local.get $m) (call $gf (local.get $s)))
+    (f64.store offset=8 (local.get $m) (call $gf (local.get $k)))
+    (f64.store offset=16 (local.get $m) (call $gf (local.get $t)))
+    (f64.store offset=24 (local.get $m) (call $gf (local.get $y)))
+    (f64.store offset=32 (local.get $m) (call $gf (local.get $c)))
+    (f64.store offset=40 (local.get $m) (call $gf (local.get $u)))
+    (i32.store offset=48 (local.get $m) (local.get $mask))
+    (local.get $m))
+
+  (func $gCopy (param $source i32) (result i32)
+    (local $m i32)
+    (local.set $m (global.get $gMatrixNext))
+    (global.set $gMatrixNext (i32.add (local.get $m) (i32.const 64)))
+    (memory.copy (local.get $m) (local.get $source) (i32.const 64))
+    (local.get $m))
+
+  (func $gTypeOf (param $m i32) (result i32)
+    (local $mask i32)
+    (local.set $mask (i32.load offset=48 (local.get $m)))
+    (if (i32.and (local.get $mask) (global.get $GM_UNKNOWN))
+      (then
+        (local.set $mask (i32.const 0))
+        (if (i32.or (f64.ne (f64.load offset=16 (local.get $m)) (f64.const 0)) (f64.ne (f64.load offset=40 (local.get $m)) (f64.const 0)))
+          (then (local.set $mask (global.get $GM_TRANSLATE))))
+        (if (i32.or (f64.ne (f64.load offset=8 (local.get $m)) (f64.const 0)) (f64.ne (f64.load offset=24 (local.get $m)) (f64.const 0)))
+          (then (local.set $mask (i32.or (local.get $mask) (i32.or (global.get $GM_AFFINE) (global.get $GM_SCALE)))))
+          (else
+            (if (i32.or (f64.ne (f64.load (local.get $m)) (f64.const 1)) (f64.ne (f64.load offset=32 (local.get $m)) (f64.const 1)))
+              (then (local.set $mask (i32.or (local.get $mask) (global.get $GM_SCALE)))))))
+        (i32.store offset=48 (local.get $m) (local.get $mask))))
+    (local.get $mask))
+
+  (func $gTranslation (param $dx f64) (param $dy f64) (result i32)
+    (call $gMatrix (f64.const 1) (f64.const 0) (local.get $dx) (f64.const 0) (f64.const 1) (local.get $dy)
+      (select (global.get $GM_TRANSLATE) (i32.const 0)
+        (i32.or (f64.ne (local.get $dx) (f64.const 0)) (f64.ne (local.get $dy) (f64.const 0))))))
+
+  (func $gScaling (param $sx f64) (param $sy f64) (result i32)
+    (call $gMatrix (local.get $sx) (f64.const 0) (f64.const 0) (f64.const 0) (local.get $sy) (f64.const 0)
+      (select (i32.const 0) (global.get $GM_SCALE)
+        (i32.and (f64.eq (local.get $sx) (f64.const 1)) (f64.eq (local.get $sy) (f64.const 1))))))
+
+  ;; a * b + c * d in double precision, rounded once.
+  (func $gMulAddMul (param $a f64) (param $b f64) (param $c f64) (param $d f64) (result f64)
+    (call $gf (f64.add (f64.mul (local.get $a) (local.get $b)) (f64.mul (local.get $c) (local.get $d)))))
+
+  ;; SkMatrix::setConcat: $a after $b.
+  (func $gConcat (param $a i32) (param $b i32) (result i32)
+    (local $aType i32) (local $bType i32)
+    (local $as f64) (local $ak f64) (local $at f64) (local $ay f64) (local $ac f64) (local $au f64)
+    (local $bs f64) (local $bk f64) (local $bt f64) (local $by f64) (local $bc f64) (local $bu f64)
+    (local.set $aType (call $gTypeOf (local.get $a)))
+    (local.set $bType (call $gTypeOf (local.get $b)))
+    (if (i32.eqz (local.get $aType)) (then (return (call $gCopy (local.get $b)))))
+    (if (i32.eqz (local.get $bType)) (then (return (call $gCopy (local.get $a)))))
+    (local.set $as (f64.load (local.get $a))) (local.set $ak (f64.load offset=8 (local.get $a)))
+    (local.set $at (f64.load offset=16 (local.get $a))) (local.set $ay (f64.load offset=24 (local.get $a)))
+    (local.set $ac (f64.load offset=32 (local.get $a))) (local.set $au (f64.load offset=40 (local.get $a)))
+    (local.set $bs (f64.load (local.get $b))) (local.set $bk (f64.load offset=8 (local.get $b)))
+    (local.set $bt (f64.load offset=16 (local.get $b))) (local.set $by (f64.load offset=24 (local.get $b)))
+    (local.set $bc (f64.load offset=32 (local.get $b))) (local.set $bu (f64.load offset=40 (local.get $b)))
+    (if (i32.eqz (i32.and (i32.or (local.get $aType) (local.get $bType)) (global.get $GM_AFFINE)))
+      (then
+        (return (call $gMatrix
+          (call $gf (f64.mul (local.get $as) (local.get $bs))) (f64.const 0)
+          (call $gf (f64.add (call $gf (f64.mul (local.get $as) (local.get $bt))) (local.get $at)))
+          (f64.const 0) (call $gf (f64.mul (local.get $ac) (local.get $bc)))
+          (call $gf (f64.add (call $gf (f64.mul (local.get $ac) (local.get $bu))) (local.get $au)))
+          (global.get $GM_UNKNOWN)))))
+    (call $gMatrix
+      (call $gMulAddMul (local.get $as) (local.get $bs) (local.get $ak) (local.get $by))
+      (call $gMulAddMul (local.get $as) (local.get $bk) (local.get $ak) (local.get $bc))
+      (call $gf (f64.add (call $gMulAddMul (local.get $as) (local.get $bt) (local.get $ak) (local.get $bu)) (local.get $at)))
+      (call $gMulAddMul (local.get $ay) (local.get $bs) (local.get $ac) (local.get $by))
+      (call $gMulAddMul (local.get $ay) (local.get $bk) (local.get $ac) (local.get $bc))
+      (call $gf (f64.add (call $gMulAddMul (local.get $ay) (local.get $bt) (local.get $ac) (local.get $bu)) (local.get $au)))
+      (global.get $GM_UNKNOWN)))
+
+  (func $gPostConcat (param $target i32) (param $other i32) (result i32)
+    (if (result i32) (i32.eqz (call $gTypeOf (local.get $other)))
+      (then (local.get $target)) (else (call $gConcat (local.get $other) (local.get $target)))))
+
+  (func $gPreConcat (param $target i32) (param $other i32) (result i32)
+    (if (result i32) (i32.eqz (call $gTypeOf (local.get $other)))
+      (then (local.get $target)) (else (call $gConcat (local.get $target) (local.get $other)))))
+
+  (func $gPostTranslate (param $target i32) (param $dx f64) (param $dy f64) (result i32)
+    (local $m i32) (local $mask i32)
+    (local.set $m (call $gCopy (local.get $target)))
+    (f64.store offset=16 (local.get $m) (call $gf (f64.add (f64.load offset=16 (local.get $m)) (local.get $dx))))
+    (f64.store offset=40 (local.get $m) (call $gf (f64.add (f64.load offset=40 (local.get $m)) (local.get $dy))))
+    (local.set $mask (i32.load offset=48 (local.get $m)))
+    (if (i32.or (f64.ne (f64.load offset=16 (local.get $m)) (f64.const 0)) (f64.ne (f64.load offset=40 (local.get $m)) (f64.const 0)))
+      (then (local.set $mask (i32.or (local.get $mask) (global.get $GM_TRANSLATE))))
+      (else (local.set $mask (i32.and (local.get $mask) (i32.xor (global.get $GM_TRANSLATE) (i32.const -1))))))
+    (i32.store offset=48 (local.get $m) (local.get $mask))
+    (local.get $m))
+
+  (func $gPostScale (param $target i32) (param $sx f64) (param $sy f64) (result i32)
+    (if (i32.and (f64.eq (local.get $sx) (f64.const 1)) (f64.eq (local.get $sy) (f64.const 1)))
+      (then (return (local.get $target))))
+    (call $gPostConcat (local.get $target) (call $gScaling (local.get $sx) (local.get $sy))))
+
+  ;; SkMatrix::setSinCos about ($px, $py).
+  (func $gSinCos (param $sin f64) (param $cos f64) (param $px f64) (param $py f64) (result i32)
+    (local $oneMinusCos f64)
+    (local.set $oneMinusCos (call $gf (f64.sub (f64.const 1) (local.get $cos))))
+    (call $gMatrix
+      (local.get $cos) (call $gf (f64.neg (local.get $sin)))
+      (call $gf (f64.add (call $gf (f64.mul (local.get $sin) (local.get $py))) (call $gf (f64.mul (local.get $oneMinusCos) (local.get $px)))))
+      (local.get $sin) (local.get $cos)
+      (call $gf (f64.add (call $gf (f64.mul (f64.neg (local.get $sin)) (local.get $px))) (call $gf (f64.mul (local.get $oneMinusCos) (local.get $py)))))
+      (global.get $GM_UNKNOWN)))
+
+  (func $gSnap (param $value f64) (result f64)
+    (select (f64.const 0) (local.get $value) (f64.le (f64.abs (local.get $value)) (f64.const 0.0000152587890625))))
+
+  ;; SkMatrix::setRotate($degrees, $px, $py), sines snapped to zero below 2^-16.
+  (func $gRotation (param $degrees f64) (param $px f64) (param $py f64) (result i32)
+    (local $radians f64)
+    (local.set $radians (call $gf (f64.mul (local.get $degrees)
+      (call $gf (f64.div (call $gf (f64.const 3.14159265)) (f64.const 180))))))
+    (call $gSinCos (call $gSnap (call $gf (call $sin (local.get $radians))))
+      (call $gSnap (call $gf (call $cos (local.get $radians)))) (local.get $px) (local.get $py)))
+
+  ;; SkMatrix::invert of an affine matrix; 0 when it is not invertible.
+  (func $gInvert (param $target i32) (result i32)
+    (local $type i32) (local $s f64) (local $k f64) (local $t f64) (local $y f64) (local $c f64) (local $u f64)
+    (local $inverseX f64) (local $inverseY f64) (local $tx f64) (local $ty f64) (local $determinant f64) (local $inverse f64)
+    (local $m i32)
+    (local.set $type (call $gTypeOf (local.get $target)))
+    (if (i32.eqz (local.get $type)) (then (return (local.get $target))))
+    (local.set $s (f64.load (local.get $target))) (local.set $k (f64.load offset=8 (local.get $target)))
+    (local.set $t (f64.load offset=16 (local.get $target))) (local.set $y (f64.load offset=24 (local.get $target)))
+    (local.set $c (f64.load offset=32 (local.get $target))) (local.set $u (f64.load offset=40 (local.get $target)))
+    (if (i32.eqz (i32.and (local.get $type) (i32.xor (i32.or (global.get $GM_SCALE) (global.get $GM_TRANSLATE)) (i32.const -1))))
+      (then
+        (if (i32.and (local.get $type) (global.get $GM_SCALE))
+          (then
+            (local.set $inverseX (call $gf (f64.div (f64.const 1) (local.get $s))))
+            (local.set $inverseY (call $gf (f64.div (f64.const 1) (local.get $c))))
+            (if (i32.eqz (i32.and (call $gFinite (local.get $inverseX)) (call $gFinite (local.get $inverseY)))) (then (return (i32.const 0))))
+            (local.set $tx (call $gf (f64.mul (f64.neg (local.get $t)) (local.get $inverseX))))
+            (local.set $ty (call $gf (f64.mul (f64.neg (local.get $u)) (local.get $inverseY))))
+            (if (i32.eqz (i32.and (call $gFinite (local.get $tx)) (call $gFinite (local.get $ty)))) (then (return (i32.const 0))))
+            (return (call $gMatrix (local.get $inverseX) (f64.const 0) (local.get $tx) (f64.const 0) (local.get $inverseY) (local.get $ty)
+              (local.get $type)))))
+        (if (i32.eqz (i32.and (call $gFinite (local.get $t)) (call $gFinite (local.get $u)))) (then (return (i32.const 0))))
+        (return (call $gTranslation (f64.neg (local.get $t)) (f64.neg (local.get $u))))))
+    (local.set $determinant (f64.sub (f64.mul (local.get $s) (local.get $c)) (f64.mul (local.get $k) (local.get $y))))
+    (if (call $gNearlyZero (call $gf (local.get $determinant))
+          (f64.mul (f64.mul (global.get $GRADIENT_NEARLY_ZERO) (global.get $GRADIENT_NEARLY_ZERO)) (global.get $GRADIENT_NEARLY_ZERO)))
+      (then (return (i32.const 0))))
+    (local.set $inverse (f64.div (f64.const 1) (local.get $determinant)))
+    (local.set $m (call $gMatrix
+      (f64.mul (local.get $c) (local.get $inverse))
+      (f64.mul (f64.neg (local.get $k)) (local.get $inverse))
+      (f64.mul (f64.sub (f64.mul (local.get $k) (local.get $u)) (f64.mul (local.get $c) (local.get $t))) (local.get $inverse))
+      (f64.mul (f64.neg (local.get $y)) (local.get $inverse))
+      (f64.mul (local.get $s) (local.get $inverse))
+      (f64.mul (f64.sub (f64.mul (local.get $y) (local.get $t)) (f64.mul (local.get $s) (local.get $u))) (local.get $inverse))
+      (local.get $type)))
+    (if (i32.eqz (i32.and (i32.and (i32.and (call $gFinite (f64.load (local.get $m))) (call $gFinite (f64.load offset=8 (local.get $m))))
+            (i32.and (call $gFinite (f64.load offset=16 (local.get $m))) (call $gFinite (f64.load offset=24 (local.get $m)))))
+          (i32.and (call $gFinite (f64.load offset=32 (local.get $m))) (call $gFinite (f64.load offset=40 (local.get $m))))))
+      (then (return (i32.const 0))))
+    (local.get $m))
+
+  (func $gPoly (param $ax f64) (param $ay f64) (param $bx f64) (param $by f64) (result i32)
+    (call $gMatrix (call $gf (f64.sub (local.get $by) (local.get $ay))) (call $gf (f64.sub (local.get $bx) (local.get $ax)))
+      (local.get $ax) (call $gf (f64.sub (local.get $ax) (local.get $bx))) (call $gf (f64.sub (local.get $by) (local.get $ay)))
+      (local.get $ay) (global.get $GM_UNKNOWN)))
+
+  ;; SkMatrix::PolyToPoly of two points onto (0, 0) and (1, 0); 0 when not invertible.
+  (func $gMapToUnitX (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64) (result i32)
+    (local $inverse i32)
+    (local.set $inverse (call $gInvert (call $gPoly (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1))))
+    (if (i32.eqz (local.get $inverse)) (then (return (i32.const 0))))
+    (call $gConcat (call $gPoly (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0)) (local.get $inverse)))
+
+  ;; --------------------------------------------------------------- stops
+
+  (func $gStop (param $index i32) (result i32)
+    (i32.add (global.get $gStops) (i32.shl (local.get $index) (i32.const 6))))
+
+  ;; Appends to the stop list at $list (count in $countGlobal's value): the
+  ;; position and the four f32 components at $color.
+  (func $gPushFromF32 (param $list i32) (param $count i32) (param $position f64) (param $color i32)
+    (local $at i32)
+    (local.set $at (i32.add (local.get $list) (i32.mul (local.get $count) (i32.const 40))))
+    (f64.store (local.get $at) (local.get $position))
+    (f64.store offset=8 (local.get $at) (f64.promote_f32 (f32.load (local.get $color))))
+    (f64.store offset=16 (local.get $at) (f64.promote_f32 (f32.load offset=4 (local.get $color))))
+    (f64.store offset=24 (local.get $at) (f64.promote_f32 (f32.load offset=8 (local.get $color))))
+    (f64.store offset=32 (local.get $at) (f64.promote_f32 (f32.load offset=12 (local.get $color)))))
+
+  ;; Blink's Gradient::FillSkiaStops into $gBlink: positions and colors that
+  ;; start at 0 and end at 1, and the interpolation space.
+  (func $gBlinkStops
+    (local $i i32) (local $j i32) (local $color i32) (local $last i32)
+    ;; A stable insertion sort of the stop records by offset.
+    (local.set $i (i32.const 1))
+    (block $sorted (loop $outer
+      (br_if $sorted (i32.ge_u (local.get $i) (global.get $gStopCount)))
+      (local.set $j (local.get $i))
+      (block $placed (loop $inner
+        (br_if $placed (i32.eqz (local.get $j)))
+        (br_if $placed (i32.eqz (f64.gt (f64.load (call $gStop (i32.sub (local.get $j) (i32.const 1)))) (f64.load (call $gStop (local.get $j))))))
+        ;; Swap through the scratch record past the last stop.
+        (memory.copy (call $gStop (global.get $gStopCount)) (call $gStop (local.get $j)) (i32.const 64))
+        (memory.copy (call $gStop (local.get $j)) (call $gStop (i32.sub (local.get $j) (i32.const 1))) (i32.const 64))
+        (memory.copy (call $gStop (i32.sub (local.get $j) (i32.const 1))) (call $gStop (global.get $gStopCount)) (i32.const 64))
+        (local.set $j (i32.sub (local.get $j) (i32.const 1)))
+        (br $inner)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $outer)))
+    (global.set $gSpace (i32.const 0))
+    (local.set $i (i32.const 0))
+    (block $done (loop $legacy
+      (br_if $done (i32.ge_u (local.get $i) (global.get $gStopCount)))
+      (if (i32.eqz (i32.load offset=8 (call $gStop (local.get $i)))) (then (global.set $gSpace (i32.const 1))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $legacy)))
+    ;; The color of a stop in the space: the sRGB color, or the OKLab stop.
+    (local.set $color (select (i32.const 32) (i32.const 16) (global.get $gSpace)))
+    (global.set $gBlinkCount (i32.const 0))
+    (if (i32.eqz (global.get $gStopCount))
+      (then
+        (f64.store (global.get $gBlink) (f64.const 0))
+        (memory.fill (i32.add (global.get $gBlink) (i32.const 8)) (i32.const 0) (i32.const 32))
+        (global.set $gBlinkCount (i32.const 1)))
+      (else
+        (if (f64.gt (f64.load (call $gStop (i32.const 0))) (f64.const 0))
+          (then
+            (call $gPushFromF32 (global.get $gBlink) (i32.const 0) (f64.const 0)
+              (i32.add (call $gStop (i32.const 0)) (select (i32.const 48) (i32.const 16) (global.get $gSpace))))
+            (global.set $gBlinkCount (i32.const 1))))
+        (local.set $i (i32.const 0))
+        (block $done (loop $stops
+          (br_if $done (i32.ge_u (local.get $i) (global.get $gStopCount)))
+          (call $gPushFromF32 (global.get $gBlink) (global.get $gBlinkCount)
+            (f64.load (call $gStop (local.get $i))) (i32.add (call $gStop (local.get $i)) (local.get $color)))
+          (global.set $gBlinkCount (i32.add (global.get $gBlinkCount) (i32.const 1)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $stops)))))
+    (local.set $last (i32.add (global.get $gBlink) (i32.mul (i32.sub (global.get $gBlinkCount) (i32.const 1)) (i32.const 40))))
+    (if (f64.lt (f64.load (local.get $last)) (f64.const 1))
+      (then
+        (memory.copy (i32.add (local.get $last) (i32.const 40)) (local.get $last) (i32.const 40))
+        (f64.store (i32.add (local.get $last) (i32.const 40)) (f64.const 1))
+        (global.set $gBlinkCount (i32.add (global.get $gBlinkCount) (i32.const 1))))))
+
+  ;; SkGradientBaseShader's stops for the list at $list ($count stops) into
+  ;; $gSkia: monotonic positions, uniform (implicit) when evenly spaced
+  ;; within 1/4096, and runs of three or more equal positions reduced to
+  ;; their first and last stop.
+  (func $gSkiaStops (param $list i32) (param $count i32)
+    (local $index i32) (local $previous f64) (local $current f64) (local $step f64) (local $first i32)
+    (local $pinned i32)
+    ;; The pinned positions go into the Skia list's positions first.
+    (local.set $pinned (global.get $gSkia))
+    (f64.store (local.get $pinned) (f64.const 0))
+    (global.set $gSkiaUniform (i32.const 1))
+    (local.set $step (call $gf (f64.sub (f64.load offset=40 (local.get $list)) (f64.const 0))))
+    (local.set $index (i32.const 1))
+    (block $done (loop $positions
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $current (f64.min (f64.max (f64.load (i32.add (local.get $list) (i32.mul (local.get $index) (i32.const 40)))) (local.get $previous)) (f64.const 1)))
+      (if (i32.eqz (f64.le (f64.abs (f64.sub (local.get $step) (call $gf (f64.sub (local.get $current) (local.get $previous))))) (global.get $GRADIENT_NEARLY_ZERO)))
+        (then (global.set $gSkiaUniform (i32.const 0))))
+      (f64.store (i32.add (local.get $pinned) (i32.mul (local.get $index) (i32.const 40))) (local.get $current))
+      (local.set $previous (local.get $current))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $positions)))
+    (if (global.get $gSkiaUniform)
+      (then
+        (memory.copy (global.get $gSkia) (local.get $list) (i32.mul (local.get $count) (i32.const 40)))
+        (global.set $gSkiaCount (local.get $count))
+        (return)))
+    ;; Pinned position and color per stop: the pinned positions are in
+    ;; place; copy the colors beside them, then reduce in place.
+    (local.set $index (i32.const 0))
+    (block $done (loop $colors
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (memory.copy (i32.add (i32.add (local.get $pinned) (i32.mul (local.get $index) (i32.const 40))) (i32.const 8))
+        (i32.add (i32.add (local.get $list) (i32.mul (local.get $index) (i32.const 40))) (i32.const 8)) (i32.const 32))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $colors)))
+    (global.set $gSkiaCount (i32.const 0))
+    (local.set $first (i32.const 0))
+    (local.set $index (i32.const 1))
+    (block $done (loop $runs
+      (br_if $done (i32.gt_u (local.get $index) (local.get $count)))
+      (if (i32.or (i32.eq (local.get $index) (local.get $count))
+            (f64.ne (f64.load (i32.add (local.get $pinned) (i32.mul (local.get $first) (i32.const 40))))
+              (f64.load (i32.add (local.get $pinned) (i32.mul (local.get $index) (i32.const 40))))))
+        (then
+          (memory.copy (i32.add (global.get $gSkia) (i32.mul (global.get $gSkiaCount) (i32.const 40)))
+            (i32.add (local.get $pinned) (i32.mul (local.get $first) (i32.const 40))) (i32.const 40))
+          (global.set $gSkiaCount (i32.add (global.get $gSkiaCount) (i32.const 1)))
+          (if (i32.gt_u (i32.sub (local.get $index) (local.get $first)) (i32.const 1))
+            (then
+              (memory.copy (i32.add (global.get $gSkia) (i32.mul (global.get $gSkiaCount) (i32.const 40)))
+                (i32.add (local.get $pinned) (i32.mul (i32.sub (local.get $index) (i32.const 1)) (i32.const 40))) (i32.const 40))
+              (global.set $gSkiaCount (i32.add (global.get $gSkiaCount) (i32.const 1)))))
+          (local.set $first (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $runs))))
+
+  ;; -------------------------------------------------------------- colors
+
+  (func $gFused (param $a f64) (param $b f64) (param $c f64) (result f64)
+    (call $gf (f64.add (f64.mul (local.get $a) (local.get $b)) (local.get $c))))
+
+  ;; SkRasterPipeline's approximate log2 (SkRasterPipeline_opts.h, ARM64:
+  ;; mad and nmad fuse).
+  (func $gLog2 (param $x f64) (result f64)
+    (local $word i32) (local $e f64) (local $m f64)
+    (local.set $word (i32.reinterpret_f32 (f32.demote_f64 (local.get $x))))
+    (local.set $e (call $gf (f64.mul (call $gf (f64.convert_i32_u (local.get $word))) (call $gf (f64.const 1.1920928955078125e-7)))))
+    (local.set $m (f64.promote_f32 (f32.reinterpret_i32 (i32.or (i32.and (local.get $word) (i32.const 0x007fffff)) (i32.const 0x3f000000)))))
+    (call $gf (f64.sub
+      (call $gFused (f64.neg (local.get $m)) (call $gf (f64.const 1.498030302)) (call $gf (f64.sub (local.get $e) (call $gf (f64.const 124.225514990)))))
+      (call $gf (f64.div (call $gf (f64.const 1.725879990)) (call $gf (f64.add (call $gf (f64.const 0.3520887068)) (local.get $m))))))))
+
+  ;; SkRasterPipeline's approximate pow2; round is to nearest even.
+  (func $gPow2 (param $x f64) (result f64)
+    (local $fraction f64) (local $approximation f64)
+    (local.set $fraction (call $gf (f64.sub (local.get $x) (f64.floor (local.get $x)))))
+    (local.set $approximation (call $gFused (f64.neg (local.get $fraction)) (call $gf (f64.const 1.490129070))
+      (call $gf (f64.add (local.get $x) (call $gf (f64.const 121.274057500))))))
+    (local.set $approximation (call $gf (f64.add (local.get $approximation)
+      (call $gf (f64.div (call $gf (f64.const 27.728023300)) (call $gf (f64.sub (call $gf (f64.const 4.84252568)) (local.get $fraction))))))))
+    (local.set $approximation (call $gf (f64.mul (local.get $approximation) (f64.const 8388608))))
+    (local.set $approximation (f64.min (f64.max (local.get $approximation) (f64.const 0)) (f64.const 2139095040)))
+    (f64.promote_f32 (f32.reinterpret_i32 (i32.trunc_f64_u (f64.nearest (local.get $approximation))))))
+
+  (func $gPow (param $x f64) (param $y f64) (result f64)
+    (if (i32.or (f64.eq (local.get $x) (f64.const 0)) (f64.eq (local.get $x) (f64.const 1))) (then (return (local.get $x))))
+    (call $gPow2 (call $gf (f64.mul (call $gLog2 (local.get $x)) (local.get $y)))))
+
+  ;; skcms's sRGB transfer function through the raster pipeline's
+  ;; parametric stage.
+  (func $gLinearize (param $value f64) (result f64)
+    (local $v f64) (local $result f64)
+    (local.set $v (f64.abs (local.get $value)))
+    (if (f64.le (local.get $v) (call $gf (f64.const 0.04045)))
+      (then (local.set $result (call $gFused (call $gf (f64.div (f64.const 1) (f64.const 12.92))) (local.get $v) (f64.const 0))))
+      (else
+        (local.set $result (call $gf (f64.add
+          (call $gPow (call $gFused (call $gf (f64.div (f64.const 1) (f64.const 1.055))) (local.get $v)
+            (call $gf (f64.div (f64.const 0.055) (f64.const 1.055))))
+            (call $gf (f64.const 2.4)))
+          (f64.const 0))))))
+    (f64.copysign (local.get $result) (local.get $value)))
+
+  (func $gSum3 (param $x f64) (param $y f64) (param $z f64) (result f64)
+    (call $gf (f64.add (call $gf (f64.add (local.get $x) (local.get $y))) (local.get $z))))
+  (func $gMul (param $constant f64) (param $value f64) (result f64)
+    (call $gf (f64.mul (call $gf (local.get $constant)) (local.get $value))))
+
+  ;; Skia's lin_srgb_to_oklab, in single precision, of the color at $at
+  ;; (4 f64) in place.
+  (func $gOklab (param $at i32)
+    (local $r f64) (local $g f64) (local $b f64) (local $l f64) (local $m f64) (local $s f64)
+    (local.set $r (call $gLinearize (f64.load (local.get $at))))
+    (local.set $g (call $gLinearize (f64.load offset=8 (local.get $at))))
+    (local.set $b (call $gLinearize (f64.load offset=16 (local.get $at))))
+    (local.set $l (call $gf (call $cbrt (call $gSum3 (call $gMul (f64.const 0.4122214708) (local.get $r))
+      (call $gMul (f64.const 0.5363325363) (local.get $g)) (call $gMul (f64.const 0.0514459929) (local.get $b))))))
+    (local.set $m (call $gf (call $cbrt (call $gSum3 (call $gMul (f64.const 0.2119034982) (local.get $r))
+      (call $gMul (f64.const 0.6806995451) (local.get $g)) (call $gMul (f64.const 0.1073969566) (local.get $b))))))
+    (local.set $s (call $gf (call $cbrt (call $gSum3 (call $gMul (f64.const 0.0883024619) (local.get $r))
+      (call $gMul (f64.const 0.2817188376) (local.get $g)) (call $gMul (f64.const 0.6299787005) (local.get $b))))))
+    (f64.store (local.get $at) (call $gf (f64.sub
+      (call $gf (f64.add (call $gMul (f64.const 0.2104542553) (local.get $l)) (call $gMul (f64.const 0.7936177850) (local.get $m))))
+      (call $gMul (f64.const 0.0040720468) (local.get $s)))))
+    (f64.store offset=8 (local.get $at) (call $gf (f64.add
+      (call $gf (f64.sub (call $gMul (f64.const 1.9779984951) (local.get $l)) (call $gMul (f64.const 2.4285922050) (local.get $m))))
+      (call $gMul (f64.const 0.4505937099) (local.get $s)))))
+    (f64.store offset=16 (local.get $at) (call $gf (f64.sub
+      (call $gf (f64.add (call $gMul (f64.const 0.0259040371) (local.get $l)) (call $gMul (f64.const 0.7827717662) (local.get $m))))
+      (call $gMul (f64.const 0.8086757660) (local.get $s))))))
+
+  ;; ---------------------------------------------------------- definition
+
+  ;; The words of a gradient of $kind with matrix $unit, parameters, and the
+  ;; stops at $list ($count, $uniform: implicit positions) in $space.
+  (func $gDefinition (param $kind i32) (param $unit i32) (param $p0 f64) (param $p1 f64) (param $p2 f64) (param $p3 f64)
+    (param $list i32) (param $count i32) (param $uniform i32) (param $space i32) (param $solid i32)
+    (local $padded i32) (local $index i32) (local $source i32) (local $words i32) (local $colorBase i32) (local $at i32)
+    (local.set $padded
+      (if (result i32) (i32.le_u (local.get $count) (i32.const 4)) (then (i32.const 4))
+        (else (if (result i32) (i32.le_u (local.get $count) (i32.const 8)) (then (i32.const 8))
+          (else (i32.and (i32.add (local.get $count) (i32.const 3)) (i32.const -4)))))))
+    (local.set $words (global.get $gWords))
+    (global.set $gWordCount (i32.add (i32.const 16) (i32.mul (local.get $padded) (i32.const 5))))
+    (memory.fill (local.get $words) (i32.const 0) (i32.shl (global.get $gWordCount) (i32.const 2)))
+    (f32.store (local.get $words) (f32.convert_i32_u (local.get $kind)))
+    (f32.store offset=4 (local.get $words) (f32.convert_i32_u (local.get $count)))
+    (f32.store offset=8 (local.get $words) (f32.convert_i32_u (local.get $solid)))
+    (f32.store offset=12 (local.get $words) (f32.convert_i32_u (local.get $space)))
+    (f32.store offset=16 (local.get $words) (f32.demote_f64 (f64.load (local.get $unit))))
+    (f32.store offset=20 (local.get $words) (f32.demote_f64 (f64.load offset=24 (local.get $unit))))
+    (f32.store offset=24 (local.get $words) (f32.demote_f64 (f64.load offset=8 (local.get $unit))))
+    (f32.store offset=28 (local.get $words) (f32.demote_f64 (f64.load offset=32 (local.get $unit))))
+    (f32.store offset=32 (local.get $words) (f32.demote_f64 (f64.load offset=16 (local.get $unit))))
+    (f32.store offset=36 (local.get $words) (f32.demote_f64 (f64.load offset=40 (local.get $unit))))
+    (f32.store offset=48 (local.get $words) (f32.demote_f64 (local.get $p0)))
+    (f32.store offset=52 (local.get $words) (f32.demote_f64 (local.get $p1)))
+    (f32.store offset=56 (local.get $words) (f32.demote_f64 (local.get $p2)))
+    (f32.store offset=60 (local.get $words) (f32.demote_f64 (local.get $p3)))
+    (if (local.get $space)
+      (then
+        (local.set $index (i32.const 0))
+        (block $done (loop $colors
+          (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+          (call $gOklab (i32.add (i32.add (local.get $list) (i32.mul (local.get $index) (i32.const 40))) (i32.const 8)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $colors)))))
+    (local.set $colorBase (i32.add (local.get $words) (i32.shl (i32.add (i32.const 16) (local.get $padded)) (i32.const 2))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $stops
+      (br_if $done (i32.ge_u (local.get $index) (local.get $padded)))
+      (local.set $source (select (local.get $index) (i32.sub (local.get $count) (i32.const 1))
+        (i32.lt_u (local.get $index) (i32.sub (local.get $count) (i32.const 1)))))
+      (local.set $at (i32.add (local.get $list) (i32.mul (local.get $source) (i32.const 40))))
+      (f32.store (i32.add (local.get $words) (i32.shl (i32.add (i32.const 16) (local.get $index)) (i32.const 2)))
+        (if (result f32) (i32.eqz (local.get $uniform))
+          (then (f32.demote_f64 (f64.load (local.get $at))))
+          (else (if (result f32) (i32.eq (local.get $count) (i32.const 1))
+            (then (f32.const 0))
+            (else (f32.demote_f64 (f64.div (f64.convert_i32_u (local.get $source)) (f64.convert_i32_u (i32.sub (local.get $count) (i32.const 1))))))))))
+      (f32.store (i32.add (local.get $colorBase) (i32.shl (local.get $index) (i32.const 4))) (f32.demote_f64 (f64.load offset=8 (local.get $at))))
+      (f32.store offset=4 (i32.add (local.get $colorBase) (i32.shl (local.get $index) (i32.const 4))) (f32.demote_f64 (f64.load offset=16 (local.get $at))))
+      (f32.store offset=8 (i32.add (local.get $colorBase) (i32.shl (local.get $index) (i32.const 4))) (f32.demote_f64 (f64.load offset=24 (local.get $at))))
+      (f32.store offset=12 (i32.add (local.get $colorBase) (i32.shl (local.get $index) (i32.const 4))) (f32.demote_f64 (f64.load offset=32 (local.get $at))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $stops))))
+
+  ;; The Skia stops of the Blink list, then the definition.
+  (func $gStopsDefinition (param $kind i32) (param $unit i32) (param $p0 f64) (param $p1 f64) (param $p2 f64) (param $p3 f64)
+    (param $list i32) (param $count i32)
+    (call $gSkiaStops (local.get $list) (local.get $count))
+    (call $gDefinition (local.get $kind) (local.get $unit) (local.get $p0) (local.get $p1) (local.get $p2) (local.get $p3)
+      (global.get $gSkia) (global.get $gSkiaCount) (global.get $gSkiaUniform) (global.get $gSpace) (i32.const 0)))
+
+  ;; A solid color: Skia's degenerate gradient, drawn as a color; $color is
+  ;; a stop of the Blink list, or 0 for transparent black.
+  (func $gSolid (param $color i32)
+    (local $stop i32)
+    (local.set $stop (global.get $gMatrixNext))
+    (global.set $gMatrixNext (i32.add (local.get $stop) (i32.const 64)))
+    (f64.store (local.get $stop) (f64.const 0))
+    (if (local.get $color)
+      (then (memory.copy (i32.add (local.get $stop) (i32.const 8)) (i32.add (local.get $color) (i32.const 8)) (i32.const 32)))
+      (else (memory.fill (i32.add (local.get $stop) (i32.const 8)) (i32.const 0) (i32.const 32))))
+    (call $gDefinition (global.get $GRADIENT_LINEAR)
+      (call $gMatrix (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (i32.const 0))
+      (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (local.get $stop) (i32.const 1) (i32.const 1) (i32.const 0) (i32.const 1)))
+
+  (func $gLastBlink (result i32)
+    (i32.add (global.get $gBlink) (i32.mul (i32.sub (global.get $gBlinkCount) (i32.const 1)) (i32.const 40))))
+
+  (func $gLinear (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64)
+    (local $dx f64) (local $dy f64) (local $magnitude f64) (local $inverse f64) (local $vx f64) (local $vy f64) (local $unit i32)
+    (if (i32.and (f64.eq (local.get $x0) (local.get $x1)) (f64.eq (local.get $y0) (local.get $y1)))
+      (then (call $gSolid (i32.const 0)) (return)))
+    (local.set $dx (call $gf (f64.sub (local.get $x1) (local.get $x0))))
+    (local.set $dy (call $gf (f64.sub (local.get $y1) (local.get $y0))))
+    (local.set $magnitude (call $gLength (local.get $dx) (local.get $dy)))
+    (if (i32.eqz (call $gFinite (local.get $magnitude))) (then (call $gSolid (i32.const 0)) (return)))
+    (if (call $gNearlyZero (local.get $magnitude) (global.get $GRADIENT_DEGENERATE))
+      (then (call $gSolid (call $gLastBlink)) (return)))
+    ;; SkLinearGradient's pts_to_unit_matrix.
+    (local.set $inverse (select (call $gf (f64.div (f64.const 1) (local.get $magnitude))) (f64.const 0)
+      (f64.ne (local.get $magnitude) (f64.const 0))))
+    (local.set $vx (call $gf (f64.mul (local.get $dx) (local.get $inverse))))
+    (local.set $vy (call $gf (f64.mul (local.get $dy) (local.get $inverse))))
+    (local.set $unit (call $gSinCos (call $gf (f64.neg (local.get $vy))) (local.get $vx) (local.get $x0) (local.get $y0)))
+    (local.set $unit (call $gPostTranslate (local.get $unit) (call $gf (f64.neg (local.get $x0))) (call $gf (f64.neg (local.get $y0)))))
+    (local.set $unit (call $gPostScale (local.get $unit) (local.get $inverse) (local.get $inverse)))
+    (call $gStopsDefinition (global.get $GRADIENT_LINEAR) (local.get $unit) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)
+      (global.get $gBlink) (global.get $gBlinkCount)))
+
+  ;; SkRadialGradient as Graphite's conical radial case: t = |p| * 1 - 0.
+  (func $gRadial (param $cx f64) (param $cy f64) (param $radius f64) (param $list i32) (param $count i32)
+    (local $unit i32)
+    (if (call $gNearlyZero (local.get $radius) (global.get $GRADIENT_DEGENERATE))
+      (then (call $gSolid (i32.add (local.get $list) (i32.mul (i32.sub (local.get $count) (i32.const 1)) (i32.const 40)))) (return)))
+    (local.set $unit (call $gPostScale (call $gTranslation (call $gf (f64.neg (local.get $cx))) (call $gf (f64.neg (local.get $cy))))
+      (call $gf (f64.div (f64.const 1) (local.get $radius))) (call $gf (f64.div (f64.const 1) (local.get $radius)))))
+    (call $gStopsDefinition (global.get $GRADIENT_CONICAL) (local.get $unit) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 1)
+      (local.get $list) (local.get $count)))
+
+  (func $gConical (param $x0 f64) (param $y0 f64) (param $r0Input f64) (param $x1 f64) (param $y1 f64) (param $r1Input f64)
+    (local $r0 f64) (local $r1 f64) (local $centerDistance f64) (local $ring i32) (local $unit i32)
+    (local $radius0 f64) (local $radius1 f64) (local $difference f64) (local $scale f64)
+    (local $deltaRadius f64) (local $a f64) (local $inverseA f64)
+    (local.set $r0 (f64.max (local.get $r0Input) (f64.const 0)))
+    (local.set $r1 (f64.max (local.get $r1Input) (f64.const 0)))
+    (if (i32.and (i32.and (f64.eq (local.get $x0) (local.get $x1)) (f64.eq (local.get $y0) (local.get $y1))) (f64.eq (local.get $r0) (local.get $r1)))
+      (then (call $gSolid (i32.const 0)) (return)))
+    ;; SkShaders::TwoPointConicalGradient.
+    (local.set $centerDistance (call $gLength (call $gf (f64.sub (local.get $x0) (local.get $x1))) (call $gf (f64.sub (local.get $y0) (local.get $y1)))))
+    (if (call $gNearlyZero (local.get $centerDistance) (global.get $GRADIENT_DEGENERATE))
+      (then
+        (if (f64.le (f64.abs (f64.sub (local.get $r0) (local.get $r1))) (global.get $GRADIENT_DEGENERATE))
+          (then
+            (if (f64.gt (local.get $r1) (global.get $GRADIENT_DEGENERATE))
+              (then
+                ;; An infinitely thin ring: the first color inside, the last outside.
+                (local.set $ring (global.get $gMatrixNext))
+                (global.set $gMatrixNext (i32.add (local.get $ring) (i32.const 120)))
+                (memory.copy (local.get $ring) (global.get $gBlink) (i32.const 40))
+                (memory.copy (i32.add (local.get $ring) (i32.const 40)) (global.get $gBlink) (i32.const 40))
+                (memory.copy (i32.add (local.get $ring) (i32.const 80)) (call $gLastBlink) (i32.const 40))
+                (f64.store (local.get $ring) (f64.const 0))
+                (f64.store offset=40 (local.get $ring) (f64.const 1))
+                (f64.store offset=80 (local.get $ring) (f64.const 1))
+                (call $gRadial (local.get $x0) (local.get $y0) (local.get $r1) (local.get $ring) (i32.const 3))
+                (return)))
+            (call $gSolid (call $gLastBlink))
+            (return)))
+        (if (call $gNearlyZero (local.get $r0) (global.get $GRADIENT_DEGENERATE))
+          (then (call $gRadial (local.get $x0) (local.get $y0) (local.get $r1) (global.get $gBlink) (global.get $gBlinkCount)) (return)))))
+    ;; SkConicalGradient::Create with Graphite's matrices and uniforms.
+    (if (call $gNearlyZero (local.get $centerDistance) (global.get $GRADIENT_NEARLY_ZERO))
+      (then
+        (if (i32.or (call $gNearlyZero (f64.max (local.get $r0) (local.get $r1)) (global.get $GRADIENT_NEARLY_ZERO))
+              (f64.le (f64.abs (f64.sub (local.get $r0) (local.get $r1))) (global.get $GRADIENT_NEARLY_ZERO)))
+          (then (call $gSolid (i32.const 0)) (return)))
+        (local.set $difference (call $gf (f64.sub (local.get $r1) (local.get $r0))))
+        (local.set $scale (call $gf (f64.div (f64.const 1) (local.get $difference))))
+        (local.set $unit (call $gPostScale (call $gTranslation (call $gf (f64.neg (local.get $x0))) (call $gf (f64.neg (local.get $y0))))
+          (local.get $scale) (local.get $scale)))
+        (local.set $radius0 (call $gf (f64.div (local.get $r0) (local.get $difference))))
+        (local.set $radius1 (call $gf (f64.div (local.get $r1) (local.get $difference)))))
+      (else
+        (local.set $unit (call $gMapToUnitX (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)))
+        (if (i32.eqz (local.get $unit)) (then (call $gSolid (i32.const 0)) (return)))
+        (local.set $radius0 (call $gf (f64.div (local.get $r0) (local.get $centerDistance))))
+        (local.set $radius1 (call $gf (f64.div (local.get $r1) (local.get $centerDistance))))))
+    (local.set $deltaRadius (call $gf (f64.sub (local.get $radius1) (local.get $radius0))))
+    (local.set $a (f64.const 0))
+    (local.set $inverseA (f64.const 1))
+    (if (f64.lt (local.get $centerDistance) (global.get $GRADIENT_NEARLY_ZERO))
+      (then (local.set $deltaRadius (select (f64.const 1) (f64.const -1) (f64.gt (local.get $radius0) (f64.const 0)))))
+      (else
+        (local.set $a (call $gf (f64.sub (f64.const 1) (call $gf (f64.mul (local.get $deltaRadius) (local.get $deltaRadius))))))
+        (if (f64.gt (f64.abs (local.get $a)) (global.get $GRADIENT_NEARLY_ZERO))
+          (then (local.set $inverseA (call $gf (f64.div (f64.const 1) (f64.mul (f64.const 2) (local.get $a))))))
+          (else (local.set $a (f64.const 0)) (local.set $inverseA (f64.const 0))))))
+    (call $gStopsDefinition (global.get $GRADIENT_CONICAL) (local.get $unit)
+      (local.get $radius0) (local.get $deltaRadius) (local.get $a) (local.get $inverseA)
+      (global.get $gBlink) (global.get $gBlinkCount)))
+
+  (func $gSweep (param $startAngle f64) (param $cx f64) (param $cy f64)
+    (local $degrees f64) (local $turn f64) (local $unit i32) (local $local i32)
+    ;; Blink: the start angle in degrees plus 90; Skia's sweep starts on the
+    ;; x axis, so the shader rotates by that angle minus 90 about the center.
+    (local.set $degrees (call $gf (f64.add (call $gf (f64.mul (local.get $startAngle)
+      (call $gf (f64.div (f64.const 180) (call $gf (f64.const 3.141592653589793)))))) (f64.const 90))))
+    (local.set $turn (call $gf (f64.sub (local.get $degrees) (f64.const 90))))
+    (local.set $unit (call $gTranslation (call $gf (f64.neg (local.get $cx))) (call $gf (f64.neg (local.get $cy)))))
+    (if (f64.ne (local.get $turn) (f64.const 0))
+      (then
+        (local.set $local (call $gInvert (call $gPreConcat
+          (call $gMatrix (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (i32.const 0))
+          (call $gRotation (local.get $turn) (local.get $cx) (local.get $cy)))))
+        (if (i32.eqz (local.get $local)) (then (call $gSolid (i32.const 0)) (return)))
+        (local.set $unit (call $gPostConcat (local.get $local) (local.get $unit)))))
+    ;; SkSweepGradient from 0 to 360 degrees: bias -0, scale 1.
+    (call $gStopsDefinition (global.get $GRADIENT_SWEEP) (local.get $unit) (f64.const -0) (f64.const 1) (f64.const 0) (f64.const 0)
+      (global.get $gBlink) (global.get $gBlinkCount)))
+
+  ;; Room for $count stop records (and the computation after them); the
+  ;; address the facade writes the records to, or 0 when memory cannot grow.
+  (func (export "gradient_stops") (param $count i32) (result i32)
+    (local $bytes i32) (local $base i32)
+    (local.set $bytes (i32.add (i32.add (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 6))
+      (i32.mul (i32.add (local.get $count) (i32.const 4)) (i32.const 80)))
+      (i32.shl (i32.add (i32.const 16) (i32.mul (i32.add (local.get $count) (i32.const 8)) (i32.const 5))) (i32.const 2))))
+    (call $arraySetCount (global.get $GRADIENT) (i32.const 0))
+    (local.set $base (call $reserve (global.get $GRADIENT) (i32.const 1) (local.get $bytes)))
+    (if (i32.eqz (local.get $base)) (then (return (i32.const 0))))
+    (global.set $gStops (local.get $base))
+    (global.set $gStopCount (local.get $count))
+    (global.set $gBlink (i32.add (local.get $base) (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 6))))
+    (global.set $gSkia (i32.add (global.get $gBlink) (i32.mul (i32.add (local.get $count) (i32.const 4)) (i32.const 40))))
+    (global.set $gWords (i32.add (global.get $gSkia) (i32.mul (i32.add (local.get $count) (i32.const 4)) (i32.const 40))))
+    (local.get $base))
+
+  ;; Whether $offset (a finite double) is a color stop offset
+  ;; (CanvasGradient.addColorStop: IndexSizeError outside 0 to 1).
+  (func (export "gradient_stop_offset_valid") (param $offset f64) (result i32)
+    (i32.and (f64.ge (local.get $offset) (f64.const 0)) (f64.le (local.get $offset) (f64.const 1))))
+
+  ;; The radius of createRadialGradient(x0, y0, $r0, x1, y1, $r1) that is
+  ;; negative (IndexSizeError), checked in order: GRADIENT_NEGATIVE_R0,
+  ;; GRADIENT_NEGATIVE_R1, or 0.
+  (global $GRADIENT_NEGATIVE_R0 i32 (i32.const 1))
+  (global $GRADIENT_NEGATIVE_R1 i32 (i32.const 2))
+  (func (export "gradient_negative_radius") (param $r0 f64) (param $r1 f64) (result i32)
+    (if (f64.lt (local.get $r0) (f64.const 0)) (then (return (global.get $GRADIENT_NEGATIVE_R0))))
+    (if (f64.lt (local.get $r1) (f64.const 0)) (then (return (global.get $GRADIENT_NEGATIVE_R1))))
+    (i32.const 0))
+
+  ;; The definition of a gradient of $kind (1 linear: x0 y0 x1 y1; 2
+  ;; conical: x0 y0 r0 x1 y1 r1; 3 sweep: start angle, x, y; the parameters
+  ;; a kind does not take are ignored) with the stops of gradient_stops,
+  ;; for a canvas in sRGB or Display P3 ($displayP3: word 11 is 1; Chrome
+  ;; interpolates in sRGB and converts each pixel). Blink keeps the
+  ;; parameters and the stop offsets as floats. Returns the word count;
+  ;; gradient_words is their address.
+  (func (export "gradient_definition") (param $kind i32)
+    (param $g0 f64) (param $g1 f64) (param $g2 f64) (param $g3 f64) (param $g4 f64) (param $g5 f64)
+    (param $displayP3 i32) (result i32)
+    (local $index i32)
+    (block $rounded (loop $stops
+      (br_if $rounded (i32.ge_u (local.get $index) (global.get $gStopCount)))
+      (f64.store (call $gStop (local.get $index)) (call $single (f64.load (call $gStop (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $stops)))
+    (local.set $g0 (call $single (local.get $g0))) (local.set $g1 (call $single (local.get $g1)))
+    (local.set $g2 (call $single (local.get $g2))) (local.set $g3 (call $single (local.get $g3)))
+    (local.set $g4 (call $single (local.get $g4))) (local.set $g5 (call $single (local.get $g5)))
+    (global.set $gMatrixNext (global.get $INPUT))
+    (call $gBlinkStops)
+    (if (i32.eq (local.get $kind) (global.get $GRADIENT_LINEAR))
+      (then (call $gLinear (local.get $g0) (local.get $g1) (local.get $g2) (local.get $g3))))
+    (if (i32.eq (local.get $kind) (global.get $GRADIENT_CONICAL))
+      (then (call $gConical (local.get $g0) (local.get $g1) (local.get $g2) (local.get $g3) (local.get $g4) (local.get $g5))))
+    (if (i32.eq (local.get $kind) (global.get $GRADIENT_SWEEP))
+      (then (call $gSweep (local.get $g0) (local.get $g1) (local.get $g2))))
+    (if (local.get $displayP3) (then (f32.store offset=44 (global.get $gWords) (f32.const 1))))
+    (global.get $gWordCount))
+
+  (func (export "gradient_words") (result i32) (global.get $gWords))

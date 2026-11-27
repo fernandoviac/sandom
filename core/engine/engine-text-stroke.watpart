@@ -1,0 +1,793 @@
+  ;; ==========================================================================
+  ;; Stroked SVG text
+  ;;
+  ;; The stroke of an SVG text run paints the stroked outline of each glyph,
+  ;; as Blink strokes each glyph's path with the text's stroke data. Each
+  ;; painted glyph is one CMD_SVG_PATH whose index names a text stroke slot:
+  ;; the outline of (font, glyph) with one stroke style. The core writes the
+  ;; slot's definition (svg_path_definition, path-resources.watpart): the
+  ;; glyph outline in font units with y down, as a color glyph slot's, and
+  ;; the stroke width, cap, join, miter limit, dashes and dash phase in the
+  ;; same units. The host's path atlas strokes it. Only the atlas measures
+  ;; the stroked outline, so the command carries
+  ;; CMD_SVG_PATH_FLAG_ENTRY_BOUNDS: its rectangle bounds the stroke (the
+  ;; outline box grown by the farthest a join or a cap can reach), and the
+  ;; raster plan draws the entry at its own bounds. The command's transform
+  ;; maps font units to the text's space: the glyph origin, the font scale,
+  ;; the synthetic oblique of the raster plan's glyphs, then the text's own
+  ;; transform.
+  ;;
+  ;; The text record carries the stroke (dom-wasm engine-svg.watpart
+  ;; $engineSvgText): its color and opacity in NODE_SVG_STROKE_COLOR and
+  ;; NODE_SVG_STROKE_OPACITY, its cap and join in NODE_SVG_LINE_CAP and
+  ;; NODE_SVG_LINE_JOIN, and a geometry pool span: entry 0 holds the width,
+  ;; the miter limit, the dash phase and the dash count (f32, user units),
+  ;; the next entries the dash lengths (f32, six per entry). NODE_SVG_PAINT_ORDER
+  ;; orders the fill and the stroke ($advanceTextCommand).
+  ;; ==========================================================================
+
+  (global $TEXT_STROKE_PATH_INDEX_BASE i32 (i32.const 0xc000))
+  (global $TEXT_STROKE_PATH_CAPACITY i32 (i32.const 0x3ffd))
+
+  ;; Stroke styles in font units, 24 bytes each: f32 width, f32 miter limit,
+  ;; f32 dash phase, u8 cap, u8 join, u16 dash count, u32 pointer to the f32
+  ;; dash lengths, u32 0.
+  (global $tsStyles (mut i32) (i32.const 0))
+  (global $tsStyleCount (mut i32) (i32.const 0))
+  (global $tsStyleCapacity (mut i32) (i32.const 0))
+  ;; Slots, 32 bytes each: u32 font index << 16 | glyph, u32 style, f32 box
+  ;; (x minimum, y minimum, x maximum, y maximum) of the outline in font
+  ;; units with y down (all 0 for an empty outline), f32 optical size and
+  ;; u32 variation key of the glyph instance (CMD_TEXT_OFFSET_OPSZ and
+  ;; CMD_TEXT_OFFSET_VARIATIONS). The outline of a variable font depends on
+  ;; the instance, so a slot names one instance: the core draws the slot's
+  ;; definition at it (path-resources.watpart). A decoration rect's slot
+  ;; ($tsRectSlot) has the key $TEXT_STROKE_RECT_KEY and the rect's f32
+  ;; width and height in place of the instance.
+  (global $tsSlots (mut i32) (i32.const 0))
+  (global $tsSlotCount (mut i32) (i32.const 0))
+  (global $tsSlotCapacity (mut i32) (i32.const 0))
+  (global $TEXT_STROKE_SLOT_SIZE i32 (i32.const 32))
+  ;; Open-addressed index of the slots, 8 bytes per entry: the slot's hash
+  ;; ($tsHash), slot + 1 (0 empty).
+  (global $tsTable (mut i32) (i32.const 0))
+  (global $tsTableCapacity (mut i32) (i32.const 0))
+  ;; The dash lengths of a command's style in font units, before the style
+  ;; table owns a copy.
+  (global $tsDashScratch (mut i32) (i32.const 0))
+  (global $tsDashScratchCapacity (mut i32) (i32.const 0))
+
+  ;; The slot count, for a host that checks a drawn index. The core reads
+  ;; the slots and styles themselves (path-resources.watpart).
+  (func (export "text_stroke_path_count") (result i32) (global.get $tsSlotCount))
+
+  ;; The style index of the stroke whose font-unit values are $width,
+  ;; $miter, $phase, $cap, $join and the $dashCount lengths in
+  ;; $tsDashScratch, added on first use.
+  (func $tsStyleIndex (param $width f32) (param $miter f32) (param $phase f32)
+    (param $cap i32) (param $join i32) (param $dashCount i32) (result i32)
+    (local $index i32) (local $style i32) (local $dash i32) (local $grown i32) (local $copy i32)
+    (block $missing (loop $styles
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $tsStyleCount)))
+      (local.set $style (i32.add (global.get $tsStyles) (i32.mul (local.get $index) (i32.const 24))))
+      (block $differs
+        (br_if $differs (i32.ne (i32.load (local.get $style)) (i32.reinterpret_f32 (local.get $width))))
+        (br_if $differs (i32.ne (i32.load offset=4 (local.get $style)) (i32.reinterpret_f32 (local.get $miter))))
+        (br_if $differs (i32.ne (i32.load offset=8 (local.get $style)) (i32.reinterpret_f32 (local.get $phase))))
+        (br_if $differs (i32.ne (i32.load8_u offset=12 (local.get $style)) (local.get $cap)))
+        (br_if $differs (i32.ne (i32.load8_u offset=13 (local.get $style)) (local.get $join)))
+        (br_if $differs (i32.ne (i32.load16_u offset=14 (local.get $style)) (local.get $dashCount)))
+        (local.set $dash (i32.const 0))
+        (block $same (loop $dashes
+          (br_if $same (i32.ge_u (local.get $dash) (local.get $dashCount)))
+          (br_if $differs (i32.ne
+            (i32.load (i32.add (i32.load offset=16 (local.get $style)) (i32.shl (local.get $dash) (i32.const 2))))
+            (i32.load (i32.add (global.get $tsDashScratch) (i32.shl (local.get $dash) (i32.const 2))))))
+          (local.set $dash (i32.add (local.get $dash) (i32.const 1)))
+          (br $dashes)))
+        (return (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $styles)))
+    (if (i32.ge_u (global.get $tsStyleCount) (global.get $tsStyleCapacity))
+      (then
+        (global.set $tsStyleCapacity (select (i32.shl (global.get $tsStyleCapacity) (i32.const 1)) (i32.const 16)
+          (global.get $tsStyleCapacity)))
+        (local.set $grown (call $cgAllocate (i32.mul (global.get $tsStyleCapacity) (i32.const 24))))
+        (if (global.get $tsStyles)
+          (then
+            (memory.copy (local.get $grown) (global.get $tsStyles) (i32.mul (global.get $tsStyleCount) (i32.const 24)))
+            (call $hb_free (global.get $tsStyles))))
+        (global.set $tsStyles (local.get $grown))))
+    (local.set $style (i32.add (global.get $tsStyles) (i32.mul (global.get $tsStyleCount) (i32.const 24))))
+    (f32.store (local.get $style) (local.get $width))
+    (f32.store offset=4 (local.get $style) (local.get $miter))
+    (f32.store offset=8 (local.get $style) (local.get $phase))
+    (i32.store8 offset=12 (local.get $style) (local.get $cap))
+    (i32.store8 offset=13 (local.get $style) (local.get $join))
+    (i32.store16 offset=14 (local.get $style) (local.get $dashCount))
+    (local.set $copy (i32.const 0))
+    (if (local.get $dashCount)
+      (then
+        (local.set $copy (call $cgAllocate (i32.shl (local.get $dashCount) (i32.const 2))))
+        (memory.copy (local.get $copy) (global.get $tsDashScratch) (i32.shl (local.get $dashCount) (i32.const 2)))))
+    (i32.store offset=16 (local.get $style) (local.get $copy))
+    (i32.store offset=20 (local.get $style) (i32.const 0))
+    (global.set $tsStyleCount (i32.add (global.get $tsStyleCount) (i32.const 1)))
+    (i32.sub (global.get $tsStyleCount) (i32.const 1)))
+
+  ;; The key of a slot that holds a decoration rect: a glyph key's font
+  ;; index stays below 0x8000.
+  (global $TEXT_STROKE_RECT_KEY i32 (i32.const -1))
+
+  ;; The index hash of a slot: its key, its style and its two words (a
+  ;; glyph's optical size and variation key, a rect's width and height).
+  (func $tsHash (param $key i32) (param $style i32) (param $first i32) (param $second i32) (result i32)
+    (call $cgHash (call $cgHash (local.get $key) (local.get $style))
+      (i32.xor (local.get $first) (i32.rotl (local.get $second) (i32.const 16)))))
+
+  ;; Applies the glyph instance of optical size $opticalSize and variation
+  ;; key $variations to the HarfBuzz font of font $fontIndex, as layout
+  ;; shapes the text that names the instance ($textCommandSetInstance).
+  (func $tsApplyInstance (param $fontIndex i32) (param $opticalSize f32) (param $variations i32)
+    (call $fontApplyVariations (call $fontTableEntry (local.get $fontIndex))
+      (local.get $opticalSize) (i32.const 0) (local.get $variations)))
+
+  ;; The slot of key $key, style $style and words $first and $second; -1
+  ;; when none is registered.
+  (func $tsSlotFind (param $key i32) (param $style i32) (param $first i32) (param $second i32) (result i32)
+    (local $hash i32) (local $index i32) (local $entry i32) (local $record i32)
+    (if (i32.eqz (global.get $tsTableCapacity)) (then (return (i32.const -1))))
+    (local.set $hash (call $tsHash (local.get $key) (local.get $style) (local.get $first) (local.get $second)))
+    (local.set $index (i32.and (local.get $hash) (i32.sub (global.get $tsTableCapacity) (i32.const 1))))
+    (loop $probe
+      (local.set $entry (i32.add (global.get $tsTable) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.eqz (i32.load offset=4 (local.get $entry))) (then (return (i32.const -1))))
+      (if (i32.eq (i32.load (local.get $entry)) (local.get $hash))
+        (then
+          (local.set $record (i32.add (global.get $tsSlots)
+            (i32.mul (i32.sub (i32.load offset=4 (local.get $entry)) (i32.const 1)) (global.get $TEXT_STROKE_SLOT_SIZE))))
+          (if (i32.and
+                (i32.and (i32.eq (i32.load (local.get $record)) (local.get $key))
+                  (i32.eq (i32.load offset=4 (local.get $record)) (local.get $style)))
+                (i32.and (i32.eq (i32.load offset=24 (local.get $record)) (local.get $first))
+                  (i32.eq (i32.load offset=28 (local.get $record)) (local.get $second))))
+            (then (return (i32.sub (i32.load offset=4 (local.get $entry)) (i32.const 1)))))))
+      (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1))
+        (i32.sub (global.get $tsTableCapacity) (i32.const 1))))
+      (br $probe))
+    (i32.const -1))
+
+  ;; Registers the slot of key $key, style $style and words $first and
+  ;; $second, with an empty box; returns it.
+  (func $tsSlotAdd (param $key i32) (param $style i32) (param $first i32) (param $second i32) (result i32)
+    (local $hash i32) (local $index i32) (local $entry i32) (local $slot i32) (local $record i32)
+    (local $old i32) (local $oldCapacity i32) (local $scan i32) (local $target i32)
+    (if (i32.ge_u (global.get $tsSlotCount) (global.get $TEXT_STROKE_PATH_CAPACITY))
+      (then
+        (global.set $trapSite (i32.const 18))
+        (global.set $trapValue (i32.add (global.get $tsSlotCount) (i32.const 1)))
+        (global.set $trapLimit (global.get $TEXT_STROKE_PATH_CAPACITY))
+        (unreachable)))
+    ;; Slots grow by doubling; the index is rebuilt at half load.
+    (if (i32.ge_u (global.get $tsSlotCount) (global.get $tsSlotCapacity))
+      (then
+        (local.set $old (global.get $tsSlots))
+        (global.set $tsSlotCapacity (select (i32.shl (global.get $tsSlotCapacity) (i32.const 1))
+          (i32.const 256) (global.get $tsSlotCapacity)))
+        (global.set $tsSlots (call $cgAllocate (i32.mul (global.get $tsSlotCapacity) (global.get $TEXT_STROKE_SLOT_SIZE))))
+        (if (local.get $old)
+          (then
+            (memory.copy (global.get $tsSlots) (local.get $old) (i32.mul (global.get $tsSlotCount) (global.get $TEXT_STROKE_SLOT_SIZE)))
+            (call $hb_free (local.get $old))))))
+    (if (i32.ge_u (i32.shl (i32.add (global.get $tsSlotCount) (i32.const 1)) (i32.const 1)) (global.get $tsTableCapacity))
+      (then
+        (local.set $old (global.get $tsTable))
+        (local.set $oldCapacity (global.get $tsTableCapacity))
+        (global.set $tsTableCapacity (select (i32.shl (global.get $tsTableCapacity) (i32.const 1))
+          (i32.const 512) (global.get $tsTableCapacity)))
+        (global.set $tsTable (call $cgAllocate (i32.shl (global.get $tsTableCapacity) (i32.const 3))))
+        (memory.fill (global.get $tsTable) (i32.const 0) (i32.shl (global.get $tsTableCapacity) (i32.const 3)))
+        (block $rehashed (loop $rehash
+          (br_if $rehashed (i32.ge_u (local.get $scan) (local.get $oldCapacity)))
+          (local.set $entry (i32.add (local.get $old) (i32.shl (local.get $scan) (i32.const 3))))
+          (if (i32.load offset=4 (local.get $entry))
+            (then
+              (local.set $index (i32.and (i32.load (local.get $entry))
+                (i32.sub (global.get $tsTableCapacity) (i32.const 1))))
+              (block $placed (loop $place
+                (local.set $target (i32.add (global.get $tsTable) (i32.shl (local.get $index) (i32.const 3))))
+                (br_if $placed (i32.eqz (i32.load offset=4 (local.get $target))))
+                (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1))
+                  (i32.sub (global.get $tsTableCapacity) (i32.const 1))))
+                (br $place)))
+              (i64.store (local.get $target) (i64.load (local.get $entry)))))
+          (local.set $scan (i32.add (local.get $scan) (i32.const 1)))
+          (br $rehash)))
+        (if (local.get $old) (then (call $hb_free (local.get $old))))))
+    (local.set $slot (global.get $tsSlotCount))
+    (global.set $tsSlotCount (i32.add (local.get $slot) (i32.const 1)))
+    (local.set $record (i32.add (global.get $tsSlots) (i32.mul (local.get $slot) (global.get $TEXT_STROKE_SLOT_SIZE))))
+    (i32.store (local.get $record) (local.get $key))
+    (i32.store offset=4 (local.get $record) (local.get $style))
+    (memory.fill (i32.add (local.get $record) (i32.const 8)) (i32.const 0) (i32.const 16))
+    (i32.store offset=24 (local.get $record) (local.get $first))
+    (i32.store offset=28 (local.get $record) (local.get $second))
+    (local.set $hash (call $tsHash (local.get $key) (local.get $style) (local.get $first) (local.get $second)))
+    (local.set $index (i32.and (local.get $hash) (i32.sub (global.get $tsTableCapacity) (i32.const 1))))
+    (block $placed (loop $place
+      (local.set $entry (i32.add (global.get $tsTable) (i32.shl (local.get $index) (i32.const 3))))
+      (br_if $placed (i32.eqz (i32.load offset=4 (local.get $entry))))
+      (local.set $index (i32.and (i32.add (local.get $index) (i32.const 1))
+        (i32.sub (global.get $tsTableCapacity) (i32.const 1))))
+      (br $place)))
+    (i32.store (local.get $entry) (local.get $hash))
+    (i32.store offset=4 (local.get $entry) (i32.add (local.get $slot) (i32.const 1)))
+    (local.get $slot))
+
+  ;; The slot of the outline of glyph $glyph of font $fontIndex at the
+  ;; instance of optical size $opticalSize and variation key $variations,
+  ;; with stroke style $style, registered on first use with the outline's
+  ;; box.
+  (func $tsSlot (param $fontIndex i32) (param $glyph i32) (param $style i32)
+    (param $opticalSize f32) (param $variations i32) (result i32)
+    (local $key i32) (local $slot i32) (local $record i32) (local $inked i32)
+    (local $minX f64) (local $minY f64) (local $maxX f64) (local $maxY f64)
+    (local.set $key (i32.or (i32.shl (local.get $fontIndex) (i32.const 16)) (local.get $glyph)))
+    (local.set $slot (call $tsSlotFind (local.get $key) (local.get $style)
+      (i32.reinterpret_f32 (local.get $opticalSize)) (local.get $variations)))
+    (if (i32.ge_s (local.get $slot) (i32.const 0)) (then (return (local.get $slot))))
+    (local.set $slot (call $tsSlotAdd (local.get $key) (local.get $style)
+      (i32.reinterpret_f32 (local.get $opticalSize)) (local.get $variations)))
+    (call $glyphOutlineBox (local.get $fontIndex) (local.get $glyph)
+      (local.get $opticalSize) (local.get $variations) (f64.const 0))
+    (local.set $maxY) (local.set $maxX) (local.set $minY) (local.set $minX) (local.set $inked)
+    (if (i32.eqz (local.get $inked)) (then (return (local.get $slot))))
+    (local.set $record (i32.add (global.get $tsSlots) (i32.mul (local.get $slot) (global.get $TEXT_STROKE_SLOT_SIZE))))
+    (f32.store offset=8 (local.get $record) (f32.demote_f64 (local.get $minX)))
+    (f32.store offset=12 (local.get $record) (f32.demote_f64 (local.get $minY)))
+    (f32.store offset=16 (local.get $record) (f32.demote_f64 (local.get $maxX)))
+    (f32.store offset=20 (local.get $record) (f32.demote_f64 (local.get $maxY)))
+    (local.get $slot))
+
+  ;; The tight box of the outline of glyph $glyph of font $fontIndex at the
+  ;; instance of optical size $opticalSize and variation key $variations,
+  ;; sheared to x + $shear y (y up), as a color glyph slot measures it: 1
+  ;; and the box (x minimum, y minimum, x maximum, y maximum) in font units
+  ;; with y down, or 0 and an empty box for an outline without ink.
+  (func $glyphOutlineBox (param $fontIndex i32) (param $glyph i32)
+    (param $opticalSize f32) (param $variations i32) (param $shear f64) (result i32 f64 f64 f64 f64)
+    (local $subdivision f64)
+    (call $tsApplyInstance (local.get $fontIndex) (local.get $opticalSize) (local.get $variations))
+    (global.set $cgBoxEmpty (i32.const 1))
+    (global.set $cgBoxShear (local.get $shear))
+    (call $hb_font_draw_glyph
+      (i32.load (i32.add (global.get $FONT_TABLE_BASE) (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE))))
+      (local.get $glyph) (global.get $colorDrawFunctions) (i32.const 0))
+    (global.set $cgBoxShear (f64.const 0))
+    (if (global.get $cgBoxEmpty)
+      (then (return (i32.const 0) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0))))
+    (local.set $subdivision (f64.convert_i32_u (global.get $FONT_UNIT_SUBDIVISION)))
+    (i32.const 1)
+    (f64.div (global.get $cgBoxMinX) (local.get $subdivision))
+    (f64.div (f64.neg (global.get $cgBoxMaxY)) (local.get $subdivision))
+    (f64.div (global.get $cgBoxMaxX) (local.get $subdivision))
+    (f64.div (f64.neg (global.get $cgBoxMinY)) (local.get $subdivision)))
+
+  ;; The slot of the rect from (0, 0) to ($width, $height) in font units
+  ;; with y down, with stroke style $style: a decoration line of SVG text
+  ;; (SVG 2 §11.11: the text's stroke strokes its decorations). The core
+  ;; writes its outline from the top-left corner, clockwise.
+  (func $tsRectSlot (param $style i32) (param $width f32) (param $height f32) (result i32)
+    (local $slot i32) (local $record i32)
+    (local.set $slot (call $tsSlotFind (global.get $TEXT_STROKE_RECT_KEY) (local.get $style)
+      (i32.reinterpret_f32 (local.get $width)) (i32.reinterpret_f32 (local.get $height))))
+    (if (i32.ge_s (local.get $slot) (i32.const 0)) (then (return (local.get $slot))))
+    (local.set $slot (call $tsSlotAdd (global.get $TEXT_STROKE_RECT_KEY) (local.get $style)
+      (i32.reinterpret_f32 (local.get $width)) (i32.reinterpret_f32 (local.get $height))))
+    (local.set $record (i32.add (global.get $tsSlots) (i32.mul (local.get $slot) (global.get $TEXT_STROKE_SLOT_SIZE))))
+    (f32.store offset=16 (local.get $record) (local.get $width))
+    (f32.store offset=20 (local.get $record) (local.get $height))
+    (local.get $slot))
+
+  ;; Whether the SVG text node at $nodePtr paints a stroke: an SVG text run
+  ;; with a positive width, a visible stroke color or a paint server, and a
+  ;; stroke span.
+  (func $textStrokePainted (param $nodePtr i32) (result i32)
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_LENGTH))))
+      (then (return (i32.const 0))))
+    (i32.and
+      (f32.gt (f32.load (i32.add (global.get $SVG_GEOM_POOL_BASE)
+        (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_OFFSET))))) (f32.const 0))
+      (i32.or
+        (f32.gt
+          (f32.mul (f32.load offset=12 (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_COLOR)))
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_OPACITY))))
+          (f32.const 0))
+        (call $textPaintServer (local.get $nodePtr) (i32.const 1)))))
+
+  ;; ---- Paint servers ----
+  ;;
+  ;; A gradient or pattern fill or stroke of SVG text (dom-wasm
+  ;; svg-paint-servers.watpart) paints through a mask: the glyphs, or the
+  ;; stroked outlines, paint into an alpha mask layer in an opaque color,
+  ;; and the paint server paints over the text's object bounding box
+  ;; ($svgTextBox) in the masked group. The box is a gradient's
+  ;; positioning area and a pattern's bounding box. The fill's gradient is
+  ;; in the record's gradient fields, as an SVG shape's fill; the stroke's
+  ;; is the record's one background layer, as a path's gradient stroke.
+  ;; Their stop opacities hold fill-opacity or stroke-opacity. A pattern is
+  ;; a template child of the text ($svgPatternTemplate); its group opacity
+  ;; is the text color's alpha (fill-opacity) or NODE_SVG_STROKE_OPACITY.
+  ;;
+  ;; The mask color is rgb(127, 128, 127): Skia takes it as the luminance
+  ;; color of a paint with a shader, so the glyph coverage, which depends
+  ;; on the luminance of the text color, is the coverage Chrome uses.
+  ;;
+  ;; The fill fills the text's decorations too (SVG 2 §11.10.1.1): the
+  ;; line emitter ($emitTextLine) emits them, in the mask color, before the
+  ;; CMD_TEXT of a text whose fill is a paint server, and sets
+  ;; $textFillMaskStart to where they start; the fill's mask holds them
+  ;; with the glyphs. The text-shadow passes of a shadowed text go before
+  ;; them, and move them and $textFillMaskStart
+  ;; ($advanceUnselectedTextCommand).
+  (global $textFillMaskStart (mut i32) (i32.const 0))
+  ;; The mask color as an f32 color, written on first use.
+  (global $textMaskColor (mut i32) (i32.const 0))
+
+  (func $textPaintServerMaskColorPointer (result i32)
+    (if (i32.eqz (global.get $textMaskColor))
+      (then
+        (global.set $textMaskColor (call $cgAllocate (i32.const 16)))
+        (call $textPaintServerMaskColor (global.get $textMaskColor))))
+    (global.get $textMaskColor))
+
+  ;; Whether the fill ($which 0) or the stroke ($which 1) of the SVG text
+  ;; node at $nodePtr paints a gradient or a pattern.
+  (func $textPaintServer (param $nodePtr i32) (param $which i32) (result i32)
+    (if (call $textPaintServerKind (local.get $nodePtr) (local.get $which)) (then (return (i32.const 1))))
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR))))
+      (then (return (i32.const 0))))
+    (i32.ne (call $svgPatternTemplate (local.get $nodePtr)
+      (select (global.get $SVG_PATTERN_ROLE_STROKE) (global.get $SVG_PATTERN_ROLE_FILL) (local.get $which))) (i32.const 0)))
+
+  ;; The gradient kind byte of the paint server of the SVG text node at
+  ;; $nodePtr: its fill ($which 0) or its stroke ($which 1); 0 for a solid
+  ;; paint.
+  (func $textPaintServerKind (param $nodePtr i32) (param $which i32) (result i32)
+    (local $kind i32)
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR))))
+      (then (return (i32.const 0))))
+    (if (local.get $which)
+      (then
+        (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BG_LAYER_COUNT))))
+          (then (return (i32.const 0))))
+        (return (i32.load8_u (i32.add (i32.add (global.get $BG_LAYER_POOL_BASE)
+          (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_BG_LAYERS_OFFSET))))
+          (global.get $BG_LAYER_OFFSET_GRADIENT_KIND))))))
+    (local.set $kind (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BG_KIND))))
+    (select (local.get $kind) (i32.const 0)
+      (i32.ne (i32.and (local.get $kind) (i32.const 0x7F)) (global.get $BG_KIND_SOLID))))
+
+  ;; Stores the mask color at the f32 color $color.
+  (func $textPaintServerMaskColor (param $color i32)
+    (f32.store (local.get $color) (f32.const 0.49803922))
+    (f32.store offset=4 (local.get $color) (f32.const 0.50196081))
+    (f32.store offset=8 (local.get $color) (f32.const 0.49803922))
+    (f32.store offset=12 (local.get $color) (f32.const 1)))
+
+  ;; Makes the commands from $start to the command cursor, the fill
+  ;; ($which 0) or the stroke ($which 1) of the SVG text node at $nodePtr,
+  ;; the mask layer of its paint server, and paints the server in the
+  ;; masked group. $xform is the text's transform (six f32, 0 for none),
+  ;; which a gradient takes. A fill's CMD_TEXT, at $text from $start on
+  ;; (0 for a range without one), takes the mask color. $outset grows the
+  ;; painted rect past the box, to reach every glyph's ink and stroke. A
+  ;; text without a box paints no glyph: its commands are dropped. Returns
+  ;; where the commands start after the move. Does nothing in the counting
+  ;; state, which may have overwritten the commands.
+  (func $textPaintServerWrap (param $start i32) (param $nodePtr i32) (param $which i32) (param $text i32)
+    (param $xform i32) (param $outset f32) (result i32)
+    (local $length i32) (local $copy i32) (local $command i32) (local $moved i32) (local $layer i32)
+    (local $kind i32) (local $gradient i32) (local $transform i32) (local $extension i32) (local $size i32) (local $template i32)
+    (local $left f32) (local $top f32) (local $right f32) (local $bottom f32)
+    (local $ta f32) (local $tb f32) (local $tc f32) (local $td f32) (local $te f32) (local $tf f32)
+    (if (global.get $commandOverflow) (then (return (local.get $start))))
+    (call $retainedNoteReader (local.get $nodePtr) (global.get $RETAINED_FIELD_BACKGROUND))
+    (local.set $transform (i32.ne (local.get $xform) (i32.const 0)))
+    (local.set $ta (f32.const 1)) (local.set $td (f32.const 1))
+    (if (local.get $transform)
+      (then
+        (local.set $ta (f32.load (local.get $xform))) (local.set $tb (f32.load offset=4 (local.get $xform)))
+        (local.set $tc (f32.load offset=8 (local.get $xform))) (local.set $td (f32.load offset=12 (local.get $xform)))
+        (local.set $te (f32.load offset=16 (local.get $xform))) (local.set $tf (f32.load offset=20 (local.get $xform)))))
+    ;; The text's transform to the screen gives the scale at which its box
+    ;; is measured, as getBBox measures it.
+    (call $svgTextBox (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE))
+      (call $svgScreenScale (local.get $ta) (local.get $tb) (local.get $tc) (local.get $td)))
+    (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+    (if (f32.lt (local.get $right) (local.get $left))
+      (then
+        (global.set $commandCursor (local.get $start))
+        (return (local.get $start))))
+    (local.set $length (i32.sub (global.get $commandCursor) (local.get $start)))
+    (local.set $copy (call $cgAllocate (local.get $length)))
+    (memory.copy (local.get $copy) (local.get $start) (local.get $length))
+    (if (i32.and (i32.eqz (local.get $which)) (i32.ne (local.get $text) (i32.const 0)))
+      (then (call $textPaintServerMaskColor
+        (i32.add (i32.add (local.get $copy) (i32.sub (local.get $text) (local.get $start))) (global.get $CMD_TEXT_OFFSET_COLOR)))))
+    (global.set $commandCursor (local.get $start))
+    (local.set $command (call $commandReserve (global.get $CMD_PUSH_MASK_SIZE)))
+    (i32.store (local.get $command) (i32.const 0))
+    (i32.store8 (local.get $command) (global.get $CMD_PUSH_MASK))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_SIZE)))
+    (local.set $command (call $commandReserve (global.get $CMD_PUSH_MASK_LAYER_SIZE)))
+    (i32.store (local.get $command) (i32.const 0))
+    (i32.store8 (local.get $command) (global.get $CMD_PUSH_MASK_LAYER))
+    (i32.store8 (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_LAYER_OFFSET_MODE)) (global.get $MASK_MODE_ALPHA))
+    (i32.store8 (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_LAYER_OFFSET_COMPOSITE)) (global.get $MASK_COMPOSITE_ADD))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_LAYER_SIZE)))
+    (local.set $moved (call $commandReserve (local.get $length)))
+    (memory.copy (local.get $moved) (local.get $copy) (local.get $length))
+    (call $hb_free (local.get $copy))
+    (global.set $commandCursor (i32.add (local.get $moved) (local.get $length)))
+    (local.set $command (call $commandReserve (global.get $CMD_POP_MASK_LAYER_SIZE)))
+    (i32.store (local.get $command) (i32.const 0))
+    (i32.store8 (local.get $command) (global.get $CMD_POP_MASK_LAYER))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_POP_MASK_LAYER_SIZE)))
+    (call $emitPushOpacity (f32.const 1) (global.get $BLEND_NORMAL) (i32.const 0) (i32.const 1))
+    (local.set $template (call $svgPatternTemplate (local.get $nodePtr)
+      (select (global.get $SVG_PATTERN_ROLE_STROKE) (global.get $SVG_PATTERN_ROLE_FILL) (local.get $which))))
+    (if (local.get $template)
+      (then
+        ;; A pattern paints in the current transform, the text's.
+        (call $emitSvgPattern
+          (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE))
+          (i32.sub (local.get $template) (i32.const 1)) (i32.const 65535)
+          (f32.sub (local.get $left) (local.get $outset)) (f32.sub (local.get $top) (local.get $outset))
+          (f32.add (f32.sub (local.get $right) (local.get $left)) (f32.mul (local.get $outset) (f32.const 2)))
+          (f32.add (f32.sub (local.get $bottom) (local.get $top)) (f32.mul (local.get $outset) (f32.const 2)))
+          (f32.const 0) (f32.const 0)
+          (local.get $left) (local.get $top)
+          (f32.sub (local.get $right) (local.get $left)) (f32.sub (local.get $bottom) (local.get $top))
+          (f32.load (i32.add (local.get $nodePtr)
+            (select (global.get $NODE_SVG_STROKE_OPACITY) (i32.add (global.get $NODE_TEXT_COLOR) (i32.const 12)) (local.get $which)))))
+        (call $emitPopOpacity)
+        (return (local.get $moved))))
+    ;; The gradient, in the text's space.
+    (if (local.get $which)
+      (then
+        (local.set $layer (i32.add (global.get $BG_LAYER_POOL_BASE)
+          (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_BG_LAYERS_OFFSET)))))
+        (local.set $kind (i32.load8_u (i32.add (local.get $layer) (global.get $BG_LAYER_OFFSET_GRADIENT_KIND))))
+        (local.set $gradient (i32.add (local.get $layer) (global.get $BG_LAYER_OFFSET_GRADIENT))))
+      (else
+        (local.set $kind (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BG_KIND))))
+        (local.set $gradient (call $writeGradientDescriptorFromNode (local.get $nodePtr)))))
+    (local.set $size (i32.add (select (global.get $CMD_RECT_SIZE_XFORM) (global.get $CMD_RECT_SIZE) (local.get $transform))
+      (global.get $CMD_RECT_GRADIENT_EXT_SIZE)))
+    (local.set $command (call $commandReserve (local.get $size)))
+    (memory.fill (local.get $command) (i32.const 0) (local.get $size))
+    (i32.store8 (local.get $command) (global.get $CMD_RECT))
+    (i32.store8 offset=$CMD_RECT_OFFSET_FLAGS (local.get $command)
+      (i32.or
+        (i32.or (global.get $CMD_RECT_FLAG_FILL) (global.get $CMD_RECT_FLAG_GRADIENT))
+        (i32.or
+          (select (global.get $CMD_RECT_FLAG_TRANSFORM) (i32.const 0) (local.get $transform))
+          (i32.or (global.get $CMD_RECT_FLAG_NO_PIXEL_SNAP) (global.get $CMD_RECT_FLAG_AREA_COVERAGE)))))
+    (f32.store offset=$CMD_RECT_OFFSET_X (local.get $command) (call $usx (f32.sub (local.get $left) (local.get $outset))))
+    (f32.store offset=$CMD_RECT_OFFSET_Y (local.get $command) (call $usy (f32.sub (local.get $top) (local.get $outset))))
+    (f32.store offset=$CMD_RECT_OFFSET_W (local.get $command)
+      (f32.add (f32.sub (local.get $right) (local.get $left)) (f32.mul (local.get $outset) (f32.const 2))))
+    (f32.store offset=$CMD_RECT_OFFSET_H (local.get $command)
+      (f32.add (f32.sub (local.get $bottom) (local.get $top)) (f32.mul (local.get $outset) (f32.const 2))))
+    (f32.store (i32.add (local.get $command) (i32.add (global.get $CMD_RECT_OFFSET_FILL) (i32.const 12))) (f32.const 1))
+    (if (local.get $transform)
+      (then
+        (local.set $extension (i32.add (local.get $command) (global.get $CMD_RECT_OFFSET_XFORM)))
+        (f32.store (local.get $extension) (local.get $ta)) (f32.store offset=4 (local.get $extension) (local.get $tb))
+        (f32.store offset=8 (local.get $extension) (local.get $tc)) (f32.store offset=12 (local.get $extension) (local.get $td))
+        (f32.store offset=16 (local.get $extension) (local.get $te)) (f32.store offset=20 (local.get $extension) (local.get $tf))))
+    (local.set $extension (i32.add (local.get $command)
+      (i32.add (global.get $CMD_RECT_OFFSET_XFORM) (select (i32.const 24) (i32.const 0) (local.get $transform)))))
+    (call $writeGradientExtension (local.get $command) (local.get $extension) (local.get $gradient)
+      (local.get $kind) (i32.and (local.get $kind) (i32.const 0x7F))
+      (f32.add (f32.sub (local.get $right) (local.get $left)) (f32.mul (local.get $outset) (f32.const 2)))
+      (f32.add (f32.sub (local.get $bottom) (local.get $top)) (f32.mul (local.get $outset) (f32.const 2)))
+      (local.get $outset) (local.get $outset)
+      (f32.sub (local.get $right) (local.get $left)) (f32.sub (local.get $bottom) (local.get $top)) (i32.const 0))
+    (global.set $commandCursor (i32.add (local.get $command) (local.get $size)))
+    (call $emitPopOpacity)
+    (local.get $moved))
+
+  ;; The transform of the CMD_TEXT at $text: a pointer to its six f32, or
+  ;; 0 for none.
+  (func $textCommandXform (param $text i32) (result i32)
+    (select (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_XFORM)) (i32.const 0)
+      (i32.and (i32.load8_u (i32.add (local.get $text) (global.get $CMD_TEXT_OFFSET_FLAGS)))
+        (global.get $CMD_TEXT_FLAG_TRANSFORM))))
+
+  ;; The fill of the SVG text whose CMD_TEXT is at $text, the commands from
+  ;; there, or from its decorations at $textFillMaskStart, to the command
+  ;; cursor, through its paint server, then its stroke ($paintTextStroke).
+  ;; The fill's bracket starts where its first command did.
+  (func $paintTextServers (param $text i32) (param $nodePtr i32)
+    (local $inner i32) (local $start i32)
+    (local.set $inner (local.get $text))
+    (local.set $start (select (global.get $textFillMaskStart) (local.get $text) (global.get $textFillMaskStart)))
+    (global.set $textFillMaskStart (i32.const 0))
+    (if (call $textPaintServer (local.get $nodePtr) (i32.const 0))
+      (then
+        (local.set $inner (i32.add
+          (call $textPaintServerWrap (local.get $start) (local.get $nodePtr) (i32.const 0) (local.get $text)
+            (call $textCommandXform (local.get $text)) (call $usedFontSize (local.get $nodePtr)))
+          (i32.sub (local.get $text) (local.get $start))))
+        ;; A text without a box dropped its fill and has no stroke.
+        (if (i32.eq (global.get $commandCursor) (local.get $start)) (then (return)))))
+    (call $paintTextStroke (local.get $start) (local.get $inner) (local.get $nodePtr)))
+
+  ;; The style index of the stroke of the SVG text node at $nodePtr in font
+  ;; units, at $scale user units per font unit.
+  (func $tsNodeStyle (param $nodePtr i32) (param $scale f32) (result i32)
+    (local $span i32) (local $dashCount i32) (local $dash i32)
+    (local.set $span (i32.add (global.get $SVG_GEOM_POOL_BASE)
+      (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_OFFSET)))))
+    (local.set $dashCount (i32.trunc_f32_u (f32.load offset=12 (local.get $span))))
+    (if (i32.gt_u (local.get $dashCount) (global.get $tsDashScratchCapacity))
+      (then
+        (if (global.get $tsDashScratch) (then (call $hb_free (global.get $tsDashScratch))))
+        (global.set $tsDashScratch (call $cgAllocate (i32.shl (local.get $dashCount) (i32.const 2))))
+        (global.set $tsDashScratchCapacity (local.get $dashCount))))
+    (block $scaled (loop $dashes
+      (br_if $scaled (i32.ge_u (local.get $dash) (local.get $dashCount)))
+      (f32.store (i32.add (global.get $tsDashScratch) (i32.shl (local.get $dash) (i32.const 2)))
+        (f32.div (f32.load (i32.add (i32.add (local.get $span) (global.get $SVG_GEOM_ENTRY_SIZE)) (i32.shl (local.get $dash) (i32.const 2))))
+          (local.get $scale)))
+      (local.set $dash (i32.add (local.get $dash) (i32.const 1)))
+      (br $dashes)))
+    (call $tsStyleIndex
+      (f32.div (f32.load (local.get $span)) (local.get $scale))
+      (f32.load offset=4 (local.get $span))
+      (f32.div (f32.load offset=8 (local.get $span)) (local.get $scale))
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_LINE_CAP)))
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_LINE_JOIN)))
+      (local.get $dashCount)))
+
+  ;; The farthest a miter join, a square cap or a round part of the stroke
+  ;; of the SVG text node at $nodePtr reaches past the outline, plus one
+  ;; unit, in font units at $scale user units per font unit.
+  (func $tsReach (param $nodePtr i32) (param $scale f32) (result f32)
+    (local $span i32)
+    (local.set $span (i32.add (global.get $SVG_GEOM_POOL_BASE)
+      (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_OFFSET)))))
+    (f32.add (f32.mul (f32.mul (f32.div (f32.load (local.get $span)) (local.get $scale)) (f32.const 0.5))
+      (f32.max (f32.load offset=4 (local.get $span)) (f32.const 1.5))) (f32.const 1)))
+
+  ;; Emits the CMD_SVG_PATH of text stroke slot $slot of the SVG text node
+  ;; at $nodePtr: font units map to the text's space by q -> (originX +
+  ;; a q.x + c q.y, originY + a q.y), then by the text's transform at
+  ;; $xform (six f32, 0 for none). $reach grows the slot's box to bound the
+  ;; stroke. An empty box (a space) emits nothing.
+  (func $tsEmitStroke (param $nodePtr i32) (param $slot i32) (param $a f32) (param $c f32)
+    (param $originX f32) (param $originY f32) (param $xform i32) (param $reach f32)
+    (local $record i32) (local $command i32) (local $target i32)
+    (local $ta f32) (local $tb f32) (local $tc f32) (local $td f32) (local $te f32) (local $tf f32)
+    (local.set $record (i32.add (global.get $tsSlots) (i32.mul (local.get $slot) (global.get $TEXT_STROKE_SLOT_SIZE))))
+    (if (i32.and
+          (f32.eq (f32.load offset=8 (local.get $record)) (f32.load offset=16 (local.get $record)))
+          (f32.eq (f32.load offset=12 (local.get $record)) (f32.load offset=20 (local.get $record))))
+      (then (return)))
+    (local.set $ta (f32.const 1)) (local.set $td (f32.const 1))
+    (if (local.get $xform)
+      (then
+        (local.set $ta (f32.load (local.get $xform)))
+        (local.set $tb (f32.load offset=4 (local.get $xform)))
+        (local.set $tc (f32.load offset=8 (local.get $xform)))
+        (local.set $td (f32.load offset=12 (local.get $xform)))
+        (local.set $te (f32.load offset=16 (local.get $xform)))
+        (local.set $tf (f32.load offset=20 (local.get $xform)))))
+    (local.set $command (call $commandReserve (global.get $CMD_SVG_PATH_SIZE_XFORM)))
+    (i32.store8 (local.get $command) (global.get $CMD_SVG_PATH))
+    (i32.store8 (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_FLAGS))
+      (i32.or (global.get $CMD_SVG_PATH_FLAG_TRANSFORM) (global.get $CMD_SVG_PATH_FLAG_ENTRY_BOUNDS)))
+    (i32.store16 (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_INDEX))
+      (i32.add (global.get $TEXT_STROKE_PATH_INDEX_BASE) (local.get $slot)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_X))
+      (f32.sub (f32.load offset=8 (local.get $record)) (local.get $reach)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_Y))
+      (f32.sub (f32.load offset=12 (local.get $record)) (local.get $reach)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_W))
+      (f32.add (f32.sub (f32.load offset=16 (local.get $record)) (f32.load offset=8 (local.get $record)))
+        (f32.mul (local.get $reach) (f32.const 2))))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_H))
+      (f32.add (f32.sub (f32.load offset=20 (local.get $record)) (f32.load offset=12 (local.get $record)))
+        (f32.mul (local.get $reach) (f32.const 2))))
+    (memory.copy (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR))
+      (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_COLOR)) (i32.const 12))
+    (f32.store (i32.add (local.get $command) (i32.add (global.get $CMD_SVG_PATH_OFFSET_COLOR) (i32.const 12)))
+      (f32.mul (f32.load offset=12 (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_COLOR)))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_OPACITY)))))
+    ;; A paint server stroke's outlines make its mask ($textPaintServerWrap).
+    (if (call $textPaintServer (local.get $nodePtr) (i32.const 1))
+      (then (call $textPaintServerMaskColor (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR)))))
+    ;; x' = ta x + tc y + te, y' = tb x + td y + tf.
+    (local.set $target (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_XFORM)))
+    (f32.store (local.get $target) (f32.mul (local.get $ta) (local.get $a)))
+    (f32.store offset=4 (local.get $target) (f32.mul (local.get $tb) (local.get $a)))
+    (f32.store offset=8 (local.get $target) (f32.add (f32.mul (local.get $ta) (local.get $c)) (f32.mul (local.get $tc) (local.get $a))))
+    (f32.store offset=12 (local.get $target) (f32.add (f32.mul (local.get $tb) (local.get $c)) (f32.mul (local.get $td) (local.get $a))))
+    (f32.store offset=16 (local.get $target)
+      (f32.add (f32.add (f32.mul (local.get $ta) (local.get $originX)) (f32.mul (local.get $tc) (local.get $originY))) (local.get $te)))
+    (f32.store offset=20 (local.get $target)
+      (f32.add (f32.add (f32.mul (local.get $tb) (local.get $originX)) (f32.mul (local.get $td) (local.get $originY))) (local.get $tf)))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_SVG_PATH_SIZE_XFORM))))
+
+  ;; Emits the stroked outline of every glyph of the CMD_TEXT at $cmdPtr of
+  ;; the SVG text node at $nodePtr, as $textStrokePainted says it paints,
+  ;; then the strokes of the decorations that wait for them
+  ;; ($tsDecorationsWithGlyphs).
+  (func $emitTextStrokes (param $cmdPtr i32) (param $nodePtr i32)
+    (local $scale f32) (local $style i32) (local $fontIndex i32) (local $reach f32)
+    (local $glyph i32) (local $glyphEnd i32) (local $glyphId i32)
+    (local $oblique f32) (local $baselineY f32) (local $c f32) (local $inkY f32) (local $xform i32)
+    ;; User units per font unit at the size the glyphs paint at.
+    (local.set $scale (f32.div
+      (call $effectiveFontSize (f32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FSIZE))))
+      (f32.convert_i32_u (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_UPEM))))))
+    (if (i32.eqz (f32.gt (local.get $scale) (f32.const 0))) (then (return)))
+    (local.set $style (call $tsNodeStyle (local.get $nodePtr) (local.get $scale)))
+    (local.set $reach (call $tsReach (local.get $nodePtr) (local.get $scale)))
+    (local.set $fontIndex (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_FONT))))
+    ;; The raster plan's synthetic oblique: a styled run of a face without
+    ;; an italic leans its glyphs by a quarter of their height.
+    (if (i32.and
+          (i32.eq (call $textCommandStyle (local.get $cmdPtr)) (i32.const 1))
+          (i32.eqz (i32.load offset=40 (i32.add (global.get $FONT_TABLE_BASE)
+            (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE))))))
+      (then (local.set $oblique (f32.const 0.25))))
+    (local.set $c (f32.neg (f32.mul (local.get $oblique) (local.get $scale))))
+    (local.set $xform (call $textCommandXform (local.get $cmdPtr)))
+    (local.set $baselineY (f32.add (f32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_Y)))
+      (f32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_BL)))))
+    (local.set $glyph (i32.add (global.get $GLYPH_BUFFER_BASE)
+      (i32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_GOFF)))))
+    (local.set $glyphEnd (i32.add (local.get $glyph)
+      (i32.mul (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_GCOUNT))) (global.get $GLYPH_ENTRY_SIZE))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $glyph) (local.get $glyphEnd)))
+      (local.set $glyphId (i32.load16_u (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_ID))))
+      (if (i32.ne (local.get $glyphId) (global.get $GLYPH_ID_INVISIBLE))
+        (then
+          ;; The glyph sits at its pen plus its ink offset (y up), sheared
+          ;; about the baseline as the raster plan shears the run.
+          (local.set $inkY (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_Y))))
+          (call $tsEmitStroke (local.get $nodePtr)
+            (call $tsSlot (local.get $fontIndex) (local.get $glyphId) (local.get $style)
+              (f32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_OPSZ)))
+              (i32.load16_u (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_VARIATIONS))))
+            (local.get $scale) (local.get $c)
+            (f32.sub
+              (f32.add (f32.load (i32.add (local.get $cmdPtr) (global.get $CMD_TEXT_OFFSET_X)))
+                (f32.mul (f32.add (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET)))
+                  (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_X)))) (local.get $scale)))
+              (f32.mul (local.get $c) (local.get $inkY)))
+            (f32.sub (local.get $baselineY) (f32.mul (local.get $scale) (local.get $inkY)))
+            (local.get $xform) (local.get $reach))))
+      (local.set $glyph (i32.add (local.get $glyph) (global.get $GLYPH_ENTRY_SIZE)))
+      (br $glyphs)))
+    (if (global.get $tsDecorationsWithGlyphs)
+      (then
+        (global.set $tsDecorationsWithGlyphs (i32.const 0))
+        (call $emitTextDecorationStrokes (local.get $nodePtr) (local.get $scale) (i32.const 0) (local.get $xform)))))
+
+  ;; ---- Decoration strokes ----
+  ;;
+  ;; The stroke of SVG text strokes its decorations (SVG 2 §11.11), each
+  ;; decoration's rect with the text's stroke style, in the decoration's
+  ;; paint order: the underline and the overline, fill and stroke in
+  ;; paint-order, before the glyphs, and the line-through after them (CSS
+  ;; Text Decoration 3, "Painting Order of Text Decorations"). While
+  ;; $tsDecorationCollect is set, $emitTextDecorationRectColor
+  ;; (engine-paint.watpart) notes each decoration rect it emits: x, y,
+  ;; width and height (f32), as its CMD_RECT holds them; the line emitter
+  ;; forgets them at the end of the line. A decoration's stroke is a
+  ;; CMD_SVG_PATH of a rect slot ($tsRectSlot). The decorations inside a
+  ;; paint server fill's mask take their strokes with the glyphs'
+  ;; ($tsDecorationsWithGlyphs), after the masked fill.
+  (global $tsDecorationCollect (mut i32) (i32.const 0))
+  (global $tsDecorationsWithGlyphs (mut i32) (i32.const 0))
+  (global $tsDecorationRects (mut i32) (i32.const 0))
+  (global $tsDecorationCount (mut i32) (i32.const 0))
+  (global $tsDecorationCapacity (mut i32) (i32.const 0))
+  ;; The current transform as six f32, for decoration strokes.
+  (global $tsDecorationXform (mut i32) (i32.const 0))
+
+  (func $tsDecorationNote (param $x f32) (param $y f32) (param $width f32) (param $height f32)
+    (local $grown i32) (local $rect i32)
+    (if (i32.eqz (global.get $tsDecorationCollect)) (then (return)))
+    (if (i32.ge_u (global.get $tsDecorationCount) (global.get $tsDecorationCapacity))
+      (then
+        (local.set $grown (call $cgAllocate (i32.shl (i32.add (global.get $tsDecorationCapacity) (i32.const 16)) (i32.const 4))))
+        (if (global.get $tsDecorationRects)
+          (then
+            (memory.copy (local.get $grown) (global.get $tsDecorationRects) (i32.shl (global.get $tsDecorationCount) (i32.const 4)))
+            (call $hb_free (global.get $tsDecorationRects))))
+        (global.set $tsDecorationRects (local.get $grown))
+        (global.set $tsDecorationCapacity (i32.add (global.get $tsDecorationCapacity) (i32.const 16)))))
+    (local.set $rect (i32.add (global.get $tsDecorationRects) (i32.shl (global.get $tsDecorationCount) (i32.const 4))))
+    (f32.store (local.get $rect) (local.get $x))
+    (f32.store offset=4 (local.get $rect) (local.get $y))
+    (f32.store offset=8 (local.get $rect) (local.get $width))
+    (f32.store offset=12 (local.get $rect) (local.get $height))
+    (global.set $tsDecorationCount (i32.add (global.get $tsDecorationCount) (i32.const 1))))
+
+  ;; The current paint transform as six f32 ($tsDecorationXform), as
+  ;; $emitTextDecorationRectColor writes it; 0 without one.
+  (func $tsCurrentXform (result i32)
+    (if (i32.eqz (global.get $curXformActive)) (then (return (i32.const 0))))
+    (if (i32.eqz (global.get $tsDecorationXform))
+      (then (global.set $tsDecorationXform (call $cgAllocate (i32.const 24)))))
+    (f32.store (global.get $tsDecorationXform) (global.get $curXformA))
+    (f32.store offset=4 (global.get $tsDecorationXform) (global.get $curXformB))
+    (f32.store offset=8 (global.get $tsDecorationXform) (global.get $curXformC))
+    (f32.store offset=12 (global.get $tsDecorationXform) (global.get $curXformD))
+    (f32.store offset=16 (global.get $tsDecorationXform) (call $scrollAdjE (global.get $curXformE)))
+    (f32.store offset=20 (global.get $tsDecorationXform) (call $scrollAdjF (global.get $curXformF)))
+    (global.get $tsDecorationXform))
+
+  ;; Emits the strokes of the noted decoration rects from $from on, at
+  ;; $scale user units per font unit under the transform at $xform.
+  (func $emitTextDecorationStrokes (param $nodePtr i32) (param $scale f32) (param $from i32) (param $xform i32)
+    (local $style i32) (local $reach f32) (local $index i32) (local $rect i32)
+    (if (i32.eqz (f32.gt (local.get $scale) (f32.const 0))) (then (return)))
+    (local.set $style (call $tsNodeStyle (local.get $nodePtr) (local.get $scale)))
+    (local.set $reach (call $tsReach (local.get $nodePtr) (local.get $scale)))
+    (local.set $index (local.get $from))
+    (block $done (loop $rects
+      (br_if $done (i32.ge_u (local.get $index) (global.get $tsDecorationCount)))
+      (local.set $rect (i32.add (global.get $tsDecorationRects) (i32.shl (local.get $index) (i32.const 4))))
+      (call $tsEmitStroke (local.get $nodePtr)
+        (call $tsRectSlot (local.get $style)
+          (f32.div (f32.load offset=8 (local.get $rect)) (local.get $scale))
+          (f32.div (f32.load offset=12 (local.get $rect)) (local.get $scale)))
+        (local.get $scale) (f32.const 0) (f32.load (local.get $rect)) (f32.load offset=4 (local.get $rect))
+        (local.get $xform) (local.get $reach))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rects))))
+
+  ;; Paints the strokes of the decoration rects noted from $from on, whose
+  ;; fills are the commands from $fillStart to the command cursor: after
+  ;; them, or before them with NODE_SVG_PAINT_ORDER's stroke-first order,
+  ;; through the stroke's paint server when it has one. $scale is the
+  ;; text's user units per font unit.
+  (func $paintTextDecorationStrokes (param $nodePtr i32) (param $fillStart i32) (param $scale f32) (param $from i32)
+    (local $length i32) (local $fill i32) (local $start i32) (local $xform i32)
+    (if (i32.or (i32.or (global.get $commandOverflow) (i32.le_u (global.get $tsDecorationCount) (local.get $from)))
+          (i32.eqz (call $textStrokePainted (local.get $nodePtr))))
+      (then (return)))
+    (local.set $xform (call $tsCurrentXform))
+    (local.set $length (i32.sub (global.get $commandCursor) (local.get $fillStart)))
+    (local.set $fill (i32.const 0))
+    (if (i32.and (i32.ne (local.get $length) (i32.const 0))
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_PAINT_ORDER)))
+            (global.get $SVG_PAINT_ORDER_STROKE_FIRST)))
+      (then
+        (local.set $fill (call $cgAllocate (local.get $length)))
+        (memory.copy (local.get $fill) (local.get $fillStart) (local.get $length))
+        (global.set $commandCursor (local.get $fillStart))))
+    (local.set $start (global.get $commandCursor))
+    (call $emitTextDecorationStrokes (local.get $nodePtr) (local.get $scale) (local.get $from) (local.get $xform))
+    (if (i32.and (call $textPaintServer (local.get $nodePtr) (i32.const 1))
+          (i32.ne (global.get $commandCursor) (local.get $start)))
+      (then
+        ;; The rect reaches every stroke: the font size past the box, then
+        ;; the farthest a join or a cap reaches.
+        (drop (call $textPaintServerWrap (local.get $start) (local.get $nodePtr) (i32.const 1) (i32.const 0) (local.get $xform)
+          (f32.add (call $usedFontSize (local.get $nodePtr))
+            (f32.mul (local.get $scale) (call $tsReach (local.get $nodePtr) (local.get $scale))))))))
+    (if (local.get $fill)
+      (then
+        (memory.copy (call $commandReserve (local.get $length)) (local.get $fill) (local.get $length))
+        (global.set $commandCursor (i32.add (global.get $commandCursor) (local.get $length)))
+        (call $hb_free (local.get $fill)))))

@@ -1,0 +1,256 @@
+  ;; The User Timing rules of a page's performance object (binding:
+  ;; src/dom/page-clock.js). The binding keeps the entry records and passes
+  ;; each entry as three host values: entry type, name and start time.
+  (data (i32.const 0x036c9300) "Failed to execute 'measure' on 'Performance': The mark '\00")
+  (data (i32.const 0x036c9340) "' does not exist.\00")
+  (data (i32.const 0x036c9360) "Failed to execute 'measure' on 'Performance': '\00")
+  (data (i32.const 0x036c93a0) "' cannot be negative.\00")
+  (data (i32.const 0x036c93c0) "Failed to execute 'mark' on 'Performance': '\00")
+  (data (i32.const 0x036c93f0) "' cannot have a negative start time.\00")
+  (data (i32.const 0x036c9420) "Failed to execute 'measure' on 'Performance': an end mark cannot come with measure options.\00")
+  (data (i32.const 0x036c9480) "Failed to execute 'measure' on 'Performance': a duration needs a start or an end.\00")
+  (data (i32.const 0x036c94e0) "Failed to execute 'measure' on 'Performance': start, end and duration cannot all be given.\00")
+  (data (i32.const 0x036c9540) "mark")
+  (data (i32.const 0x036c9548) "measure")
+
+  ;; Whether string entries are equal.
+  (func $performanceTextEqual (param $left i32) (param $right i32) (result i32)
+    (if (i32.or (i32.ne (call $hostValueTag (local.get $left)) (i32.const 3)) (i32.ne (call $hostValueTag (local.get $right)) (i32.const 3)))
+      (then (return (i32.const 0))))
+    (call $stringsEqual (call $hostValueText (local.get $left)) (call $hostValueTextLength (local.get $left))
+      (call $hostValueText (local.get $right)) (call $hostValueTextLength (local.get $right))))
+
+  (func $performanceIsMark (param $value i32) (result i32)
+    (if (i32.ne (call $hostValueTag (local.get $value)) (i32.const 3)) (then (return (i32.const 0))))
+    (call $stringsEqual (call $hostValueText (local.get $value)) (call $hostValueTextLength (local.get $value)) (i32.const 0x036c9540) (i32.const 4)))
+
+  ;; User Timing "convert a mark to a timestamp" for a mark name: the start
+  ;; time of the latest mark entry of the name (value 0); the entries follow.
+  (func (export "frame_performance_mark_lookup") (param $values i32) (param $valuesLength i32) (result f64)
+    (local $mark i32) (local $entry i32) (local $found f64) (local $has i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (local.set $mark (call $hostValueAt (i32.const 0)))
+    (local.set $entry (call $hostValueNext (local.get $mark)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (global.get $hostValuesEnd)))
+      (if (i32.and (call $performanceIsMark (local.get $entry))
+            (call $performanceTextEqual (call $hostValueNext (local.get $entry)) (local.get $mark)))
+        (then
+          (local.set $has (i32.const 1))
+          (local.set $found (call $hostValueNumber (call $hostValueNext (call $hostValueNext (local.get $entry)))))))
+      (local.set $entry (call $hostValueNext (call $hostValueNext (call $hostValueNext (local.get $entry)))))
+      (br $entries)))
+    (if (local.get $has) (then (return (local.get $found))))
+    (call $textBegin)
+    (call $textAppendPiece (i32.const 0x036c9300))
+    (call $textAppend (call $hostValueText (local.get $mark)) (call $hostValueTextLength (local.get $mark)))
+    (call $textAppendPiece (i32.const 0x036c9340))
+    (call $textFail (i32.const 7))
+    (f64.const 0))
+
+  ;; Whether a timestamp is negative, which fails the operation.
+  (func (export "frame_performance_negative") (param $time f64) (result i32)
+    (f64.lt (local.get $time) (f64.const 0)))
+
+  ;; The codes of the page performance binding (src/dom/page-clock.js):
+  ;; the negative timestamp kinds, the measure rules and their place in a
+  ;; plan, and the combine operations.
+  (global $PERFORMANCE_NEGATIVE_MARK i32 (i32.const 0))
+  (global $PERFORMANCE_NEGATIVE_MEASURE i32 (i32.const 1))
+  (global $PERFORMANCE_END_RULE_MASK i32 (i32.const 3))
+  (global $PERFORMANCE_START_RULE_SHIFT i32 (i32.const 2))
+  (global $PERFORMANCE_END_FROM_END i32 (i32.const 0))
+  (global $PERFORMANCE_END_FROM_START_AND_DURATION i32 (i32.const 1))
+  (global $PERFORMANCE_START_FROM_START i32 (i32.const 0))
+  (global $PERFORMANCE_START_FROM_END_AND_DURATION i32 (i32.const 1))
+  (global $PERFORMANCE_COMBINE_ADD i32 (i32.const 0))
+  (global $PERFORMANCE_COMBINE_SUBTRACT i32 (i32.const 1))
+
+  ;; The TypeError of a negative timestamp: $kind 0 a mark's start time
+  ;; ($text its name), 1 a measure's mark ($text the mark's String()).
+  (func (export "frame_performance_negative_error") (param $kind i32) (param $text i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (call $textBegin)
+    (call $textAppendPiece (select (i32.const 0x036c9360) (i32.const 0x036c93c0) (local.get $kind)))
+    (call $textAppend (local.get $text) (local.get $length))
+    (call $textAppendPiece (select (i32.const 0x036c93a0) (i32.const 0x036c93f0) (local.get $kind)))
+    (call $textFail (i32.const 2))
+    (i32.const 0))
+
+  ;; The plan of a measure with measure options; the flags say which of
+  ;; start, end, duration and an end mark are given. Returns the end rule
+  ;; (bits 0-1: 0 the end option, 1 the start option plus the duration,
+  ;; 2 the end mark or now) and the start rule (bits 2-3: 0 the start
+  ;; option, 1 the end less the duration, 2 zero).
+  (func (export "frame_performance_measure_plan") (param $start i32) (param $end i32) (param $duration i32) (param $endMark i32) (result i32)
+    (local $piece i32) (local $endRule i32) (local $startRule i32)
+    (call $beginOperation)
+    (if (i32.and (i32.or (i32.or (local.get $start) (local.get $end)) (local.get $duration)) (local.get $endMark))
+      (then (local.set $piece (i32.const 0x036c9420)))
+      (else
+        (if (i32.and (i32.eqz (i32.or (local.get $start) (local.get $end))) (local.get $duration))
+          (then (local.set $piece (i32.const 0x036c9480)))
+          (else
+            (if (i32.and (i32.and (local.get $start) (local.get $end)) (local.get $duration))
+              (then (local.set $piece (i32.const 0x036c94e0))))))))
+    (if (local.get $piece)
+      (then
+        (call $textBegin)
+        (call $textAppendPiece (local.get $piece))
+        (call $textFail (i32.const 2))
+        (return (i32.const 0))))
+    (local.set $endRule (i32.const 2))
+    (if (i32.and (local.get $start) (local.get $duration)) (then (local.set $endRule (i32.const 1))))
+    (if (local.get $end) (then (local.set $endRule (i32.const 0))))
+    (local.set $startRule (i32.const 2))
+    (if (local.get $duration) (then (local.set $startRule (i32.const 1))))
+    (if (local.get $start) (then (local.set $startRule (i32.const 0))))
+    (i32.or (local.get $endRule) (i32.shl (local.get $startRule) (i32.const 2))))
+
+  ;; The arithmetic of measure times: $operation 0 adds, 1 subtracts.
+  (func (export "frame_performance_combine") (param $operation i32) (param $left f64) (param $right f64) (result f64)
+    (select (f64.sub (local.get $left) (local.get $right)) (f64.add (local.get $left) (local.get $right)) (local.get $operation)))
+
+  ;; The comparison of two entries by start time (Array.prototype.sort with
+  ;; a subtracting comparator: NaN compares as equal).
+  (func $performanceOrder (param $list i32) (param $left i32) (param $right i32) (result f64)
+    (local $difference f64)
+    (local.set $difference (f64.sub
+      (f64.load (i32.add (global.get $performanceTimes) (i32.shl (local.get $left) (i32.const 3))))
+      (f64.load (i32.add (global.get $performanceTimes) (i32.shl (local.get $right) (i32.const 3))))))
+    (select (local.get $difference) (f64.const 0) (f64.eq (local.get $difference) (local.get $difference))))
+  (global $performanceTimes (mut i32) (i32.const 0))
+
+  ;; Sorts the entry indices at $list by start time as V8 sorts an array:
+  ;; below 8 elements binary insertion from the second element; from 8 on
+  ;; TimSort's first run (reversed when strictly descending), then binary
+  ;; insertion of the rest (one run below 64 elements; longer lists differ
+  ;; from V8 only for start times that compare as NaN).
+  (func $performanceSort (param $list i32) (param $count i32)
+    (local $run i32) (local $index i32) (local $descending i32) (local $low i32) (local $high i32)
+    (local $pivot i32) (local $middle i32) (local $swap i32)
+    (if (i32.lt_u (local.get $count) (i32.const 2)) (then (return)))
+    (local.set $run (i32.const 1))
+    (if (i32.ge_u (local.get $count) (i32.const 8)) (then
+    (local.set $run (i32.const 2))
+    (local.set $descending (f64.lt (call $performanceOrder (local.get $list)
+      (i32.load offset=4 (local.get $list)) (i32.load (local.get $list))) (f64.const 0)))
+    (local.set $index (i32.const 2))
+    (block $runDone (loop $runs
+      (br_if $runDone (i32.ge_u (local.get $index) (local.get $count)))
+      (if (local.get $descending)
+        (then
+          (br_if $runDone (i32.eqz (f64.lt (call $performanceOrder (local.get $list)
+            (i32.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2))))
+            (i32.load (i32.add (local.get $list) (i32.shl (i32.sub (local.get $index) (i32.const 1)) (i32.const 2))))) (f64.const 0)))))
+        (else
+          (br_if $runDone (f64.lt (call $performanceOrder (local.get $list)
+            (i32.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2))))
+            (i32.load (i32.add (local.get $list) (i32.shl (i32.sub (local.get $index) (i32.const 1)) (i32.const 2))))) (f64.const 0)))))
+      (local.set $run (i32.add (local.get $run) (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $runs)))
+    (if (local.get $descending)
+      (then
+        (local.set $low (i32.const 0))
+        (local.set $high (i32.sub (local.get $run) (i32.const 1)))
+        (block $reversed (loop $reverse
+          (br_if $reversed (i32.ge_s (local.get $low) (local.get $high)))
+          (local.set $swap (i32.load (i32.add (local.get $list) (i32.shl (local.get $low) (i32.const 2)))))
+          (i32.store (i32.add (local.get $list) (i32.shl (local.get $low) (i32.const 2)))
+            (i32.load (i32.add (local.get $list) (i32.shl (local.get $high) (i32.const 2)))))
+          (i32.store (i32.add (local.get $list) (i32.shl (local.get $high) (i32.const 2))) (local.get $swap))
+          (local.set $low (i32.add (local.get $low) (i32.const 1)))
+          (local.set $high (i32.sub (local.get $high) (i32.const 1)))
+          (br $reverse)))))))
+    (local.set $index (local.get $run))
+    (block $sorted (loop $insert
+      (br_if $sorted (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $pivot (i32.load (i32.add (local.get $list) (i32.shl (local.get $index) (i32.const 2)))))
+      (local.set $low (i32.const 0))
+      (local.set $high (local.get $index))
+      (block $placed (loop $search
+        (br_if $placed (i32.ge_u (local.get $low) (local.get $high)))
+        (local.set $middle (i32.add (local.get $low) (i32.shr_u (i32.sub (local.get $high) (local.get $low)) (i32.const 1))))
+        (if (f64.lt (call $performanceOrder (local.get $list) (local.get $pivot)
+              (i32.load (i32.add (local.get $list) (i32.shl (local.get $middle) (i32.const 2))))) (f64.const 0))
+          (then (local.set $high (local.get $middle)))
+          (else (local.set $low (i32.add (local.get $middle) (i32.const 1)))))
+        (br $search)))
+      (memory.copy (i32.add (local.get $list) (i32.shl (i32.add (local.get $low) (i32.const 1)) (i32.const 2)))
+        (i32.add (local.get $list) (i32.shl (local.get $low) (i32.const 2)))
+        (i32.shl (i32.sub (local.get $index) (local.get $low)) (i32.const 2)))
+      (i32.store (i32.add (local.get $list) (i32.shl (local.get $low) (i32.const 2))) (local.get $pivot))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $insert))))
+
+  ;; The listed entries in start time order. Values: the filter (no bit
+  ;; for every entry; PERFORMANCE_FILTER_TYPE, entry type = value 1;
+  ;; PERFORMANCE_FILTER_NAME, name = value 2), the type, the name, then the
+  ;; entries. Output: u32 entry indices; returns their count.
+  (global $PERFORMANCE_FILTER_TYPE i32 (i32.const 1))
+  (global $PERFORMANCE_FILTER_NAME i32 (i32.const 2))
+  (func (export "frame_performance_list") (param $values i32) (param $valuesLength i32) (result i32)
+    (local $filter i32) (local $type i32) (local $name i32) (local $entry i32) (local $index i32) (local $count i32)
+    (local $total i32) (local $list i32) (local $keep i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (local.set $filter (i32.trunc_sat_f64_u (call $hostValueNumber (call $hostValueAt (i32.const 0)))))
+    (local.set $type (call $hostValueAt (i32.const 1)))
+    (local.set $name (call $hostValueNext (local.get $type)))
+    (local.set $entry (call $hostValueNext (local.get $name)))
+    (local.set $total (i32.div_u (local.get $valuesLength) (i32.const 20)))
+    (local.set $list (call $allocateTransient (i32.shl (i32.add (local.get $total) (i32.const 1)) (i32.const 2))))
+    (global.set $performanceTimes (call $allocateTransient (i32.shl (i32.add (local.get $total) (i32.const 1)) (i32.const 3))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (global.get $hostValuesEnd)))
+      (local.set $keep (i32.const 1))
+      (if (i32.and (local.get $filter) (global.get $PERFORMANCE_FILTER_TYPE))
+        (then (local.set $keep (call $performanceTextEqual (local.get $entry) (local.get $type)))))
+      (if (i32.and (local.get $filter) (global.get $PERFORMANCE_FILTER_NAME))
+        (then (local.set $keep (i32.and (local.get $keep)
+          (call $performanceTextEqual (call $hostValueNext (local.get $entry)) (local.get $name))))))
+      (f64.store (i32.add (global.get $performanceTimes) (i32.shl (local.get $index) (i32.const 3)))
+        (call $hostValueNumber (call $hostValueNext (call $hostValueNext (local.get $entry)))))
+      (if (local.get $keep)
+        (then
+          (i32.store (i32.add (local.get $list) (i32.shl (local.get $count) (i32.const 2))) (local.get $index))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $entry (call $hostValueNext (call $hostValueNext (call $hostValueNext (local.get $entry)))))
+      (br $entries)))
+    (call $performanceSort (local.get $list) (local.get $count))
+    (global.set $outputPointer (local.get $list))
+    (global.set $outputLength (i32.shl (local.get $count) (i32.const 2)))
+    (local.get $count))
+
+  ;; clearMarks and clearMeasures. Values: $measure picks the entry type,
+  ;; value 0 the name or undefined for every name, then the entries.
+  ;; Output: u32 indices of the entries to remove, ascending.
+  (func (export "frame_performance_clear") (param $measure i32) (param $values i32) (param $valuesLength i32) (result i32)
+    (local $name i32) (local $entry i32) (local $index i32) (local $count i32) (local $list i32) (local $type i32)
+    (call $beginOperation)
+    (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
+    (local.set $name (call $hostValueAt (i32.const 0)))
+    (local.set $entry (call $hostValueNext (local.get $name)))
+    (local.set $list (call $allocateTransient (i32.add (i32.shl (i32.div_u (local.get $valuesLength) (i32.const 20)) (i32.const 2)) (i32.const 4))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (global.get $hostValuesEnd)))
+      (local.set $type (local.get $entry))
+      (if (i32.and
+            (i32.and (i32.eq (call $hostValueTag (local.get $type)) (i32.const 3))
+              (call $stringsEqual (call $hostValueText (local.get $type)) (call $hostValueTextLength (local.get $type))
+                (select (i32.const 0x036c9548) (i32.const 0x036c9540) (local.get $measure))
+                (select (i32.const 7) (i32.const 4) (local.get $measure))))
+            (i32.or (i32.eqz (call $hostValueTag (local.get $name)))
+              (call $performanceTextEqual (call $hostValueNext (local.get $entry)) (local.get $name))))
+        (then
+          (i32.store (i32.add (local.get $list) (i32.shl (local.get $count) (i32.const 2))) (local.get $index))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $entry (call $hostValueNext (call $hostValueNext (call $hostValueNext (local.get $entry)))))
+      (br $entries)))
+    (global.set $outputPointer (local.get $list))
+    (global.set $outputLength (i32.shl (local.get $count) (i32.const 2)))
+    (local.get $count))

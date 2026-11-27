@@ -1,0 +1,161 @@
+  ;; Preprocessor policy is invocation-local. No retained registry, host imports,
+  ;; static data, or callbacks. The host keeps public mutable identity Maps.
+  ;; UTF-8 operations return UTF-16 positions into the original host string.
+  (func (export "input_preprocessor_empty") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (i32.eqz (local.get $length)))
+
+  ;; Packed i64: low32 inclusive start, high32 exclusive end, both UTF-16.
+  (func (export "input_preprocessor_trim") (param $pointer i32) (param $length i32) (result i64)
+    (local $start i32) (local $end i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i64.const 0))))
+    (local.set $start (call $specifiedTrimStart (local.get $pointer) (i32.const 0) (local.get $length)))
+    (local.set $end (call $specifiedTrimEnd (local.get $pointer) (local.get $start) (local.get $length)))
+    (i64.or
+      (i64.extend_i32_u (call $inputUtf16Length (local.get $pointer) (local.get $start)))
+      (i64.shl (i64.extend_i32_u (call $inputUtf16Length (local.get $pointer) (local.get $end))) (i64.const 32))))
+
+  (func $inputPreprocessorAlphaNumeric (param $byte i32) (result i32)
+    (i32.or
+      (i32.and (i32.ge_u (local.get $byte) (i32.const 97)) (i32.le_u (local.get $byte) (i32.const 122)))
+      (i32.and (i32.ge_u (local.get $byte) (i32.const 48)) (i32.le_u (local.get $byte) (i32.const 57)))))
+  (func (export "input_preprocessor_extension_valid") (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $byte i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (if (i32.lt_u (local.get $length) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (local.get $pointer)) (i32.const 46)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $inputPreprocessorAlphaNumeric (i32.load8_u offset=1 (local.get $pointer)))) (then (return (i32.const 0))))
+    (local.set $index (i32.const 2))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (i32.eqz (i32.or (call $inputPreprocessorAlphaNumeric (local.get $byte))
+          (i32.or (i32.eq (local.get $byte) (i32.const 46))
+            (i32.or (i32.eq (local.get $byte) (i32.const 95)) (i32.eq (local.get $byte) (i32.const 45))))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes)))
+    (i32.const 1))
+
+  ;; Search only the normalized ASCII delimiter; conversion and method lookup
+  ;; remain host boundaries. Repeated pathname reads are separate invocations.
+  (func (export "input_preprocessor_last_index") (param $pointer i32) (param $length i32) (param $delimiter i32) (result i32)
+    (local $index i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const -1))))
+    (local.set $index (local.get $length))
+    (block $missing (loop $bytes
+      (br_if $missing (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (local.get $delimiter))
+        (then (return (call $inputUtf16Length (local.get $pointer) (local.get $index)))))
+      (br $bytes)))
+    (i32.const -1))
+  (func (export "input_preprocessor_has_extension") (param $period f64) (param $slash f64) (result i32)
+    (call $beginOperation)
+    (f64.gt (local.get $period) (local.get $slash)))
+  (func (export "input_preprocessor_slice_start") (param $pointer i32) (param $length i32) (param $start f64) (result i32)
+    (local $units f64)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (local.set $units (f64.convert_i32_u (call $inputUtf16Length (local.get $pointer) (local.get $length))))
+    (if (f64.ne (local.get $start) (local.get $start)) (then (return (i32.const 0))))
+    (local.set $start (f64.trunc (local.get $start)))
+    (if (f64.lt (local.get $start) (f64.const 0))
+      (then (local.set $start (f64.add (local.get $units) (local.get $start)))))
+    (i32.trunc_f64_u (f64.min (local.get $units) (f64.max (f64.const 0) (local.get $start)))))
+
+  ;; Duplicate transport is a packed sequence of {tag:u32, bytes:u32, payload}.
+  ;; Tags: string1 UTF16LE; number2 f64LE; bigint3 decimal UTF16LE; opaque4 u32;
+  ;; undefined5/null6/true7/false8 empty. Strings deliberately preserve lone
+  ;; surrogates. Host assigns opaque tokens only for object/symbol identities.
+  (func $inputPreprocessorRecordEqual (param $left i32) (param $right i32) (result i32)
+    (local $a f64) (local $b f64)
+    (if (i32.ne (i32.load (local.get $left)) (i32.load (local.get $right))) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load (local.get $left)) (i32.const 2)) (then
+      (local.set $a (f64.load offset=8 align=1 (local.get $left)))
+      (local.set $b (f64.load offset=8 align=1 (local.get $right)))
+      (return (i32.or (f64.eq (local.get $a) (local.get $b))
+        (i32.and (f64.ne (local.get $a) (local.get $a)) (f64.ne (local.get $b) (local.get $b)))))))
+    (call $stringsEqual (i32.add (local.get $left) (i32.const 8)) (i32.load offset=4 (local.get $left))
+      (i32.add (local.get $right) (i32.const 8)) (i32.load offset=4 (local.get $right))))
+  (func $inputPreprocessorRecordHash (param $record i32) (result i32)
+    (local $value f64)
+    (if (i32.eq (i32.load (local.get $record)) (i32.const 2)) (then
+      (local.set $value (f64.load offset=8 align=1 (local.get $record)))
+      (if (f64.eq (local.get $value) (f64.const 0)) (then (return (i32.const 2))))
+      (if (f64.ne (local.get $value) (local.get $value)) (then (return (i32.const 0x7ff80002))))))
+    (i32.xor (i32.load (local.get $record))
+      (call $cascadePlanHash (i32.add (local.get $record) (i32.const 8)) (i32.load offset=4 (local.get $record)) (i32.const 0))))
+  ;; The values of input_preprocessor_unique_count: each a record header
+  ;; (PREPROCESSOR_VALUE_*: u32 tag, u32 payload byte length), then the
+  ;; payload: UTF-16 units for a string or a bigint's text, f64 for a
+  ;; number, a u32 identity token for another object or symbol, none for the
+  ;; rest.
+  (global $PREPROCESSOR_VALUE_HEADER_SIZE i32 (i32.const 8))
+  (global $PREPROCESSOR_VALUE_TAG i32 (i32.const 0))
+  (global $PREPROCESSOR_VALUE_LENGTH i32 (i32.const 4))
+  (global $PREPROCESSOR_VALUE_STRING i32 (i32.const 1))
+  (global $PREPROCESSOR_VALUE_NUMBER i32 (i32.const 2))
+  (global $PREPROCESSOR_VALUE_BIGINT i32 (i32.const 3))
+  (global $PREPROCESSOR_VALUE_IDENTITY i32 (i32.const 4))
+  (global $PREPROCESSOR_VALUE_UNDEFINED i32 (i32.const 5))
+  (global $PREPROCESSOR_VALUE_NULL i32 (i32.const 6))
+  (global $PREPROCESSOR_VALUE_TRUE i32 (i32.const 7))
+  (global $PREPROCESSOR_VALUE_FALSE i32 (i32.const 8))
+  (func (export "input_preprocessor_unique_count") (param $pointer i32) (param $length i32) (param $count i32) (result i32)
+    (local $offset i32) (local $index i32) (local $record i32) (local $bytes i32) (local $tag i32)
+    (local $capacity i32) (local $table i32) (local $slot i32) (local $hash i32) (local $previous i32) (local $unique i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $inputUnicodeValidRange (local.get $pointer) (local.get $length))) (then (return (i32.const -1))))
+    (block $invalid
+      (br_if $invalid (i32.gt_u (local.get $count) (i32.div_u (local.get $length) (i32.const 8))))
+      (block $checked (loop $records
+        (br_if $checked (i32.ge_u (local.get $index) (local.get $count)))
+        (br_if $invalid (i32.lt_u (i32.sub (local.get $length) (local.get $offset)) (global.get $PREPROCESSOR_VALUE_HEADER_SIZE)))
+        (local.set $record (i32.add (local.get $pointer) (local.get $offset)))
+        (local.set $tag (i32.load offset=$PREPROCESSOR_VALUE_TAG (local.get $record)))
+        (local.set $bytes (i32.load offset=$PREPROCESSOR_VALUE_LENGTH (local.get $record)))
+        (br_if $invalid (i32.or (i32.eqz (local.get $tag)) (i32.gt_u (local.get $tag) (global.get $PREPROCESSOR_VALUE_FALSE))))
+        (br_if $invalid (i32.gt_u (local.get $bytes)
+          (i32.sub (i32.sub (local.get $length) (local.get $offset)) (global.get $PREPROCESSOR_VALUE_HEADER_SIZE))))
+        (if (i32.or (i32.eq (local.get $tag) (global.get $PREPROCESSOR_VALUE_STRING)) (i32.eq (local.get $tag) (global.get $PREPROCESSOR_VALUE_BIGINT)))
+          (then (br_if $invalid (i32.and (local.get $bytes) (i32.const 1))))
+          (else (br_if $invalid (i32.ne (local.get $bytes)
+            (select (i32.const 8) (select (i32.const 4) (i32.const 0) (i32.eq (local.get $tag) (global.get $PREPROCESSOR_VALUE_IDENTITY)))
+              (i32.eq (local.get $tag) (global.get $PREPROCESSOR_VALUE_NUMBER)))))))
+        (local.set $offset (i32.add (local.get $offset) (i32.add (global.get $PREPROCESSOR_VALUE_HEADER_SIZE) (local.get $bytes))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $records)))
+      (br_if $invalid (i32.ne (local.get $offset) (local.get $length)))
+      (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+      (local.set $capacity (i32.const 2))
+      (block $sized (loop $grow
+        (br_if $sized (i32.ge_u (local.get $capacity) (i32.mul (local.get $count) (i32.const 2))))
+        (br_if $invalid (i32.ge_u (local.get $capacity) (i32.const 0x10000000)))
+        (local.set $capacity (i32.mul (local.get $capacity) (i32.const 2))) (br $grow)))
+      (br_if $invalid (i32.gt_u (local.get $capacity) (i32.const 0x10000000)))
+      (local.set $table (call $allocate (i32.mul (local.get $capacity) (i32.const 8))))
+      (if (i32.eqz (local.get $table)) (then (return (i32.const -1))))
+      (memory.fill (local.get $table) (i32.const 0) (i32.mul (local.get $capacity) (i32.const 8)))
+      (local.set $record (local.get $pointer)) (local.set $index (i32.const 0))
+      (loop $insert
+        (local.set $hash (call $inputPreprocessorRecordHash (local.get $record)))
+        (local.set $slot (i32.and (local.get $hash) (i32.sub (local.get $capacity) (i32.const 1))))
+        (block $inserted (loop $probe
+          (local.set $offset (i32.add (local.get $table) (i32.mul (local.get $slot) (i32.const 8))))
+          (local.set $previous (i32.load (local.get $offset)))
+          (if (i32.eqz (local.get $previous)) (then
+            (i32.store (local.get $offset) (local.get $record))
+            (i32.store offset=4 (local.get $offset) (local.get $hash))
+            (local.set $unique (i32.add (local.get $unique) (i32.const 1))) (br $inserted)))
+          (if (i32.eq (i32.load offset=4 (local.get $offset)) (local.get $hash))
+            (then (br_if $inserted (call $inputPreprocessorRecordEqual (local.get $record) (local.get $previous)))))
+          (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (i32.sub (local.get $capacity) (i32.const 1)))) (br $probe)))
+        (local.set $record (i32.add (local.get $record) (i32.add (i32.const 8) (i32.load offset=4 (local.get $record)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $insert (i32.lt_u (local.get $index) (local.get $count))))
+      (call $free (local.get $table)) (return (local.get $unique)))
+    (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $length) (local.get $count))
+    (i32.const -1))

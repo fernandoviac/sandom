@@ -1,0 +1,1561 @@
+  ;; Element style context: the computed font size, root font size, color,
+  ;; font family, direction, and writing mode of one element, stored on its
+  ;; computed record (offsets 24-91 and 96) when the element resolves. Children
+  ;; inherit from it, font-relative lengths and currentcolor resolve against
+  ;; it, and the field record reads it instead of a host-supplied context.
+  ;;
+  ;; Font families are host state: a family key names a registry entry the
+  ;; host resolves from a CSS font-family value (registered names, system
+  ;; fonts, generic families). The core keeps a table of CSS values it has
+  ;; met in each document; an entry without an answer is a request the host
+  ;; fills through font_family_set before the element resolves again. An
+  ;; empty key marks a value no family matches. The answer of a value
+  ;; depends on the document (its @font-face families and its failed font
+  ;; resources), so an entry belongs to one document: the table reads and
+  ;; writes the entries of the document that $fontTableDocument names, and
+  ;; each resolution selects the document of its element.
+  ;;
+  ;; Family entry (40 bytes): 0 css pointer, 4 css length, 8 key pointer, 12
+  ;; key length, 16 zero-advance ratio (f64), 24 state (0 pending, 1 set),
+  ;; 28 keys, 32 key count, 36 document node index. Keys is an owned array
+  ;; of {pointer, length} rows, one owned key of each available family of
+  ;; the value in authored order (the authored stack); 8 and 12 borrow key
+  ;; 0, the primary family.
+  ;;
+  ;; Record context: 24 font size (f64), 32 root font size (f64), 40 color
+  ;; red, 48 green, 56 blue, 64 alpha (f64), 72 has color, 76 used family
+  ;; entry, 80 flags (1 pending family), 84 direction (0 ltr, 1 rtl), 88
+  ;; writing mode (0 horizontal-tb, 1 vertical-rl, 2 vertical-lr), 96
+  ;; computed family entry.
+  ;;
+  ;; The used family entry (76) names the family list that shapes text: the
+  ;; initial family when no family of the winning list matches. The
+  ;; computed family entry (96) names the winning list itself, which is the
+  ;; computed value of font-family (CSS Fonts 4 §2.1) even when no family
+  ;; of it matches; CSS readback serializes it.
+  ;;
+  ;; Records keep entry pointers, so entries never move: they live in chunks
+  ;; of 64 entries. $fontTable is the directory of chunk pointers, and
+  ;; $fontTableCapacity the entry capacity, a multiple of 64. Only the
+  ;; directory grows by copy.
+  (global $fontTable (mut i32) (i32.const 0))
+  (global $fontTableCount (mut i32) (i32.const 0))
+  (global $fontTableCapacity (mut i32) (i32.const 0))
+  (global $fontTableGeneration (mut i32) (i32.const 0))
+  (global $fontTableDocument (mut i32) (i32.const 0))
+
+  ;; Selects the document of node $index (the node itself for a document)
+  ;; as the document of the family table.
+  (func $fontTableSelectNode (param $index i32)
+    (local $node i32)
+    (local.set $node (i32.load (call $slotPointer (local.get $index))))
+    (global.set $fontTableDocument
+      (select (local.get $index) (i32.load offset=12 (local.get $node)) (i32.eq (i32.load (local.get $node)) (i32.const 9)))))
+
+  (func $fontEntryAt (param $index i32) (result i32)
+    (i32.add (i32.load (i32.add (global.get $fontTable) (i32.shl (i32.shr_u (local.get $index) (i32.const 6)) (i32.const 2))))
+      (i32.mul (i32.and (local.get $index) (i32.const 63)) (i32.const 40))))
+
+  (func $fontFamilyFind (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32)
+    (local $entry i32)
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $fontTableCount)))
+        (local.set $entry (call $fontEntryAt (local.get $index)))
+        (if (i32.and (i32.eq (i32.load offset=36 (local.get $entry)) (global.get $fontTableDocument))
+            (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $pointer) (local.get $length)))
+          (then (return (local.get $entry))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.const 0))
+
+  ;; The entry for a CSS font-family value, appended as a pending request
+  ;; when unknown.
+  (func $fontFamilyEntry (param $pointer i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local $grown i32)
+    (local $capacity i32)
+    (local.set $entry (call $fontFamilyFind (local.get $pointer) (local.get $length)))
+    (if (local.get $entry) (then (return (local.get $entry))))
+    ;; A full table takes one more chunk; the entries stay where they are.
+    (if (i32.ge_u (global.get $fontTableCount) (global.get $fontTableCapacity))
+      (then
+        (local.set $capacity (i32.add (global.get $fontTableCapacity) (i32.const 64)))
+        (local.set $grown (call $allocate (i32.shr_u (local.get $capacity) (i32.const 4))))
+        (if (global.get $fontTable)
+          (then
+            (memory.copy (local.get $grown) (global.get $fontTable) (i32.shr_u (global.get $fontTableCapacity) (i32.const 4)))
+            (call $free (global.get $fontTable))))
+        (i32.store (i32.add (local.get $grown) (i32.shr_u (global.get $fontTableCapacity) (i32.const 4)))
+          (call $allocate (i32.const 2560)))
+        (global.set $fontTable (local.get $grown))
+        (global.set $fontTableCapacity (local.get $capacity))))
+    (local.set $entry (call $fontEntryAt (global.get $fontTableCount)))
+    (memory.fill (local.get $entry) (i32.const 0) (i32.const 40))
+    (i32.store (local.get $entry) (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+    (i32.store offset=4 (local.get $entry) (local.get $length))
+    (i32.store offset=36 (local.get $entry) (global.get $fontTableDocument))
+    (global.set $fontTableCount (i32.add (global.get $fontTableCount) (i32.const 1)))
+    (local.get $entry))
+
+  ;; The answer for a CSS font-family value: $keyCount TEXT_ROW records at
+  ;; $keys, one key of each available family in authored order. No row
+  ;; marks a value no family matches.
+  (func $fontFamilySetExport (export "font_family_set")
+    (param $cssPointer i32) (param $cssLength i32) (param $keys i32) (param $keyCount i32) (param $zeroAdvance f64) (result i32)
+    (local $entry i32) (local $index i32) (local $row i32) (local $owned i32)
+    (call $beginOperation)
+    (if (i32.eqz (i32.and (call $validByteRange (local.get $cssPointer) (local.get $cssLength))
+        (i32.and (i32.le_u (local.get $keyCount) (i32.const 0x1fffffff))
+          (call $validByteRange (local.get $keys) (i32.mul (local.get $keyCount) (global.get $TEXT_ROW_SIZE))))))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $cssLength) (local.get $keyCount))
+        (return (i32.const 0))))
+    (block $valid (loop $rows
+      (br_if $valid (i32.ge_u (local.get $index) (local.get $keyCount)))
+      (local.set $row (i32.add (local.get $keys) (i32.mul (local.get $index) (global.get $TEXT_ROW_SIZE))))
+      (if (i32.eqz (call $validByteRange (i32.load offset=$TEXT_ROW_POINTER (local.get $row)) (i32.load offset=$TEXT_ROW_LENGTH (local.get $row))))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $index) (i32.load offset=$TEXT_ROW_LENGTH (local.get $row)))
+          (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rows)))
+    (local.set $entry (call $fontFamilyEntry (local.get $cssPointer) (local.get $cssLength)))
+    (call $fontFamilyFreeKeys (local.get $entry))
+    (if (local.get $keyCount)
+      (then
+        (local.set $owned (call $allocate (i32.mul (local.get $keyCount) (global.get $TEXT_ROW_SIZE))))
+        (local.set $index (i32.const 0))
+        (block $copied (loop $copy
+          (br_if $copied (i32.ge_u (local.get $index) (local.get $keyCount)))
+          (local.set $row (i32.add (local.get $keys) (i32.mul (local.get $index) (global.get $TEXT_ROW_SIZE))))
+          (i32.store offset=$TEXT_ROW_POINTER (i32.add (local.get $owned) (i32.mul (local.get $index) (global.get $TEXT_ROW_SIZE)))
+            (call $copyString (i32.load offset=$TEXT_ROW_POINTER (local.get $row)) (i32.load offset=$TEXT_ROW_LENGTH (local.get $row)) (i32.const 0)))
+          (i32.store offset=$TEXT_ROW_LENGTH (i32.add (local.get $owned) (i32.mul (local.get $index) (global.get $TEXT_ROW_SIZE)))
+            (i32.load offset=$TEXT_ROW_LENGTH (local.get $row)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $copy)))
+        (i32.store offset=28 (local.get $entry) (local.get $owned))
+        (i32.store offset=32 (local.get $entry) (local.get $keyCount))
+        (i32.store offset=8 (local.get $entry) (i32.load (local.get $owned)))
+        (i32.store offset=12 (local.get $entry) (i32.load offset=4 (local.get $owned)))))
+    (f64.store offset=16 (local.get $entry) (local.get $zeroAdvance))
+    (i32.store offset=24 (local.get $entry) (i32.const 1))
+    (i32.const 1))
+
+  (func $fontFamilyFreeKeys (param $entry i32)
+    (local $index i32)
+    (block $done (loop $keys
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=32 (local.get $entry))))
+      (call $free (i32.load (i32.add (i32.load offset=28 (local.get $entry)) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $keys)))
+    (call $free (i32.load offset=28 (local.get $entry)))
+    (i32.store offset=28 (local.get $entry) (i32.const 0))
+    (i32.store offset=32 (local.get $entry) (i32.const 0))
+    (i32.store offset=8 (local.get $entry) (i32.const 0))
+    (i32.store offset=12 (local.get $entry) (i32.const 0)))
+
+  ;; Forgets every answer (font resource state changed); the records that
+  ;; used the table stay valid until their document's style generation moves.
+  (func $fontFamilyClear
+    (local $index i32)
+    (local $entry i32)
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $fontTableCount)))
+        (local.set $entry (call $fontEntryAt (local.get $index)))
+        (call $free (i32.load (local.get $entry)))
+        (call $fontFamilyFreeKeys (local.get $entry))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (global.set $fontTableCount (i32.const 0))
+    (global.set $fontTableGeneration (i32.add (global.get $fontTableGeneration) (i32.const 1))))
+  (func (export "font_family_clear") (result i32)
+    (call $beginOperation)
+    (call $fontFamilyClear)
+    (i32.const 1))
+
+  ;; The 1-based index of a family entry (0 for none or a stale pointer).
+  (func $fontFamilyIndexOf (param $entry i32) (result i32)
+    (local $chunk i32) (local $base i32) (local $index i32)
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (block $done (loop $chunks
+      (br_if $done (i32.ge_u (i32.shl (local.get $chunk) (i32.const 6)) (global.get $fontTableCapacity)))
+      (local.set $base (i32.load (i32.add (global.get $fontTable) (i32.shl (local.get $chunk) (i32.const 2)))))
+      (if (i32.and (i32.ge_u (local.get $entry) (local.get $base))
+            (i32.lt_u (local.get $entry) (i32.add (local.get $base) (i32.const 2560))))
+        (then
+          (local.set $index (i32.add (i32.shl (local.get $chunk) (i32.const 6))
+            (i32.div_u (i32.sub (local.get $entry) (local.get $base)) (i32.const 40))))
+          (if (i32.ge_u (local.get $index) (global.get $fontTableCount)) (then (return (i32.const 0))))
+          (return (i32.add (local.get $index) (i32.const 1)))))
+      (local.set $chunk (i32.add (local.get $chunk) (i32.const 1)))
+      (br $chunks)))
+    (i32.const 0))
+
+  ;; A scene face is keyed by family CSS, weight, style, stretch and slope.
+  ;; Its 1-based identity survives a cleared family-answer table.
+  ;; Entry (40 bytes): CSS pointer0,length4,weight8,style12,index16,
+  ;; publication epoch20,stretch f64@24,slope f64@32.
+  ;; Native publication resolves and caches the engine index for its epoch.
+  (global $fontFaces (mut i32) (i32.const 0))
+  (global $fontFaceCount (mut i32) (i32.const 0))
+  (global $fontFaceCapacity (mut i32) (i32.const 0))
+  (global $fontFaceSize i32 (i32.const 40))
+  ;; Source binding changes invalidate lowered publication rows.
+  (global $fontFaceGeneration (mut i32) (i32.const 0))
+
+  (func $fontFaceAt (param $index i32) (result i32)
+    (i32.add (global.get $fontFaces) (i32.mul (local.get $index) (global.get $fontFaceSize))))
+
+  (func $fontFaceFind (param $cssPointer i32) (param $cssLength i32) (param $weight i32) (param $style i32) (param $stretch f64) (param $slope f64) (result i32)
+    (local $index i32)
+    (local $entry i32)
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $fontFaceCount)))
+        (local.set $entry (call $fontFaceAt (local.get $index)))
+        (if (i32.and
+              (i32.and
+                (i32.and (i32.eq (i32.load offset=8 (local.get $entry)) (local.get $weight)) (i32.eq (i32.load offset=12 (local.get $entry)) (local.get $style)))
+                (i32.and (f64.eq (f64.load offset=24 (local.get $entry)) (local.get $stretch))
+                  (f64.eq (f64.load offset=32 (local.get $entry)) (local.get $slope))))
+              (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $cssPointer) (local.get $cssLength)))
+          (then (return (local.get $entry))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.const 0))
+
+  ;; The entry of a face, appended unregistered (index 0) when new.
+  (func $fontFaceIntern (param $cssPointer i32) (param $cssLength i32) (param $weight i32) (param $style i32) (param $stretch f64) (param $slope f64) (result i32)
+    (local $entry i32)
+    (local $grown i32)
+    (local $capacity i32)
+    (local.set $entry (call $fontFaceFind (local.get $cssPointer) (local.get $cssLength) (local.get $weight) (local.get $style) (local.get $stretch) (local.get $slope)))
+    (if (local.get $entry) (then (return (local.get $entry))))
+    (if (i32.ge_u (global.get $fontFaceCount) (global.get $fontFaceCapacity))
+      (then
+        (local.set $capacity (select (i32.mul (global.get $fontFaceCapacity) (i32.const 2)) (i32.const 16)
+          (i32.gt_u (global.get $fontFaceCapacity) (i32.const 0))))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (global.get $fontFaceSize))))
+        (if (global.get $fontFaces)
+          (then
+            (memory.copy (local.get $grown) (global.get $fontFaces) (i32.mul (global.get $fontFaceCount) (global.get $fontFaceSize)))
+            (call $free (global.get $fontFaces))))
+        (global.set $fontFaces (local.get $grown))
+        (global.set $fontFaceCapacity (local.get $capacity))))
+    (local.set $entry (call $fontFaceAt (global.get $fontFaceCount)))
+    (global.set $fontFaceCount (i32.add (global.get $fontFaceCount) (i32.const 1)))
+    (i32.store (local.get $entry) (call $copyString (local.get $cssPointer) (local.get $cssLength) (i32.const 0)))
+    (i32.store offset=4 (local.get $entry) (local.get $cssLength))
+    (i32.store offset=8 (local.get $entry) (local.get $weight))
+    (i32.store offset=12 (local.get $entry) (local.get $style))
+    ;; The index is cached only for one native publication epoch.
+    (i32.store offset=16 (local.get $entry) (i32.const 0))
+    (i32.store offset=20 (local.get $entry) (i32.const 0))
+    (f64.store offset=24 (local.get $entry) (local.get $stretch))
+    (f64.store offset=32 (local.get $entry) (local.get $slope))
+    (local.get $entry))
+
+  ;; The entry of face number $face (1-based), or 0 with an error set.
+  (func $fontFaceRequire (param $face i32) (result i32)
+    (if (i32.or (i32.eqz (local.get $face)) (i32.gt_u (local.get $face) (global.get $fontFaceCount)))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x036eba10) (i32.const 25) (local.get $face) (global.get $fontFaceCount))
+        (return (i32.const 0))))
+    (call $fontFaceAt (i32.sub (local.get $face) (i32.const 1))))
+
+
+  ;; Face number $face's family CSS value as the output string (empty for
+  ;; the default family).
+  (func (export "font_face_css") (param $face i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $fontFaceRequire (local.get $face)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+    (i32.const 1))
+
+  ;; Face number $face's CSS weight, or 0 with an error set.
+  (func (export "font_face_weight") (param $face i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $fontFaceRequire (local.get $face)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (i32.load offset=8 (local.get $entry)))
+
+  ;; Face number $face's style (0 normal, 1 italic, 2 oblique), or -1 with
+  ;; an error set.
+  (func (export "font_face_style") (param $face i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $fontFaceRequire (local.get $face)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const -1))))
+    (i32.load offset=12 (local.get $entry)))
+
+  ;; Face number $face's font-stretch percentage, or NaN with an error set.
+  (func (export "font_face_stretch") (param $face i32) (result f64)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $fontFaceRequire (local.get $face)))
+    (if (i32.eqz (local.get $entry)) (then (return (f64.const nan))))
+    (f64.load offset=24 (local.get $entry)))
+
+  ;; Face number $face's font-style slope in degrees, or NaN with an error
+  ;; set.
+  (func (export "font_face_slope") (param $face i32) (result f64)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $fontFaceRequire (local.get $face)))
+    (if (i32.eqz (local.get $entry)) (then (return (f64.const nan))))
+    (f64.load offset=32 (local.get $entry)))
+
+  (data (i32.const 0x036eba10) "Font face is out of range")
+
+  ;; The face of a store: scene-unit weight (a CSS weight / 100, a 1-9
+  ;; value as-is, truncated to a byte) and style keyword index.
+  (func $fontStoreScalar (param $store i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $storeFind (local.get $store) (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=8 (local.get $entry)) (i32.const 1)) (then (return (i32.const 0))))
+    (i32.add (call $storeArena (local.get $store)) (i32.load offset=12 (local.get $entry))))
+
+  ;; A store's font weight in CSS units (a 1-9 scene value scaled), 400
+  ;; when unset.
+  (func $fontStoreWeightCss (param $store i32) (result f64)
+    (local $slot i32)
+    (local $weight f64)
+    (if (i32.eqz (local.get $store)) (then (return (f64.const 400))))
+    (local.set $slot (call $fontStoreScalar (local.get $store) (i32.const 0x036073c0) (i32.const 10)))
+    (if (i32.eqz (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1))))
+      (then (return (f64.const 400))))
+    (local.set $weight (f64.load offset=8 (local.get $slot)))
+    (if (f64.ne (local.get $weight) (local.get $weight)) (then (return (f64.const 400))))
+    (if (f64.le (local.get $weight) (f64.const 9)) (then (return (f64.mul (local.get $weight) (f64.const 100)))))
+    (local.get $weight))
+
+  (func $fontStoreWeight (param $store i32) (result i32)
+    (call $engineByte (f64.div (call $fontStoreWeightCss (local.get $store)) (f64.const 100))))
+
+  ;; A store's font-style text: italic, oblique (with or without an angle)
+  ;; or normal, as field_record_resolve computes it. The style index is
+  ;; 0 normal, 1 italic, 2 oblique; the slope is the angle Chrome matches
+  ;; faces by, in degrees: 0 normal, 14 italic and a plain oblique, else the
+  ;; oblique angle of the "oblique <angle>deg" text.
+  (func $fontStoreStyleSlot (param $store i32) (result i32)
+    (local $slot i32)
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $slot (call $fontStoreScalar (local.get $store) (i32.const 0x036073d0) (i32.const 9)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 0))))
+    (local.get $slot))
+
+  (func $fontStoreStyle (param $store i32) (result i32)
+    (local $slot i32)
+    (local $text i32)
+    (local $length i32)
+    (local.set $slot (call $fontStoreStyleSlot (local.get $store)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (local.set $text (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (if (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x036073e0) (i32.const 6))
+      (then (return (i32.const 1))))
+    (if (i32.and (i32.ge_u (local.get $length) (i32.const 7))
+          (call $stringsEqual (local.get $text) (i32.const 7) (i32.const 0x03607a40) (i32.const 7)))
+      (then (return (i32.const 2))))
+    (i32.const 0))
+
+  (func $fontStoreSlope (param $store i32) (result f64)
+    (local $slot i32)
+    (local $text i32)
+    (local $length i32)
+    (local.set $slot (call $fontStoreStyleSlot (local.get $store)))
+    (if (i32.eqz (local.get $slot)) (then (return (f64.const 0))))
+    (local.set $text (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (if (i32.eqz (call $fontStoreStyle (local.get $store))) (then (return (f64.const 0))))
+    (if (i32.le_u (local.get $length) (i32.const 7)) (then (return (f64.const 14))))
+    (call $fieldParseFloat (i32.add (local.get $text) (i32.const 8)) (i32.sub (local.get $length) (i32.const 11))))
+
+  ;; A store's font-stretch percentage, 100 when unset.
+  (func $fontStoreStretch (param $store i32) (result f64)
+    (local $slot i32)
+    (if (i32.eqz (local.get $store)) (then (return (f64.const 100))))
+    (local.set $slot (call $fontStoreScalar (local.get $store) (i32.const 0x036eba00) (i32.const 11)))
+    (if (i32.eqz (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 2))))
+      (then (return (f64.const 100))))
+    (f64.load offset=8 (local.get $slot)))
+
+  ;; The face key of a computed record, in the $fontKey globals: its
+  ;; family's CSS value (empty for the default family or a stale family
+  ;; entry), CSS weight clamped to 1-1000, style, stretch and slope. A
+  ;; missing record is the default face: weight 400, normal, 100%, 0deg.
+  (global $fontKeyCss (mut i32) (i32.const 0))
+  (global $fontKeyCssLength (mut i32) (i32.const 0))
+  (global $fontKeyWeight (mut i32) (i32.const 400))
+  (global $fontKeyStyle (mut i32) (i32.const 0))
+  (global $fontKeyStretch (mut f64) (f64.const 100))
+  (global $fontKeySlope (mut f64) (f64.const 0))
+  (func $fontRecordFaceKey (param $record i32)
+    (local $family i32)
+    (local $weight i32)
+    (global.set $fontKeyCss (i32.const 0))
+    (global.set $fontKeyCssLength (i32.const 0))
+    (global.set $fontKeyWeight (i32.const 400))
+    (global.set $fontKeyStyle (i32.const 0))
+    (global.set $fontKeyStretch (f64.const 100))
+    (global.set $fontKeySlope (f64.const 0))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (local.set $family (call $fontFamilyIndexOf (i32.load offset=76 (local.get $record))))
+    (if (local.get $family)
+      (then
+        (local.set $family (call $fontEntryAt (i32.sub (local.get $family) (i32.const 1))))
+        (global.set $fontKeyCss (i32.load (local.get $family)))
+        (global.set $fontKeyCssLength (i32.load offset=4 (local.get $family)))))
+    (local.set $weight (i32.trunc_f64_s (call $fontStoreWeightCss (i32.load offset=92 (local.get $record)))))
+    (if (i32.lt_s (local.get $weight) (i32.const 1)) (then (local.set $weight (i32.const 1))))
+    (if (i32.gt_s (local.get $weight) (i32.const 1000)) (then (local.set $weight (i32.const 1000))))
+    (global.set $fontKeyWeight (local.get $weight))
+    (global.set $fontKeyStyle (call $fontStoreStyle (i32.load offset=92 (local.get $record))))
+    (global.set $fontKeyStretch (call $fontStoreStretch (i32.load offset=92 (local.get $record))))
+    (global.set $fontKeySlope (call $fontStoreSlope (i32.load offset=92 (local.get $record)))))
+
+  ;; The face number (1-based) of a computed record, interning its face.
+  (func $fontRecordFace (param $record i32) (result i32)
+    (call $fontRecordFaceKey (local.get $record))
+    (i32.add
+      (i32.div_u
+        (i32.sub
+          (call $fontFaceIntern (global.get $fontKeyCss) (global.get $fontKeyCssLength)
+            (global.get $fontKeyWeight) (global.get $fontKeyStyle) (global.get $fontKeyStretch) (global.get $fontKeySlope))
+          (global.get $fontFaces))
+        (global.get $fontFaceSize))
+      (i32.const 1)))
+
+  ;; The scene face entry of a computed record: the face of the row a
+  ;; publication lowers ($fontResolutionFace), else the record's own face.
+  (func $fontRecordFaceEntry (param $record i32) (result i32)
+    (if (global.get $fontResolutionFace)
+      (then (return (call $fontFaceRequire (global.get $fontResolutionFace)))))
+    (call $fontRecordFaceKey (local.get $record))
+    (call $fontFaceIntern (global.get $fontKeyCss) (global.get $fontKeyCssLength)
+      (global.get $fontKeyWeight) (global.get $fontKeyStyle) (global.get $fontKeyStretch) (global.get $fontKeySlope)))
+
+  (data (i32.const 0x036eba00) "fontStretch")
+
+  (data (i32.const 0x03607a40) "oblique")
+
+  ;; Whether $entry is a pending request of the selected document.
+  (func $fontEntryPending (param $entry i32) (result i32)
+    (i32.and (i32.eqz (i32.load offset=24 (local.get $entry)))
+      (i32.eq (i32.load offset=36 (local.get $entry)) (global.get $fontTableDocument))))
+
+  (func $fontFamilyPendingCount (result i32)
+    (local $index i32)
+    (local $count i32)
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $fontTableCount)))
+        (if (call $fontEntryPending (call $fontEntryAt (local.get $index)))
+          (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (local.get $count))
+  ;; The pending requests of $document: the family values its resolutions
+  ;; met without an answer. Selects $document for the family table.
+  (func (export "font_family_request_count") (param $document i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const -1))))
+    (global.set $fontTableDocument (i32.wrap_i64 (local.get $document)))
+    (call $fontFamilyPendingCount))
+
+  ;; The CSS value of the $which-th pending request of $document as the
+  ;; output string.
+  (func (export "font_family_request_at") (param $document i64) (param $which i32) (result i32)
+    (local $index i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))
+    (global.set $fontTableDocument (i32.wrap_i64 (local.get $document)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $fontTableCount)))
+        (local.set $entry (call $fontEntryAt (local.get $index)))
+        (if (call $fontEntryPending (local.get $entry))
+          (then
+            (if (i32.eqz (local.get $which))
+              (then
+                (call $setStringOutput (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+                (return (i32.const 1))))
+            (local.set $which (i32.sub (local.get $which) (i32.const 1)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (call $setError (i32.const 8) (i32.const 0x03606800) (i32.const 36) (local.get $which) (global.get $fontTableCount))
+    (i32.const 0))
+
+  ;; Declared families. An answer that arrives after an element resolved
+  ;; publishes families to the font catalog, which clears the family table
+  ;; and advances the cascade generation of every bound document: every
+  ;; element resolved before the answer resolves again. So before the first
+  ;; resolution of a frame the host asks for the family values the cascade
+  ;; plan of the root's scope declares and answers them. A value is
+  ;; requested exactly as a resolution would look it up (contextCompute):
+  ;; a font-family value as written, the initial value for `initial`, and
+  ;; the family of a valid font shorthand. A value with an arbitrary
+  ;; substitution function ($specifiedSubstituted) depends on the element,
+  ;; so a resolution still requests it; inline declarations
+  ;; are requested the same way. The initial family is requested for the
+  ;; root. The plan and the font table generation of the last scan skip a
+  ;; repeated scan: the table only loses entries when its generation
+  ;; advances, and a disposed plan clears the memo (cascadePlanDispose).
+  (global $fontDeclaredPlan (mut i32) (i32.const 0))
+  (global $fontDeclaredGeneration (mut i32) (i32.const 0))
+  (global $fontDeclaredDocument (mut i32) (i32.const 0))
+
+  ;; Parses a font shorthand value into the field slots; 1 when it is
+  ;; valid (its first slot is not the invalid marker).
+  (func $contextParseFont (param $pointer i32) (param $length i32) (result i32)
+    (global.set $fieldSlotCount (i32.const 0))
+    (if (i32.eqz (global.get $fieldSlots))
+      (then
+        (global.set $fieldSlotCapacity (i32.const 16))
+        (global.set $fieldSlots (call $allocate (i32.mul (global.get $fieldSlotCapacity) (global.get $fieldSlotSize))))))
+    (if (i32.eqz (global.get $fieldParts)) (then (global.set $fieldParts (call $allocate (i32.const 64)))))
+    (call $fieldResolveFont (i32.const 0)
+      (call $fieldTrimmedStart (local.get $pointer) (local.get $length))
+      (i32.sub (call $fieldTrimmedEnd (local.get $pointer) (local.get $length))
+        (call $fieldTrimmedStart (local.get $pointer) (local.get $length))))
+    (i32.and (i32.ne (global.get $fieldSlotCount) (i32.const 0))
+      (i32.ne (i32.load (call $fieldSlot (i32.const 0))) (i32.const 1))))
+
+  ;; Requests the family one declaration names, if any.
+  (func $fontFamilyRequestDeclaration (param $namePointer i32) (param $nameLength i32) (param $valuePointer i32) (param $valueLength i32)
+    (local $keyword i32)
+    (local $initial i32)
+    (local $slotIndex i32)
+    (local $slot i32)
+    (local $isFamily i32)
+    (local.set $isFamily (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03602ee0) (i32.const 10)))
+    (if (i32.eqz (i32.or (local.get $isFamily)
+        (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03606840) (i32.const 4))))
+      (then (return)))
+    (if (call $specifiedSubstituted (local.get $valuePointer) (local.get $valueLength)) (then (return)))
+    (local.set $keyword (call $computedKeyword (local.get $valuePointer) (local.get $valueLength)))
+    (if (local.get $isFamily)
+      (then
+        (if (i32.eqz (local.get $keyword))
+          (then (drop (call $fontFamilyEntry (local.get $valuePointer) (local.get $valueLength))) (return)))
+        (if (i32.eq (local.get $keyword) (i32.const 1))
+          (then
+            (local.set $initial (call $computedInitial (local.get $namePointer) (local.get $nameLength)))
+            (if (local.get $initial)
+              (then (drop (call $fontFamilyEntry (i32.add (local.get $initial) (i32.const 1)) (i32.load8_u (local.get $initial))))))))
+        (return)))
+    (if (local.get $keyword) (then (return)))
+    (if (i32.eqz (call $contextParseFont (local.get $valuePointer) (local.get $valueLength))) (then (return)))
+    (block $scanned
+      (loop $slots
+        (br_if $scanned (i32.ge_u (local.get $slotIndex) (global.get $fieldSlotCount)))
+        (local.set $slot (call $fieldSlot (local.get $slotIndex)))
+        (if (i32.eq (i32.load (local.get $slot)) (i32.const 11))
+          (then (drop (call $fontFamilyEntry (i32.load offset=52 (local.get $slot)) (i32.load offset=56 (local.get $slot))))))
+        (local.set $slotIndex (i32.add (local.get $slotIndex) (i32.const 1)))
+        (br $slots))))
+
+  (func $fontFamilyRequestPlan (param $plan i32)
+    (local $index i32)
+    (local $count i32)
+    (local $arena i32)
+    (local $declaration i32)
+    (if (i32.and (i32.and (i32.eq (local.get $plan) (global.get $fontDeclaredPlan))
+          (i32.eq (global.get $fontTableDocument) (global.get $fontDeclaredDocument)))
+        (i32.eq (global.get $fontTableGeneration) (global.get $fontDeclaredGeneration)))
+      (then (return)))
+    (drop (call $fontFamilyEntry (i32.const 0x03606830) (i32.const 10)))
+    (local.set $arena (i32.load offset=12 (local.get $plan)))
+    (local.set $count (i32.load offset=28 (local.get $plan)))
+    (block $done
+      (loop $declarations
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $declaration (call $cascadePlanDeclarationAt (local.get $plan) (local.get $index)))
+        (call $fontFamilyRequestDeclaration
+          (i32.add (local.get $arena) (i32.load (local.get $declaration))) (i32.load offset=4 (local.get $declaration))
+          (i32.add (local.get $arena) (i32.load offset=8 (local.get $declaration))) (i32.load offset=12 (local.get $declaration)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $declarations)))
+    ;; Taken after the scan: a request that grew the table advanced the
+    ;; generation and kept every entry.
+    (global.set $fontDeclaredPlan (local.get $plan))
+    (global.set $fontDeclaredDocument (global.get $fontTableDocument))
+    (global.set $fontDeclaredGeneration (global.get $fontTableGeneration)))
+
+  (func (export "font_family_request_declared") (param $rootHandle i64) (result i32)
+    (local $cache i32)
+    (call $beginOperation)
+    (call $slotReconcilePending)
+    (if (i32.eqz (call $scopeRequireElement (local.get $rootHandle))) (then (return (i32.const 0))))
+    (call $fontTableSelectNode (i32.wrap_i64 (local.get $rootHandle)))
+    (call $scopeEntriesForElement (i32.wrap_i64 (local.get $rootHandle)))
+    (local.set $cache (call $scopePlanForEntries))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (call $fontFamilyRequestPlan (call $cascadePlanAt (i32.load offset=12 (local.get $cache))))
+    (call $fontFamilyPendingCount))
+
+  ;; Resolves a family value against the table: the entry when it has a
+  ;; key; 0 when no family matches; -1 when the host has not answered yet
+  ;; ($contextPending is set).
+  (global $contextPending (mut i32) (i32.const 0))
+  (func $contextFamily (param $pointer i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $fontFamilyEntry (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (i32.load offset=24 (local.get $entry)))
+      (then
+        (global.set $contextPending (i32.const 1))
+        (return (i32.const -1))))
+    (if (i32.eqz (i32.load offset=12 (local.get $entry))) (then (return (i32.const 0))))
+    (local.get $entry))
+
+  ;; The family a winning font-family list computes to: its first available
+  ;; family; the initial family when the host found none; the inherited
+  ;; family while the host has not answered.
+  (func $contextWinningFamily (param $resolved i32) (param $inheritedFamily i32) (result i32)
+    (local $initial i32)
+    (if (i32.gt_s (local.get $resolved) (i32.const 0)) (then (return (local.get $resolved))))
+    (if (i32.lt_s (local.get $resolved) (i32.const 0)) (then (return (local.get $inheritedFamily))))
+    (local.set $initial (call $contextFamily (i32.const 0x03606830) (i32.const 10)))
+    (select (local.get $initial) (local.get $inheritedFamily) (i32.gt_s (local.get $initial) (i32.const 0))))
+
+  ;; The color parser's currentcolor: the inherited color while the element
+  ;; resolves its own color, the element's color for its other properties;
+  ;; and the element color scheme ($colorSchemeCompute).
+  (func $contextSetCurrentColor (param $record i32)
+    (global.set $colorCurrentR (f64.load offset=40 (local.get $record)))
+    (global.set $colorCurrentG (f64.load offset=48 (local.get $record)))
+    (global.set $colorCurrentB (f64.load offset=56 (local.get $record)))
+    (global.set $colorCurrentA (f64.load offset=64 (local.get $record)))
+    (global.set $colorAccentSet (i32.load offset=216 (local.get $record)))
+    (global.set $colorAccentR (f64.load offset=184 (local.get $record)))
+    (global.set $colorAccentG (f64.load offset=192 (local.get $record)))
+    (global.set $colorAccentB (f64.load offset=200 (local.get $record)))
+    (global.set $colorAccentA (f64.load offset=208 (local.get $record)))
+    (global.set $colorSchemeDark (i32.load offset=140 (local.get $record))))
+
+  ;; accent-color (CSS UI 4 §6.3), an inherited property, at record
+  ;; offsets 184 to 219: red, green, blue and alpha (f64), then 216, 1 for
+  ;; a color and 0 for auto. A color computes with the element's color as
+  ;; currentcolor. In forced colors mode a forced element's accent is auto.
+  ;; The user agent's controls paint with it through the internal color
+  ;; -internal-accent-color (colors.watpart $colorAccentSet).
+  (data (i32.const 0x036f96c0) "accentColorauto")
+  (func $contextAccentCompute (param $record i32) (param $parent i32)
+    (local $entry i32) (local $pointer i32) (local $length i32)
+    (if (local.get $parent)
+      (then (memory.copy (i32.add (local.get $record) (i32.const 184)) (i32.add (local.get $parent) (i32.const 184)) (i32.const 36))))
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x036f96c0) (i32.const 11)))
+    (if (local.get $entry)
+      (then
+        (local.set $pointer (i32.load offset=8 (local.get $entry)))
+        (local.set $length (i32.load offset=12 (local.get $entry)))
+        (if (i32.or (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036f96cb) (i32.const 4) (i32.const 1))
+              (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03600f00) (i32.const 7) (i32.const 1)))
+          (then (i32.store offset=216 (local.get $record) (i32.const 0)))
+          (else
+            (if (i32.eqz (i32.or
+                  (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03600f08) (i32.const 7) (i32.const 1))
+                  (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03600f10) (i32.const 5) (i32.const 1))))
+              (then
+                (call $contextSetCurrentColor (local.get $record))
+                (if (call $contextParseColor (local.get $pointer) (local.get $length))
+                  (then
+                    (memory.copy (i32.add (local.get $record) (i32.const 184)) (call $colorResult) (i32.const 32))
+                    (i32.store offset=216 (local.get $record) (i32.const 1))))))))))
+    (if (i32.and (global.get $mediaForcedColors) (i32.eqz (i32.load offset=160 (local.get $record))))
+      (then (i32.store offset=216 (local.get $record) (i32.const 0)))))
+
+  ;; Viewport-relative lengths resolve against the viewport of the record's
+  ;; document (computed.watpart $computedRecordViewport).
+  (func $contextSetLengthContext (param $fontSize f64) (param $rootFontSize f64) (param $family i32) (param $record i32)
+    (global.set $lengthFontSize (local.get $fontSize))
+    (global.set $lengthRootFontSize (local.get $rootFontSize))
+    (global.set $lengthZeroAdvance
+      (if (result f64) (i32.gt_s (local.get $family) (i32.const 0))
+        (then (f64.load offset=16 (local.get $family)))
+        (else (f64.const 0))))
+    (global.set $lengthViewportWidth (f64.load offset=108 (local.get $record)))
+    (global.set $lengthViewportHeight (f64.load offset=116 (local.get $record)))
+    (global.set $lengthWritingVertical (i32.ne (i32.load offset=88 (local.get $record)) (i32.const 0)))
+    (global.set $lengthContainerWidth (f64.load offset=168 (local.get $record)))
+    (global.set $lengthContainerHeight (f64.load offset=176 (local.get $record))))
+
+  ;; Parses a color value with the current color set; returns 1 and fills
+  ;; $colorResult, or 0 for an invalid value. currentcolor alone resolves to
+  ;; the current color.
+  (func $contextParseColor (param $pointer i32) (param $length i32) (result i32)
+    (local $prepared i32)
+    (local $status i32)
+    (call $colorEnsureInit)
+    (local.set $prepared (call $colorPrepare (local.get $pointer) (local.get $length)))
+    (if (i32.lt_s (local.get $prepared) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $status (call $colorParseValue (local.get $prepared)))
+    (if (i32.eq (local.get $status) (i32.const 1))
+      (then
+        (call $colorEmit (global.get $colorCurrentR) (global.get $colorCurrentG) (global.get $colorCurrentB) (global.get $colorCurrentA))
+        (return (i32.const 1))))
+    (i32.eqz (local.get $status)))
+
+  ;; The computed size of a font-size keyword in CSS px, or 0 for a value
+  ;; that is not one: the absolute-size keywords at Chrome's table for a
+  ;; 16px medium, and the relative-size keywords as a 1.2 step from the
+  ;; inherited size.
+  (func $contextFontSizeKeyword (param $pointer i32) (param $length i32) (param $inherited f64) (result f64)
+    (local $cursor i32)
+    (local $index i32)
+    (local $keywordLength i32)
+    (local.set $cursor (i32.const 0x036eb220))
+    (block $done
+      (loop $keywords
+        (local.set $keywordLength (i32.load8_u (local.get $cursor)))
+        (br_if $done (i32.eqz (local.get $keywordLength)))
+        (if (call $selectorStringEqual (local.get $pointer) (local.get $length)
+              (i32.add (local.get $cursor) (i32.const 1)) (local.get $keywordLength) (i32.const 1))
+          (then
+            (if (i32.eq (local.get $index) (i32.const 8))
+              (then (return (f64.div (local.get $inherited) (f64.const 1.2)))))
+            (if (i32.eq (local.get $index) (i32.const 9))
+              (then (return (f64.mul (local.get $inherited) (f64.const 1.2)))))
+            (return (f64.convert_i32_u (i32.load8_u (i32.add (i32.const 0x036eb280) (local.get $index)))))))
+        (local.set $cursor (i32.add (i32.add (local.get $cursor) (i32.const 1)) (local.get $keywordLength)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $keywords)))
+    (f64.const 0))
+  (data (i32.const 0x036eb220) "\08xx-small\07x-small\05small\06medium\05large\07x-large\08xx-large\09xxx-large\07smaller\06larger\00")
+  (data (i32.const 0x036eb280) "\09\0a\0d\10\12\18\20\30")
+
+  ;; Computes the context of a freshly resolved record from its parent's
+  ;; (0 for a root), in declaration order: the font shorthand and its
+  ;; family and size longhands, then color, direction, and writing mode.
+  ;; $node is the element of the record, whose animations apply.
+  (func $contextCompute (param $record i32) (param $parent i32) (param $node i32)
+    (local $count i32)
+    (local $index i32)
+    (local $entry i32)
+    (local $namePointer i32)
+    (local $nameLength i32)
+    (local $valuePointer i32)
+    (local $valueLength i32)
+    (local $inheritedSize f64)
+    (local $inheritedFamily i32)
+    (local $rootSize f64)
+    (local $fontSize f64)
+    (local $family i32)
+    (local $resolved i32)
+    (local $slot i32)
+    (local $slotIndex i32)
+    (local $inherit i32)
+    (local $familyText i32)
+    (local $familyLength i32)
+    (local $inheritedComputedFamily i32)
+    (local $computedFamily i32)
+    (local $sizeValue f64)
+    (local $mixText i32)
+    (local $numbers i32)
+    (global.set $contextPending (i32.const 0))
+    (if (local.get $parent)
+      (then
+        (local.set $inheritedSize (f64.load offset=24 (local.get $parent)))
+        (local.set $inheritedFamily (i32.load offset=76 (local.get $parent)))
+        (local.set $inheritedComputedFamily (i32.load offset=96 (local.get $parent)))
+        (local.set $rootSize (f64.load offset=32 (local.get $parent)))
+        (memory.copy (i32.add (local.get $record) (i32.const 40)) (i32.add (local.get $parent) (i32.const 40)) (i32.const 32))
+        (i32.store offset=72 (local.get $record) (i32.load offset=72 (local.get $parent)))
+        (i32.store offset=84 (local.get $record) (i32.load offset=84 (local.get $parent)))
+        (i32.store offset=88 (local.get $record) (i32.load offset=88 (local.get $parent))))
+      (else
+        (local.set $inheritedSize (f64.const 16))
+        (local.set $inheritedFamily (call $contextFamily (i32.const 0x03606830) (i32.const 10)))
+        (if (i32.lt_s (local.get $inheritedFamily) (i32.const 0)) (then (local.set $inheritedFamily (i32.const 0))))
+        (local.set $inheritedComputedFamily (call $fontFamilyEntry (i32.const 0x03606830) (i32.const 10)))
+        (local.set $rootSize (f64.const 0))
+        (f64.store offset=40 (local.get $record) (f64.const 0))
+        (f64.store offset=48 (local.get $record) (f64.const 0))
+        (f64.store offset=56 (local.get $record) (f64.const 0))
+        (f64.store offset=64 (local.get $record) (f64.const 1))
+        (i32.store offset=72 (local.get $record) (i32.const 0))
+        (i32.store offset=84 (local.get $record) (i32.const 0))
+        (i32.store offset=88 (local.get $record) (i32.const 0))))
+    ;; The element color scheme, before any color resolves; a root's
+    ;; initial color is CanvasText in it.
+    (call $colorSchemeCompute (local.get $record) (local.get $parent))
+    (if (i32.and (i32.eqz (local.get $parent)) (i32.ne (i32.load offset=140 (local.get $record)) (i32.const 0)))
+      (then
+        (f64.store offset=40 (local.get $record) (f64.const 1))
+        (f64.store offset=48 (local.get $record) (f64.const 1))
+        (f64.store offset=56 (local.get $record) (f64.const 1))))
+    (local.set $fontSize (local.get $inheritedSize))
+    (local.set $family (local.get $inheritedFamily))
+    (local.set $computedFamily (local.get $inheritedComputedFamily))
+    (global.set $contextFontRecord (local.get $parent))
+    (global.set $contextFontRecordLoaded (i32.const 0))
+    (call $contextSetLengthContext (local.get $inheritedSize)
+      (select (local.get $rootSize) (f64.const 16) (f64.ne (local.get $rootSize) (f64.const 0)))
+      (local.get $inheritedFamily) (local.get $record))
+    (local.set $count (i32.load offset=8 (local.get $record)))
+    (block $done
+      (loop $declarations
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $entry (i32.add (i32.load offset=12 (local.get $record)) (i32.mul (local.get $index) (i32.const 16))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (local.set $namePointer (i32.load (local.get $entry)))
+        (local.set $nameLength (i32.load offset=4 (local.get $entry)))
+        (local.set $valuePointer (i32.load offset=8 (local.get $entry)))
+        (local.set $valueLength (i32.load offset=12 (local.get $entry)))
+        (local.set $inherit (call $selectorStringEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x03600f08) (i32.const 7) (i32.const 0)))
+        (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03606840) (i32.const 4))
+          (then
+            (if (local.get $inherit)
+              (then
+                (local.set $family (local.get $inheritedFamily))
+                (local.set $computedFamily (local.get $inheritedComputedFamily))
+                (local.set $fontSize (local.get $inheritedSize))
+                (br $declarations)))
+            ;; The shorthand: family and pixel size from the parsed slots.
+            (local.set $family (local.get $inheritedFamily))
+            (local.set $computedFamily (local.get $inheritedComputedFamily))
+            (local.set $fontSize (local.get $inheritedSize))
+            (if (call $contextParseFont (local.get $valuePointer) (local.get $valueLength))
+              (then
+                (local.set $familyText (i32.const 0))
+                (local.set $sizeValue (local.get $inheritedSize))
+                (local.set $slotIndex (i32.const 0))
+                (block $scanned
+                  (loop $slots
+                    (br_if $scanned (i32.ge_u (local.get $slotIndex) (global.get $fieldSlotCount)))
+                    (local.set $slot (call $fieldSlot (local.get $slotIndex)))
+                    (if (i32.eq (i32.load (local.get $slot)) (i32.const 11))
+                      (then
+                        (local.set $familyText (i32.load offset=52 (local.get $slot)))
+                        (local.set $familyLength (i32.load offset=56 (local.get $slot)))))
+                    (if (call $stringsEqual (i32.load offset=40 (local.get $slot)) (i32.load offset=44 (local.get $slot)) (i32.const 0x03602ecc) (i32.const 8))
+                      (then (local.set $sizeValue (f64.load offset=8 (local.get $slot)))))
+                    (local.set $slotIndex (i32.add (local.get $slotIndex) (i32.const 1)))
+                    (br $slots)))
+                (if (local.get $familyText)
+                  (then
+                    (local.set $resolved (call $contextFamily (local.get $familyText) (local.get $familyLength)))
+                    (local.set $family (call $contextWinningFamily (local.get $resolved) (local.get $inheritedFamily)))
+                    (local.set $computedFamily (call $fontFamilyEntry (local.get $familyText) (local.get $familyLength)))
+                    (if (i32.ge_s (local.get $resolved) (i32.const 0))
+                      (then (local.set $fontSize (local.get $sizeValue))))))))
+            (br $declarations)))
+        (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03602ee0) (i32.const 10))
+          (then
+            (local.set $family (local.get $inheritedFamily))
+            (local.set $computedFamily (local.get $inheritedComputedFamily))
+            (if (i32.eqz (local.get $inherit))
+              (then
+                (local.set $family (call $contextWinningFamily
+                  (call $contextFamily (local.get $valuePointer) (local.get $valueLength))
+                  (local.get $inheritedFamily)))
+                (local.set $computedFamily (call $fontFamilyEntry (local.get $valuePointer) (local.get $valueLength)))))
+            (br $declarations)))
+        (if (call $stringsEqual (local.get $namePointer) (local.get $nameLength) (i32.const 0x03602ecc) (i32.const 8))
+          (then
+            ;; Font-relative units and percentages of the size itself
+            ;; resolve against the inherited font size (CSS Fonts 4
+            ;; §2.5); absolute-size keywords use Chrome's table for a
+            ;; 16px medium, and smaller/larger step by 1.2.
+            ;; A number is a quirky length as the declaration's grammar
+            ;; and the document's mode allow ($fieldLengthNumbersOf).
+            (local.set $fontSize (local.get $inheritedSize))
+            (if (i32.eqz (local.get $inherit))
+              (then
+                (local.set $numbers (global.get $fieldLengthNumbers))
+                (global.set $fieldLengthNumbers (call $fieldLengthNumbersOf (local.get $namePointer) (local.get $nameLength)))
+                (local.set $fontSize
+                  (call $fontSizePixels (local.get $valuePointer) (local.get $valueLength) (local.get $inheritedSize)))
+                (global.set $fieldLengthNumbers (local.get $numbers))))
+            (br $declarations)))
+        (br $declarations)))
+    ;; The animation origin lies above the normal declarations and the
+    ;; transition origin above the important ones: the element's font-size
+    ;; animations apply over the cascaded size, before its lengths resolve
+    ;; against it and its children inherit it.
+    (if (local.get $node)
+      (then (local.set $fontSize (call $animationDependencyApply
+        (local.get $node) (global.get $renderer_engine_ANIMATION_PROPERTY_FONT_SIZE) (local.get $fontSize)
+        (call $animationDependencyImportant (i32.const 0x03602ecc) (i32.const 8))))))
+    (f64.store offset=24 (local.get $record) (local.get $fontSize))
+    (f64.store offset=32 (local.get $record)
+      (select (local.get $rootSize) (local.get $fontSize) (f64.ne (local.get $rootSize) (f64.const 0))))
+    (i32.store offset=76 (local.get $record) (local.get $family))
+    (i32.store offset=96 (local.get $record) (local.get $computedFamily))
+    (i32.store offset=80 (local.get $record) (global.get $contextPending))
+    (call $contextLineHeightCompute (local.get $record) (local.get $parent) (local.get $fontSize)
+      (select (local.get $rootSize) (local.get $fontSize) (f64.ne (local.get $rootSize) (f64.const 0)))
+      (local.get $family))
+    ;; Color: the last color declaration, parsed with the inherited color as
+    ;; currentcolor; an invalid value inherits. A color outside the legacy
+    ;; sRGB forms takes Chrome's serialization as its computed text: lab(),
+    ;; lch(), oklab(), oklch() and color() in their own form, and color-mix()
+    ;; as its result, since its currentcolor is the inherited color only here.
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x03606850) (i32.const 5)))
+    (if (local.get $entry)
+      (then
+        (local.set $valuePointer (i32.load offset=8 (local.get $entry)))
+        (local.set $valueLength (i32.load offset=12 (local.get $entry)))
+        (if (i32.eqz (call $selectorStringEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x03600f08) (i32.const 7) (i32.const 0)))
+          (then
+            (call $contextSetCurrentColor (local.get $record))
+            (if (call $contextParseColor (local.get $valuePointer) (local.get $valueLength))
+              (then
+                (memory.copy (i32.add (local.get $record) (i32.const 40)) (call $colorResult) (i32.const 32))
+                (i32.store offset=72 (local.get $record) (i32.const 1))
+                (local.set $mixText (call $colorParsedText))
+                (if (local.get $mixText)
+                  (then
+                    (local.set $valuePointer (call $allocate (global.get $colorMixTextLength)))
+                    (memory.copy (local.get $valuePointer) (local.get $mixText) (global.get $colorMixTextLength))
+                    (call $free (i32.load offset=8 (local.get $entry)))
+                    (i32.store offset=8 (local.get $entry) (local.get $valuePointer))
+                    (i32.store offset=12 (local.get $entry) (global.get $colorMixTextLength))))))))))
+    (call $contextForcedColorAdjust (local.get $record) (local.get $parent) (local.get $node))
+    (call $contextAccentCompute (local.get $record) (local.get $parent))
+    ;; direction: rtl is 1; ltr and initial are 0; inherit and unset keep
+    ;; the parent's value.
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x03606858) (i32.const 9)))
+    (if (local.get $entry)
+      (then
+        (local.set $valuePointer (i32.load offset=8 (local.get $entry)))
+        (local.set $valueLength (i32.load offset=12 (local.get $entry)))
+        (if (call $stringsEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x03606868) (i32.const 3))
+          (then (i32.store offset=84 (local.get $record) (i32.const 1)))
+          (else
+            (if (i32.eqz (i32.or
+                  (call $stringsEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x03600f08) (i32.const 7))
+                  (call $stringsEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x03600f10) (i32.const 5))))
+              (then (i32.store offset=84 (local.get $record) (i32.const 0))))))))
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x03606870) (i32.const 11)))
+    (if (local.get $entry)
+      (then
+        (local.set $valuePointer (i32.load offset=8 (local.get $entry)))
+        (local.set $valueLength (i32.load offset=12 (local.get $entry)))
+        (if (call $stringsEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x03606880) (i32.const 13))
+          (then (i32.store offset=88 (local.get $record) (i32.const 0))))
+        (if (call $stringsEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x03606890) (i32.const 11))
+          (then (i32.store offset=88 (local.get $record) (i32.const 1))))
+        (if (call $stringsEqual (local.get $valuePointer) (local.get $valueLength) (i32.const 0x036068a0) (i32.const 11))
+          (then (i32.store offset=88 (local.get $record) (i32.const 2)))))))
+
+  ;; MathML Core's math-depth, math-style and math-shift, and its
+  ;; `font-size: math`, for the record of $node (child of $parentNode).
+  ;; Computed record offset 100: bits 0-15 math-depth (signed), bit 16
+  ;; math-style compact, bit 17 math-shift compact; zero is the initial
+  ;; value. The three properties inherit. On a MathML element the
+  ;; user-agent rules of Blink's mathml.css apply procedurally (they need
+  ;; @namespace and the math-* properties, which the field table does not
+  ;; carry), then the displaystyle and scriptlevel attributes. A MathML
+  ;; element without its own font-size or font declaration takes
+  ;; `font-size: math`: its parent's size scaled by Blink's
+  ;; MathScriptScaleFactor, except the math element and accent scripts
+  ;; (`font-size: inherit`).
+  (func $contextMath (param $record i32) (param $parent i32) (param $node i32) (param $parentNode i32)
+    (local $math i32)
+    (local $depth i32)
+    (local $parentDepth i32)
+    (local $compact i32)
+    (local $parentCompact i32)
+    (local $shift i32)
+    (local $parentShift i32)
+    (local $tag i32)
+    (local $parentTag i32)
+    (local $position i32)
+    (local $prescripts i32)
+    (local $child i32)
+    (local $childNode i32)
+    (local $index i32)
+    (local $inherit i32)
+    (local $attribute i32)
+    (if (local.get $parent) (then (local.set $math (i32.load offset=100 (local.get $parent)))))
+    (local.set $parentDepth (i32.extend16_s (local.get $math)))
+    (local.set $parentCompact (i32.and (i32.shr_u (local.get $math) (i32.const 16)) (i32.const 1)))
+    (local.set $parentShift (i32.and (i32.shr_u (local.get $math) (i32.const 17)) (i32.const 1)))
+    (local.set $depth (local.get $parentDepth))
+    (local.set $compact (local.get $parentCompact))
+    (local.set $shift (local.get $parentShift))
+    (if (i32.eqz (call $sceneIsMathML (local.get $node)))
+      (then
+        (i32.store offset=100 (local.get $record) (local.get $math))
+        (return)))
+    (local.set $tag (call $sceneMathTag (local.get $node)))
+    (local.set $parentTag (i32.const -1))
+    (if (local.get $parentNode)
+      (then
+        (if (i32.eq (i32.load (local.get $parentNode)) (i32.const 1))
+          (then
+            (local.set $parentTag (call $sceneMathTag (local.get $parentNode)))
+            ;; The element's position among its parent's element children,
+            ;; and whether an mprescripts precedes it.
+            (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+            (local.set $child (i32.load offset=20 (local.get $parentNode)))
+            (block $found
+              (loop $siblings
+                (br_if $found (i32.or (i32.eqz (local.get $child)) (i32.eq (local.get $child) (local.get $index))))
+                (local.set $childNode (call $scopeNode (local.get $child)))
+                (if (i32.eq (i32.load (local.get $childNode)) (i32.const 1))
+                  (then
+                    (local.set $position (i32.add (local.get $position) (i32.const 1)))
+                    (if (i32.eq (call $sceneMathTag (local.get $childNode)) (i32.const 23))
+                      (then (local.set $prescripts (i32.const 1))))))
+                (local.set $child (i32.load offset=32 (local.get $childNode)))
+                (br $siblings)))))))
+    ;; math { math-depth: 0; math-shift: normal; math-style: compact;
+    ;; font-size: inherit } and math[display="block" i] { math-style: normal }
+    (if (i32.eqz (local.get $tag))
+      (then
+        (local.set $depth (i32.const 0))
+        (local.set $shift (i32.const 0))
+        (local.set $inherit (i32.const 1))
+        (local.set $compact (i32.const 1))
+        (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8100) (i32.const 7)))
+        (if (local.get $attribute)
+          (then
+            (if (call $selectorStringEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+                (i32.const 0x036d8108) (i32.const 5) (i32.const 1))
+              (then (local.set $compact (i32.const 0))))))))
+    (if (i32.eq (local.get $tag) (i32.const 25)) (then (local.set $compact (i32.const 1))))
+    ;; mfrac > * { math-depth: auto-add; math-style: compact }
+    ;; mfrac > :nth-child(2) { math-shift: compact }
+    (if (i32.eq (local.get $parentTag) (i32.const 13))
+      (then
+        (local.set $depth (i32.add (local.get $depth) (local.get $parentCompact)))
+        (local.set $compact (i32.const 1))
+        (if (i32.eq (local.get $position) (i32.const 1)) (then (local.set $shift (i32.const 1))))))
+    ;; mroot > :not(:first-child) { math-depth: add(2); math-style: compact }
+    (if (i32.and (i32.eq (local.get $parentTag) (i32.const 15)) (i32.ne (local.get $position) (i32.const 0)))
+      (then
+        (local.set $depth (i32.add (local.get $depth) (i32.const 2)))
+        (local.set $compact (i32.const 1))))
+    ;; Scripts and under/over scripts: math-depth: add(1); math-style: compact.
+    (if (i32.and (i32.ne (local.get $position) (i32.const 0))
+          (i32.and (i32.ge_s (local.get $parentTag) (i32.const 16)) (i32.le_s (local.get $parentTag) (i32.const 22))))
+      (then
+        (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+        (local.set $compact (i32.const 1))))
+    ;; Accent scripts keep their parent's size (font-size: inherit).
+    (if (i32.eq (local.get $position) (i32.const 1))
+      (then
+        (if (i32.or (i32.eq (local.get $parentTag) (i32.const 19)) (i32.eq (local.get $parentTag) (i32.const 21)))
+          (then (if (call $contextMathTrue (local.get $parentNode) (i32.const 0x036d8113) (i32.const 11))
+            (then (local.set $inherit (i32.const 1))))))
+        (if (i32.eq (local.get $parentTag) (i32.const 20))
+          (then (if (call $contextMathTrue (local.get $parentNode) (i32.const 0x036d8113) (i32.const 6))
+            (then (local.set $inherit (i32.const 1))))))))
+    (if (i32.and (i32.eq (local.get $position) (i32.const 2)) (i32.eq (local.get $parentTag) (i32.const 21)))
+      (then (if (call $contextMathTrue (local.get $parentNode) (i32.const 0x036d8113) (i32.const 6))
+        (then (local.set $inherit (i32.const 1))))))
+    ;; mroot, msqrt { math-shift: compact }
+    (if (i32.or (i32.eq (local.get $tag) (i32.const 14)) (i32.eq (local.get $tag) (i32.const 15)))
+      (then (local.set $shift (i32.const 1))))
+    ;; msub > :nth-child(2), msubsup > :nth-child(2) { math-shift: compact }
+    (if (i32.and (i32.eq (local.get $position) (i32.const 1))
+          (i32.or (i32.eq (local.get $parentTag) (i32.const 16)) (i32.eq (local.get $parentTag) (i32.const 18))))
+      (then (local.set $shift (i32.const 1))))
+    ;; mmultiscripts > :nth-child(even) and > mprescripts ~ :nth-child(odd)
+    ;; are compact; > mprescripts ~ :nth-child(even) inherits.
+    (if (i32.eq (local.get $parentTag) (i32.const 22))
+      (then
+        (if (local.get $prescripts)
+          (then
+            (local.set $shift
+              (select (local.get $parentShift) (i32.const 1) (i32.and (local.get $position) (i32.const 1)))))
+          (else
+            (if (i32.and (local.get $position) (i32.const 1)) (then (local.set $shift (i32.const 1))))))))
+    ;; mover[accent="true" i] > :first-child, munderover[accent] > :first-child
+    (if (i32.and (i32.eqz (local.get $position))
+          (i32.or (i32.eq (local.get $parentTag) (i32.const 20)) (i32.eq (local.get $parentTag) (i32.const 21))))
+      (then (if (call $contextMathTrue (local.get $parentNode) (i32.const 0x036d8113) (i32.const 6))
+        (then (local.set $shift (i32.const 1))))))
+    ;; Presentation attributes: displaystyle and scriptlevel.
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8120) (i32.const 12)))
+    (if (local.get $attribute)
+      (then
+        (if (call $selectorStringEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+            (i32.const 0x036d810d) (i32.const 4) (i32.const 1))
+          (then (local.set $compact (i32.const 0))))
+        (if (call $selectorStringEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+            (i32.const 0x036d8130) (i32.const 5) (i32.const 1))
+          (then (local.set $compact (i32.const 1))))))
+    (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8138) (i32.const 11)))
+    (if (local.get $attribute)
+      (then (local.set $depth (call $contextScriptLevel (i32.load offset=36 (local.get $attribute))
+        (i32.load offset=40 (local.get $attribute)) (local.get $parentDepth) (local.get $depth)))))
+    ;; Author math-style and math-depth declarations.
+    (local.set $attribute (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x036d8160) (i32.const 9)))
+    (if (local.get $attribute)
+      (then
+        (if (call $selectorStringEqual (i32.load offset=8 (local.get $attribute)) (i32.load offset=12 (local.get $attribute))
+            (i32.const 0x036d8188) (i32.const 6) (i32.const 1))
+          (then (local.set $compact (i32.const 0))))
+        (if (call $selectorStringEqual (i32.load offset=8 (local.get $attribute)) (i32.load offset=12 (local.get $attribute))
+            (i32.const 0x036d8190) (i32.const 7) (i32.const 1))
+          (then (local.set $compact (i32.const 1))))))
+    (local.set $attribute (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x036d8150) (i32.const 9)))
+    (if (local.get $attribute)
+      (then (local.set $depth (call $contextMathDepth (i32.load offset=8 (local.get $attribute))
+        (i32.load offset=12 (local.get $attribute)) (local.get $parentDepth) (local.get $parentCompact) (local.get $depth)))))
+    (i32.store offset=100 (local.get $record)
+      (i32.or (i32.and (local.get $depth) (i32.const 0xffff))
+        (i32.or (i32.shl (local.get $compact) (i32.const 16)) (i32.shl (local.get $shift) (i32.const 17)))))
+    (if (i32.or (local.get $inherit) (i32.eq (local.get $depth) (local.get $parentDepth))) (then (return)))
+    (if (i32.eqz (local.get $parent)) (then (return)))
+    (if (i32.or (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x03602ecc) (i32.const 8))
+          (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x03606840) (i32.const 4)))
+      (then (return)))
+    (f64.store offset=24 (local.get $record)
+      (f64.promote_f32 (f32.mul
+        (call $contextMathScale (local.get $parent) (local.get $parentDepth) (local.get $depth))
+        (f32.demote_f64 (f64.load offset=24 (local.get $parent)))))))
+
+  ;; Whether an element's attribute equals "true", ASCII case-insensitively.
+  (func $contextMathTrue (param $node i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $attribute i32)
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $namePointer) (local.get $nameLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
+    (call $selectorStringEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+      (i32.const 0x036d810d) (i32.const 4) (i32.const 1)))
+
+  ;; A math-depth value: auto-add (the parent's depth, plus one when the
+  ;; inherited math-style is compact), add(<integer>) (the parent's depth
+  ;; plus it) or an <integer>; anything else leaves $depth.
+  (func $contextMathDepth (param $pointer i32) (param $length i32) (param $parentDepth i32) (param $parentCompact i32)
+    (param $depth i32) (result i32)
+    (local $end i32) (local $value i32) (local $negative i32) (local $digits i32) (local $add i32) (local $byte i32)
+    (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036d8170) (i32.const 8) (i32.const 1))
+      (then (return (i32.add (local.get $parentDepth) (local.get $parentCompact)))))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (if (i32.and (i32.gt_u (local.get $length) (i32.const 5))
+          (call $selectorStringEqual (local.get $pointer) (i32.const 4) (i32.const 0x036d8180) (i32.const 4) (i32.const 1)))
+      (then
+        (if (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 41)) (then (return (local.get $depth))))
+        (local.set $add (i32.const 1))
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 4)))
+        (local.set $end (i32.sub (local.get $end) (i32.const 1)))))
+    (if (i32.lt_u (local.get $pointer) (local.get $end))
+      (then
+        (local.set $byte (i32.load8_u (local.get $pointer)))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+          (then
+            (local.set $negative (i32.eq (local.get $byte) (i32.const 45)))
+            (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))))))
+    (block $done
+      (loop $each
+        (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+        (local.set $byte (i32.sub (i32.load8_u (local.get $pointer)) (i32.const 48)))
+        (if (i32.gt_u (local.get $byte) (i32.const 9)) (then (return (local.get $depth))))
+        (if (i32.lt_s (local.get $value) (i32.const 100000))
+          (then (local.set $value (i32.add (i32.mul (local.get $value) (i32.const 10)) (local.get $byte)))))
+        (local.set $digits (i32.add (local.get $digits) (i32.const 1)))
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+        (br $each)))
+    (if (i32.eqz (local.get $digits)) (then (return (local.get $depth))))
+    (if (local.get $negative) (then (local.set $value (i32.sub (i32.const 0) (local.get $value)))))
+    (if (local.get $add) (then (return (i32.add (local.get $parentDepth) (local.get $value)))))
+    (local.get $value))
+  ;; mathDepth 0x150, mathStyle 0x160, auto-add 0x170, add( 0x180,
+  ;; normal 0x188, compact 0x190.
+  (data (i32.const 0x036d8150) "mathDepth")
+  (data (i32.const 0x036d8160) "mathStyle")
+  (data (i32.const 0x036d8170) "auto-add")
+  (data (i32.const 0x036d8180) "add(")
+  (data (i32.const 0x036d8188) "normal")
+  (data (i32.const 0x036d8190) "compact")
+
+  ;; The math-depth a scriptlevel attribute gives (Blink's ParseScriptLevel):
+  ;; "+N" and "-N" add their last digit to the parent's depth, an unsigned
+  ;; integer sets it; anything else leaves $depth.
+  (func $contextScriptLevel (param $pointer i32) (param $length i32) (param $parentDepth i32) (param $depth i32) (result i32)
+    (local $sign i32)
+    (local $value i32)
+    (local $index i32)
+    (local $byte i32)
+    (if (i32.eqz (local.get $length)) (then (return (local.get $depth))))
+    (local.set $byte (i32.load8_u (local.get $pointer)))
+    (if (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+      (then
+        (local.set $sign (select (i32.const -1) (i32.const 1) (i32.eq (local.get $byte) (i32.const 45))))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $length) (i32.const 1)))))
+        (if (i32.or (i32.lt_u (local.get $byte) (i32.const 48)) (i32.gt_u (local.get $byte) (i32.const 57)))
+          (then (return (local.get $depth))))
+        (return (i32.add (local.get $parentDepth)
+          (i32.mul (local.get $sign) (i32.sub (local.get $byte) (i32.const 48)))))))
+    (block $done
+      (loop $digits
+        (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+        (if (i32.or (i32.lt_u (local.get $byte) (i32.const 48)) (i32.gt_u (local.get $byte) (i32.const 57)))
+          (then (return (local.get $depth))))
+        (local.set $value (i32.add (i32.mul (local.get $value) (i32.const 10)) (i32.sub (local.get $byte) (i32.const 48))))
+        (if (i32.gt_u (local.get $value) (i32.const 32767)) (then (return (local.get $depth))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $digits)))
+    (local.get $value))
+
+  ;; Blink's MathScriptScaleFactor in f32 from math-depth $a (the parent's)
+  ;; to $b, with the parent font's ScriptPercentScaleDown and
+  ;; ScriptScriptPercentScaleDown when its face has a MATH table. Outside a
+  ;; renderer scope the face is unknown: the record is marked pending so
+  ;; the next resolution inside a scope recomputes it.
+  (global $contextMathConstants (mut i32) (i32.const 0))
+  (func $contextMathScale (param $parent i32) (param $a i32) (param $b i32) (result f32)
+    (local $invert i32)
+    (local $swap i32)
+    (local $exponent i32)
+    (local $scale f32)
+    (local $down f32)
+    (local $downDown f32)
+    (local $font i32)
+    (local $base i32)
+    (if (i32.lt_s (local.get $b) (local.get $a))
+      (then
+        (local.set $swap (local.get $a))
+        (local.set $a (local.get $b))
+        (local.set $b (local.get $swap))
+        (local.set $invert (i32.const 1))))
+    (local.set $exponent (i32.sub (local.get $b) (local.get $a)))
+    (local.set $scale (f32.const 1))
+    (local.set $font (call $contextMathFont (local.get $parent)))
+    (if (i32.ge_s (local.get $font) (i32.const 0))
+      (then
+        (local.set $base (i32.add (global.get $renderer_engine_FONT_TABLE_BASE)
+          (i32.mul (local.get $font) (global.get $renderer_engine_FONT_TABLE_ENTRY_SIZE))))
+        (if (i32.eqz (global.get $contextMathConstants))
+          (then (global.set $contextMathConstants (call $allocate (i32.const 228)))))
+        (if (i32.eqz (call $renderer_engine_font_metrics_math_constants
+              (i32.load offset=24 (local.get $base)) (i32.load offset=28 (local.get $base))
+              (i32.load offset=36 (local.get $base)) (global.get $contextMathConstants)))
+          (then
+            (local.set $down (f32.div (f32.convert_i32_s (i32.load (global.get $contextMathConstants))) (f32.const 100)))
+            (if (f32.eq (local.get $down) (f32.const 0)) (then (local.set $down (f32.const 0.71))))
+            (local.set $downDown (f32.div (f32.convert_i32_s (i32.load offset=4 (global.get $contextMathConstants))) (f32.const 100)))
+            (if (f32.eq (local.get $downDown) (f32.const 0))
+              (then (local.set $downDown (f32.mul (f32.const 0.71) (f32.const 0.71)))))
+            (if (i32.and (i32.le_s (local.get $a) (i32.const 0)) (i32.ge_s (local.get $b) (i32.const 2)))
+              (then
+                (local.set $scale (f32.mul (local.get $scale) (local.get $downDown)))
+                (local.set $exponent (i32.sub (local.get $exponent) (i32.const 2))))
+              (else
+                (if (i32.eq (local.get $a) (i32.const 1))
+                  (then
+                    (local.set $scale (f32.mul (local.get $scale) (f32.div (local.get $downDown) (local.get $down))))
+                    (local.set $exponent (i32.sub (local.get $exponent) (i32.const 1))))
+                  (else
+                    (if (i32.eq (local.get $b) (i32.const 1))
+                      (then
+                        (local.set $scale (f32.mul (local.get $scale) (local.get $down)))
+                        (local.set $exponent (i32.sub (local.get $exponent) (i32.const 1)))))))))))))
+    (local.set $scale (f32.mul (local.get $scale)
+      (f32.demote_f64 (call $contextPowF64 (f64.promote_f32 (f32.const 0.71)) (local.get $exponent)))))
+    (if (local.get $invert) (then (return (f32.div (f32.const 1) (local.get $scale)))))
+    (local.get $scale))
+
+  ;; $base to a non-negative integer power, in f64 (std::pow for small
+  ;; integer exponents is exact repeated multiplication within f64).
+  (func $contextPowF64 (param $base f64) (param $exponent i32) (result f64)
+    (local $result f64)
+    (local.set $result (f64.const 1))
+    (block $done
+      (loop $multiply
+        (br_if $done (i32.le_s (local.get $exponent) (i32.const 0)))
+        (local.set $result (f64.mul (local.get $result) (local.get $base)))
+        (local.set $exponent (i32.sub (local.get $exponent) (i32.const 1)))
+        (br $multiply)))
+    (local.get $result))
+
+  ;; The engine font index of a record's primary face inside a renderer
+  ;; scope, or -1 (and the pending mark) when no face is bound. The face
+  ;; resolves against the catalog of the record's own document (the
+  ;; document of the family table), which a cascade of another document
+  ;; can follow; a switch of document starts a new resolution epoch, so no
+  ;; engine index another document resolved is reused.
+  (func $contextMathFont (param $record i32) (result i32)
+    (local $index i32) (local $document i64) (local $face i32)
+    (local.set $document (call $handleForIndex (global.get $fontTableDocument)))
+    (if (i64.ne (local.get $document) (global.get $fontRenderDocument))
+      (then
+        (if (i32.eqz (call $fontRenderSelectDocument (local.get $document))) (then (return (i32.const -1))))
+        (call $fontResolutionBegin)))
+    (if (i64.eqz (global.get $fontRenderScope))
+      (then
+        (global.set $contextPending (i32.const 1))
+        (return (i32.const -1))))
+    (if (global.get $errorKind) (then (return (i32.const -1))))
+    (call $fontRecordFaceKey (local.get $record))
+    (local.set $face
+      (call $fontFaceIntern (global.get $fontKeyCss) (global.get $fontKeyCssLength)
+        (global.get $fontKeyWeight) (global.get $fontKeyStyle) (global.get $fontKeyStretch) (global.get $fontKeySlope)))
+    (if (call $fontFaceNeedsSource (local.get $face))
+      (then
+        (global.set $contextPending (i32.const 1))
+        (return (i32.const -1))))
+    (local.set $index (call $fontResolveEngineIndex (local.get $face)))
+    ;; An unbound face is the layout's error to report, not the cascade's.
+    (if (global.get $errorKind)
+      (then
+        (call $setError (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (return (i32.const -1))))
+    (local.get $index))
+
+  ;; The computed line-height of $record (offsets 144 and 152, computed.watpart):
+  ;; its own declaration, else its parent's (line-height inherits; a
+  ;; number inherits as a number). normal is kind 0, a number kind 1, a
+  ;; length or a percentage of the font size kind 2 in pixels. A length
+  ;; resolves against the element's own font size; its lh unit, against
+  ;; the parent's line height ($contextFontRecord is the parent here).
+  (data (i32.const 0x03603ec0) "lineHeight")
+  (func $contextLineHeightCompute (param $record i32) (param $parent i32) (param $fontSize f64) (param $rootSize f64) (param $family i32)
+    (local $entry i32) (local $pointer i32) (local $length i32) (local $kind i32) (local $value f64) (local $resolved i32)
+    (if (local.get $parent)
+      (then
+        (local.set $kind (i32.load offset=152 (local.get $parent)))
+        (local.set $value (f64.load offset=144 (local.get $parent)))))
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x03603ec0) (i32.const 10)))
+    (block $done
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $pointer (i32.load offset=8 (local.get $entry)))
+      (local.set $length (i32.load offset=12 (local.get $entry)))
+      (br_if $done (i32.or
+        (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03600f08) (i32.const 7) (i32.const 1))
+        (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03600f10) (i32.const 5) (i32.const 1))))
+      (if (i32.or
+            (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03602ea4) (i32.const 6) (i32.const 1))
+            (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x03600f00) (i32.const 7) (i32.const 1)))
+        (then (local.set $kind (i32.const 0)) (br $done)))
+      (if (call $fieldIsNumberText (local.get $pointer) (local.get $length))
+        (then
+          (local.set $kind (i32.const 1))
+          (local.set $value (call $fieldParseFloat (local.get $pointer) (local.get $length)))
+          (br $done)))
+      (call $contextSetLengthContext (local.get $fontSize) (local.get $rootSize) (local.get $family) (local.get $record))
+      (local.set $resolved (call $lengthResolve (local.get $pointer) (local.get $length)))
+      (if (i32.eq (local.get $resolved) (i32.const 2))
+        (then
+          (local.set $kind (select (i32.const 1) (i32.const 2) (global.get $lengthUnitless)))
+          (local.set $value (global.get $lengthPixels))
+          (br $done)))
+      (if (i32.or (i32.eq (local.get $resolved) (i32.const 3)) (i32.eq (local.get $resolved) (i32.const 4)))
+        (then
+          (local.set $kind (i32.const 2))
+          (local.set $value (f64.add (select (global.get $lengthPixels) (f64.const 0) (i32.eq (local.get $resolved) (i32.const 4)))
+            (f64.div (f64.mul (global.get $lengthPercentage) (local.get $fontSize)) (f64.const 100)))))))
+    (f64.store offset=144 (local.get $record) (local.get $value))
+    (i32.store offset=152 (local.get $record) (local.get $kind)))
+
+  ;; The computed line height of $record in pixels, the lh unit (CSS Values
+  ;; 4 §6.1.1): normal resolves to the used normal line height of its
+  ;; font ($fontNormalLineHeight), 1.2 em without one; a number scales its
+  ;; font size.
+  (func $contextLineHeightPixels (param $record i32) (result f64)
+    (local $kind i32) (local $size f64) (local $font i32)
+    (local.set $size (f64.load offset=24 (local.get $record)))
+    (local.set $kind (i32.load offset=152 (local.get $record)))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then (return (f64.mul (f64.load offset=144 (local.get $record)) (local.get $size)))))
+    (if (i32.eq (local.get $kind) (i32.const 2)) (then (return (f64.load offset=144 (local.get $record)))))
+    (local.set $font (call $contextMathFont (local.get $record)))
+    ;; A font the host has not answered yet leaves the record pending, as
+    ;; $contextXHeightRatio does; it resolves again once the font loads.
+    (if (i32.lt_s (local.get $font) (i32.const 0))
+      (then
+        (if (i32.and (global.get $contextFontRecordLoaded) (global.get $contextPending))
+          (then
+            (call $computedSetPending (local.get $record))
+            (i32.store offset=16 (local.get $record) (i32.const -1))))
+        (return (f64.mul (local.get $size) (f64.const 1.2)))))
+    (call $renderer_engine_fontNormalLineHeight (local.get $font) (f32.demote_f64 (local.get $size))))
+
+  ;; The ratio of font metric $metric to the em of the font of $record at
+  ;; size $size (engine $fontAdjustMetricRatio: 0 x-height, 1 cap height, 2
+  ;; the advance of "0", 3 the advance of "水"), or $fallback without a
+  ;; record or a resolved font.
+  (func $contextMetricRatio (param $record i32) (param $size f64) (param $metric i32) (param $fallback f64) (result f64)
+    (local $font i32) (local $ratio f64)
+    (if (i32.eqz (local.get $record)) (then (return (local.get $fallback))))
+    (local.set $font (call $contextMathFont (local.get $record)))
+    (if (i32.lt_s (local.get $font) (i32.const 0)) (then (return (local.get $fallback))))
+    (local.set $ratio (call $renderer_engine_fontAdjustMetricRatio (local.get $font) (f32.demote_f64 (local.get $size)) (local.get $metric)))
+    (if (i32.eqz (f64.gt (local.get $ratio) (f64.const 0))) (then (return (local.get $fallback))))
+    (local.get $ratio))
+
+  ;; The stored record of the root element of the document of the element
+  ;; whose lengths resolve ($lengthElement), or 0 for the root element
+  ;; itself, an element without a document element, or a root without a
+  ;; record yet. The r font units resolve against it.
+  (func $contextRootRecord (result i32)
+    (local $index i32) (local $root i32)
+    (if (i64.eqz (global.get $lengthElement)) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (global.get $lengthElement)))
+    (local.set $root (call $titleDocumentElement (call $slotNode
+      (i32.load offset=12 (i32.load (call $slotPointer (local.get $index)))))))
+    (if (i32.or (i32.eqz (local.get $root)) (i32.eq (local.get $root) (local.get $index))) (then (return (i32.const 0))))
+    (i32.load offset=184 (call $slotNode (local.get $root))))
+
+  ;; The ex unit's x-height over the em of the record whose font lengths
+  ;; resolve against ($contextFontRecord, set with the length context):
+  ;; the face's 'x' ink top. A missing renderer scope or host font source
+  ;; leaves the record pending until its document binds and imports the
+  ;; face. A loaded field record stays stale until that resolution.
+  (global $contextFontRecord (mut i32) (i32.const 0))
+  (global $contextFontRecordLoaded (mut i32) (i32.const 0))
+  (func $contextXHeightRatio (result f64)
+    (local $font i32)
+    (if (i32.eqz (global.get $contextFontRecord)) (then (return (f64.const 0.5))))
+    (local.set $font (call $contextMathFont (global.get $contextFontRecord)))
+    (if (i32.lt_s (local.get $font) (i32.const 0))
+      (then
+        (if (i32.and (global.get $contextFontRecordLoaded) (global.get $contextPending))
+          (then
+            (call $computedSetPending (global.get $contextFontRecord))
+            (i32.store offset=16 (global.get $contextFontRecord) (i32.const -1))))
+        (return (f64.const 0.5))))
+    (call $renderer_engine_fontXHeightRatio (local.get $font) (f32.demote_f64 (global.get $lengthFontSize))))
+  ;; display 0x100, block 0x108, true 0x10d, accentunder (accent) 0x113,
+  ;; displaystyle 0x120, false 0x130, scriptlevel 0x138.
+  (data (i32.const 0x036d8100) "display\00blocktrue\00\00accentunder\00\00displaystyle\00\00\00\00false\00\00\00scriptlevel")
+
+  ;; The entry of a declaration in a record's declaration list, or 0.
+  (func $computedFindRecordDeclaration (param $record i32) (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $index i32)
+    (local $count i32)
+    (local $entry i32)
+    (local.set $count (i32.load offset=8 (local.get $record)))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+        (local.set $entry (i32.add (i32.load offset=12 (local.get $record)) (i32.mul (local.get $index) (i32.const 16))))
+        (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $namePointer) (local.get $nameLength))
+          (then (return (local.get $entry))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (i32.const 0))
+
+  ;; forced-color-adjust (CSS Color Adjust 1 §3.2), an inherited keyword,
+  ;; at record offset 160: 0 auto, 1 none, 2 preserve-parent-color. In
+  ;; forced colors mode an element with preserve-parent-color whose color
+  ;; inherits computes its color as its parent's used color: the parent's
+  ;; forced foreground when the parent is forced (auto), with the color's
+  ;; own alpha; else the parent's color, which it already inherits. So
+  ;; currentcolor follows it in every property.
+  ;; The record's declarations carry IDL names.
+  (data (i32.const 0x036d95a0) "forcedColorAdjust")
+  ;; The computed forced-color-adjust of an element whose own declaration
+  ;; entry is $entry (0 for none) and whose parent's is $parentAdjust.
+  (func $contextAdjustOf (param $entry i32) (param $parentAdjust i32) (result i32)
+    (local $keyword i32)
+    (if (i32.eqz (local.get $entry)) (then (return (local.get $parentAdjust))))
+    (if (call $selectorStringEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry))
+          (i32.const 0x03600f00) (i32.const 7) (i32.const 1))
+      (then (return (i32.const 0))))
+    (local.set $keyword (call $fieldMatchIndex (i32.const 0x03602560) (i32.const 3)
+      (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)) (i32.const 1)))
+    (select (local.get $keyword) (local.get $parentAdjust) (i32.ge_s (local.get $keyword) (i32.const 0))))
+
+  ;; Whether the declarations [$entries, + $count × 16) of the element
+  ;; whose parent record is $computedParent give it preserve-parent-color.
+  (func $computedPreservesParentColor (param $entries i32) (param $count i32) (result i32)
+    (i32.eq (i32.const 2) (call $contextAdjustOf
+      (call $computedEntriesFind (local.get $entries) (local.get $count) (i32.const 0x036d95a0) (i32.const 17))
+      (select (i32.load offset=160 (global.get $computedParent)) (i32.const 0) (global.get $computedParent)))))
+
+  (func $contextForcedColorAdjust (param $record i32) (param $parent i32) (param $node i32)
+    (local $entry i32) (local $adjust i32) (local $color i32) (local $parentNode i32)
+    (local.set $adjust (call $contextAdjustOf
+      (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x036d95a0) (i32.const 17))
+      (select (i32.load offset=160 (local.get $parent)) (i32.const 0) (local.get $parent))))
+    (i32.store offset=160 (local.get $record) (local.get $adjust))
+    (if (i32.or (i32.ne (local.get $adjust) (i32.const 2)) (i32.eqz (global.get $mediaForcedColors))) (then (return)))
+    (if (i32.eqz (local.get $parent)) (then (return)))
+    ;; Its own color declaration, other than inherit or unset, keeps it.
+    (local.set $entry (call $computedFindRecordDeclaration (local.get $record) (i32.const 0x03606850) (i32.const 5)))
+    (if (local.get $entry)
+      (then
+        (if (i32.eqz (i32.or
+              (call $selectorStringEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)) (i32.const 0x03600f08) (i32.const 7) (i32.const 1))
+              (call $selectorStringEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)) (i32.const 0x03600f10) (i32.const 5) (i32.const 1))))
+          (then (return)))))
+    ;; A parent that is not forced (none or preserve-parent-color) uses its
+    ;; computed color, which the element inherits already.
+    (if (i32.ne (i32.load offset=160 (local.get $parent)) (i32.const 0)) (then (return)))
+    (local.set $parentNode (call $htmlHintParentElement (local.get $node)))
+    (if (i32.eqz (local.get $parentNode)) (then (return)))
+    (local.set $color (call $engineForcedForeground (local.get $parentNode)))
+    (f64.store offset=40 (local.get $record) (f64.div (f64.convert_i32_u (i32.and (local.get $color) (i32.const 255))) (f64.const 255)))
+    (f64.store offset=48 (local.get $record)
+      (f64.div (f64.convert_i32_u (i32.and (i32.shr_u (local.get $color) (i32.const 8)) (i32.const 255))) (f64.const 255)))
+    (f64.store offset=56 (local.get $record)
+      (f64.div (f64.convert_i32_u (i32.and (i32.shr_u (local.get $color) (i32.const 16)) (i32.const 255))) (f64.const 255)))
+    ;; The color field takes the record's color ($fieldRecordResolve).
+    (i32.store offset=72 (local.get $record) (i32.const 1)))
+
+  ;; Loads the current record's context into the length and color state so
+  ;; field values resolve against the element's own font and color.
+  (func $contextLoad (param $record i32)
+    (global.set $contextFontRecord (local.get $record))
+    (global.set $contextFontRecordLoaded (i32.const 1))
+    (call $contextSetLengthContext (f64.load offset=24 (local.get $record)) (f64.load offset=32 (local.get $record)) (i32.load offset=76 (local.get $record)) (local.get $record))
+    (call $contextSetCurrentColor (local.get $record)))
+
+  (func $contextRequireCurrent (result i32)
+    (call $beginOperation)
+    (call $computedRequireCurrent))
+
+  ;; The slots of computed_context_number. COMPUTED_CONTEXT_COLOR is the
+  ;; first of the four color components.
+  (global $COMPUTED_CONTEXT_FONT_SIZE i32 (i32.const 0))
+  (global $COMPUTED_CONTEXT_ROOT_FONT_SIZE i32 (i32.const 1))
+  (global $COMPUTED_CONTEXT_COLOR i32 (i32.const 2))
+  (global $COMPUTED_CONTEXT_HAS_COLOR i32 (i32.const 6))
+  (global $COMPUTED_CONTEXT_DIRECTION i32 (i32.const 7))
+  (global $COMPUTED_CONTEXT_WRITING_MODE i32 (i32.const 8))
+  (global $COMPUTED_CONTEXT_PENDING i32 (i32.const 9))
+  (func (export "computed_context_number") (param $which i32) (result f64)
+    (local $record i32)
+    (local.set $record (call $contextRequireCurrent))
+    (if (i32.eqz (local.get $record)) (then (return (f64.const 0))))
+    (if (i32.eq (local.get $which) (global.get $COMPUTED_CONTEXT_FONT_SIZE))
+      (then (return (f64.load offset=24 (local.get $record)))))
+    (if (i32.eq (local.get $which) (global.get $COMPUTED_CONTEXT_ROOT_FONT_SIZE))
+      (then (return (f64.load offset=32 (local.get $record)))))
+    (if (i32.lt_u (local.get $which) (global.get $COMPUTED_CONTEXT_HAS_COLOR))
+      (then (return (f64.load (i32.add (local.get $record) (i32.add (i32.const 24) (i32.mul (local.get $which) (i32.const 8))))))))
+    (if (i32.eq (local.get $which) (global.get $COMPUTED_CONTEXT_HAS_COLOR))
+      (then (return (f64.convert_i32_u (i32.load offset=72 (local.get $record))))))
+    (if (i32.eq (local.get $which) (global.get $COMPUTED_CONTEXT_DIRECTION))
+      (then (return (f64.convert_i32_u (i32.load offset=84 (local.get $record))))))
+    (if (i32.eq (local.get $which) (global.get $COMPUTED_CONTEXT_WRITING_MODE))
+      (then (return (f64.convert_i32_u (i32.load offset=88 (local.get $record))))))
+    (f64.convert_i32_u (i32.load offset=80 (local.get $record))))
+
+  ;; The current record's family key as the output string; 0 without one.
+  (func (export "computed_context_family") (result i32)
+    (local $record i32)
+    (local $entry i32)
+    (local.set $record (call $contextRequireCurrent))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (local.set $entry (i32.load offset=76 (local.get $record)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))
+    (i32.const 1))
+
+  (data (i32.const 0x03606800) "Font family request is out of range")
+  (data (i32.const 0x03606830) "sans-serif")
+  (data (i32.const 0x03606840) "font")
+  (data (i32.const 0x03606850) "color")
+  (data (i32.const 0x03606858) "direction")
+  (data (i32.const 0x03606868) "rtl")
+  (data (i32.const 0x03606870) "writingMode")
+  (data (i32.const 0x03606880) "horizontal-tb")
+  (data (i32.const 0x03606890) "vertical-rl")
+  (data (i32.const 0x036068a0) "vertical-lr")

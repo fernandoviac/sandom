@@ -1,0 +1,319 @@
+  ;; ======================================================== draws and layers
+  ;;
+  ;; Each drawing export opens a draw ($drawOpen), records its commands and
+  ;; closes it ($drawClose). A draw that Chrome composites through a layer
+  ;; (plans/dom/PLAN-canvas-2d.md, "Risks of the GPU backend": destination-
+  ;; reading composite operations, shadows and filters) is bracketed by a
+  ;; layer begin (kind 10) and a layer end (kind 11). The rasterizer
+  ;; (src/dom/canvas-2d-raster.js) draws the commands between them
+  ;; source-over into a transparent layer, then composites the layer into
+  ;; the bitmap at the layer end, over the whole clipping region.
+  ;;
+  ;; Layer begin: 84 composite operation.
+  ;; Layer end: 4 the index of its layer begin, 12 alpha (f32), 60 clip
+  ;; entry, 84 composite operation, 96 the draw's filter block
+  ;; (canvas-2d-filter.watpart; 0 none).
+
+  ;; The index of the open draw's layer begin, or -1.
+  (global $layerOpen (mut i32) (i32.const -1))
+  ;; 1 when the next draw composites through a layer of its own after its
+  ;; shadow layer (Canvas2DRecorderContext::CompositedDraw of a draw whose
+  ;; shadow is a drop shadow filter: a filter, or a fill or stroke with a
+  ;; pattern; canvas-2d-shadow.watpart).
+  (global $drawLayer (mut i32) (i32.const 0))
+
+  ;; Whether a draw of $style (canvas-2d-paint.watpart) in the current state
+  ;; draws through a layer: a shadow that Blink composites apart from the
+  ;; shape (canvas-2d-shadow.watpart).
+  (func $layerNeeded (param $style i32) (result i32)
+    (i32.or (i32.or (i32.or (call $shadowComposited (local.get $style)) (call $filterLayer))
+      (call $compositeLayer (local.get $style))) (global.get $drawLayer)))
+
+  ;; Opens a draw of $style. Returns 1, or -1 when memory cannot grow.
+  (func $drawOpen (param $style i32) (result i32)
+    (local $record i32) (local $layer i32)
+    (global.set $drawStyle (local.get $style))
+    (global.set $drawPaint (i32.const 0))
+    (global.set $layerOpen (i32.const -1))
+    (local.set $layer (call $layerNeeded (local.get $style)))
+    (global.set $drawLayer (i32.const 0))
+    (if (i32.and (i32.lt_u (local.get $style) (i32.const 3)) (local.get $layer))
+      (then
+        (local.set $record (call $reserveCommand))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const -1))))
+        (global.set $layerOpen (i32.sub (global.get $commandCount) (i32.const 1)))
+        (i32.store offset=0 (local.get $record) (i32.const 10))
+        (i32.store offset=84 (local.get $record) (call $compositeOp))))
+    (call $compositeOpen (local.get $style)))
+
+  ;; Closes the open draw, whose recording returned $result. A layer whose
+  ;; draw recorded nothing is dropped. Returns $result, or -1 when memory
+  ;; cannot grow.
+  (func $drawClose (param $result i32) (result i32)
+    (local $begin i32) (local $clip i32) (local $record i32) (local $filter i32)
+    (local.set $result (call $compositeClose (local.get $result)))
+    (local.set $begin (global.get $layerOpen))
+    (local.set $filter (global.get $drawFilter))
+    (global.set $layerOpen (i32.const -1))
+    (global.set $drawFilter (i32.const 0))
+    (global.set $drawStyle (i32.const 3))
+    (if (i32.lt_s (local.get $begin) (i32.const 0))
+      (then (return (call $compositeReset (local.get $result) (i32.const 0)))))
+    (if (i32.ne (local.get $result) (i32.const 1))
+      (then
+        (global.set $commandCount (local.get $begin))
+        (return (local.get $result))))
+    (local.set $clip (call $clipEntry))
+    (if (i32.lt_s (local.get $clip) (i32.const 0))
+      (then
+        (global.set $commandCount (local.get $begin))
+        (return (select (i32.const 0) (i32.const -1) (i32.eq (local.get $clip) (i32.const -2))))))
+    (local.set $record (call $reserveCommand))
+    (if (i32.eqz (local.get $record))
+      (then
+        (global.set $commandCount (local.get $begin))
+        (return (i32.const -1))))
+    (i32.store offset=0 (local.get $record) (i32.const 11))
+    (i32.store offset=4 (local.get $record) (local.get $begin))
+    (f32.store offset=12 (local.get $record) (f32.const 1))
+    (i32.store offset=60 (local.get $record) (local.get $clip))
+    (i32.store offset=84 (local.get $record) (call $compositeOp))
+    (i32.store offset=96 (local.get $record) (local.get $filter))
+    (call $compositeReset (i32.const 1) (i32.const 1)))
+
+  ;; ------------------------------------------------------ drawing exports
+  ;;
+  ;; A draw with a shadow records the shadow pass first: the same
+  ;; recording between $shadowOpen and $shadowClose
+  ;; (canvas-2d-shadow.watpart).
+
+  (func (export "fill_rect") (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (local $shadow i32)
+    (local.set $shadow (call $shadowOpen (i32.const 0) (i32.const 1)))
+    (if (i32.gt_s (local.get $shadow) (i32.const 0))
+      (then
+        (call $shadowBoundsRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))
+        (local.set $shadow
+          (call $shadowClose (call $fillRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))))))
+    (if (i32.lt_s (local.get $shadow) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.lt_s (call $drawOpen (i32.const 0)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $compositeBounds (local.get $x) (local.get $y) (local.get $width) (local.get $height) (f64.const 0))
+    (call $drawClose (call $fillRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))))
+
+  (func (export "stroke_rect") (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (local $shadow i32)
+    (local.set $shadow (call $shadowOpen (i32.const 1) (i32.const 0)))
+    (if (i32.gt_s (local.get $shadow) (i32.const 0))
+      (then
+        (call $shadowBoundsRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))
+        (call $shadowBoundsStroke)
+        (local.set $shadow
+          (call $shadowClose (call $strokeRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))))))
+    (if (i32.lt_s (local.get $shadow) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.lt_s (call $drawOpen (i32.const 1)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $compositeBounds (local.get $x) (local.get $y) (local.get $width) (local.get $height) (call $strokeOutset))
+    (call $drawClose (call $strokeRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))))
+
+  (func (export "clear_rect") (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (if (i32.lt_s (call $drawOpen (i32.const 3)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $drawClose (call $clearRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))))
+
+  ;; fill(): $slot 0 the current path, 1 the imported Path2D; $rule 0
+  ;; nonzero, 1 evenodd. A full circle may blur analytically.
+  (func (export "fill_path") (param $slot i32) (param $rule i32) (result i32)
+    (local $shadow i32)
+    (local.set $shadow (call $shadowOpen (i32.const 0) (call $roundShape (local.get $slot) (i32.const 1))))
+    (if (i32.gt_s (local.get $shadow) (i32.const 0))
+      (then
+        (if (i32.lt_s (call $shadowLayerSlot (local.get $slot)) (i32.const 0))
+          (then (local.set $shadow (call $shadowClose (i32.const -1))))
+          (else
+            (call $shadowBoundsPath (local.get $slot))
+            (local.set $shadow (call $shadowClose (call $fillPath (local.get $slot) (local.get $rule))))))))
+    (if (i32.lt_s (local.get $shadow) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.lt_s (call $drawOpen (i32.const 0)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $compositePathBounds (local.get $slot) (f64.const 0))
+    (call $drawClose (call $fillPath (local.get $slot) (local.get $rule))))
+
+  (func (export "stroke_path") (param $slot i32) (result i32)
+    (local $shadow i32)
+    (local.set $shadow (call $shadowOpen (i32.const 1) (i32.const 0)))
+    (if (i32.gt_s (local.get $shadow) (i32.const 0))
+      (then
+        (if (i32.lt_s (call $shadowLayerSlot (local.get $slot)) (i32.const 0))
+          (then (local.set $shadow (call $shadowClose (i32.const -1))))
+          (else
+            (call $shadowBoundsPath (local.get $slot))
+            (call $shadowBoundsStroke)
+            (local.set $shadow (call $shadowClose (call $strokePath (local.get $slot))))))))
+    (if (i32.lt_s (local.get $shadow) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.lt_s (call $drawOpen (i32.const 1)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $compositePathBounds (local.get $slot) (call $strokeOutset))
+    (call $drawClose (call $strokePath (local.get $slot))))
+
+  ;; The drawImage() overloads: (image, dx, dy), (image, dx, dy, dw, dh)
+  ;; and (image, sx, sy, sw, sh, dx, dy, dw, dh).
+  (global $DRAW_IMAGE_AT i32 (i32.const 3))
+  (global $DRAW_IMAGE_SCALED i32 (i32.const 5))
+  (global $DRAW_IMAGE_CROPPED i32 (i32.const 9))
+
+  ;; drawImage(): $form is the overload and $a1 to $a8 its numbers in
+  ;; order; the source rectangle is the whole image and the destination
+  ;; size the image's size unless the overload gives them. $opaque is 1
+  ;; when the source has no alpha; $conversion is the source's color space
+  ;; conversion (record offset 92). Blink shadows an opaque image as a
+  ;; rectangle and any other image with a drop shadow layer that also holds
+  ;; the image (canvas-2d-shadow.watpart).
+  (func $drawImageCall (export "draw_image") (param $source i32) (param $opaque i32) (param $conversion i32)
+    (param $imageWidth f64) (param $imageHeight f64) (param $form i32)
+    (param $a1 f64) (param $a2 f64) (param $a3 f64) (param $a4 f64)
+    (param $a5 f64) (param $a6 f64) (param $a7 f64) (param $a8 f64) (result i32)
+    (local $shadow i32) (local $result i32)
+    (local $sx f64) (local $sy f64) (local $sw f64) (local $sh f64)
+    (local $dx f64) (local $dy f64) (local $dw f64) (local $dh f64)
+    (local.set $sw (local.get $imageWidth)) (local.set $sh (local.get $imageHeight))
+    (local.set $dx (local.get $a1)) (local.set $dy (local.get $a2))
+    (local.set $dw (local.get $imageWidth)) (local.set $dh (local.get $imageHeight))
+    (if (i32.eq (local.get $form) (global.get $DRAW_IMAGE_SCALED))
+      (then (local.set $dw (local.get $a3)) (local.set $dh (local.get $a4))))
+    (if (i32.eq (local.get $form) (global.get $DRAW_IMAGE_CROPPED))
+      (then
+        (local.set $sx (local.get $a1)) (local.set $sy (local.get $a2))
+        (local.set $sw (local.get $a3)) (local.set $sh (local.get $a4))
+        (local.set $dx (local.get $a5)) (local.set $dy (local.get $a6))
+        (local.set $dw (local.get $a7)) (local.set $dh (local.get $a8))))
+    (global.set $imageConversion (local.get $conversion))
+    (local.set $shadow (call $shadowOpen (i32.const 2) (select (i32.const 1) (i32.const 2) (local.get $opaque))))
+    (if (i32.gt_s (local.get $shadow) (i32.const 0))
+      (then
+        (local.set $result (call $drawImage (local.get $source) (local.get $imageWidth) (local.get $imageHeight)
+          (local.get $sx) (local.get $sy) (local.get $sw) (local.get $sh)
+          (local.get $dx) (local.get $dy) (local.get $dw) (local.get $dh)))
+        (if (i32.eq (local.get $result) (i32.const 1)) (then (call $shadowBoundsImage)))
+        (if (i32.lt_s (call $shadowClose (local.get $result)) (i32.const 0)) (then (return (i32.const -1))))
+        ;; The drop shadow layer drew the image: Blink resets an opaque
+        ;; bitmap's alpha over the destination, as after any image.
+        (if (i32.eq (local.get $shadow) (i32.const 2))
+          (then
+            (drop (call $compositeOpen (i32.const 2)))
+            (call $compositeBounds (local.get $dx) (local.get $dy) (local.get $dw) (local.get $dh) (f64.const 0))
+            (return (call $compositeReset (local.get $result) (i32.const 0)))))))
+    (if (i32.lt_s (local.get $shadow) (i32.const 0)) (then (return (i32.const -1))))
+    (if (i32.lt_s (call $drawOpen (i32.const 2)) (i32.const 0)) (then (return (i32.const -1))))
+    (call $compositeBounds (local.get $dx) (local.get $dy) (local.get $dw) (local.get $dh) (f64.const 0))
+    (call $drawClose (call $drawImage (local.get $source) (local.get $imageWidth) (local.get $imageHeight)
+      (local.get $sx) (local.get $sy) (local.get $sw) (local.get $sh)
+      (local.get $dx) (local.get $dy) (local.get $dw) (local.get $dh))))
+
+  ;; ---------------------------------------------------------- ImageBitmap
+  ;;
+  ;; createImageBitmap (Blink ImageBitmap::ParseOptions and the HTML
+  ;; "createImageBitmap" checks): the crop rect and resize options, the
+  ;; source's size, the bitmap's crop and size, and the recording of a
+  ;; bitmap that is not its source's image as it is.
+
+  (global $BITMAP_CROP_WIDTH_ZERO i32 (i32.const -20))
+  (global $BITMAP_CROP_HEIGHT_ZERO i32 (i32.const -21))
+  (global $BITMAP_RESIZE_ZERO i32 (i32.const -22))
+  (global $BITMAP_SOURCE_WIDTH_ZERO i32 (i32.const -23))
+  (global $BITMAP_SOURCE_HEIGHT_ZERO i32 (i32.const -24))
+  (global $BITMAP_NO_NATURAL_SIZE i32 (i32.const -25))
+  ;; The bitmap takes its source's image whole, or a recording of it.
+  (global $BITMAP_WHOLE i32 (i32.const 1))
+  (global $BITMAP_DERIVED i32 (i32.const 2))
+  ;; The geometry at OUTPUT (f64): the crop x, y, width, height, then the
+  ;; bitmap's width and height.
+  (global $BITMAP_CROP_X i32 (i32.const 0))
+  (global $BITMAP_CROP_Y i32 (i32.const 8))
+  (global $BITMAP_CROP_WIDTH i32 (i32.const 16))
+  (global $BITMAP_CROP_HEIGHT i32 (i32.const 24))
+  (global $BITMAP_WIDTH i32 (i32.const 32))
+  (global $BITMAP_HEIGHT i32 (i32.const 40))
+  ;; The ResizeQuality values in their enumeration order.
+  (global $BITMAP_RESIZE_PIXELATED i32 (i32.const 0))
+
+  ;; The crop rect ($hasCrop, its width $cropWidth and height $cropHeight)
+  ;; and the resize sizes ($hasResizeWidth, $hasResizeHeight) before the
+  ;; source is read: RESULT_DONE or a BITMAP_ failure. Chrome names the
+  ;; width for a zero resize height as well.
+  (func (export "bitmap_options_check") (param $hasCrop i32) (param $cropWidth f64) (param $cropHeight f64)
+    (param $hasResizeWidth i32) (param $resizeWidth f64) (param $hasResizeHeight i32) (param $resizeHeight f64) (result i32)
+    (if (local.get $hasCrop)
+      (then
+        (if (f64.eq (local.get $cropWidth) (f64.const 0)) (then (return (global.get $BITMAP_CROP_WIDTH_ZERO))))
+        (if (f64.eq (local.get $cropHeight) (f64.const 0)) (then (return (global.get $BITMAP_CROP_HEIGHT_ZERO))))))
+    (if (i32.or (i32.and (local.get $hasResizeWidth) (f64.eq (local.get $resizeWidth) (f64.const 0)))
+          (i32.and (local.get $hasResizeHeight) (f64.eq (local.get $resizeHeight) (f64.const 0))))
+      (then (return (global.get $BITMAP_RESIZE_ZERO))))
+    (global.get $RESULT_DONE))
+
+  ;; The geometry of a bitmap of a $width x $height source ($natural 0 for
+  ;; an image without natural dimensions): a crop rect with a negative side
+  ;; extends the other way; a resize of one side scales the other in
+  ;; proportion, rounded up in single precision. Writes the geometry
+  ;; (BITMAP_CROP_*, BITMAP_WIDTH, BITMAP_HEIGHT) and returns BITMAP_WHOLE
+  ;; when the bitmap is the source as it is ($flipY 0), BITMAP_DERIVED, or a
+  ;; BITMAP_ failure.
+  (func (export "bitmap_geometry") (param $width f64) (param $height f64) (param $natural i32)
+    (param $hasCrop i32) (param $cropX f64) (param $cropY f64) (param $cropWidth f64) (param $cropHeight f64)
+    (param $hasResizeWidth i32) (param $resizeWidth f64) (param $hasResizeHeight i32) (param $resizeHeight f64)
+    (param $flipY i32) (result i32)
+    (local $outputWidth f64) (local $outputHeight f64)
+    (if (f64.eq (local.get $width) (f64.const 0)) (then (return (global.get $BITMAP_SOURCE_WIDTH_ZERO))))
+    (if (f64.eq (local.get $height) (f64.const 0)) (then (return (global.get $BITMAP_SOURCE_HEIGHT_ZERO))))
+    (if (i32.and (i32.eqz (local.get $natural)) (i32.eqz (i32.and (local.get $hasResizeWidth) (local.get $hasResizeHeight))))
+      (then (return (global.get $BITMAP_NO_NATURAL_SIZE))))
+    (if (i32.eqz (local.get $hasCrop))
+      (then
+        (local.set $cropX (f64.const 0)) (local.set $cropY (f64.const 0))
+        (local.set $cropWidth (local.get $width)) (local.set $cropHeight (local.get $height))))
+    (if (f64.lt (local.get $cropWidth) (f64.const 0))
+      (then (local.set $cropX (f64.add (local.get $cropX) (local.get $cropWidth))) (local.set $cropWidth (f64.neg (local.get $cropWidth)))))
+    (if (f64.lt (local.get $cropHeight) (f64.const 0))
+      (then (local.set $cropY (f64.add (local.get $cropY) (local.get $cropHeight))) (local.set $cropHeight (f64.neg (local.get $cropHeight)))))
+    (local.set $outputWidth (local.get $cropWidth))
+    (local.set $outputHeight (local.get $cropHeight))
+    (if (local.get $hasResizeWidth)
+      (then
+        (local.set $outputWidth (local.get $resizeWidth))
+        (if (i32.eqz (local.get $hasResizeHeight))
+          (then
+            (local.set $outputHeight (f64.ceil (call $single (f64.mul
+              (call $single (f64.div (call $single (local.get $resizeWidth)) (local.get $cropWidth))) (local.get $cropHeight)))))))))
+    (if (local.get $hasResizeHeight)
+      (then
+        (local.set $outputHeight (local.get $resizeHeight))
+        (if (i32.eqz (local.get $hasResizeWidth))
+          (then
+            (local.set $outputWidth (f64.ceil (call $single (f64.mul
+              (call $single (f64.div (call $single (local.get $resizeHeight)) (local.get $cropHeight))) (local.get $cropWidth)))))))))
+    (f64.store offset=$BITMAP_CROP_X (global.get $OUTPUT) (local.get $cropX))
+    (f64.store offset=$BITMAP_CROP_Y (global.get $OUTPUT) (local.get $cropY))
+    (f64.store offset=$BITMAP_CROP_WIDTH (global.get $OUTPUT) (local.get $cropWidth))
+    (f64.store offset=$BITMAP_CROP_HEIGHT (global.get $OUTPUT) (local.get $cropHeight))
+    (f64.store offset=$BITMAP_WIDTH (global.get $OUTPUT) (local.get $outputWidth))
+    (f64.store offset=$BITMAP_HEIGHT (global.get $OUTPUT) (local.get $outputHeight))
+    (if (i32.and (i32.and (i32.and (f64.eq (local.get $cropX) (f64.const 0)) (f64.eq (local.get $cropY) (f64.const 0)))
+          (i32.and (f64.eq (local.get $cropWidth) (local.get $width)) (f64.eq (local.get $cropHeight) (local.get $height))))
+          (i32.and (i32.and (f64.eq (local.get $outputWidth) (local.get $width)) (f64.eq (local.get $outputHeight) (local.get $height)))
+            (i32.eqz (local.get $flipY))))
+      (then (return (global.get $BITMAP_WHOLE))))
+    (global.get $BITMAP_DERIVED))
+
+  ;; Records a bitmap that is not its source's image as it is: the crop
+  ;; ($cropX to $cropHeight, beyond the source's edges transparent) of the
+  ;; $imageWidth x $imageHeight source 0 drawn at $width x $height, flipped
+  ;; vertically for $flipY, sampled for the ResizeQuality $resizeQuality as
+  ;; drawImage() samples with those smoothing settings, in the source's
+  ;; own color space ($conversion none). Returns draw_image's result.
+  (func (export "bitmap_record") (param $opaque i32) (param $conversion i32) (param $imageWidth f64) (param $imageHeight f64)
+    (param $cropX f64) (param $cropY f64) (param $cropWidth f64) (param $cropHeight f64)
+    (param $width f64) (param $height f64) (param $flipY i32) (param $resizeQuality i32) (result i32)
+    (if (local.get $flipY)
+      (then (call $setTransform (f64.const 1) (f64.const 0) (f64.const 0) (f64.const -1) (f64.const 0) (local.get $height))))
+    (if (i32.eq (local.get $resizeQuality) (global.get $BITMAP_RESIZE_PIXELATED))
+      (then (i32.store offset=1444 (global.get $CURRENT) (i32.const 0)))
+      (else (i32.store offset=1448 (global.get $CURRENT) (i32.sub (local.get $resizeQuality) (i32.const 1)))))
+    (call $drawImageCall (i32.const 0) (local.get $opaque) (local.get $conversion) (local.get $imageWidth) (local.get $imageHeight)
+      (global.get $DRAW_IMAGE_CROPPED) (local.get $cropX) (local.get $cropY) (local.get $cropWidth) (local.get $cropHeight)
+      (f64.const 0) (f64.const 0) (local.get $width) (local.get $height)))

@@ -21,9 +21,9 @@ import {
   releaseSharedWebgpuStates,
   render,
 } from "./rasterize.js";
-import { releaseRasterPlan } from "./raster-plan.js";
+import { rasterPlanFailure, releaseRasterPlan } from "./raster-plan.js";
 import { createAnimationController } from "./animations.js";
-import { createAtlasRuntime, emptyGlyphPhaseMilliseconds } from "./atlas.js";
+import { createAtlasRuntime, emptyGlyphPhaseMilliseconds, initializeAtlasRuntime as initializeDefaultAtlasRuntime } from "./atlas.js";
 import { GlyphResourceManager } from "./glyph-resource-manager.js";
 import { createColorGlyphCache } from "./color-glyph-cache.js";
 export {
@@ -34,7 +34,6 @@ export {
 import { createImageCodecRuntime } from "./jpeg.js";
 import { decodeImageResource, UndecodableImageError } from "./image-decode.js";
 import { createWebPDecoder } from "./webp.js";
-import { createJpegXlCodec } from "./jpeg-xl.js";
 import {
   lazyAssetBytes,
   prepareSandomRuntimeOptions,
@@ -55,7 +54,7 @@ import {
 } from "./font-registry.js";
 import { gridTrackCss } from "./grid-tracks.js";
 import { DomCore, sharedDomCore } from "./dom-wasm/core.js";
-import { prepareAuthoredSceneInput, publishDirectSceneInput, releaseAuthoredSceneInput } from "./dom-wasm/direct-scene-input.js";
+import { domPublicationOf, prepareAuthoredSceneInput, publishDirectSceneInput, releaseAuthoredSceneInput } from "./dom-wasm/direct-scene-input.js";
 import { readSceneRowStyle, sceneStyleGeneration } from "./dom-wasm/scene-style.js";
 import { createFontRequestPlan } from "./dom-wasm/font-request-binding.js";
 import {
@@ -140,10 +139,12 @@ import {
   CMD_TEXT_OFFSET_GCOUNT,
   CMD_TEXT_OFFSET_GOFF,
   CMD_TEXT_OFFSET_OPSZ,
-  CMD_TEXT_OFFSET_STYLE,
+  CMD_TEXT_OFFSET_WEIGHT_AND_STYLE,
   CMD_TEXT_OFFSET_UPEM,
   CMD_TEXT_OFFSET_VARIATIONS,
-  CMD_TEXT_OFFSET_WEIGHT,
+  CMD_TEXT_STYLE_MASK,
+  CMD_TEXT_STYLE_SHIFT,
+  CMD_TEXT_WEIGHT_MASK,
   CMD_TEXT_OFFSET_X,
   CMD_TEXT_OFFSET_XFORM,
   CMD_TEXT_OFFSET_Y,
@@ -227,6 +228,7 @@ const RETAINED_EDIT_PATCH = layoutConstant("RETAINED_EDIT_PATCH");
 const RASTER_PLAN_REUSE = Object.fromEntries(["NONE", "TARGET", "SAME"]
   .map((name) => [name, layoutConstant(`RASTER_PLAN_REUSE_${name}`)]));
 const RASTER_PLAN_HEADER_RECORD_COUNT = layoutConstant("RASTER_PLAN_HEADER_RECORD_COUNT");
+const RASTER_PLAN_HEADER_TOTAL = layoutConstant("RASTER_PLAN_HEADER_TOTAL");
 const GLYPH_REQUEST_COUNT = layoutConstant("GLYPH_REQUEST_COUNT");
 const GLYPH_REQUEST_REVISION = layoutConstant("GLYPH_REQUEST_REVISION");
 
@@ -828,7 +830,7 @@ export async function createSceneRendererRuntime({
     }
     return resourceEngineScope;
   }
-  const { prepareImages, prepareImagesSync, registerDecodedImage, canvasImageEntry, releasePixels } =
+  const { prepareImages, prepareImagesSync, unresolvedRows, registerDecodedImage, canvasImageEntry, releasePixels } =
     createImageResourceBinding({
       core,
       ensureScope: ensureResourceScope,
@@ -1453,13 +1455,6 @@ export async function createSceneRendererRuntime({
 
 
   // A synchronous layout can precede the host's decode completion.
-  function hasUnresolvedImage(row) {
-    const unresolved = (layer) => layer.src && layer.imageIndex === undefined;
-    return Boolean(row.src) && row.imageIndex === undefined ||
-      row.resolvedBackgroundImages?.some(unresolved) === true ||
-      row.resolvedMasks?.some(unresolved) === true;
-  }
-
   // render()'s `images` option wants imageIndex -> { width, height, pixels }
   // (RGBA8) for the CMD_IMAGE GPU-texture-per-draw upload. The decoded
   // image cache already holds every registered image, keyed by the same
@@ -1616,10 +1611,10 @@ export async function createSceneRendererRuntime({
     // The command places the atlas entry's bounds on the engine's box: the
     // two measure the same outline, so they agree to the rounding of the
     // engine's f32 box (see COLOR_GLYPH_BOX_TOLERANCE).
-    const bounds = svgPathBboxSync(def.pathDef, def.fillRule);
+    const bounds = svgPathBboxSync(def.pathDef);
     const measured = [bounds.xMin, bounds.yMin, bounds.xMax, bounds.yMax];
-    // The atlas measures a sliver of (near) zero area as an empty shape,
-    // which has no coverage to stretch (Noto Color Emoji U+1F602 has one,
+    // A fill whose box has no area measures as zero bounds and has no
+    // coverage to stretch (Noto Color Emoji U+1F602 has one,
     // an 18-unit two-curve contour enclosing ~0 area).
     const atlasEmpty = measured.every((value) => value === 0);
     for (let corner = 0; corner < 4 && !atlasEmpty; corner++) {
@@ -1650,11 +1645,13 @@ export async function createSceneRendererRuntime({
     return { pathDef, fillRule, stroke };
   }
 
-  function svgPathBboxSync(pathDef, fillRule) {
-    return sharedSvgPathAtlas.measurePathBoundsSync(pathDef, fillRule);
+  function svgPathBboxSync(pathDef) {
+    return sharedSvgPathAtlas.measurePathBoundsSync(pathDef);
   }
 
-  function nativePathRequests(snapshot = null) {
+  // `definitionOf`: null reads each path's definition from this core; the
+  // plan inputs of another core give the definitions that came with them.
+  function nativePathRequests(snapshot = null, definitionOf = null) {
     if (snapshot === null) {
       snapshot = new Uint8Array(engine.memory.buffer,
         engine.exports.glyph_request_table_base(),
@@ -1666,16 +1663,21 @@ export async function createSceneRendererRuntime({
       const size = glyphRequestRowByteSize(view, offset);
       if (view.getUint16(offset + GLYPH_REQUEST_KIND, true) === GLYPH_REQUEST_KIND_PATH) {
         const pathIndex = view.getUint32(offset + GLYPH_REQUEST_PATH_INDEX, true);
-        // Color glyph and text stroke slots are the engine's; the core
-        // writes their definitions from its current slots.
-        const source = engine.exports.path_index_source(pathIndex);
-        const engineSlot = source === PATH_SOURCE_COLOR_GLYPH || source === PATH_SOURCE_TEXT_STROKE;
-        const definition = engineSlot ? core.svgPathDefinition(pathIndex) : svgPathDefinitionCurrent(pathIndex);
+        let definition;
+        if (definitionOf !== null) {
+          definition = definitionOf(pathIndex);
+        } else {
+          // Color glyph and text stroke slots are the engine's; the core
+          // writes their definitions from its current slots.
+          const source = engine.exports.path_index_source(pathIndex);
+          const engineSlot = source === PATH_SOURCE_COLOR_GLYPH || source === PATH_SOURCE_TEXT_STROKE;
+          definition = engineSlot ? core.svgPathDefinition(pathIndex) : svgPathDefinitionCurrent(pathIndex);
+        }
         requests.push({
           ...definition,
           pathIndex,
           screenSize: view.getFloat64(offset + GLYPH_REQUEST_PATH_SCREEN_SIZE, true),
-          coverage: view.getUint16(offset + GLYPH_REQUEST_PATH_COVERAGE, true) !== 0,
+          coverage: view.getUint16(offset + GLYPH_REQUEST_PATH_COVERAGE, true),
         });
       }
       offset += size;
@@ -1755,8 +1757,8 @@ export async function createSceneRendererRuntime({
   // Native request rows already include draw transforms, clip masks and
   // density: they are every path entry the frame draws, so the frame begins
   // here and the atlas may free the entries it leaves unused.
-  async function buildSvgPathRenderResources(requestSnapshot) {
-    const requests = nativePathRequests(requestSnapshot);
+  async function buildSvgPathRenderResources(requestSnapshot, definitionOf = null) {
+    const requests = nativePathRequests(requestSnapshot, definitionOf);
     if (requests.length) {
       sharedSvgPathAtlas.beginFrame();
       await sharedSvgPathAtlas.ensurePaths(requests);
@@ -1910,6 +1912,15 @@ export async function createSceneRendererRuntime({
   // A render surface's frame names the row revision its rows hold: the
   // core publishes DOM-backed rows as that revision restated them.
   function publishCoreFrame(nodes, patchIndex = null, rowRevision = 0) {
+    // The rows of a DOM publication: the core publishes them at the
+    // publication's row revision and resolves their images itself.
+    const domPublication = domPublicationOf(nodes);
+    if (domPublication !== null) {
+      const frame = core.engineRecordFramePublish(domPublication.handle, ensureResourceScope(), patchIndex ?? -1, sceneGeneration);
+      if (frame === null) return false;
+      frame.patchIndex = patchIndex;
+      return frame;
+    }
     const publication = publishDirectSceneInput(core, nodes, patchIndex, rowRevision);
     if (publication === 0) return false;
     let imageCount = 0;
@@ -3153,11 +3164,13 @@ export async function createSceneRendererRuntime({
         const paintArtifact = capturePaintRecord(core, {
           commands: { pointer: engine.exports.command_buffer_base(), length: bytes },
           glyphs: { pointer: engine.exports.glyph_buffer_base(), length: engine.exports.glyph_bytes() },
+          scrollTable: { pointer: engine.exports.scroll_table_base(), length: engine.exports.scroll_table_size() },
           nodes,
           textRuns: currentTextBatch.runSpans(),
           sceneChildren: scene.nodes.map((node) => node.children ?? []),
           width: scene.width,
           height: scene.height,
+          deviceScale: 1,
         });
         commandDecodeWork.commands += paintArtifact.commandCount;
         return { paintArtifact, nodes };
@@ -3479,13 +3492,14 @@ export async function createSceneRendererRuntime({
           clusters,
           fontSize,
           unitsPerEm,
-          fontWeight: emitted.view.getUint8(byteOffset + CMD_TEXT_OFFSET_WEIGHT) * 100,
+          fontWeight: emitted.view.getUint16(byteOffset + CMD_TEXT_OFFSET_WEIGHT_AND_STYLE, true) & CMD_TEXT_WEIGHT_MASK,
           // The variation instance of the glyph outlines: the optical size
           // (CSS px) the face was shaped at, whether font-optical-sizing
           // is none, and the font-variation-settings pairs.
           opticalSize: emitted.view.getFloat32(byteOffset + CMD_TEXT_OFFSET_OPSZ, true),
           ...textVariationControl(engine, emitted.view.getUint16(byteOffset + CMD_TEXT_OFFSET_VARIATIONS, true)),
-          fontStyle: emitted.view.getUint8(byteOffset + CMD_TEXT_OFFSET_STYLE) === 1
+          fontStyle: ((emitted.view.getUint16(byteOffset + CMD_TEXT_OFFSET_WEIGHT_AND_STYLE, true) >> CMD_TEXT_STYLE_SHIFT) &
+              CMD_TEXT_STYLE_MASK) === 1
             ? "italic"
             : "normal",
           font: fontIdentityForDocument(fontIndex, sceneDocument),
@@ -3770,6 +3784,19 @@ export async function createSceneRendererRuntime({
   // Writes one row of `wordsPerRow` u32 words per range into an engine
   // allocation, passes its address to `use`, frees it, and returns what
   // `use` returned.
+  // Calls `use` with a core table of the row indices `rows` and its count.
+  function withFrameCommandRows(rows, use) {
+    const indices = [...rows];
+    const table = engine.exports.abi_malloc(Math.max(1, indices.length) * 4);
+    if (table === 0) throw new Error(`frame command row table allocation rejected ${indices.length} rows`);
+    try {
+      new Uint32Array(engine.memory.buffer, table, indices.length).set(indices);
+      return use(table, indices.length);
+    } finally {
+      engine.exports.abi_free(table);
+    }
+  }
+
   function withRasterPlanRangeTable(ranges, wordsPerRow, rowWords, use) {
     const table = engine.exports.abi_malloc(ranges.length * wordsPerRow * 4);
     if (table === 0) {
@@ -3816,13 +3843,6 @@ export async function createSceneRendererRuntime({
       sampledLayout,
       capturePaintArtifact = false,
       captureTextGeometry = false,
-      // Whether the caller reads the coordinates of this frame's text
-      // geometry artifact. A caller that keeps the text geometry it
-      // presented (a scroll frame) passes false: the engine may then
-      // replay commands whose sticky scopes moved, whose bytes, and so
-      // the kept artifact, carry the sticky offsets of the walk that wrote
-      // them. A later frame that reads the artifact walks again.
-      textGeometryArtifactRead = true,
       authoritativeDirtyTiles = false,
       graphicsBackend = "auto",
       resolveResource = null,
@@ -3866,14 +3886,20 @@ export async function createSceneRendererRuntime({
       // geometry capture (`textCapture`, geometry_text_capture), which the
       // caller releases (geometry_text_release).
       textCapture: textCaptureRequested = false,
+      // Called with { plan, commands } views after the raster plan is
+      // prepared; the views are valid only during the call.
+      onRasterPlan = null,
       ...rasterOptions
     } = renderOptions;
+    // A frame whose raster plan another renderer draws (onRasterPlan) plans
+    // no device coverage draw: that renderer draws every path from its
+    // field. The
+    // setting is the core's, so each render states its own.
+    core.exports.svg_path_device_coverage_set(onRasterPlan === null ? 1 : 0);
     const textOperationsRequired = captureTextGeometry;
     // A selection reads the node markers to find the subtree's commands.
     const captureNodeMarkers = capturePaintArtifact || textOperationsRequired || selectedSceneIndex !== null;
     // Only coordinate inspection requires bytes with current sticky offsets.
-    const artifactCoordinatesRead = capturePaintArtifact ||
-      (captureTextGeometry && textGeometryArtifactRead);
     validateLayoutNodeCapacity(layoutNodeCapacity);
     // A canvas that reads an SVG image rasters it at the device scale of
     // the last frame (svgImageDensity), and the broken image icon takes its
@@ -4017,7 +4043,12 @@ export async function createSceneRendererRuntime({
     let globalPreparation = previous?.globalPreparation ?? false;
     const resolveRows = async (rows) => {
       visitedNodeCount += rows.length;
-      const resources = await prepareImages(resolveFontIndices(rows),
+      // The images of a DOM publication are those of all its rows, which
+      // the core resolves when it publishes them; the host supplies them.
+      if (domPublicationOf(rows) !== null) {
+        await prepareImages(scene.nodes, resolveResource, scene.imageSources, onImageLoadError);
+      }
+      const resources = domPublicationOf(rows) !== null ? rows : await prepareImages(resolveFontIndices(rows),
         resolveResource, scene.imageSources, onImageLoadError);
       const pathStartedAt = svgPathStageTimings ? hostNow() : 0;
       const withPaths = await prepareSvgPathResources(
@@ -4106,9 +4137,7 @@ export async function createSceneRendererRuntime({
       for (const index of forceGenerationNodeIndices ?? []) {
         patchIndices.add(index);
       }
-      for (let index = 0; index < written.nodes.length; index++) {
-        if (hasUnresolvedImage(written.nodes[index])) patchIndices.add(index);
-      }
+      for (const index of unresolvedRows(written.nodes)) patchIndices.add(index);
       const indices = [...patchIndices];
       const resolved = indices.length === 0 ? [] : await resolveRows(
         indices.map((index) => scene.nodes[index]),
@@ -4182,21 +4211,6 @@ export async function createSceneRendererRuntime({
         }
       }
       sparse &&= written === true;
-      if (sparse) {
-        sparse = engine.exports.retained_frame_begin(
-          nodes.length,
-          scene.width,
-          scene.height,
-        ) === 1;
-        if (sparse) {
-          for (const index of changed) {
-            if (engine.exports.retained_frame_validate_node(index) !== 1) {
-              sparse = false;
-              break;
-            }
-          }
-        }
-      }
     }
     if (pageRowsHeld) {
       nodes = previous.nodes;
@@ -4207,9 +4221,6 @@ export async function createSceneRendererRuntime({
     // Restore this frame's native modes after that shared-engine boundary.
     engine.exports.set_device_scale(1);
     engine.exports.set_paint_artifact_capture(captureNodeMarkers ? 1 : 0);
-    engine.exports.set_artifact_coordinates_read(
-      artifactCoordinatesRead ? 1 : 0,
-    );
     engine.exports.set_retained_frame_enabled(
       renderWriteOwner !== null ? 1 : 0,
     );
@@ -4237,31 +4248,27 @@ export async function createSceneRendererRuntime({
     // The engine marks damage in the raster target's tiles from here to
     // the merge below, with no await between.
     const engineTileSize = writeTileGrid(scene, pxW, pxH, deviceScale, visibleRectangle);
-    // Publication restores authored values. Sample animations before comparing
-    // their paint values with the previous frame's sampled command state.
-    if (sparse) {
-      for (const index of changed) {
-        if (engine.exports.retained_frame_node(index) !== 1) {
-          sparse = false;
-          break;
-        }
-      }
-    }
     const emissionReusesBefore = engine.exports.emission_reuse_count();
-    let bytes = sparse ? engine.exports.retained_frame_end() : -1;
-    const retainedCommands = bytes >= 0;
     // The document's page count at this page height, and the page shown:
     // the requested one, or the last page when the document is shorter.
     let pageCount = 0;
     let pageIndex = 0;
     // Scene indices of the nodes on other pages.
     let offPageNodes = [];
-    if (!retainedCommands) {
-      if (page === null) {
-        bytes = engine.exports.emit_commands(nodes.length);
-      } else {
-        ({ bytes, pageCount, pageIndex, offPageNodes } = emitPageCommands(scene, nodes, page, renderWriteOwner));
-      }
+    let bytes;
+    let retainedCommands = false;
+    if (page === null) {
+      // The core decides the frame's commands (frame_commands): the
+      // retained frame transaction over the changed rows when the frame
+      // may take it, else a layout and emission. The viewport is the tile
+      // grid's (tile_grid_write), which every emission of the shared engine
+      // lays out at, so a replay compares equal viewports.
+      bytes = withFrameCommandRows(sparse ? changed : [], (rows, rowCount) =>
+        engine.exports.frame_commands(nodes.length, Math.trunc(scene.width), Math.trunc(scene.height), rows, rowCount,
+          sparse ? 1 : 0));
+      retainedCommands = engine.exports.frame_commands_retained() === 1;
+    } else {
+      ({ bytes, pageCount, pageIndex, offPageNodes } = emitPageCommands(scene, nodes, page, renderWriteOwner));
     }
     // The layout requested registry fallback faces (decision 7): load and
     // answer them, then lay out and paint the frame again in full, so that
@@ -4532,11 +4539,13 @@ export async function createSceneRendererRuntime({
         ? capturePaintRecord(core, {
           commands: new Uint8Array(cmdView.buffer, cmdView.byteOffset, bytes),
           glyphs: glyphBuffer,
+          scrollTable: { pointer: engine.exports.scroll_table_base(), length: engine.exports.scroll_table_size() },
           nodes,
           textRuns: frameTextRuns,
           sceneChildren: scene.nodes.map((node) => node.children ?? []),
           width: scene.width,
           height: scene.height,
+          deviceScale,
         })
         : null;
       if (paintArtifact !== null) commandDecodeWork.commands += paintArtifact.commandCount;
@@ -4729,8 +4738,13 @@ export async function createSceneRendererRuntime({
             canRescroll &&
             engine.exports.raster_plan_rescroll(
                 previous.rasterPlan.plan,
+                engine.exports.glyph_buffer_size(),
                 scrollTableBase,
+                scrollTableSize,
                 engine.exports.gradient_stop_pool_base(),
+                // The engine's own stops: a color glyph layer's lie outside
+                // the pool (raster_plan_prepare).
+                0xFFFFFFFF,
                 scrollbarTable,
                 scrollbarRowCount,
               ) === 1
@@ -4781,8 +4795,13 @@ export async function createSceneRendererRuntime({
             pxH,
             deviceScale,
             renderContext.renderMode === "high-dynamic-range" ? 1 : 0,
+            engine.exports.glyph_buffer_size(),
             scrollTableBase,
+            scrollTableSize,
             engine.exports.gradient_stop_pool_base(),
+            // The engine's own stops: a color glyph layer's lie outside the
+            // pool (raster_plan_prepare).
+            0xFFFFFFFF,
             visibleRectangle?.x ?? 0,
             visibleRectangle?.y ?? 0,
             visibleRectangle?.width ?? scene.width,
@@ -4791,9 +4810,7 @@ export async function createSceneRendererRuntime({
             scrollbarRowCount,
           );
           if (plan === 0) {
-            throw new Error(
-              `raster_plan_prepare rejected ${bytes} command bytes at revision ${commandRevision}`,
-            );
+            throw rasterPlanFailure(engine.exports, `${bytes} command bytes at revision ${commandRevision}`);
           }
           rasterPlanRangesReplanned = 1;
           rasterPlanCommandsReplanned = rasterPlanRecordCount(plan);
@@ -4813,6 +4830,42 @@ export async function createSceneRendererRuntime({
       } finally {
         if (scrollbarTable !== 0) engine.exports.abi_free(scrollbarTable);
       }
+      if (onRasterPlan !== null) {
+        const planBytes = new DataView(engine.memory.buffer)
+          .getUint32(rasterPlan.plan + RASTER_PLAN_HEADER_TOTAL, true);
+        onRasterPlan({
+          plan: new Uint8Array(engine.memory.buffer, rasterPlan.plan, planBytes),
+          // The inputs raster_plan_prepare builds the plan from, in its
+          // stream order.
+          commands: new Uint8Array(engine.memory.buffer, engineCommandBase, bytes),
+          glyphs: glyphBuffer,
+          scrollTable: new Uint8Array(scrollTable.buffer, scrollTable.byteOffset, scrollTable.byteLength),
+          gradientStops: gradientStopPool,
+          scrollbarRows: new Uint8Array(scrollbarRows.buffer, 0, scrollbarRowCount * RASTER_PLAN_SCROLLBAR_ROW_SIZE),
+          resourceRequests: textPublication.requestSnapshot,
+          commandRevision,
+          // The raster target of the plan.
+          configuration: {
+            width: pxW,
+            height: pxH,
+            deviceScale,
+            renderMode: renderContext?.renderMode === "high-dynamic-range" ? 1 : 0,
+            visibleRectangle: {
+              x: visibleRectangle?.x ?? 0,
+              y: visibleRectangle?.y ?? 0,
+              width: visibleRectangle?.width ?? scene.width,
+              height: visibleRectangle?.height ?? scene.height,
+            },
+            background: rasterOptions.background ?? RENDER_BG,
+            textThickening: rasterOptions.textThickening ?? { lightInk: 0, darkInk: 0 },
+          },
+          // The image entries by image index, and the renderer core that
+          // holds the engine's fonts and paths.
+          images,
+          exports: engine.exports,
+          memory: engine.memory,
+        });
+      }
       // Scroll offsets come from the frame snapshot above. Gradient bytes are
       // already owned by the retained raster plan. The work counters are
       // read before the raster await: another render can prepare during it
@@ -4827,7 +4880,13 @@ export async function createSceneRendererRuntime({
         textRunsRebuilt: textPreparationWork.runsRebuilt -
           textPreparationBefore.runsRebuilt,
       };
-      result = renderContext
+      // A plan-only context draws nothing: another renderer draws the
+      // plan's inputs. It retains no raster state to diff
+      // against, so the whole frame is its damage: the surface delivers the
+      // frame, and its geometry becomes the presented geometry.
+      result = renderContext?.kind === "plan"
+        ? { device: null, textureImage: null, dirtyRects: [{ x: 0, y: 0, w: pxW, h: pxH }] }
+        : renderContext
         ? await render(renderContext, {
           background: RENDER_BG,
           glyphBuffer,
@@ -5142,8 +5201,18 @@ export async function createSceneRendererRuntime({
     renderPrecision = undefined,
     glyphResourceManager = getDefaultGlyphResourceManager(),
     layoutNodeCapacity = Infinity,
+    // The frame surface of the render surface that renders with this
+    // renderer: its DOM core, animation owner and track table, under which
+    // the surface declares its CSS transitions, and the settlement of their
+    // engine events (frame_animation_settle).
+    frameAnimations = undefined,
+    settleAnimationEvents = undefined,
   }) {
     validateLayoutNodeCapacity(layoutNodeCapacity);
+    if (frameAnimations !== undefined && frameAnimations.core?.memory !== engine.memory) {
+      throw new Error("The frame surface's animations need the engine of its document's core: render a document " +
+        "with the scene renderer runtime of its core (createSandomDOM({ sceneRendererRuntime }))");
+    }
     if (
       selectedGraphicsDevice !== null &&
       (typeof selectedGraphicsDevice?.createBuffer !== "function" ||
@@ -5194,7 +5263,6 @@ export async function createSceneRendererRuntime({
     let previousStyleGeneration = 0;
     let previousSceneNodes = null;
     let previousPublicationRevision;
-    let previousBoxes = null;
     let automaticTransitionsActive = false;
     const animationEventListeners = new Set();
     const animations = createAnimationController(engine, {
@@ -5204,43 +5272,8 @@ export async function createSceneRendererRuntime({
       // The engine write token is this controller, so the buffer holds
       // this renderer's rows while it is the engine write owner.
       ownsLayoutRows: () => engineWriteOwner === animations,
+      ...(frameAnimations === undefined ? {} : { frameAnimations, settleEvents: settleAnimationEvents }),
     });
-    // The transitions a style change starts on one node: its node of the
-    // last rendered scene, with that scene's box, against its node of the
-    // next scene. Null when the node declares no transitions or was not a
-    // DOM-backed box (it has no before-change style).
-    function planNodeTransitions(previousNode, nextNode, box) {
-      if (!previousNode || !nextNode?.transitionDefinitions?.length) return null;
-      // A DOM-backed box's values live in its immutable native record.
-      // Both endpoints come from record bytes, never from the engine
-      // buffer: it is shared, and a synchronous layout getter since the
-      // preceding frame has rewritten it with the after-change scene. A
-      // serialization taken while the element declared transitions
-      // carries its record copy; one taken before (the transition
-      // declared with the change) is read from its publication, live
-      // until the next frame supersedes it.
-      if (previousNode._coreRecord === undefined && !usesCoreRecord(previousNode)) return null;
-      const previousRecord = previousNode._coreRecord ??
-        previousNode._corePublication.core.engineRecordCopy(
-          previousNode._corePublication.boxes[previousNode._corePublicationIndex].stableId,
-          previousNode._corePublication.boxes[previousNode._corePublicationIndex].sourceRevision,
-        );
-      // The record folds the transform list into one affine, which CSS
-      // cannot interpolate component-wise, so the CSS form the
-      // serializations captured (serialize.js) comes along.
-      // Both records leave out the effects of the running transitions that
-      // computed resolution applies (engine_record_after_change): the
-      // planner compares the styles that the transitions run between.
-      return animations.planTransitions({
-        previousRecord,
-        nextRecord: nextNode._coreRecord,
-        box,
-        previousTransform: previousNode.transform,
-        nextTransform: nextNode.transform,
-        definitions: nextNode.transitionDefinitions,
-        pseudoElement: nextNode.pseudoElement ?? "",
-      });
-    }
     async function renderFrame(scene, renderOptions, readback) {
       await ready;
       // Serialize renders across every renderer sharing this runtime's
@@ -5340,96 +5373,16 @@ export async function createSceneRendererRuntime({
           changedNodeIndices.add(mutationNodeIndex);
         }
       }
-      // A style change that a synchronous style or layout read resolved
-      // (render-surface.js, _takeSyncLayout) happened at that read's time:
-      // the running transitions it interrupts are sampled there. A
-      // transition that the change starts is pending until this frame, and
-      // this frame's time is its start time, as in Chrome (Web Animations 1,
-      // section 4.4.4). Without such a read, the render that first resolves
-      // the change is both times; the previous presented frame may be
-      // arbitrarily old.
+      // The transitions a style change starts are the frame surface's
+      // (frame_transitions_update): it declares them under this renderer's
+      // owner before this frame writes its rows, which still hold the
+      // before-change values (a transform's resolved matrix, which a
+      // reversal compares), at this scene's node indices.
       const renderTime = renderOptions.timeMilliseconds ?? hostNow();
-      const transitionChangeTime =
-        renderOptions.transitionChangeTimeMilliseconds ?? renderTime;
-      // The transitions this style change starts, collected before any is
-      // declared: the running ones they interrupt are brought to the
-      // change's time first (below). The engine decides them from the
-      // node's records (planNodeTransitions).
-      const declarations = [];
-      if (previousSceneNodes !== null && changedNodeIndices?.size) {
-        for (const nodeIndex of changedNodeIndices) {
-          // A node the last scene did not hold plans from the style a read
-          // kept of it (render-surface.js, _planPendingTransitions).
-          const plan = planNodeTransitions(
-            previousSceneNodes[nodeIndex] ?? renderOptions.readBaseline?.(nodeIndex) ?? undefined,
-            scene.nodes[nodeIndex],
-            previousBoxes[nodeIndex],
-          );
-          if (plan === null) continue;
-          for (const propertyName of plan.unanimated) {
-            renderOptions.onTransitionPropertyUnanimated?.({ nodeIndex, propertyName });
-          }
-          for (const transition of plan.transitions) {
-            // A transition that a script already holds (a pending
-            // CSSTransition, which a read between frames created) runs on
-            // that object's identity and timing.
-            const held = renderOptions.heldTransition?.(nodeIndex, transition.propertyName) ?? null;
-            declarations.push({
-              nodeIndex,
-              planned: transition,
-              timing: {
-                duration: transition.definition.duration,
-                delay: transition.definition.delay,
-                easing: transition.definition.easing,
-                startTime: renderTime,
-                startValue: transition.startValue,
-                ...held?.timing,
-              },
-              declarationOptions: held === null ? {} : {
-                animationId: held.animationId,
-                trackGeneration: held.trackGeneration,
-              },
-            });
-          }
-        }
-      }
-      // css-transitions-1 §3: a style change sees the running transitions
-      // at its own time. Before a declaration interrupts one, the tracks
-      // advance to that time: one whose end it reaches completes with
-      // transitionend and the new transition starts from its end value with
-      // its full duration; a running one is interrupted, or reversed with
-      // its shortening factor, at its value at that time.
-      if (
-        declarations.some(({ nodeIndex, planned }) =>
-          animations.hasEffect(nodeIndex, planned.propertyName)
-        )
-      ) {
-        animations.advance(transitionChangeTime);
-      }
-      // Each transition reaches the caller's onTransitionStarted as it is
-      // declared: after the cancel of the transition it replaces, which the
-      // declaration reports, and before its own events, which this frame's
-      // tick reports (a reversal of a transition that has not progressed
-      // has no duration left, and starts and ends in that tick).
-      for (const { nodeIndex, planned, timing, declarationOptions } of declarations) {
-        const transition = animations.startPlannedTransition(nodeIndex, planned, timing, {
-          ...declarationOptions,
-          changeTime: transitionChangeTime,
-        });
-        renderOptions.onTransitionStarted?.({
-          nodeIndex,
-          propertyName: planned.propertyName,
-          ...timing,
-          duration: transition.duration,
-          endValue: planned.endValue,
-          trackStartValue: transition.start,
-          animationId: transition.animationId,
-          engineHandle: transition,
-        });
-      }
       let animationTickResult = null;
       let animationTickMilliseconds = null;
       const callerPrepareEngine = renderOptions.prepareEngine;
+      renderOptions.prepareTransitions?.();
       const result = await renderScenePixels(scene, deviceScale, {
         ...renderOptions,
         readback,
@@ -5452,8 +5405,7 @@ export async function createSceneRendererRuntime({
           const preparation = callerPrepareEngine?.(state) ?? {};
           if (
             renderOptions.timeMilliseconds !== undefined ||
-            automaticTransitionsActive ||
-            declarations.length > 0
+            automaticTransitionsActive
           ) {
             animationTickMilliseconds = renderTime;
             animationTickResult = animations.tick(animationTickMilliseconds);
@@ -5468,13 +5420,13 @@ export async function createSceneRendererRuntime({
           // reads its start from these values after another renderer's
           // rows fill the buffer.
           animations.captureLiveValues();
+          renderOptions.transitionsLaidOut?.();
         },
         renderContext: context,
         visibleRectangle,
       });
       previousSceneNodes = scene.nodes;
       previousPublicationRevision = scene.publicationRevision;
-      previousBoxes = result.boxes;
       automaticTransitionsActive =
         (animationTickResult?.liveTrackCount ?? 0) > 0;
       return {
@@ -5516,7 +5468,6 @@ export async function createSceneRendererRuntime({
         if (!densityOnlyResize) {
           previousNodeSignatures = null;
           previousSceneNodes = null;
-          previousBoxes = null;
           automaticTransitionsActive = false;
         }
       },
@@ -5643,34 +5594,15 @@ export async function createSceneRendererRuntime({
         if (shutDown) throw new Error("persistent scene renderer is shut down");
         return animations.sampleThrough(trackIndex, timeMilliseconds);
       },
-      // The transitions that the style change since the last frame starts
-      // on one node of a scene a read between frames serialized:
-      // `previousIndex` is the node's index in the last rendered scene. It
-      // only plans; the next frame plans the same change and declares it.
-      planStyleChangeTransitions(previousIndex, nextNode) {
+      // The computed sample of track `trackIndex` at `timeMilliseconds` (a
+      // CSS transition's, which its frame surface declared).
+      captureTrackSamples(trackIndex, timeMilliseconds) {
         if (shutDown) throw new Error("persistent scene renderer is shut down");
-        if (previousSceneNodes === null) return [];
-        return planNodeTransitions(
-          previousSceneNodes[previousIndex],
-          nextNode,
-          previousBoxes[previousIndex],
-        )?.transitions ?? [];
+        animations.captureTrackSamples(trackIndex, timeMilliseconds);
       },
-      // The transitions from a before-change style that a read kept of a
-      // node the last rendered scene did not hold.
-      planTransitionsFrom(previousNode, nextNode) {
-        if (shutDown) throw new Error("persistent scene renderer is shut down");
-        return planNodeTransitions(previousNode, nextNode, undefined)?.transitions ?? [];
-      },
-      declareTransitionTrack(nodeIndex, propertyName, keyframes, timing, declarationOptions = {}) {
-        if (shutDown) throw new Error("persistent scene renderer is shut down");
-        return animations.declareTransitionTrack(
-          nodeIndex,
-          propertyName,
-          keyframes,
-          timing,
-          declarationOptions,
-        );
+      // Whether this renderer's rows fill the engine's layout buffer.
+      get ownsAnimationRows() {
+        return engineWriteOwner === animations;
       },
       tick(timeMilliseconds) {
         if (shutDown) throw new Error("persistent scene renderer is shut down");
@@ -5678,21 +5610,6 @@ export async function createSceneRendererRuntime({
       },
       remapAnimations(indexMap) {
         if (shutDown) throw new Error("persistent scene renderer is shut down");
-        if (previousSceneNodes !== null) {
-          const remappedPreviousSceneNodes = [];
-          for (const [previousIndex, nextIndex] of indexMap) {
-            remappedPreviousSceneNodes[nextIndex] =
-              previousSceneNodes[previousIndex];
-          }
-          previousSceneNodes = remappedPreviousSceneNodes;
-          if (previousBoxes !== null) {
-            const remappedPreviousBoxes = [];
-            for (const [previousIndex, nextIndex] of indexMap) {
-              remappedPreviousBoxes[nextIndex] = previousBoxes[previousIndex];
-            }
-            previousBoxes = remappedPreviousBoxes;
-          }
-        }
         return animations.remapNodes(indexMap);
       },
       onAnimationEvent(listener) {
@@ -5760,6 +5677,91 @@ export async function createSceneRendererRuntime({
     });
   }
 
+  // The image entries of plan inputs that another core prepared
+  // (renderPlanInputs), at that core's image indices; null releases one.
+  function setPlanImage(imageIndex, entry) {
+    if (entry === null) {
+      imagePixelsByIndex.delete(imageIndex);
+      engine.exports.raster_resource_table_release(RASTER_RESOURCE_IMAGE, imageIndex);
+      return;
+    }
+    imagePixelsByIndex.set(imageIndex, entry);
+  }
+
+  // Prepares and draws one frame of plan inputs that another core
+  // prepared. The frame's streams, in the engine's records, are in this
+  // runtime's core: `frame.pointer(stream)` and `frame.length(stream)`
+  // give each one in stream order (commands, glyphs, scroll table,
+  // gradient stops, scrollbar rows, resource requests); the glyph buffer
+  // is already in the engine. `frame.pathDefinition(pathIndex)` gives the
+  // definition of each SVG path that came with the frame. `readback` selects the render's
+  // pixel readback, as for render(). The render context is the runtime's
+  // context of the frame's raster size.
+  function renderPlanInputs(frame) {
+    return withRenderContext(frame.configuration.width, frame.configuration.height,
+      (renderContext) => renderPlanInputsIn(renderContext, frame));
+  }
+
+  async function renderPlanInputsIn(renderContext, frame) {
+    const { configuration, commandRevision } = frame;
+    const bytes = (stream) => new Uint8Array(engine.memory.buffer, frame.pointer(stream), frame.length(stream));
+    const requestSnapshot = bytes(5).slice();
+    const glyphResourceManager = getDefaultGlyphResourceManager();
+    const glyphLease = await glyphResourceManager.acquirePublication(requestSnapshot, {
+      generationBackend: glyphGenerationBackend(renderContext), atlasRuntime,
+    });
+    let colorGlyphFrame = null;
+    let plan = 0;
+    let scrollbarTable = 0;
+    try {
+      colorGlyphFrame = colorGlyphCache.prepare(bytes(0), frame.length(0), configuration.deviceScale);
+      synchronizeImageRasterResources();
+      const svgPathAtlas = await buildSvgPathRenderResources(requestSnapshot, frame.pathDefinition);
+      const images = colorGlyphFrame === null
+        ? imagePixelsByIndex
+        : await colorGlyphCache.imagesFor(colorGlyphFrame, renderContext, imagePixelsByIndex);
+      const scrollbarBytes = frame.length(4);
+      if (scrollbarBytes !== 0) {
+        scrollbarTable = engine.exports.abi_malloc(scrollbarBytes);
+        if (scrollbarTable === 0) throw new Error(`raster scrollbar table allocation rejected ${scrollbarBytes} bytes`);
+        new Uint8Array(engine.memory.buffer, scrollbarTable, scrollbarBytes).set(bytes(4));
+      }
+      glyphLease.bindRasterResources();
+      bindPathRasterAtlas(svgPathAtlas);
+      const visible = configuration.visibleRectangle;
+      plan = engine.exports.raster_plan_prepare(
+        frame.pointer(0), frame.length(0), commandRevision,
+        configuration.width, configuration.height, configuration.deviceScale, configuration.renderMode,
+        frame.length(1), frame.pointer(2), frame.length(2), frame.pointer(3), frame.length(3),
+        visible.x, visible.y, visible.width, visible.height,
+        scrollbarTable, scrollbarBytes / RASTER_PLAN_SCROLLBAR_ROW_SIZE,
+      );
+      if (plan === 0) {
+        throw rasterPlanFailure(engine.exports, `plan inputs of ${frame.length(0)} command bytes at revision ${commandRevision}`);
+      }
+      return await render(renderContext, {
+        background: configuration.background,
+        textThickening: configuration.textThickening,
+        glyphBuffer: bytes(1),
+        images,
+        scrollTable: new Float32Array(engine.memory.buffer.slice(frame.pointer(2), frame.pointer(2) + frame.length(2))),
+        deviceScale: configuration.deviceScale,
+        visibleRectangle: visible,
+        rasterPlan: { memory: engine.memory, plan, exports: engine.exports },
+        glyphPerformance: {
+          ...glyphLease.glyphPerformance,
+          phaseMilliseconds: { ...glyphLease.glyphPerformance.phaseMilliseconds },
+        },
+        readback: frame.readback,
+      });
+    } finally {
+      if (plan !== 0) releaseRasterPlan({ memory: engine.memory, plan, exports: engine.exports });
+      if (scrollbarTable !== 0) engine.exports.abi_free(scrollbarTable);
+      await colorGlyphCache.releaseFrame(colorGlyphFrame);
+      glyphLease.release();
+    }
+  }
+
   // Whether COLR glyphs of axis-aligned, unscaled text draw from the color
   // glyph cache (the default) or keep their commands, for the parity tests
   // that compare the two.
@@ -5800,6 +5802,8 @@ export async function createSceneRendererRuntime({
     hostGraphicsDevice,
     getDefaultGlyphResourceManager,
     shutdownDefaultGlyphResourceManager,
+    setPlanImage,
+    renderPlanInputs,
     renderScenePixels: renderStaticScenePixels,
     createPersistentSceneRenderer,
     createSceneRenderer: createSceneRenderer,
@@ -5816,6 +5820,10 @@ export async function createSceneRendererRuntime({
     }),
   });
 }
+
+// The default atlas runtime serves the glyph resource managers that a
+// canvas and the GPU compositor make without a scene runtime of their own.
+await initializeDefaultAtlasRuntime();
 
 const defaultSceneRendererRuntime = await createSceneRendererRuntime({
   core: sharedDomCore,
@@ -5902,11 +5910,14 @@ export async function __createSandomRuntimeFromPrepared(prepared) {
       ? { getWebPBytes: lazyAssetBytes(codecSources.webp, "webp") }
       : {},
   );
-  const jpegXlCodec = createJpegXlCodec(
-    explicitAssets
-      ? { getJpegXlBytes: lazyAssetBytes(codecSources.jpegXl, "jpegXl") }
-      : {},
-  );
+  // The JPEG XL codec module loads with the first JPEG XL image or output.
+  let jpegXlCodec = null;
+  const loadJpegXlCodec = () =>
+    jpegXlCodec ??= import("./jpeg-xl.js").then((module) => module.createJpegXlCodec(
+      explicitAssets
+        ? { getJpegXlBytes: lazyAssetBytes(codecSources.jpegXl, "jpegXl") }
+        : {},
+    ));
   const codecRuntime = createImageCodecRuntime({
     getJpegBytes: explicitAssets
       ? lazyAssetBytes(codecSources.jpeg, "jpeg")
@@ -5915,8 +5926,8 @@ export async function __createSandomRuntimeFromPrepared(prepared) {
       ? lazyAssetBytes(codecSources.png, "png")
       : null,
     decodeWebP: webPDecoder.decodeWebP,
-    decodeJXL: jpegXlCodec.decodeJXL,
-    encodeJxlOutput: jpegXlCodec.encodeJxlOutput,
+    decodeJXL: async (bytes) => await (await loadJpegXlCodec()).decodeJXL(bytes),
+    encodeJxlOutput: async (descriptor, request) => await (await loadJpegXlCodec()).encodeJxlOutput(descriptor, request),
   });
 
   const sceneRendererRuntime = await createSceneRendererRuntime({

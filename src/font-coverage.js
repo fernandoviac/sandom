@@ -158,8 +158,10 @@ export function fontCmapRanges(bytes, faceIndex) {
   const index = sharedDomCore.status("font_face_index",
     typeof faceIndex === "number" ? faceIndex : 0,
     faceIndex === undefined ? OPTIONAL_ABSENT : typeof faceIndex === "number" ? OPTIONAL_PRESENT : OPTIONAL_OTHER) >>> 0;
+  const [pointer, length] = sharedDomCore.byteInput(bytes);
+  const table = BigInt.asUintN(64, sharedDomCore.status("font_face_cmap", pointer, length, index));
   return coverageRangeOutput("font_cmap_ranges", sharedDomCore.status("font_cmap_ranges",
-    ...sharedDomCore.byteInput(bytes), index));
+    pointer + Number(table & 0xffffffffn), Number(table >> 32n)));
 }
 
 // [first, last] ranges of `ranges` that `covered` (sorted, disjoint) does

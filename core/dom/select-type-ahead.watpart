@@ -1,0 +1,115 @@
+  ;; Type-ahead of a select (design/interaction.md, "Select", L5). The
+  ;; printable keys typed at one select within a second of each other form
+  ;; a search string. A string of one repeated character steps to the next
+  ;; enabled option after the current one whose label starts with that
+  ;; character; a longer string finds the first one at or after the current
+  ;; option whose label starts with it. The search wraps past the last
+  ;; option and folds ASCII case; other characters compare by their bytes.
+  ;; Space joins a string in progress and otherwise keeps its own action.
+  (global $typeAheadSelect (mut i64) (i64.const 0))
+  (global $typeAheadLength (mut i32) (i32.const 0))
+  (global $typeAheadTime (mut f64) (f64.const 0))
+  ;; The search string's UTF-8 bytes, after the list's sheet
+  ;; (select-drop-down.watpart); a longer string keeps its first 64.
+  (global $TYPE_AHEAD_BUFFER i32 (i32.const 0x036dd800))
+  (global $TYPE_AHEAD_CAPACITY i32 (i32.const 64))
+  (global $TYPE_AHEAD_TIMEOUT f64 (f64.const 1000))
+
+  ;; Byte $byte with ASCII upper case folded to lower case.
+  (func $typeAheadFold (param $byte i32) (result i32)
+    (select (i32.or (local.get $byte) (i32.const 0x20)) (local.get $byte)
+      (i32.lt_u (i32.sub (local.get $byte) (i32.const 65)) (i32.const 26))))
+
+  ;; Whether the label of option $option, after its leading white space,
+  ;; starts with the first $length bytes of the search string.
+  (func $typeAheadMatches (param $option i32) (param $length i32) (result i32)
+    (local $pointer i32) (local $size i32) (local $index i32)
+    (call $selectOptionLabelOutput (local.get $option))
+    (local.set $pointer (global.get $outputPointer))
+    (local.set $size (global.get $outputLength))
+    (block $text (loop $space
+      (br_if $text (i32.eqz (local.get $size)))
+      (br_if $text (i32.gt_u (i32.load8_u (local.get $pointer)) (i32.const 0x20)))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (local.set $size (i32.sub (local.get $size) (i32.const 1)))
+      (br $space)))
+    (if (i32.lt_u (local.get $size) (local.get $length)) (then (return (i32.const 0))))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (if (i32.ne (call $typeAheadFold (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (call $typeAheadFold (i32.load8_u (i32.add (global.get $TYPE_AHEAD_BUFFER) (local.get $index)))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes)))
+    (i32.const 1))
+
+  ;; The enabled option of $select whose label starts with the first
+  ;; $length bytes of the search string: the first in tree order after
+  ;; $from (at $from too unless $skip), else the first before it. 0 for
+  ;; none. With no $from the search starts at the first option.
+  (func $typeAheadFind (param $select i32) (param $from i32) (param $skip i32) (param $length i32) (result i32)
+    (local $option i32) (local $passed i32) (local $wrapped i32)
+    (local.set $passed (i32.eqz (local.get $from)))
+    (local.set $option (local.get $select))
+    (block $done (loop $options
+      (local.set $option (call $inputControlNextOption (local.get $option) (local.get $select)))
+      (br_if $done (i32.eqz (local.get $option)))
+      (if (i32.eq (local.get $option) (local.get $from)) (then
+        (local.set $passed (i32.const 1))
+        (br_if $options (local.get $skip))))
+      (if (i32.eqz (call $inputControlDisabled (local.get $option))) (then
+        (if (call $typeAheadMatches (local.get $option) (local.get $length)) (then
+          (if (local.get $passed) (then (return (local.get $option))))
+          (if (i32.eqz (local.get $wrapped)) (then (local.set $wrapped (local.get $option))))))))
+      (br $options)))
+    (local.get $wrapped))
+
+  ;; A keydown $record (key code $key, modifier flags $flags) at enabled
+  ;; select $select, whose current option is $current (0 for none). The
+  ;; option the search finds, -1 for a key that joins the search and finds
+  ;; none, or 0 for a key that is no type-ahead.
+  (func $typeAheadKey (param $batch i32) (param $select i32) (param $current i32) (param $record i32)
+    (param $key i32) (param $flags i32) (result i32)
+    (local $time f64) (local $bytes i32) (local $length i32) (local $handle i64) (local $progress i32)
+    (local $index i32) (local $repeated i32)
+    ;; Ctrl and Meta chords are commands.
+    (if (i32.and (local.get $flags) (i32.const 24)) (then (return (i32.const 0))))
+    (local.set $handle (call $handleForIndex (local.get $select)))
+    (local.set $time (f64.load offset=56 (local.get $record)))
+    (local.set $progress
+      (if (result i32) (i32.and (i64.eq (local.get $handle) (global.get $typeAheadSelect))
+            (i32.ne (global.get $typeAheadLength) (i32.const 0)))
+        (then (i32.and (f64.ge (local.get $time) (global.get $typeAheadTime))
+          (f64.le (f64.sub (local.get $time) (global.get $typeAheadTime)) (global.get $TYPE_AHEAD_TIMEOUT))))
+        (else (i32.const 0))))
+    ;; One printable character: a key without a key code whose value is
+    ;; one code point, or Space while a search is in progress.
+    (if (i32.eq (local.get $key) (i32.const 9))
+      (then (if (i32.eqz (local.get $progress)) (then (return (i32.const 0)))))
+      (else
+        (if (local.get $key) (then (return (i32.const 0))))
+        (if (i32.gt_u (i32.sub (i32.load offset=128 (local.get $record)) (i32.const 1)) (i32.const 1)) (then (return (i32.const 0))))))
+    (local.set $length (i32.load offset=100 (local.get $record)))
+    (local.set $bytes (i32.add (i32.load offset=56 (local.get $batch)) (i32.load offset=96 (local.get $record))))
+    (if (i32.or (i32.eqz (local.get $length)) (i32.gt_u (local.get $length) (i32.const 4))) (then (return (i32.const 0))))
+    (if (i32.lt_u (i32.load8_u (local.get $bytes)) (i32.const 0x20)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load8_u (local.get $bytes)) (i32.const 0x7f)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $progress)) (then (global.set $typeAheadLength (i32.const 0))))
+    (global.set $typeAheadSelect (local.get $handle))
+    (global.set $typeAheadTime (local.get $time))
+    (if (i32.le_u (i32.add (global.get $typeAheadLength) (local.get $length)) (global.get $TYPE_AHEAD_CAPACITY))
+      (then
+        (memory.copy (i32.add (global.get $TYPE_AHEAD_BUFFER) (global.get $typeAheadLength)) (local.get $bytes) (local.get $length))
+        (global.set $typeAheadLength (i32.add (global.get $typeAheadLength) (local.get $length)))))
+    ;; Whether the string repeats the key's character.
+    (local.set $repeated (i32.eqz (i32.rem_u (global.get $typeAheadLength) (local.get $length))))
+    (block $done (loop $compare
+      (br_if $done (i32.or (i32.eqz (local.get $repeated)) (i32.ge_u (local.get $index) (global.get $typeAheadLength))))
+      (if (i32.ne (i32.load8_u (i32.add (global.get $TYPE_AHEAD_BUFFER) (local.get $index)))
+            (i32.load8_u (i32.add (local.get $bytes) (i32.rem_u (local.get $index) (local.get $length)))))
+        (then (local.set $repeated (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $compare)))
+    (local.set $index
+      (if (result i32) (local.get $repeated)
+        (then (call $typeAheadFind (local.get $select) (local.get $current) (i32.const 1) (local.get $length)))
+        (else (call $typeAheadFind (local.get $select) (local.get $current) (i32.const 0) (global.get $typeAheadLength)))))
+    (select (local.get $index) (i32.const -1) (local.get $index)))

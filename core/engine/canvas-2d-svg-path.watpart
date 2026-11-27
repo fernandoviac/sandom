@@ -1,0 +1,413 @@
+  ;; ======================================================== SVG path data
+  ;;
+  ;; new Path2D(text) parses SVG path data as Blink does
+  ;; (svg_path_parser, SVGPathStringSource, SVGPathNormalizer): the first
+  ;; command must be a moveto; a number after a command repeats it, a moveto
+  ;; repeating as a lineto; relative points become absolute; smooth curves
+  ;; reflect the previous control point; a quadratic becomes the equal
+  ;; cubic; an arc becomes cubics of at most 90 degrees. Parsing stops at
+  ;; the first error and keeps the segments before it. Numbers are single
+  ;; precision, accumulated as Blink accumulates them.
+
+  (global $svgAt (mut i32) (i32.const 0))
+  (global $svgEnd (mut i32) (i32.const 0))
+  (global $svgNumber (mut f64) (f64.const 0))
+  ;; Current point, subpath start and the control point of the normalizer.
+  (global $svgX (mut f64) (f64.const 0)) (global $svgY (mut f64) (f64.const 0))
+  (global $svgStartX (mut f64) (f64.const 0)) (global $svgStartY (mut f64) (f64.const 0))
+  (global $svgControlX (mut f64) (f64.const 0)) (global $svgControlY (mut f64) (f64.const 0))
+
+  (func $svgSpace (param $byte i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+      (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13)))))
+
+  (func $svgPeek (result i32)
+    (if (i32.ge_u (global.get $svgAt) (global.get $svgEnd)) (then (return (i32.const -1))))
+    (i32.load8_u (global.get $svgAt)))
+
+  (func $svgSkipSpaces
+    (block $done (loop $skip
+      (br_if $done (i32.ge_u (global.get $svgAt) (global.get $svgEnd)))
+      (br_if $done (i32.eqz (call $svgSpace (i32.load8_u (global.get $svgAt)))))
+      (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+      (br $skip))))
+
+  (func $svgSkipSpacesOrComma
+    (call $svgSkipSpaces)
+    (if (i32.eq (call $svgPeek) (i32.const 44))
+      (then
+        (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+        (call $svgSkipSpaces))))
+
+  (func $svgDigit (param $byte i32) (result i32)
+    (i32.and (i32.ge_s (local.get $byte) (i32.const 48)) (i32.le_s (local.get $byte) (i32.const 57))))
+
+  ;; GenericParseNumber with leading and trailing whitespace: sets
+  ;; $svgNumber and returns 1, or returns 0.
+  (func $svgParseNumber (result i32)
+    (local $sign f32) (local $start i32) (local $digitsStart i32) (local $digitsEnd i32) (local $at i32)
+    (local $integer f32) (local $multiplier f32) (local $decimal f32) (local $fraction f32)
+    (local $exponent i32) (local $negativeExponent i32) (local $number f32) (local $power f64) (local $i i32)
+    (call $svgSkipSpaces)
+    (local.set $sign (f32.const 1))
+    (local.set $start (global.get $svgAt))
+    (if (i32.eq (call $svgPeek) (i32.const 43))
+      (then (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1))))
+      (else
+        (if (i32.eq (call $svgPeek) (i32.const 45))
+          (then
+            (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+            (local.set $sign (f32.const -1))))))
+    (if (i32.eqz (i32.or (call $svgDigit (call $svgPeek)) (i32.eq (call $svgPeek) (i32.const 46))))
+      (then (return (i32.const 0))))
+    (local.set $digitsStart (global.get $svgAt))
+    (block $digits (loop $digit
+      (br_if $digits (i32.eqz (call $svgDigit (call $svgPeek))))
+      (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+      (br $digit)))
+    (local.set $digitsEnd (global.get $svgAt))
+    ;; The integer part, built right to left.
+    (local.set $multiplier (f32.const 1))
+    (local.set $at (local.get $digitsEnd))
+    (block $built (loop $build
+      (br_if $built (i32.le_u (local.get $at) (local.get $digitsStart)))
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (local.set $integer (f32.add (local.get $integer)
+        (f32.mul (local.get $multiplier) (f32.convert_i32_u (i32.sub (i32.load8_u (local.get $at)) (i32.const 48))))))
+      (local.set $multiplier (f32.mul (local.get $multiplier) (f32.const 10)))
+      (br $build)))
+    (if (i32.eq (call $svgPeek) (i32.const 46))
+      (then
+        (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+        (if (i32.eqz (call $svgDigit (call $svgPeek))) (then (return (i32.const 0))))
+        (local.set $fraction (f32.const 1))
+        (block $decimals (loop $decimalDigit
+          (br_if $decimals (i32.eqz (call $svgDigit (call $svgPeek))))
+          (local.set $fraction (f32.mul (local.get $fraction) (f32.const 0.1)))
+          (local.set $decimal (f32.add (local.get $decimal)
+            (f32.mul (f32.convert_i32_u (i32.sub (call $svgPeek) (i32.const 48))) (local.get $fraction))))
+          (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+          (br $decimalDigit)))))
+    (if (i32.eq (global.get $svgAt) (local.get $start)) (then (return (i32.const 0))))
+    ;; The exponent: e or E not followed by x or m (the units ex and em).
+    (if (if (result i32) (i32.lt_u (i32.add (global.get $svgAt) (i32.const 1)) (global.get $svgEnd))
+          (then
+            (i32.and
+              (i32.or (i32.eq (call $svgPeek) (i32.const 101)) (i32.eq (call $svgPeek) (i32.const 69)))
+              (i32.and (i32.ne (i32.load8_u offset=1 (global.get $svgAt)) (i32.const 120))
+                (i32.ne (i32.load8_u offset=1 (global.get $svgAt)) (i32.const 109)))))
+          (else (i32.const 0)))
+      (then
+        (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+        (if (i32.eq (call $svgPeek) (i32.const 43))
+          (then (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1))))
+          (else
+            (if (i32.eq (call $svgPeek) (i32.const 45))
+              (then
+                (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+                (local.set $negativeExponent (i32.const 1))))))
+        (if (i32.eqz (call $svgDigit (call $svgPeek))) (then (return (i32.const 0))))
+        (block $exponentDone (loop $exponentDigit
+          (br_if $exponentDone (i32.eqz (call $svgDigit (call $svgPeek))))
+          (if (i32.lt_u (local.get $exponent) (i32.const 100000))
+            (then
+              (local.set $exponent (i32.add (i32.mul (local.get $exponent) (i32.const 10))
+                (i32.sub (call $svgPeek) (i32.const 48))))))
+          (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+          (br $exponentDigit)))
+        (if (i32.gt_u (local.get $exponent) (i32.const 38)) (then (return (i32.const 0))))))
+    (local.set $number (f32.mul (f32.add (local.get $integer) (local.get $decimal)) (local.get $sign)))
+    (if (local.get $exponent)
+      (then
+        (local.set $power (f64.const 1))
+        (local.set $i (i32.const 0))
+        (block $powered (loop $power10
+          (br_if $powered (i32.ge_u (local.get $i) (local.get $exponent)))
+          (local.set $power (f64.mul (local.get $power) (f64.const 10)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $power10)))
+        (if (local.get $negativeExponent) (then (local.set $power (f64.div (f64.const 1) (local.get $power)))))
+        (local.set $number (f32.mul (local.get $number) (f32.demote_f64 (local.get $power))))))
+    (if (i32.eqz (f32.eq (f32.sub (local.get $number) (local.get $number)) (f32.const 0))) (then (return (i32.const 0))))
+    (global.set $svgNumber (f64.promote_f32 (local.get $number)))
+    (call $svgSkipSpacesOrComma)
+    (i32.const 1))
+
+  ;; An arc flag: 0, 1, or -1 for an error.
+  (func $svgParseFlag (result i32)
+    (local $byte i32)
+    (local.set $byte (call $svgPeek))
+    (if (i32.and (i32.ne (local.get $byte) (i32.const 48)) (i32.ne (local.get $byte) (i32.const 49)))
+      (then (return (i32.const -1))))
+    (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))
+    (call $svgSkipSpacesOrComma)
+    (i32.sub (local.get $byte) (i32.const 48)))
+
+  ;; The segment type of a command letter (lowercase is relative, 32 more),
+  ;; or 0.
+  (func $svgCommand (param $byte i32) (result i32)
+    (local $lower i32)
+    (local.set $lower (i32.or (local.get $byte) (i32.const 32)))
+    (if (i32.or (i32.or (i32.or (i32.eq (local.get $lower) (i32.const 109)) (i32.eq (local.get $lower) (i32.const 108)))
+          (i32.or (i32.eq (local.get $lower) (i32.const 104)) (i32.eq (local.get $lower) (i32.const 118))))
+          (i32.or (i32.or (i32.eq (local.get $lower) (i32.const 99)) (i32.eq (local.get $lower) (i32.const 115)))
+            (i32.or (i32.or (i32.eq (local.get $lower) (i32.const 113)) (i32.eq (local.get $lower) (i32.const 116)))
+              (i32.or (i32.eq (local.get $lower) (i32.const 97)) (i32.eq (local.get $lower) (i32.const 122))))))
+      (then (if (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 122)))
+        (then (return (local.get $byte))))))
+    (i32.const 0))
+
+  (func $svgNumberStart (param $byte i32) (result i32)
+    (i32.or (call $svgDigit (local.get $byte))
+      (i32.or (i32.eq (local.get $byte) (i32.const 43))
+        (i32.or (i32.eq (local.get $byte) (i32.const 45)) (i32.eq (local.get $byte) (i32.const 46))))))
+
+  ;; Emits a cubic in absolute single-precision coordinates.
+  (func $svgCubic (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64) (param $x f64) (param $y f64) (result i32)
+    (call $pathCubic (i32.const 0)
+      (call $single (local.get $x1)) (call $single (local.get $y1))
+      (call $single (local.get $x2)) (call $single (local.get $y2))
+      (call $single (local.get $x)) (call $single (local.get $y))))
+
+  ;; SVGPathNormalizer::DecomposeArcToCubic from the current point to
+  ;; (x, y). Returns 1 when it emitted cubics, 0 when the arc is a line,
+  ;; -1 when memory cannot grow.
+  (func $svgArc (param $rx f64) (param $ry f64) (param $angleDegrees f64) (param $large i32) (param $sweep i32)
+    (param $x f64) (param $y f64) (result i32)
+    (local $angle f64) (local $cos f64) (local $sin f64) (local $mx f64) (local $my f64) (local $tx f64) (local $ty f64)
+    (local $scale f64) (local $p1x f64) (local $p1y f64) (local $p2x f64) (local $p2y f64) (local $dx f64) (local $dy f64)
+    (local $d f64) (local $factor f64) (local $cx f64) (local $cy f64) (local $theta1 f64) (local $theta2 f64)
+    (local $thetaArc f64) (local $segments i32) (local $i i32) (local $startTheta f64) (local $endTheta f64)
+    (local $t f64) (local $sinStart f64) (local $cosStart f64) (local $sinEnd f64) (local $cosEnd f64)
+    (local $q1x f64) (local $q1y f64) (local $q2x f64) (local $q2y f64) (local $qx f64) (local $qy f64)
+    (local.set $rx (f64.abs (local.get $rx)))
+    (local.set $ry (f64.abs (local.get $ry)))
+    (if (i32.or (f64.eq (local.get $rx) (f64.const 0)) (f64.eq (local.get $ry) (f64.const 0))) (then (return (i32.const 0))))
+    (if (i32.and (f64.eq (local.get $x) (global.get $svgX)) (f64.eq (local.get $y) (global.get $svgY)))
+      (then (return (i32.const 0))))
+    (local.set $angle (f64.mul (local.get $angleDegrees) (f64.div (global.get $PI) (f64.const 180))))
+    (local.set $cos (call $cos (local.get $angle)))
+    (local.set $sin (call $sin (local.get $angle)))
+    (local.set $mx (call $single (f64.mul (f64.sub (global.get $svgX) (local.get $x)) (f64.const 0.5))))
+    (local.set $my (call $single (f64.mul (f64.sub (global.get $svgY) (local.get $y)) (f64.const 0.5))))
+    ;; Rotate by -angle.
+    (local.set $tx (call $single (f64.add (f64.mul (local.get $cos) (local.get $mx)) (f64.mul (local.get $sin) (local.get $my)))))
+    (local.set $ty (call $single (f64.sub (f64.mul (local.get $cos) (local.get $my)) (f64.mul (local.get $sin) (local.get $mx)))))
+    (local.set $scale (call $single (f64.add
+      (f64.div (f64.mul (local.get $tx) (local.get $tx)) (f64.mul (local.get $rx) (local.get $rx)))
+      (f64.div (f64.mul (local.get $ty) (local.get $ty)) (f64.mul (local.get $ry) (local.get $ry))))))
+    (if (f64.gt (local.get $scale) (f64.const 1))
+      (then
+        (local.set $rx (call $single (f64.mul (local.get $rx) (f64.sqrt (local.get $scale)))))
+        (local.set $ry (call $single (f64.mul (local.get $ry) (f64.sqrt (local.get $scale)))))))
+    ;; Points in unit-circle space: rotate by -angle, then scale by 1 / r.
+    (local.set $p1x (call $single (f64.div (f64.add (f64.mul (local.get $cos) (global.get $svgX)) (f64.mul (local.get $sin) (global.get $svgY))) (local.get $rx))))
+    (local.set $p1y (call $single (f64.div (f64.sub (f64.mul (local.get $cos) (global.get $svgY)) (f64.mul (local.get $sin) (global.get $svgX))) (local.get $ry))))
+    (local.set $p2x (call $single (f64.div (f64.add (f64.mul (local.get $cos) (local.get $x)) (f64.mul (local.get $sin) (local.get $y))) (local.get $rx))))
+    (local.set $p2y (call $single (f64.div (f64.sub (f64.mul (local.get $cos) (local.get $y)) (f64.mul (local.get $sin) (local.get $x))) (local.get $ry))))
+    (local.set $dx (call $single (f64.sub (local.get $p2x) (local.get $p1x))))
+    (local.set $dy (call $single (f64.sub (local.get $p2y) (local.get $p1y))))
+    (local.set $d (call $single (f64.add (f64.mul (local.get $dx) (local.get $dx)) (f64.mul (local.get $dy) (local.get $dy)))))
+    (local.set $factor (call $single (f64.sqrt (f64.max (f64.sub (call $single (f64.div (f64.const 1) (local.get $d))) (f64.const 0.25)) (f64.const 0)))))
+    (if (i32.eq (local.get $sweep) (local.get $large)) (then (local.set $factor (f64.neg (local.get $factor)))))
+    (local.set $dx (call $single (f64.mul (local.get $dx) (local.get $factor))))
+    (local.set $dy (call $single (f64.mul (local.get $dy) (local.get $factor))))
+    (local.set $cx (call $single (f64.sub (call $single (f64.mul (f64.add (local.get $p1x) (local.get $p2x)) (f64.const 0.5))) (local.get $dy))))
+    (local.set $cy (call $single (f64.add (call $single (f64.mul (f64.add (local.get $p1y) (local.get $p2y)) (f64.const 0.5))) (local.get $dx))))
+    (local.set $theta1 (call $single (call $atan2 (f64.sub (local.get $p1y) (local.get $cy)) (f64.sub (local.get $p1x) (local.get $cx)))))
+    (local.set $theta2 (call $single (call $atan2 (f64.sub (local.get $p2y) (local.get $cy)) (f64.sub (local.get $p2x) (local.get $cx)))))
+    (local.set $thetaArc (call $single (f64.sub (local.get $theta2) (local.get $theta1))))
+    (if (i32.and (f64.lt (local.get $thetaArc) (f64.const 0)) (local.get $sweep))
+      (then (local.set $thetaArc (call $single (f64.add (local.get $thetaArc) (f64.promote_f32 (global.get $TWO_PI_FLOAT)))))))
+    (if (i32.and (f64.gt (local.get $thetaArc) (f64.const 0)) (i32.eqz (local.get $sweep)))
+      (then (local.set $thetaArc (call $single (f64.sub (local.get $thetaArc) (f64.promote_f32 (global.get $TWO_PI_FLOAT)))))))
+    (local.set $segments (i32.trunc_f64_s (f64.ceil (f64.abs (call $single (f64.div (local.get $thetaArc)
+      (call $single (f64.add (f64.promote_f32 (global.get $PI_OVER_TWO_FLOAT)) (f64.const 0.001)))))))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_s (local.get $i) (local.get $segments)))
+      (local.set $startTheta (call $single (f64.add (local.get $theta1)
+        (call $single (f64.div (call $single (f64.mul (f64.convert_i32_s (local.get $i)) (local.get $thetaArc)))
+          (f64.convert_i32_s (local.get $segments)))))))
+      (local.set $endTheta (call $single (f64.add (local.get $theta1)
+        (call $single (f64.div (call $single (f64.mul (f64.convert_i32_s (i32.add (local.get $i) (i32.const 1))) (local.get $thetaArc)))
+          (f64.convert_i32_s (local.get $segments)))))))
+      (local.set $t (call $single (f64.mul (f64.promote_f32 (f32.div (f32.const 8) (f32.const 6)))
+        (call $single (call $tan (call $single (f64.mul (f64.const 0.25) (f64.sub (local.get $endTheta) (local.get $startTheta)))))))))
+      (if (i32.eqz (call $finite (local.get $t))) (then (return (i32.const 0))))
+      (local.set $sinStart (call $single (call $sin (local.get $startTheta))))
+      (local.set $cosStart (call $single (call $cos (local.get $startTheta))))
+      (local.set $sinEnd (call $single (call $sin (local.get $endTheta))))
+      (local.set $cosEnd (call $single (call $cos (local.get $endTheta))))
+      (local.set $q1x (f64.add (call $single (f64.sub (local.get $cosStart) (f64.mul (local.get $t) (local.get $sinStart)))) (local.get $cx)))
+      (local.set $q1y (f64.add (call $single (f64.add (local.get $sinStart) (f64.mul (local.get $t) (local.get $cosStart)))) (local.get $cy)))
+      (local.set $qx (call $single (f64.add (local.get $cosEnd) (local.get $cx))))
+      (local.set $qy (call $single (f64.add (local.get $sinEnd) (local.get $cy))))
+      (local.set $q2x (call $single (f64.add (local.get $qx) (f64.mul (local.get $t) (local.get $sinEnd)))))
+      (local.set $q2y (call $single (f64.sub (local.get $qy) (f64.mul (local.get $t) (local.get $cosEnd)))))
+      (local.set $q1x (call $single (local.get $q1x)))
+      (local.set $q1y (call $single (local.get $q1y)))
+      ;; Scale by r, then rotate by angle.
+      (if (i32.lt_s (call $svgCubic
+            (f64.sub (f64.mul (local.get $cos) (f64.mul (local.get $q1x) (local.get $rx))) (f64.mul (local.get $sin) (f64.mul (local.get $q1y) (local.get $ry))))
+            (f64.add (f64.mul (local.get $sin) (f64.mul (local.get $q1x) (local.get $rx))) (f64.mul (local.get $cos) (f64.mul (local.get $q1y) (local.get $ry))))
+            (f64.sub (f64.mul (local.get $cos) (f64.mul (local.get $q2x) (local.get $rx))) (f64.mul (local.get $sin) (f64.mul (local.get $q2y) (local.get $ry))))
+            (f64.add (f64.mul (local.get $sin) (f64.mul (local.get $q2x) (local.get $rx))) (f64.mul (local.get $cos) (f64.mul (local.get $q2y) (local.get $ry))))
+            (f64.sub (f64.mul (local.get $cos) (f64.mul (local.get $qx) (local.get $rx))) (f64.mul (local.get $sin) (f64.mul (local.get $qy) (local.get $ry))))
+            (f64.add (f64.mul (local.get $sin) (f64.mul (local.get $qx) (local.get $rx))) (f64.mul (local.get $cos) (f64.mul (local.get $qy) (local.get $ry)))))
+            (i32.const 0))
+        (then (return (i32.const -1))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $each)))
+    (i32.const 1))
+
+  ;; Parses $length bytes of the import buffer into slot 0, which the
+  ;; facade cleared. Returns 1, 0 when parsing stopped at an error (the
+  ;; segments before it stay), or -1 when memory cannot grow.
+  (func (export "parse_svg_path") (param $length i32) (result i32)
+    (local $command i32) (local $previous i32) (local $relative i32) (local $kind i32) (local $byte i32)
+    (local $x1 f64) (local $y1 f64) (local $x2 f64) (local $y2 f64) (local $x f64) (local $y f64)
+    (local $rx f64) (local $ry f64) (local $angle f64) (local $large i32) (local $sweep i32)
+    (local $ox f64) (local $oy f64) (local $result i32) (local $previousKind i32)
+    (global.set $svgAt (call $arrayBase (global.get $IMPORT)))
+    (global.set $svgEnd (i32.add (global.get $svgAt) (local.get $length)))
+    (global.set $svgX (f64.const 0)) (global.set $svgY (f64.const 0))
+    (global.set $svgStartX (f64.const 0)) (global.set $svgStartY (f64.const 0))
+    (global.set $svgControlX (f64.const 0)) (global.set $svgControlY (f64.const 0))
+    (call $svgSkipSpaces)
+    (block $stop (loop $segment
+      (br_if $stop (i32.ge_u (global.get $svgAt) (global.get $svgEnd)))
+      (local.set $byte (call $svgPeek))
+      (local.set $command (call $svgCommand (local.get $byte)))
+      (if (i32.eqz (local.get $previous))
+        (then
+          (if (i32.ne (i32.or (local.get $command) (i32.const 32)) (i32.const 109)) (then (return (i32.const 0))))
+          (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1))))
+        (else
+          (if (i32.eqz (local.get $command))
+            (then
+              (if (i32.or (i32.eqz (call $svgNumberStart (local.get $byte)))
+                    (i32.eq (i32.or (local.get $previous) (i32.const 32)) (i32.const 122)))
+                (then (return (i32.const 0))))
+              (local.set $command (local.get $previous))
+              (if (i32.eq (local.get $command) (i32.const 77)) (then (local.set $command (i32.const 76))))
+              (if (i32.eq (local.get $command) (i32.const 109)) (then (local.set $command (i32.const 108)))))
+            (else (global.set $svgAt (i32.add (global.get $svgAt) (i32.const 1)))))))
+      (local.set $previous (local.get $command))
+      (local.set $relative (i32.ge_u (local.get $command) (i32.const 97)))
+      (local.set $kind (i32.or (local.get $command) (i32.const 32)))
+      (local.set $ox (select (global.get $svgX) (f64.const 0) (local.get $relative)))
+      (local.set $oy (select (global.get $svgY) (f64.const 0) (local.get $relative)))
+      ;; Parameters.
+      (if (i32.eq (local.get $kind) (i32.const 99))
+        (then
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $x1 (global.get $svgNumber))
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $y1 (global.get $svgNumber))))
+      (if (i32.or (i32.eq (local.get $kind) (i32.const 99)) (i32.eq (local.get $kind) (i32.const 115)))
+        (then
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $x2 (global.get $svgNumber))
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $y2 (global.get $svgNumber))))
+      (if (i32.eq (local.get $kind) (i32.const 113))
+        (then
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $x1 (global.get $svgNumber))
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $y1 (global.get $svgNumber))))
+      (if (i32.eq (local.get $kind) (i32.const 97))
+        (then
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $rx (global.get $svgNumber))
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $ry (global.get $svgNumber))
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $angle (global.get $svgNumber))
+          (local.set $large (call $svgParseFlag))
+          (if (i32.lt_s (local.get $large) (i32.const 0)) (then (return (i32.const 0))))
+          (local.set $sweep (call $svgParseFlag))
+          (if (i32.lt_s (local.get $sweep) (i32.const 0)) (then (return (i32.const 0))))))
+      (local.set $x (global.get $svgX))
+      (local.set $y (global.get $svgY))
+      (if (i32.eq (local.get $kind) (i32.const 104))
+        (then
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $x (call $single (f64.add (global.get $svgNumber) (local.get $ox))))))
+      (if (i32.eq (local.get $kind) (i32.const 118))
+        (then
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $y (call $single (f64.add (global.get $svgNumber) (local.get $oy))))))
+      (if (i32.eq (local.get $kind) (i32.const 122))
+        (then (call $svgSkipSpaces)))
+      (if (i32.eqz (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 104)) (i32.eq (local.get $kind) (i32.const 118)))
+            (i32.eq (local.get $kind) (i32.const 122))))
+        (then
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $x (call $single (f64.add (global.get $svgNumber) (local.get $ox))))
+          (if (i32.eqz (call $svgParseNumber)) (then (return (i32.const 0))))
+          (local.set $y (call $single (f64.add (global.get $svgNumber) (local.get $oy))))))
+      (local.set $x1 (call $single (f64.add (local.get $x1) (local.get $ox))))
+      (local.set $y1 (call $single (f64.add (local.get $y1) (local.get $oy))))
+      (local.set $x2 (call $single (f64.add (local.get $x2) (local.get $ox))))
+      (local.set $y2 (call $single (f64.add (local.get $y2) (local.get $oy))))
+      ;; Normalize and emit.
+      (local.set $result (i32.const 1))
+      (if (i32.eq (local.get $kind) (i32.const 109))
+        (then
+          (global.set $svgStartX (local.get $x))
+          (global.set $svgStartY (local.get $y))
+          (local.set $result (call $pathMove (i32.const 0) (local.get $x) (local.get $y)))))
+      (if (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 108)) (i32.eq (local.get $kind) (i32.const 104)))
+            (i32.eq (local.get $kind) (i32.const 118)))
+        (then (local.set $result (call $pathLine (i32.const 0) (local.get $x) (local.get $y)))))
+      (if (i32.eq (local.get $kind) (i32.const 122))
+        (then
+          (local.set $x (global.get $svgStartX))
+          (local.set $y (global.get $svgStartY))
+          (local.set $result (call $pathClose (i32.const 0)))))
+      (if (i32.eq (local.get $kind) (i32.const 115))
+        (then
+          (if (i32.ne (local.get $previousKind) (i32.const 99))
+            (then (if (i32.ne (local.get $previousKind) (i32.const 115))
+              (then (global.set $svgControlX (global.get $svgX)) (global.set $svgControlY (global.get $svgY))))))
+          (local.set $x1 (call $single (f64.sub (f64.mul (f64.const 2) (global.get $svgX)) (global.get $svgControlX))))
+          (local.set $y1 (call $single (f64.sub (f64.mul (f64.const 2) (global.get $svgY)) (global.get $svgControlY))))))
+      (if (i32.or (i32.eq (local.get $kind) (i32.const 99)) (i32.eq (local.get $kind) (i32.const 115)))
+        (then
+          (global.set $svgControlX (local.get $x2))
+          (global.set $svgControlY (local.get $y2))
+          (local.set $result (call $svgCubic (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2)
+            (local.get $x) (local.get $y)))))
+      (if (i32.eq (local.get $kind) (i32.const 116))
+        (then
+          (if (i32.ne (local.get $previousKind) (i32.const 113))
+            (then (if (i32.ne (local.get $previousKind) (i32.const 116))
+              (then (global.set $svgControlX (global.get $svgX)) (global.set $svgControlY (global.get $svgY))))))
+          (local.set $x1 (call $single (f64.sub (f64.mul (f64.const 2) (global.get $svgX)) (global.get $svgControlX))))
+          (local.set $y1 (call $single (f64.sub (f64.mul (f64.const 2) (global.get $svgY)) (global.get $svgControlY))))))
+      (if (i32.or (i32.eq (local.get $kind) (i32.const 113)) (i32.eq (local.get $kind) (i32.const 116)))
+        (then
+          (global.set $svgControlX (local.get $x1))
+          (global.set $svgControlY (local.get $y1))
+          (local.set $result (call $svgCubic
+            (f64.div (f64.add (global.get $svgX) (f64.mul (f64.const 2) (local.get $x1))) (f64.const 3))
+            (f64.div (f64.add (global.get $svgY) (f64.mul (f64.const 2) (local.get $y1))) (f64.const 3))
+            (f64.div (f64.add (local.get $x) (f64.mul (f64.const 2) (local.get $x1))) (f64.const 3))
+            (f64.div (f64.add (local.get $y) (f64.mul (f64.const 2) (local.get $y1))) (f64.const 3))
+            (local.get $x) (local.get $y)))))
+      (if (i32.eq (local.get $kind) (i32.const 97))
+        (then
+          (local.set $result (call $svgArc (local.get $rx) (local.get $ry) (local.get $angle) (local.get $large)
+            (local.get $sweep) (local.get $x) (local.get $y)))
+          (if (i32.eqz (local.get $result))
+            (then (local.set $result (call $pathLine (i32.const 0) (local.get $x) (local.get $y)))))))
+      (if (i32.lt_s (local.get $result) (i32.const 0)) (then (return (i32.const -1))))
+      (global.set $svgX (local.get $x))
+      (global.set $svgY (local.get $y))
+      (if (i32.eqz (i32.or (i32.or (i32.eq (local.get $kind) (i32.const 99)) (i32.eq (local.get $kind) (i32.const 115)))
+            (i32.or (i32.eq (local.get $kind) (i32.const 113)) (i32.eq (local.get $kind) (i32.const 116)))))
+        (then (global.set $svgControlX (local.get $x)) (global.set $svgControlY (local.get $y))))
+      (local.set $previousKind (local.get $kind))
+      (br $segment)))
+    (i32.const 1))

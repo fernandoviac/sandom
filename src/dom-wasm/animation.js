@@ -81,44 +81,9 @@ const EASING_RECORD_HEADER_SIZE = layoutConstant("EASING_RECORD_HEADER_SIZE");
 const EASING_POINT_SIZE = layoutConstant("EASING_POINT_SIZE");
 const EASING_POINT_INPUT = layoutConstant("EASING_POINT_INPUT");
 const EASING_POINT_OUTPUT = layoutConstant("EASING_POINT_OUTPUT");
-const CSS_DEFINITION_SIZE = layoutConstant("CSS_DEFINITION_SIZE");
-const CSS_DEFINITION_NAME = layoutConstant("CSS_DEFINITION_NAME");
-const CSS_DEFINITION_NAME_LENGTH = layoutConstant("CSS_DEFINITION_NAME_LENGTH");
-const CSS_DEFINITION_SIGNATURE = layoutConstant("CSS_DEFINITION_SIGNATURE");
-const CSS_DEFINITION_SIGNATURE_LENGTH = layoutConstant("CSS_DEFINITION_SIGNATURE_LENGTH");
-const CSS_DEFINITION_OCCURRENCE = layoutConstant("CSS_DEFINITION_OCCURRENCE");
-const CSS_DEFINITION_INDEX = layoutConstant("CSS_DEFINITION_INDEX");
-const CSS_RECONCILED_SIZE = layoutConstant("CSS_RECONCILED_SIZE");
-const CSS_RECONCILED_REUSE = layoutConstant("CSS_RECONCILED_REUSE");
-const CSS_RECONCILED_OCCURRENCE = layoutConstant("CSS_RECONCILED_OCCURRENCE");
-const CSS_RECONCILED_MATCH = layoutConstant("CSS_RECONCILED_MATCH");
-const CSS_PREVIOUS_TIMELINE_SIZE = layoutConstant("CSS_PREVIOUS_TIMELINE_SIZE");
-const CSS_PREVIOUS_TIMELINE_HANDLE = layoutConstant("CSS_PREVIOUS_TIMELINE_HANDLE");
-const CSS_PREVIOUS_TIMELINE_TEXT = layoutConstant("CSS_PREVIOUS_TIMELINE_TEXT");
-const CSS_PREVIOUS_TIMELINE_TEXT_LENGTH = layoutConstant("CSS_PREVIOUS_TIMELINE_TEXT_LENGTH");
-const CSS_DESIRED_TIMELINE_SIZE = layoutConstant("CSS_DESIRED_TIMELINE_SIZE");
-const CSS_DESIRED_TIMELINE_TEXT = layoutConstant("CSS_DESIRED_TIMELINE_TEXT");
-const CSS_DESIRED_TIMELINE_TEXT_LENGTH = layoutConstant("CSS_DESIRED_TIMELINE_TEXT_LENGTH");
-const CSS_PLAN_SIZE = layoutConstant("CSS_PLAN_SIZE");
-const CSS_PLAN_RETAINED = layoutConstant("CSS_PLAN_RETAINED");
-const CSS_PLAN_KIND = layoutConstant("CSS_PLAN_KIND");
-const CSS_PLAN_OCCURRENCE = layoutConstant("CSS_PLAN_OCCURRENCE");
-const CSS_PLAN_MATCH = layoutConstant("CSS_PLAN_MATCH");
-export const CSS_PLAN_KEEP = layoutConstant("CSS_PLAN_KEEP");
-export const CSS_PLAN_UPDATE = layoutConstant("CSS_PLAN_UPDATE");
-const CSS_PLACE_SIZE = layoutConstant("CSS_PLACE_SIZE");
-const CSS_PLACE_POSITION = layoutConstant("CSS_PLACE_POSITION");
-const CSS_PLACE_RETAINED = layoutConstant("CSS_PLACE_RETAINED");
-const CSS_PLACE_MATCH = layoutConstant("CSS_PLACE_MATCH");
 const FRAME_PRESENCE_SIZE = layoutConstant("FRAME_PRESENCE_SIZE");
 const FRAME_PRESENCE_OFFSET = layoutConstant("FRAME_PRESENCE_OFFSET");
 const FRAME_PRESENCE_PRESENT = layoutConstant("FRAME_PRESENCE_PRESENT");
-// The CONTENT_FRAME rows of animation_content_sample.
-const CONTENT_FRAME = Object.freeze(Object.fromEntries([
-  "SIZE", "OFFSET", "PRESENT", "EASING_KIND", "EASING_POINTER", "EASING_COUNT",
-].map((name) => [name, layoutConstant(`CONTENT_FRAME_${name}`)])));
-const CONTENT_TIMES_START = layoutConstant("CONTENT_TIMES_START");
-const CONTENT_TIMES_HOLD = layoutConstant("CONTENT_TIMES_HOLD");
 // FRAME_PRESENCE rows of $keyframes: each offset, and whether $present.
 function framePresenceRows(keyframes, offsetOf, present) {
   const pointer = core.exports.abi_allocate(keyframes.length * FRAME_PRESENCE_SIZE);
@@ -148,8 +113,12 @@ const BINDING_COMMAND_SAMPLE = layoutConstant("BINDING_COMMAND_SAMPLE");
 // Calls a validation operation of the animation core. Its error names the
 // reason and the limit; $subject names what failed and its observed value.
 function animationStatus(subject, exportName, ...parameters) {
+  return animationStatusOn(core, subject, exportName, ...parameters);
+}
+// animationStatus on `native`, the core that holds the operation's handles.
+function animationStatusOn(native, subject, exportName, ...parameters) {
   try {
-    return core.statusRaw(exportName, ...parameters);
+    return native.statusRaw(exportName, ...parameters);
   } catch (error) {
     if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
     throw new error.constructor(`${subject()}: ${error.message}`, { cause: error });
@@ -241,7 +210,7 @@ export class AnimationValue {
 }
 // The canonical value that operation $operation of $native published as its
 // standard output.
-function readAnimationValue(native, operation, propertyId) {
+export function readAnimationValue(native, operation, propertyId) {
   const view = native.output(operation);
   const count = view.getUint32(VALUE_ENVELOPE_COUNT, true);
   const components = Array.from({ length: view.getUint32(ANIMATION_VALUE.COMPONENT_COUNT, true) }, (_, index) => {
@@ -407,37 +376,39 @@ export function throwAnimationDeclarationError(code) {
 }
 
 // The table of the engine tracks one animation controller holds
-// (animation-track-table.watpart).
-export function createAnimationTrackTable() {
-  return core.handle("animation_tracks_create");
+// (animation-track-table.watpart), in `tableCore`: the DOM core whose
+// memory the controller's engine shares when the table is a frame
+// surface's, which an isolated runtime keeps apart from the realm's core.
+export function createAnimationTrackTable(tableCore) {
+  return tableCore.handle("animation_tracks_create");
 }
-export function releaseAnimationTrackTable(table) {
-  core.status("animation_tracks_release", table);
+export function releaseAnimationTrackTable(tableCore, table) {
+  tableCore.status("animation_tracks_release", table);
 }
-export function bindAnimationTrack(table, slot, animationId, generation) {
-  return core.handle("animation_tracks_bind", table, slot, animationId ?? 0n, generation ?? 0);
+export function bindAnimationTrack(tableCore, table, slot, animationId, generation) {
+  return tableCore.handle("animation_tracks_bind", table, slot, animationId ?? 0n, generation ?? 0);
 }
 // The identity of a held slot, or 0n.
-export function animationTrackIdentity(table, slot) {
-  return core.status("animation_tracks_identity", table, slot);
+export function animationTrackIdentity(tableCore, table, slot) {
+  return tableCore.status("animation_tracks_identity", table, slot);
 }
-export function animationTrackAnimationId(table, slot) {
-  return core.status("animation_tracks_animation_id", table, slot);
+export function animationTrackAnimationId(tableCore, table, slot) {
+  return tableCore.status("animation_tracks_animation_id", table, slot);
 }
-export function animationTrackCount(table) {
-  return core.status("animation_tracks_count", table);
+export function animationTrackCount(tableCore, table) {
+  return tableCore.status("animation_tracks_count", table);
 }
 // The held slots in ascending order.
-export function animationTrackSlots(table) {
-  const count = core.status("animation_tracks_slots", table);
+export function animationTrackSlots(tableCore, table) {
+  const count = tableCore.status("animation_tracks_slots", table);
   if (count === 0) return [];
-  return Array.from(new Uint32Array(core.outputBytes("animation_tracks_slots", 0, count * 4).buffer));
+  return Array.from(new Uint32Array(tableCore.outputBytes("animation_tracks_slots", 0, count * 4).buffer));
 }
 // Takes what one engine operation queued: `events` of { slot, type } and
 // the `ended` slots. Returns each event's { identity, animationId,
 // trackGeneration } and each ended track's identity. With `deliver`, the
 // events open a delivery batch that endAnimationTrackBatch closes.
-export function settleAnimationTracks(table, events, ended, deliver) {
+export function settleAnimationTracks(tableCore, table, events, ended, deliver) {
   const endedStart = events.length * TRACK_EVENT_SIZE;
   const input = new DataView(new ArrayBuffer(Math.max(4, endedStart + ended.length * 4)));
   events.forEach(({ slot, type }, index) => {
@@ -445,10 +416,10 @@ export function settleAnimationTracks(table, events, ended, deliver) {
     input.setUint32(index * TRACK_EVENT_SIZE + TRACK_EVENT_TYPE, type, true);
   });
   ended.forEach((slot, index) => input.setUint32(endedStart + index * U32, slot, true));
-  const [pointer] = core.byteInput(new Uint8Array(input.buffer));
-  core.status("animation_tracks_settle", table, pointer, events.length, pointer + endedStart,
+  const [pointer] = tableCore.byteInput(new Uint8Array(input.buffer));
+  tableCore.status("animation_tracks_settle", table, pointer, events.length, pointer + endedStart,
     ended.length, deliver);
-  const view = core.output("animation_tracks_settle");
+  const view = tableCore.output("animation_tracks_settle");
   return {
     events: events.map((_, index) => ({
       identity: view.getBigUint64(index * TRACK_SETTLED_SIZE + TRACK_SETTLED_IDENTITY, true),
@@ -459,19 +430,19 @@ export function settleAnimationTracks(table, events, ended, deliver) {
       view.getBigUint64(events.length * TRACK_SETTLED_SIZE + index * TRACK_ENDED_SIZE, true)),
   };
 }
-export function animationTrackBatchLive(table, index) {
-  return core.status("animation_tracks_batch_live", table, index) !== 0;
+export function animationTrackBatchLive(tableCore, table, index) {
+  return tableCore.status("animation_tracks_batch_live", table, index) !== 0;
 }
-export function endAnimationTrackBatch(table) {
-  core.status("animation_tracks_batch_end", table);
+export function endAnimationTrackBatch(tableCore, table) {
+  tableCore.status("animation_tracks_batch_end", table);
 }
 // The feedback rows of `candidates`, the tracks that may animate property
 // $propertyId of node $nodeIndex (the chain of the owner's effect stack
 // there): the only rows a replacement request can choose, so a declaration
 // reads a few track identities, not one per held track. A slot the table
 // does not hold has identity 0, which the request skips.
-function snapshotAnimationTracks(engine, table, recordSize, candidates) {
-  const identities = candidates.map((slot) => animationTrackIdentity(table, slot));
+function snapshotAnimationTracks(engine, tableCore, table, recordSize, candidates) {
+  const identities = candidates.map((slot) => animationTrackIdentity(tableCore, table, slot));
   // The core calls can grow the shared memory, so the engine rows are read
   // through a view taken after them.
   const engineView = new DataView(engine.memory.buffer);
@@ -491,8 +462,8 @@ function snapshotAnimationTracks(engine, table, recordSize, candidates) {
   }
   return { pointer, count: rows.length };
 }
-export function nextAnimationReplacement(engine, table, recordSize, candidates, nodeIndex, propertyId, cursor) {
-  const snapshot = snapshotAnimationTracks(engine, table, recordSize, candidates);
+export function nextAnimationReplacement(engine, tableCore, table, recordSize, candidates, nodeIndex, propertyId, cursor) {
+  const snapshot = snapshotAnimationTracks(engine, tableCore, table, recordSize, candidates);
   return core.status("animation_replacement_next", snapshot.pointer, snapshot.count, nodeIndex, propertyId, cursor);
 }
 export function animationTransitionProperties(name) {
@@ -517,125 +488,6 @@ export function animationTransitionNameOrder(names) {
   const count = core.status("animation_transition_name_order", rows, names.length);
   const order = core.output("animation_transition_name_order");
   return Array.from({ length: count }, (_, index) => order.getUint32(index * U32, true));
-}
-
-export function reconcileAnimationDefinitions(definitions, previous = []) {
-  const desired = definitions.map((definition) => ({
-    definition,
-    signature: JSON.stringify({ name: definition.name, keyframes: definition.keyframes,
-      composition: definition.composition, timing: definition.timing, paused: definition.paused }),
-  }));
-  const pointer = writeCSSDefinitionRows(core, [...previous, ...desired]);
-  core.status("animation_css_reconcile", pointer, previous.length,
-    pointer + previous.length * CSS_DEFINITION_SIZE, desired.length);
-  const view = desired.length === 0 ? null : core.output("animation_css_reconcile");
-  for (let index = 0; index < desired.length; index++) {
-    const record = desired[index];
-    const row = index * CSS_RECONCILED_SIZE;
-    record.occurrence = view.getUint32(row + CSS_RECONCILED_OCCURRENCE, true);
-    record.identity = `${record.definition.name}\u0000${record.occurrence}`;
-    record.reusable = previous[view.getInt32(row + CSS_RECONCILED_REUSE, true)];
-    record.previous = previous[view.getInt32(row + CSS_RECONCILED_MATCH, true)];
-  }
-  return desired;
-}
-// CSS_DEFINITION rows of `records`, each with its definition name,
-// signature and occurrence, in the memory of core `native`.
-function writeCSSDefinitionRows(native, records) {
-  const pointer = native.exports.abi_allocate(Math.max(1, records.length) * CSS_DEFINITION_SIZE);
-  for (let index = 0; index < records.length; index++) {
-    const record = records[index];
-    const [name, nameLength] = native.input(record.definition.name);
-    const [signature, signatureLength] = native.input(record.signature);
-    const view = new DataView(native.refreshBytes().buffer);
-    const row = pointer + index * CSS_DEFINITION_SIZE;
-    view.setUint32(row + CSS_DEFINITION_NAME, name, true);
-    view.setUint32(row + CSS_DEFINITION_NAME_LENGTH, nameLength, true);
-    view.setUint32(row + CSS_DEFINITION_SIGNATURE, signature, true);
-    view.setUint32(row + CSS_DEFINITION_SIGNATURE_LENGTH, signatureLength, true);
-    view.setUint32(row + CSS_DEFINITION_OCCURRENCE, record.occurrence ?? 0, true);
-    view.setUint32(row + CSS_DEFINITION_INDEX, index, true);
-  }
-  return pointer;
-}
-// The plan of the CSS animations of `element` after a style change
-// (animation_css_plan): `previous` is the element's records, each with its
-// definition, signature, occurrence and animation. Returns the desired
-// records with their occurrence, `retained` (the index of the previous
-// record that continues, -1 none), `kind` (CSS_PLAN_KEEP, CSS_PLAN_UPDATE or
-// CSS_PLAN_CREATE) and `match` (the index of the previous record of the same
-// identity, -1 none), and `cancelled`, the previous records to cancel.
-export function planCSSAnimations(element, definitions, previous) {
-  const native = element._domCore;
-  const desired = definitions.map((definition) => ({
-    definition,
-    signature: JSON.stringify({ name: definition.name, keyframes: definition.keyframes,
-      composition: definition.composition, timing: definition.timing, paused: definition.paused }),
-  }));
-  const definitionRows = writeCSSDefinitionRows(native, [...previous, ...desired]);
-  const previousTimelines = native.exports.abi_allocate(Math.max(1, previous.length) * CSS_PREVIOUS_TIMELINE_SIZE);
-  for (let index = 0; index < previous.length; index++) {
-    const animation = previous[index].animation;
-    const [text, length] = native.input(String(animation._timelineValue()));
-    const view = new DataView(native.refreshBytes().buffer);
-    const row = previousTimelines + index * CSS_PREVIOUS_TIMELINE_SIZE;
-    view.setBigUint64(row + CSS_PREVIOUS_TIMELINE_HANDLE, BigInt.asUintN(64, BigInt(animation._animationId)), true);
-    view.setUint32(row + CSS_PREVIOUS_TIMELINE_TEXT, text, true);
-    view.setUint32(row + CSS_PREVIOUS_TIMELINE_TEXT_LENGTH, length, true);
-  }
-  const desiredTimelines = native.exports.abi_allocate(Math.max(1, desired.length) * CSS_DESIRED_TIMELINE_SIZE);
-  for (let index = 0; index < desired.length; index++) {
-    const [text, length] = native.input(String(desired[index].definition.timing.timeline));
-    const view = new DataView(native.refreshBytes().buffer);
-    const row = desiredTimelines + index * CSS_DESIRED_TIMELINE_SIZE;
-    view.setUint32(row + CSS_DESIRED_TIMELINE_TEXT, text, true);
-    view.setUint32(row + CSS_DESIRED_TIMELINE_TEXT_LENGTH, length, true);
-  }
-  native.status("animation_css_plan", definitionRows, previous.length,
-    definitionRows + previous.length * CSS_DEFINITION_SIZE, desired.length, previousTimelines, desiredTimelines);
-  const view = native.output("animation_css_plan");
-  for (let index = 0; index < desired.length; index++) {
-    const row = index * CSS_PLAN_SIZE;
-    desired[index].retained = view.getInt32(row + CSS_PLAN_RETAINED, true);
-    desired[index].kind = view.getInt32(row + CSS_PLAN_KIND, true);
-    desired[index].occurrence = view.getUint32(row + CSS_PLAN_OCCURRENCE, true);
-    desired[index].match = view.getInt32(row + CSS_PLAN_MATCH, true);
-  }
-  const cancelFlags = desired.length * CSS_PLAN_SIZE;
-  const cancelled = previous.filter((_, index) => view.getInt32(cancelFlags + index * U32, true) !== 0);
-  return { desired, cancelled };
-}
-// The list position of the animation that definition `index` of a plan
-// creates and the indices of the definitions it is declared before
-// (animation_css_place). `positions` holds the current list position of
-// each definition's record animation (-1 none), `previousPositions` the
-// positions of the previous animations before the plan's cancellations.
-export function placeCSSAnimation(index, desired, positions, previousPositions, count) {
-  const rows = core.exports.abi_allocate(Math.max(1, desired.length) * CSS_PLACE_SIZE);
-  const previousRows = core.exports.abi_allocate(Math.max(1, previousPositions.length) * U32);
-  const view = new DataView(core.refreshBytes().buffer);
-  desired.forEach((record, row) => {
-    const at = rows + row * CSS_PLACE_SIZE;
-    view.setInt32(at + CSS_PLACE_POSITION, positions[row], true);
-    view.setInt32(at + CSS_PLACE_RETAINED, record.retained, true);
-    view.setInt32(at + CSS_PLACE_MATCH, record.match, true);
-  });
-  previousPositions.forEach((position, row) => view.setInt32(previousRows + row * U32, position, true));
-  const insertionIndex = core.status("animation_css_place", index, rows, desired.length,
-    previousRows, previousPositions.length, count);
-  const result = core.output("animation_css_place");
-  const before = Array.from({ length: result.byteLength / U32 }, (_, row) => result.getUint32(row * U32, true));
-  return { insertionIndex, before };
-}
-// The list places of an element's CSS animations at `positions`, -1 for one
-// not in the list (animation_css_slots).
-export function cssAnimationSlots(positions) {
-  const input = core.exports.abi_allocate(Math.max(1, positions.length) * U32);
-  const view = new DataView(core.refreshBytes().buffer);
-  positions.forEach((position, row) => view.setInt32(input + row * U32, position, true));
-  const count = core.status("animation_css_slots", input, positions.length);
-  const result = count === 0 ? null : core.output("animation_css_slots");
-  return Array.from({ length: count }, (_, row) => result.getInt32(row * U32, true));
 }
 
 // The transition lists of an element, or with `pseudo` 1 or 2 of its
@@ -750,16 +602,16 @@ function animationEasingValues(easing) {
   return { kind, values };
 }
 // The animation_easing_normalize input of animationEasingValues: [kind,
-// pointer, count].
-function animationEasingAllocation({ kind, text, values }) {
-  if (text !== undefined) return [kind, ...core.input(text)];
-  const pointer = core.exports.abi_allocate(values.length * F64);
-  const view = new DataView(core.refreshBytes().buffer);
+// pointer, count], allocated on `native`, the core of the call that reads it.
+function animationEasingAllocation({ kind, text, values }, native = core) {
+  if (text !== undefined) return [kind, ...native.input(text)];
+  const pointer = native.exports.abi_allocate(values.length * F64);
+  const view = new DataView(native.refreshBytes().buffer);
   for (let index = 0; index < values.length; index++) view.setFloat64(pointer + index * F64, values[index], true);
   return [kind, pointer, kind === EASING_KIND_LINEAR ? values.length / 2 : values.length];
 }
-function animationEasingInput(easing) {
-  return animationEasingAllocation(animationEasingValues(easing));
+function animationEasingInput(easing, native = core) {
+  return animationEasingAllocation(animationEasingValues(easing), native);
 }
 export function normalizeAnimationEasing(easing = "linear") {
   animationStatus(() => `The easing ${observedText(easing)}`,
@@ -778,16 +630,16 @@ export function normalizeAnimationEasing(easing = "linear") {
   }
   return result;
 }
-// The computed timing of the animation record $handle at $now: the core
-// reads its timing record and eases the progress through the engine. A
-// null member is NaN in the core.
-export function animationComputedTiming(handle, now, { endDelay, iterationStart, direction, fill, easing }) {
+// The computed timing of the animation record $handle of core `native` at
+// $now: the core reads its timing record and eases the progress through
+// the engine. A null member is NaN in the core.
+export function animationComputedTiming(native, handle, now, { endDelay, iterationStart, direction, fill, easing }) {
   // The easing input runs core operations, which end older input blocks:
   // it is marshalled before the keyword text.
-  const easingInput = animationEasingInput(easing);
-  core.status("animation_computed_timing", handle, now, endDelay, iterationStart,
-    ...core.input(String(direction)), ...core.input(String(fill)), ...easingInput);
-  const view = core.output("animation_computed_timing");
+  const easingInput = animationEasingInput(easing, native);
+  native.status("animation_computed_timing", handle, now, endDelay, iterationStart,
+    ...native.input(String(direction)), ...native.input(String(fill)), ...easingInput);
+  const view = native.output("animation_computed_timing");
   const read = (offset) => {
     const value = view.getFloat64(offset, true);
     return Number.isNaN(value) ? null : value;
@@ -817,75 +669,6 @@ export function animationPropertyFrames(keyframes, propertyName) {
     return { offset: frame.offset, easing: frame.easing, composite: frame.composite, value: frame[propertyName] };
   });
 }
-// The start time and held time of a ::before or ::after content animation
-// record after a style change (animation_content_times): `previous` is the
-// record of the same name and occurrence that continues, or undefined;
-// `timeMilliseconds` is null for a read between frames, whose time is
-// `currentTimeMilliseconds`. A time without a value is null.
-export function contentAnimationTimes(previous, paused, timeMilliseconds, currentTimeMilliseconds) {
-  core.status("animation_content_times", previous ? 1 : 0, previous?.startTimeMilliseconds ?? NaN,
-    previous?.holdTimeMilliseconds ?? NaN, previous?.definition.paused ? 1 : 0, paused ? 1 : 0,
-    timeMilliseconds ?? NaN, currentTimeMilliseconds);
-  return contentAnimationTimesOutput("animation_content_times");
-}
-// The times of ::before or ::after content animation `record` at frame
-// time `timeMilliseconds` (animation_content_frame_start).
-export function contentAnimationFrameStart(record, timeMilliseconds) {
-  core.status("animation_content_frame_start", record.startTimeMilliseconds ?? NaN,
-    record.holdTimeMilliseconds ?? NaN, record.definition.paused ? 1 : 0, timeMilliseconds);
-  return contentAnimationTimesOutput("animation_content_frame_start");
-}
-// The start time and held time that $operation (animation_content_times or
-// animation_content_frame_start) wrote; null for none.
-function contentAnimationTimesOutput(operation) {
-  const view = core.output(operation);
-  const time = (offset) => {
-    const value = view.getFloat64(offset, true);
-    return Number.isNaN(value) ? null : value;
-  };
-  return { startTimeMilliseconds: time(CONTENT_TIMES_START), holdTimeMilliseconds: time(CONTENT_TIMES_HOLD) };
-}
-// The content that the ::before or ::after content animation `records`
-// show at `timeMilliseconds`, in animation-name order
-// (animation_content_sample, animation_content_stack); undefined when none
-// has an effect.
-export function stackedAnimationContent(records, timeMilliseconds) {
-  const samples = records.map((record) => sampleAnimationContent(record, timeMilliseconds));
-  const input = core.exports.abi_allocate(Math.max(1, samples.length) * U32);
-  const view = new DataView(core.refreshBytes().buffer);
-  samples.forEach((sample, index) => view.setInt32(input + index * U32, sample, true));
-  const shown = core.status("animation_content_stack", input, samples.length);
-  return shown < 0 ? undefined : records[shown].definition.keyframes[samples[shown]].content;
-}
-// The keyframe index that a ::before or ::after content animation record
-// shows at `timeMilliseconds` (animation_content_sample); -1 where the
-// animation has no effect or shows the underlying content.
-function sampleAnimationContent(record, timeMilliseconds) {
-  const { timing, keyframes, implicitKeyframe } = record.definition;
-  // The easings call the core; the rows below are allocated after them,
-  // with no core call until animation_content_sample reads them.
-  const easingValues = (easing) =>
-    animationEasingValues(typeof easing === "string" ? parseCSSEasing(easing) : easing ?? "linear");
-  const frameEasings = keyframes.map((keyframe) => easingValues(keyframe.easing));
-  const implicitEasing = easingValues(implicitKeyframe?.easing);
-  const rows = core.exports.abi_allocate(keyframes.length * CONTENT_FRAME.SIZE);
-  keyframes.forEach((keyframe, index) => {
-    const row = rows + index * CONTENT_FRAME.SIZE;
-    const easing = animationEasingAllocation(frameEasings[index]);
-    const view = new DataView(core.refreshBytes().buffer);
-    view.setFloat64(row + CONTENT_FRAME.OFFSET, keyframe.offset ?? NaN, true);
-    view.setUint32(row + CONTENT_FRAME.PRESENT, keyframe.content !== undefined ? 1 : 0, true);
-    view.setUint32(row + CONTENT_FRAME.EASING_KIND, easing[0], true);
-    view.setUint32(row + CONTENT_FRAME.EASING_POINTER, easing[1], true);
-    view.setUint32(row + CONTENT_FRAME.EASING_COUNT, easing[2], true);
-  });
-  return animationStatus(() => `Animation ${JSON.stringify(record.definition.name)}`,
-    "animation_content_sample", rows, keyframes.length,
-    Number(timing.duration), Number(timing.iterations), record.startTimeMilliseconds ?? NaN,
-    record.holdTimeMilliseconds ?? NaN, timeMilliseconds,
-    Number(timing.delay ?? 0), ...core.input(String(timing.direction)), ...core.input(String(timing.fill)),
-    ...animationEasingAllocation(implicitEasing));
-}
 
 // The rows of animation_dependency_set (animation-dependencies.watpart).
 const DEPENDENCY_FRAME = Object.freeze(Object.fromEntries([
@@ -901,12 +684,6 @@ export const ANIMATION_DEPENDENCY_CUSTOM = layoutConstant("ANIMATION_DEPENDENCY_
 export function isAnimationDependency(propertyId) {
   return core.exports.animation_dependency_property(propertyId) === 1;
 }
-// Whether a transition of the transition-property name covers a property
-// whose animated value computed resolution owns
-// (animation_transition_dependency).
-export function transitionCoversAnimationDependency(name) {
-  return core.exports.animation_transition_dependency(...core.input(String(name))) === 1;
-}
 
 // Registers the effect of animation `animationId` on dependency property
 // `property` ({ id, name }; id ANIMATION_DEPENDENCY_CUSTOM for a custom
@@ -916,19 +693,22 @@ export function transitionCoversAnimationDependency(name) {
 // number in the property's canonical unit, a custom property's text, or
 // null for the underlying value of an implicit keyframe.
 export function setAnimationDependency({ animationId, element, property, order, now, timing, frames, transition = false }) {
-  // The easings call the core; the inputs below are allocated after them,
-  // with no core call until animation_dependency_set reads them.
+  // The element's core holds the animation and the element: every input is
+  // allocated there. The easings call the core; the inputs below are
+  // allocated after them, with no core call until animation_dependency_set
+  // reads them.
+  const native = element._domCore;
   const parsedEasing = typeof timing.easing === "string" ? parseCSSEasing(timing.easing) : timing.easing;
   const effectEasing = animationEasingValues(parsedEasing ?? "linear");
   const frameEasings = frames.map((frame) =>
     animationEasingValues(typeof frame.easing === "string" && frame.easing !== "linear" ? parseCSSEasing(frame.easing) : frame.easing ?? "linear"));
-  const rows = core.exports.abi_allocate(frames.length * DEPENDENCY_FRAME.SIZE);
+  const rows = native.exports.abi_allocate(frames.length * DEPENDENCY_FRAME.SIZE);
   frames.forEach((frame, index) => {
     const row = rows + index * DEPENDENCY_FRAME.SIZE;
-    const easing = animationEasingAllocation(frameEasings[index]);
-    const [compositePointer, compositeLength] = core.input(String(frame.composite ?? "auto"));
-    const [textPointer, textLength] = typeof frame.value === "string" ? core.input(frame.value) : [0, -1];
-    const view = new DataView(core.refreshBytes().buffer);
+    const easing = animationEasingAllocation(frameEasings[index], native);
+    const [compositePointer, compositeLength] = native.input(String(frame.composite ?? "auto"));
+    const [textPointer, textLength] = typeof frame.value === "string" ? native.input(frame.value) : [0, -1];
+    const view = new DataView(native.refreshBytes().buffer);
     view.setFloat64(row + DEPENDENCY_FRAME.OFFSET, frame.offset, true);
     if (property.id === ANIMATION_DEPENDENCY_CUSTOM) {
       view.setUint32(row + DEPENDENCY_FRAME.TEXT_POINTER, textPointer, true);
@@ -942,11 +722,11 @@ export function setAnimationDependency({ animationId, element, property, order, 
     view.setUint32(row + DEPENDENCY_FRAME.COMPOSITE_POINTER, compositePointer, true);
     view.setUint32(row + DEPENDENCY_FRAME.COMPOSITE_LENGTH, compositeLength, true);
   });
-  animationStatus(() => `The ${property.name} effect of the animation`, "animation_dependency_set",
-    animationId, element._coreHandle, property.id, ...core.input(property.name), transition ? 1 : 0, order,
+  animationStatusOn(native, () => `The ${property.name} effect of the animation`, "animation_dependency_set",
+    animationId, element._coreHandle, property.id, ...native.input(property.name), transition ? 1 : 0, order,
     Number(timing.iterationStart ?? 0), now,
-    ...core.input(String(timing.direction ?? "normal")), ...core.input(String(timing.fill ?? "none")),
-    ...animationEasingAllocation(effectEasing), ...core.input(String(timing.composite ?? "replace")),
+    ...native.input(String(timing.direction ?? "normal")), ...native.input(String(timing.fill ?? "none")),
+    ...animationEasingAllocation(effectEasing, native), ...native.input(String(timing.composite ?? "replace")),
     rows, frames.length);
 }
 

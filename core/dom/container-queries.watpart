@@ -1,0 +1,1455 @@
+  ;; Container queries (CSS Conditional 5 §3): the properties
+  ;; container-type and container-name, the grammar the container shorthand
+  ;; shares with them, and the containment a query container takes.
+  ;; plans/css/PLAN-container-queries.md.
+
+  (data (i32.const 0x036fe400) "containerType")
+  (data (i32.const 0x036fe410) "containerName")
+  (data (i32.const 0x036fe420) "normal")
+  (data (i32.const 0x036fe428) "size")
+  (data (i32.const 0x036fe430) "inline-size")
+  (data (i32.const 0x036fe440) "scroll-state")
+  (data (i32.const 0x036fe450) "none")
+  ;; Identifiers that container-name takes as no <custom-ident> (CSS
+  ;; Conditional 5 §3.2): the query keywords and default.
+  (data (i32.const 0x036fe458) "and")
+  (data (i32.const 0x036fe460) "or")
+  (data (i32.const 0x036fe468) "not")
+  (data (i32.const 0x036fe470) "default")
+
+  ;; Which container property the field entry $field (length-prefixed)
+  ;; holds: 1 container-type, 2 container-name, 0 another.
+  (func $containerField (param $field i32) (result i32)
+    (if (call $stringsEqual (i32.add (local.get $field) (i32.const 1)) (i32.load8_u (local.get $field)) (i32.const 0x036fe400) (i32.const 13))
+      (then (return (i32.const 1))))
+    (if (call $stringsEqual (i32.add (local.get $field) (i32.const 1)) (i32.load8_u (local.get $field)) (i32.const 0x036fe410) (i32.const 13))
+      (then (return (i32.const 2))))
+    (i32.const 0))
+
+  ;; container-type: normal | [ [ size | inline-size ] || scroll-state ].
+  ;; Parses [$start, $end), keywords ASCII case-insensitively, without
+  ;; allocating. Returns 0 when invalid, else the bits 1 size, 2
+  ;; inline-size, 4 scroll-state, or 8 for normal.
+  (func $containerTypeBits (param $start i32) (param $end i32) (result i32)
+    (local $cursor i32) (local $token i32) (local $tokenEnd i32) (local $bits i32) (local $bit i32)
+    (if (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe420) (i32.const 6))
+      (then (return (i32.const 8))))
+    (local.set $cursor (local.get $start))
+    (block $done (loop $tokens
+      (local.set $token (call $computedTrimStart (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $token) (local.get $end)))
+      (local.set $tokenEnd (call $selectorIdentifierEnd (i32.const 0) (local.get $token) (local.get $end)))
+      (if (i32.eq (local.get $tokenEnd) (local.get $token)) (then (return (i32.const 0))))
+      (local.set $cursor (call $computedTrimStart (local.get $tokenEnd) (local.get $end)))
+      (if (i32.and (i32.lt_u (local.get $cursor) (local.get $end)) (i32.eq (local.get $cursor) (local.get $tokenEnd)))
+        (then (return (i32.const 0))))
+      (local.set $bit (i32.const 0))
+      (if (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe428) (i32.const 4)) (then (local.set $bit (i32.const 1))))
+      (if (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe430) (i32.const 11)) (then (local.set $bit (i32.const 2))))
+      (if (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe440) (i32.const 12)) (then (local.set $bit (i32.const 4))))
+      (if (i32.eqz (local.get $bit)) (then (return (i32.const 0))))
+      ;; Each keyword once; size and inline-size exclude each other.
+      (if (i32.and (local.get $bits) (select (i32.const 3) (local.get $bit) (i32.lt_u (local.get $bit) (i32.const 4))))
+        (then (return (i32.const 0))))
+      (local.set $bits (i32.or (local.get $bits) (local.get $bit)))
+      (br $tokens)))
+    (local.get $bits))
+
+  ;; $containerTypeBits, and the canonical text in $propertyText: the size
+  ;; keyword before scroll-state.
+  (func $containerTypeParse (param $start i32) (param $end i32) (result i32)
+    (local $bits i32)
+    (local.set $bits (call $containerTypeBits (local.get $start) (local.get $end)))
+    (global.set $propertyText (call $allocateTransient (i32.const 32)))
+    (global.set $propertyTextLength (i32.const 0))
+    (if (i32.and (local.get $bits) (i32.const 8)) (then (call $propertyAppend (i32.const 0x036fe420) (i32.const 6))))
+    (if (i32.and (local.get $bits) (i32.const 1)) (then (call $propertyAppend (i32.const 0x036fe428) (i32.const 4))))
+    (if (i32.and (local.get $bits) (i32.const 2)) (then (call $propertyAppend (i32.const 0x036fe430) (i32.const 11))))
+    ;; $propertyAppend puts one space between items.
+    (if (i32.and (local.get $bits) (i32.const 4)) (then (call $propertyAppend (i32.const 0x036fe440) (i32.const 12))))
+    (local.get $bits))
+
+  ;; container-name: none | <custom-ident>+. Parses [$start, $end) and writes
+  ;; the canonical text to $propertyText: none in lowercase, else the
+  ;; identifiers as written, one space apart. An identifier is no
+  ;; <custom-ident> when it is none, and, or, not, default or a CSS-wide
+  ;; keyword, all ASCII case-insensitively. Returns 1 when valid, else 0.
+  (func $containerNameParse (param $start i32) (param $end i32) (result i32)
+    (local $cursor i32) (local $token i32) (local $tokenEnd i32) (local $count i32)
+    (global.set $propertyText (call $allocateTransient (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 8))))
+    (global.set $propertyTextLength (i32.const 0))
+    (if (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe450) (i32.const 4))
+      (then (call $propertyAppend (i32.const 0x036fe450) (i32.const 4)) (return (i32.const 1))))
+    (local.set $cursor (local.get $start))
+    (block $done (loop $tokens
+      (local.set $token (call $computedTrimStart (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $token) (local.get $end)))
+      (local.set $tokenEnd (call $selectorIdentifierEnd (i32.const 0) (local.get $token) (local.get $end)))
+      (if (call $selectorIdentifierStartBad (i32.const 0) (local.get $token) (local.get $tokenEnd)) (then (return (i32.const 0))))
+      (local.set $cursor (call $computedTrimStart (local.get $tokenEnd) (local.get $end)))
+      (if (i32.and (i32.lt_u (local.get $cursor) (local.get $end)) (i32.eq (local.get $cursor) (local.get $tokenEnd)))
+        (then (return (i32.const 0))))
+      (if (call $containerNameReserved (local.get $token) (local.get $tokenEnd)) (then (return (i32.const 0))))
+      (call $propertyAppend (local.get $token) (i32.sub (local.get $tokenEnd) (local.get $token)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $tokens)))
+    (i32.ne (local.get $count) (i32.const 0)))
+
+  (func $containerNameReserved (param $token i32) (param $tokenEnd i32) (result i32)
+    (i32.or
+      (i32.or
+        (i32.or (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe450) (i32.const 4))
+          (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe458) (i32.const 3)))
+        (i32.or (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe460) (i32.const 2))
+          (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe468) (i32.const 3))))
+      (i32.or
+        (i32.or (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036fe470) (i32.const 7))
+          (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x03600f00) (i32.const 7)))
+        (i32.or
+          (i32.or (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x03600f08) (i32.const 7))
+            (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x03600f10) (i32.const 5)))
+          (i32.or (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036d9448) (i32.const 6))
+            (call $propertyIs (local.get $token) (local.get $tokenEnd) (i32.const 0x036d9450) (i32.const 12)))))))
+
+  ;; Field grammar (property-support.watpart): whether [$pointer,
+  ;; $pointer + $length) is a value of the container property $which
+  ;; ($containerField).
+  (func $containerValid (param $which i32) (param $pointer i32) (param $length i32) (result i32)
+    (call $propertyTrim (local.get $pointer) (local.get $length))
+    (if (result i32) (i32.eq (local.get $which) (i32.const 1))
+      (then (i32.ne (call $containerTypeBits (global.get $propertyStart) (global.get $propertyEnd)) (i32.const 0)))
+      (else (call $containerNameParse (global.get $propertyStart) (global.get $propertyEnd)))))
+
+  ;; Sets $fieldValueString to the canonical text of a valid value of the
+  ;; container property $which.
+  (func $containerComputed (param $which i32) (param $pointer i32) (param $length i32)
+    (call $propertyTrim (local.get $pointer) (local.get $length))
+    (if (i32.eq (local.get $which) (i32.const 1))
+      (then (drop (call $containerTypeParse (global.get $propertyStart) (global.get $propertyEnd))))
+      (else (drop (call $containerNameParse (global.get $propertyStart) (global.get $propertyEnd)))))
+    (global.set $fieldValueString (global.get $propertyText))
+    (global.set $fieldValueStringLength (global.get $propertyTextLength)))
+
+  ;; The size containment axes (the engine's SIZE_CONTAINMENT_INLINE and
+  ;; SIZE_CONTAINMENT_BLOCK bits) that the computed container-type in $store
+  ;; gives the principal box (CSS Conditional 5 §3.1): size both, inline-size
+  ;; the inline axis. Either also makes the box an independent formatting
+  ;; context ($propertyIndependentFormattingContext). Allocates nothing: the
+  ;; engine record's writer calls it.
+  (func $containerSizeContainment (param $store i32) (result i32)
+    (local $bits i32)
+    (if (i32.eqz (call $propertyStoreText (local.get $store) (i32.const 0x036fe400) (i32.const 13)))
+      (then (return (i32.const 0))))
+    (local.set $bits (call $containerTypeBits (global.get $propertyStart) (global.get $propertyEnd)))
+    (if (i32.and (local.get $bits) (i32.const 1))
+      (then (return (i32.or (global.get $ENGINE_SIZE_CONTAINMENT_INLINE) (global.get $ENGINE_SIZE_CONTAINMENT_BLOCK)))))
+    (if (i32.and (local.get $bits) (i32.const 2))
+      (then (return (global.get $ENGINE_SIZE_CONTAINMENT_INLINE))))
+    (i32.const 0))
+
+  ;; The container types of the element with property store $store: the
+  ;; bits 1 size, 2 inline-size and 4 scroll-state, 0 for normal.
+  (func $containerQueryTypes (param $store i32) (result i32)
+    (if (i32.eqz (call $propertyStoreText (local.get $store) (i32.const 0x036fe400) (i32.const 13)))
+      (then (return (i32.const 0))))
+    (i32.and (call $containerTypeBits (global.get $propertyStart) (global.get $propertyEnd)) (i32.const 7)))
+
+  ;; Readback descriptors 384 container-type and 385 container-name, mode 0
+  ;; (the stored text), at $base of the readback table, then their names
+  ;; and their initial values normal and none ($containerReadbackSize
+  ;; bytes; computed-readback.watpart places the block after
+  ;; background-blend-mode).
+  (global $containerReadbackSize i32 (i32.const 108))
+  (func $containerReadbackInit (param $table i32) (param $base i32)
+    (memory.fill (i32.add (local.get $table) (local.get $base)) (i32.const 0) (i32.const 72))
+    (memory.copy (i32.add (local.get $table) (i32.add (local.get $base) (i32.const 72))) (i32.const 0x036fe400) (i32.const 13))
+    (memory.copy (i32.add (local.get $table) (i32.add (local.get $base) (i32.const 85))) (i32.const 0x036fe410) (i32.const 13))
+    (memory.copy (i32.add (local.get $table) (i32.add (local.get $base) (i32.const 98))) (i32.const 0x036fe420) (i32.const 6))
+    (memory.copy (i32.add (local.get $table) (i32.add (local.get $base) (i32.const 104))) (i32.const 0x036fe450) (i32.const 4))
+    (call $readbackShorthandDescriptor (i32.add (local.get $table) (local.get $base))
+      (i32.add (local.get $base) (i32.const 72)) (i32.const 13) (i32.const 0) (i32.const 0)
+      (i32.add (local.get $base) (i32.const 98)) (i32.const 6))
+    (call $readbackShorthandDescriptor (i32.add (local.get $table) (i32.add (local.get $base) (i32.const 36)))
+      (i32.add (local.get $base) (i32.const 85)) (i32.const 13) (i32.const 0) (i32.const 0)
+      (i32.add (local.get $base) (i32.const 104)) (i32.const 4)))
+
+  ;; ---- Query container sizes ----
+  ;; A query container's size comes from layout (plans/css/
+  ;; PLAN-container-queries.md, "The style and layout loop"): a synchronous
+  ;; layout reads the content box of each query container that the last
+  ;; scene build met (scene_query_containers) and hands it to
+  ;; container_size_set, which holds it here and restyles the document
+  ;; when it changed. Entries are 32 bytes: the element's handle (i64), its
+  ;; content-box width and height (f64), and its scroll state (i32 at 24,
+  ;; container_scroll_state_set).
+  (global $containerSizes (mut i32) (i32.const 0))
+  (global $containerSizeCount (mut i32) (i32.const 0))
+  (global $containerSizeCapacity (mut i32) (i32.const 0))
+
+  ;; The handle of element $node: its slot index and the slot's generation.
+  (func $containerNodeHandle (param $node i32) (result i64)
+    (local $index i32)
+    (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+    (i64.or (i64.extend_i32_u (local.get $index))
+      (i64.shl (i64.extend_i32_u (i32.load offset=4 (call $slotPointer (local.get $index)))) (i64.const 32))))
+
+  ;; The entry of $handle, or 0.
+  (func $containerSizeEntry (param $handle i64) (result i32)
+    (local $entry i32) (local $end i32)
+    (local.set $entry (global.get $containerSizes))
+    (local.set $end (i32.add (local.get $entry) (i32.shl (global.get $containerSizeCount) (i32.const 5))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (local.get $end)))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $handle)) (then (return (local.get $entry))))
+      (local.set $entry (i32.add (local.get $entry) (i32.const 32)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; A new entry for $handle. A full table first drops the entries of
+  ;; elements that no longer exist, and grows only when that frees none.
+  (func $containerSizeAppend (param $handle i64) (result i32)
+    (local $read i32) (local $write i32) (local $end i32) (local $grown i32)
+    (if (i32.ge_u (global.get $containerSizeCount) (global.get $containerSizeCapacity))
+      (then
+        (local.set $read (global.get $containerSizes))
+        (local.set $write (local.get $read))
+        (local.set $end (i32.add (local.get $read) (i32.shl (global.get $containerSizeCount) (i32.const 5))))
+        (block $done (loop $entries
+          (br_if $done (i32.ge_u (local.get $read) (local.get $end)))
+          (if (call $slotLiveIndexForHandle (i64.load (local.get $read)))
+            (then
+              (memory.copy (local.get $write) (local.get $read) (i32.const 32))
+              (local.set $write (i32.add (local.get $write) (i32.const 32)))))
+          (local.set $read (i32.add (local.get $read) (i32.const 32)))
+          (br $entries)))
+        (global.set $containerSizeCount (i32.shr_u (i32.sub (local.get $write) (global.get $containerSizes)) (i32.const 5)))))
+    (if (i32.ge_u (global.get $containerSizeCount) (global.get $containerSizeCapacity))
+      (then
+        (global.set $containerSizeCapacity (select (i32.const 16) (i32.shl (global.get $containerSizeCapacity) (i32.const 1))
+          (i32.eqz (global.get $containerSizeCapacity))))
+        (local.set $grown (call $allocate (i32.shl (global.get $containerSizeCapacity) (i32.const 5))))
+        (if (global.get $containerSizes)
+          (then
+            (memory.copy (local.get $grown) (global.get $containerSizes) (i32.shl (global.get $containerSizeCount) (i32.const 5)))
+            (call $free (global.get $containerSizes))))
+        (global.set $containerSizes (local.get $grown))))
+    (local.set $write (i32.add (global.get $containerSizes) (i32.shl (global.get $containerSizeCount) (i32.const 5))))
+    (global.set $containerSizeCount (i32.add (global.get $containerSizeCount) (i32.const 1)))
+    (i64.store (local.get $write) (local.get $handle))
+    (f64.store offset=8 (local.get $write) (f64.const nan))
+    (f64.store offset=16 (local.get $write) (f64.const nan))
+    (i64.store offset=24 (local.get $write) (i64.const 0))
+    (local.get $write))
+
+  ;; Holds the content-box size ($width, $height in CSS pixels) of query
+  ;; container $handle from a layout. Returns 1 when it changed the held
+  ;; size, which restyles the element's document, 0 when the size was held
+  ;; already, and 0 with an error for a node that is no element.
+  (func (export "container_size_set") (param $handle i64) (param $width f64) (param $height f64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $entry (call $containerSizeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (local.set $entry (call $containerSizeAppend (local.get $handle)))))
+    (if (i32.and (f64.eq (f64.load offset=8 (local.get $entry)) (local.get $width))
+          (f64.eq (f64.load offset=16 (local.get $entry)) (local.get $height)))
+      (then (return (i32.const 0))))
+    (f64.store offset=8 (local.get $entry) (local.get $width))
+    (f64.store offset=16 (local.get $entry) (local.get $height))
+    (call $computedBumpDocument (call $nodeIndexFromPointer (call $computedOwnerDocument (i32.wrap_i64 (local.get $handle)))))
+    (i32.const 1))
+
+  ;; The scroll-state flags (CSS Conditional 5 §7) at offset 24 of a table
+  ;; entry, in physical directions: scrollable 1 left, 2 right, 4 top,
+  ;; 8 bottom; stuck the same shifted by 4; snapped 0x100 horizontally,
+  ;; 0x200 vertically; scrolled the scrollable bits shifted by 12. The bit
+  ;; 0x80000000 marks a layout's flags, which every scroll-state query
+  ;; before the first one finds none.
+  (global $CONTAINER_SCROLLABLE_LEFT i32 (i32.const 0x1))
+  (global $CONTAINER_STUCK_LEFT i32 (i32.const 0x10))
+  (global $CONTAINER_SNAPPED_X i32 (i32.const 0x100))
+  (global $CONTAINER_SNAPPED_Y i32 (i32.const 0x200))
+  (global $CONTAINER_SCROLLED_LEFT i32 (i32.const 0x1000))
+
+  ;; Holds the scroll state $flags of query container $handle from a
+  ;; layout. Scrollable flags hold only for a scroll container. Returns 1
+  ;; when it changed the held flags, which restyles the element's document,
+  ;; else 0, and 0 with an error for a node that is no element.
+  (func (export "container_scroll_state_set") (param $handle i64) (param $flags i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $scrollIsContainer (local.get $handle)))
+      (then (local.set $flags (i32.and (local.get $flags) (i32.const 0xfffffff0)))))
+    (local.set $flags (i32.or (local.get $flags) (i32.const 0x80000000)))
+    (local.set $entry (call $containerSizeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (local.set $entry (call $containerSizeAppend (local.get $handle)))))
+    (if (i32.eq (i32.load offset=24 (local.get $entry)) (local.get $flags)) (then (return (i32.const 0))))
+    (i32.store offset=24 (local.get $entry) (local.get $flags))
+    (call $computedBumpDocument (call $nodeIndexFromPointer (call $computedOwnerDocument (i32.wrap_i64 (local.get $handle)))))
+    (i32.const 1))
+
+  ;; Sets the container bases of computed record $record (offsets 168 and
+  ;; 176, f64): the content-box width and height of the element's query
+  ;; containers for the container query units (CSS Conditional 5 §3.2),
+  ;; NaN where it has none or its container has no size yet. The units
+  ;; take their logical axes in the element's writing mode
+  ;; ($lengthViewportUnitBasis). Its parent element $parentNode with record
+  ;; $parent is the container on each physical axis its container-type
+  ;; contains, its inline axis in its own writing mode; else the parent's
+  ;; bases hold.
+  (func $containerBasesCompute (param $record i32) (param $parent i32) (param $parentNode i32)
+    (local $width f64) (local $height f64) (local $axes i32) (local $entry i32) (local $vertical i32)
+    (local.set $width (f64.const nan))
+    (local.set $height (f64.const nan))
+    (if (local.get $parent)
+      (then
+        (local.set $width (f64.load offset=168 (local.get $parent)))
+        (local.set $height (f64.load offset=176 (local.get $parent)))
+        (if (local.get $parentNode)
+          (then
+            (local.set $axes (call $containerSizeContainment (i32.load offset=92 (local.get $parent))))
+            (if (local.get $axes)
+              (then
+                (local.set $vertical (i32.ne (i32.load offset=88 (local.get $parent)) (i32.const 0)))
+                (local.set $entry (call $containerSizeEntry (call $containerNodeHandle (local.get $parentNode))))
+                ;; The width is the inline axis of a horizontal container
+                ;; and the block axis of a vertical one.
+                (if (i32.and (local.get $axes) (select (global.get $ENGINE_SIZE_CONTAINMENT_BLOCK) (global.get $ENGINE_SIZE_CONTAINMENT_INLINE) (local.get $vertical)))
+                  (then
+                    (local.set $width (f64.const nan))
+                    (if (local.get $entry) (then (local.set $width (f64.load offset=8 (local.get $entry)))))))
+                (if (i32.and (local.get $axes) (select (global.get $ENGINE_SIZE_CONTAINMENT_INLINE) (global.get $ENGINE_SIZE_CONTAINMENT_BLOCK) (local.get $vertical)))
+                  (then
+                    (local.set $height (f64.const nan))
+                    (if (local.get $entry) (then (local.set $height (f64.load offset=16 (local.get $entry)))))))))))))
+    (f64.store offset=168 (local.get $record) (local.get $width))
+    (f64.store offset=176 (local.get $record) (local.get $height)))
+
+  ;; The query containers that the last scene build met
+  ;; ($sceneFillElementBody), 16 bytes each: the element's handle (i64)
+  ;; and its container types (i64, $containerQueryTypes: 1 size, 2
+  ;; inline-size, 4 scroll-state). The build resets the list;
+  ;; scene_query_containers reads it.
+  (global $sceneQueryContainers (mut i32) (i32.const 0))
+  (global $sceneQueryContainerCount (mut i32) (i32.const 0))
+  (global $sceneQueryContainerCapacity (mut i32) (i32.const 0))
+  (func $sceneQueryContainerPush (param $handle i64) (param $types i32)
+    (local $grown i32) (local $entry i32)
+    (if (i32.ge_u (global.get $sceneQueryContainerCount) (global.get $sceneQueryContainerCapacity))
+      (then
+        (global.set $sceneQueryContainerCapacity (select (i32.const 16) (i32.shl (global.get $sceneQueryContainerCapacity) (i32.const 1))
+          (i32.eqz (global.get $sceneQueryContainerCapacity))))
+        (local.set $grown (call $allocate (i32.shl (global.get $sceneQueryContainerCapacity) (i32.const 4))))
+        (if (global.get $sceneQueryContainers)
+          (then
+            (memory.copy (local.get $grown) (global.get $sceneQueryContainers) (i32.shl (global.get $sceneQueryContainerCount) (i32.const 4)))
+            (call $free (global.get $sceneQueryContainers))))
+        (global.set $sceneQueryContainers (local.get $grown))))
+    (local.set $entry (i32.add (global.get $sceneQueryContainers) (i32.shl (global.get $sceneQueryContainerCount) (i32.const 4))))
+    (i64.store (local.get $entry) (local.get $handle))
+    (i64.store offset=8 (local.get $entry) (i64.extend_i32_u (local.get $types)))
+    (global.set $sceneQueryContainerCount (i32.add (global.get $sceneQueryContainerCount) (i32.const 1))))
+  (func (export "scene_query_containers") (result i32)
+    (call $beginOperation)
+    (call $setStringOutput (global.get $sceneQueryContainers) (i32.shl (global.get $sceneQueryContainerCount) (i32.const 4)))
+    (global.get $sceneQueryContainerCount))
+
+  ;; Whether element $handle has a size query container among its
+  ;; flat-tree ancestors, or is one itself when $self is 1 (the
+  ;; originating element of a pseudo-element): its computed values can
+  ;; depend on a container's size, which only a layout gives
+  ;; (getComputedStyle lays out first). Reads the records the element's
+  ;; resolution left on its ancestors.
+  (func (export "element_query_container_dependent") (param $handle i64) (param $self i32) (result i32)
+    (local $index i32) (local $node i32) (local $record i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.eqz (local.get $self)) (then (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+        (then
+          (local.set $record (i32.load offset=184 (local.get $node)))
+          (if (local.get $record)
+            (then (if (call $containerSizeContainment (i32.load offset=92 (local.get $record)))
+              (then (return (i32.const 1))))))))
+      (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+      (br $ancestors)))
+    (i32.const 0))
+
+  ;; ---- @container (CSS Conditional 5 §4) ----
+  ;; <container-condition> = [ <container-name>? <container-query>? ]!
+  ;; <container-query> = not <query-in-parens>
+  ;;   | <query-in-parens> [ [ and <query-in-parens> ]* | [ or <query-in-parens> ]* ]
+  ;; <query-in-parens> = ( <container-query> ) | ( <size-feature> ) | <general-enclosed>
+  ;; One walker reads the grammar in three modes: 0 evaluates the query
+  ;; three-valued against the container in $cqWidth, $cqHeight and
+  ;; $cqVertical (0 false, 1 true, 2 unknown; Media Queries 4 §3.2), 1
+  ;; validates it (a fault clears $cqValid), 2 emits its canonical text
+  ;; ($serializeEmit). A feature on an axis the container does not
+  ;; contain, of a container without a size yet, or that Sandom does not
+  ;; know, is unknown, and so is a <general-enclosed>.
+  (data (i32.const 0x036fe480) "width")
+  (data (i32.const 0x036fe488) "height")
+  (data (i32.const 0x036fe490) "inline-size")
+  (data (i32.const 0x036fe4a0) "block-size")
+  (data (i32.const 0x036fe4b0) "aspect-ratio")
+  (data (i32.const 0x036fe4c0) "orientation")
+  (data (i32.const 0x036fe4d0) "portrait")
+  (data (i32.const 0x036fe4d8) "landscape")
+  (data (i32.const 0x036fe4e8) "min-")
+  (data (i32.const 0x036fe4ec) "max-")
+  (data (i32.const 0x036fe4f0) " / ")
+  (data (i32.const 0x036fe4f8) "calc(")
+  (data (i32.const 0x036fe500) " and ")
+  (data (i32.const 0x036fe508) " or ")
+  (data (i32.const 0x036fe510) "not ")
+  ;; The comparison operators by code: 1 <, 2 <=, 3 >, 4 >=, 5 =.
+  (data (i32.const 0x036fe518) "<<=>>==")
+  (global $cqWidth (mut f64) (f64.const nan))
+  (global $cqHeight (mut f64) (f64.const nan))
+  (global $cqVertical (mut i32) (i32.const 0))
+  (global $cqValid (mut i32) (i32.const 1))
+  ;; The position after the last <query-in-parens> read.
+  (global $cqNext (mut i32) (i32.const 0))
+
+  (func $cqIdent (param $start i32) (param $end i32) (result i32)
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (local.get $start))))
+    (call $selectorIdentifierEnd (i32.const 0) (local.get $start) (local.get $end)))
+  ;; Whether [$start, $end) begins with the word $word ($length bytes, ASCII
+  ;; case-insensitively) that no parenthesis follows; returns its end or 0.
+  (func $cqWord (param $start i32) (param $end i32) (param $word i32) (param $length i32) (result i32)
+    (local $wordEnd i32)
+    (local.set $wordEnd (call $cqIdent (local.get $start) (local.get $end)))
+    (if (i32.ne (i32.sub (local.get $wordEnd) (local.get $start)) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $propertyIs (local.get $start) (local.get $wordEnd) (local.get $word) (local.get $length))) (then (return (i32.const 0))))
+    (if (i32.lt_u (local.get $wordEnd) (local.get $end))
+      (then (if (i32.eq (i32.load8_u (local.get $wordEnd)) (i32.const 40)) (then (return (i32.const 0))))))
+    (local.get $wordEnd))
+  (func $cqEmitLower (param $start i32) (param $end i32)
+    (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $start)))
+      (if (i32.lt_u (i32.sub (local.get $byte) (i32.const 65)) (i32.const 26))
+        (then (local.set $byte (i32.or (local.get $byte) (i32.const 32)))))
+      (call $serializeEmitByte (local.get $byte))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $bytes))))
+
+  ;; Three-valued and (1), or (2) and not.
+  (func $cqCombine (param $left i32) (param $right i32) (param $combinator i32) (result i32)
+    (if (i32.eq (local.get $combinator) (i32.const 1))
+      (then
+        (if (i32.or (i32.eqz (local.get $left)) (i32.eqz (local.get $right))) (then (return (i32.const 0))))
+        (return (select (i32.const 2) (i32.const 1) (i32.or (i32.eq (local.get $left) (i32.const 2)) (i32.eq (local.get $right) (i32.const 2)))))))
+    (if (i32.or (i32.eq (local.get $left) (i32.const 1)) (i32.eq (local.get $right) (i32.const 1))) (then (return (i32.const 1))))
+    (select (i32.const 2) (i32.const 0) (i32.or (i32.eq (local.get $left) (i32.const 2)) (i32.eq (local.get $right) (i32.const 2)))))
+  (func $cqNot (param $value i32) (result i32)
+    (if (result i32) (i32.eq (local.get $value) (i32.const 2)) (then (i32.const 2)) (else (i32.eqz (local.get $value)))))
+
+  (func $cqQuery (param $start i32) (param $end i32) (param $mode i32) (result i32)
+    (local $cursor i32) (local $word i32) (local $value i32) (local $next i32) (local $combinator i32) (local $negated i32)
+    (local.set $cursor (call $computedTrimStart (local.get $start) (local.get $end)))
+    (local.set $end (call $computedTrimEnd (local.get $cursor) (local.get $end)))
+    (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (global.set $cqValid (i32.const 0)) (return (i32.const 2))))
+    (local.set $word (call $cqWord (local.get $cursor) (local.get $end) (i32.const 0x036fe468) (i32.const 3)))
+    (if (local.get $word)
+      (then
+        (local.set $negated (i32.const 1))
+        (if (i32.eq (local.get $mode) (i32.const 2)) (then (call $serializeEmit (i32.const 0x036fe510) (i32.const 4))))
+        (local.set $cursor (call $computedTrimStart (local.get $word) (local.get $end)))))
+    (local.set $value (call $cqInParensAt (local.get $cursor) (local.get $end) (local.get $mode)))
+    (local.set $cursor (global.get $cqNext))
+    (block $done (loop $terms
+      (local.set $cursor (call $computedTrimStart (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $next (i32.const 0))
+      (local.set $word (call $cqWord (local.get $cursor) (local.get $end) (i32.const 0x036fe458) (i32.const 3)))
+      (if (local.get $word) (then (local.set $next (i32.const 1)))
+        (else
+          (local.set $word (call $cqWord (local.get $cursor) (local.get $end) (i32.const 0x036fe460) (i32.const 2)))
+          (if (local.get $word) (then (local.set $next (i32.const 2))))))
+      ;; not takes one <query-in-parens>; and and or do not mix.
+      (if (i32.or (i32.or (i32.eqz (local.get $next)) (local.get $negated))
+            (i32.and (i32.ne (local.get $combinator) (i32.const 0)) (i32.ne (local.get $combinator) (local.get $next))))
+        (then (global.set $cqValid (i32.const 0)) (return (i32.const 2))))
+      (local.set $combinator (local.get $next))
+      (if (i32.eq (local.get $mode) (i32.const 2))
+        (then (call $serializeEmit (select (i32.const 0x036fe500) (i32.const 0x036fe508) (i32.eq (local.get $next) (i32.const 1)))
+          (select (i32.const 5) (i32.const 4) (i32.eq (local.get $next) (i32.const 1))))))
+      (local.set $cursor (call $computedTrimStart (local.get $word) (local.get $end)))
+      (local.set $value (call $cqCombine (local.get $value)
+        (call $cqInParensAt (local.get $cursor) (local.get $end) (local.get $mode)) (local.get $combinator)))
+      (local.set $cursor (global.get $cqNext))
+      (br $terms)))
+    (if (result i32) (local.get $negated) (then (call $cqNot (local.get $value))) (else (local.get $value))))
+
+  ;; One <query-in-parens> at $cursor; sets $cqNext after it.
+  (func $cqInParensAt (param $cursor i32) (param $end i32) (param $mode i32) (result i32)
+    (local $open i32) (local $close i32) (local $inner i32) (local $innerEnd i32) (local $value i32) (local $function i32)
+    (local.set $open (local.get $cursor))
+    (if (i32.lt_u (local.get $cursor) (local.get $end))
+      (then
+        (if (i32.ne (i32.load8_u (local.get $cursor)) (i32.const 40))
+          (then
+            ;; A function: style(), scroll-state() or another
+            ;; <general-enclosed>.
+            (local.set $open (call $cqIdent (local.get $cursor) (local.get $end)))
+            (local.set $function (i32.const 1))))))
+    ;; A parenthesis must open here, or after the function's name.
+    (if (if (result i32) (i32.ge_u (local.get $open) (local.get $end))
+          (then (i32.const 1))
+          (else (i32.ne (i32.load8_u (local.get $open)) (i32.const 40))))
+      (then (global.set $cqValid (i32.const 0)) (global.set $cqNext (local.get $end)) (return (i32.const 2))))
+    (local.set $close (call $selectorFindClose (i32.const 0) (i32.add (local.get $open) (i32.const 1)) (local.get $end) (i32.const 41)))
+    (if (i32.ge_u (local.get $close) (local.get $end))
+      (then (global.set $cqValid (i32.const 0)) (global.set $cqNext (local.get $end)) (return (i32.const 2))))
+    (if (local.get $function)
+      (then
+        ;; style(): a <style-query> about the container's custom
+        ;; properties ($cqStyleQuery); scroll-state(): a
+        ;; <scroll-state-query> about its scroll state ($cqScrollQuery),
+        ;; which needs a scroll-state container; another function is a
+        ;; <general-enclosed>.
+        (if (call $propertyIs (local.get $cursor) (local.get $open) (i32.const 0x036fe540) (i32.const 12))
+          (then
+            (local.set $inner (call $computedTrimStart (i32.add (local.get $open) (i32.const 1)) (local.get $close)))
+            (local.set $innerEnd (call $computedTrimEnd (local.get $inner) (local.get $close)))
+            (local.set $value (i32.const 2))
+            (if (i32.eq (local.get $mode) (i32.const 1))
+              (then (global.set $cqUsesSize (i32.or (global.get $cqUsesSize) (i32.const 4)))))
+            (if (i32.eq (local.get $mode) (i32.const 2))
+              (then
+                (call $cqEmitLower (local.get $cursor) (local.get $open))
+                (call $serializeEmitByte (i32.const 40))
+                (drop (call $cqScrollQuery (local.get $inner) (local.get $innerEnd) (i32.const 2)))
+                (call $serializeEmitByte (i32.const 41))))
+            (if (i32.eqz (local.get $mode))
+              (then (local.set $value (call $cqScrollQuery (local.get $inner) (local.get $innerEnd) (i32.const 0)))))
+            (global.set $cqNext (i32.add (local.get $close) (i32.const 1)))
+            (return (local.get $value))))
+        (if (call $propertyIs (local.get $cursor) (local.get $open) (i32.const 0x036fe520) (i32.const 5))
+          (then
+            (local.set $inner (call $computedTrimStart (i32.add (local.get $open) (i32.const 1)) (local.get $close)))
+            (local.set $innerEnd (call $computedTrimEnd (local.get $inner) (local.get $close)))
+            (local.set $value (i32.const 2))
+            (if (i32.eq (local.get $mode) (i32.const 2))
+              (then
+                (call $cqEmitLower (local.get $cursor) (local.get $open))
+                (call $serializeEmitByte (i32.const 40))
+                (drop (call $cqStyleQuery (local.get $inner) (local.get $innerEnd) (i32.const 2)))
+                (call $serializeEmitByte (i32.const 41))))
+            (if (i32.eqz (local.get $mode))
+              (then (local.set $value (call $cqStyleQuery (local.get $inner) (local.get $innerEnd) (i32.const 0)))))
+            (global.set $cqNext (i32.add (local.get $close) (i32.const 1)))
+            (return (local.get $value))))
+        (if (i32.eq (local.get $mode) (i32.const 2))
+          (then
+            (call $cqEmitLower (local.get $cursor) (local.get $open))
+            (call $cssEmitCollapsed (local.get $open) (i32.sub (i32.add (local.get $close) (i32.const 1)) (local.get $open)) (i32.const 0))))
+        (global.set $cqNext (i32.add (local.get $close) (i32.const 1)))
+        (return (i32.const 2))))
+    (local.set $inner (call $computedTrimStart (i32.add (local.get $open) (i32.const 1)) (local.get $close)))
+    (local.set $innerEnd (call $computedTrimEnd (local.get $inner) (local.get $close)))
+    (if (i32.eq (local.get $mode) (i32.const 2)) (then (call $serializeEmitByte (i32.const 40))))
+    (if (if (result i32) (i32.lt_u (local.get $inner) (local.get $innerEnd))
+          (then (i32.or (i32.eq (i32.load8_u (local.get $inner)) (i32.const 40))
+            (i32.ne (call $cqWord (local.get $inner) (local.get $innerEnd) (i32.const 0x036fe468) (i32.const 3)) (i32.const 0))))
+          (else (i32.const 0)))
+      (then (local.set $value (call $cqQuery (local.get $inner) (local.get $innerEnd) (local.get $mode))))
+      (else (local.set $value
+        (if (result i32) (i32.eq (global.get $cqStyleLeaf) (i32.const 2))
+          (then (call $cqScrollFeature (local.get $inner) (local.get $innerEnd) (local.get $mode)))
+          (else (if (result i32) (global.get $cqStyleLeaf)
+            (then (call $cqStyleFeature (local.get $inner) (local.get $innerEnd) (local.get $mode)))
+            (else (call $cqFeature (local.get $inner) (local.get $innerEnd) (local.get $mode)))))))))
+    (if (i32.eq (local.get $mode) (i32.const 2)) (then (call $serializeEmitByte (i32.const 41))))
+    (global.set $cqNext (i32.add (local.get $close) (i32.const 1)))
+    (local.get $value))
+
+  ;; The feature that [$start, $end) names: 1 width, 2 height, 3
+  ;; inline-size, 4 block-size, 5 aspect-ratio, 6 orientation, plus 16 for
+  ;; a min- and 32 for a max- prefix; 0 for another name.
+  (func $cqFeatureId (param $start i32) (param $end i32) (result i32)
+    (local $prefix i32) (local $length i32)
+    (if (i32.gt_u (i32.sub (local.get $end) (local.get $start)) (i32.const 4))
+      (then
+        (if (call $propertyIs (local.get $start) (i32.add (local.get $start) (i32.const 4)) (i32.const 0x036fe4e8) (i32.const 4))
+          (then (local.set $prefix (i32.const 16))))
+        (if (call $propertyIs (local.get $start) (i32.add (local.get $start) (i32.const 4)) (i32.const 0x036fe4ec) (i32.const 4))
+          (then (local.set $prefix (i32.const 32))))
+        (if (local.get $prefix) (then (local.set $start (i32.add (local.get $start) (i32.const 4)))))))
+    (if (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe480) (i32.const 5)) (then (return (i32.or (local.get $prefix) (i32.const 1)))))
+    (if (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe488) (i32.const 6)) (then (return (i32.or (local.get $prefix) (i32.const 2)))))
+    (if (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe490) (i32.const 11)) (then (return (i32.or (local.get $prefix) (i32.const 3)))))
+    (if (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe4a0) (i32.const 10)) (then (return (i32.or (local.get $prefix) (i32.const 4)))))
+    (if (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe4b0) (i32.const 12)) (then (return (i32.or (local.get $prefix) (i32.const 5)))))
+    ;; orientation is discrete: no min- or max-.
+    (if (i32.and (i32.eqz (local.get $prefix)) (call $propertyIs (local.get $start) (local.get $end) (i32.const 0x036fe4c0) (i32.const 11)))
+      (then (return (i32.const 6))))
+    (i32.const 0))
+
+  ;; The container's value of feature $id (1-5), NaN when unknown.
+  (func $cqFeatureValue (param $id i32) (result f64)
+    (if (i32.eq (local.get $id) (i32.const 1)) (then (return (global.get $cqWidth))))
+    (if (i32.eq (local.get $id) (i32.const 2)) (then (return (global.get $cqHeight))))
+    (if (i32.eq (local.get $id) (i32.const 3))
+      (then (return (select (global.get $cqHeight) (global.get $cqWidth) (global.get $cqVertical)))))
+    (if (i32.eq (local.get $id) (i32.const 4))
+      (then (return (select (global.get $cqWidth) (global.get $cqHeight) (global.get $cqVertical)))))
+    (f64.div (global.get $cqWidth) (global.get $cqHeight)))
+
+  ;; The value [$start, $end) of a feature: a <ratio> ($ratio) as its
+  ;; quotient, else a <length> in pixels in the container's context; NaN
+  ;; when it is neither.
+  (func $cqValue (param $start i32) (param $end i32) (param $ratio i32) (result f64)
+    (local $slash i32) (local $left f64) (local $right f64)
+    (if (local.get $ratio)
+      (then
+        (local.set $slash (call $cqRatioSlash (local.get $start) (local.get $end)))
+        (local.set $left (call $cqNumber (local.get $start) (call $computedTrimEnd (local.get $start) (local.get $slash))))
+        (if (i32.ge_u (local.get $slash) (local.get $end)) (then (return (local.get $left))))
+        (local.set $right (call $cqNumber (call $computedTrimStart (i32.add (local.get $slash) (i32.const 1)) (local.get $end)) (local.get $end)))
+        (return (f64.div (local.get $left) (local.get $right)))))
+    (if (i32.ne (call $lengthResolve (local.get $start) (i32.sub (local.get $end) (local.get $start))) (global.get $LENGTH_RESULT_PIXELS))
+      (then (return (f64.const nan))))
+    (if (i32.and (global.get $lengthUnitless) (f64.ne (global.get $lengthPixels) (f64.const 0))) (then (return (f64.const nan))))
+    (global.get $lengthPixels))
+  (func $cqRatioSlash (param $start i32) (param $end i32) (result i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (br_if $done (i32.eq (i32.load8_u (local.get $start)) (i32.const 47)))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $bytes)))
+    (local.get $start))
+  (func $cqNumber (param $start i32) (param $end i32) (result f64)
+    (if (i32.eqz (call $fieldIsNumberText (local.get $start) (i32.sub (local.get $end) (local.get $start)))) (then (return (f64.const nan))))
+    (call $fieldParseFloat (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+
+  (func $cqCompare (param $left f64) (param $operator i32) (param $right f64) (result i32)
+    (if (i32.or (f64.ne (local.get $left) (local.get $left)) (f64.ne (local.get $right) (local.get $right))) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $operator) (i32.const 1)) (then (return (f64.lt (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $operator) (i32.const 2)) (then (return (f64.le (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $operator) (i32.const 3)) (then (return (f64.gt (local.get $left) (local.get $right)))))
+    (if (i32.eq (local.get $operator) (i32.const 4)) (then (return (f64.ge (local.get $left) (local.get $right)))))
+    (f64.eq (local.get $left) (local.get $right)))
+
+  ;; Emits a feature value in its canonical form: a <ratio> as `a / b`, a
+  ;; math function of absolute lengths folded to calc(<px>), else its text
+  ;; in lowercase.
+  (func $cqValueEmit (param $start i32) (param $end i32) (param $ratio i32)
+    (local $slash i32) (local $left f64) (local $right f64)
+    (if (local.get $ratio)
+      (then
+        (local.set $slash (call $cqRatioSlash (local.get $start) (local.get $end)))
+        (local.set $left (call $cqNumber (local.get $start) (call $computedTrimEnd (local.get $start) (local.get $slash))))
+        (local.set $right (f64.const 1))
+        (if (i32.lt_u (local.get $slash) (local.get $end))
+          (then (local.set $right (call $cqNumber (call $computedTrimStart (i32.add (local.get $slash) (i32.const 1)) (local.get $end)) (local.get $end)))))
+        (if (i32.and (f64.eq (local.get $left) (local.get $left)) (f64.eq (local.get $right) (local.get $right)))
+          (then
+            (call $serializeEmit (call $cssNumberText (local.get $left)) (global.get $cssNumberTextLength))
+            (call $serializeEmit (i32.const 0x036fe4f0) (i32.const 3))
+            (call $serializeEmit (call $cssNumberText (local.get $right)) (global.get $cssNumberTextLength))
+            (return)))))
+    (if (i32.and (i32.ne (call $cqIdent (local.get $start) (local.get $end)) (local.get $start))
+          (i32.lt_u (call $cqIdent (local.get $start) (local.get $end)) (local.get $end)))
+      (then
+        (if (i32.eq (i32.load8_u (call $cqIdent (local.get $start) (local.get $end))) (i32.const 40))
+          (then
+            (if (i32.eq (call $lengthResolve (local.get $start) (i32.sub (local.get $end) (local.get $start))) (global.get $LENGTH_RESULT_PIXELS))
+              (then
+                (if (i32.eqz (global.get $lengthRelative))
+                  (then
+                    (call $serializeEmit (i32.const 0x036fe4f8) (i32.const 5))
+                    (call $serializeEmit (call $cssNumberText (global.get $lengthPixels)) (global.get $cssNumberTextLength))
+                    (if (i32.eqz (global.get $lengthUnitless)) (then (call $serializeEmit (i32.const 0x03601280) (i32.const 2))))
+                    (call $serializeEmitByte (i32.const 41))
+                    (return)))))))))
+    (call $cqEmitLower (local.get $start) (local.get $end)))
+
+  ;; One ( <size-feature> ): `name`, `name: value` or a range of one or two
+  ;; comparisons. A name Sandom does not know is unknown.
+  (func $cqFeature (param $start i32) (param $end i32) (param $mode i32) (result i32)
+    (local $cursor i32) (local $byte i32) (local $depth i32) (local $colon i32) (local $count i32)
+    (local $first i32) (local $firstLength i32) (local $firstCode i32)
+    (local $second i32) (local $secondLength i32) (local $secondCode i32)
+    (local $code i32) (local $length i32) (local $id i32) (local $nameStart i32) (local $nameEnd i32)
+    (local $leftStart i32) (local $leftEnd i32) (local $rightStart i32) (local $rightEnd i32) (local $ratio i32)
+    (local $threshold f64) (local $secondThreshold f64)
+    (global.set $cqUsesSize (i32.or (global.get $cqUsesSize) (i32.const 1)))
+    (local.set $cursor (local.get $start))
+    (block $scanned (loop $bytes
+      (br_if $scanned (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $cursor)))
+      (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.eq (local.get $byte) (i32.const 41)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (local.set $code (i32.const 0))
+      (if (i32.eqz (local.get $depth))
+        (then
+          (if (i32.and (i32.eq (local.get $byte) (i32.const 58)) (i32.eqz (i32.or (local.get $colon) (local.get $count))))
+            (then (local.set $colon (local.get $cursor))))
+          (if (i32.eq (local.get $byte) (i32.const 60)) (then (local.set $code (i32.const 1))))
+          (if (i32.eq (local.get $byte) (i32.const 62)) (then (local.set $code (i32.const 3))))
+          (if (i32.eq (local.get $byte) (i32.const 61)) (then (local.set $code (i32.const 5))))))
+      (if (local.get $code)
+        (then
+          (local.set $length (i32.const 1))
+          (if (i32.and (i32.lt_u (local.get $code) (i32.const 5))
+                (i32.lt_u (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))
+            (then (if (i32.eq (i32.load8_u (i32.add (local.get $cursor) (i32.const 1))) (i32.const 61))
+              (then (local.set $code (i32.add (local.get $code) (i32.const 1))) (local.set $length (i32.const 2))))))
+          (if (i32.eqz (local.get $count))
+            (then (local.set $first (local.get $cursor)) (local.set $firstLength (local.get $length)) (local.set $firstCode (local.get $code)))
+            (else (local.set $second (local.get $cursor)) (local.set $secondLength (local.get $length)) (local.set $secondCode (local.get $code))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (local.set $cursor (i32.add (local.get $cursor) (local.get $length)))
+          (br $bytes)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (if (i32.gt_u (local.get $count) (i32.const 2)) (then (global.set $cqValid (i32.const 0)) (return (i32.const 2))))
+    ;; name: value
+    (if (i32.and (i32.ne (local.get $colon) (i32.const 0)) (i32.eqz (local.get $count)))
+      (then
+        (local.set $nameEnd (call $computedTrimEnd (local.get $start) (local.get $colon)))
+        (local.set $rightStart (call $computedTrimStart (i32.add (local.get $colon) (i32.const 1)) (local.get $end)))
+        (local.set $id (call $cqFeatureId (local.get $start) (local.get $nameEnd)))
+        (local.set $ratio (i32.eq (i32.and (local.get $id) (i32.const 15)) (i32.const 5)))
+        (if (i32.eq (local.get $mode) (i32.const 2))
+          (then
+            (call $cqEmitLower (local.get $start) (local.get $nameEnd))
+            (call $serializeEmitByte (i32.const 58)) (call $serializeEmitByte (i32.const 32))
+            (call $cqValueEmit (local.get $rightStart) (local.get $end) (local.get $ratio))
+            (return (i32.const 2))))
+        (if (i32.ne (local.get $mode) (i32.const 0)) (then (return (i32.const 2))))
+        (if (i32.eqz (local.get $id)) (then (return (i32.const 2))))
+        (if (i32.eq (local.get $id) (i32.const 6))
+          (then
+            (if (i32.or (f64.ne (global.get $cqWidth) (global.get $cqWidth)) (f64.ne (global.get $cqHeight) (global.get $cqHeight)))
+              (then (return (i32.const 2))))
+            (if (call $propertyIs (local.get $rightStart) (local.get $end) (i32.const 0x036fe4d0) (i32.const 8))
+              (then (return (call $conditionContainerCompare (i32.const 5) (i32.const 1) (i32.const 2) (f64.const 1)
+                (f64.ge (global.get $cqHeight) (global.get $cqWidth))))))
+            (if (call $propertyIs (local.get $rightStart) (local.get $end) (i32.const 0x036fe4d8) (i32.const 9))
+              (then (return (call $conditionContainerCompare (i32.const 5) (i32.const 1) (i32.const 3) (f64.const 1)
+                (f64.lt (global.get $cqHeight) (global.get $cqWidth))))))
+            (return (i32.const 2))))
+        (local.set $code (select (i32.const 4) (select (i32.const 2) (i32.const 5) (i32.and (local.get $id) (i32.const 32))) (i32.and (local.get $id) (i32.const 16))))
+        (local.set $threshold (call $cqValue (local.get $rightStart) (local.get $end) (local.get $ratio)))
+        (return (call $conditionContainerCompare (i32.and (local.get $id) (i32.const 15)) (i32.const 1) (local.get $code) (local.get $threshold)
+          (call $cqCompare (call $cqFeatureValue (i32.and (local.get $id) (i32.const 15))) (local.get $code) (local.get $threshold))))))
+    ;; A boolean feature: true when its value is not zero.
+    (if (i32.eqz (local.get $count))
+      (then
+        (if (i32.eq (local.get $mode) (i32.const 2)) (then (call $cqEmitLower (local.get $start) (local.get $end)) (return (i32.const 2))))
+        (if (i32.ne (local.get $mode) (i32.const 0)) (then (return (i32.const 2))))
+        (local.set $id (call $cqFeatureId (local.get $start) (local.get $end)))
+        (if (i32.or (i32.eqz (local.get $id)) (i32.gt_u (local.get $id) (i32.const 15))) (then (return (i32.const 2))))
+        (if (i32.eq (local.get $id) (i32.const 6))
+          (then (return (select (i32.const 1) (i32.const 2)
+            (i32.and (f64.eq (global.get $cqWidth) (global.get $cqWidth)) (f64.eq (global.get $cqHeight) (global.get $cqHeight)))))))
+        (if (f64.ne (call $cqFeatureValue (local.get $id)) (call $cqFeatureValue (local.get $id))) (then (return (i32.const 2))))
+        (return (f64.ne (call $cqFeatureValue (local.get $id)) (f64.const 0)))))
+    ;; A range: value op name, name op value, or value op name op value.
+    (local.set $leftStart (local.get $start))
+    (local.set $leftEnd (call $computedTrimEnd (local.get $start) (local.get $first)))
+    (local.set $rightStart (call $computedTrimStart (i32.add (local.get $first) (local.get $firstLength)) (local.get $end)))
+    (local.set $rightEnd (local.get $end))
+    (if (i32.eq (local.get $count) (i32.const 2))
+      (then (local.set $rightEnd (call $computedTrimEnd (local.get $rightStart) (local.get $second)))))
+    ;; The name is the side that is one identifier.
+    (if (i32.and (i32.eq (call $cqIdent (local.get $leftStart) (local.get $leftEnd)) (local.get $leftEnd))
+          (i32.and (i32.lt_u (local.get $leftStart) (local.get $leftEnd)) (i32.eq (local.get $count) (i32.const 1))))
+      (then (local.set $nameStart (local.get $leftStart)) (local.set $nameEnd (local.get $leftEnd)))
+      (else (local.set $nameStart (local.get $rightStart)) (local.set $nameEnd (local.get $rightEnd))))
+    (local.set $id (call $cqFeatureId (local.get $nameStart) (local.get $nameEnd)))
+    (local.set $ratio (i32.eq (local.get $id) (i32.const 5)))
+    (if (i32.eq (local.get $mode) (i32.const 2))
+      (then
+        (if (i32.eq (local.get $nameStart) (local.get $leftStart))
+          (then (call $cqEmitLower (local.get $leftStart) (local.get $leftEnd)))
+          (else (call $cqValueEmit (local.get $leftStart) (local.get $leftEnd) (local.get $ratio))))
+        (call $serializeEmitByte (i32.const 32))
+        (call $serializeEmit (local.get $first) (local.get $firstLength))
+        (call $serializeEmitByte (i32.const 32))
+        (if (i32.eq (local.get $nameStart) (local.get $rightStart))
+          (then (call $cqEmitLower (local.get $rightStart) (local.get $rightEnd)))
+          (else (call $cqValueEmit (local.get $rightStart) (local.get $rightEnd) (local.get $ratio))))
+        (if (i32.eq (local.get $count) (i32.const 2))
+          (then
+            (call $serializeEmitByte (i32.const 32))
+            (call $serializeEmit (local.get $second) (local.get $secondLength))
+            (call $serializeEmitByte (i32.const 32))
+            (call $cqValueEmit (call $computedTrimStart (i32.add (local.get $second) (local.get $secondLength)) (local.get $end))
+              (local.get $end) (local.get $ratio))))
+        (return (i32.const 2))))
+    (if (i32.ne (local.get $mode) (i32.const 0)) (then (return (i32.const 2))))
+    (if (i32.or (i32.eqz (local.get $id)) (i32.gt_u (local.get $id) (i32.const 5))) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $count) (i32.const 2))
+      (then
+        (local.set $threshold (call $cqValue (local.get $leftStart) (local.get $leftEnd) (local.get $ratio)))
+        (local.set $secondThreshold
+          (call $cqValue (call $computedTrimStart (i32.add (local.get $second) (local.get $secondLength)) (local.get $end)) (local.get $end) (local.get $ratio)))
+        (return (call $cqCombine
+          (call $conditionContainerCompare (local.get $id) (i32.const 0) (local.get $firstCode) (local.get $threshold)
+            (call $cqCompare (local.get $threshold) (local.get $firstCode) (call $cqFeatureValue (local.get $id))))
+          (call $conditionContainerCompare (local.get $id) (i32.const 1) (local.get $secondCode) (local.get $secondThreshold)
+            (call $cqCompare (call $cqFeatureValue (local.get $id)) (local.get $secondCode) (local.get $secondThreshold)))
+          (i32.const 1)))))
+    (if (i32.eq (local.get $nameStart) (local.get $leftStart))
+      (then
+        (local.set $threshold (call $cqValue (local.get $rightStart) (local.get $rightEnd) (local.get $ratio)))
+        (return (call $conditionContainerCompare (local.get $id) (i32.const 1) (local.get $firstCode) (local.get $threshold)
+          (call $cqCompare (call $cqFeatureValue (local.get $id)) (local.get $firstCode) (local.get $threshold))))))
+    (local.set $threshold (call $cqValue (local.get $leftStart) (local.get $leftEnd) (local.get $ratio)))
+    (call $conditionContainerCompare (local.get $id) (i32.const 0) (local.get $firstCode) (local.get $threshold)
+      (call $cqCompare (local.get $threshold) (local.get $firstCode) (call $cqFeatureValue (local.get $id)))))
+
+  ;; Records a size comparison of the query container in progress
+  ;; ($conditionContainer; viewport-conditions.watpart) and returns its
+  ;; result: $feature on the left when $featureLeft, else on the right of
+  ;; $operator. A result of 2 is unknown (the container has no size on the
+  ;; feature's axis).
+  (func $conditionContainerCompare (param $feature i32) (param $featureLeft i32) (param $operator i32)
+    (param $value f64) (param $result i32) (result i32)
+    (call $conditionRecord (i32.const 2) (local.get $feature)
+      (select (local.get $operator) (call $conditionFlip (local.get $operator)) (local.get $featureLeft))
+      (global.get $conditionContainer) (local.get $value) (local.get $result))
+    (local.get $result))
+
+  ;; ---- style() (CSS Conditional 5 §3.4) ----
+  ;; <style-query> = not <style-in-parens> | <style-in-parens>
+  ;;   [ [ and <style-in-parens> ]* | [ or <style-in-parens> ]* ] | <style-feature>
+  ;; A <style-feature> about a custom property compares its computed value
+  ;; on the container ($cqRecord) with the query's value, which takes its
+  ;; var(), initial, inherit and unset against the container as its own
+  ;; declaration would; the boolean form is true when the value is not
+  ;; the initial one. A standard property is unknown.
+  (data (i32.const 0x036fe520) "style")
+  (data (i32.const 0x036fe528) "!important")
+  ;; The container types that the condition's features need (any mode):
+  ;; 1 size for a size feature, 4 scroll-state for a scroll-state()
+  ;; ($cqItemMatches).
+  (global $cqUsesSize (mut i32) (i32.const 0))
+  ;; The kind of the walker's leaves: 0 size features, 1 style features
+  ;; inside a <style-query>, 2 scroll-state features inside a
+  ;; <scroll-state-query>.
+  (global $cqStyleLeaf (mut i32) (i32.const 0))
+  ;; The computed records of the condition's container and of its parent.
+  (global $cqRecord (mut i32) (i32.const 0))
+  (global $cqParentRecord (mut i32) (i32.const 0))
+
+  (func $cqStyleQuery (param $start i32) (param $end i32) (param $mode i32) (result i32)
+    (local $value i32) (local $saved i32)
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 2))))
+    (if (i32.or (i32.eq (i32.load8_u (local.get $start)) (i32.const 40))
+          (i32.ne (call $cqWord (local.get $start) (local.get $end) (i32.const 0x036fe468) (i32.const 3)) (i32.const 0)))
+      (then
+        (local.set $saved (global.get $cqStyleLeaf))
+        (global.set $cqStyleLeaf (i32.const 1))
+        (local.set $value (call $cqQuery (local.get $start) (local.get $end) (local.get $mode)))
+        (global.set $cqStyleLeaf (local.get $saved))
+        (return (local.get $value))))
+    (call $cqStyleFeature (local.get $start) (local.get $end) (local.get $mode)))
+
+  ;; The end of a style feature's value [$start, $end) without a trailing
+  ;; !important.
+  (func $cqStyleValueEnd (param $start i32) (param $end i32) (result i32)
+    (if (i32.ge_u (i32.sub (local.get $end) (local.get $start)) (i32.const 10))
+      (then
+        (if (call $propertyIs (i32.sub (local.get $end) (i32.const 10)) (local.get $end) (i32.const 0x036fe528) (i32.const 10))
+          (then (return (call $computedTrimEnd (local.get $start) (i32.sub (local.get $end) (i32.const 10))))))))
+    (local.get $end))
+
+  (func $cqStyleFeature (param $start i32) (param $end i32) (param $mode i32) (result i32)
+    (local $colon i32) (local $nameEnd i32) (local $value i32) (local $valueEnd i32)
+    (local $current i32) (local $registration i32) (local $initial i32) (local $initialLength i32)
+    (local $target i32) (local $targetLength i32) (local $present i32) (local $saved i32) (local $result i32)
+    (local.set $colon (call $computedTopColon (local.get $start) (local.get $end)))
+    (local.set $nameEnd (call $computedTrimEnd (local.get $start)
+      (select (local.get $colon) (local.get $end) (i32.ge_s (local.get $colon) (i32.const 0)))))
+    (if (i32.ge_s (local.get $colon) (i32.const 0))
+      (then
+        (local.set $value (call $computedTrimStart (i32.add (local.get $colon) (i32.const 1)) (local.get $end)))
+        (local.set $valueEnd (call $cqStyleValueEnd (local.get $value) (local.get $end)))))
+    (if (i32.eq (local.get $mode) (i32.const 2))
+      (then
+        (call $serializeEmit (local.get $start) (i32.sub (local.get $nameEnd) (local.get $start)))
+        (if (i32.ge_s (local.get $colon) (i32.const 0))
+          (then
+            (call $serializeEmitByte (i32.const 58)) (call $serializeEmitByte (i32.const 32))
+            (call $serializeEmit (local.get $value) (i32.sub (local.get $valueEnd) (local.get $value)))))
+        (return (i32.const 2))))
+    (if (local.get $mode) (then (return (i32.const 2))))
+    ;; Only a custom property.
+    (if (i32.or (i32.lt_u (i32.sub (local.get $nameEnd) (local.get $start)) (i32.const 3))
+          (i32.ne (i32.load16_u (local.get $start)) (i32.const 0x2d2d)))
+      (then (return (i32.const 2))))
+    (local.set $current (call $computedFindRecord (global.get $cqRecord) (local.get $start) (i32.sub (local.get $nameEnd) (local.get $start))))
+    (local.set $registration (call $cascadeRegistrationFind (local.get $start) (i32.sub (local.get $nameEnd) (local.get $start))))
+    (if (local.get $registration)
+      (then (if (i32.and (i32.load offset=24 (local.get $registration)) (i32.const 2))
+        (then
+          (local.set $initial (i32.add (i32.load offset=12 (global.get $cascadeRegistrationPlan)) (i32.load offset=16 (local.get $registration))))
+          (local.set $initialLength (i32.load offset=20 (local.get $registration)))))))
+    (if (i32.lt_s (local.get $colon) (i32.const 0))
+      (then
+        (if (i32.eqz (local.get $current)) (then (return (i32.const 0))))
+        (if (i32.eqz (local.get $initial)) (then (return (i32.const 1))))
+        (return (i32.eqz (call $cqStyleTextEqual (local.get $current) (local.get $initial) (local.get $initialLength))))))
+    ;; The query value as the container's declaration of the property.
+    (if (call $propertyIs (local.get $value) (local.get $valueEnd) (i32.const 0x03600f00) (i32.const 7))
+      (then
+        (local.set $target (local.get $initial)) (local.set $targetLength (local.get $initialLength))
+        (local.set $present (i32.ne (local.get $initial) (i32.const 0)))))
+    (if (i32.or (call $propertyIs (local.get $value) (local.get $valueEnd) (i32.const 0x03600f08) (i32.const 7))
+          (i32.and (call $propertyIs (local.get $value) (local.get $valueEnd) (i32.const 0x03600f10) (i32.const 5))
+            (i32.or (i32.eqz (local.get $registration)) (i32.ne (i32.and (i32.load offset=24 (local.get $registration)) (i32.const 1)) (i32.const 0)))))
+      (then
+        (if (global.get $cqParentRecord)
+          (then (local.set $saved (call $computedFindRecord (global.get $cqParentRecord) (local.get $start) (i32.sub (local.get $nameEnd) (local.get $start))))))
+        (if (local.get $saved)
+          (then
+            (local.set $target (i32.load offset=8 (local.get $saved)))
+            (local.set $targetLength (i32.load offset=12 (local.get $saved)))
+            (local.set $present (i32.const 1)))
+          (else (local.set $present (i32.const 0))))
+        (return (call $cqStyleCompare (local.get $current) (local.get $target) (local.get $targetLength) (local.get $present)))))
+    (if (call $propertyIs (local.get $value) (local.get $valueEnd) (i32.const 0x03600f10) (i32.const 5))
+      (then
+        (local.set $target (local.get $initial)) (local.set $targetLength (local.get $initialLength))
+        (local.set $present (i32.ne (local.get $initial) (i32.const 0)))))
+    (if (i32.or (call $propertyIs (local.get $value) (local.get $valueEnd) (i32.const 0x03600f00) (i32.const 7))
+          (call $propertyIs (local.get $value) (local.get $valueEnd) (i32.const 0x03600f10) (i32.const 5)))
+      (then (return (call $cqStyleCompare (local.get $current) (local.get $target) (local.get $targetLength) (local.get $present)))))
+    ;; Another value: its var() substituted against the container, and for
+    ;; a registered property computed as the container computes its own
+    ;; ($computedRegisteredText in the container's length context, which
+    ;; $cqItemMatches holds); a value outside the syntax matches nothing.
+    (local.set $saved (global.get $computedBufferLength))
+    (local.set $present (call $computedSubstituteValue (global.get $cqRecord) (local.get $value) (local.get $valueEnd)))
+    (local.set $target (global.get $computedBuffer))
+    (local.set $targetLength (global.get $computedBufferLength))
+    (if (i32.and (local.get $present) (i32.ne (local.get $registration) (i32.const 0)))
+      (then
+        (if (i32.eqz (call $computedRegistrationSyntaxValid (local.get $registration) (local.get $target) (local.get $targetLength)))
+          (then (global.set $computedBufferLength (local.get $saved)) (return (i32.const 0))))
+        (if (call $computedRegisteredText
+              (i32.add (i32.load offset=12 (global.get $cascadeRegistrationPlan)) (i32.load offset=8 (local.get $registration)))
+              (i32.load offset=12 (local.get $registration)) (local.get $target) (local.get $targetLength))
+          (then
+            (local.set $target (global.get $specifiedPointer))
+            (local.set $targetLength (global.get $specifiedLength))))))
+    (local.set $result (call $cqStyleCompare (local.get $current) (local.get $target) (local.get $targetLength) (local.get $present)))
+    (global.set $computedBufferLength (local.get $saved))
+    (local.get $result))
+
+  ;; Whether custom-property entry $entry has the text [$text, +$length),
+  ;; white space around either trimmed.
+  (func $cqStyleTextEqual (param $entry i32) (param $text i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $other i32) (local $otherEnd i32)
+    (local.set $start (call $computedTrimStart (i32.load offset=8 (local.get $entry))
+      (i32.add (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))))
+    (local.set $end (call $computedTrimEnd (local.get $start)
+      (i32.add (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))))
+    (local.set $other (call $computedTrimStart (local.get $text) (i32.add (local.get $text) (local.get $length))))
+    (local.set $otherEnd (call $computedTrimEnd (local.get $other) (i32.add (local.get $text) (local.get $length))))
+    (call $stringsEqual (local.get $start) (i32.sub (local.get $end) (local.get $start))
+      (local.get $other) (i32.sub (local.get $otherEnd) (local.get $other))))
+  ;; The container's value $entry (0: the guaranteed-invalid value) against
+  ;; the query's ($present 0: the guaranteed-invalid value).
+  (func $cqStyleCompare (param $entry i32) (param $text i32) (param $length i32) (param $present i32) (result i32)
+    (if (i32.eqz (local.get $entry)) (then (return (i32.eqz (local.get $present)))))
+    (if (i32.eqz (local.get $present)) (then (return (i32.const 0))))
+    (call $cqStyleTextEqual (local.get $entry) (local.get $text) (local.get $length)))
+
+  ;; ---- scroll-state() (CSS Conditional 5 §7) ----
+  ;; <scroll-state-query> = not <scroll-state-in-parens>
+  ;;   | <scroll-state-in-parens> [ [ and <scroll-state-in-parens> ]*
+  ;;   | [ or <scroll-state-in-parens> ]* ] | <scroll-state-feature>
+  ;; A feature reads the container's scroll state from its last layout
+  ;; ($cqScrollFlags, container_scroll_state_set), logical values in the
+  ;; container's writing mode and direction. An unknown feature or value
+  ;; is unknown.
+  (data (i32.const 0x036fe540) "scroll-state")
+  (data (i32.const 0x036fe550) "scrollable")
+  (data (i32.const 0x036fe560) "stuck")
+  (data (i32.const 0x036fe568) "snapped")
+  (data (i32.const 0x036fe570) "scrolled")
+  ;; The value keywords by index, each after its length byte.
+  (data (i32.const 0x036fe580) "\04none\03top\05right\06bottom\04left\0bblock-start\09block-end\0cinline-start\0ainline-end\01x\01y\05block\06inline\04both\00")
+  ;; The flag of each physical side by $fieldPhysicalSide index (top,
+  ;; right, bottom, left).
+  (data (i32.const 0x036fe5e0) "\04\02\08\01")
+  (global $cqScrollFlags (mut i32) (i32.const 0))
+  (global $cqWritingMode (mut i32) (i32.const 0))
+  (global $cqRtl (mut i32) (i32.const 0))
+
+  (func $cqScrollQuery (param $start i32) (param $end i32) (param $mode i32) (result i32)
+    (local $value i32) (local $saved i32)
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (i32.const 2))))
+    (if (i32.or (i32.eq (i32.load8_u (local.get $start)) (i32.const 40))
+          (i32.ne (call $cqWord (local.get $start) (local.get $end) (i32.const 0x036fe468) (i32.const 3)) (i32.const 0)))
+      (then
+        (local.set $saved (global.get $cqStyleLeaf))
+        (global.set $cqStyleLeaf (i32.const 2))
+        (local.set $value (call $cqQuery (local.get $start) (local.get $end) (local.get $mode)))
+        (global.set $cqStyleLeaf (local.get $saved))
+        (return (local.get $value))))
+    (call $cqScrollFeature (local.get $start) (local.get $end) (local.get $mode)))
+
+  ;; The index of the value keyword [$start, $end) in the table at
+  ;; 0x036fe580, or -1.
+  (func $cqScrollKeyword (param $start i32) (param $end i32) (result i32)
+    (local $table i32) (local $index i32) (local $length i32)
+    (local.set $table (i32.const 0x036fe580))
+    (block $done (loop $keywords
+      (local.set $length (i32.load8_u (local.get $table)))
+      (br_if $done (i32.eqz (local.get $length)))
+      (if (call $propertyIs (local.get $start) (local.get $end) (i32.add (local.get $table) (i32.const 1)) (local.get $length))
+        (then (return (local.get $index))))
+      (local.set $table (i32.add (local.get $table) (i32.add (local.get $length) (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $keywords)))
+    (i32.const -1))
+
+  ;; The physical flag of the container's logical edge: $axis 0 inline, 1
+  ;; block; $end 0 start, 1 end.
+  (func $cqScrollEdge (param $axis i32) (param $end i32) (result i32)
+    (i32.load8_u (i32.add (i32.const 0x036fe5e0)
+      (call $fieldPhysicalSide (local.get $axis) (local.get $end) (global.get $cqWritingMode) (global.get $cqRtl)))))
+
+  ;; The physical flags (1 left, 2 right, 4 top, 8 bottom) of direction
+  ;; keyword $keyword (index 1 top to 12 inline).
+  (func $cqScrollDirections (param $keyword i32) (result i32)
+    (if (i32.le_u (local.get $keyword) (i32.const 4))
+      (then (return (i32.load8_u (i32.add (i32.const 0x036fe5e0) (i32.sub (local.get $keyword) (i32.const 1)))))))
+    (if (i32.le_u (local.get $keyword) (i32.const 8))
+      (then (return (call $cqScrollEdge
+        (i32.lt_u (local.get $keyword) (i32.const 7))
+        (i32.eqz (i32.and (local.get $keyword) (i32.const 1)))))))
+    (if (i32.eq (local.get $keyword) (i32.const 9)) (then (return (i32.const 3))))
+    (if (i32.eq (local.get $keyword) (i32.const 10)) (then (return (i32.const 12))))
+    (i32.or (call $cqScrollEdge (i32.eq (local.get $keyword) (i32.const 11)) (i32.const 0))
+      (call $cqScrollEdge (i32.eq (local.get $keyword) (i32.const 11)) (i32.const 1))))
+
+  ;; <scroll-state-feature>: scrollable, stuck, snapped or scrolled, with
+  ;; a value or in the boolean form, which is true when the state is not
+  ;; none.
+  (func $cqScrollFeature (param $start i32) (param $end i32) (param $mode i32) (result i32)
+    (local $colon i32) (local $nameEnd i32) (local $value i32) (local $valueEnd i32)
+    (local $flags i32) (local $keyword i32) (local $mask i32) (local $snapped i32)
+    (local.set $colon (call $computedTopColon (local.get $start) (local.get $end)))
+    (local.set $nameEnd (call $computedTrimEnd (local.get $start)
+      (select (local.get $colon) (local.get $end) (i32.ge_s (local.get $colon) (i32.const 0)))))
+    (if (i32.ge_s (local.get $colon) (i32.const 0))
+      (then
+        (local.set $value (call $computedTrimStart (i32.add (local.get $colon) (i32.const 1)) (local.get $end)))
+        (local.set $valueEnd (local.get $end))))
+    (if (i32.eq (local.get $mode) (i32.const 2))
+      (then
+        (call $cqEmitLower (local.get $start) (local.get $nameEnd))
+        (if (i32.ge_s (local.get $colon) (i32.const 0))
+          (then
+            (call $serializeEmitByte (i32.const 58)) (call $serializeEmitByte (i32.const 32))
+            (call $cqEmitLower (local.get $value) (local.get $valueEnd))))
+        (return (i32.const 2))))
+    (if (local.get $mode) (then (return (i32.const 2))))
+    (local.set $flags (global.get $cqScrollFlags))
+    (block $named
+      (if (call $propertyIs (local.get $start) (local.get $nameEnd) (i32.const 0x036fe550) (i32.const 10))
+        (then (local.set $flags (i32.and (local.get $flags) (i32.const 15))) (br $named)))
+      (if (call $propertyIs (local.get $start) (local.get $nameEnd) (i32.const 0x036fe560) (i32.const 5))
+        (then (local.set $flags (i32.and (i32.shr_u (local.get $flags) (i32.const 4)) (i32.const 15))) (br $named)))
+      (if (call $propertyIs (local.get $start) (local.get $nameEnd) (i32.const 0x036fe568) (i32.const 7))
+        (then (local.set $flags (i32.and (i32.shr_u (local.get $flags) (i32.const 8)) (i32.const 3)))
+          (local.set $snapped (i32.const 1)) (br $named)))
+      (if (call $propertyIs (local.get $start) (local.get $nameEnd) (i32.const 0x036fe570) (i32.const 8))
+        (then (local.set $flags (i32.and (i32.shr_u (local.get $flags) (i32.const 12)) (i32.const 15))) (br $named)))
+      (return (i32.const 2)))
+    (if (i32.lt_s (local.get $colon) (i32.const 0)) (then (return (i32.ne (local.get $flags) (i32.const 0)))))
+    (local.set $keyword (call $cqScrollKeyword (local.get $value) (local.get $valueEnd)))
+    (if (i32.lt_s (local.get $keyword) (i32.const 0)) (then (return (i32.const 2))))
+    (if (i32.eqz (local.get $keyword)) (then (return (i32.eqz (local.get $flags)))))
+    (if (local.get $snapped)
+      (then
+        ;; snapped: x, y, block, inline or both (1 horizontal, 2 vertical).
+        (if (i32.lt_u (local.get $keyword) (i32.const 9)) (then (return (i32.const 2))))
+        (if (i32.eq (local.get $keyword) (i32.const 13)) (then (return (i32.eq (local.get $flags) (i32.const 3)))))
+        (local.set $mask (select (i32.const 1) (i32.const 2) (i32.eq (local.get $keyword) (i32.const 9))))
+        (if (i32.ge_u (local.get $keyword) (i32.const 11))
+          (then (local.set $mask
+            ;; The block axis is vertical in horizontal-tb.
+            (select (i32.const 2) (i32.const 1)
+              (i32.eq (i32.eqz (global.get $cqWritingMode)) (i32.eq (local.get $keyword) (i32.const 11)))))))
+        (return (i32.ne (i32.and (local.get $flags) (local.get $mask)) (i32.const 0)))))
+    (if (i32.eq (local.get $keyword) (i32.const 13)) (then (return (i32.const 2))))
+    ;; stuck takes edges only.
+    (if (i32.and (i32.ge_u (local.get $keyword) (i32.const 9))
+          (call $propertyIs (local.get $start) (local.get $nameEnd) (i32.const 0x036fe560) (i32.const 5)))
+      (then (return (i32.const 2))))
+    (i32.ne (i32.and (local.get $flags) (call $cqScrollDirections (local.get $keyword))) (i32.const 0)))
+
+  ;; Splits a <container-condition> [$start, $end) into its name
+  ;; ($cqNameStart, $cqNameEnd; equal when none) and its query
+  ;; ($cqQueryStart, $cqQueryEnd). Returns 0 for a name that is no
+  ;; <custom-ident> (none, and, or, not, default, a CSS-wide keyword) or an
+  ;; empty condition.
+  (global $cqNameStart (mut i32) (i32.const 0))
+  (global $cqNameEnd (mut i32) (i32.const 0))
+  (global $cqQueryStart (mut i32) (i32.const 0))
+  (global $cqQueryEnd (mut i32) (i32.const 0))
+  (func $cqConditionSplit (param $start i32) (param $end i32) (result i32)
+    (local $cursor i32) (local $word i32)
+    (local.set $cursor (call $computedTrimStart (local.get $start) (local.get $end)))
+    (local.set $end (call $computedTrimEnd (local.get $cursor) (local.get $end)))
+    (global.set $cqNameStart (local.get $cursor))
+    (global.set $cqNameEnd (local.get $cursor))
+    (local.set $word (call $cqIdent (local.get $cursor) (local.get $end)))
+    (if (i32.and (i32.gt_u (local.get $word) (local.get $cursor))
+          (i32.eqz (call $cqWord (local.get $cursor) (local.get $end) (i32.const 0x036fe468) (i32.const 3))))
+      (then
+        (if (if (result i32) (i32.ge_u (local.get $word) (local.get $end))
+              (then (i32.const 1))
+              (else (i32.ne (i32.load8_u (local.get $word)) (i32.const 40))))
+          (then
+            (if (call $containerNameReserved (local.get $cursor) (local.get $word)) (then (return (i32.const 0))))
+            (global.set $cqNameEnd (local.get $word))
+            (local.set $cursor (call $computedTrimStart (local.get $word) (local.get $end)))))))
+    (global.set $cqQueryStart (local.get $cursor))
+    (global.set $cqQueryEnd (local.get $end))
+    (i32.or (i32.ne (global.get $cqNameStart) (global.get $cqNameEnd)) (i32.lt_u (local.get $cursor) (local.get $end))))
+
+  ;; Whether [$pointer, $pointer + $length) is one <container-condition>.
+  (func $cqItemValid (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eqz (call $cqConditionSplit (local.get $pointer) (i32.add (local.get $pointer) (local.get $length)))) (then (return (i32.const 0))))
+    (if (i32.ge_u (global.get $cqQueryStart) (global.get $cqQueryEnd)) (then (return (i32.const 1))))
+    (global.set $cqValid (i32.const 1))
+    (drop (call $cqQuery (global.get $cqQueryStart) (global.get $cqQueryEnd) (i32.const 1)))
+    (global.get $cqValid))
+
+  ;; Emits part $part of one valid <container-condition> in its canonical
+  ;; form: 0 the condition, 1 the name, 2 the query.
+  (func $cqItemEmit (param $pointer i32) (param $length i32) (param $part i32)
+    (local $queryStart i32) (local $queryEnd i32)
+    (drop (call $cqConditionSplit (local.get $pointer) (i32.add (local.get $pointer) (local.get $length))))
+    (local.set $queryStart (global.get $cqQueryStart))
+    (local.set $queryEnd (global.get $cqQueryEnd))
+    (if (i32.ne (local.get $part) (i32.const 2))
+      (then (call $serializeEmit (global.get $cqNameStart) (i32.sub (global.get $cqNameEnd) (global.get $cqNameStart)))))
+    (if (i32.eq (local.get $part) (i32.const 1)) (then (return)))
+    (if (i32.ge_u (local.get $queryStart) (local.get $queryEnd)) (then (return)))
+    (if (i32.and (i32.eqz (local.get $part)) (i32.ne (global.get $cqNameStart) (global.get $cqNameEnd)))
+      (then (call $serializeEmitByte (i32.const 32))))
+    (drop (call $cqQuery (local.get $queryStart) (local.get $queryEnd) (i32.const 2))))
+
+  ;; The query container of element $node for a condition named
+  ;; [$name, $nameEnd) (none when equal): its nearest flat-tree ancestor,
+  ;; or $node itself when $self (the originating element of a
+  ;; pseudo-element), that has the name and the container types $types
+  ;; needs ($cqUsesSize: 1 size or inline-size, 4 scroll-state). 0 when
+  ;; there is none.
+  (func $cqContainerFor (param $node i32) (param $self i32) (param $name i32) (param $nameEnd i32) (param $types i32) (result i32)
+    (local $index i32) (local $record i32) (local $store i32) (local $bits i32)
+    (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+    (if (i32.eqz (local.get $self)) (then (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (block $next
+        (br_if $next (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+        (local.set $record (i32.load offset=184 (local.get $node)))
+        (br_if $next (i32.eqz (local.get $record)))
+        (local.set $store (i32.load offset=92 (local.get $record)))
+        ;; A size query needs a size container and a scroll-state query a
+        ;; scroll-state container; a style query takes any element (CSS
+        ;; Conditional 5 §3.1).
+        (local.set $bits (i32.const 0))
+        (if (call $propertyStoreText (local.get $store) (i32.const 0x036fe400) (i32.const 13))
+          (then (local.set $bits (call $containerTypeBits (global.get $propertyStart) (global.get $propertyEnd)))))
+        (br_if $next (i32.and (i32.and (local.get $types) (i32.const 1)) (i32.eqz (i32.and (local.get $bits) (i32.const 3)))))
+        (br_if $next (i32.and (i32.ne (i32.and (local.get $types) (i32.const 4)) (i32.const 0))
+          (i32.eqz (i32.and (local.get $bits) (i32.const 4)))))
+        (if (i32.ne (local.get $name) (local.get $nameEnd))
+          (then (br_if $next (i32.eqz (call $cqContainerNamed (local.get $store) (local.get $name) (local.get $nameEnd))))))
+        (return (local.get $node)))
+      (local.set $index (call $slotFlatTreeParentIndex (local.get $index)))
+      (br $ancestors)))
+    (i32.const 0))
+  ;; Whether the computed container-name in $store lists [$name, $nameEnd).
+  (func $cqContainerNamed (param $store i32) (param $name i32) (param $nameEnd i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $token i32)
+    (if (i32.eqz (call $propertyStoreText (local.get $store) (i32.const 0x036fe410) (i32.const 13))) (then (return (i32.const 0))))
+    (local.set $cursor (global.get $propertyStart))
+    (local.set $end (global.get $propertyEnd))
+    (block $done (loop $tokens
+      (local.set $cursor (call $computedTrimStart (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $token (call $cqIdent (local.get $cursor) (local.get $end)))
+      (if (i32.eq (local.get $token) (local.get $cursor)) (then (return (i32.const 0))))
+      (if (call $stringsEqual (local.get $cursor) (i32.sub (local.get $token) (local.get $cursor))
+            (local.get $name) (i32.sub (local.get $nameEnd) (local.get $name)))
+        (then (return (i32.const 1))))
+      (local.set $cursor (local.get $token))
+      (br $tokens)))
+    (i32.const 0))
+
+  ;; Whether one <container-condition> [$pointer, $pointer + $length) is
+  ;; true for element $node ($self: for its pseudo-element): its query
+  ;; container exists and its query evaluates true, with the container's
+  ;; content-box size and its own lengths' context.
+  (func $cqItemMatches (param $pointer i32) (param $length i32) (param $node i32) (param $self i32) (result i32)
+    (local $container i32) (local $record i32) (local $entry i32) (local $axes i32) (local $result i32) (local $root f64)
+    (local $parentIndex i32)
+    (drop (call $cqConditionSplit (local.get $pointer) (i32.add (local.get $pointer) (local.get $length))))
+    ;; One container answers the whole condition: a size container when
+    ;; the query has a size feature ($cqUsesSize, set as a validation
+    ;; walk reads one).
+    (global.set $cqUsesSize (i32.const 0))
+    (if (i32.lt_u (global.get $cqQueryStart) (global.get $cqQueryEnd))
+      (then
+        (global.set $cqValid (i32.const 1))
+        (drop (call $cqQuery (global.get $cqQueryStart) (global.get $cqQueryEnd) (i32.const 1)))))
+    (local.set $container (call $cqContainerFor (local.get $node) (local.get $self) (global.get $cqNameStart) (global.get $cqNameEnd)
+      (global.get $cqUsesSize)))
+    (if (i32.eqz (local.get $container)) (then (return (i32.const 0))))
+    (if (i32.ge_u (global.get $cqQueryStart) (global.get $cqQueryEnd)) (then (return (i32.const 1))))
+    (local.set $record (i32.load offset=184 (local.get $container)))
+    (global.set $cqRecord (local.get $record))
+    (global.set $cqParentRecord (i32.const 0))
+    (local.set $parentIndex (call $slotFlatTreeParentIndex (call $nodeIndexFromPointer (local.get $container))))
+    (if (local.get $parentIndex)
+      (then (if (i32.eq (i32.load (call $scopeNode (local.get $parentIndex))) (i32.const 1))
+        (then (global.set $cqParentRecord (i32.load offset=184 (call $scopeNode (local.get $parentIndex))))))))
+    (local.set $axes (call $containerSizeContainment (i32.load offset=92 (local.get $record))))
+    (global.set $cqVertical (i32.ne (i32.load offset=88 (local.get $record)) (i32.const 0)))
+    (local.set $entry (call $containerSizeEntry (call $containerNodeHandle (local.get $container))))
+    (global.set $cqScrollFlags (select (i32.load offset=24 (local.get $entry)) (i32.const 0) (local.get $entry)))
+    (global.set $cqWritingMode (i32.load offset=88 (local.get $record)))
+    (global.set $cqRtl (i32.load offset=84 (local.get $record)))
+    (global.set $cqWidth (f64.const nan))
+    (global.set $cqHeight (f64.const nan))
+    (if (local.get $entry)
+      (then
+        (if (i32.and (local.get $axes) (select (global.get $ENGINE_SIZE_CONTAINMENT_BLOCK) (global.get $ENGINE_SIZE_CONTAINMENT_INLINE) (global.get $cqVertical)))
+          (then (global.set $cqWidth (f64.load offset=8 (local.get $entry)))))
+        (if (i32.and (local.get $axes) (select (global.get $ENGINE_SIZE_CONTAINMENT_INLINE) (global.get $ENGINE_SIZE_CONTAINMENT_BLOCK) (global.get $cqVertical)))
+          (then (global.set $cqHeight (f64.load offset=16 (local.get $entry)))))))
+    (global.set $conditionContainer (call $containerNodeHandle (local.get $container)))
+    (call $lengthInitialContextEnter)
+    (local.set $root (f64.load offset=32 (local.get $record)))
+    (call $contextSetLengthContext (f64.load offset=24 (local.get $record))
+      (select (local.get $root) (f64.const 16) (f64.ne (local.get $root) (f64.const 0)))
+      (i32.load offset=76 (local.get $record)) (local.get $record))
+    (global.set $contextFontRecord (local.get $record))
+    (local.set $result (call $cqQuery (global.get $cqQueryStart) (global.get $cqQueryEnd) (i32.const 0)))
+    (call $lengthInitialContextLeave)
+    (i32.eq (local.get $result) (i32.const 1)))
+
+  ;; ---- The <container-condition>#, a comma-separated list ----
+  ;; An @container prelude is a list of conditions (CSS Conditional 5 §4);
+  ;; the rule applies when any of them is true.
+
+  ;; The end of the list item that starts at $cursor: the next comma
+  ;; outside parentheses, or $end.
+  (func $cqItemEnd (param $cursor i32) (param $end i32) (result i32)
+    (local $depth i32) (local $byte i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $cursor)))
+      (br_if $done (i32.and (i32.eqz (local.get $depth)) (i32.eq (local.get $byte) (i32.const 44))))
+      (if (i32.eq (local.get $byte) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 41)) (i32.ne (local.get $depth) (i32.const 0)))
+        (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (local.get $cursor))
+
+  ;; Whether [$pointer, $pointer + $length) is a <container-condition>#
+  ;; (css.watpart drops an @container rule whose prelude is not): every
+  ;; item a condition, none empty.
+  (func $containerConditionValid (param $pointer i32) (param $length i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $itemEnd i32)
+    (local.set $cursor (local.get $pointer))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (loop $items
+      (local.set $itemEnd (call $cqItemEnd (local.get $cursor) (local.get $end)))
+      (if (i32.eqz (call $cqItemValid (local.get $cursor) (i32.sub (local.get $itemEnd) (local.get $cursor)))) (then (return (i32.const 0))))
+      (local.set $cursor (i32.add (local.get $itemEnd) (i32.const 1)))
+      (br_if $items (i32.lt_u (local.get $itemEnd) (local.get $end))))
+    (i32.const 1))
+
+  ;; The number of conditions of a valid list.
+  (func $containerConditionCount (param $pointer i32) (param $length i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $count i32)
+    (local.set $cursor (local.get $pointer))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (loop $items
+      (local.set $cursor (call $cqItemEnd (local.get $cursor) (local.get $end)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br_if $items (i32.le_u (local.get $cursor) (local.get $end))))
+    (local.get $count))
+
+  ;; Emits part $part (0 the condition, 1 the name, 2 the query) of
+  ;; condition $index of a valid list, or for $index -1 of the list: all
+  ;; its conditions for part 0, comma-separated, and for parts 1 and 2 the
+  ;; single condition's, nothing for a list of several (CSSContainerRule
+  ;; containerName and containerQuery).
+  (func $containerConditionEmit (param $pointer i32) (param $length i32) (param $part i32) (param $index i32)
+    (local $cursor i32) (local $end i32) (local $itemEnd i32) (local $item i32)
+    (if (i32.and (i32.lt_s (local.get $index) (i32.const 0)) (i32.ne (local.get $part) (i32.const 0)))
+      (then
+        (if (i32.ne (call $containerConditionCount (local.get $pointer) (local.get $length)) (i32.const 1)) (then (return)))
+        (local.set $index (i32.const 0))))
+    (local.set $cursor (local.get $pointer))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (loop $items
+      (local.set $itemEnd (call $cqItemEnd (local.get $cursor) (local.get $end)))
+      (if (i32.lt_s (local.get $index) (i32.const 0))
+        (then
+          (if (local.get $item) (then (call $serializeEmitByte (i32.const 44)) (call $serializeEmitByte (i32.const 32))))
+          (call $cqItemEmit (local.get $cursor) (i32.sub (local.get $itemEnd) (local.get $cursor)) (i32.const 0)))
+        (else
+          (if (i32.eq (local.get $item) (local.get $index))
+            (then (call $cqItemEmit (local.get $cursor) (i32.sub (local.get $itemEnd) (local.get $cursor)) (local.get $part)) (return)))))
+      (local.set $item (i32.add (local.get $item) (i32.const 1)))
+      (local.set $cursor (i32.add (local.get $itemEnd) (i32.const 1)))
+      (br_if $items (i32.lt_u (local.get $itemEnd) (local.get $end)))))
+
+  ;; Whether a condition of the list is true for element $node ($self: for
+  ;; its pseudo-element).
+  (func $containerConditionMatches (param $pointer i32) (param $length i32) (param $node i32) (param $self i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $itemEnd i32)
+    (local.set $cursor (local.get $pointer))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (loop $items
+      (local.set $itemEnd (call $cqItemEnd (local.get $cursor) (local.get $end)))
+      (if (call $cqItemMatches (local.get $cursor) (i32.sub (local.get $itemEnd) (local.get $cursor)) (local.get $node) (local.get $self))
+        (then (return (i32.const 1))))
+      (local.set $cursor (i32.add (local.get $itemEnd) (i32.const 1)))
+      (br_if $items (i32.lt_u (local.get $itemEnd) (local.get $end))))
+    (i32.const 0))
+
+  ;; The conditions of the @container rules around the rules the cascade
+  ;; flattens (cascade-assembly.watpart $cascadeFlattenRules): each a u32
+  ;; length and its prelude. A plan item interns them (offset 104).
+  (global $containerChain (mut i32) (i32.const 0))
+  (global $containerChainLength (mut i32) (i32.const 0))
+  (global $containerChainCapacity (mut i32) (i32.const 0))
+  (func $containerChainPush (param $pointer i32) (param $length i32) (result i32)
+    (local $previous i32) (local $needed i32) (local $grown i32)
+    (local.set $previous (global.get $containerChainLength))
+    (local.set $needed (i32.add (local.get $previous) (i32.add (local.get $length) (i32.const 4))))
+    (if (i32.gt_u (local.get $needed) (global.get $containerChainCapacity))
+      (then
+        (global.set $containerChainCapacity (i32.add (i32.shl (local.get $needed) (i32.const 1)) (i32.const 64)))
+        (local.set $grown (call $allocate (global.get $containerChainCapacity)))
+        (if (global.get $containerChain)
+          (then
+            (memory.copy (local.get $grown) (global.get $containerChain) (local.get $previous))
+            (call $free (global.get $containerChain))))
+        (global.set $containerChain (local.get $grown))))
+    (i32.store (i32.add (global.get $containerChain) (local.get $previous)) (local.get $length))
+    (memory.copy (i32.add (global.get $containerChain) (i32.add (local.get $previous) (i32.const 4))) (local.get $pointer) (local.get $length))
+    (global.set $containerChainLength (local.get $needed))
+    (local.get $previous))
+
+  ;; Whether every condition of chain [$chain, $chain + $length) is true
+  ;; for element $handle ($pseudoKind 0) or its pseudo-element.
+  (func $containerChainMatches (param $chain i32) (param $length i32) (param $handle i64) (param $pseudoKind i32) (result i32)
+    (local $end i32) (local $node i32)
+    (local.set $end (i32.add (local.get $chain) (local.get $length)))
+    (local.set $node (call $slotNode (i32.wrap_i64 (local.get $handle))))
+    (block $done (loop $conditions
+      (br_if $done (i32.ge_u (local.get $chain) (local.get $end)))
+      (if (i32.eqz (call $containerConditionMatches (i32.add (local.get $chain) (i32.const 4)) (i32.load (local.get $chain))
+            (local.get $node) (i32.ne (local.get $pseudoKind) (i32.const 0))))
+        (then (return (i32.const 0))))
+      (local.set $chain (i32.add (local.get $chain) (i32.add (i32.load (local.get $chain)) (i32.const 4))))
+      (br $conditions)))
+    (i32.const 1))
+
+  ;; ---- The container shorthand ----
+  ;; container: <'container-name'> [ / <'container-type'> ]? (CSS
+  ;; Conditional 5 §3.3). A name that reads as a type keyword, as in
+  ;; `container: size`, is a name.
+
+  ;; The parts of the last valid value $containerSplit read: the name, and
+  ;; the type or 0 when the value has no slash.
+  (global $containerNameStart (mut i32) (i32.const 0))
+  (global $containerNameEnd (mut i32) (i32.const 0))
+  (global $containerTypeStart (mut i32) (i32.const 0))
+  (global $containerTypeEnd (mut i32) (i32.const 0))
+
+  ;; Splits [$pointer, $pointer + $length) at its slash and checks each
+  ;; part. Returns 1 when valid, else 0.
+  (func $containerSplit (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $slash i32)
+    (call $propertyTrim (local.get $pointer) (local.get $length))
+    (local.set $start (global.get $propertyStart))
+    (local.set $end (global.get $propertyEnd))
+    (local.set $slash (local.get $start))
+    (block $found (loop $bytes
+      (br_if $found (i32.ge_u (local.get $slash) (local.get $end)))
+      (br_if $found (i32.eq (i32.load8_u (local.get $slash)) (i32.const 47)))
+      (local.set $slash (i32.add (local.get $slash) (i32.const 1)))
+      (br $bytes)))
+    (global.set $containerNameStart (local.get $start))
+    (global.set $containerNameEnd (call $computedTrimEnd (local.get $start) (local.get $slash)))
+    (global.set $containerTypeStart (i32.const 0))
+    (global.set $containerTypeEnd (i32.const 0))
+    (if (i32.lt_u (local.get $slash) (local.get $end))
+      (then
+        (global.set $containerTypeStart (call $computedTrimStart (i32.add (local.get $slash) (i32.const 1)) (local.get $end)))
+        (global.set $containerTypeEnd (local.get $end))
+        (if (i32.eqz (call $containerTypeBits (global.get $containerTypeStart) (global.get $containerTypeEnd)))
+          (then (return (i32.const 0))))))
+    (if (i32.ge_u (global.get $containerNameStart) (global.get $containerNameEnd)) (then (return (i32.const 0))))
+    ;; The name check writes $propertyText: run it last.
+    (call $containerNameParse (global.get $containerNameStart) (global.get $containerNameEnd)))
+
+  ;; The container field (field kind 80, field-lists.watpart): its two
+  ;; longhands, the type normal when the value has none.
+  (func $containerResolve (param $index i32) (param $pointer i32) (param $length i32)
+    (if (i32.eqz (call $containerSplit (local.get $pointer) (local.get $length)))
+      (then (call $fieldEmitSimple (i32.const 1) (local.get $index)) (return)))
+    (call $containerComputed (i32.const 2) (global.get $containerNameStart)
+      (i32.sub (global.get $containerNameEnd) (global.get $containerNameStart)))
+    (call $fieldEmitValue (i32.const 2) (i32.const 4) (i32.const 0x036fe410) (i32.const 13) (i32.const 0) (local.get $index))
+    (if (global.get $containerTypeStart)
+      (then
+        (call $containerComputed (i32.const 1) (global.get $containerTypeStart)
+          (i32.sub (global.get $containerTypeEnd) (global.get $containerTypeStart))))
+      (else
+        (global.set $fieldValueString (i32.const 0x036fe420))
+        (global.set $fieldValueStringLength (i32.const 6))))
+    (call $fieldEmitValue (i32.const 2) (i32.const 4) (i32.const 0x036fe400) (i32.const 13) (i32.const 0) (local.get $index)))
+
+  ;; The shorthand steps (layout-shorthands.watpart, kind 47): member 0
+  ;; container-name, member 1 container-type.
+  (func $containerShorthandExpand (param $entry i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $typeStart i32) (local $typeEnd i32)
+    (if (i32.eqz (call $containerSplit (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (local.set $typeStart (global.get $containerTypeStart))
+    (local.set $typeEnd (global.get $containerTypeEnd))
+    (if (i32.eqz (local.get $typeStart))
+      (then (local.set $typeStart (i32.const 0x036fe420)) (local.set $typeEnd (i32.const 0x036fe426))))
+    (if (i32.eqz (call $shorthandAccept (local.get $entry) (i32.const 0) (global.get $containerNameStart)
+          (i32.sub (global.get $containerNameEnd) (global.get $containerNameStart))))
+      (then (return (i32.const 0))))
+    (call $shorthandAccept (local.get $entry) (i32.const 1) (local.get $typeStart) (i32.sub (local.get $typeEnd) (local.get $typeStart))))
+
+  ;; The name, then / and the type unless the type is normal.
+  (func $containerShorthandSerialize (result i32)
+    (call $specifiedStart (i32.add (i32.add (call $shorthandValueLength (i32.const 0)) (call $shorthandValueLength (i32.const 1))) (i32.const 4)))
+    (call $shorthandAppendValue (i32.const 0))
+    (if (i32.eqz (call $shorthandValueIs (i32.const 1) (i32.const 0x036fe420) (i32.const 6)))
+      (then
+        (call $specifiedAppend (call $layoutText (i32.const 4)) (i32.const 3))
+        (call $shorthandAppendValue (i32.const 1))))
+    (i32.const 1))

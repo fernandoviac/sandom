@@ -1,0 +1,163 @@
+  ;; ==========================================================================
+  ;; sandom rendering engine
+  ;;
+  ;; Layout and draw command emission over final engine records. DOM
+  ;; publication writes them natively; direct Scene writers still supply
+  ;; records through the host until the direct-Scene lowering cutover.
+  ;;
+  ;; Build with: deno run --allow-read --allow-write --allow-run core/tools/build-wasm.js
+  ;; ==========================================================================
+
+  ;; Source-library memory requirement. Composition removes this declaration
+  ;; in favor of the DOM allocator's sole memory import (944 initial pages,
+  ;; 32768 maximum). The initial layout map remains in layout.js.
+  (import "env" "memory" (memory 72 32768))
+
+  ;; ==========================================================================
+  ;; HarfBuzz (vendor/hb.wasm) — native calls without JavaScript mediation.
+  ;;
+  ;; These declarations describe the engine source library's C-ABI needs.
+  ;; Composition replaces allocator calls with direct DOM allocator calls
+  ;; and HarfBuzz calls with native call_indirect wrappers. The synchronous
+  ;; renderer core starts with a null function table; loader.js installs
+  ;; hb.wasm's exports after its asynchronous load against the same memory.
+  ;;
+  ;; ONE memory (design/memory-map.md): hb.wasm is linked with
+  ;; IMPORTED_MEMORY, GLOBAL_BASE at the 804-page layout boundary
+  ;; (ACTUAL_INITIAL_PAGES × 64 KB) and no allocator, so it shares this
+  ;; module's env.memory with the DOM core. Layout owns addresses below the
+  ;; boundary and never grows; HarfBuzz's static data and stack sit in the
+  ;; pages above it; the DOM core owns pages 864 upward, serves every
+  ;; HarfBuzz allocation (hb.malloc/free below) and is the only grower. hb pointers
+  ;; are therefore plain offsets into the default memory — no second memory
+  ;; import, no multi-memory requirement, which is what lets Safari
+  ;; instantiate this module (plans/PLAN-safari-browser-support.md).
+  ;;
+  ;; Signatures: HarfBuzz is a 32-bit build, so every pointer/handle/enum is
+  ;; i32 — no i64/f32/f64 anywhere on this call surface.
+
+  (import "hb" "malloc" (func $hb_malloc (param i32) (result i32)))
+  (import "hb" "free"   (func $hb_free   (param i32)))
+
+  (import "hb" "hb_blob_create"  (func $hb_blob_create
+    (param $data i32) (param $length i32) (param $mode i32)
+    (param $userData i32) (param $destroyFunc i32) (result i32)))
+  (import "hb" "hb_blob_destroy" (func $hb_blob_destroy (param i32)))
+
+
+  (import "hb" "hb_face_create"      (func $hb_face_create (param $blob i32) (param $index i32) (result i32)))
+  (import "hb" "hb_face_destroy"     (func $hb_face_destroy (param i32)))
+  (import "hb" "hb_face_get_upem"    (func $hb_face_get_upem (param $face i32) (result i32)))
+
+  (import "hb" "hb_font_create"      (func $hb_font_create (param $face i32) (result i32)))
+  (import "hb" "hb_font_destroy"     (func $hb_font_destroy (param i32)))
+  (import "hb" "hb_font_set_scale"   (func $hb_font_set_scale (param $font i32) (param $xScale i32) (param $yScale i32)))
+  (import "hb" "hb_font_set_variations" (func $hb_font_set_variations
+    (param $font i32) (param $variationsPtr i32) (param $variationsLength i32)))
+  (import "hb" "hb_font_get_h_extents" (func $hb_font_get_h_extents
+    (param $font i32) (param $extentsPtr i32) (result i32)))
+  (import "hb" "hb_font_get_glyph_extents" (func $hb_font_get_glyph_extents
+    (param $font i32) (param $glyph i32) (param $extentsPtr i32) (result i32)))
+  (import "hb" "hb_font_get_glyph_h_advance" (func $hb_font_get_glyph_h_advance
+    (param $font i32) (param $glyph i32) (result i32)))
+(import "hb" "hb_font_get_glyph_v_advance" (func $hb_font_get_glyph_v_advance
+    (param $font i32) (param $glyph i32) (result i32)))
+(import "hb" "hb_font_get_nominal_glyph" (func $hb_font_get_nominal_glyph
+    (param $font i32) (param $scalar i32) (param $glyphPtr i32) (result i32)))
+(import "hb" "hb_ot_metrics_get_position_with_fallback" (func $hb_ot_metrics_get_position_with_fallback
+    (param $font i32) (param $tag i32) (param $positionPtr i32)))
+
+  (import "hb" "hb_buffer_create"    (func $hb_buffer_create (result i32)))
+  (import "hb" "hb_buffer_destroy"   (func $hb_buffer_destroy (param i32)))
+  (import "hb" "hb_buffer_add_utf8"  (func $hb_buffer_add_utf8
+    (param $buffer i32) (param $text i32) (param $textLength i32)
+    (param $itemOffset i32) (param $itemLength i32)))
+  (import "hb" "hb_buffer_guess_segment_properties" (func $hb_buffer_guess_segment_properties (param i32)))
+  ;; HB_DIRECTION_LTR is 4 and HB_DIRECTION_RTL is 5. A direction set before
+  ;; hb_buffer_guess_segment_properties is kept; the guess fills the script
+  ;; and language.
+  (import "hb" "hb_buffer_set_direction" (func $hb_buffer_set_direction (param $buffer i32) (param $direction i32)))
+  ;; The content language selects the font's OpenType language system
+  ;; ('locl' substitutions, Korean or Japanese forms in a pan-CJK face), as
+  ;; Blink passes the element's locale to HarfBuzz.
+  (import "hb" "hb_language_from_string" (func $hb_language_from_string
+    (param $string i32) (param $length i32) (result i32)))
+  (import "hb" "hb_buffer_set_language" (func $hb_buffer_set_language (param $buffer i32) (param $language i32)))
+  ;; text-spacing-trim (engine-han-kerning.watpart): the font data shapes
+  ;; its probe characters as Han, and reads the GPOS feature tags of a face.
+  (import "hb" "hb_buffer_set_script" (func $hb_buffer_set_script (param $buffer i32) (param $script i32)))
+  (import "hb" "hb_ot_layout_table_get_feature_tags" (func $hb_ot_layout_table_get_feature_tags
+    (param $face i32) (param $tableTag i32) (param $startOffset i32) (param $countPtr i32) (param $tagsPtr i32)
+    (result i32)))
+  (import "hb" "hb_buffer_get_glyph_infos"     (func $hb_buffer_get_glyph_infos
+    (param $buffer i32) (param $lengthPtr i32) (result i32)))
+  (import "hb" "hb_buffer_get_glyph_positions" (func $hb_buffer_get_glyph_positions
+    (param $buffer i32) (param $lengthPtr i32) (result i32)))
+
+  (import "hb" "hb_shape" (func $hb_shape
+    (param $font i32) (param $buffer i32) (param $featuresPtr i32) (param $numFeatures i32)))
+
+  ;; Color glyphs (engine-color-glyph.watpart; design/text-rendering.md, "Colour glyphs").
+  ;; hb_font_paint_glyph calls the paint callbacks that loader.js installs in
+  ;; hb.wasm's function table; hb_font_draw_glyph calls the draw callbacks
+  ;; that measure a layer outline. hb_color_t is BGRA, blue in the high byte.
+  (import "hb" "hb_font_get_face" (func $hb_font_get_face (param $font i32) (result i32)))
+  (import "hb" "hb_ot_color_has_paint" (func $hb_ot_color_has_paint (param $face i32) (result i32)))
+  (import "hb" "hb_ot_color_glyph_has_paint" (func $hb_ot_color_glyph_has_paint
+    (param $face i32) (param $glyph i32) (result i32)))
+  (import "hb" "hb_ot_color_has_layers" (func $hb_ot_color_has_layers (param $face i32) (result i32)))
+  (import "hb" "hb_ot_color_glyph_get_layers" (func $hb_ot_color_glyph_get_layers
+    (param $face i32) (param $glyph i32) (param $start i32) (param $countPtr i32) (param $layersPtr i32) (result i32)))
+  (import "hb" "hb_font_paint_glyph" (func $hb_font_paint_glyph
+    (param $font i32) (param $glyph i32) (param $functions i32) (param $data i32)
+    (param $palette i32) (param $foreground i32)))
+  ;; Bitmap glyphs (engine-color-glyph.watpart): the CBLC and CBDT tables of
+  ;; a face, read in place.
+  (import "hb" "hb_face_reference_table" (func $hb_face_reference_table
+    (param $face i32) (param $tag i32) (result i32)))
+  (import "hb" "hb_blob_get_data" (func $hb_blob_get_data
+    (param $blob i32) (param $lengthPtr i32) (result i32)))
+  (import "hb" "hb_paint_funcs_create" (func $hb_paint_funcs_create (result i32)))
+  (import "hb" "hb_paint_funcs_set_push_transform_func" (func $hb_paint_funcs_set_push_transform_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_pop_transform_func" (func $hb_paint_funcs_set_pop_transform_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_push_clip_glyph_func" (func $hb_paint_funcs_set_push_clip_glyph_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_push_clip_rectangle_func" (func $hb_paint_funcs_set_push_clip_rectangle_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_pop_clip_func" (func $hb_paint_funcs_set_pop_clip_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_color_func" (func $hb_paint_funcs_set_color_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_image_func" (func $hb_paint_funcs_set_image_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_linear_gradient_func" (func $hb_paint_funcs_set_linear_gradient_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_radial_gradient_func" (func $hb_paint_funcs_set_radial_gradient_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_sweep_gradient_func" (func $hb_paint_funcs_set_sweep_gradient_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_push_group_func" (func $hb_paint_funcs_set_push_group_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_paint_funcs_set_pop_group_func" (func $hb_paint_funcs_set_pop_group_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_color_line_get_color_stops" (func $hb_color_line_get_color_stops
+    (param $colorLine i32) (param $start i32) (param $countPtr i32) (param $stopsPtr i32) (result i32)))
+  (import "hb" "hb_color_line_get_extend" (func $hb_color_line_get_extend (param $colorLine i32) (result i32)))
+  (import "hb" "hb_draw_funcs_create" (func $hb_draw_funcs_create (result i32)))
+  (import "hb" "hb_draw_funcs_set_move_to_func" (func $hb_draw_funcs_set_move_to_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_draw_funcs_set_line_to_func" (func $hb_draw_funcs_set_line_to_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_draw_funcs_set_quadratic_to_func" (func $hb_draw_funcs_set_quadratic_to_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_draw_funcs_set_cubic_to_func" (func $hb_draw_funcs_set_cubic_to_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_font_draw_glyph" (func $hb_font_draw_glyph
+    (param $font i32) (param $glyph i32) (param $functions i32) (param $data i32)))
+  (import "hb" "hb_draw_funcs_set_close_path_func" (func $hb_draw_funcs_set_close_path_func
+    (param $functions i32) (param $callback i32) (param $userData i32) (param $destroy i32)))
+  (import "hb" "hb_ot_var_get_axis_infos" (func $hb_ot_var_get_axis_infos
+    (param $face i32) (param $start i32) (param $countPtr i32) (param $axes i32) (result i32)))
+

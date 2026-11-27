@@ -236,8 +236,11 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
     );
   };
 
-  const objectURLFor = (code, finalURL) => {
-    const objectURL = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  // `mediaType` is the object URL's type: a JSON module stays a JSON module,
+  // so the importer's `with { type: "json" }` matches it and an import
+  // without that attribute fails, as in a browser (HTML §8.1.5.5).
+  const objectURLFor = (code, finalURL, mediaType = "text/javascript") => {
+    const objectURL = URL.createObjectURL(new Blob([code], { type: mediaType }));
     objectURLs.set(objectURL, { finalURL, code });
     return objectURL;
   };
@@ -383,7 +386,7 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
     return memoize(linkedModules, moduleURL, async () => {
       const { finalURL, text, json } = await loadModuleSource(moduleURL, entry, signalForDemand);
       if (json !== undefined) {
-        return { finalURL, objectURL: objectURLFor(`export default ${JSON.stringify(json)};`, finalURL) };
+        return { finalURL, objectURL: objectURLFor(text, finalURL, "application/json") };
       }
       const code = await linkSource(finalURL, text, ancestors);
       return { finalURL, objectURL: objectURLFor(code, finalURL) };
@@ -399,12 +402,12 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
     }
   };
 
-  const importLinked = async (moduleURL, entry, signalForDemand) => {
+  const importLinked = async (moduleURL, entry, signalForDemand, options) => {
     requireOpen(moduleURL);
     await loadModuleLexer();
     const linked = await linkModule(moduleURL, entry, [], signalForDemand);
     try {
-      return await import(linked.objectURL);
+      return await (options === undefined ? import(linked.objectURL) : import(linked.objectURL, options));
     } catch (thrown) {
       // A linked module that the engine cannot compile throws a SyntaxError
       // naming it; rewriting keeps every line where the source has it.
@@ -564,8 +567,10 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
     return record.namespace;
   };
 
-  globalThis[dynamicImportKey] = (parentURL, specifier) =>
-    importLinked(resolveSpecifier(String(specifier), parentURL), null, signal);
+  // A dynamic import keeps its options, so `with: { type: "json" }` reaches
+  // the engine with the JSON module's object URL.
+  globalThis[dynamicImportKey] = (parentURL, specifier, options) =>
+    importLinked(resolveSpecifier(String(specifier), parentURL), null, signal, options);
   globalThis[Symbol.for(`sandom.moduleSession.${sessionIdentifier}.resolve`)] = resolveSpecifier;
 
   return Object.freeze({

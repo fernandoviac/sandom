@@ -1,0 +1,193 @@
+  ;; SRAW version 1, Sandom's rebuildable reflection format: a 48-byte
+  ;; header (u32 magic "SRAW", width, height, version 1; u16 header size 48,
+  ;; pixel format, primaries, transfer function, white point and alpha mode
+  ;; 1; u32 row stride width * 8 and payload size; f32 reference-white
+  ;; luminance 203; u32 flags and reserved, zero), then binary16 RGBA rows.
+
+  ;; Message pieces: u8 length and bytes per piece, by index.
+  (data (i32.const 0x036edb20)
+    "\0draw input is "
+    "\31 bytes, shorter than the 48-byte version 1 header"
+    "\0fNot a SRAW file"
+    "\15raw input declares a "
+    "\01x"
+    "\28 image; both dimensions must be positive"
+    "\22raw input declares format version "
+    "\79; this runtime accepts only version 1. No migration tool exists - render the source scene again with the current runtime."
+    "\2araw version 1 header size must be 48, got "
+    "\0eraw version 1 "
+    "\16 field must be 1, got "
+    "\0cpixel format"
+    "\09primaries"
+    "\11transfer function"
+    "\0bwhite point"
+    "\0aalpha mode"
+    "\21raw version 1 row stride must be "
+    "\06, got "
+    "\23raw version 1 payload size must be "
+    "\3craw version 1 decoded pixels exceed the color memory ceiling"
+    "\39raw version 1 reference-white luminance must be 203, got "
+    "\34raw version 1 flags and reserved fields must be zero"
+    "\25 bytes; the header describes exactly "
+    "\17 with no trailing bytes")
+
+  (global $srawMessage (mut i32) (i32.const 0))
+  (global $srawMessageLength (mut i32) (i32.const 0))
+  (global $srawErrorField (mut i32) (i32.const 0))
+
+  (func $srawPiece (param $index i32) (result i32)
+    (local $at i32)
+    (local.set $at (i32.const 0x036edb20))
+    (block $found (loop $pieces
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $at (i32.add (local.get $at) (i32.add (i32.load8_u (local.get $at)) (i32.const 1))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $pieces)))
+    (local.get $at))
+
+  (func $srawAppend (param $text i32) (param $length i32)
+    (memory.copy (i32.add (global.get $srawMessage) (global.get $srawMessageLength)) (local.get $text) (local.get $length))
+    (global.set $srawMessageLength (i32.add (global.get $srawMessageLength) (local.get $length))))
+
+  (func $srawAppendPiece (param $index i32)
+    (local $piece i32)
+    (local.set $piece (call $srawPiece (local.get $index)))
+    (call $srawAppend (i32.add (local.get $piece) (i32.const 1)) (i32.load8_u (local.get $piece))))
+
+  (func $srawAppendNumber (param $value f64)
+    (call $srawAppend (call $cssNumberText (local.get $value)) (global.get $cssNumberTextLength)))
+
+  (func $srawBegin
+    (global.set $srawMessage (call $allocateTransient (i32.const 512)))
+    (global.set $srawMessageLength (i32.const 0)))
+
+  (func $srawFail (param $field i32) (result i32)
+    (global.set $srawErrorField (local.get $field))
+    (call $setError (i32.const 18) (global.get $srawMessage) (global.get $srawMessageLength) (i32.const 0) (i32.const 0))
+    (i32.const 0))
+
+  ;; Frames binary16 RGBA rows as an SRAW version 1 file.
+  (global $SRAW_HEADER_SIZE i32 (i32.const 48))
+  (func (export "output_sraw_frame") (param $payload i32) (param $payloadLength i32) (param $width i32) (param $height i32) (result i32)
+    (local $file i32)
+    (call $beginOperation)
+    (local.set $file (call $allocateTransient (i32.add (local.get $payloadLength) (global.get $SRAW_HEADER_SIZE))))
+    (memory.fill (local.get $file) (i32.const 0) (global.get $SRAW_HEADER_SIZE))
+    (i32.store (local.get $file) (i32.const 0x57415253))
+    (i32.store offset=4 (local.get $file) (local.get $width))
+    (i32.store offset=8 (local.get $file) (local.get $height))
+    (i32.store offset=12 (local.get $file) (i32.const 1))
+    (i32.store16 offset=16 (local.get $file) (global.get $SRAW_HEADER_SIZE))
+    (i32.store16 offset=18 (local.get $file) (i32.const 1))
+    (i32.store16 offset=20 (local.get $file) (i32.const 1))
+    (i32.store16 offset=22 (local.get $file) (i32.const 1))
+    (i32.store16 offset=24 (local.get $file) (i32.const 1))
+    (i32.store16 offset=26 (local.get $file) (i32.const 1))
+    (i32.store offset=28 (local.get $file) (i32.mul (local.get $width) (i32.const 8)))
+    (i32.store offset=32 (local.get $file) (local.get $payloadLength))
+    (f32.store offset=36 (local.get $file) (f32.const 203))
+    (memory.copy (i32.add (local.get $file) (global.get $SRAW_HEADER_SIZE)) (local.get $payload) (local.get $payloadLength))
+    (call $setStringOutput (local.get $file) (i32.add (local.get $payloadLength) (global.get $SRAW_HEADER_SIZE)))
+    (i32.const 1))
+
+  ;; The byte offset of the header field that the last failed check names.
+  (func (export "output_sraw_error_field") (result i32) (global.get $srawErrorField))
+
+  ;; Checks an SRAW version 1 file. Output: u32 width, height. Error 18
+  ;; names the first failed rule; output_sraw_error_field gives its field.
+  (func (export "output_sraw_check") (param $bytes i32) (param $length i32) (result i32)
+    (local $width i32) (local $height i32) (local $value i32) (local $field i32) (local $name i32)
+    (local $stride f64) (local $payload f64) (local $expectedLength f64)
+    (call $beginOperation)
+    (call $srawBegin)
+    (if (i32.lt_u (local.get $length) (i32.const 48))
+      (then
+        (call $srawAppendPiece (i32.const 0))
+        (call $srawAppendNumber (f64.convert_i32_u (local.get $length)))
+        (call $srawAppendPiece (i32.const 1))
+        (return (call $srawFail (i32.const 48)))))
+    (if (i32.ne (i32.load (local.get $bytes)) (i32.const 0x57415253))
+      (then (call $srawAppendPiece (i32.const 2)) (return (call $srawFail (i32.const 0)))))
+    (local.set $width (i32.load offset=4 (local.get $bytes)))
+    (local.set $height (i32.load offset=8 (local.get $bytes)))
+    (if (i32.or (i32.eqz (local.get $width)) (i32.eqz (local.get $height)))
+      (then
+        (call $srawAppendPiece (i32.const 3))
+        (call $srawAppendNumber (f64.convert_i32_u (local.get $width)))
+        (call $srawAppendPiece (i32.const 4))
+        (call $srawAppendNumber (f64.convert_i32_u (local.get $height)))
+        (call $srawAppendPiece (i32.const 5))
+        (return (call $srawFail (select (i32.const 4) (i32.const 8) (i32.eqz (local.get $width)))))))
+    (local.set $value (i32.load offset=12 (local.get $bytes)))
+    (if (i32.ne (local.get $value) (i32.const 1))
+      (then
+        (call $srawAppendPiece (i32.const 6))
+        (call $srawAppendNumber (f64.convert_i32_u (local.get $value)))
+        (call $srawAppendPiece (i32.const 7))
+        (return (call $srawFail (i32.const 12)))))
+    (local.set $value (i32.load16_u offset=16 (local.get $bytes)))
+    (if (i32.ne (local.get $value) (i32.const 48))
+      (then
+        (call $srawAppendPiece (i32.const 8))
+        (call $srawAppendNumber (f64.convert_i32_u (local.get $value)))
+        (return (call $srawFail (i32.const 16)))))
+    (local.set $field (i32.const 18))
+    (local.set $name (i32.const 11))
+    (block $enumerations (loop $fields
+      (br_if $enumerations (i32.gt_u (local.get $field) (i32.const 26)))
+      (local.set $value (i32.load16_u (i32.add (local.get $bytes) (local.get $field))))
+      (if (i32.ne (local.get $value) (i32.const 1))
+        (then
+          (call $srawAppendPiece (i32.const 9))
+          (call $srawAppendPiece (local.get $name))
+          (call $srawAppendPiece (i32.const 10))
+          (call $srawAppendNumber (f64.convert_i32_u (local.get $value)))
+          (return (call $srawFail (local.get $field)))))
+      (local.set $field (i32.add (local.get $field) (i32.const 2)))
+      (local.set $name (i32.add (local.get $name) (i32.const 1)))
+      (br $fields)))
+    (local.set $stride (f64.mul (f64.convert_i32_u (local.get $width)) (f64.const 8)))
+    (if (i32.or (f64.gt (local.get $stride) (f64.const 4294967295))
+          (f64.ne (f64.convert_i32_u (i32.load offset=28 (local.get $bytes))) (local.get $stride)))
+      (then
+        (call $srawAppendPiece (i32.const 16))
+        (call $srawAppendNumber (local.get $stride))
+        (call $srawAppendPiece (i32.const 17))
+        (call $srawAppendNumber (f64.convert_i32_u (i32.load offset=28 (local.get $bytes))))
+        (return (call $srawFail (i32.const 28)))))
+    (local.set $payload (f64.mul (local.get $stride) (f64.convert_i32_u (local.get $height))))
+    ;; Number.isSafeInteger: an integer of at most 2^53 - 1.
+    (if (i32.or (i32.or (f64.gt (local.get $payload) (f64.const 9007199254740991)) (f64.gt (local.get $payload) (f64.const 4294967295)))
+          (f64.ne (f64.convert_i32_u (i32.load offset=32 (local.get $bytes))) (local.get $payload)))
+      (then
+        (call $srawAppendPiece (i32.const 18))
+        (call $srawAppendNumber (local.get $payload))
+        (call $srawAppendPiece (i32.const 17))
+        (call $srawAppendNumber (f64.convert_i32_u (i32.load offset=32 (local.get $bytes))))
+        (return (call $srawFail (i32.const 32)))))
+    (if (f64.gt (f64.mul (local.get $payload) (f64.const 2)) (f64.const 268435424))
+      (then (call $srawAppendPiece (i32.const 19)) (return (call $srawFail (i32.const 32)))))
+    (if (f32.ne (f32.load offset=36 (local.get $bytes)) (f32.const 203))
+      (then
+        (call $srawAppendPiece (i32.const 20))
+        (call $srawAppendNumber (f64.promote_f32 (f32.load offset=36 (local.get $bytes))))
+        (return (call $srawFail (i32.const 36)))))
+    (if (i32.or (i32.load offset=40 (local.get $bytes)) (i32.load offset=44 (local.get $bytes)))
+      (then
+        (call $srawAppendPiece (i32.const 21))
+        (return (call $srawFail (select (i32.const 40) (i32.const 44) (i32.ne (i32.load offset=40 (local.get $bytes)) (i32.const 0)))))))
+    (local.set $expectedLength (f64.add (local.get $payload) (f64.const 48)))
+    (if (f64.ne (f64.convert_i32_u (local.get $length)) (local.get $expectedLength))
+      (then
+        (call $srawAppendPiece (i32.const 0))
+        (call $srawAppendNumber (f64.convert_i32_u (local.get $length)))
+        (call $srawAppendPiece (i32.const 22))
+        (call $srawAppendNumber (local.get $expectedLength))
+        (call $srawAppendPiece (i32.const 23))
+        (return (call $srawFail (i32.const 48)))))
+    (local.set $value (call $allocateTransient (i32.const 8)))
+    (i32.store (local.get $value) (local.get $width))
+    (i32.store offset=4 (local.get $value) (local.get $height))
+    (global.set $outputPointer (local.get $value))
+    (global.set $outputLength (i32.const 8))
+    (i32.const 1))

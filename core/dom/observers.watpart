@@ -1,0 +1,887 @@
+  ;; Native registrations, retained mutation queues, and resumable checkpoints.
+  ;; Entries: 0 observer identifier, 4 transient, 8 node handle,
+  ;; 16 option flags (1 childList, 2 attributes, 4 characterData, 8 subtree,
+  ;; 16 attributeOldValue, 32 characterDataOldValue, 64 attributeFilter),
+  ;; 20 filter pointer, 24 filter length (names separated by newlines).
+  (global $observerBase (mut i32) (i32.const 0))
+  (global $observerCapacity (mut i32) (i32.const 0))
+  (global $observerCount (mut i32) (i32.const 0))
+  (global $observerEntrySize i32 (i32.const 32))
+  ;; Matches of the current record batch: observer identifier, then flags
+  ;; (1 deliver the old value). A record names its span.
+  (global $observerMatchBase (mut i32) (i32.const 0))
+  (global $observerMatchCapacity (mut i32) (i32.const 0))
+  (global $observerMatchCount (mut i32) (i32.const 0))
+
+  (func $observerEntry (param $index i32) (result i32)
+    (i32.add (global.get $observerBase)
+      (i32.mul (local.get $index) (global.get $observerEntrySize))))
+
+  (func $observerAppend
+    (param $observerId i32) (param $transient i32) (param $handle i64)
+    (param $flags i32) (param $filterPointer i32) (param $filterLength i32)
+    (local $capacity i32)
+    (local $block i32)
+    (local $entry i32)
+    (if (i32.ge_u (global.get $observerCount) (global.get $observerCapacity))
+      (then
+        (local.set $capacity
+          (select (i32.mul (global.get $observerCapacity) (i32.const 2)) (i32.const 16)
+            (global.get $observerCapacity)))
+        (local.set $block (call $allocate (i32.mul (local.get $capacity) (global.get $observerEntrySize))))
+        (if (global.get $observerCount)
+          (then (memory.copy (local.get $block) (global.get $observerBase)
+            (i32.mul (global.get $observerCount) (global.get $observerEntrySize)))))
+        (call $free (global.get $observerBase))
+        (global.set $observerBase (local.get $block))
+        (global.set $observerCapacity (local.get $capacity))))
+    (local.set $entry (call $observerEntry (global.get $observerCount)))
+    (i32.store offset=0 (local.get $entry) (local.get $observerId))
+    (i32.store offset=4 (local.get $entry) (local.get $transient))
+    (i64.store offset=8 (local.get $entry) (local.get $handle))
+    (i32.store offset=16 (local.get $entry) (local.get $flags))
+    (i32.store offset=20 (local.get $entry) (local.get $filterPointer))
+    (i32.store offset=24 (local.get $entry) (local.get $filterLength))
+    (i32.store offset=28 (local.get $entry) (i32.const 0))
+    (call $observerRetainNode (local.get $handle) (i32.const 1))
+    (global.set $observerCount (i32.add (global.get $observerCount) (i32.const 1))))
+
+  ;; Removes entry $index, moving the last entry into its place.
+  (func $observerRemove (param $index i32)
+    (local $entry i32)
+    (local.set $entry (call $observerEntry (local.get $index)))
+    (call $free (i32.load offset=20 (local.get $entry)))
+    (call $observerRetainNode (i64.load offset=8 (local.get $entry)) (i32.const -1))
+    (global.set $observerCount (i32.sub (global.get $observerCount) (i32.const 1)))
+    (if (i32.ne (local.get $index) (global.get $observerCount))
+      (then
+        (memory.copy (local.get $entry) (call $observerEntry (global.get $observerCount))
+          (global.get $observerEntrySize)))))
+
+  ;; The MutationObserverInit options of observer_observe.
+  (global $OBSERVE_CHILD_LIST i32 (i32.const 1))
+  (global $OBSERVE_ATTRIBUTES i32 (i32.const 2))
+  (global $OBSERVE_CHARACTER_DATA i32 (i32.const 4))
+  (global $OBSERVE_SUBTREE i32 (i32.const 8))
+  (global $OBSERVE_ATTRIBUTE_OLD_VALUE i32 (i32.const 16))
+  (global $OBSERVE_CHARACTER_DATA_OLD_VALUE i32 (i32.const 32))
+  (global $OBSERVE_ATTRIBUTE_FILTER i32 (i32.const 64))
+  ;; Registers or replaces an observer's options for a node. The filter is
+  ;; attribute names separated by newlines; OBSERVE_ATTRIBUTE_FILTER says
+  ;; one is present.
+  (func (export "observer_observe")
+    (param $observerId i32) (param $handle i64) (param $flags i32)
+    (param $filterPointer i32) (param $filterLength i32) (result i32)
+    (local $index i32)
+    (local $entry i32)
+    (local $filterCopy i32)
+    (call $beginOperation)
+    (if
+      (i32.or
+        (i32.eqz (i32.and (local.get $flags)
+          (i32.or (i32.or (global.get $OBSERVE_CHILD_LIST) (global.get $OBSERVE_ATTRIBUTES)) (global.get $OBSERVE_CHARACTER_DATA))))
+        (i32.or
+          (i32.and
+            (i32.eqz (i32.and (local.get $flags) (global.get $OBSERVE_ATTRIBUTES)))
+            (i32.ne (i32.and (local.get $flags) (i32.or (global.get $OBSERVE_ATTRIBUTE_OLD_VALUE) (global.get $OBSERVE_ATTRIBUTE_FILTER))) (i32.const 0)))
+          (i32.and
+            (i32.eqz (i32.and (local.get $flags) (global.get $OBSERVE_CHARACTER_DATA)))
+            (i32.ne (i32.and (local.get $flags) (global.get $OBSERVE_CHARACTER_DATA_OLD_VALUE)) (i32.const 0)))))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x036e0100) (i32.const 33)
+          (local.get $flags) (i32.sub (i32.shl (global.get $OBSERVE_ATTRIBUTE_FILTER) (i32.const 1)) (i32.const 1)))
+        (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $observerStateRequire (local.get $observerId) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.and (local.get $flags) (global.get $OBSERVE_ATTRIBUTE_FILTER))
+      (then
+        (local.set $filterCopy
+          (call $copyString (local.get $filterPointer) (local.get $filterLength) (i32.const 0)))
+        (if (global.get $errorKind) (then (return (i32.const 0)))))
+      (else (local.set $filterLength (i32.const 0))))
+    (call $observerRemoveAll (local.get $observerId) (i32.const 1))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $observerCount)))
+        (local.set $entry (call $observerEntry (local.get $index)))
+        (if
+          (i32.and
+            (i32.and
+              (i32.eq (i32.load offset=0 (local.get $entry)) (local.get $observerId))
+              (i32.eqz (i32.load offset=4 (local.get $entry))))
+            (i64.eq (i64.load offset=8 (local.get $entry)) (local.get $handle)))
+          (then
+            (call $free (i32.load offset=20 (local.get $entry)))
+            (i32.store offset=16 (local.get $entry) (local.get $flags))
+            (i32.store offset=20 (local.get $entry) (local.get $filterCopy))
+            (i32.store offset=24 (local.get $entry) (local.get $filterLength))
+            (return (i32.const 1))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (call $observerAppend (local.get $observerId) (i32.const 0) (local.get $handle)
+      (local.get $flags) (local.get $filterCopy) (local.get $filterLength))
+    (i32.const 1))
+
+  ;; Removes an observer's entries: every one, or its transient ones.
+  (func $observerRemoveAll (param $observerId i32) (param $transientOnly i32)
+    (local $index i32)
+    (local $entry i32)
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $observerCount)))
+        (local.set $entry (call $observerEntry (local.get $index)))
+        (if
+          (i32.and
+            (i32.eq (i32.load offset=0 (local.get $entry)) (local.get $observerId))
+            (i32.or (i32.eqz (local.get $transientOnly)) (i32.load offset=4 (local.get $entry))))
+          (then
+            (call $observerRemove (local.get $index))
+            (br $entries)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries))))
+
+  (func (export "observer_disconnect") (param $observerId i32) (result i32)
+    (call $beginOperation)
+    (call $observerRemoveAll (local.get $observerId) (i32.const 0))
+    (call $observerDiscard (call $observerStateFind (local.get $observerId)))
+    (call $collectUnretainedNodes)
+    (i32.const 1))
+
+
+  (func (export "observer_entry_count") (result i32)
+    (global.get $observerCount))
+
+  ;; Whether an attribute filter lists a name: the record's qualified name
+  ;; compares by its local part.
+  (func $observerFilterHas
+    (param $filterPointer i32) (param $filterLength i32)
+    (param $namePointer i32) (param $nameLength i32) (result i32)
+    (local $cursor i32)
+    (local $end i32)
+    (local $start i32)
+    (local $index i32)
+    (local.set $index (local.get $nameLength))
+    (block $found
+      (loop $bytes
+        (br_if $found (i32.eqz (local.get $index)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (if (i32.eq (i32.load8_u (i32.add (local.get $namePointer) (local.get $index))) (i32.const 58))
+          (then
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (local.set $namePointer (i32.add (local.get $namePointer) (local.get $index)))
+            (local.set $nameLength (i32.sub (local.get $nameLength) (local.get $index)))
+            (br $found)))
+        (br $bytes)))
+    (local.set $cursor (local.get $filterPointer))
+    (local.set $end (i32.add (local.get $filterPointer) (local.get $filterLength)))
+    (block $done
+      (loop $names
+        (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+        (local.set $start (local.get $cursor))
+        (block $name
+          (loop $scan
+            (br_if $name (i32.ge_u (local.get $cursor) (local.get $end)))
+            (br_if $name (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 10)))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+            (br $scan)))
+        (if
+          (call $stringsEqual (local.get $start) (i32.sub (local.get $cursor) (local.get $start))
+            (local.get $namePointer) (local.get $nameLength))
+          (then (return (i32.const 1))))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br $names)))
+    (i32.const 0))
+
+  (func $observerMatchAdd (param $observerId i32) (param $flags i32) (param $start i32)
+    (local $index i32)
+    (local $slot i32)
+    (local $capacity i32)
+    (local $block i32)
+    (local.set $index (local.get $start))
+    (block $done
+      (loop $matches
+        (br_if $done (i32.ge_u (local.get $index) (global.get $observerMatchCount)))
+        (local.set $slot (i32.add (global.get $observerMatchBase) (i32.shl (local.get $index) (i32.const 3))))
+        (if (i32.eq (i32.load (local.get $slot)) (local.get $observerId))
+          (then
+            (i32.store offset=4 (local.get $slot)
+              (i32.or (i32.load offset=4 (local.get $slot)) (local.get $flags)))
+            (return)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $matches)))
+    (if (i32.ge_u (global.get $observerMatchCount) (global.get $observerMatchCapacity))
+      (then
+        (local.set $capacity
+          (select (i32.mul (global.get $observerMatchCapacity) (i32.const 2)) (i32.const 64)
+            (global.get $observerMatchCapacity)))
+        (local.set $block (call $allocate (i32.shl (local.get $capacity) (i32.const 3))))
+        (if (global.get $observerMatchCount)
+          (then (memory.copy (local.get $block) (global.get $observerMatchBase)
+            (i32.shl (global.get $observerMatchCount) (i32.const 3)))))
+        (call $free (global.get $observerMatchBase))
+        (global.set $observerMatchBase (local.get $block))
+        (global.set $observerMatchCapacity (local.get $capacity))))
+    (local.set $slot
+      (i32.add (global.get $observerMatchBase) (i32.shl (global.get $observerMatchCount) (i32.const 3))))
+    (i32.store (local.get $slot) (local.get $observerId))
+    (i32.store offset=4 (local.get $slot) (local.get $flags))
+    (global.set $observerMatchCount (i32.add (global.get $observerMatchCount) (i32.const 1))))
+
+  ;; Matches one mutation record (kind 1 childList, 2 attributes, 3
+  ;; characterData) and writes its match span. A childList removal adds
+  ;; transient entries on the removed node for every subtree registration of
+  ;; the target's inclusive ancestors.
+  (func $observerRecordMatch (param $record i32)
+    (local $kind i32)
+    (local $targetIndex i32)
+    (local $ancestor i32)
+    (local $ancestorHandle i64)
+    (local $removed i64)
+    (local $index i32)
+    (local $count i32)
+    (local $entry i32)
+    (local $flags i32)
+    (local $interested i32)
+    (local $oldValue i32)
+    (local $start i32)
+    (local.set $start (global.get $observerMatchCount))
+    (i32.store offset=64 (local.get $record) (local.get $start))
+    (i32.store offset=68 (local.get $record) (i32.const 0))
+    (if (i32.eqz (global.get $observerCount))
+      (then (global.set $observerAttribute (i32.const 0)) (return)))
+    (local.set $kind (i32.load (local.get $record)))
+    (local.set $targetIndex (i32.wrap_i64 (i64.load offset=8 (local.get $record))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then (local.set $removed (i64.load offset=24 (local.get $record)))))
+    (local.set $ancestor (local.get $targetIndex))
+    (local.set $count (global.get $observerCount))
+    (block $done
+      (loop $ancestors
+        (br_if $done (i32.eqz (local.get $ancestor)))
+        (local.set $ancestorHandle (call $handleForIndex (local.get $ancestor)))
+        (local.set $index (i32.const 0))
+        (block $scanned
+          (loop $entries
+            (br_if $scanned (i32.ge_u (local.get $index) (local.get $count)))
+            (local.set $entry (call $observerEntry (local.get $index)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br_if $entries (i64.ne (i64.load offset=8 (local.get $entry)) (local.get $ancestorHandle)))
+            (local.set $flags (i32.load offset=16 (local.get $entry)))
+            (if (i32.and (i32.ne (local.get $ancestor) (local.get $targetIndex))
+                  (i32.eqz (i32.and (local.get $flags) (global.get $OBSERVE_SUBTREE))))
+              (then (br $entries)))
+            (if (i64.ne (local.get $removed) (i64.const 0))
+              (then
+                (if (i32.and (local.get $flags) (global.get $OBSERVE_SUBTREE))
+                  (then
+                    (call $observerAppend (i32.load (local.get $entry)) (i32.const 1) (local.get $removed)
+                      (local.get $flags)
+                      (call $copyString (i32.load offset=20 (local.get $entry))
+                        (i32.load offset=24 (local.get $entry)) (i32.const 0))
+                      (i32.load offset=24 (local.get $entry)))
+                    ;; Appending can move the table.
+                    (local.set $entry (call $observerEntry (i32.sub (local.get $index) (i32.const 1))))))))
+            (if (i32.and (i64.ne (local.get $removed) (i64.const 0))
+                  (i32.ne (i32.and (local.get $flags) (global.get $OBSERVE_SUBTREE)) (i32.const 0)))
+              (then (call $observerMarkPending (call $observerStateFind (i32.load (local.get $entry))))))
+            (local.set $oldValue (i32.const 0))
+            (if (i32.eq (local.get $kind) (i32.const 1))
+              (then (local.set $interested (i32.and (local.get $flags) (global.get $OBSERVE_CHILD_LIST))))
+              (else
+                (if (i32.eq (local.get $kind) (i32.const 2))
+                  (then
+                    (local.set $interested (i32.and (local.get $flags) (global.get $OBSERVE_ATTRIBUTES)))
+                    (if (i32.and (i32.ne (local.get $interested) (i32.const 0))
+                          (i32.ne (i32.and (local.get $flags) (global.get $OBSERVE_ATTRIBUTE_FILTER)) (i32.const 0)))
+                      (then
+                        (local.set $interested
+                          (call $observerFilterHas
+                            (i32.load offset=20 (local.get $entry)) (i32.load offset=24 (local.get $entry))
+                            (i32.load offset=48 (local.get $record)) (i32.load offset=52 (local.get $record))))))
+                    (local.set $oldValue (i32.ne (i32.and (local.get $flags) (global.get $OBSERVE_ATTRIBUTE_OLD_VALUE)) (i32.const 0))))
+                  (else
+                    (local.set $interested (i32.and (local.get $flags) (global.get $OBSERVE_CHARACTER_DATA)))
+                    (local.set $oldValue (i32.ne (i32.and (local.get $flags) (global.get $OBSERVE_CHARACTER_DATA_OLD_VALUE)) (i32.const 0)))))))
+            (if (local.get $interested)
+              (then (call $observerMatchAdd (i32.load (local.get $entry)) (local.get $oldValue) (local.get $start))))
+            (br $entries)))
+        (local.set $ancestor (i32.load offset=16 (call $slotNode (local.get $ancestor))))
+        (br $ancestors)))
+    (i32.store offset=68 (local.get $record)
+      (i32.sub (global.get $observerMatchCount) (local.get $start)))
+    (call $observerQueueMatches (local.get $record) (local.get $start))
+    (global.set $observerAttribute (i32.const 0)))
+
+  ;; State: next/id/owner at 0/4/8; queue head/tail at 16/20;
+  ;; pending sequence at 24, boundary requested at 32, kind at 36,
+  ;; undelivered checkpoint batches at 40, rendering active at 44,
+  ;; rendering registration sequence at 48. States are stable heap records.
+  (global $observerStates (mut i32) (i32.const 0))
+  (global $observerSequence (mut i64) (i64.const 0))
+  (global $observerAttribute (mut i32) (i32.const 0))
+  (global $observerOldPresent (mut i32) (i32.const 0))
+
+  (func $observerAttributeContext (param $attribute i32) (param $oldPresent i32)
+    (global.set $observerAttribute (local.get $attribute))
+    (global.set $observerOldPresent (local.get $oldPresent)))
+
+  (func $observerRetainNode (param $handle i64) (param $delta i32)
+    (local $index i32) (local $node i32)
+    (local.set $index (call $slotLiveIndexForHandle (local.get $handle)))
+    (if (local.get $index)
+      (then
+        (local.set $node (call $slotNode (local.get $index)))
+        (i32.store offset=8 (local.get $node)
+          (i32.add (i32.load offset=8 (local.get $node)) (local.get $delta)))
+        (if (i32.lt_s (local.get $delta) (i32.const 0)) (then (call $nodeReleased (local.get $node)))))))
+
+  (func $observerStateFind (param $id i32) (result i32)
+    (local $state i32)
+    (local.set $state (global.get $observerStates))
+    (block $done
+      (loop $states
+        (br_if $done (i32.eqz (local.get $state)))
+        (if (i32.eq (i32.load offset=4 (local.get $state)) (local.get $id))
+          (then (return (local.get $state))))
+        (local.set $state (i32.load (local.get $state)))
+        (br $states)))
+    (i32.const 0))
+
+  (func $observerFault
+    (call $setError (i32.const 9) (i32.const 0x036e0140)
+      (i32.const 22) (i32.const 0) (i32.const 0)))
+
+  (func $observerStateRequire (param $id i32) (param $kind i32) (result i32)
+    (local $state i32)
+    (local.set $state (call $observerStateFind (local.get $id)))
+    (if (i32.eqz (local.get $state))
+      (then (call $observerFault) (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=36 (local.get $state)) (local.get $kind))
+      (then (call $observerFault) (return (i32.const 0))))
+    (local.get $state))
+
+  ;; The kinds of an observer: a MutationObserver, or a rendering observer.
+  (global $OBSERVER_MUTATION i32 (i32.const 0))
+  (global $OBSERVER_RESIZE i32 (i32.const 1))
+  (global $OBSERVER_INTERSECTION i32 (i32.const 2))
+  (func (export "observer_create") (param $id i32) (param $owner i64)
+    (param $kind i32) (result i32)
+    (local $state i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $owner))) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (local.get $id))
+          (i32.or (call $observerStateFind (local.get $id)) (i32.gt_u (local.get $kind) (global.get $OBSERVER_INTERSECTION))))
+      (then (call $observerFault) (return (i32.const 0))))
+    (local.set $state (call $allocate (i32.const 56)))
+    (memory.fill (local.get $state) (i32.const 0) (i32.const 56))
+    (i32.store (local.get $state) (global.get $observerStates))
+    (i32.store offset=4 (local.get $state) (local.get $id))
+    (i64.store offset=8 (local.get $state) (local.get $owner))
+    (i32.store offset=36 (local.get $state) (local.get $kind))
+    (global.set $observerStates (local.get $state))
+    (i32.const 1))
+
+  (func $observerMarkPending (param $state i32)
+    (if (i32.eqz (local.get $state)) (then (return)))
+    (if (i64.eqz (i64.load offset=24 (local.get $state)))
+      (then
+        (global.set $observerSequence (i64.add (global.get $observerSequence) (i64.const 1)))
+        (i64.store offset=24 (local.get $state) (global.get $observerSequence)))))
+
+  ;; Owned queue node (OBSERVER_QUEUED_*): next, old-value-present, a copy
+  ;; of the callback record (CALLBACK_FIELD_*) whose name and old value
+  ;; strings the node owns, then the owned namespace string, a pointer and
+  ;; a byte length.
+  (global $OBSERVER_QUEUED_SIZE i32 (i32.const 96))
+  (global $OBSERVER_QUEUED_NEXT i32 (i32.const 0))
+  (global $OBSERVER_QUEUED_OLD_PRESENT i32 (i32.const 4))
+  (global $OBSERVER_QUEUED_RECORD i32 (i32.const 8))
+  (global $OBSERVER_QUEUED_NAMESPACE i32 (i32.const 88))
+  (global $OBSERVER_QUEUED_NAMESPACE_LENGTH i32 (i32.const 92))
+  (func $observerQueueMatches (param $record i32) (param $index i32)
+    (local $match i32) (local $state i32) (local $queued i32) (local $copy i32)
+    (local $offset i32) (local $pointer i32) (local $length i32)
+    (block $done
+      (loop $matches
+        (br_if $done (i32.ge_u (local.get $index) (global.get $observerMatchCount)))
+        (local.set $match (i32.add (global.get $observerMatchBase) (i32.shl (local.get $index) (i32.const 3))))
+        (local.set $state (call $observerStateFind (i32.load (local.get $match))))
+        (local.set $queued (call $allocate (global.get $OBSERVER_QUEUED_SIZE)))
+        (memory.fill (local.get $queued) (i32.const 0) (global.get $OBSERVER_QUEUED_SIZE))
+        (local.set $copy (i32.add (local.get $queued) (global.get $OBSERVER_QUEUED_RECORD)))
+        (memory.copy (local.get $copy) (local.get $record) (global.get $callbackRecordSize))
+        (local.set $offset (i32.const 8))
+        (loop $handles
+          (call $observerRetainNode (i64.load (i32.add (local.get $record) (local.get $offset))) (i32.const 1))
+          (local.set $offset (i32.add (local.get $offset) (i32.const 8)))
+          (br_if $handles (i32.le_u (local.get $offset) (i32.const 40))))
+        (local.set $pointer (i32.load offset=48 (local.get $record)))
+        (local.set $length (i32.load offset=52 (local.get $record)))
+        (if (global.get $observerAttribute)
+          (then
+            (if (i32.load offset=16 (global.get $observerAttribute))
+              (then
+                (local.set $pointer (i32.load offset=20 (global.get $observerAttribute)))
+                (local.set $length (i32.load offset=24 (global.get $observerAttribute)))))
+            (i32.store offset=$OBSERVER_QUEUED_NAMESPACE (local.get $queued)
+              (call $copyString (i32.load offset=12 (global.get $observerAttribute))
+                (i32.load offset=16 (global.get $observerAttribute)) (i32.const 0)))
+            (i32.store offset=$OBSERVER_QUEUED_NAMESPACE_LENGTH (local.get $queued) (i32.load offset=16 (global.get $observerAttribute)))))
+        (i32.store offset=$CALLBACK_FIELD_NAME_POINTER (local.get $copy) (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+        (i32.store offset=$CALLBACK_FIELD_NAME_LENGTH (local.get $copy) (local.get $length))
+        (i32.store offset=$CALLBACK_FIELD_OLD_VALUE_POINTER (local.get $copy) (i32.const 0))
+        (i32.store offset=$CALLBACK_FIELD_OLD_VALUE_LENGTH (local.get $copy) (i32.const 0))
+        (if (i32.and (i32.load offset=4 (local.get $match))
+              (i32.or (i32.eq (i32.load (local.get $record)) (i32.const 3)) (global.get $observerOldPresent)))
+          (then
+            (i32.store offset=$OBSERVER_QUEUED_OLD_PRESENT (local.get $queued) (i32.const 1))
+            (i32.store offset=$CALLBACK_FIELD_OLD_VALUE_POINTER (local.get $copy)
+              (call $copyString (i32.load offset=$CALLBACK_FIELD_OLD_VALUE_POINTER (local.get $record))
+                (i32.load offset=$CALLBACK_FIELD_OLD_VALUE_LENGTH (local.get $record)) (i32.const 0)))
+            (i32.store offset=$CALLBACK_FIELD_OLD_VALUE_LENGTH (local.get $copy) (i32.load offset=$CALLBACK_FIELD_OLD_VALUE_LENGTH (local.get $record)))))
+        (if (i32.load offset=20 (local.get $state))
+          (then (i32.store (i32.load offset=20 (local.get $state)) (local.get $queued)))
+          (else (i32.store offset=16 (local.get $state) (local.get $queued))))
+        (i32.store offset=20 (local.get $state) (local.get $queued))
+        (call $observerMarkPending (local.get $state))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $matches))))
+
+  (func $observerFreeRecords (param $record i32)
+    (local $next i32) (local $offset i32)
+    (block $done
+      (loop $records
+        (br_if $done (i32.eqz (local.get $record)))
+        (local.set $next (i32.load (local.get $record)))
+        (local.set $offset (i32.const 16))
+        (loop $handles
+          (call $observerRetainNode (i64.load (i32.add (local.get $record) (local.get $offset))) (i32.const -1))
+          (local.set $offset (i32.add (local.get $offset) (i32.const 8)))
+          (br_if $handles (i32.le_u (local.get $offset) (i32.const 48))))
+        (call $free (i32.load offset=56 (local.get $record)))
+        (call $free (i32.load offset=64 (local.get $record)))
+        (call $free (i32.load offset=$OBSERVER_QUEUED_NAMESPACE (local.get $record)))
+        (call $free (local.get $record))
+        (local.set $record (local.get $next))
+        (br $records))))
+
+  (func $observerDiscard (param $state i32)
+    (local $batch i32)
+    (if (i32.eqz (local.get $state)) (then (return)))
+    (call $observerFreeRecords (i32.load offset=16 (local.get $state)))
+    (i32.store offset=16 (local.get $state) (i32.const 0))
+    (i32.store offset=20 (local.get $state) (i32.const 0))
+    (local.set $batch (i32.load offset=40 (local.get $state)))
+    (block $done
+      (loop $batches
+        (br_if $done (i32.eqz (local.get $batch)))
+        (call $observerFreeRecords (i32.load offset=8 (local.get $batch)))
+        (i32.store offset=8 (local.get $batch) (i32.const 0))
+        (local.set $batch (i32.load offset=16 (local.get $batch)))
+        (br $batches))))
+
+  ;; A request marks one document's boundary as supplied by the host. Queue
+  ;; mutation and coalescing remain native, including transient-only work.
+  (func (export "observer_checkpoint_request") (result i64)
+    (local $state i32) (local $owner i64)
+    (call $beginOperation)
+    (local.set $state (global.get $observerStates))
+    (block $found
+      (loop $states
+        (br_if $found (i32.eqz (local.get $state)))
+        (if (i32.and (i64.ne (i64.load offset=24 (local.get $state)) (i64.const 0))
+              (i32.eqz (i32.load offset=32 (local.get $state))))
+          (then (local.set $owner (i64.load offset=8 (local.get $state))) (br $found)))
+        (local.set $state (i32.load (local.get $state)))
+        (br $states)))
+    (if (i64.eqz (local.get $owner)) (then (return (i64.const 0))))
+    (local.set $state (global.get $observerStates))
+    (block $done
+      (loop $mark
+        (br_if $done (i32.eqz (local.get $state)))
+        (if (i64.eq (i64.load offset=8 (local.get $state)) (local.get $owner))
+          (then (i32.store offset=32 (local.get $state) (i32.const 1))))
+        (local.set $state (i32.load (local.get $state)))
+        (br $mark)))
+    (local.get $owner))
+
+  (func $observerCheckpointRequire (param $handle i64) (param $owner i64) (param $kind i32) (result i32)
+    (local $header i32)
+    (local.set $header (call $continuationRequire (local.get $handle) (local.get $kind)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (if (i64.ne (i64.load offset=16 (local.get $header)) (local.get $owner))
+      (then (call $observerFault) (return (i32.const 0))))
+    (local.get $header))
+
+  ;; Mutation payload: batch head at 40, active records at 44, active ID at
+  ;; 48. Each batch links both the checkpoint and its observer's undelivered
+  ;; batches, so takeRecords/disconnect can drain it before invocation.
+  (func (export "observer_checkpoint_begin") (param $owner i64) (result i64)
+    (local $handle i64) (local $header i32) (local $state i32)
+    (local $best i32) (local $batch i32) (local $tail i32)
+    (call $beginOperation)
+    ;; A queued host microtask may outlive document disposal.
+    (if (i32.eqz (call $slotLiveIndexForHandle (local.get $owner))) (then (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (i32.const 2) (local.get $owner) (i32.const 16)))
+    (local.set $header (call $continuationRequire (local.get $handle) (i32.const 2)))
+    (block $done
+      (loop $batches
+        (local.set $best (i32.const 0))
+        (local.set $state (global.get $observerStates))
+        (block $scanned
+          (loop $states
+            (br_if $scanned (i32.eqz (local.get $state)))
+            (if (i64.eq (i64.load offset=8 (local.get $state)) (local.get $owner))
+              (then
+                (i32.store offset=32 (local.get $state) (i32.const 0))
+                (if (i64.ne (i64.load offset=24 (local.get $state)) (i64.const 0))
+                  (then
+                    (if (i32.eqz (local.get $best))
+                      (then (local.set $best (local.get $state)))
+                      (else (if (i64.lt_u (i64.load offset=24 (local.get $state)) (i64.load offset=24 (local.get $best)))
+                        (then (local.set $best (local.get $state))))))))))
+            (local.set $state (i32.load (local.get $state)))
+            (br $states)))
+        (br_if $done (i32.eqz (local.get $best)))
+        (call $observerRemoveAll (i32.load offset=4 (local.get $best)) (i32.const 1))
+        (i64.store offset=24 (local.get $best) (i64.const 0))
+        (local.set $batch (call $allocate (i32.const 24)))
+        (memory.fill (local.get $batch) (i32.const 0) (i32.const 24))
+        (i32.store offset=4 (local.get $batch) (i32.load offset=4 (local.get $best)))
+        (i32.store offset=8 (local.get $batch) (i32.load offset=16 (local.get $best)))
+        (i32.store offset=16 (local.get $batch) (i32.load offset=40 (local.get $best)))
+        (i32.store offset=40 (local.get $best) (local.get $batch))
+        (i32.store offset=16 (local.get $best) (i32.const 0))
+        (i32.store offset=20 (local.get $best) (i32.const 0))
+        (if (local.get $tail)
+          (then (i32.store (local.get $tail) (local.get $batch)))
+          (else (i32.store offset=40 (local.get $header) (local.get $batch))))
+        (local.set $tail (local.get $batch))
+        (br $batches)))
+    (local.get $handle))
+
+  (func $observerUnlinkBatch (param $batch i32)
+    (local $state i32) (local $link i32)
+    (local.set $state (call $observerStateFind (i32.load offset=4 (local.get $batch))))
+    (if (i32.eqz (local.get $state)) (then (return)))
+    (local.set $link (i32.add (local.get $state) (i32.const 40)))
+    (block $done
+      (loop $links
+        (br_if $done (i32.eqz (i32.load (local.get $link))))
+        (if (i32.eq (i32.load (local.get $link)) (local.get $batch))
+          (then (i32.store (local.get $link) (i32.load offset=16 (local.get $batch))) (return)))
+        (local.set $link (i32.add (i32.load (local.get $link)) (i32.const 16)))
+        (br $links))))
+
+  (func (export "observer_checkpoint_next") (param $handle i64) (param $owner i64) (result i32)
+    (local $header i32) (local $batch i32) (local $id i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 2)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (if (i64.ne (i64.load offset=24 (local.get $header)) (i64.const 0))
+      (then (call $observerFault) (return (i32.const 0))))
+    (block $done
+      (loop $batches
+        (local.set $batch (i32.load offset=40 (local.get $header)))
+        (br_if $done (i32.eqz (local.get $batch)))
+        (i32.store offset=40 (local.get $header) (i32.load (local.get $batch)))
+        (call $observerUnlinkBatch (local.get $batch))
+        (local.set $id (i32.load offset=4 (local.get $batch)))
+        (i32.store offset=44 (local.get $header) (i32.load offset=8 (local.get $batch)))
+        (call $free (local.get $batch))
+        (if (i32.load offset=44 (local.get $header))
+          (then
+            (i32.store offset=48 (local.get $header) (local.get $id))
+            (drop (call $continuationClaim (local.get $header)))
+            (return (local.get $id))))
+        (br $batches)))
+    (i32.const 0))
+
+  (func (export "observer_checkpoint_token") (param $handle i64) (param $owner i64) (result i64)
+    (local $header i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 2)))
+    (if (i32.eqz (local.get $header)) (then (return (i64.const 0))))
+    (i64.load offset=24 (local.get $header)))
+
+  (func (export "observer_checkpoint_records") (param $handle i64) (param $owner i64) (result i32)
+    (local $header i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 2)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (i32.load offset=44 (local.get $header)))
+
+  (func (export "observer_checkpoint_resume") (param $handle i64) (param $owner i64)
+    (param $token i64) (param $outcome i32) (result i32)
+    (local $header i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 2)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $header) (local.get $token))) (then (return (i32.const 0))))
+    ;; Callback errors are reported by the host; they do not stop other observers.
+    (call $observerFreeRecords (i32.load offset=44 (local.get $header)))
+    (i32.store offset=44 (local.get $header) (i32.const 0))
+    (i32.store offset=48 (local.get $header) (i32.const 0))
+    (i32.const 1))
+
+  (func (export "observer_take_records") (param $id i32) (param $owner i64) (result i64)
+    (local $state i32) (local $handle i64) (local $header i32)
+    (local $batch i32) (local $records i32) (local $tail i32)
+    (call $beginOperation)
+    (local.set $state (call $observerStateRequire (local.get $id) (i32.const 0)))
+    (if (i32.eqz (local.get $state)) (then (return (i64.const 0))))
+    (if (i64.ne (i64.load offset=8 (local.get $state)) (local.get $owner))
+      (then (call $observerFault) (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (i32.const 2) (local.get $owner) (i32.const 16)))
+    (local.set $header (call $continuationRequire (local.get $handle) (i32.const 2)))
+    (local.set $batch (i32.load offset=40 (local.get $state)))
+    (block $done
+      (loop $batches
+        (br_if $done (i32.eqz (local.get $batch)))
+        (local.set $records (i32.load offset=8 (local.get $batch)))
+        (if (local.get $records)
+          (then
+            (local.set $tail (local.get $records))
+            (loop $tail
+              (if (i32.load (local.get $tail))
+                (then (local.set $tail (i32.load (local.get $tail))) (br $tail))))
+            (i32.store (local.get $tail) (i32.load offset=44 (local.get $header)))
+            (i32.store offset=44 (local.get $header) (local.get $records))
+            (i32.store offset=8 (local.get $batch) (i32.const 0))))
+        (local.set $batch (i32.load offset=16 (local.get $batch)))
+        (br $batches)))
+    (local.set $tail (i32.load offset=44 (local.get $header)))
+    (if (local.get $tail)
+      (then
+        (loop $tail
+          (if (i32.load (local.get $tail))
+            (then (local.set $tail (i32.load (local.get $tail))) (br $tail))))
+        (i32.store (local.get $tail) (i32.load offset=16 (local.get $state))))
+      (else (i32.store offset=44 (local.get $header) (i32.load offset=16 (local.get $state)))))
+    (i32.store offset=16 (local.get $state) (i32.const 0))
+    (i32.store offset=20 (local.get $state) (i32.const 0))
+    (local.get $handle))
+
+  (func (export "observer_checkpoint_abort") (param $handle i64) (param $owner i64) (param $token i64) (result i32)
+    (local $header i32) (local $batch i32) (local $next i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 2)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $token) (i64.load offset=24 (local.get $header)))
+      (then (call $observerFault) (return (i32.const 0))))
+    (if (i64.ne (local.get $token) (i64.const 0))
+      (then (if (i32.eqz (call $continuationComplete (local.get $header) (local.get $token))) (then (return (i32.const 0))))))
+    (call $observerFreeRecords (i32.load offset=44 (local.get $header)))
+    (local.set $batch (i32.load offset=40 (local.get $header)))
+    (block $done
+      (loop $batches
+        (br_if $done (i32.eqz (local.get $batch)))
+        (local.set $next (i32.load (local.get $batch)))
+        (call $observerUnlinkBatch (local.get $batch))
+        (call $observerFreeRecords (i32.load offset=8 (local.get $batch)))
+        (call $free (local.get $batch))
+        (local.set $batch (local.get $next))
+        (br $batches)))
+    (memory.fill (i32.add (local.get $header) (i32.const 40)) (i32.const 0) (i32.const 16))
+    (call $continuationRelease (local.get $header))
+    (call $collectUnretainedNodes)
+    (i32.const 1))
+
+  (func $observerDisposeDocument (param $owner i64)
+    (local $link i32) (local $state i32) (local $next i32)
+    (local $index i32) (local $batch i32) (local $tail i32)
+    (block $entriesDone
+      (loop $entries
+        (br_if $entriesDone (i32.ge_u (local.get $index) (global.get $observerCount)))
+        (if (call $observerNodeInDocument (i64.load offset=8 (call $observerEntry (local.get $index))) (local.get $owner))
+          (then (call $observerRemove (local.get $index)) (br $entries)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (local.set $state (global.get $observerStates))
+    (block $done
+      (loop $states
+        (br_if $done (i32.eqz (local.get $state)))
+        (local.set $next (i32.load (local.get $state)))
+        (if (i64.eq (i64.load offset=8 (local.get $state)) (local.get $owner))
+          (then
+            (call $observerRemoveAll (i32.load offset=4 (local.get $state)) (i32.const 0))
+            (call $observerDiscard (local.get $state))
+            (if (local.get $link)
+              (then (i32.store (local.get $link) (local.get $next)))
+              (else (global.set $observerStates (local.get $next))))
+            (call $free (local.get $state)))
+          (else
+            (i32.store offset=16 (local.get $state)
+              (call $observerFilterDisposedRecords (i32.load offset=16 (local.get $state)) (local.get $owner)))
+            (local.set $tail (i32.load offset=16 (local.get $state)))
+            (if (local.get $tail)
+              (then
+                (loop $tail
+                  (if (i32.load (local.get $tail))
+                    (then (local.set $tail (i32.load (local.get $tail))) (br $tail))))))
+            (i32.store offset=20 (local.get $state) (local.get $tail))
+            (local.set $batch (i32.load offset=40 (local.get $state)))
+            (block $batchesDone
+              (loop $batches
+                (br_if $batchesDone (i32.eqz (local.get $batch)))
+                (i32.store offset=8 (local.get $batch)
+                  (call $observerFilterDisposedRecords (i32.load offset=8 (local.get $batch)) (local.get $owner)))
+                (local.set $batch (i32.load offset=16 (local.get $batch)))
+                (br $batches)))
+            (local.set $link (local.get $state))))
+        (local.set $state (local.get $next))
+        (br $states))))
+
+  (func (export "rendering_observer_active") (param $id i32) (param $active i32) (result i32)
+    (local $state i32)
+    (call $beginOperation)
+    (local.set $state (call $observerStateFind (local.get $id)))
+    (if (i32.eqz (local.get $state)) (then (call $observerFault) (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=36 (local.get $state))) (then (call $observerFault) (return (i32.const 0))))
+    (if (i32.and (local.get $active) (i32.eqz (i32.load offset=44 (local.get $state))))
+      (then
+        (global.set $observerSequence (i64.add (global.get $observerSequence) (i64.const 1)))
+        (i64.store offset=48 (local.get $state) (global.get $observerSequence))))
+    (i32.store offset=44 (local.get $state) (local.get $active))
+    (i32.const 1))
+
+  ;; Rendering owns callback order only. Geometry is supplied by the binding
+  ;; when this checkpoint names an observer. Live registration sequence keeps
+  ;; the existing Set iteration semantics without a host scheduling mirror.
+  ;; Payload: phase at 40, active ID at 44, sequence cursor at 48.
+  (func (export "rendering_checkpoint_begin") (param $owner i64) (result i64)
+    (local $handle i64) (local $header i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $owner))) (then (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (i32.const 3) (local.get $owner) (i32.const 16)))
+    (local.set $header (call $continuationRequire (local.get $handle) (i32.const 3)))
+    (i32.store offset=40 (local.get $header) (i32.const 1))
+    (local.get $handle))
+
+  (func (export "rendering_checkpoint_next") (param $handle i64) (param $owner i64) (result i32)
+    (local $header i32) (local $state i32) (local $best i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 3)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (if (i64.ne (i64.load offset=24 (local.get $header)) (i64.const 0))
+      (then (call $observerFault) (return (i32.const 0))))
+    (block $done
+      (loop $phases
+        (br_if $done (i32.gt_u (i32.load offset=40 (local.get $header)) (i32.const 2)))
+        (local.set $state (global.get $observerStates))
+        (local.set $best (i32.const 0))
+        (block $scanned
+          (loop $states
+            (br_if $scanned (i32.eqz (local.get $state)))
+            (if
+              (i32.and (i64.eq (i64.load offset=8 (local.get $state)) (local.get $owner))
+                (i32.and (i32.load offset=44 (local.get $state))
+                  (i32.and (i32.eq (i32.load offset=36 (local.get $state)) (i32.load offset=40 (local.get $header)))
+                    (i64.gt_u (i64.load offset=48 (local.get $state)) (i64.load offset=48 (local.get $header))))))
+              (then
+                (if (i32.eqz (local.get $best))
+                  (then (local.set $best (local.get $state)))
+                  (else (if (i64.lt_u (i64.load offset=48 (local.get $state)) (i64.load offset=48 (local.get $best)))
+                    (then (local.set $best (local.get $state))))))))
+            (local.set $state (i32.load (local.get $state)))
+            (br $states)))
+        (if (local.get $best)
+          (then
+            (i64.store offset=48 (local.get $header) (i64.load offset=48 (local.get $best)))
+            (i32.store offset=44 (local.get $header) (i32.load offset=4 (local.get $best)))
+            (drop (call $continuationClaim (local.get $header)))
+            (return (i32.load offset=44 (local.get $header)))))
+        (i32.store offset=40 (local.get $header) (i32.add (i32.load offset=40 (local.get $header)) (i32.const 1)))
+        (i64.store offset=48 (local.get $header) (i64.const 0))
+        (br $phases)))
+    (i32.const 0))
+
+  (func (export "rendering_checkpoint_token") (param $handle i64) (param $owner i64) (result i64)
+    (local $header i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 3)))
+    (if (i32.eqz (local.get $header)) (then (return (i64.const 0))))
+    (i64.load offset=24 (local.get $header)))
+
+  (func (export "rendering_checkpoint_resume") (param $handle i64) (param $owner i64)
+    (param $token i64) (param $outcome i32) (result i32)
+    (local $header i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 3)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $continuationComplete (local.get $header) (local.get $token))) (then (return (i32.const 0))))
+    (i32.store offset=44 (local.get $header) (i32.const 0))
+    ;; Existing rendering callbacks propagate exceptions, ending this pass.
+    (if (local.get $outcome) (then (i32.store offset=40 (local.get $header) (i32.const 3))))
+    (i32.const 1))
+
+  (func (export "rendering_checkpoint_abort") (param $handle i64) (param $owner i64) (param $token i64) (result i32)
+    (local $header i32)
+    (call $beginOperation)
+    (local.set $header (call $observerCheckpointRequire (local.get $handle) (local.get $owner) (i32.const 3)))
+    (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $token) (i64.load offset=24 (local.get $header)))
+      (then (call $observerFault) (return (i32.const 0))))
+    (if (i64.ne (local.get $token) (i64.const 0))
+      (then (if (i32.eqz (call $continuationComplete (local.get $header) (local.get $token))) (then (return (i32.const 0))))))
+    (memory.fill (i32.add (local.get $header) (i32.const 40)) (i32.const 0) (i32.const 16))
+    (call $continuationRelease (local.get $header))
+    (i32.const 1))
+
+  (func $observerNodeInDocument (param $handle i64) (param $owner i64) (result i32)
+    (local $index i32)
+    (local.set $index (call $slotLiveIndexForHandle (local.get $handle)))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+    (i32.eq (i32.load offset=12 (call $slotNode (local.get $index))) (i32.wrap_i64 (local.get $owner))))
+
+  (func $observerFilterDisposedRecords (param $record i32) (param $owner i64) (result i32)
+    (local $head i32) (local $tail i32) (local $next i32)
+    (local $offset i32) (local $disposed i32)
+    (block $done
+      (loop $records
+        (br_if $done (i32.eqz (local.get $record)))
+        (local.set $next (i32.load (local.get $record)))
+        (i32.store (local.get $record) (i32.const 0))
+        (local.set $offset (i32.const 16))
+        (local.set $disposed (i32.const 0))
+        (loop $handles
+          (local.set $disposed (i32.or (local.get $disposed)
+            (call $observerNodeInDocument (i64.load (i32.add (local.get $record) (local.get $offset))) (local.get $owner))))
+          (local.set $offset (i32.add (local.get $offset) (i32.const 8)))
+          (br_if $handles (i32.le_u (local.get $offset) (i32.const 48))))
+        (if (local.get $disposed)
+          (then (call $observerFreeRecords (local.get $record)))
+          (else
+            (if (local.get $tail)
+              (then (i32.store (local.get $tail) (local.get $record)))
+              (else (local.set $head (local.get $record))))
+            (local.set $tail (local.get $record))))
+        (local.set $record (local.get $next))
+        (br $records)))
+    (local.get $head))
+
+  (func (export "observer_release") (param $id i32) (result i32)
+    (local $state i32) (local $previous i32)
+    (call $beginOperation)
+    (local.set $state (global.get $observerStates))
+    (block $done
+      (loop $states
+        (br_if $done (i32.eqz (local.get $state)))
+        (if (i32.eq (i32.load offset=4 (local.get $state)) (local.get $id))
+          (then
+            (call $observerRemoveAll (local.get $id) (i32.const 0))
+            (call $observerDiscard (local.get $state))
+            (if (local.get $previous)
+              (then (i32.store (local.get $previous) (i32.load (local.get $state))))
+              (else (global.set $observerStates (i32.load (local.get $state)))))
+            (call $free (local.get $state))
+            (call $collectUnretainedNodes)
+            (return (i32.const 1))))
+        (local.set $previous (local.get $state))
+        (local.set $state (i32.load (local.get $state)))
+        (br $states)))
+    (i32.const 1))
+
+  (data (i32.const 0x036e0100) "Invalid mutation observer options")
+  (data (i32.const 0x036e0140) "Invalid observer state")

@@ -1,0 +1,227 @@
+  ;; Durable node identity. Each node except an Attr node takes, when the
+  ;; core creates it, the next identifier of its document: its position in
+  ;; the order of creation in that document. The document itself is 1. The
+  ;; parser, the DOM methods, clones and the document operations create
+  ;; nodes through $allocateNode, so the same operations in the same order
+  ;; give the same identifiers. Layout, rendering and reads create no
+  ;; identified node: an Attr node is made when something reads it, so it
+  ;; has identifier 0. An identifier is never given to a second node of the
+  ;; document. A node adopted into another document takes the next
+  ;; identifier of that document.
+  ;;
+  ;; Node record fields (see $nodeRecordSize):
+  ;;   280 the node's identifier (0 for an Attr node)
+  ;;   284 the last identifier given (documents)
+  ;;   288 the identifier table (documents): an open-addressing hash table
+  ;;       of 8-byte entries, the identifier and the slot index of its live
+  ;;       node. Identifier 0 marks an empty entry, -1 a removed one.
+  ;;   292 the capacity of the table in entries, a power of two
+  ;;   296 the live entries of the table, 300 the live and removed entries
+  ;; The table holds the live nodes only: a document whose nodes come and go
+  ;; keeps a table of the size its live nodes need.
+  (global $NODE_IDENTITY_TABLE_MINIMUM i32 (i32.const 64))
+  (global $NODE_IDENTITY_REMOVED i32 (i32.const -1))
+
+  ;; The first entry to probe for $identifier in a table of $capacity.
+  (func $nodeIdentityHome (param $identifier i32) (param $capacity i32) (result i32)
+    (local $mixed i32)
+    (local.set $mixed (i32.mul (local.get $identifier) (i32.const 0x9e3779b1)))
+    (i32.and (i32.xor (local.get $mixed) (i32.shr_u (local.get $mixed) (i32.const 16)))
+      (i32.sub (local.get $capacity) (i32.const 1))))
+
+  ;; The entry that holds $identifier in document record $document, or 0.
+  (func $nodeIdentityEntry (param $document i32) (param $identifier i32) (result i32)
+    (local $capacity i32) (local $position i32) (local $entry i32) (local $stored i32)
+    (local.set $capacity (i32.load offset=292 (local.get $document)))
+    (if (i32.eqz (local.get $capacity)) (then (return (i32.const 0))))
+    (local.set $position (call $nodeIdentityHome (local.get $identifier) (local.get $capacity)))
+    (loop $probe
+      (local.set $entry (i32.add (i32.load offset=288 (local.get $document)) (i32.shl (local.get $position) (i32.const 3))))
+      (local.set $stored (i32.load (local.get $entry)))
+      (if (i32.eqz (local.get $stored)) (then (return (i32.const 0))))
+      (if (i32.eq (local.get $stored) (local.get $identifier)) (then (return (local.get $entry))))
+      (local.set $position (i32.and (i32.add (local.get $position) (i32.const 1)) (i32.sub (local.get $capacity) (i32.const 1))))
+      (br $probe))
+    (unreachable))
+
+  ;; Puts $identifier and $index into the first free entry of a table that
+  ;; has one.
+  (func $nodeIdentityPut (param $table i32) (param $capacity i32) (param $identifier i32) (param $index i32)
+    (local $position i32) (local $entry i32) (local $stored i32)
+    (local.set $position (call $nodeIdentityHome (local.get $identifier) (local.get $capacity)))
+    (loop $probe
+      (local.set $entry (i32.add (local.get $table) (i32.shl (local.get $position) (i32.const 3))))
+      (local.set $stored (i32.load (local.get $entry)))
+      (if (i32.and (i32.ne (local.get $stored) (i32.const 0)) (i32.ne (local.get $stored) (global.get $NODE_IDENTITY_REMOVED)))
+        (then
+          (local.set $position (i32.and (i32.add (local.get $position) (i32.const 1)) (i32.sub (local.get $capacity) (i32.const 1))))
+          (br $probe))))
+    (i32.store (local.get $entry) (local.get $identifier))
+    (i32.store offset=4 (local.get $entry) (local.get $index)))
+
+  ;; Moves the live entries of document record $document into a new table
+  ;; of $capacity entries, which drops the removed ones.
+  (func $nodeIdentityRehash (param $document i32) (param $capacity i32)
+    (local $old i32) (local $oldCapacity i32) (local $table i32) (local $position i32) (local $entry i32) (local $stored i32)
+    (local.set $old (i32.load offset=288 (local.get $document)))
+    (local.set $oldCapacity (i32.load offset=292 (local.get $document)))
+    (local.set $table (call $allocate (i32.shl (local.get $capacity) (i32.const 3))))
+    (memory.fill (local.get $table) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 3)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $position) (local.get $oldCapacity)))
+      (local.set $entry (i32.add (local.get $old) (i32.shl (local.get $position) (i32.const 3))))
+      (local.set $stored (i32.load (local.get $entry)))
+      (if (i32.and (i32.ne (local.get $stored) (i32.const 0)) (i32.ne (local.get $stored) (global.get $NODE_IDENTITY_REMOVED)))
+        (then (call $nodeIdentityPut (local.get $table) (local.get $capacity) (local.get $stored) (i32.load offset=4 (local.get $entry)))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $entries)))
+    (call $free (local.get $old))
+    (i32.store offset=288 (local.get $document) (local.get $table))
+    (i32.store offset=292 (local.get $document) (local.get $capacity))
+    (i32.store offset=300 (local.get $document) (i32.load offset=296 (local.get $document))))
+
+  (func $nodeIdentityAssign (param $node i32) (param $index i32) (param $documentIndex i32)
+    (local $document i32) (local $identifier i32) (local $capacity i32)
+    (local.set $document (i32.load (call $slotPointer (local.get $documentIndex))))
+    (local.set $identifier (i32.add (i32.load offset=284 (local.get $document)) (i32.const 1)))
+    (i32.store offset=284 (local.get $document) (local.get $identifier))
+    (i32.store offset=280 (local.get $node) (local.get $identifier))
+    ;; At most three quarters of the entries are in use. A full table of
+    ;; live entries doubles; one full of removed entries is rebuilt at the
+    ;; size the live entries need.
+    (local.set $capacity (i32.load offset=292 (local.get $document)))
+    (if (i32.ge_u (i32.shl (i32.add (i32.load offset=300 (local.get $document)) (i32.const 1)) (i32.const 2))
+          (i32.mul (local.get $capacity) (i32.const 3)))
+      (then
+        (local.set $capacity (global.get $NODE_IDENTITY_TABLE_MINIMUM))
+        (loop $size
+          (if (i32.ge_u (i32.shl (i32.add (i32.load offset=296 (local.get $document)) (i32.const 1)) (i32.const 1))
+                (local.get $capacity))
+            (then (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1))) (br $size))))
+        (call $nodeIdentityRehash (local.get $document) (local.get $capacity))))
+    (call $nodeIdentityPut (i32.load offset=288 (local.get $document)) (i32.load offset=292 (local.get $document))
+      (local.get $identifier) (local.get $index))
+    (i32.store offset=296 (local.get $document) (i32.add (i32.load offset=296 (local.get $document)) (i32.const 1)))
+    (i32.store offset=300 (local.get $document) (i32.add (i32.load offset=300 (local.get $document)) (i32.const 1))))
+
+  ;; Removes the entry of node $index (record $node) from its document's
+  ;; table. The document is live: a node is in its document's ring, and
+  ;; disposal frees the document after the ring.
+  (func $nodeIdentityRelease (param $node i32) (param $index i32)
+    (local $identifier i32) (local $document i32) (local $entry i32)
+    (local.set $identifier (i32.load offset=280 (local.get $node)))
+    (if (i32.eqz (local.get $identifier)) (then (return)))
+    (local.set $document (i32.load (call $slotPointer (i32.load offset=12 (local.get $node)))))
+    (local.set $entry (call $nodeIdentityEntry (local.get $document) (local.get $identifier)))
+    (if (i32.and (i32.ne (local.get $entry) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $index)))
+      (then
+        (i32.store (local.get $entry) (global.get $NODE_IDENTITY_REMOVED))
+        (i32.store (i32.add (local.get $document) (i32.const 296))
+          (i32.sub (i32.load offset=296 (local.get $document)) (i32.const 1)))))
+    (i32.store offset=280 (local.get $node) (i32.const 0)))
+
+  ;; Frees the identifier table that document record $document owns.
+  (func $nodeIdentityReleaseDocument (param $document i32)
+    (call $free (i32.load offset=288 (local.get $document)))
+    (i32.store offset=288 (local.get $document) (i32.const 0))
+    (i32.store offset=292 (local.get $document) (i32.const 0))
+    (i32.store offset=296 (local.get $document) (i32.const 0))
+    (i32.store offset=300 (local.get $document) (i32.const 0)))
+
+  ;; The slot index of the live node of $identifier in document record
+  ;; $document, or 0.
+  (func $nodeIdentityLookup (param $document i32) (param $identifier i32) (result i32)
+    (local $entry i32)
+    (if (i32.or (i32.eqz (local.get $identifier)) (i32.eq (local.get $identifier) (global.get $NODE_IDENTITY_REMOVED)))
+      (then (return (i32.const 0))))
+    (local.set $entry (call $nodeIdentityEntry (local.get $document) (local.get $identifier)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (i32.load offset=4 (local.get $entry)))
+
+  (func (export "node_identifier") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (i32.load offset=280 (local.get $node)))
+
+  (func (export "node_by_identifier") (param $documentHandle i64) (param $identifier i32) (result i64)
+    (local $document i32)
+    (call $beginOperation)
+    (local.set $document (call $requireNode (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i64.const 0))))
+    (if (i32.ne (i32.load (local.get $document)) (i32.const 9))
+      (then
+        (call $setError (i32.const 1) (i32.const 0x03600180) (i32.const 28)
+          (i32.load (local.get $document)) (i32.const 9))
+        (return (i64.const 0))))
+    (call $handleForIndex (call $nodeIdentityLookup (local.get $document) (local.get $identifier))))
+
+  ;; Numbers the nodes of document index $documentIndex again from 1: the
+  ;; document, then its tree in order (a node, its shadow tree, its template
+  ;; contents, its children), then the nodes outside the tree in the order
+  ;; of the document's ring. A load (document_log_load) numbers its document
+  ;; so, so the same source gives the same identifiers whether a parse or a
+  ;; clone made the document.
+  (func $nodeIdentityRenumber (param $documentIndex i32)
+    (local $document i32) (local $stack i32) (local $depth i32) (local $capacity i32) (local $grown i32)
+    (local $index i32) (local $node i32) (local $child i32)
+    (local.set $document (i32.load (call $slotPointer (local.get $documentIndex))))
+    (call $nodeIdentityReleaseDocument (local.get $document))
+    (i32.store offset=284 (local.get $document) (i32.const 0))
+    ;; Every node of the ring loses its identifier first.
+    (local.set $index (i32.load offset=256 (local.get $document)))
+    (i32.store offset=280 (local.get $document) (i32.const 0))
+    (block $cleared (loop $ring
+      (br_if $cleared (i32.eq (local.get $index) (local.get $documentIndex)))
+      (local.set $node (i32.load (call $slotPointer (local.get $index))))
+      (i32.store offset=280 (local.get $node) (i32.const 0))
+      (local.set $index (i32.load offset=256 (local.get $node)))
+      (br $ring)))
+    (local.set $capacity (i32.const 64))
+    (local.set $stack (call $allocate (i32.shl (local.get $capacity) (i32.const 2))))
+    (i32.store (local.get $stack) (local.get $documentIndex))
+    (local.set $depth (i32.const 1))
+    (block $done (loop $walk
+      (br_if $done (i32.eqz (local.get $depth)))
+      (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+      (local.set $index (i32.load (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2)))))
+      (local.set $node (i32.load (call $slotPointer (local.get $index))))
+      (if (i32.ne (i32.load (local.get $node)) (i32.const 2))
+        (then (call $nodeIdentityAssign (local.get $node) (local.get $index) (local.get $documentIndex))))
+      ;; Pushed in reverse: the children, the template contents, the shadow
+      ;; root, so that the shadow tree comes first.
+      (local.set $child (i32.load offset=24 (local.get $node)))
+      (loop $pushes
+        (if (i32.ge_u (i32.add (local.get $depth) (i32.const 2)) (local.get $capacity))
+          (then
+            (local.set $grown (call $allocate (i32.shl (local.get $capacity) (i32.const 3))))
+            (memory.copy (local.get $grown) (local.get $stack) (i32.shl (local.get $depth) (i32.const 2)))
+            (call $free (local.get $stack))
+            (local.set $stack (local.get $grown))
+            (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))))
+        (if (local.get $child)
+          (then
+            (i32.store (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2))) (local.get $child))
+            (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+            (local.set $child (i32.load offset=28 (i32.load (call $slotPointer (local.get $child)))))
+            (br $pushes))))
+      (if (i32.load offset=132 (local.get $node))
+        (then
+          (i32.store (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2))) (i32.load offset=132 (local.get $node)))
+          (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 1)) (i32.ne (i32.load offset=36 (local.get $node)) (i32.const 0)))
+        (then
+          (i32.store (i32.add (local.get $stack) (i32.shl (local.get $depth) (i32.const 2))) (i32.load offset=36 (local.get $node)))
+          (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (br $walk)))
+    (call $free (local.get $stack))
+    ;; The nodes outside the tree, in ring order.
+    (local.set $index (i32.load offset=256 (local.get $document)))
+    (block $outside (loop $rest
+      (br_if $outside (i32.eq (local.get $index) (local.get $documentIndex)))
+      (local.set $node (i32.load (call $slotPointer (local.get $index))))
+      (if (i32.and (i32.eqz (i32.load offset=280 (local.get $node))) (i32.ne (i32.load (local.get $node)) (i32.const 2)))
+        (then (call $nodeIdentityAssign (local.get $node) (local.get $index) (local.get $documentIndex))))
+      (local.set $index (i32.load offset=256 (local.get $node)))
+      (br $rest))))

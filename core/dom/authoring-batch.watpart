@@ -1,0 +1,1343 @@
+  ;; Authoring batches: the host-neutral DOM authoring bytecode
+  ;; (docs/specifications/dom-authoring-bytecode.md). The header record,
+  ;; limits, opcode codes and the per-opcode descriptor come from
+  ;; dom-interfaces.json (interface.generated.watpart).
+  ;;
+  ;; One validation phase checks the framing, the limits, the handle table,
+  ;; every operation record and every local slot before an operation runs.
+  ;; Errors name the operation index in detail A (-1 for the header and the
+  ;; handle table) and the byte offset in the batch in detail B.
+  (data (i32.const 0x036c2000) "Batch is shorter than its header")
+  (data (i32.const 0x036c2040) "Batch exceeds the byte limit")
+  (data (i32.const 0x036c2080) "Batch magic is not SDBC")
+  (data (i32.const 0x036c20c0) "Batch bytecode version is not supported")
+  (data (i32.const 0x036c2100) "Batch header length or flags are not supported")
+  (data (i32.const 0x036c2140) "Batch exceeds a count limit")
+  (data (i32.const 0x036c2180) "Batch sections do not sum to the batch length")
+  (data (i32.const 0x036c21c0) "Batch handle names no live node")
+  (data (i32.const 0x036c2200) "Batch handle belongs to another document")
+  (data (i32.const 0x036c2240) "Batch expected another document revision")
+  (data (i32.const 0x036c2280) "Batch operation record is truncated")
+  (data (i32.const 0x036c22c0) "Batch operation code is not supported")
+  (data (i32.const 0x036c2300) "Batch operation length does not match its code")
+  (data (i32.const 0x036c2340) "Batch local slot is out of range")
+  (data (i32.const 0x036c2380) "Batch local slot is defined twice")
+  (data (i32.const 0x036c23c0) "Batch local slot is used before its definition")
+  (data (i32.const 0x036c2400) "Batch handle index is out of range")
+  (data (i32.const 0x036c2440) "Batch node operand is absent")
+  (data (i32.const 0x036c2480) "Batch string is outside the string arena")
+  (data (i32.const 0x036c24c0) "Batch local slot is returned twice")
+  (data (i32.const 0x036c2500) "Batch operation section has bytes after its last operation")
+  (data (i32.const 0x036c2540) "Batch validation memory is exhausted")
+
+  ;; Node reference operands: a local slot index below 0x80000000, a handle
+  ;; table index with bit 31 set, or none.
+  (global $DOM_BATCH_HANDLE_BIT i32 (i32.const 0x80000000))
+  (global $DOM_BATCH_NONE i32 (i32.const -1))
+  ;; Descriptor bits (core/tools/generate-dom-interfaces.js batchDescriptor).
+  (global $DOM_BATCH_REACTIONS_BARRIER i32 (i32.const 0x00100000))
+  (global $DOM_BATCH_NEEDS_CATALOG i32 (i32.const 0x00200000))
+  ;; An operation record: its u16 opcode, its u16 byte length, then its
+  ;; operand words.
+  (global $DOM_BATCH_OPERATION_CODE i32 (i32.const 0))
+  (global $DOM_BATCH_OPERATION_BYTES i32 (i32.const 2))
+  (global $DOM_BATCH_OPERATION_OPERANDS i32 (i32.const 4))
+
+  ;; Sections of the last validated batch.
+  (global $batchHandles (mut i32) (i32.const 0))
+  (global $batchHandleCount (mut i32) (i32.const 0))
+  (global $batchLocalCount (mut i32) (i32.const 0))
+  (global $batchOperations (mut i32) (i32.const 0))
+  (global $batchOperationCount (mut i32) (i32.const 0))
+  (global $batchStrings (mut i32) (i32.const 0))
+  (global $batchStringBytes (mut i32) (i32.const 0))
+  (global $batchCatalog (mut i64) (i64.const 0))
+  (global $batchReturnCount (mut i32) (i32.const 0))
+
+  (func $batchFail (param $kind i32) (param $message i32) (param $length i32)
+    (param $operation i32) (param $offset i32) (result i32)
+    (call $setError (local.get $kind) (local.get $message) (local.get $length)
+      (local.get $operation) (local.get $offset))
+    (i32.const 0))
+
+  (func $batchDescriptorBytes (param $descriptor i32) (result i32)
+    (i32.shr_u (local.get $descriptor) (i32.const 24)))
+
+  ;; The document's authoring revision (nodes.watpart, offset 232).
+  (func (export "document_revision") (param $documentHandle i64) (result i64)
+    (local $document i32)
+    (call $beginOperation)
+    (local.set $document (call $requireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i64.const -1))))
+    (i64.load offset=232 (local.get $document)))
+
+  (data (i32.const 0x036c27c0) "Batch sequence item is not a node or a string")
+
+  ;; Checks an items operand at $operand of operation $index: its 12-byte
+  ;; items lie inside the string arena; an item is [0, node reference, 0]
+  ;; with a defined local or a handle table index, or [1, offset, length]
+  ;; of a string inside the arena.
+  (func $batchValidateItems (param $pointer i32) (param $states i32) (param $index i32) (param $operand i32)
+    (result i32)
+    (local $items i32) (local $count i32) (local $item i32) (local $position i32) (local $value i32)
+    (local.set $count (i32.load offset=4 (local.get $operand)))
+    (if (i64.gt_u
+        (i64.add (i64.extend_i32_u (i32.load (local.get $operand)))
+          (i64.mul (i64.extend_i32_u (local.get $count)) (i64.const 12)))
+        (i64.extend_i32_u (global.get $batchStringBytes)))
+      (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2480) (i32.const 40)
+        (local.get $index) (i32.sub (local.get $operand) (local.get $pointer))))))
+    (local.set $items (i32.add (global.get $batchStrings) (i32.load (local.get $operand))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $position) (local.get $count)))
+      (local.set $item (i32.add (local.get $items) (i32.mul (local.get $position) (i32.const 12))))
+      (local.set $value (i32.load offset=4 (local.get $item)))
+      (block $checked
+        (if (i32.eq (i32.load (local.get $item)) (i32.const 1))
+          (then
+            (br_if $checked (i64.le_u
+              (i64.add (i64.extend_i32_u (local.get $value)) (i64.extend_i32_u (i32.load offset=8 (local.get $item))))
+              (i64.extend_i32_u (global.get $batchStringBytes))))
+            (return (call $batchFail (i32.const 1) (i32.const 0x036c2480) (i32.const 40)
+              (local.get $index) (i32.sub (local.get $item) (local.get $pointer))))))
+        (if (i32.ne (i32.load (local.get $item)) (i32.const 0))
+          (then (return (call $batchFail (i32.const 1) (i32.const 0x036c27c0) (i32.const 45)
+            (local.get $index) (i32.sub (local.get $item) (local.get $pointer))))))
+        (if (i32.eq (local.get $value) (global.get $DOM_BATCH_NONE))
+          (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2440) (i32.const 28)
+            (local.get $index) (i32.sub (local.get $item) (local.get $pointer))))))
+        (if (i32.and (local.get $value) (global.get $DOM_BATCH_HANDLE_BIT))
+          (then
+            (br_if $checked (i32.lt_u (i32.and (local.get $value) (i32.const 0x7fffffff)) (global.get $batchHandleCount)))
+            (return (call $batchFail (i32.const 1) (i32.const 0x036c2400) (i32.const 34)
+              (local.get $index) (i32.sub (local.get $item) (local.get $pointer))))))
+        (if (i32.ge_u (local.get $value) (global.get $batchLocalCount))
+          (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2340) (i32.const 32)
+            (local.get $index) (i32.sub (local.get $item) (local.get $pointer))))))
+        (if (i32.eqz (i32.load8_u (i32.add (local.get $states) (local.get $value))))
+          (then (return (call $batchFail (i32.const 1) (i32.const 0x036c23c0) (i32.const 46)
+            (local.get $index) (i32.sub (local.get $item) (local.get $pointer)))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $each)))
+    (i32.const 1))
+
+  ;; Checks the operation section. $states holds one byte per local slot:
+  ;; 0 undefined, 1 defined, 2 returned.
+  (func $batchValidateOperations (param $pointer i32) (param $states i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $index i32) (local $code i32)
+    (local $descriptor i32) (local $bytes i32) (local $operand i32) (local $operandIndex i32)
+    (local $kind i32) (local $value i32) (local $state i32) (local $needsCatalog i32)
+    (local.set $cursor (global.get $batchOperations))
+    (local.set $end (global.get $batchStrings))
+    (global.set $batchReturnCount (i32.const 0))
+    (block $done (loop $operations
+      (br_if $done (i32.ge_u (local.get $index) (global.get $batchOperationCount)))
+      (if (i32.lt_u (i32.sub (local.get $end) (local.get $cursor)) (global.get $DOM_BATCH_OPERATION_OPERANDS))
+        (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2280) (i32.const 35)
+          (local.get $index) (i32.sub (local.get $cursor) (local.get $pointer))))))
+      (local.set $code (i32.load16_u (i32.add (local.get $cursor) (global.get $DOM_BATCH_OPERATION_CODE))))
+      (local.set $descriptor (call $domBatchOpcodeDescriptor (local.get $code)))
+      (if (i32.eqz (local.get $descriptor))
+        (then (return (call $batchFail (i32.const 13) (i32.const 0x036c22c0) (i32.const 37)
+          (local.get $index) (i32.sub (local.get $cursor) (local.get $pointer))))))
+      (local.set $bytes (call $batchDescriptorBytes (local.get $descriptor)))
+      (if (i32.ne (i32.load16_u (i32.add (local.get $cursor) (global.get $DOM_BATCH_OPERATION_BYTES))) (local.get $bytes))
+        (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2300) (i32.const 46)
+          (local.get $index) (i32.sub (local.get $cursor) (local.get $pointer))))))
+      (if (i32.lt_u (i32.sub (local.get $end) (local.get $cursor)) (local.get $bytes))
+        (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2280) (i32.const 35)
+          (local.get $index) (i32.sub (local.get $cursor) (local.get $pointer))))))
+      (if (i32.and (local.get $descriptor) (global.get $DOM_BATCH_NEEDS_CATALOG))
+        (then (local.set $needsCatalog (i32.const 1))))
+      (local.set $operand (i32.add (local.get $cursor) (global.get $DOM_BATCH_OPERATION_OPERANDS)))
+      (local.set $operandIndex (i32.const 0))
+      (block $operandsDone (loop $operands
+        (br_if $operandsDone (i32.ge_u (local.get $operandIndex) (i32.and (local.get $descriptor) (i32.const 15))))
+        (local.set $kind (i32.and (i32.shr_u (local.get $descriptor)
+          (i32.add (i32.const 4) (i32.mul (local.get $operandIndex) (i32.const 3)))) (i32.const 7)))
+        (local.set $value (i32.load (local.get $operand)))
+        (block $checked
+          ;; Word: any u32 value.
+          (if (i32.eq (local.get $kind) (i32.const 7))
+            (then (local.set $operand (i32.add (local.get $operand) (i32.const 4))) (br $checked)))
+          ;; Items: an offset and a count of 12-byte items inside the string
+          ;; arena, each a node reference or a string range.
+          (if (i32.eqz (local.get $kind))
+            (then
+              (if (i32.eqz (call $batchValidateItems (local.get $pointer) (local.get $states) (local.get $index)
+                  (local.get $operand)))
+                (then (return (i32.const 0))))
+              (local.set $operand (i32.add (local.get $operand) (i32.const 8)))
+              (br $checked)))
+          ;; Index path: an offset and a count of u32 indices inside the
+          ;; string arena, at least one.
+          (if (i32.eq (local.get $kind) (i32.const 6))
+            (then
+              (if (i32.eqz (i32.load offset=4 (local.get $operand)))
+                (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2780) (i32.const 24)
+                  (local.get $index) (i32.sub (local.get $operand) (local.get $pointer))))))
+              (if (i64.gt_u
+                  (i64.add (i64.extend_i32_u (local.get $value))
+                    (i64.shl (i64.extend_i32_u (i32.load offset=4 (local.get $operand))) (i64.const 2)))
+                  (i64.extend_i32_u (global.get $batchStringBytes)))
+                (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2700) (i32.const 43)
+                  (local.get $index) (i32.sub (local.get $operand) (local.get $pointer))))))
+              (local.set $operand (i32.add (local.get $operand) (i32.const 8)))
+              (br $checked)))
+          ;; String: an offset and a length inside the string arena.
+          (if (i32.eq (local.get $kind) (i32.const 4))
+            (then
+              (if (i64.gt_u
+                  (i64.add (i64.extend_i32_u (local.get $value)) (i64.extend_i32_u (i32.load offset=4 (local.get $operand))))
+                  (i64.extend_i32_u (global.get $batchStringBytes)))
+                (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2480) (i32.const 40)
+                  (local.get $index) (i32.sub (local.get $operand) (local.get $pointer))))))
+              (local.set $operand (i32.add (local.get $operand) (i32.const 8)))
+              (br $checked)))
+          (local.set $operand (i32.add (local.get $operand) (i32.const 4)))
+          ;; Node reference: none, a handle table index, or a defined local.
+          (if (i32.or (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (local.get $kind) (i32.const 3)))
+            (then
+              (if (i32.eq (local.get $value) (global.get $DOM_BATCH_NONE))
+                (then
+                  (br_if $checked (i32.eq (local.get $kind) (i32.const 3)))
+                  (return (call $batchFail (i32.const 1) (i32.const 0x036c2440) (i32.const 28)
+                    (local.get $index) (i32.sub (i32.sub (local.get $operand) (i32.const 4)) (local.get $pointer))))))
+              (if (i32.and (local.get $value) (global.get $DOM_BATCH_HANDLE_BIT))
+                (then
+                  (br_if $checked (i32.lt_u (i32.and (local.get $value) (i32.const 0x7fffffff)) (global.get $batchHandleCount)))
+                  (return (call $batchFail (i32.const 1) (i32.const 0x036c2400) (i32.const 34)
+                    (local.get $index) (i32.sub (i32.sub (local.get $operand) (i32.const 4)) (local.get $pointer))))))))
+          ;; Every remaining kind names a local slot.
+          (if (i32.ge_u (local.get $value) (global.get $batchLocalCount))
+            (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2340) (i32.const 32)
+              (local.get $index) (i32.sub (i32.sub (local.get $operand) (i32.const 4)) (local.get $pointer))))))
+          (local.set $state (i32.load8_u (i32.add (local.get $states) (local.get $value))))
+          ;; Local definition: the slot is written once.
+          (if (i32.eq (local.get $kind) (i32.const 1))
+            (then
+              (if (local.get $state)
+                (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2380) (i32.const 33)
+                  (local.get $index) (i32.sub (i32.sub (local.get $operand) (i32.const 4)) (local.get $pointer))))))
+              (i32.store8 (i32.add (local.get $states) (local.get $value)) (i32.const 1))
+              (br $checked)))
+          (if (i32.eqz (local.get $state))
+            (then (return (call $batchFail (i32.const 1) (i32.const 0x036c23c0) (i32.const 46)
+              (local.get $index) (i32.sub (i32.sub (local.get $operand) (i32.const 4)) (local.get $pointer))))))
+          ;; Returned local: each slot is returned at most once.
+          (if (i32.eq (local.get $kind) (i32.const 5))
+            (then
+              (if (i32.eq (local.get $state) (i32.const 2))
+                (then (return (call $batchFail (i32.const 1) (i32.const 0x036c24c0) (i32.const 34)
+                  (local.get $index) (i32.sub (i32.sub (local.get $operand) (i32.const 4)) (local.get $pointer))))))
+              (i32.store8 (i32.add (local.get $states) (local.get $value)) (i32.const 2))
+              (global.set $batchReturnCount (i32.add (global.get $batchReturnCount) (i32.const 1))))))
+        (local.set $operandIndex (i32.add (local.get $operandIndex) (i32.const 1)))
+        (br $operands)))
+      (local.set $cursor (i32.add (local.get $cursor) (local.get $bytes)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $operations)))
+    (if (i32.ne (local.get $cursor) (local.get $end))
+      (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2500) (i32.const 58)
+        (local.get $index) (i32.sub (local.get $cursor) (local.get $pointer))))))
+    (if (local.get $needsCatalog)
+      (then (if (i32.eqz (call $fontRequireCatalog (global.get $batchCatalog))) (then (return (i32.const 0))))))
+    (i32.const 1))
+
+  ;; The validation phase of dom_batch_validate and dom_batch_apply. On
+  ;; success the batch globals above name its sections.
+  ;; With the flag IDENTIFIED_NODES the handle table holds durable node
+  ;; identifiers of the batch document (node-identity.watpart);
+  ;; validation resolves each, and with $resolve writes its handle over it.
+  (func $batchValidate (param $documentHandle i64) (param $pointer i32) (param $length i32)
+    (param $expectedRevision i64) (param $resolve i32) (result i32)
+    (local $document i32) (local $handleCount i32) (local $operationBytes i32) (local $stringBytes i32)
+    (local $index i32) (local $entry i32) (local $node i32) (local $states i32) (local $valid i32)
+    (local $flags i32) (local $identifier i64) (local $handle i64)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length)))
+      (then (return (call $batchFail (i32.const 1) (i32.const 0x03600100) (i32.const 24)
+        (local.get $pointer) (local.get $length)))))
+    (if (i32.lt_u (local.get $length) (global.get $DOM_BATCH_HEADER_BYTES))
+      (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2000) (i32.const 32) (i32.const -1) (local.get $length)))))
+    (if (i32.gt_u (local.get $length) (global.get $DOM_BATCH_MAXIMUM_BYTES))
+      (then (return (call $batchFail (i32.const 11) (i32.const 0x036c2040) (i32.const 28) (i32.const -1) (local.get $length)))))
+    (if (i32.ne (i32.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_magic))) (global.get $DOM_BATCH_MAGIC))
+      (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2080) (i32.const 23)
+        (i32.const -1) (global.get $DomBatchHeader_magic)))))
+    (if (i32.ne (i32.load16_u (i32.add (local.get $pointer) (global.get $DomBatchHeader_version))) (global.get $DOM_BATCH_VERSION))
+      (then (return (call $batchFail (i32.const 13) (i32.const 0x036c20c0) (i32.const 39)
+        (i32.const -1) (global.get $DomBatchHeader_version)))))
+    (if (i32.ne (i32.load16_u (i32.add (local.get $pointer) (global.get $DomBatchHeader_headerBytes))) (global.get $DOM_BATCH_HEADER_BYTES))
+      (then (return (call $batchFail (i32.const 13) (i32.const 0x036c2100) (i32.const 46)
+        (i32.const -1) (global.get $DomBatchHeader_headerBytes)))))
+    (local.set $flags (i32.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_flags))))
+    (if (i32.and (local.get $flags) (i32.xor (global.get $DOM_BATCH_FLAGS) (i32.const -1)))
+      (then (return (call $batchFail (i32.const 13) (i32.const 0x036c2100) (i32.const 46)
+        (i32.const -1) (global.get $DomBatchHeader_flags)))))
+    (local.set $handleCount (i32.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_handleCount))))
+    (if (i32.gt_u (local.get $handleCount) (global.get $DOM_BATCH_MAXIMUM_HANDLES))
+      (then (return (call $batchFail (i32.const 11) (i32.const 0x036c2140) (i32.const 27)
+        (i32.const -1) (global.get $DomBatchHeader_handleCount)))))
+    (global.set $batchLocalCount (i32.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_localCount))))
+    (if (i32.gt_u (global.get $batchLocalCount) (global.get $DOM_BATCH_MAXIMUM_LOCALS))
+      (then (return (call $batchFail (i32.const 11) (i32.const 0x036c2140) (i32.const 27)
+        (i32.const -1) (global.get $DomBatchHeader_localCount)))))
+    (global.set $batchOperationCount (i32.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_operationCount))))
+    (if (i32.gt_u (global.get $batchOperationCount) (global.get $DOM_BATCH_MAXIMUM_OPERATIONS))
+      (then (return (call $batchFail (i32.const 11) (i32.const 0x036c2140) (i32.const 27)
+        (i32.const -1) (global.get $DomBatchHeader_operationCount)))))
+    (local.set $operationBytes (i32.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_operationBytes))))
+    (local.set $stringBytes (i32.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_stringBytes))))
+    (if (i64.ne
+        (i64.add (i64.add
+          (i64.extend_i32_u (i32.add (global.get $DOM_BATCH_HEADER_BYTES) (i32.mul (local.get $handleCount) (i32.const 8))))
+          (i64.extend_i32_u (local.get $operationBytes)))
+          (i64.extend_i32_u (local.get $stringBytes)))
+        (i64.extend_i32_u (local.get $length)))
+      (then (return (call $batchFail (i32.const 1) (i32.const 0x036c2180) (i32.const 45)
+        (i32.const -1) (global.get $DomBatchHeader_operationBytes)))))
+    (global.set $batchHandleCount (local.get $handleCount))
+    (global.set $batchHandles (i32.add (local.get $pointer) (global.get $DOM_BATCH_HEADER_BYTES)))
+    (global.set $batchOperations (i32.add (global.get $batchHandles) (i32.mul (local.get $handleCount) (i32.const 8))))
+    (global.set $batchStrings (i32.add (global.get $batchOperations) (local.get $operationBytes)))
+    (global.set $batchStringBytes (local.get $stringBytes))
+    (global.set $batchCatalog (i64.load (i32.add (local.get $pointer) (global.get $DomBatchHeader_fontCatalog))))
+    (local.set $document (call $requireDocument (local.get $documentHandle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (if (i32.and (i64.ne (local.get $expectedRevision) (i64.const -1))
+        (i64.ne (local.get $expectedRevision) (i64.load offset=232 (local.get $document))))
+      (then (return (call $batchFail (i32.const 9) (i32.const 0x036c2240) (i32.const 40) (i32.const -1) (i32.const 0)))))
+    ;; Every existing handle is live and belongs to the batch document, or
+    ;; is a document.
+    (block $handlesDone (loop $handles
+      (br_if $handlesDone (i32.ge_u (local.get $index) (local.get $handleCount)))
+      (local.set $entry (i32.add (global.get $batchHandles) (i32.mul (local.get $index) (i32.const 8))))
+      (local.set $handle (i64.load (local.get $entry)))
+      (if (i32.and (local.get $flags) (global.get $DOM_BATCH_FLAG_IDENTIFIED_NODES))
+        (then
+          (local.set $identifier (local.get $handle))
+          (local.set $handle (i64.const 0))
+          (if (i64.le_u (local.get $identifier) (i64.const 0x7fffffff))
+            (then (local.set $handle (call $handleForIndex
+              (call $nodeIdentityLookup (local.get $document) (i32.wrap_i64 (local.get $identifier)))))))
+          (if (i64.eqz (local.get $handle))
+            (then (return (call $batchFail (i32.const 2) (i32.const 0x036c26c0) (i32.const 35)
+              (local.get $index) (i32.sub (local.get $entry) (local.get $pointer))))))
+          (if (local.get $resolve) (then (i64.store (local.get $entry) (local.get $handle))))))
+      (local.set $node (call $requireNode (local.get $handle)))
+      (if (i32.eqz (local.get $node))
+        (then (return (call $batchFail (global.get $errorKind) (i32.const 0x036c21c0) (i32.const 31)
+          (i32.const -1) (i32.sub (local.get $entry) (local.get $pointer))))))
+      ;; A document node may be another document: an operation that inserts
+      ;; it fails as DOM says (HierarchyRequestError).
+      (if (i32.and (i32.ne (i32.load (local.get $node)) (i32.const 9))
+          (i32.ne (i32.load offset=12 (local.get $node)) (i32.wrap_i64 (local.get $documentHandle))))
+        (then (return (call $batchFail (i32.const 16) (i32.const 0x036c2200) (i32.const 40)
+          (i32.const -1) (i32.sub (local.get $entry) (local.get $pointer))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $handles)))
+    (if (global.get $batchLocalCount)
+      (then
+        (local.set $states (call $tryAllocate (global.get $batchLocalCount)))
+        (if (i32.eqz (local.get $states))
+          (then (return (call $batchFail (i32.const 11) (i32.const 0x036c2540) (i32.const 36)
+            (i32.const -1) (global.get $DomBatchHeader_localCount)))))
+        (memory.fill (local.get $states) (i32.const 0) (global.get $batchLocalCount))))
+    (local.set $valid (call $batchValidateOperations (local.get $pointer) (local.get $states)))
+    (call $free (local.get $states))
+    (local.get $valid))
+
+  ;; Checks a batch without running it: the validation phase of
+  ;; dom_batch_apply over borrowed bytes.
+  (func (export "dom_batch_validate") (param $documentHandle i64) (param $pointer i32) (param $length i32)
+    (param $expectedRevision i64) (result i32)
+    (call $beginOperation)
+    (call $batchValidate (local.get $documentHandle) (local.get $pointer) (local.get $length) (local.get $expectedRevision) (i32.const 0)))
+
+  ;; Batch execution. dom_batch_input_allocate hands out retained input
+  ;; storage; dom_batch_apply adopts it, validates the batch once, and runs
+  ;; its operations in order through the helpers of the scalar exports
+  ;; (the opcode table of dom-interfaces.json). The batch starts one record
+  ;; batch: the callback records of every operation it runs accumulate in
+  ;; authored order, as the records of the same scalar operations do when
+  ;; the host exports them after each one. A batch stops at a barrier and
+  ;; publishes a bounded effect instead of calling the host:
+  ;;   effect 1 (records): a `reactions` operation completed while the core
+  ;;     holds a custom element definition; the host delivers the records
+  ;;     and runs the reactions of that operation, then resumes. The resume
+  ;;     starts the next record batch.
+  ;;   effect 2 (style family): a style operation requests a font family
+  ;;     answer; the host answers the style mutation continuation in the
+  ;;     effect handle (style_mutation_family, _token, _resume), then
+  ;;     resumes.
+  ;; A failed operation stops the batch; earlier operations stay applied,
+  ;; as a sequence of scalar calls that stops at its first error.
+  (data (i32.const 0x036c2580) "Batch input was not allocated by dom_batch_input_allocate")
+  (data (i32.const 0x036c25c0) "Batch input allocation is exhausted")
+  (data (i32.const 0x036c2600) "Batch length exceeds its input allocation")
+  (data (i32.const 0x036c2640) "Batch is not suspended")
+  (data (i32.const 0x036c2680) "Batch result allocation is exhausted")
+  (data (i32.const 0x036c26c0) "Batch identifier names no live node")
+  (data (i32.const 0x036c2700) "Batch rule path is outside the string arena")
+  (data (i32.const 0x036c2740) "Batch owner has no style sheet")
+  (data (i32.const 0x036c2780) "Batch rule path is empty")
+
+  (global $DOM_BATCH_RESULT_KIND i32 (i32.const 90))
+  (global $DOM_BATCH_COMPLETE i32 (i32.const 1))
+  (global $DOM_BATCH_FAILED i32 (i32.const 2))
+  (global $DOM_BATCH_SUSPENDED i32 (i32.const 3))
+  (global $DOM_BATCH_EFFECT_RECORDS i32 (i32.const 1))
+  (global $DOM_BATCH_EFFECT_STYLE_FAMILY i32 (i32.const 2))
+  (global $DOM_BATCH_EFFECT_PARSED_MARKUP i32 (i32.const 3))
+  (global $DOM_BATCH_EFFECT_SHEET_CHANGED i32 (i32.const 4))
+  ;; Pending input blocks: next block @0, capacity @4, bytes from @8.
+  (global $batchPendingInputs (mut i32) (i32.const 0))
+
+  ;; Result entry (kind 90 continuation, payload from 40):
+  ;; input block@40, handle table@44, handle count@48, local count@52,
+  ;; next record@56, operation count@60, string arena@64, next operation
+  ;; index@68, locals@72 (i64 handles, then one returned flag per slot),
+  ;; returned handles@76, returned count@80, status@84, font catalog@88,
+  ;; document@96, running style mutation@104, effect@112, operation
+  ;; index@116, opcode@120, error kind@124, detail A@128, detail B@132,
+  ;; owned diagnostic@136/140, effect handle@144 (effect 3: the parsed
+  ;; fragment that waits for its insertion, with its host reference;
+  ;; effect 4: the owner of the changed sheet), published
+  ;; DomBatchResult@152.
+  (global $DOM_BATCH_RESULT_RECORD i32 (i32.const 152))
+
+  (func (export "dom_batch_input_allocate") (param $length i32) (result i32)
+    (local $block i32)
+    (call $beginOperation)
+    (if (i32.gt_u (local.get $length) (global.get $DOM_BATCH_MAXIMUM_BYTES))
+      (then (return (call $batchFail (i32.const 11) (i32.const 0x036c2040) (i32.const 28) (i32.const -1) (local.get $length)))))
+    (local.set $block (call $tryAllocate (i32.add (local.get $length) (i32.const 8))))
+    (if (i32.eqz (local.get $block))
+      (then (return (call $batchFail (i32.const 11) (i32.const 0x036c25c0) (i32.const 35) (i32.const -1) (local.get $length)))))
+    (i32.store (local.get $block) (global.get $batchPendingInputs))
+    (i32.store offset=4 (local.get $block) (local.get $length))
+    (global.set $batchPendingInputs (local.get $block))
+    (i32.add (local.get $block) (i32.const 8)))
+
+  ;; Unlinks the pending input whose bytes start at $pointer; 0 with an
+  ;; error when no pending input starts there or $length exceeds it.
+  (func $batchTakeInput (param $pointer i32) (param $length i32) (result i32)
+    (local $block i32) (local $previous i32)
+    (local.set $block (global.get $batchPendingInputs))
+    (block $missing (loop $blocks
+      (br_if $missing (i32.eqz (local.get $block)))
+      (if (i32.eq (i32.add (local.get $block) (i32.const 8)) (local.get $pointer))
+        (then
+          (if (i32.gt_u (local.get $length) (i32.load offset=4 (local.get $block)))
+            (then
+              (call $setError (i32.const 1) (i32.const 0x036c2600) (i32.const 41)
+                (local.get $length) (i32.load offset=4 (local.get $block)))
+              (return (i32.const 0))))
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (i32.load (local.get $block))))
+            (else (global.set $batchPendingInputs (i32.load (local.get $block)))))
+          (return (local.get $block))))
+      (local.set $previous (local.get $block))
+      (local.set $block (i32.load (local.get $block)))
+      (br $blocks)))
+    (call $setError (i32.const 1) (i32.const 0x036c2580) (i32.const 57) (local.get $pointer) (local.get $length))
+    (i32.const 0))
+
+  (func (export "dom_batch_input_release") (param $pointer i32) (result i32)
+    (local $block i32)
+    (call $beginOperation)
+    (local.set $block (call $batchTakeInput (local.get $pointer) (i32.const 0)))
+    (if (i32.eqz (local.get $block)) (then (return (i32.const 0))))
+    (call $free (local.get $block))
+    (i32.const 1))
+
+  (func (export "dom_batch_apply") (param $documentHandle i64) (param $pointer i32) (param $length i32)
+    (param $expectedRevision i64) (result i64)
+    (local $block i32) (local $locals i32) (local $returned i32) (local $handle i64) (local $entry i32)
+    (call $beginOperation)
+    (local.set $block (call $batchTakeInput (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $block)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $batchValidate (local.get $documentHandle) (local.get $pointer) (local.get $length) (local.get $expectedRevision) (i32.const 1)))
+      (then (call $free (local.get $block)) (return (i64.const 0))))
+    (if (global.get $batchLocalCount)
+      (then
+        (local.set $locals (call $tryAllocate (i32.mul (global.get $batchLocalCount) (i32.const 9))))
+        (if (i32.eqz (local.get $locals))
+          (then
+            (call $free (local.get $block))
+            (drop (call $batchFail (i32.const 11) (i32.const 0x036c2680) (i32.const 36) (i32.const -1) (global.get $batchLocalCount)))
+            (return (i64.const 0))))
+        (memory.fill (local.get $locals) (i32.const 0) (i32.mul (global.get $batchLocalCount) (i32.const 9)))))
+    (if (global.get $batchReturnCount)
+      (then
+        (local.set $returned (call $tryAllocate (i32.mul (global.get $batchReturnCount) (i32.const 8))))
+        (if (i32.eqz (local.get $returned))
+          (then
+            (call $free (local.get $block))
+            (call $free (local.get $locals))
+            (drop (call $batchFail (i32.const 11) (i32.const 0x036c2680) (i32.const 36) (i32.const -1) (global.get $batchReturnCount)))
+            (return (i64.const 0))))))
+    (local.set $handle (call $continuationCreate (global.get $DOM_BATCH_RESULT_KIND) (local.get $documentHandle)
+      (i32.add (global.get $DOM_BATCH_RESULT_RECORD) (i32.sub (global.get $DomBatchResult_SIZE) (i32.const 40)))))
+    (if (i64.eqz (local.get $handle))
+      (then
+        (call $free (local.get $block))
+        (call $free (local.get $locals))
+        (call $free (local.get $returned))
+        (return (i64.const 0))))
+    (local.set $entry (call $continuationRequire (local.get $handle) (global.get $DOM_BATCH_RESULT_KIND)))
+    (i32.store offset=40 (local.get $entry) (local.get $block))
+    (i32.store offset=44 (local.get $entry) (global.get $batchHandles))
+    (i32.store offset=48 (local.get $entry) (global.get $batchHandleCount))
+    (i32.store offset=52 (local.get $entry) (global.get $batchLocalCount))
+    (i32.store offset=56 (local.get $entry) (global.get $batchOperations))
+    (i32.store offset=60 (local.get $entry) (global.get $batchOperationCount))
+    (i32.store offset=64 (local.get $entry) (global.get $batchStrings))
+    (i32.store offset=72 (local.get $entry) (local.get $locals))
+    (i32.store offset=76 (local.get $entry) (local.get $returned))
+    (i64.store offset=88 (local.get $entry) (global.get $batchCatalog))
+    (i64.store offset=96 (local.get $entry) (local.get $documentHandle))
+    (call $startRecords)
+    (call $batchRun (local.get $entry))
+    (local.get $handle))
+
+  (func (export "dom_batch_resume") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (global.get $DOM_BATCH_RESULT_KIND)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=84 (local.get $entry)) (global.get $DOM_BATCH_SUSPENDED))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x036c2640) (i32.const 22)
+          (i32.load offset=84 (local.get $entry)) (global.get $DOM_BATCH_SUSPENDED))
+        (return (i32.const 0))))
+    (if (i32.eq (i32.load offset=112 (local.get $entry)) (global.get $DOM_BATCH_EFFECT_RECORDS))
+      (then (call $startRecords)))
+    (if (i32.eq (i32.load offset=112 (local.get $entry)) (global.get $DOM_BATCH_EFFECT_SHEET_CHANGED))
+      (then (i64.store offset=144 (local.get $entry) (i64.const 0))))
+    (i32.store offset=112 (local.get $entry) (i32.const 0))
+    (call $batchRun (local.get $entry))
+    (i32.const 1))
+
+  (data (i32.const 0x036c27f0) "Batch not failed")
+  ;; The error of a failed batch as the error of this call: the error
+  ;; registers take the failed operation's kind, message and details, so a
+  ;; host throws the exception that the scalar operation throws. 0 always;
+  ;; a batch that did not fail sets an error of kind 9.
+  (func (export "dom_batch_error") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (global.get $DOM_BATCH_RESULT_KIND)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=84 (local.get $entry)) (global.get $DOM_BATCH_FAILED))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x036c27f0) (i32.const 16)
+          (i32.load offset=84 (local.get $entry)) (global.get $DOM_BATCH_FAILED))
+        (return (i32.const 0))))
+    (call $setError (i32.load offset=124 (local.get $entry)) (i32.load offset=136 (local.get $entry))
+      (i32.load offset=140 (local.get $entry)) (i32.load offset=128 (local.get $entry)) (i32.load offset=132 (local.get $entry)))
+    (i32.const 0))
+
+  (func (export "dom_batch_result") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (global.get $DOM_BATCH_RESULT_KIND)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $batchPublish (local.get $entry))
+    (i32.const 1))
+
+  (func (export "dom_batch_release") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (global.get $DOM_BATCH_RESULT_KIND)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i64.ne (i64.load offset=104 (local.get $entry)) (i64.const 0))
+      (then
+        (drop (call $styleMutationRelease (i64.load offset=104 (local.get $entry))))
+        (i64.store offset=104 (local.get $entry) (i64.const 0))))
+    (call $batchReleasePendingFragment (local.get $entry))
+    (call $batchReleaseLocals (local.get $entry))
+    (call $free (i32.load offset=76 (local.get $entry)))
+    (call $free (i32.load offset=136 (local.get $entry)))
+    (call $continuationRelease (local.get $entry))
+    (call $clearTransientState)
+    (i32.const 1))
+
+  ;; Drops the host reference of the parsed fragment of a batch released
+  ;; while it waits at effect 3. The insertion releases the fragment of a
+  ;; batch that resumes.
+  (func $batchReleasePendingFragment (param $entry i32)
+    (if (i32.eq (i32.load offset=112 (local.get $entry)) (global.get $DOM_BATCH_EFFECT_PARSED_MARKUP))
+      (then (drop (call $nodeReleaseReference (i64.load offset=144 (local.get $entry))))))
+    (i64.store offset=144 (local.get $entry) (i64.const 0)))
+
+  ;; Drops the host reference of every local slot that no RETURN gave to
+  ;; the host, then frees the input and the local slots. A slot whose
+  ;; document was disposed during a suspension holds no reference.
+  (func $batchReleaseLocals (param $entry i32)
+    (local $locals i32) (local $count i32) (local $slot i32) (local $handle i64)
+    (local.set $locals (i32.load offset=72 (local.get $entry)))
+    (local.set $count (i32.load offset=52 (local.get $entry)))
+    (if (local.get $locals)
+      (then
+        (block $done (loop $slots
+          (br_if $done (i32.ge_u (local.get $slot) (local.get $count)))
+          (local.set $handle (i64.load (i32.add (local.get $locals) (i32.mul (local.get $slot) (i32.const 8)))))
+          (if (i32.and (i64.ne (local.get $handle) (i64.const 0))
+              (i32.eqz (i32.load8_u (i32.add (i32.add (local.get $locals) (i32.mul (local.get $count) (i32.const 8))) (local.get $slot)))))
+            (then (drop (call $nodeReleaseReference (local.get $handle)))))
+          (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+          (br $slots)))))
+    (call $free (local.get $locals))
+    (call $free (i32.load offset=40 (local.get $entry)))
+    (i32.store offset=72 (local.get $entry) (i32.const 0))
+    (i32.store offset=40 (local.get $entry) (i32.const 0)))
+
+  ;; The per-operation entry between two operations of one run: what a
+  ;; scalar operation's entry does, except starting a new record batch.
+  (func $batchOperationEntry
+    (call $beginOperationDeferringCollection)
+    (call $slotReconcilePending)
+    (global.set $recordsSheetMoved (i32.const 0)))
+
+  (func $batchNode (param $entry i32) (param $value i32) (result i64)
+    (if (i32.eq (local.get $value) (global.get $DOM_BATCH_NONE)) (then (return (i64.const 0))))
+    (if (i32.and (local.get $value) (global.get $DOM_BATCH_HANDLE_BIT))
+      (then (return (i64.load (i32.add (i32.load offset=44 (local.get $entry))
+        (i32.mul (i32.and (local.get $value) (i32.const 0x7fffffff)) (i32.const 8)))))))
+    (i64.load (i32.add (i32.load offset=72 (local.get $entry)) (i32.mul (local.get $value) (i32.const 8)))))
+
+  ;; The string operand at $operand: its pointer (the length follows it).
+  (func $batchString (param $entry i32) (param $operand i32) (result i32)
+    (i32.add (i32.load offset=64 (local.get $entry)) (i32.load (local.get $operand))))
+
+  (func $batchSetLocal (param $entry i32) (param $slot i32) (param $handle i64)
+    (i64.store (i32.add (i32.load offset=72 (local.get $entry)) (i32.mul (local.get $slot) (i32.const 8))) (local.get $handle)))
+
+  ;; Records a failed operation with an owned copy of its diagnostic.
+  (func $batchRecordFailure (param $entry i32) (param $index i32) (param $code i32) (param $kind i32)
+    (param $message i32) (param $length i32) (param $detailA i32) (param $detailB i32)
+    (local $copy i32)
+    (local.set $copy (call $copyString (local.get $message) (local.get $length) (i32.const 0)))
+    (i32.store offset=116 (local.get $entry) (local.get $index))
+    (i32.store offset=120 (local.get $entry) (local.get $code))
+    (i32.store offset=124 (local.get $entry) (local.get $kind))
+    (i32.store offset=128 (local.get $entry) (local.get $detailA))
+    (i32.store offset=132 (local.get $entry) (local.get $detailB))
+    (i32.store offset=136 (local.get $entry) (local.get $copy))
+    (i32.store offset=140 (local.get $entry) (local.get $length)))
+
+  (func $batchAbiFailure (param $entry i32) (param $index i32) (param $code i32) (result i32)
+    (call $batchRecordFailure (local.get $entry) (local.get $index) (local.get $code) (global.get $errorKind)
+      (global.get $errorPointer) (global.get $errorLength) (global.get $errorDetailA) (global.get $errorDetailB))
+    (i32.const 0))
+
+  ;; Drives the running style mutation: 1 complete, 2 a family request,
+  ;; 0 failed (recorded).
+  (func $batchDriveStyle (param $entry i32) (param $index i32) (param $code i32) (result i32)
+    (local $handle i64) (local $step i32)
+    (local.set $handle (i64.load offset=104 (local.get $entry)))
+    (local.set $step (call $styleMutationStep (local.get $handle)))
+    (if (i32.eq (local.get $step) (i32.const 1)) (then (return (i32.const 2))))
+    ;; A rejected value completes the mutation (style-mutations.watpart);
+    ;; -1 is a fault with the ABI error registers set.
+    (if (i32.eq (local.get $step) (i32.const -1))
+      (then (drop (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (drop (call $styleMutationRelease (local.get $handle)))
+    (i64.store offset=104 (local.get $entry) (i64.const 0))
+    (i32.eqz (i32.eq (local.get $step) (i32.const -1))))
+
+  ;; The style sheet of owner node $handle: the sheet of a style element,
+  ;; or the loaded sheet of a link element; 0 with an error otherwise.
+  (func $batchOwnerSheet (param $handle i64) (result i32)
+    (local $node i32) (local $sheet i32)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (if (call $scopeIsStyleElement (local.get $node))
+          (then (local.set $sheet (call $scopeEnsureStyleSheet (i32.wrap_i64 (local.get $handle)) (local.get $node))))
+          (else (local.set $sheet (call $scopeSheetOwnedBy (local.get $handle)))))))
+    (if (i32.eqz (local.get $sheet))
+      (then (call $setError (global.get $ERROR_KIND_NOT_FOUND) (i32.const 0x036c2740) (i32.const 30) (i32.const 0) (i32.const 0))))
+    (local.get $sheet))
+
+  ;; The rule that the first $count indices of the index path at $path name
+  ;; in $sheet: an index into the sheet's rules, then into the child rules
+  ;; of the rule found so far. 0 with an error when an index is past the
+  ;; end of its list.
+  (func $batchRuleAt (param $sheet i32) (param $path i32) (param $count i32) (result i32)
+    (local $rule i32) (local $step i32)
+    (local.set $rule (call $cssRuleAt (i32.load offset=8 (local.get $sheet)) (i32.load (local.get $path))))
+    (local.set $step (i32.const 1))
+    (block $done (loop $steps
+      (br_if $done (i32.or (i32.eqz (local.get $rule)) (i32.ge_u (local.get $step) (local.get $count))))
+      (local.set $rule (call $cssRuleAt (i32.load offset=36 (local.get $rule))
+        (i32.load (i32.add (local.get $path) (i32.shl (local.get $step) (i32.const 2))))))
+      (local.set $step (i32.add (local.get $step) (i32.const 1)))
+      (br $steps)))
+    (local.get $rule))
+
+  ;; The style rule operations (SET_RULE_PROPERTY, INSERT_RULE,
+  ;; DELETE_RULE): 4 when the sheet changed, with the owner as the effect
+  ;; handle; 0 failed (recorded).
+  (func $batchExecuteRule (param $entry i32) (param $operand i32) (param $index i32) (param $code i32) (result i32)
+    (local $owner i64) (local $sheet i32) (local $path i32) (local $count i32) (local $last i32) (local $rule i32)
+    (local.set $owner (call $batchNode (local.get $entry) (i32.load (local.get $operand))))
+    (local.set $sheet (call $batchOwnerSheet (local.get $owner)))
+    (if (i32.eqz (local.get $sheet))
+      (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (local.set $path (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4))))
+    (local.set $count (i32.load offset=8 (local.get $operand)))
+    (local.set $last (i32.load (i32.add (local.get $path) (i32.shl (i32.sub (local.get $count) (i32.const 1)) (i32.const 2)))))
+    (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_RULE_PROPERTY))
+      (then
+        (local.set $rule (call $batchRuleAt (local.get $sheet) (local.get $path) (local.get $count)))
+        (if (local.get $rule)
+          (then (drop (call $cssRuleSetPropertySteps (call $cssRuleHandle (local.get $rule))
+            (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+            (i32.load offset=16 (local.get $operand))
+            (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 20)))
+            (i32.load offset=24 (local.get $operand))
+            (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 28)))
+            (i32.load offset=32 (local.get $operand))))))))
+    (if (i32.eq (local.get $code) (global.get $DOM_BATCH_INSERT_RULE))
+      (then
+        (if (i32.eq (local.get $count) (i32.const 1))
+          (then (drop (call $cssSheetInsertRuleSteps (local.get $sheet)
+            (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+            (i32.load offset=16 (local.get $operand)) (local.get $last))))
+          (else
+            (local.set $rule (call $batchRuleAt (local.get $sheet) (local.get $path) (i32.sub (local.get $count) (i32.const 1))))
+            (if (local.get $rule)
+              (then (drop (call $cssRuleInsertRuleSteps (call $cssRuleHandle (local.get $rule))
+                (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+                (i32.load offset=16 (local.get $operand)) (local.get $last)))))))))
+    (if (i32.eq (local.get $code) (global.get $DOM_BATCH_DELETE_RULE))
+      (then
+        (if (i32.eq (local.get $count) (i32.const 1))
+          (then (drop (call $cssSheetDeleteRuleSteps (local.get $sheet) (local.get $last))))
+          (else
+            (local.set $rule (call $batchRuleAt (local.get $sheet) (local.get $path) (i32.sub (local.get $count) (i32.const 1))))
+            (if (local.get $rule)
+              (then (drop (call $cssRuleDeleteRuleSteps (call $cssRuleHandle (local.get $rule)) (local.get $last)))))))))
+    (if (global.get $errorKind)
+      (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (i64.store offset=144 (local.get $entry) (local.get $owner))
+    (i32.const 4))
+
+  ;; INSERT_MARKUP: the first run parses the markup and returns 3 with the
+  ;; fragment as the effect handle; the run after the resume inserts the
+  ;; fragment and releases its reference. 0 failed (recorded).
+  (func $batchExecuteMarkup (param $entry i32) (param $operand i32) (param $index i32) (param $code i32) (result i32)
+    (local $fragment i64) (local $result i32)
+    (local.set $fragment (i64.load offset=144 (local.get $entry)))
+    (if (i64.eqz (local.get $fragment))
+      (then
+        (local.set $fragment (call $markupFragmentParse
+          (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+          (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 8)))
+          (i32.load offset=12 (local.get $operand))))
+        (if (i64.eqz (local.get $fragment))
+          (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+        (i64.store offset=144 (local.get $entry) (local.get $fragment))
+        (return (i32.const 3))))
+    (i64.store offset=144 (local.get $entry) (i64.const 0))
+    (local.set $result (call $validateInsertionNode
+      (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+      (local.get $fragment)
+      (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $operand)))))
+    (if (local.get $result)
+      (then (local.set $result (call $insertBeforeNode
+        (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+        (local.get $fragment)
+        (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $operand)))))))
+    (if (i32.or (i32.eqz (local.get $result)) (i32.ne (global.get $errorKind) (i32.const 0)))
+      (then
+        (local.set $result (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))
+        (drop (call $nodeReleaseReference (local.get $fragment)))
+        (return (local.get $result))))
+    (drop (call $nodeReleaseReference (local.get $fragment)))
+    (i32.const 1))
+
+  ;; NODE_SEQUENCE (DOM ParentNode and ChildNode): append, prepend, before,
+  ;; after, replaceWith, replaceChildren or remove of the target with the
+  ;; items operand, nodes and strings in argument order. The items convert
+  ;; into one node (DOM "convert nodes into a node"): a string becomes a
+  ;; new Text node, and more than one item a new DocumentFragment that
+  ;; holds them. The new nodes' creation references end with the
+  ;; operation. 1 complete, 0 failed (recorded).
+  (func $batchExecuteSequence (param $entry i32) (param $operand i32) (param $index i32) (param $code i32) (result i32)
+    (local $target i64) (local $mode i32) (local $items i32) (local $count i32) (local $created i32)
+    (local $createdCount i32) (local $node i64) (local $result i32) (local $targetNode i32) (local $parent i64)
+    (local $sibling i32) (local $reference i64) (local $position i32)
+    (local.set $target (call $batchNode (local.get $entry) (i32.load (local.get $operand))))
+    (local.set $mode (i32.load offset=4 (local.get $operand)))
+    (local.set $items (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 8))))
+    (local.set $count (i32.load offset=12 (local.get $operand)))
+    (local.set $targetNode (call $requireNode (local.get $target)))
+    (if (i32.eqz (local.get $targetNode))
+      (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_SLOT_ASSIGN))
+      (then (return (call $batchSequenceAssign (local.get $entry) (local.get $target) (local.get $items) (local.get $count)
+        (local.get $index) (local.get $code)))))
+    (local.set $parent (call $handleForIndex (i32.load offset=16 (local.get $targetNode))))
+    ;; remove, before, after and replaceWith do nothing without a parent.
+    (if (i32.and (i32.ge_u (local.get $mode) (global.get $NODE_SEQUENCE_BEFORE))
+        (i32.ne (local.get $mode) (global.get $NODE_SEQUENCE_REPLACE_CHILDREN)))
+      (then (if (i64.eqz (local.get $parent)) (then (return (i32.const 1))))))
+    (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_REMOVE))
+      (then
+        (if (i32.eqz (call $removeChildNode (local.get $parent) (local.get $target)))
+          (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+        (return (i32.const 1))))
+    ;; The viable sibling, before the conversion moves the items: the first
+    ;; preceding (before) or following (after, replaceWith) sibling of the
+    ;; target that is not an item.
+    (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_BEFORE))
+      (then
+        (local.set $sibling (i32.load offset=28 (local.get $targetNode)))
+        (block $found (loop $preceding
+          (br_if $found (i32.eqz (local.get $sibling)))
+          (br_if $found (i32.eqz (call $batchSequenceHasNode (local.get $entry) (local.get $items) (local.get $count)
+            (local.get $sibling))))
+          (local.set $sibling (i32.load offset=28 (call $slotNode (local.get $sibling))))
+          (br $preceding)))
+        ;; The reference is the viable sibling's next sibling, or the
+        ;; parent's first child; both read after the conversion.
+        (local.set $position (local.get $sibling))))
+    (if (i32.or (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_AFTER))
+        (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_REPLACE_WITH)))
+      (then
+        (local.set $sibling (i32.load offset=32 (local.get $targetNode)))
+        (block $found (loop $following
+          (br_if $found (i32.eqz (local.get $sibling)))
+          (br_if $found (i32.eqz (call $batchSequenceHasNode (local.get $entry) (local.get $items) (local.get $count)
+            (local.get $sibling))))
+          (local.set $sibling (i32.load offset=32 (call $slotNode (local.get $sibling))))
+          (br $following)))
+        (local.set $reference (call $handleForIndex (local.get $sibling)))))
+    ;; The conversion. $created holds the creation references to end.
+    (local.set $created (call $tryAllocate (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 3))))
+    (if (i32.eqz (local.get $created))
+      (then
+        (call $setError (i32.const 11) (i32.const 0x036c2540) (i32.const 36) (local.get $index) (local.get $count))
+        (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (block $converted
+      (if (i32.eq (local.get $count) (i32.const 1))
+        (then
+          (local.set $node (call $batchSequenceItem (local.get $entry) (local.get $items) (local.get $created)
+            (local.get $createdCount)))
+          (if (i32.eq (i32.load (local.get $items)) (i32.const 1))
+            (then (local.set $createdCount (i32.const 1))))
+          (br $converted)))
+      (local.set $node (call $createFragmentNode (i64.load offset=96 (local.get $entry))))
+      (if (i64.eqz (local.get $node)) (then (br $converted)))
+      (i64.store (local.get $created) (local.get $node))
+      (local.set $createdCount (i32.const 1))
+      (block $appended (loop $append
+        (br_if $appended (i32.ge_u (local.get $result) (local.get $count)))
+        (global.set $batchSequenceItemNode (call $batchSequenceItem (local.get $entry)
+          (i32.add (local.get $items) (i32.mul (local.get $result) (i32.const 12)))
+          (local.get $created) (local.get $createdCount)))
+        (if (i32.eq (i32.load (i32.add (local.get $items) (i32.mul (local.get $result) (i32.const 12)))) (i32.const 1))
+          (then (local.set $createdCount (i32.add (local.get $createdCount) (i32.const 1)))))
+        (if (i64.eqz (global.get $batchSequenceItemNode)) (then (local.set $node (i64.const 0)) (br $converted)))
+        ;; A doctype goes into the fragment unchecked, as browsers convert
+        ;; it (the standard's "append" would refuse it); the insertion of
+        ;; the fragment checks it against the parent.
+        (if (i32.ne (i32.load (call $requireNode (global.get $batchSequenceItemNode))) (i32.const 10))
+          (then
+            (if (i32.eqz (call $validateInsertionNode (local.get $node) (global.get $batchSequenceItemNode) (i64.const 0)))
+              (then (local.set $node (i64.const 0)) (br $converted)))))
+        (if (i32.eqz (call $insertBeforeNode (local.get $node) (global.get $batchSequenceItemNode) (i64.const 0)))
+          (then (local.set $node (i64.const 0)) (br $converted)))
+        (local.set $result (i32.add (local.get $result) (i32.const 1)))
+        (br $append))))
+    (local.set $result (i32.const 0))
+    (if (i64.ne (local.get $node) (i64.const 0))
+      (then
+        (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_APPEND))
+          (then (local.set $result (call $batchPreInsert (local.get $target) (local.get $node) (i64.const 0)))))
+        (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_PREPEND))
+          (then (local.set $result (call $batchPreInsert (local.get $target) (local.get $node)
+            (call $handleForIndex (i32.load offset=20 (local.get $targetNode)))))))
+        (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_BEFORE))
+          (then
+            (local.set $reference (call $handleForIndex (select
+              (i32.load offset=32 (call $slotNode (local.get $position)))
+              (i32.load offset=20 (call $slotNode (i32.wrap_i64 (local.get $parent))))
+              (i32.ne (local.get $position) (i32.const 0)))))
+            (local.set $result (call $batchPreInsert (local.get $parent) (local.get $node) (local.get $reference)))))
+        (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_AFTER))
+          (then (local.set $result (call $batchPreInsert (local.get $parent) (local.get $node) (local.get $reference)))))
+        (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_REPLACE_WITH))
+          (then
+            (local.set $result
+              (if (result i32) (i32.eq (i32.load offset=16 (local.get $targetNode)) (i32.wrap_i64 (local.get $parent)))
+                (then (call $replaceChildNode (local.get $parent) (local.get $node) (local.get $target)))
+                (else (call $batchPreInsert (local.get $parent) (local.get $node) (local.get $reference)))))))
+        (if (i32.eq (local.get $mode) (global.get $NODE_SEQUENCE_REPLACE_CHILDREN))
+          (then
+            (local.set $result (call $validateInsertionCommon (local.get $target) (local.get $node) (i64.const 0)))
+            (if (local.get $result)
+              (then (local.set $result (call $replaceChildrenNode (local.get $target) (local.get $node)))))))))
+    (if (i32.ne (global.get $errorKind) (i32.const 0)) (then (local.set $result (i32.const 0))))
+    (if (i32.eqz (local.get $result))
+      (then (local.set $result (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code))))
+      (else (local.set $result (i32.const 1))))
+    ;; The creation references end; a node that the tree holds stays.
+    (local.set $position (i32.const 0))
+    (block $released (loop $release
+      (br_if $released (i32.ge_u (local.get $position) (local.get $createdCount)))
+      (drop (call $nodeReleaseReference (i64.load (i32.add (local.get $created) (i32.shl (local.get $position) (i32.const 3))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $release)))
+    (call $free (local.get $created))
+    (local.get $result))
+
+  ;; NODE_SEQUENCE_SLOT_ASSIGN: HTMLSlotElement.assign of the target with the
+  ;; items, which are nodes; a string item is a TypeError.
+  (data (i32.const 0x036c29b0) "Slot assign items must be nodes")
+  (func $batchSequenceAssign (param $entry i32) (param $target i64) (param $items i32) (param $count i32)
+    (param $index i32) (param $code i32) (result i32)
+    (local $handles i32) (local $position i32) (local $item i32) (local $result i32)
+    (local.set $handles (call $tryAllocate (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 3))))
+    (if (i32.eqz (local.get $handles))
+      (then
+        (call $setError (i32.const 11) (i32.const 0x036c2540) (i32.const 36) (local.get $index) (local.get $count))
+        (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (block $converted (loop $convert
+      (br_if $converted (i32.ge_u (local.get $position) (local.get $count)))
+      (local.set $item (i32.add (local.get $items) (i32.mul (local.get $position) (i32.const 12))))
+      (if (i32.load (local.get $item))
+        (then
+          (call $setError (i32.const 1) (i32.const 0x036c29b0) (i32.const 31) (local.get $index) (local.get $position))
+          (call $free (local.get $handles))
+          (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+      (i64.store (i32.add (local.get $handles) (i32.shl (local.get $position) (i32.const 3)))
+        (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $item))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $convert)))
+    (local.set $result (call $slotAssignHandles (local.get $target) (local.get $handles) (local.get $count)))
+    (call $free (local.get $handles))
+    (if (i32.or (i32.eqz (local.get $result)) (i32.ne (global.get $errorKind) (i32.const 0)))
+      (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (i32.const 1))
+
+  ;; The node of the item at $item: its node operand, or a new Text node of
+  ;; its string, whose handle goes to $created at $createdCount. 0 failed.
+  (global $batchSequenceItemNode (mut i64) (i64.const 0))
+  (func $batchSequenceItem (param $entry i32) (param $item i32) (param $created i32) (param $createdCount i32)
+    (result i64)
+    (local $handle i64)
+    (if (i32.eqz (i32.load (local.get $item)))
+      (then (return (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $item))))))
+    (local.set $handle (call $createCharacterNode (i64.load offset=96 (local.get $entry))
+      (i32.const 3) (i32.const 0x03600510) (i32.const 5)
+      (i32.add (global.get $batchStrings) (i32.load offset=4 (local.get $item)))
+      (i32.load offset=8 (local.get $item))))
+    (if (i64.ne (local.get $handle) (i64.const 0))
+      (then (i64.store (i32.add (local.get $created) (i32.shl (local.get $createdCount) (i32.const 3))) (local.get $handle))))
+    (local.get $handle))
+
+  ;; Whether node index $index is a node item of the $count items at $items.
+  (func $batchSequenceHasNode (param $entry i32) (param $items i32) (param $count i32) (param $index i32) (result i32)
+    (local $position i32) (local $item i32)
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $position) (local.get $count)))
+      (local.set $item (i32.add (local.get $items) (i32.mul (local.get $position) (i32.const 12))))
+      (if (i32.eqz (i32.load (local.get $item)))
+        (then
+          (if (i32.eq (i32.wrap_i64 (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $item))))
+              (local.get $index))
+            (then (return (i32.const 1))))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $items)))
+    (i32.const 0))
+
+  ;; DOM "pre-insert": the validity, then the insertion.
+  (func $batchPreInsert (param $parent i64) (param $node i64) (param $reference i64) (result i32)
+    (if (i32.eqz (call $validateInsertionNode (local.get $parent) (local.get $node) (local.get $reference)))
+      (then (return (i32.const 0))))
+    (call $insertBeforeNode (local.get $parent) (local.get $node) (local.get $reference)))
+
+  ;; Runs the operation at $record: 1 complete, 2 a family request, 3 a
+  ;; parsed fragment, 4 a changed sheet, 0 failed (recorded).
+  (func $batchExecute (param $entry i32) (param $record i32) (param $index i32) (param $code i32) (result i32)
+    (local $operand i32) (local $handle i64) (local $result i32) (local $locals i32) (local $count i32)
+    (local.set $operand (i32.add (local.get $record) (global.get $DOM_BATCH_OPERATION_OPERANDS)))
+    (if (i32.eq (local.get $code) (global.get $DOM_BATCH_NODE_SEQUENCE))
+      (then (return (call $batchExecuteSequence (local.get $entry) (local.get $operand) (local.get $index) (local.get $code)))))
+    (if (i32.eq (local.get $code) (global.get $DOM_BATCH_INSERT_MARKUP))
+      (then (return (call $batchExecuteMarkup (local.get $entry) (local.get $operand) (local.get $index) (local.get $code)))))
+    (if (i32.or (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_RULE_PROPERTY))
+          (i32.or (i32.eq (local.get $code) (global.get $DOM_BATCH_INSERT_RULE))
+            (i32.eq (local.get $code) (global.get $DOM_BATCH_DELETE_RULE))))
+      (then (return (call $batchExecuteRule (local.get $entry) (local.get $operand) (local.get $index) (local.get $code)))))
+    (block $checked
+      (block $created
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_CREATE_ELEMENT))
+          (then
+            (local.set $handle (call $createElementNode (i64.load offset=96 (local.get $entry))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+              (i32.load offset=16 (local.get $operand))))
+            (br $created)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_CREATE_ELEMENT_LOCAL))
+          (then
+            (local.set $handle (call $createLocalElementNode (i64.load offset=96 (local.get $entry))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+              (i32.load offset=16 (local.get $operand))))
+            (br $created)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_CREATE_ELEMENT_PUBLIC))
+          (then
+            (local.set $handle (call $createNamedElementNode (i64.load offset=96 (local.get $entry))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+              (i32.load offset=16 (local.get $operand))
+              (select (i32.const 1) (i32.const 2) (i32.load offset=28 (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 20)))
+              (i32.load offset=24 (local.get $operand))))
+            (br $created)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_ATTACH_SHADOW))
+          (then
+            (local.set $handle (call $nodeCreateShadowRoot
+              (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $operand)))
+              (i32.load offset=8 (local.get $operand))))
+            (br $created)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_CREATE_TEXT))
+          (then
+            (local.set $handle (call $createCharacterNode (i64.load offset=96 (local.get $entry))
+              (i32.const 3) (i32.const 0x03600510) (i32.const 5)
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))))
+            (br $created)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_CREATE_COMMENT))
+          (then
+            (local.set $handle (call $createCharacterNode (i64.load offset=96 (local.get $entry))
+              (i32.const 8) (i32.const 0x03600520) (i32.const 8)
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))))
+            (br $created)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_CREATE_FRAGMENT))
+          (then
+            (local.set $handle (call $createFragmentNode (i64.load offset=96 (local.get $entry))))
+            (br $created)))
+        ;; As the DOM route: the pre-insertion validity, then the insertion.
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_INSERT_BEFORE))
+          (then
+            (local.set $result (call $validateInsertionNode
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $operand)))
+              (call $batchNode (local.get $entry) (i32.load offset=8 (local.get $operand)))))
+            (if (local.get $result)
+              (then (local.set $result (call $insertBeforeNode
+                (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+                (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $operand)))
+                (call $batchNode (local.get $entry) (i32.load offset=8 (local.get $operand)))))))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_REMOVE_CHILD))
+          (then
+            (local.set $result (call $removeChildNode
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $operand)))))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_REPLACE_CHILD))
+          (then
+            (local.set $result (call $replaceChildNode
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchNode (local.get $entry) (i32.load offset=4 (local.get $operand)))
+              (call $batchNode (local.get $entry) (i32.load offset=8 (local.get $operand)))))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_ATTRIBUTE))
+          (then
+            (local.set $result (call $setElementAttribute
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+              (i32.load offset=16 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 20)))
+              (i32.load offset=24 (local.get $operand)) (i32.const 0)))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_ATTRIBUTE_NS))
+          (then
+            (local.set $result (call $setElementAttribute
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+              (i32.load offset=16 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 20)))
+              (i32.load offset=24 (local.get $operand)) (i32.const 1)))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_TEXT_CONTENT))
+          (then
+            (local.set $result (call $setTextContentSteps
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_CONTROL_CHECKED))
+          (then
+            (drop (call $inputControlCheckedSteps (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (i32.load offset=4 (local.get $operand))))
+            (local.set $result (i32.const 1))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_OPTION_SELECTED))
+          (then
+            (drop (call $inputControlSelectedSteps (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (i32.load offset=4 (local.get $operand))))
+            (local.set $result (i32.const 1))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_SELECT_VALUE))
+          (then
+            (drop (call $inputControlSelectValueSteps (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))))
+            (local.set $result (i32.const 1))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_CONTROL_VALUE))
+          (then
+            (local.set $handle (call $batchNode (local.get $entry) (i32.load (local.get $operand))))
+            (if (call $requireNode (local.get $handle))
+              (then (drop (call $inputControlValueSetSteps (i32.wrap_i64 (local.get $handle))
+                (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+                (i32.load offset=8 (local.get $operand))))))
+            (local.set $result (i32.const 1))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_DATA))
+          (then
+            (local.set $result (call $setCharacterData
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))))
+            (br $checked)))
+        ;; The removals report an absent attribute or declaration as 0
+        ;; without an error.
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_REMOVE_ATTRIBUTE))
+          (then
+            (drop (call $removeElementAttribute
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))))
+            (local.set $result (i32.const 1))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_REMOVE_ATTRIBUTE_NS))
+          (then
+            (drop (call $removeElementAttributeNamespaced
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+              (i32.load offset=16 (local.get $operand))))
+            (local.set $result (i32.const 1))
+            (br $checked)))
+        (if (i32.eq (local.get $code) (global.get $DOM_BATCH_REMOVE_STYLE_PROPERTY))
+          (then
+            (drop (call $removeInlineDeclaration
+              (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+              (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+              (i32.load offset=8 (local.get $operand))))
+            (local.set $result (i32.const 1))
+            (br $checked)))
+        (if (i32.or (i32.or (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_STYLE_PROPERTY))
+              (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_STYLE_DECLARATION)))
+              (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_STYLE_TEXT)))
+          (then
+            (if (i32.ne (local.get $code) (global.get $DOM_BATCH_SET_STYLE_TEXT))
+              (then
+                ;; setProperty mode (1).
+                (local.set $handle (call $styleMutationCreate
+                  (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+                  (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+                  (i32.load offset=8 (local.get $operand))
+                  (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 12)))
+                  (i32.load offset=16 (local.get $operand))
+                  (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 20)))
+                  (i32.load offset=24 (local.get $operand))
+                  (select (i32.load offset=28 (local.get $operand)) (i32.const 1)
+                    (i32.eq (local.get $code) (global.get $DOM_BATCH_SET_STYLE_DECLARATION)))
+                  (i64.load offset=88 (local.get $entry)))))
+              (else
+                ;; cssText mode (2), as style_replace without attribute replay.
+                (local.set $handle (call $styleMutationCreate
+                  (call $batchNode (local.get $entry) (i32.load (local.get $operand)))
+                  (i32.const 0) (i32.const 0)
+                  (call $batchString (local.get $entry) (i32.add (local.get $operand) (i32.const 4)))
+                  (i32.load offset=8 (local.get $operand))
+                  (i32.const 0) (i32.const 0)
+                  (i32.const 2) (i64.load offset=88 (local.get $entry))))))
+            (if (i64.eqz (local.get $handle))
+              (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+            (i64.store offset=104 (local.get $entry) (local.get $handle))
+            (return (call $batchDriveStyle (local.get $entry) (local.get $index) (local.get $code)))))
+        ;; RETURN: the slot's reference moves to the returned handles.
+        (local.set $locals (i32.load offset=72 (local.get $entry)))
+        (local.set $count (i32.load offset=80 (local.get $entry)))
+        (i64.store (i32.add (i32.load offset=76 (local.get $entry)) (i32.mul (local.get $count) (i32.const 8)))
+          (call $batchNode (local.get $entry) (i32.load (local.get $operand))))
+        (i32.store offset=80 (local.get $entry) (i32.add (local.get $count) (i32.const 1)))
+        (i32.store8 (i32.add (i32.add (local.get $locals) (i32.mul (i32.load offset=52 (local.get $entry)) (i32.const 8)))
+          (i32.load (local.get $operand))) (i32.const 1))
+        (return (i32.const 1)))
+      ;; A creation: a zero handle is a failure; the slot takes the handle.
+      (if (i64.eqz (local.get $handle))
+        (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+      (call $batchSetLocal (local.get $entry) (i32.load (local.get $operand)) (local.get $handle))
+      (return (i32.const 1)))
+    (if (i32.or (i32.eqz (local.get $result)) (i32.ne (global.get $errorKind) (i32.const 0)))
+      (then (return (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))))
+    (i32.const 1))
+
+  ;; Writes the operation at $record as the logged operation
+  ;; (document-log.watpart): node operands become durable identifiers, a
+  ;; creation returns its result slot. RETURN logs nothing.
+  (func $batchLogRecord (param $entry i32) (param $record i32) (param $code i32)
+    (local $descriptor i32) (local $operand i32) (local $index i32) (local $kind i32) (local $creation i32)
+    (if (i32.eq (local.get $code) (global.get $DOM_BATCH_RETURN)) (then (return)))
+    (local.set $descriptor (call $domBatchOpcodeDescriptor (local.get $code)))
+    (local.set $creation (i32.eq (i32.and (i32.shr_u (local.get $descriptor) (i32.const 4)) (i32.const 7)) (i32.const 1)))
+    (if (local.get $creation)
+      (then (call $logCreation (local.get $code)))
+      (else (call $logOpcode (local.get $code))))
+    (local.set $operand (i32.add (local.get $record) (global.get $DOM_BATCH_OPERATION_OPERANDS)))
+    (block $done (loop $operands
+      (br_if $done (i32.ge_u (local.get $index) (i32.and (local.get $descriptor) (i32.const 15))))
+      (local.set $kind (i32.and (i32.shr_u (local.get $descriptor) (i32.add (i32.const 4) (i32.mul (local.get $index) (i32.const 3)))) (i32.const 7)))
+      (block $written
+        ;; The result slot of a creation: $logCreation wrote slot 0.
+        (br_if $written (i32.eq (local.get $kind) (i32.const 1)))
+        (if (i32.or (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (local.get $kind) (i32.const 3)))
+          (then (call $logNode (call $batchNode (local.get $entry) (i32.load (local.get $operand)))) (br $written)))
+        (if (i32.eq (local.get $kind) (i32.const 4))
+          (then (call $logString (call $batchString (local.get $entry) (local.get $operand)) (i32.load offset=4 (local.get $operand)))
+            (local.set $operand (i32.add (local.get $operand) (i32.const 4))) (br $written)))
+        (if (i32.eqz (local.get $kind))
+          (then (call $logItems (local.get $entry) (call $batchString (local.get $entry) (local.get $operand))
+              (i32.load offset=4 (local.get $operand)))
+            (local.set $operand (i32.add (local.get $operand) (i32.const 4))) (br $written)))
+        (if (i32.eq (local.get $kind) (i32.const 6))
+          (then (call $logArena (call $batchString (local.get $entry) (local.get $operand))
+              (i32.shl (i32.load offset=4 (local.get $operand)) (i32.const 2)) (i32.load offset=4 (local.get $operand)))
+            (local.set $operand (i32.add (local.get $operand) (i32.const 4))) (br $written)))
+        (call $logWord (i32.load (local.get $operand))))
+      (local.set $operand (i32.add (local.get $operand) (i32.const 4)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $operands)))
+    (if (local.get $creation)
+      (then (call $logCreationEnd))
+      (else (call $logOpcodeEnd))))
+
+  ;; Runs operations from the next operation index until the batch
+  ;; completes, fails or reaches a barrier, then publishes the result.
+  (func $batchRun (param $entry i32)
+    (local $index i32) (local $record i32) (local $code i32) (local $descriptor i32)
+    (local $outcome i32) (local $first i32) (local $logged i32)
+    (local.set $first (i32.const 1))
+    (block $finished (loop $operations
+      (local.set $index (i32.load offset=68 (local.get $entry)))
+      (br_if $finished (i32.ge_u (local.get $index) (i32.load offset=60 (local.get $entry))))
+      (local.set $record (i32.load offset=56 (local.get $entry)))
+      (local.set $code (i32.load16_u (local.get $record)))
+      (local.set $descriptor (call $domBatchOpcodeDescriptor (local.get $code)))
+      (if (i32.eqz (local.get $first)) (then (call $batchOperationEntry)))
+      (local.set $first (i32.const 0))
+      ;; Each operation is a logged entry point of the batch document.
+      (local.set $logged (call $logEnter (i64.load offset=96 (local.get $entry))))
+      (if (i32.lt_s (local.get $logged) (i32.const 0))
+        (then
+          (call $logLeave (i32.const 0))
+          (drop (call $batchAbiFailure (local.get $entry) (local.get $index) (local.get $code)))
+          (call $batchFinish (local.get $entry) (global.get $DOM_BATCH_FAILED))
+          (return)))
+      (local.set $outcome
+        (if (result i32) (i64.ne (i64.load offset=104 (local.get $entry)) (i64.const 0))
+          (then (call $batchDriveStyle (local.get $entry) (local.get $index) (local.get $code)))
+          (else (call $batchExecute (local.get $entry) (local.get $record) (local.get $index) (local.get $code)))))
+      (if (i32.and (i32.eq (local.get $logged) (i32.const 1))
+            (i32.or (i32.eq (local.get $outcome) (i32.const 1)) (i32.eq (local.get $outcome) (i32.const 4))))
+        (then (call $batchLogRecord (local.get $entry) (local.get $record) (local.get $code))))
+      (call $logLeave (i32.or (i32.eq (local.get $outcome) (i32.const 1)) (i32.eq (local.get $outcome) (i32.const 4))))
+      (if (i32.eqz (local.get $outcome))
+        (then (call $batchFinish (local.get $entry) (global.get $DOM_BATCH_FAILED)) (return)))
+      (if (i32.eq (local.get $outcome) (i32.const 2))
+        (then
+          (call $batchSuspend (local.get $entry) (global.get $DOM_BATCH_EFFECT_STYLE_FAMILY) (local.get $index) (local.get $code))
+          (return)))
+      ;; A parsed fragment: the host prepares it, and the resume runs the
+      ;; same operation again to insert it.
+      (if (i32.eq (local.get $outcome) (i32.const 3))
+        (then
+          (call $batchSuspend (local.get $entry) (global.get $DOM_BATCH_EFFECT_PARSED_MARKUP) (local.get $index) (local.get $code))
+          (return)))
+      (i32.store offset=56 (local.get $entry) (i32.add (local.get $record) (call $batchDescriptorBytes (local.get $descriptor))))
+      (i32.store offset=68 (local.get $entry) (i32.add (local.get $index) (i32.const 1)))
+      ;; A changed sheet: the host brings the sheet's documents up to date
+      ;; before the next operation or the completion.
+      (if (i32.eq (local.get $outcome) (i32.const 4))
+        (then
+          (call $batchSuspend (local.get $entry) (global.get $DOM_BATCH_EFFECT_SHEET_CHANGED) (local.get $index) (local.get $code))
+          (return)))
+      ;; A reactions barrier: the host runs the reactions of this
+      ;; operation before the next one runs.
+      (if (i32.and
+          (i32.and (i32.ne (i32.and (local.get $descriptor) (global.get $DOM_BATCH_REACTIONS_BARRIER)) (i32.const 0))
+            (i32.ne (global.get $customDefinitionNext) (i32.const 1)))
+          (i32.lt_u (i32.add (local.get $index) (i32.const 1)) (i32.load offset=60 (local.get $entry))))
+        (then
+          (call $batchSuspend (local.get $entry) (global.get $DOM_BATCH_EFFECT_RECORDS) (local.get $index) (local.get $code))
+          (return)))
+      (br $operations)))
+    (i32.store offset=116 (local.get $entry) (i32.load offset=60 (local.get $entry)))
+    (i32.store offset=120 (local.get $entry) (i32.const 0))
+    (call $batchFinish (local.get $entry) (global.get $DOM_BATCH_COMPLETE)))
+
+  (func $batchSuspend (param $entry i32) (param $effect i32) (param $index i32) (param $code i32)
+    (i32.store offset=84 (local.get $entry) (global.get $DOM_BATCH_SUSPENDED))
+    (i32.store offset=112 (local.get $entry) (local.get $effect))
+    (i32.store offset=116 (local.get $entry) (local.get $index))
+    (i32.store offset=120 (local.get $entry) (local.get $code))
+    (call $batchPublish (local.get $entry)))
+
+  (func $batchFinish (param $entry i32) (param $status i32)
+    (i32.store offset=84 (local.get $entry) (local.get $status))
+    (i32.store offset=112 (local.get $entry) (i32.const 0))
+    (call $batchReleaseLocals (local.get $entry))
+    (call $clearTransientState)
+    (call $batchPublish (local.get $entry)))
+
+  ;; Writes the DomBatchResult record and publishes it as the standard
+  ;; output. The revision is -1 when the document was disposed.
+  (func $batchPublish (param $entry i32)
+    (local $record i32) (local $document i32) (local $revision i64)
+    (local.set $record (i32.add (local.get $entry) (global.get $DOM_BATCH_RESULT_RECORD)))
+    (local.set $revision (i64.const -1))
+    (local.set $document (call $requireDocument (i64.load offset=96 (local.get $entry))))
+    (if (local.get $document)
+      (then (local.set $revision (i64.load offset=232 (local.get $document)))))
+    (call $clearTransientState)
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_status)) (i32.load offset=84 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_operationIndex)) (i32.load offset=116 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_opcode)) (i32.load offset=120 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_effect)) (i32.load offset=112 (local.get $entry)))
+    (i64.store (i32.add (local.get $record) (global.get $DomBatchResult_effectHandle))
+      (select (i64.load offset=104 (local.get $entry))
+        (select (i64.load offset=144 (local.get $entry)) (i64.const 0)
+          (i32.ge_u (i32.load offset=112 (local.get $entry)) (global.get $DOM_BATCH_EFFECT_PARSED_MARKUP)))
+        (i32.eq (i32.load offset=112 (local.get $entry)) (global.get $DOM_BATCH_EFFECT_STYLE_FAMILY))))
+    (i64.store (i32.add (local.get $record) (global.get $DomBatchResult_revision)) (local.get $revision))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_errorKind)) (i32.load offset=124 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_errorDetailA)) (i32.load offset=128 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_errorDetailB)) (i32.load offset=132 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_diagnosticPointer)) (i32.load offset=136 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_diagnosticLength)) (i32.load offset=140 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_returnedPointer)) (i32.load offset=76 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_returnedCount)) (i32.load offset=80 (local.get $entry)))
+    (i32.store (i32.add (local.get $record) (global.get $DomBatchResult_recordCount)) (global.get $callbackRecordCount))
+    (call $setStringOutput (local.get $record) (global.get $DomBatchResult_SIZE)))

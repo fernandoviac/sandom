@@ -1,0 +1,333 @@
+  ;; The colors of a Canvas 2D context: the precision Chrome keeps for an
+  ;; authored color (ParseCanvasColorString), and the conversion of encoded
+  ;; sRGB into the canvas's color space.
+  ;;
+  ;; A legacy sRGB color (hex, named, rgb(), hsl(), hwb()) has an 8-bit
+  ;; alpha; rgb(), hex and named colors have 8-bit components, hsl() and
+  ;; hwb() keep their precision; any other color keeps its precision
+  ;; (measured on the pinned Chrome: hsl(90 30% 55% / 0.6) fills with blue
+  ;; 105, its float component, not 106).
+  ;;
+  ;; A Display P3 canvas converts as Skia does: decode the sRGB transfer,
+  ;; apply the matrix between the linear spaces through XYZ D50 with
+  ;; skcms's named gamuts, encode the transfer again (sRGB red is
+  ;; (234, 51, 35) in a Display P3 canvas, measured on Chrome 151).
+  (data (i32.const 0x036cf2c0) "rgb(rgba(hsl(hsla(hwb(")
+
+  (global $canvasColorR (mut f64) (f64.const 0))
+  (global $canvasColorG (mut f64) (f64.const 0))
+  (global $canvasColorB (mut f64) (f64.const 0))
+
+  ;; Encoded sRGB into encoded Display P3, unclamped, in the $canvasColor globals.
+  (func $canvasDisplayP3 (param $r f64) (param $g f64) (param $b f64)
+    (local.set $r (call $srgb_decode (local.get $r)))
+    (local.set $g (call $srgb_decode (local.get $g)))
+    (local.set $b (call $srgb_decode (local.get $b)))
+    (global.set $canvasColorR (call $srgb_encode (f64.add (f64.add
+      (f64.mul (f64.const 0.82254714250778804) (local.get $r))
+      (f64.mul (f64.const 0.17767853266301917) (local.get $g)))
+      (f64.mul (f64.const -0.0000048381276360198733) (local.get $b)))))
+    (global.set $canvasColorG (call $srgb_encode (f64.add (f64.add
+      (f64.mul (f64.const 0.033179817981853488) (local.get $r))
+      (f64.mul (f64.const 0.96672375174465641) (local.get $g)))
+      (f64.mul (f64.const -0.000010082121180013739) (local.get $b)))))
+    (global.set $canvasColorB (call $srgb_encode (f64.add (f64.add
+      (f64.mul (f64.const 0.017070308825676787) (local.get $r))
+      (f64.mul (f64.const 0.072381865380138855) (local.get $g)))
+      (f64.mul (f64.const 0.91039841272983602) (local.get $b))))))
+
+  ;; Encoded sRGB in the canvas's color space ($displayP3), in the
+  ;; $canvasColor globals.
+  (func $canvasColorSpace (param $r f64) (param $g f64) (param $b f64) (param $displayP3 i32)
+    (if (local.get $displayP3)
+      (then (call $canvasDisplayP3 (local.get $r) (local.get $g) (local.get $b)))
+      (else (global.set $canvasColorR (local.get $r)) (global.set $canvasColorG (local.get $g)) (global.set $canvasColorB (local.get $b)))))
+
+  ;; The legacy syntax of the authored color at $pointer: 0 none, 1 with
+  ;; 8-bit components (hex, a name, rgb(), rgba()), 2 with float components
+  ;; (hsl(), hsla(), hwb()).
+  (func $canvasColorSyntax (param $pointer i32) (param $length i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $byte i32) (local $rest i32)
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (local.set $cursor (local.get $pointer))
+    (block $done (loop $spaces
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (br_if $done (i32.eqz (call $cfIsSpace (i32.load8_u (local.get $cursor)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $spaces)))
+    (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))
+    (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 35)) (then (return (i32.const 1))))
+    (local.set $rest (i32.sub (local.get $end) (local.get $cursor)))
+    (if (i32.or
+          (i32.and (i32.ge_u (local.get $rest) (i32.const 4)) (call $selectorStringEqual (local.get $cursor) (i32.const 4) (i32.const 0x036cf2c0) (i32.const 4) (i32.const 1)))
+          (i32.and (i32.ge_u (local.get $rest) (i32.const 5)) (call $selectorStringEqual (local.get $cursor) (i32.const 5) (i32.const 0x036cf2c4) (i32.const 5) (i32.const 1))))
+      (then (return (i32.const 1))))
+    (if (i32.or (i32.or
+          (i32.and (i32.ge_u (local.get $rest) (i32.const 4)) (call $selectorStringEqual (local.get $cursor) (i32.const 4) (i32.const 0x036cf2c9) (i32.const 4) (i32.const 1)))
+          (i32.and (i32.ge_u (local.get $rest) (i32.const 5)) (call $selectorStringEqual (local.get $cursor) (i32.const 5) (i32.const 0x036cf2cd) (i32.const 5) (i32.const 1))))
+          (i32.and (i32.ge_u (local.get $rest) (i32.const 4)) (call $selectorStringEqual (local.get $cursor) (i32.const 4) (i32.const 0x036cf2d2) (i32.const 4) (i32.const 1))))
+      (then (return (i32.const 2))))
+    ;; A name: letters and hyphens to the end, then white space only.
+    (block $name (loop $bytes
+      (br_if $name (i32.ge_u (local.get $cursor) (local.get $end)))
+      (local.set $byte (i32.or (i32.load8_u (local.get $cursor)) (i32.const 32)))
+      (br_if $name (i32.eqz (i32.or (i32.lt_u (i32.sub (local.get $byte) (i32.const 97)) (i32.const 26))
+        (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 45)))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (if (i32.eq (local.get $cursor) (i32.add (local.get $end) (i32.const 0))) (then (return (i32.const 1))))
+    (block $spaces (loop $bytes
+      (br_if $spaces (i32.ge_u (local.get $cursor) (local.get $end)))
+      (if (i32.eqz (call $cfIsSpace (i32.load8_u (local.get $cursor)))) (then (return (i32.const 0))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 1))
+
+  ;; An encoded component to 8 bits as Chrome rounds it, over 255.
+  (func $canvasComponent8 (param $value f64) (result f64)
+    (f64.div (f64.min (f64.max (f64.floor (f64.add (f64.mul (local.get $value) (f64.const 255)) (f64.const 0.500000001)))
+      (f64.const 0)) (f64.const 255)) (f64.const 255)))
+
+  (func $canvasAlpha8 (param $value f64) (result f64)
+    (f64.div (f64.min (f64.max (f64.floor (f64.promote_f32 (f32.add
+      (f32.mul (f32.demote_f64 (local.get $value)) (f32.const 255)) (f32.const 0.5)))) (f64.const 0)) (f64.const 255))
+      (f64.const 255)))
+
+  ;; The canvas color of the authored text $pointer, with currentcolor (also
+  ;; inside color-mix()) as the canvas element's color ($r, $g, $b, $a).
+  ;; Without that color ($currentComputed 0), text that names currentcolor
+  ;; returns CANVAS_COLOR_NEEDS_CURRENT and the host computes it; a color
+  ;; that the host cannot compute (NaN components: a canvas outside a
+  ;; document, an element without a color) is black. Result: 0 for an
+  ;; invalid color; else CANVAS_COLOR_VALID, plus CANVAS_COLOR_LEGACY for a
+  ;; legacy sRGB color, plus CANVAS_COLOR_CURRENT for the currentcolor
+  ;; keyword, with eight f64 as the standard output: the
+  ;; parsed color (encoded sRGB, straight alpha), then the color at
+  ;; Chrome's precision in the canvas's color space ($displayP3), which
+  ;; draws use. color_parsed_text then gives the serialization of a parsed
+  ;; color that is not a legacy sRGB color.
+  (global $CANVAS_COLOR_VALID i32 (i32.const 1))
+  (global $CANVAS_COLOR_LEGACY i32 (i32.const 2))
+  (global $CANVAS_COLOR_CURRENT i32 (i32.const 4))
+  (global $CANVAS_COLOR_NEEDS_CURRENT i32 (i32.const -1))
+  ;; The two colors of the output (COLOR_RGBA records), and their size.
+  (global $CANVAS_COLOR_PARSED i32 (i32.const 0))
+  (global $CANVAS_COLOR_DRAWN i32 (i32.const 32))
+  (global $CANVAS_COLOR_SIZE i32 (i32.const 64))
+  (data (i32.const 0x036e5e15) "currentcolor")
+
+  ;; Whether the text $pointer ($length bytes) contains "currentcolor" in
+  ;; ASCII case insensitivity.
+  (func $canvasColorNamesCurrent (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32) (local $index i32) (local $byte i32)
+    (block $absent (loop $starts
+      (br_if $absent (i32.gt_s (i32.add (local.get $start) (i32.const 12)) (local.get $length)))
+      (local.set $index (i32.const 0))
+      (block $mismatch (loop $bytes
+        (if (i32.eq (local.get $index) (i32.const 12)) (then (return (i32.const 1))))
+        (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (i32.add (local.get $start) (local.get $index)))))
+        (if (i32.lt_u (i32.sub (local.get $byte) (i32.const 65)) (i32.const 26))
+          (then (local.set $byte (i32.or (local.get $byte) (i32.const 32)))))
+        (br_if $mismatch (i32.ne (local.get $byte) (i32.load8_u (i32.add (i32.const 0x036e5e15) (local.get $index)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $bytes)))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $starts)))
+    (i32.const 0))
+
+  (func (export "canvas_color_resolve") (param $pointer i32) (param $length i32) (param $currentComputed i32)
+    (param $r f64) (param $g f64) (param $b f64) (param $a f64) (param $displayP3 i32) (result i32)
+    (local $prepared i32) (local $status i32) (local $syntax i32) (local $out i32) (local $result i32)
+    (local $savedR f64) (local $savedG f64) (local $savedB f64) (local $savedA f64)
+    (local $pr f64) (local $pg f64) (local $pb f64) (local $pa f64) (local $alpha f64)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (call $continuationError) (return (i32.const 0))))
+    (if (i32.eqz (local.get $currentComputed))
+      (then
+        (if (call $canvasColorNamesCurrent (local.get $pointer) (local.get $length))
+          (then (return (global.get $CANVAS_COLOR_NEEDS_CURRENT))))))
+    (if (i32.or (i32.eqz (local.get $currentComputed)) (f64.ne (local.get $r) (local.get $r)))
+      (then (local.set $r (f64.const 0)) (local.set $g (f64.const 0)) (local.set $b (f64.const 0)) (local.set $a (f64.const 1))))
+    (call $colorEnsureInit)
+    (local.set $prepared (call $colorPrepare (local.get $pointer) (local.get $length)))
+    (if (i32.lt_s (local.get $prepared) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $savedR (global.get $colorCurrentR)) (local.set $savedG (global.get $colorCurrentG))
+    (local.set $savedB (global.get $colorCurrentB)) (local.set $savedA (global.get $colorCurrentA))
+    (global.set $colorCurrentR (local.get $r)) (global.set $colorCurrentG (local.get $g))
+    (global.set $colorCurrentB (local.get $b)) (global.set $colorCurrentA (local.get $a))
+    ;; Outside an element context: the light scheme ($colorSchemeDark).
+    (local.set $syntax (global.get $colorSchemeDark))
+    (global.set $colorSchemeDark (i32.const 0))
+    (local.set $status (call $colorParseValue (local.get $prepared)))
+    (global.set $colorSchemeDark (local.get $syntax))
+    (global.set $colorCurrentR (local.get $savedR)) (global.set $colorCurrentG (local.get $savedG))
+    (global.set $colorCurrentB (local.get $savedB)) (global.set $colorCurrentA (local.get $savedA))
+    (if (i32.gt_u (local.get $status) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $result (global.get $CANVAS_COLOR_VALID))
+    (if (i32.eq (local.get $status) (i32.const 1))
+      (then
+        (local.set $result (i32.or (global.get $CANVAS_COLOR_VALID) (global.get $CANVAS_COLOR_CURRENT)))
+        (local.set $pr (local.get $r)) (local.set $pg (local.get $g)) (local.set $pb (local.get $b)) (local.set $pa (local.get $a)))
+      (else
+        (local.set $pr (f64.load (global.get $outputPointer)))
+        (local.set $pg (f64.load offset=8 (global.get $outputPointer)))
+        (local.set $pb (f64.load offset=16 (global.get $outputPointer)))
+        (local.set $pa (f64.load offset=24 (global.get $outputPointer)))))
+    (local.set $out (call $allocateTransient (i32.const 64)))
+    (f64.store (local.get $out) (local.get $pr))
+    (f64.store offset=8 (local.get $out) (local.get $pg))
+    (f64.store offset=16 (local.get $out) (local.get $pb))
+    (f64.store offset=24 (local.get $out) (local.get $pa))
+    (local.set $syntax (call $canvasColorSyntax (local.get $pointer) (local.get $length)))
+    (local.set $alpha (local.get $pa))
+    (if (local.get $syntax)
+      (then
+        (local.set $result (i32.or (local.get $result) (global.get $CANVAS_COLOR_LEGACY)))
+        (local.set $alpha (call $canvasAlpha8 (local.get $pa)))))
+    (if (i32.eq (local.get $syntax) (i32.const 1))
+      (then
+        (local.set $pr (call $canvasComponent8 (local.get $pr)))
+        (local.set $pg (call $canvasComponent8 (local.get $pg)))
+        (local.set $pb (call $canvasComponent8 (local.get $pb)))))
+    (call $canvasColorSpace (local.get $pr) (local.get $pg) (local.get $pb) (local.get $displayP3))
+    (f64.store offset=32 (local.get $out) (global.get $canvasColorR))
+    (f64.store offset=40 (local.get $out) (global.get $canvasColorG))
+    (f64.store offset=48 (local.get $out) (global.get $canvasColorB))
+    (f64.store offset=56 (local.get $out) (local.get $alpha))
+    (call $setStringOutput (local.get $out) (i32.const 64))
+    (local.get $result))
+
+  ;; Linear RGB to XYZ D50 by rows of a canvas color space (skcms's named
+  ;; gamuts SkNamedGamut::kSRGB and kDisplayP3), at $out.
+  (func $canvasGamutToXyz (param $out i32) (param $displayP3 i32)
+    (if (local.get $displayP3)
+      (then
+        (f64.store (local.get $out) (f64.const 0.515102))
+        (f64.store offset=8 (local.get $out) (f64.const 0.291965))
+        (f64.store offset=16 (local.get $out) (f64.const 0.157153))
+        (f64.store offset=24 (local.get $out) (f64.const 0.241182))
+        (f64.store offset=32 (local.get $out) (f64.const 0.692236))
+        (f64.store offset=40 (local.get $out) (f64.const 0.0665819))
+        (f64.store offset=48 (local.get $out) (f64.const -0.00104941))
+        (f64.store offset=56 (local.get $out) (f64.const 0.0418818))
+        (f64.store offset=64 (local.get $out) (f64.const 0.784378)))
+      (else
+        (f64.store (local.get $out) (f64.const 0.436065674))
+        (f64.store offset=8 (local.get $out) (f64.const 0.385147095))
+        (f64.store offset=16 (local.get $out) (f64.const 0.143066406))
+        (f64.store offset=24 (local.get $out) (f64.const 0.222488403))
+        (f64.store offset=32 (local.get $out) (f64.const 0.716873169))
+        (f64.store offset=40 (local.get $out) (f64.const 0.060607910))
+        (f64.store offset=48 (local.get $out) (f64.const 0.013916016))
+        (f64.store offset=56 (local.get $out) (f64.const 0.097076416))
+        (f64.store offset=64 (local.get $out) (f64.const 0.714096069)))))
+
+  ;; The matrix by rows (nine f64, standard output) from linear
+  ;; $sourceDisplayP3 to linear $destinationDisplayP3 (1 Display P3, 0
+  ;; sRGB), as Skia converts: the inverse of the destination's matrix to
+  ;; XYZ D50 (cofactors over the determinant) times the source's. It
+  ;; differs from the CSS Color 4 matrix (through XYZ D65) by about 1e-4,
+  ;; which moves a gradient pixel by one level.
+  ;; Returns a transient 72-byte block.
+  (func $canvasGamutRows (param $sourceDisplayP3 i32) (param $destinationDisplayP3 i32) (result i32)
+    (local $from i32) (local $to i32) (local $inverse i32) (local $out i32) (local $row i32) (local $column i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64)
+    (local $g f64) (local $h f64) (local $i f64) (local $determinant f64)
+    (local.set $from (call $allocateTransient (i32.const 72)))
+    (local.set $to (call $allocateTransient (i32.const 72)))
+    (local.set $inverse (call $allocateTransient (i32.const 72)))
+    (local.set $out (call $allocateTransient (i32.const 72)))
+    (call $canvasGamutToXyz (local.get $from) (local.get $sourceDisplayP3))
+    (call $canvasGamutToXyz (local.get $to) (local.get $destinationDisplayP3))
+    (local.set $a (f64.load (local.get $to)))
+    (local.set $b (f64.load offset=8 (local.get $to)))
+    (local.set $c (f64.load offset=16 (local.get $to)))
+    (local.set $d (f64.load offset=24 (local.get $to)))
+    (local.set $e (f64.load offset=32 (local.get $to)))
+    (local.set $f (f64.load offset=40 (local.get $to)))
+    (local.set $g (f64.load offset=48 (local.get $to)))
+    (local.set $h (f64.load offset=56 (local.get $to)))
+    (local.set $i (f64.load offset=64 (local.get $to)))
+    (local.set $determinant
+      (f64.add
+        (f64.sub
+          (f64.mul (local.get $a) (f64.sub (f64.mul (local.get $e) (local.get $i)) (f64.mul (local.get $f) (local.get $h))))
+          (f64.mul (local.get $b) (f64.sub (f64.mul (local.get $d) (local.get $i)) (f64.mul (local.get $f) (local.get $g)))))
+        (f64.mul (local.get $c) (f64.sub (f64.mul (local.get $d) (local.get $h)) (f64.mul (local.get $e) (local.get $g))))))
+    (f64.store (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $e) (local.get $i)) (f64.mul (local.get $f) (local.get $h))) (local.get $determinant)))
+    (f64.store offset=8 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $c) (local.get $h)) (f64.mul (local.get $b) (local.get $i))) (local.get $determinant)))
+    (f64.store offset=16 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $b) (local.get $f)) (f64.mul (local.get $c) (local.get $e))) (local.get $determinant)))
+    (f64.store offset=24 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $f) (local.get $g)) (f64.mul (local.get $d) (local.get $i))) (local.get $determinant)))
+    (f64.store offset=32 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $a) (local.get $i)) (f64.mul (local.get $c) (local.get $g))) (local.get $determinant)))
+    (f64.store offset=40 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $c) (local.get $d)) (f64.mul (local.get $a) (local.get $f))) (local.get $determinant)))
+    (f64.store offset=48 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $d) (local.get $h)) (f64.mul (local.get $e) (local.get $g))) (local.get $determinant)))
+    (f64.store offset=56 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $b) (local.get $g)) (f64.mul (local.get $a) (local.get $h))) (local.get $determinant)))
+    (f64.store offset=64 (local.get $inverse) (f64.div (f64.sub (f64.mul (local.get $a) (local.get $e)) (f64.mul (local.get $b) (local.get $d))) (local.get $determinant)))
+    (block $rows (loop $rowLoop
+      (br_if $rows (i32.ge_u (local.get $row) (i32.const 3)))
+      (local.set $column (i32.const 0))
+      (block $columns (loop $columnLoop
+        (br_if $columns (i32.ge_u (local.get $column) (i32.const 3)))
+        (f64.store
+          (i32.add (local.get $out) (i32.shl (i32.add (i32.mul (local.get $row) (i32.const 3)) (local.get $column)) (i32.const 3)))
+          (f64.add
+            (f64.add
+              (f64.mul (f64.load (i32.add (local.get $inverse) (i32.mul (local.get $row) (i32.const 24))))
+                (f64.load (i32.add (local.get $from) (i32.shl (local.get $column) (i32.const 3)))))
+              (f64.mul (f64.load offset=8 (i32.add (local.get $inverse) (i32.mul (local.get $row) (i32.const 24))))
+                (f64.load offset=24 (i32.add (local.get $from) (i32.shl (local.get $column) (i32.const 3))))))
+            (f64.mul (f64.load offset=16 (i32.add (local.get $inverse) (i32.mul (local.get $row) (i32.const 24))))
+              (f64.load offset=48 (i32.add (local.get $from) (i32.shl (local.get $column) (i32.const 3)))))))
+        (local.set $column (i32.add (local.get $column) (i32.const 1)))
+        (br $columnLoop)))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br $rowLoop)))
+    (local.get $out))
+
+  (func (export "canvas_gamut_rows") (param $sourceDisplayP3 i32) (param $destinationDisplayP3 i32) (result i32)
+    (call $beginOperation)
+    (call $setStringOutput (call $canvasGamutRows (local.get $sourceDisplayP3) (local.get $destinationDisplayP3)) (i32.const 72))
+    (i32.const 1))
+
+  ;; The color of Chrome 151's canvas focus ring (drawFocusIfNeeded),
+  ;; #005fcc (measured 2026-10-10), as a canvas color record of
+  ;; canvas_color_resolve: the parsed color, then the color in the canvas's
+  ;; color space ($displayP3).
+  (func (export "canvas_focus_ring_color") (param $displayP3 i32) (result i32)
+    (local $out i32) (local $green f64) (local $blue f64)
+    (call $beginOperation)
+    (local.set $green (f64.div (f64.const 95) (f64.const 255)))
+    (local.set $blue (f64.div (f64.const 204) (f64.const 255)))
+    (local.set $out (call $allocateTransient (global.get $CANVAS_COLOR_SIZE)))
+    (f64.store (local.get $out) (f64.const 0))
+    (f64.store offset=8 (local.get $out) (local.get $green))
+    (f64.store offset=16 (local.get $out) (local.get $blue))
+    (f64.store offset=24 (local.get $out) (f64.const 1))
+    (call $canvasColorSpace (f64.const 0) (local.get $green) (local.get $blue) (local.get $displayP3))
+    (f64.store offset=32 (local.get $out) (global.get $canvasColorR))
+    (f64.store offset=40 (local.get $out) (global.get $canvasColorG))
+    (f64.store offset=48 (local.get $out) (global.get $canvasColorB))
+    (f64.store offset=56 (local.get $out) (f64.const 1))
+    (call $setStringOutput (local.get $out) (global.get $CANVAS_COLOR_SIZE))
+    (i32.const 1))
+
+  ;; Whether drawFocusIfNeeded draws the focus ring of $element on the
+  ;; canvas $canvas (HTML "drawFocusIfNeeded" step 1): $element is the
+  ;; focused element of its document (activeElement) and a descendant of
+  ;; the canvas, other than the canvas.
+  (func (export "canvas_focus_ring_drawn") (param $canvas i64) (param $element i64) (result i32)
+    (local $elementNode i32) (local $index i32) (local $document i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $canvas))) (then (return (i32.const 0))))
+    (local.set $elementNode (call $requireNode (local.get $element)))
+    (if (i32.eqz (local.get $elementNode)) (then (return (i32.const 0))))
+    (local.set $index (call $parentSlotIndex (i32.wrap_i64 (local.get $element))))
+    (block $contained (loop $ancestors
+      (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+      (br_if $contained (i32.eq (local.get $index) (i32.wrap_i64 (local.get $canvas))))
+      (local.set $index (call $parentSlotIndex (local.get $index)))
+      (br $ancestors)))
+    (local.set $document (call $nodeDocumentHandle (local.get $elementNode) (i32.wrap_i64 (local.get $element))))
+    (i64.eq
+      (call $inputActiveFocused (call $requireNode (local.get $document)) (local.get $document))
+      (local.get $element)))

@@ -1,0 +1,230 @@
+  ;; The document outline (CSS Generated Content 3 §3,
+  ;; README.md, documentOutline()): each element of a rendered
+  ;; subtree whose bookmark-level is an integer opens an entry, with its
+  ;; level, its bookmark-label resolved to text and its bookmark-state.
+  ;; document_outline_build collects the entries of a subtree in tree
+  ;; order and keeps them until the next build; the host reads each one.
+  ;;
+  ;; A label resolves as generated content does ($sceneEmitContent): its
+  ;; strings, attr(), the counters in scope at the element (the counter
+  ;; walk's snapshot, $counterTargetRequest), the target functions, and
+  ;; content() ($sceneContentFunction): the element's text, its first
+  ;; letter, or the text of its ::before or ::after.
+
+  (data (i32.const 0x03603200) "bookmarkLevelbookmarkLabelbookmarkStateclosedcontent(text)")
+  ;; Entries of the last build: count, then per entry the element's
+  ;; handle (i64), level, state (0 open, 1 closed), label pointer and
+  ;; length (24 bytes). The labels are owned with the entries.
+  (global $outlineEntries (mut i32) (i32.const 0))
+  (global $outlineCount (mut i32) (i32.const 0))
+  (global $outlineCapacity (mut i32) (i32.const 0))
+  ;; The ::before and ::after text of the entry whose label resolves
+  ;; (content(before), content(after)).
+  (global $outlineBefore (mut i32) (i32.const 0))
+  (global $outlineBeforeLength (mut i32) (i32.const 0))
+  (global $outlineAfter (mut i32) (i32.const 0))
+  (global $outlineAfterLength (mut i32) (i32.const 0))
+  (global $outlineMarker (mut i32) (i32.const 0))
+  (global $outlineMarkerLength (mut i32) (i32.const 0))
+
+  (func $outlineRelease
+    (local $index i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $outlineCount)))
+      (call $free (i32.load offset=16 (i32.add (global.get $outlineEntries) (i32.mul (local.get $index) (i32.const 24)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (global.set $outlineCount (i32.const 0)))
+
+  ;; Appends an entry for element $index; the label stays empty until
+  ;; $outlineResolveLabels.
+  (func $outlineAppend (param $index i32) (param $level i32) (param $state i32)
+    (local $grown i32) (local $entry i32)
+    (if (i32.ge_u (global.get $outlineCount) (global.get $outlineCapacity))
+      (then
+        (global.set $outlineCapacity (select (i32.mul (global.get $outlineCapacity) (i32.const 2)) (i32.const 16)
+          (i32.ne (global.get $outlineCapacity) (i32.const 0))))
+        (local.set $grown (call $allocate (i32.mul (global.get $outlineCapacity) (i32.const 24))))
+        (if (global.get $outlineEntries)
+          (then
+            (memory.copy (local.get $grown) (global.get $outlineEntries) (i32.mul (global.get $outlineCount) (i32.const 24)))
+            (call $free (global.get $outlineEntries))))
+        (global.set $outlineEntries (local.get $grown))))
+    (local.set $entry (i32.add (global.get $outlineEntries) (i32.mul (global.get $outlineCount) (i32.const 24))))
+    (i64.store (local.get $entry) (call $handleForIndex (local.get $index)))
+    (i32.store offset=8 (local.get $entry) (local.get $level))
+    (i32.store offset=12 (local.get $entry) (local.get $state))
+    (i32.store offset=16 (local.get $entry) (i32.const 0))
+    (i32.store offset=20 (local.get $entry) (i32.const 0))
+    (global.set $outlineCount (i32.add (global.get $outlineCount) (i32.const 1))))
+
+  ;; Collects the entries of the subtree at $index in flat-tree order,
+  ;; skipping display: none subtrees.
+  (func $outlineCollect (param $index i32)
+    (local $node i32) (local $display i32) (local $store i32) (local $slot i32) (local $level f64)
+    (local $children i32) (local $count i32) (local $position i32)
+    (local.set $node (call $scopeNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (local.set $display (call $sceneBoxDisplay (local.get $index) (local.get $node)))
+        (if (global.get $errorKind) (then (return)))
+        (if (i32.eqz (local.get $display)) (then (return)))
+        (local.set $store (call $sceneStore (local.get $node)))
+        (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x03603200) (i32.const 13)))
+        (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1)))
+          (then
+            (local.set $level (f64.load offset=8 (local.get $slot)))
+            (call $outlineAppend (local.get $index) (i32.trunc_sat_f64_s (local.get $level))
+              (call $sceneSlotIsString (local.get $store)
+                (call $sceneStoreScalar (local.get $store) (i32.const 0x0360321a) (i32.const 13))
+                (i32.const 0x03603227) (i32.const 6)))
+            (call $counterTargetRequest (local.get $index))))
+        (if (i32.eqz (call $sceneAcceptsDomChildren (local.get $node))) (then (return))))
+      (else
+        (if (i32.eqz (i32.or (i32.eq (i32.load (local.get $node)) (i32.const 9)) (i32.eq (i32.load (local.get $node)) (i32.const 11))))
+          (then (return)))))
+    (local.set $count (call $slotFlatChildren (local.get $index)))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $children (call $allocateTransient (i32.mul (local.get $count) (i32.const 8))))
+    (memory.copy (local.get $children) (global.get $selectorResultPointer) (i32.mul (local.get $count) (i32.const 8)))
+    (loop $walk
+      (call $outlineCollect (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.mul (local.get $position) (i32.const 8))))))
+      (if (global.get $errorKind) (then (return)))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br_if $walk (i32.lt_u (local.get $position) (local.get $count)))))
+
+  ;; The text of the ::before ($pseudoKind 1) or ::after (2) of element
+  ;; $index, copied, or 0 with $sceneTextLength 0.
+  (func $outlinePseudoText (param $index i32) (param $node i32) (param $pseudoKind i32) (result i32)
+    (local $info i32) (local $copy i32)
+    (global.set $sceneTextLength (i32.const 0))
+    (if (i32.eqz (call $sceneGeneratedResolve (local.get $index) (local.get $node) (local.get $pseudoKind)))
+      (then (drop (call $styleElementResolve (local.get $node))) (return (i32.const 0))))
+    (local.set $info (call $sceneGeneratedInfoAt (local.get $pseudoKind)))
+    (global.set $sceneTextLength (i32.load offset=12 (local.get $info)))
+    (local.set $copy (call $allocateTransient (global.get $sceneTextLength)))
+    (memory.copy (local.get $copy) (i32.load offset=8 (local.get $info)) (global.get $sceneTextLength))
+    (drop (call $styleElementResolve (local.get $node)))
+    (local.get $copy))
+
+  ;; The text of the ::marker of list item $index (CSS Lists 3 §3.1): its
+  ;; content, else its list-style-type's marker string for the list-item
+  ;; counter in $sceneCounterSnapshot; copied, or 0 with $sceneTextLength
+  ;; 0 for an element that is no list item or has no marker.
+  (func $outlineMarkerText (param $index i32) (param $node i32) (result i32)
+    (local $text i32) (local $length i32) (local $type i32) (local $copy i32)
+    (global.set $sceneTextLength (i32.const 0))
+    (if (i32.ne (call $sceneBoxDisplay (local.get $index) (local.get $node)) (i32.const 9))
+      (then (return (i32.const 0))))
+    (if (i32.eq (call $sceneMarkerContent (local.get $index) (local.get $node)) (i32.const 1))
+      (then
+        (local.set $text (global.get $sceneMarkerContentText))
+        (local.set $length (global.get $sceneMarkerContentLength)))
+      (else
+        (local.set $type (call $sceneMarkerType (local.get $node)))
+        (if (i32.eq (local.get $type) (i32.const -1)) (then (return (i32.const 0))))
+        (local.set $text (call $sceneText (i32.const 5) (local.get $node) (local.get $type)
+          (if (result i32) (if (result i32) (local.get $type) (then (call $counterStyleNeedsValue (local.get $type))) (else (i32.const 0)))
+            (then (call $sceneCounterValue (global.get $sceneCounterSnapshot) (i32.const 0x036d8b50) (i32.const 9)))
+            (else (i32.const 0)))))
+        (local.set $length (global.get $sceneTextLength))))
+    (local.set $copy (call $allocateTransient (select (local.get $length) (i32.const 1) (local.get $length))))
+    (memory.copy (local.get $copy) (local.get $text) (local.get $length))
+    (global.set $sceneTextLength (local.get $length))
+    (local.get $copy))
+
+  ;; Resolves each entry's bookmark-label into its owned text.
+  (func $outlineResolveLabels
+    (local $index i32) (local $entry i32) (local $element i32) (local $node i32) (local $store i32) (local $slot i32)
+    (local $value i32) (local $length i32) (local $request i32) (local $text i32) (local $owned i32)
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $outlineCount)))
+      (local.set $entry (i32.add (global.get $outlineEntries) (i32.mul (local.get $index) (i32.const 24))))
+      (local.set $element (i32.wrap_i64 (i64.load (local.get $entry))))
+      (local.set $node (call $scopeNode (local.get $element)))
+      (drop (call $styleElementResolve (local.get $node)))
+      (global.set $outlineBefore (call $outlinePseudoText (local.get $element) (local.get $node) (i32.const 1)))
+      (global.set $outlineBeforeLength (global.get $sceneTextLength))
+      (global.set $outlineAfter (call $outlinePseudoText (local.get $element) (local.get $node) (i32.const 2)))
+      (global.set $outlineAfterLength (global.get $sceneTextLength))
+      (local.set $store (call $sceneStore (local.get $node)))
+      (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x0360320d) (i32.const 13)))
+      (local.set $value (i32.const 0x0360322d))
+      (local.set $length (i32.const 13))
+      (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 4)))
+        (then
+          (local.set $value (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+          (local.set $length (i32.load offset=56 (local.get $slot)))))
+      (local.set $request (call $counterTargetRequestOf (local.get $element)))
+      (global.set $sceneCounterSnapshot (select (i32.load offset=8 (local.get $request)) (i32.const 0) (local.get $request)))
+      (global.set $sceneCounterResolving (i32.const 1))
+      (global.set $outlineMarker (call $outlineMarkerText (local.get $element) (local.get $node)))
+      (global.set $outlineMarkerLength (global.get $sceneTextLength))
+      (drop (call $styleElementResolve (local.get $node)))
+      (global.set $sceneQuotes (i32.const 0))
+      (global.set $sceneContentDepth (i32.const 0))
+      (global.set $outlineResolving (i32.const 1))
+      (local.set $text (call $sceneText (i32.const 3) (local.get $node) (local.get $value) (local.get $length)))
+      (global.set $outlineResolving (i32.const 0))
+      (global.set $sceneCounterResolving (i32.const 0))
+      (local.set $owned (call $allocate (select (global.get $sceneTextLength) (i32.const 1) (global.get $sceneTextLength))))
+      (memory.copy (local.get $owned) (local.get $text) (global.get $sceneTextLength))
+      (i32.store offset=16 (local.get $entry) (local.get $owned))
+      (i32.store offset=20 (local.get $entry) (global.get $sceneTextLength))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries))))
+  ;; Whether a label is resolving: content() takes the outline's text.
+  (global $outlineResolving (mut i32) (i32.const 0))
+
+  ;; Builds the outline of the rendered subtree at $root and returns its
+  ;; entry count.
+  (func (export "document_outline_build") (param $root i64) (result i32)
+    (local $index i32) (local $node i32)
+    (call $beginOperation)
+    (call $slotReconcilePending)
+    (local.set $node (call $requireNode (local.get $root)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $index (i32.wrap_i64 (local.get $root)))
+    (call $outlineRelease)
+    (global.set $listCounterTargets (i32.const 0))
+    (global.set $listCounterTargetCount (i32.const 0))
+    (global.set $counterContentTargets (i32.const 0))
+    (global.set $counterTargetRequests (i32.const 0))
+    (call $outlineCollect (local.get $index))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (global.get $outlineCount)
+      (then
+        (call $listCounterResolveTargets (local.get $index))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (call $outlineResolveLabels)))
+    (global.get $outlineCount))
+
+  (func $outlineEntryAt (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $outlineCount))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x03603240) (i32.const 44) (local.get $index) (global.get $outlineCount))
+        (return (i32.const 0))))
+    (i32.add (global.get $outlineEntries) (i32.mul (local.get $index) (i32.const 24))))
+  (data (i32.const 0x03603240) "Outline entry index out of range; rebuild it")
+  (func (export "document_outline_element") (param $index i32) (result i64)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $outlineEntryAt (local.get $index)))
+    (if (result i64) (local.get $entry) (then (i64.load (local.get $entry))) (else (i64.const 0))))
+  (func (export "document_outline_level") (param $index i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $outlineEntryAt (local.get $index)))
+    (if (result i32) (local.get $entry) (then (i32.load offset=8 (local.get $entry))) (else (i32.const 0))))
+  (func (export "document_outline_closed") (param $index i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $outlineEntryAt (local.get $index)))
+    (if (result i32) (local.get $entry) (then (i32.load offset=12 (local.get $entry))) (else (i32.const 0))))
+  (func (export "document_outline_label") (param $index i32) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $outlineEntryAt (local.get $index)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $setStringOutput (i32.load offset=16 (local.get $entry)) (i32.load offset=20 (local.get $entry)))
+    (i32.const 1))

@@ -1,0 +1,412 @@
+  ;; Allocation-free consumer of svg-path-reader.watpart. The reader borrows
+  ;; the registry's source bytes. Extrema are analytic, without flattening.
+  (global $verbBase (mut i32) (i32.const 0))
+  (global $failure (mut i32) (i32.const 0))
+  (global $svgBoundsCurrentX (mut f64) (f64.const 0))
+  (global $svgBoundsCurrentY (mut f64) (f64.const 0))
+  (global $svgBoundsStartX (mut f64) (f64.const 0))
+  (global $svgBoundsStartY (mut f64) (f64.const 0))
+  (global $svgBoundsMinimumX (mut f64) (f64.const inf))
+  (global $svgBoundsMinimumY (mut f64) (f64.const inf))
+  (global $svgBoundsMaximumX (mut f64) (f64.const -inf))
+  (global $svgBoundsMaximumY (mut f64) (f64.const -inf))
+  (global $svgBoundsSegments (mut i32) (i32.const 0))
+  (global $svgBoundsContourSegments (mut i32) (i32.const 0))
+  (global $svgBoundsAxisMinimum (mut f64) (f64.const 0))
+  (global $svgBoundsAxisMaximum (mut f64) (f64.const 0))
+  ;; The miter joins of a stroke ($svgPathBounds): its width and miter
+  ;; limit (0: no miter joins), the box of the miter tips, and the first
+  ;; and the last direction of the subpath (valid flags at 0 when none).
+  (global $svgBoundsMiterWidth (mut f64) (f64.const 0))
+  (global $svgBoundsMiterLimit (mut f64) (f64.const 0))
+  (global $svgBoundsTipMinimumX (mut f64) (f64.const inf))
+  (global $svgBoundsTipMinimumY (mut f64) (f64.const inf))
+  (global $svgBoundsTipMaximumX (mut f64) (f64.const -inf))
+  (global $svgBoundsTipMaximumY (mut f64) (f64.const -inf))
+  (global $svgBoundsFirstValid (mut i32) (i32.const 0))
+  (global $svgBoundsFirstX (mut f64) (f64.const 0))
+  (global $svgBoundsFirstY (mut f64) (f64.const 0))
+  (global $svgBoundsLastValid (mut i32) (i32.const 0))
+  (global $svgBoundsLastX (mut f64) (f64.const 0))
+  (global $svgBoundsLastY (mut f64) (f64.const 0))
+
+  ;; The miter tip of the join at ($x, $y) from direction ($ax, $ay) to
+  ;; direction ($bx, $by), into the tip box: the tip lies on the outer
+  ;; side, at w / |q|² along q, the sum of the two outer unit normals. A
+  ;; join without a turn has no tip; a join whose miter ratio 2 / |q|
+  ;; passes the miter limit is a bevel (the ratio test keeps 2^-11 of slack,
+  ;; so that a renderer's own rounding draws no miter outside the bounds).
+  (func $svgBoundsMiterTip (param $x f64) (param $y f64) (param $ax f64) (param $ay f64) (param $bx f64) (param $by f64)
+    (local $length f64) (local $cross f64) (local $qx f64) (local $qy f64) (local $scale f64)
+    (local.set $length (f64.sqrt (f64.add (f64.mul (local.get $ax) (local.get $ax)) (f64.mul (local.get $ay) (local.get $ay)))))
+    (local.set $ax (f64.div (local.get $ax) (local.get $length)))
+    (local.set $ay (f64.div (local.get $ay) (local.get $length)))
+    (local.set $length (f64.sqrt (f64.add (f64.mul (local.get $bx) (local.get $bx)) (f64.mul (local.get $by) (local.get $by)))))
+    (local.set $bx (f64.div (local.get $bx) (local.get $length)))
+    (local.set $by (f64.div (local.get $by) (local.get $length)))
+    (local.set $cross (f64.sub (f64.mul (local.get $ax) (local.get $by)) (f64.mul (local.get $ay) (local.get $bx))))
+    (if (f64.eq (local.get $cross) (f64.const 0)) (then (return)))
+    (if (f64.lt
+          (f64.mul (f64.mul (f64.add (f64.const 1) (f64.add (f64.mul (local.get $ax) (local.get $bx)) (f64.mul (local.get $ay) (local.get $by))))
+            (f64.mul (global.get $svgBoundsMiterLimit) (global.get $svgBoundsMiterLimit))) (f64.const 1.00048828125))
+          (f64.const 2))
+      (then (return)))
+    ;; The outer normals: right of each direction for a left turn, else left.
+    (if (f64.gt (local.get $cross) (f64.const 0))
+      (then
+        (local.set $qx (f64.add (local.get $ay) (local.get $by)))
+        (local.set $qy (f64.neg (f64.add (local.get $ax) (local.get $bx)))))
+      (else
+        (local.set $qx (f64.neg (f64.add (local.get $ay) (local.get $by))))
+        (local.set $qy (f64.add (local.get $ax) (local.get $bx)))))
+    (local.set $scale (f64.div (global.get $svgBoundsMiterWidth)
+      (f64.add (f64.mul (local.get $qx) (local.get $qx)) (f64.mul (local.get $qy) (local.get $qy)))))
+    (local.set $x (f64.add (local.get $x) (f64.mul (local.get $qx) (local.get $scale))))
+    (local.set $y (f64.add (local.get $y) (f64.mul (local.get $qy) (local.get $scale))))
+    (global.set $svgBoundsTipMinimumX (f64.min (global.get $svgBoundsTipMinimumX) (local.get $x)))
+    (global.set $svgBoundsTipMinimumY (f64.min (global.get $svgBoundsTipMinimumY) (local.get $y)))
+    (global.set $svgBoundsTipMaximumX (f64.max (global.get $svgBoundsTipMaximumX) (local.get $x)))
+    (global.set $svgBoundsTipMaximumY (f64.max (global.get $svgBoundsTipMaximumY) (local.get $y))))
+
+  ;; A segment from the current point with start direction ($sx, $sy) and
+  ;; end direction ($ex, $ey) (0, 0 for a segment without a direction,
+  ;; which has no join): its join with the last direction of the subpath.
+  (func $svgBoundsDirections (param $sx f64) (param $sy f64) (param $ex f64) (param $ey f64)
+    (if (f64.eq (global.get $svgBoundsMiterLimit) (f64.const 0)) (then (return)))
+    (if (i32.and (f64.eq (local.get $sx) (f64.const 0)) (f64.eq (local.get $sy) (f64.const 0))) (then (return)))
+    (if (global.get $svgBoundsLastValid)
+      (then
+        (call $svgBoundsMiterTip (global.get $svgBoundsCurrentX) (global.get $svgBoundsCurrentY)
+          (global.get $svgBoundsLastX) (global.get $svgBoundsLastY) (local.get $sx) (local.get $sy)))
+      (else
+        (global.set $svgBoundsFirstValid (i32.const 1))
+        (global.set $svgBoundsFirstX (local.get $sx))
+        (global.set $svgBoundsFirstY (local.get $sy))))
+    (global.set $svgBoundsLastValid (i32.const 1))
+    (global.set $svgBoundsLastX (local.get $ex))
+    (global.set $svgBoundsLastY (local.get $ey)))
+
+  ;; The direction from ($x0, $y0) to the first of ($x1, $y1), ($x2, $y2)
+  ;; and ($x3, $y3) that differs from it, into $svgBoundsAxisMinimum (x)
+  ;; and $svgBoundsAxisMaximum (y); 0, 0 when none differs.
+  (func $svgBoundsDirection (param $x0 f64) (param $y0 f64) (param $x1 f64) (param $y1 f64)
+    (param $x2 f64) (param $y2 f64) (param $x3 f64) (param $y3 f64)
+    (if (i32.eqz (i32.and (f64.eq (local.get $x1) (local.get $x0)) (f64.eq (local.get $y1) (local.get $y0))))
+      (then
+        (global.set $svgBoundsAxisMinimum (f64.sub (local.get $x1) (local.get $x0)))
+        (global.set $svgBoundsAxisMaximum (f64.sub (local.get $y1) (local.get $y0)))
+        (return)))
+    (if (i32.eqz (i32.and (f64.eq (local.get $x2) (local.get $x0)) (f64.eq (local.get $y2) (local.get $y0))))
+      (then
+        (global.set $svgBoundsAxisMinimum (f64.sub (local.get $x2) (local.get $x0)))
+        (global.set $svgBoundsAxisMaximum (f64.sub (local.get $y2) (local.get $y0)))
+        (return)))
+    (global.set $svgBoundsAxisMinimum (f64.sub (local.get $x3) (local.get $x0)))
+    (global.set $svgBoundsAxisMaximum (f64.sub (local.get $y3) (local.get $y0))))
+
+  (func $beginOutline (param $tolerance f64) (result i32)
+    (global.set $failure (i32.const 0))
+    (global.set $svgBoundsSegments (i32.const 0))
+    (global.set $svgBoundsContourSegments (i32.const 0))
+    (global.set $svgBoundsMinimumX (f64.const inf))
+    (global.set $svgBoundsMinimumY (f64.const inf))
+    (global.set $svgBoundsMaximumX (f64.const -inf))
+    (global.set $svgBoundsMaximumY (f64.const -inf))
+    (i32.const 0))
+  (func $endOutline (result i32) (global.get $svgBoundsSegments))
+  (func $svgBoundsPoint (param $x f64) (param $y f64)
+    (global.set $svgBoundsMinimumX (f64.min (global.get $svgBoundsMinimumX) (local.get $x)))
+    (global.set $svgBoundsMinimumY (f64.min (global.get $svgBoundsMinimumY) (local.get $y)))
+    (global.set $svgBoundsMaximumX (f64.max (global.get $svgBoundsMaximumX) (local.get $x)))
+    (global.set $svgBoundsMaximumY (f64.max (global.get $svgBoundsMaximumY) (local.get $y))))
+  (func $moveTo (param $x f64) (param $y f64)
+    (if (global.get $svgHitCapture) (then (call $svgHitPoint (local.get $x) (local.get $y) (i32.const 0))))
+    (if (global.get $svgPathTextCapture) (then (call $svgPathCaptureMove (local.get $x) (local.get $y))))
+    (global.set $svgBoundsCurrentX (local.get $x))
+    (global.set $svgBoundsCurrentY (local.get $y))
+    (global.set $svgBoundsStartX (local.get $x))
+    (global.set $svgBoundsStartY (local.get $y))
+    (global.set $svgBoundsFirstValid (i32.const 0))
+    (global.set $svgBoundsLastValid (i32.const 0))
+    (global.set $svgBoundsContourSegments (i32.const 0)))
+  (func $lineTo (param $x f64) (param $y f64)
+    (if (global.get $svgHitCapture) (then (call $svgHitPoint (local.get $x) (local.get $y) (i32.const 1))))
+    (if (global.get $svgPathTextCapture) (then (call $svgPathCaptureLine (local.get $x) (local.get $y))))
+    (call $svgBoundsLine (local.get $x) (local.get $y)))
+  ;; A line from the current point, with its direction.
+  (func $svgBoundsLine (param $x f64) (param $y f64)
+    (call $svgBoundsDirections
+      (f64.sub (local.get $x) (global.get $svgBoundsCurrentX)) (f64.sub (local.get $y) (global.get $svgBoundsCurrentY))
+      (f64.sub (local.get $x) (global.get $svgBoundsCurrentX)) (f64.sub (local.get $y) (global.get $svgBoundsCurrentY)))
+    (call $svgBoundsLineTo (local.get $x) (local.get $y)))
+  (func $svgBoundsLineTo (param $x f64) (param $y f64)
+    (call $svgBoundsPoint (global.get $svgBoundsCurrentX) (global.get $svgBoundsCurrentY))
+    (call $svgBoundsPoint (local.get $x) (local.get $y))
+    (global.set $svgBoundsCurrentX (local.get $x))
+    (global.set $svgBoundsCurrentY (local.get $y))
+    (global.set $svgBoundsSegments (i32.add (global.get $svgBoundsSegments) (i32.const 1)))
+    (global.set $svgBoundsContourSegments (i32.add (global.get $svgBoundsContourSegments) (i32.const 1))))
+  (func $closePath
+    (if (global.get $svgPathTextCapture) (then (call $svgPathCaptureClose)))
+    (if (global.get $svgBoundsContourSegments)
+      (then
+        (if (global.get $svgHitCapture)
+          (then (call $svgHitPoint (global.get $svgBoundsStartX) (global.get $svgBoundsStartY) (i32.const 2))))
+        (call $svgBoundsLine (global.get $svgBoundsStartX) (global.get $svgBoundsStartY))
+        ;; A closed subpath joins its last direction to its first.
+        (if (i32.and (global.get $svgBoundsLastValid) (global.get $svgBoundsFirstValid))
+          (then (call $svgBoundsMiterTip (global.get $svgBoundsStartX) (global.get $svgBoundsStartY)
+            (global.get $svgBoundsLastX) (global.get $svgBoundsLastY) (global.get $svgBoundsFirstX) (global.get $svgBoundsFirstY))))
+        (global.set $svgBoundsFirstValid (i32.const 0))
+        (global.set $svgBoundsLastValid (i32.const 0)))))
+
+  (func $svgBoundsQuadraticAxis (param $start f64) (param $control f64) (param $end f64)
+    (local $denominator f64) (local $parameter f64) (local $inverse f64) (local $value f64)
+    (global.set $svgBoundsAxisMinimum (f64.min (local.get $start) (local.get $end)))
+    (global.set $svgBoundsAxisMaximum (f64.max (local.get $start) (local.get $end)))
+    (local.set $denominator (f64.add (f64.sub (local.get $start) (f64.mul (f64.const 2) (local.get $control))) (local.get $end)))
+    (if (f64.eq (local.get $denominator) (f64.const 0)) (then (return)))
+    (local.set $parameter (f64.div (f64.sub (local.get $start) (local.get $control)) (local.get $denominator)))
+    (if (i32.and (f64.gt (local.get $parameter) (f64.const 0)) (f64.lt (local.get $parameter) (f64.const 1))) (then
+      (local.set $inverse (f64.sub (f64.const 1) (local.get $parameter)))
+      (local.set $value (f64.add
+        (f64.mul (f64.mul (local.get $inverse) (local.get $inverse)) (local.get $start))
+        (f64.add (f64.mul (f64.mul (f64.mul (f64.const 2) (local.get $inverse)) (local.get $parameter)) (local.get $control))
+          (f64.mul (f64.mul (local.get $parameter) (local.get $parameter)) (local.get $end)))))
+      (global.set $svgBoundsAxisMinimum (f64.min (global.get $svgBoundsAxisMinimum) (local.get $value)))
+      (global.set $svgBoundsAxisMaximum (f64.max (global.get $svgBoundsAxisMaximum) (local.get $value))))))
+  (func $quadTo (param $controlX f64) (param $controlY f64) (param $x f64) (param $y f64)
+    (if (global.get $svgPathTextCapture)
+      (then (call $svgPathCaptureQuadratic (local.get $controlX) (local.get $controlY) (local.get $x) (local.get $y))))
+    (if (global.get $svgHitCapture) (then
+      (call $svgHitCubic (global.get $svgBoundsCurrentX) (global.get $svgBoundsCurrentY)
+        (f64.add (global.get $svgBoundsCurrentX) (f64.mul (f64.sub (local.get $controlX) (global.get $svgBoundsCurrentX)) (f64.const 0.6666666666666666)))
+        (f64.add (global.get $svgBoundsCurrentY) (f64.mul (f64.sub (local.get $controlY) (global.get $svgBoundsCurrentY)) (f64.const 0.6666666666666666)))
+        (f64.add (local.get $x) (f64.mul (f64.sub (local.get $controlX) (local.get $x)) (f64.const 0.6666666666666666)))
+        (f64.add (local.get $y) (f64.mul (f64.sub (local.get $controlY) (local.get $y)) (f64.const 0.6666666666666666)))
+        (local.get $x) (local.get $y) (i32.const 0))))
+    (call $svgBoundsQuadraticAxis (global.get $svgBoundsCurrentX) (local.get $controlX) (local.get $x))
+    (global.set $svgBoundsMinimumX (f64.min (global.get $svgBoundsMinimumX) (global.get $svgBoundsAxisMinimum)))
+    (global.set $svgBoundsMaximumX (f64.max (global.get $svgBoundsMaximumX) (global.get $svgBoundsAxisMaximum)))
+    (call $svgBoundsQuadraticAxis (global.get $svgBoundsCurrentY) (local.get $controlY) (local.get $y))
+    (global.set $svgBoundsMinimumY (f64.min (global.get $svgBoundsMinimumY) (global.get $svgBoundsAxisMinimum)))
+    (global.set $svgBoundsMaximumY (f64.max (global.get $svgBoundsMaximumY) (global.get $svgBoundsAxisMaximum)))
+    (call $svgBoundsCurveDirections (local.get $controlX) (local.get $controlY) (local.get $controlX) (local.get $controlY)
+      (local.get $x) (local.get $y))
+    (call $svgBoundsLineTo (local.get $x) (local.get $y)))
+  ;; The directions of a curve from the current point through ($x1, $y1)
+  ;; and ($x2, $y2) to ($x, $y): at its start towards the first control
+  ;; point that differs from the start, at its end from the last one that
+  ;; differs from the end ($svgBoundsDirections).
+  (func $svgBoundsCurveDirections (param $x1 f64) (param $y1 f64) (param $x2 f64) (param $y2 f64) (param $x f64) (param $y f64)
+    (local $sx f64) (local $sy f64)
+    (call $svgBoundsDirection (global.get $svgBoundsCurrentX) (global.get $svgBoundsCurrentY)
+      (local.get $x1) (local.get $y1) (local.get $x2) (local.get $y2) (local.get $x) (local.get $y))
+    (local.set $sx (global.get $svgBoundsAxisMinimum))
+    (local.set $sy (global.get $svgBoundsAxisMaximum))
+    (call $svgBoundsDirection (local.get $x) (local.get $y) (local.get $x2) (local.get $y2) (local.get $x1) (local.get $y1)
+      (global.get $svgBoundsCurrentX) (global.get $svgBoundsCurrentY))
+    (call $svgBoundsDirections (local.get $sx) (local.get $sy)
+      (f64.neg (global.get $svgBoundsAxisMinimum)) (f64.neg (global.get $svgBoundsAxisMaximum))))
+
+  (func $svgBoundsCubicValue (param $start f64) (param $first f64) (param $second f64) (param $end f64) (param $parameter f64)
+    (local $inverse f64) (local $value f64)
+    (if (i32.eqz (i32.and (f64.gt (local.get $parameter) (f64.const 0)) (f64.lt (local.get $parameter) (f64.const 1)))) (then (return)))
+    (local.set $inverse (f64.sub (f64.const 1) (local.get $parameter)))
+    (local.set $value (f64.add
+      (f64.mul (f64.mul (f64.mul (local.get $inverse) (local.get $inverse)) (local.get $inverse)) (local.get $start))
+      (f64.add
+        (f64.mul (f64.mul (f64.mul (f64.mul (f64.const 3) (local.get $inverse)) (local.get $inverse)) (local.get $parameter)) (local.get $first))
+        (f64.add
+          (f64.mul (f64.mul (f64.mul (f64.mul (f64.const 3) (local.get $inverse)) (local.get $parameter)) (local.get $parameter)) (local.get $second))
+          (f64.mul (f64.mul (f64.mul (local.get $parameter) (local.get $parameter)) (local.get $parameter)) (local.get $end))))))
+    (global.set $svgBoundsAxisMinimum (f64.min (global.get $svgBoundsAxisMinimum) (local.get $value)))
+    (global.set $svgBoundsAxisMaximum (f64.max (global.get $svgBoundsAxisMaximum) (local.get $value))))
+  (func $svgBoundsCubicAxis (param $start f64) (param $first f64) (param $second f64) (param $end f64)
+    (local $quadratic f64) (local $linear f64) (local $constant f64) (local $discriminant f64) (local $root f64)
+    (global.set $svgBoundsAxisMinimum (f64.min (local.get $start) (local.get $end)))
+    (global.set $svgBoundsAxisMaximum (f64.max (local.get $start) (local.get $end)))
+    (local.set $quadratic (f64.add (f64.sub (f64.mul (f64.const 3) (f64.sub (local.get $first) (local.get $second))) (local.get $start)) (local.get $end)))
+    (local.set $linear (f64.mul (f64.const 2) (f64.add (f64.sub (local.get $start) (f64.mul (f64.const 2) (local.get $first))) (local.get $second))))
+    (local.set $constant (f64.sub (local.get $first) (local.get $start)))
+    (if (f64.eq (local.get $quadratic) (f64.const 0)) (then
+      (if (f64.ne (local.get $linear) (f64.const 0)) (then
+        (call $svgBoundsCubicValue (local.get $start) (local.get $first) (local.get $second) (local.get $end)
+          (f64.div (f64.neg (local.get $constant)) (local.get $linear)))))
+      (return)))
+    (local.set $discriminant (f64.sub (f64.mul (local.get $linear) (local.get $linear))
+      (f64.mul (f64.const 4) (f64.mul (local.get $quadratic) (local.get $constant)))))
+    (if (f64.lt (local.get $discriminant) (f64.const 0)) (then (return)))
+    (local.set $root (f64.mul (f64.const -0.5)
+      (f64.add (local.get $linear) (f64.copysign (f64.sqrt (local.get $discriminant)) (local.get $linear)))))
+    (call $svgBoundsCubicValue (local.get $start) (local.get $first) (local.get $second) (local.get $end)
+      (f64.div (local.get $root) (local.get $quadratic)))
+    (if (f64.ne (local.get $root) (f64.const 0)) (then
+      (call $svgBoundsCubicValue (local.get $start) (local.get $first) (local.get $second) (local.get $end)
+        (f64.div (local.get $constant) (local.get $root))))))
+  (func $cubicTo (param $firstX f64) (param $firstY f64) (param $secondX f64) (param $secondY f64) (param $x f64) (param $y f64)
+    (if (global.get $svgPathTextCapture) (then (call $svgPathCaptureCubic (local.get $firstX) (local.get $firstY)
+      (local.get $secondX) (local.get $secondY) (local.get $x) (local.get $y))))
+    (if (global.get $svgHitCapture) (then
+      (call $svgHitCubic (global.get $svgBoundsCurrentX) (global.get $svgBoundsCurrentY)
+        (local.get $firstX) (local.get $firstY) (local.get $secondX) (local.get $secondY)
+        (local.get $x) (local.get $y) (i32.const 0))))
+    (call $svgBoundsCubicAxis (global.get $svgBoundsCurrentX) (local.get $firstX) (local.get $secondX) (local.get $x))
+    (global.set $svgBoundsMinimumX (f64.min (global.get $svgBoundsMinimumX) (global.get $svgBoundsAxisMinimum)))
+    (global.set $svgBoundsMaximumX (f64.max (global.get $svgBoundsMaximumX) (global.get $svgBoundsAxisMaximum)))
+    (call $svgBoundsCubicAxis (global.get $svgBoundsCurrentY) (local.get $firstY) (local.get $secondY) (local.get $y))
+    (global.set $svgBoundsMinimumY (f64.min (global.get $svgBoundsMinimumY) (global.get $svgBoundsAxisMinimum)))
+    (global.set $svgBoundsMaximumY (f64.max (global.get $svgBoundsMaximumY) (global.get $svgBoundsAxisMaximum)))
+    (call $svgBoundsCurveDirections (local.get $firstX) (local.get $firstY) (local.get $secondX) (local.get $secondY)
+      (local.get $x) (local.get $y))
+    (call $svgBoundsLineTo (local.get $x) (local.get $y)))
+
+  ;; The pseudo-angle in [0, 4) from the start of the last arc to the
+  ;; direction ($x, $y) on its unit circle, turning in its sweep direction:
+  ;; 0 at the start, 2 half a turn on, increasing with the angle.
+  (func $svgBoundsArcTurn (param $x f64) (param $y f64) (result f64)
+    (local $cross f64) (local $dot f64) (local $sum f64)
+    (local.set $cross (f64.sub (f64.mul (global.get $svgArcStartX) (local.get $y)) (f64.mul (global.get $svgArcStartY) (local.get $x))))
+    (if (i32.eqz (global.get $svgArcSweepFlag)) (then (local.set $cross (f64.neg (local.get $cross)))))
+    (local.set $dot (f64.add (f64.mul (global.get $svgArcStartX) (local.get $x)) (f64.mul (global.get $svgArcStartY) (local.get $y))))
+    (local.set $sum (f64.add (f64.abs (local.get $cross)) (f64.abs (local.get $dot))))
+    (if (result f64) (f64.ge (local.get $cross) (f64.const 0))
+      (then (f64.sub (f64.const 1) (f64.div (local.get $dot) (local.get $sum))))
+      (else (f64.add (f64.const 3) (f64.div (local.get $dot) (local.get $sum))))))
+  ;; The arc's bounds without trigonometry: its end points, and each extreme
+  ;; of its ellipse whose direction on the unit circle lies on the arc. The
+  ;; x of the ellipse is cx + Ax cos t + Bx sin t, extreme at the direction
+  ;; ±(Ax, Bx) with the value cx ± sqrt(Ax² + Bx²); y likewise with Ay, By.
+  (func $arcTo
+    (param $centerX f64) (param $centerY f64) (param $axisAX f64) (param $axisAY f64) (param $axisBX f64) (param $axisBY f64)
+    (param $start f64) (param $sweep f64) (param $x f64) (param $y f64)
+    (local $end f64) (local $extent f64) (local $sign f64)
+    (if (global.get $svgPathTextCapture) (then (call $svgPathCaptureArc (local.get $centerX) (local.get $centerY)
+      (local.get $axisAX) (local.get $axisAY) (local.get $axisBX) (local.get $axisBY) (local.get $start) (local.get $sweep)
+      (local.get $x) (local.get $y))))
+    (if (global.get $svgHitCapture) (then
+      (call $svgHitArc (local.get $centerX) (local.get $centerY) (local.get $axisAX) (local.get $axisAY)
+        (local.get $axisBX) (local.get $axisBY) (local.get $start) (local.get $sweep) (local.get $x) (local.get $y))))
+    (local.set $end (call $svgBoundsArcTurn (global.get $svgArcEndX) (global.get $svgArcEndY)))
+    (local.set $extent (f64.sqrt (f64.add (f64.mul (local.get $axisAX) (local.get $axisAX)) (f64.mul (local.get $axisBX) (local.get $axisBX)))))
+    (if (f64.le (call $svgBoundsArcTurn (local.get $axisAX) (local.get $axisBX)) (local.get $end))
+      (then (global.set $svgBoundsMaximumX (f64.max (global.get $svgBoundsMaximumX) (f64.add (local.get $centerX) (local.get $extent))))))
+    (if (f64.le (call $svgBoundsArcTurn (f64.neg (local.get $axisAX)) (f64.neg (local.get $axisBX))) (local.get $end))
+      (then (global.set $svgBoundsMinimumX (f64.min (global.get $svgBoundsMinimumX) (f64.sub (local.get $centerX) (local.get $extent))))))
+    (local.set $extent (f64.sqrt (f64.add (f64.mul (local.get $axisAY) (local.get $axisAY)) (f64.mul (local.get $axisBY) (local.get $axisBY)))))
+    (if (f64.le (call $svgBoundsArcTurn (local.get $axisAY) (local.get $axisBY)) (local.get $end))
+      (then (global.set $svgBoundsMaximumY (f64.max (global.get $svgBoundsMaximumY) (f64.add (local.get $centerY) (local.get $extent))))))
+    (if (f64.le (call $svgBoundsArcTurn (f64.neg (local.get $axisAY)) (f64.neg (local.get $axisBY))) (local.get $end))
+      (then (global.set $svgBoundsMinimumY (f64.min (global.get $svgBoundsMinimumY) (f64.sub (local.get $centerY) (local.get $extent))))))
+    ;; The directions at the ends: the derivative B cos t - A sin t at the
+    ;; start (u) and the end (v), against it for a negative sweep.
+    (local.set $sign (select (f64.const 1) (f64.const -1) (global.get $svgArcSweepFlag)))
+    (call $svgBoundsDirections
+      (f64.mul (local.get $sign) (f64.sub (f64.mul (local.get $axisBX) (global.get $svgArcStartX)) (f64.mul (local.get $axisAX) (global.get $svgArcStartY))))
+      (f64.mul (local.get $sign) (f64.sub (f64.mul (local.get $axisBY) (global.get $svgArcStartX)) (f64.mul (local.get $axisAY) (global.get $svgArcStartY))))
+      (f64.mul (local.get $sign) (f64.sub (f64.mul (local.get $axisBX) (global.get $svgArcEndX)) (f64.mul (local.get $axisAX) (global.get $svgArcEndY))))
+      (f64.mul (local.get $sign) (f64.sub (f64.mul (local.get $axisBY) (global.get $svgArcEndX)) (f64.mul (local.get $axisAY) (global.get $svgArcEndY)))))
+    (call $svgBoundsLineTo (local.get $x) (local.get $y)))
+
+  ;; The length of the valid prefix of path data at $path (SVG 2, "Error
+  ;; handling in path data": render up to the command that holds the error).
+  ;; Data that the reader refuses at its start, or whose prefix the reader
+  ;; still refuses without moving it, has no command to draw: 0.
+  (func $svgPathValidLength (param $path i32) (param $length i32) (result i32)
+    (local $prefix i32)
+    (global.set $verbBase (local.get $path))
+    (block $parsed (loop $truncate
+      (br_if $parsed (i32.ge_s (call $parsePath (local.get $length)
+        (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 0.01))
+        (i32.const 0)))
+      (local.set $prefix (call $pathValidPrefixRead))
+      (if (i32.ge_u (local.get $prefix) (local.get $length)) (then (return (i32.const 0))))
+      (local.set $length (local.get $prefix))
+      (br $truncate)))
+    (local.get $length))
+
+  ;; The bounds of a path,
+  ;; f32 values held as f64: the box of the segments of the $length bytes
+  ;; of path data at $path; for a stroke ($kind 1) the box grown on each
+  ;; side by w/2 (w/2 × sqrt 2 for a square cap), and with a miter join the
+  ;; tip of each miter within the limit ($svgBoundsMiterTip): it holds
+  ;; every join, cap and dash. Zero for no segment, a fill ($kind 0) whose
+  ;; box has no area, or a stroke whose width is not above 0; a $kind 2
+  ;; centerline (a non-scaling stroke's, path-resources.watpart) keeps a
+  ;; zero extent, as a straight line has. Returns the segment count, or
+  ;; the reader's negative status.
+  (global $svgPathBoundsMinimumX (mut f64) (f64.const 0))
+  (global $svgPathBoundsMinimumY (mut f64) (f64.const 0))
+  (global $svgPathBoundsMaximumX (mut f64) (f64.const 0))
+  (global $svgPathBoundsMaximumY (mut f64) (f64.const 0))
+  (func $svgPathBounds (param $path i32) (param $length i32) (param $kind i32) (param $width f32) (param $cap i32)
+    (param $join i32) (param $miter f32) (result i32)
+    (local $segments i32) (local $visible i32) (local $outset f64)
+    (global.set $verbBase (local.get $path))
+    (global.set $svgBoundsTipMinimumX (f64.const inf))
+    (global.set $svgBoundsTipMinimumY (f64.const inf))
+    (global.set $svgBoundsTipMaximumX (f64.const -inf))
+    (global.set $svgBoundsTipMaximumY (f64.const -inf))
+    (global.set $svgBoundsMiterWidth (f64.promote_f32 (local.get $width)))
+    (global.set $svgBoundsMiterLimit (select (f64.promote_f32 (local.get $miter)) (f64.const 0)
+      (i32.and (i32.eq (local.get $kind) (i32.const 1)) (i32.eqz (local.get $join)))))
+    (local.set $segments (call $parsePath (local.get $length)
+      (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 0.01)))
+    (global.set $svgBoundsMiterLimit (f64.const 0))
+    (global.set $svgPathBoundsMinimumX (f64.const 0))
+    (global.set $svgPathBoundsMinimumY (f64.const 0))
+    (global.set $svgPathBoundsMaximumX (f64.const 0))
+    (global.set $svgPathBoundsMaximumY (f64.const 0))
+    (if (i32.le_s (local.get $segments) (i32.const 0)) (then (return (local.get $segments))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then
+        (local.set $visible (f64.gt (f64.promote_f32 (local.get $width)) (f64.const 0)))
+        (local.set $outset (f64.mul (f64.promote_f32 (local.get $width)) (f64.const 0.5)))
+        (if (i32.eq (local.get $cap) (i32.const 2))
+          (then (local.set $outset (f64.mul (local.get $outset) (f64.const 1.4142135623730951))))))
+      (else
+        (local.set $visible (if (result i32) (i32.eq (local.get $kind) (i32.const 2))
+          (then (i32.and (f64.ge (global.get $svgBoundsMaximumX) (global.get $svgBoundsMinimumX))
+            (f64.ge (global.get $svgBoundsMaximumY) (global.get $svgBoundsMinimumY))))
+          (else (i32.and (f64.gt (global.get $svgBoundsMaximumX) (global.get $svgBoundsMinimumX))
+            (f64.gt (global.get $svgBoundsMaximumY) (global.get $svgBoundsMinimumY))))))))
+    (if (local.get $visible) (then
+      (global.set $svgPathBoundsMinimumX (f64.promote_f32 (f32.demote_f64
+        (f64.min (f64.sub (global.get $svgBoundsMinimumX) (local.get $outset)) (global.get $svgBoundsTipMinimumX)))))
+      (global.set $svgPathBoundsMinimumY (f64.promote_f32 (f32.demote_f64
+        (f64.min (f64.sub (global.get $svgBoundsMinimumY) (local.get $outset)) (global.get $svgBoundsTipMinimumY)))))
+      (global.set $svgPathBoundsMaximumX (f64.promote_f32 (f32.demote_f64
+        (f64.max (f64.add (global.get $svgBoundsMaximumX) (local.get $outset)) (global.get $svgBoundsTipMaximumX)))))
+      (global.set $svgPathBoundsMaximumY (f64.promote_f32 (f32.demote_f64
+        (f64.max (f64.add (global.get $svgBoundsMaximumY) (local.get $outset)) (global.get $svgBoundsTipMaximumY)))))))
+    (local.get $segments))
+
+  ;; The bounds of the valid prefix of path data (see $svgPathBounds) as
+  ;; four f32 at $destination: minimum x, minimum y, maximum x, maximum y.
+  (func $svgPathBoundsWrite (param $path i32) (param $length i32) (param $kind i32) (param $width f32)
+    (param $cap i32) (param $join i32) (param $miter f32) (param $destination i32)
+    (drop (call $svgPathBounds (local.get $path) (call $svgPathValidLength (local.get $path) (local.get $length))
+      (local.get $kind) (local.get $width) (local.get $cap) (local.get $join) (local.get $miter)))
+    (f32.store (local.get $destination) (f32.demote_f64 (global.get $svgPathBoundsMinimumX)))
+    (f32.store offset=4 (local.get $destination) (f32.demote_f64 (global.get $svgPathBoundsMinimumY)))
+    (f32.store offset=8 (local.get $destination) (f32.demote_f64 (global.get $svgPathBoundsMaximumX)))
+    (f32.store offset=12 (local.get $destination) (f32.demote_f64 (global.get $svgPathBoundsMaximumY))))
+
+  ;; Registry bounds: those of the entry's path ($svgPathBounds), at which
+  ;; the host places the path's distance field. A stroke stays unsupplied:
+  ;; its metric entry measures its outline (path-publication.watpart).
+  (func $svgPathMeasure (param $entry i32) (result i32)
+    (local $segments i32)
+    (local.set $segments (call $svgPathBounds (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+      (i32.load offset=12 (local.get $entry)) (f32.load offset=16 (local.get $entry)) (i32.load offset=20 (local.get $entry))
+      (i32.load offset=24 (local.get $entry)) (f32.load offset=28 (local.get $entry))))
+    (if (i32.lt_s (local.get $segments) (i32.const 0)) (then
+      (call $setError (i32.const 9) (i32.const 0x036af900) (i32.const 46)
+        (call $pathErrorOffsetRead) (i32.load offset=4 (local.get $entry)))
+      (return (i32.const 0))))
+    (f64.store offset=48 (local.get $entry) (global.get $svgPathBoundsMinimumX))
+    (f64.store offset=56 (local.get $entry) (global.get $svgPathBoundsMinimumY))
+    (f64.store offset=64 (local.get $entry) (global.get $svgPathBoundsMaximumX))
+    (f64.store offset=72 (local.get $entry) (global.get $svgPathBoundsMaximumY))
+    (i32.store offset=44 (local.get $entry) (i32.ne (i32.load offset=12 (local.get $entry)) (i32.const 1)))
+    (i32.const 1))

@@ -1,0 +1,1387 @@
+  ;; The block formatting commands of the Editing API
+  ;; (https://w3c.github.io/editing/docs/execCommand/, "Block formatting
+  ;; commands"; design/interaction.md, "Editing commands"): formatBlock,
+  ;; indent, outdent, insertOrderedList, insertUnorderedList, justifyLeft,
+  ;; justifyCenter, justifyRight, justifyFull, insertHorizontalRule,
+  ;; insertImage, insertHTML and defaultParagraphSeparator, their states,
+  ;; indeterminacies and values. The steps follow the API's algorithms as its
+  ;; WPT data (editing/data/) records them; formatBlock takes Chrome's names.
+  ;; A range that the API makes ("block-extend") is a live Range record
+  ;; (kind 48) that the live range steps keep current while the command
+  ;; changes the tree; the step that makes it frees it. "Delete the
+  ;; selection" deletes as the delete command does in Sandom
+  ;; ($editDeleteRange, Chrome's deletion).
+
+  ;; The codes of the block commands in the command table (editing.watpart).
+  (global $CMD_INSERTHTML i32 (i32.const 2))
+  (global $CMD_FORMATBLOCK i32 (i32.const 24))
+  (global $CMD_INDENT i32 (i32.const 25))
+  (global $CMD_OUTDENT i32 (i32.const 26))
+  (global $CMD_INSERTORDEREDLIST i32 (i32.const 27))
+  (global $CMD_INSERTUNORDEREDLIST i32 (i32.const 28))
+  (global $CMD_JUSTIFYLEFT i32 (i32.const 29))
+  (global $CMD_JUSTIFYFULL i32 (i32.const 32))
+  (global $CMD_INSERTHORIZONTALRULE i32 (i32.const 33))
+  (global $CMD_INSERTIMAGE i32 (i32.const 34))
+  (global $CMD_DEFAULTPARAGRAPHSEPARATOR i32 (i32.const 35))
+
+  ;; formatBlock's names: Chrome's (the API's formattable block names and
+  ;; article, aside, blockquote, footer, header, hgroup, main, nav and
+  ;; section); the names of its value add dl.
+  (data (i32.const 0x036c0000)
+    "\07address\07article\05aside\0ablockquote\02dd\03div\02dt\06footer\02h1\02h2\02h3\02h4\02h5\02h6"
+    "\06header\06hgroup\04main\03nav\01p\03pre\07section\00")
+  (data (i32.const 0x036c0080)
+    "\07address\07article\05aside\0ablockquote\02dd\03div\02dl\02dt\06footer\02h1\02h2\02h3\02h4\02h5\02h6"
+    "\06header\06hgroup\04main\03nav\01p\03pre\07section\00")
+  ;; Non-list single-line containers, and the list ones.
+  (data (i32.const 0x036c0100) "\07address\03div\02h1\02h2\02h3\02h4\02h5\02h6\07listing\01p\03pre\03xmp\00")
+  (data (i32.const 0x036c0140) "\02li\02dt\02dd\00")
+  (data (i32.const 0x036c0150) "\02ol\02ul\00")
+  ;; The elements that justify removes when they have no attributes.
+  (data (i32.const 0x036c0158) "\03div\04span\06center\00")
+  (data (i32.const 0x036c0170) "blockquote")
+  (data (i32.const 0x036c0180) "hr")
+  (data (i32.const 0x036c0184) "src")
+  (data (i32.const 0x036c0188) "align")
+  (data (i32.const 0x036c0190) "dir")
+  (data (i32.const 0x036c0194) "center")
+  (data (i32.const 0x036c019c) "textAlign")
+  (data (i32.const 0x036c01a8) "margin")
+  (data (i32.const 0x036c01b0) "padding")
+  (data (i32.const 0x036c01b8) "border")
+  (data (i32.const 0x036c01c0) "reversed")
+  (data (i32.const 0x036c01c8) "start")
+  (data (i32.const 0x036c01d0) "type")
+  (data (i32.const 0x036c01d4) "rtl")
+  (data (i32.const 0x036c01d8) "direction")
+  (data (i32.const 0x036c01e4) "auto")
+  (data (i32.const 0x036c01e8) "end")
+  (data (i32.const 0x036c01f0) "-webkit-")
+  (data (i32.const 0x036c01f8) "-moz-")
+  ;; The alignment values by code: 0 left, 1 center, 2 right, 3 justify
+  ;; (the order of justifyLeft, justifyCenter, justifyRight, justifyFull).
+  (data (i32.const 0x036c0200) "\04left\06center\05right\07justify\00")
+  (data (i32.const 0x036c0220) "text-align: ")
+  ;; The commands whose values "record the values" keeps, in the API's
+  ;; order: subscript, bold, fontName, fontSize, foreColor, hiliteColor,
+  ;; italic, strikethrough, underline.
+  (data (i32.const 0x036c0230) "\0c\08\11\12\0e\10\09\0b\0a")
+
+  ;; The entry at position $index of name list $list.
+  (func $editNameAt (param $list i32) (param $index i32) (result i32 i32)
+    (block $done (loop $names
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $list (i32.add (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (br $names)))
+    (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list)))
+  ;; Whether style declaration $declaration's IDL name begins with the
+  ;; $length bytes at $prefix.
+  (func $editDeclarationStarts (param $declaration i32) (param $prefix i32) (param $length i32) (result i32)
+    (if (i32.lt_u (i32.load offset=8 (local.get $declaration)) (local.get $length)) (then (return (i32.const 0))))
+    (call $stringsEqual (i32.load offset=4 (local.get $declaration)) (local.get $length) (local.get $prefix) (local.get $length)))
+  ;; The API's "indentation element": a blockquote, or a div whose style
+  ;; attribute sets margin or a margin longhand.
+  (func $editIsIndentation (param $index i32) (result i32)
+    (local $declaration i32)
+    (if (call $editIsNamed (local.get $index) (i32.const 0x036c0170) (i32.const 10)) (then (return (i32.const 1))))
+    (if (i32.eqz (call $editIsNamed (local.get $index) (i32.const 0x036be308) (i32.const 3))) (then (return (i32.const 0))))
+    (local.set $declaration (i32.load offset=120 (call $slotNode (local.get $index))))
+    (block $done (loop $declarations
+      (br_if $done (i32.eqz (local.get $declaration)))
+      (if (call $editDeclarationStarts (local.get $declaration) (i32.const 0x036c01a8) (i32.const 6)) (then (return (i32.const 1))))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br $declarations)))
+    (i32.const 0))
+  ;; The API's "simple indentation element": an indentation element whose
+  ;; attributes are style and dir only, and whose style attribute sets
+  ;; margin, border and padding properties only.
+  (func $editIsSimpleIndentation (param $index i32) (result i32)
+    (local $attribute i32) (local $declaration i32)
+    (if (i32.eqz (call $editIsIndentation (local.get $index))) (then (return (i32.const 0))))
+    (local.set $attribute (i32.load offset=84 (call $slotNode (local.get $index))))
+    (block $done (loop $attributes
+      (br_if $done (i32.eqz (local.get $attribute)))
+      (if (i32.eqz (i32.or
+          (call $stringsEqual (i32.load offset=4 (local.get $attribute)) (i32.load offset=8 (local.get $attribute)) (i32.const 0x036bf438) (i32.const 5))
+          (call $stringsEqual (i32.load offset=4 (local.get $attribute)) (i32.load offset=8 (local.get $attribute)) (i32.const 0x036c0190) (i32.const 3))))
+        (then (return (i32.const 0))))
+      (local.set $attribute (i32.load (local.get $attribute)))
+      (br $attributes)))
+    (local.set $declaration (i32.load offset=120 (call $slotNode (local.get $index))))
+    (block $done (loop $declarations
+      (br_if $done (i32.eqz (local.get $declaration)))
+      (if (i32.eqz (i32.or (call $editDeclarationStarts (local.get $declaration) (i32.const 0x036c01a8) (i32.const 6))
+          (i32.or (call $editDeclarationStarts (local.get $declaration) (i32.const 0x036c01b0) (i32.const 7))
+            (call $editDeclarationStarts (local.get $declaration) (i32.const 0x036c01b8) (i32.const 6)))))
+        (then (return (i32.const 0))))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br $declarations)))
+    (i32.const 1))
+  (func $editIsList (param $index i32) (result i32)
+    (call $editIsNamedIn (local.get $index) (i32.const 0x036c0150)))
+  (func $editIsLi (param $index i32) (result i32)
+    (call $editIsNamed (local.get $index) (i32.const 0x036be318) (i32.const 2)))
+  (func $editIsNonListSingleLine (param $index i32) (result i32)
+    (call $editIsNamedIn (local.get $index) (i32.const 0x036c0100)))
+  (func $editIsSingleLine (param $index i32) (result i32)
+    (i32.or (call $editIsNonListSingleLine (local.get $index)) (call $editIsNamedIn (local.get $index) (i32.const 0x036c0140))))
+  (func $editIsProhibitedParagraphChild (param $index i32) (result i32)
+    (call $editIsNamedIn (local.get $index) (i32.const 0x036bf120)))
+  ;; Whether a descendant of $index is a prohibited paragraph child ($kind
+  ;; 0), an HTML element named by the $length bytes at $pointer (1), or
+  ;; editable (2).
+  (func $editHasDescendant (param $index i32) (param $kind i32) (param $pointer i32) (param $length i32) (result i32)
+    (local $node i32) (local $stop i32)
+    (local.set $stop (call $editNextNodeDescendants (local.get $index)))
+    (local.set $node (call $editNextNode (local.get $index)))
+    (block $done (loop $nodes
+      (br_if $done (i32.or (i32.eqz (local.get $node)) (i32.eq (local.get $node) (local.get $stop))))
+      (if (i32.eqz (local.get $kind)) (then (if (call $editIsProhibitedParagraphChild (local.get $node)) (then (return (i32.const 1))))))
+      (if (i32.eq (local.get $kind) (i32.const 1))
+        (then (if (call $editIsNamed (local.get $node) (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))))
+      (if (i32.eq (local.get $kind) (i32.const 2)) (then (if (call $editIsEditable (local.get $node)) (then (return (i32.const 1))))))
+      (local.set $node (call $editNextNode (local.get $node)))
+      (br $nodes)))
+    (i32.const 0))
+  (func $editHasProhibitedDescendant (param $index i32) (result i32)
+    (call $editHasDescendant (local.get $index) (i32.const 0) (i32.const 0) (i32.const 0)))
+  ;; The default single-line container name of the document of $of (the
+  ;; defaultParagraphSeparator): p or div.
+  (func $editSeparatorName (param $of i32) (result i32 i32)
+    (if (result i32 i32) (call $editSeparatorP (local.get $of))
+      (then (i32.const 0x036be310) (i32.const 1))
+      (else (i32.const 0x036be308) (i32.const 3))))
+  ;; A list of the one node $node.
+  (func $editListOf (param $node i32) (result i32)
+    (local $list i32)
+    (local.set $list (call $editListNew))
+    (call $editListPush (local.get $list) (local.get $node))
+    (local.get $list))
+  ;; The nearest inclusive ancestor container of $a that holds $b.
+  (func $editCommonAncestor (param $a i32) (param $b i32) (result i32)
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $a)))
+      (br_if $done (call $liveInclusiveAncestor (local.get $a) (local.get $b)))
+      (local.set $a (call $editParent (local.get $a)))
+      (br $up)))
+    (local.get $a))
+
+  ;; The API's "record the values" of node list $list: a list of (node,
+  ;; command, value pointer, value length) quadruples.
+  (func $editRecordValues (param $list i32) (result i32)
+    (local $values i32) (local $index i32) (local $k i32) (local $node i32) (local $command i32) (local $ancestor i32)
+    (local $value i32) (local $length i32)
+    (local.set $values (call $editListNew))
+    (block $done (loop $nodes
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $list))))
+      (local.set $node (call $editListGet (local.get $list) (local.get $index)))
+      (local.set $k (i32.const 0))
+      (block $commands (loop $each
+        (br_if $commands (i32.ge_u (local.get $k) (i32.const 9)))
+        (local.set $command (i32.load8_u (i32.add (i32.const 0x036c0230) (local.get $k))))
+        (local.set $ancestor (call $editValueAncestor (local.get $node) (local.get $command)))
+        (if (local.get $ancestor)
+          (then (call $editSpecified (local.get $ancestor) (local.get $command)) (local.set $length) (local.set $value))
+          (else (local.set $value (i32.const 0)) (local.set $length (i32.const -1))))
+        (call $editListPush (local.get $values) (local.get $node))
+        (call $editListPush (local.get $values) (local.get $command))
+        (call $editListPush (local.get $values) (local.get $value))
+        (call $editListPush (local.get $values) (local.get $length))
+        (local.set $k (i32.add (local.get $k) (i32.const 1)))
+        (br $each)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $nodes)))
+    (local.get $values))
+  ;; The nearest inclusive ancestor element of $node (from its parent when
+  ;; it is no element) whose specified command value for $command is not
+  ;; null, or 0.
+  (func $editValueAncestor (param $node i32) (param $command i32) (result i32)
+    (local $ancestor i32)
+    (local.set $ancestor (local.get $node))
+    (if (i32.ne (call $editNodeType (local.get $ancestor)) (i32.const 1))
+      (then (local.set $ancestor (call $editParent (local.get $ancestor)))))
+    (block $done (loop $up
+      (br_if $done (i32.ne (call $editNodeType (local.get $ancestor)) (i32.const 1)))
+      (br_if $done (i32.eqz (call $editSpecifiedIsNull (local.get $ancestor) (local.get $command))))
+      (local.set $ancestor (call $editParent (local.get $ancestor)))
+      (br $up)))
+    (select (local.get $ancestor) (i32.const 0) (i32.eq (call $editNodeType (local.get $ancestor)) (i32.const 1))))
+  ;; The API's "restore the values" from list $values.
+  (func $editRestoreValues (param $values i32)
+    (local $index i32) (local $node i32) (local $command i32) (local $value i32) (local $length i32) (local $ancestor i32)
+    (block $done (loop $triples
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $values))))
+      (local.set $node (call $editListGet (local.get $values) (local.get $index)))
+      (local.set $command (call $editListGet (local.get $values) (i32.add (local.get $index) (i32.const 1))))
+      (local.set $value (call $editListGet (local.get $values) (i32.add (local.get $index) (i32.const 2))))
+      (local.set $length (call $editListGet (local.get $values) (i32.add (local.get $index) (i32.const 3))))
+      (local.set $index (i32.add (local.get $index) (i32.const 4)))
+      (local.set $ancestor (call $editValueAncestor (local.get $node) (local.get $command)))
+      (if (i32.and (i32.lt_s (local.get $length) (i32.const 0)) (i32.ne (local.get $ancestor) (i32.const 0)))
+        (then (call $editPushDownValues (local.get $node) (local.get $command) (i32.const 0) (i32.const -1)))
+        (else
+          (if (if (result i32) (local.get $ancestor)
+                (then (i32.eqz (call $editEquivalent (local.get $command)
+                  (call $editSpecified (local.get $ancestor) (local.get $command)) (local.get $value) (local.get $length))))
+                (else (i32.ge_s (local.get $length) (i32.const 0))))
+            (then (call $editForceValue (local.get $node) (local.get $command) (local.get $value) (local.get $length))))))
+      (br $triples))))
+
+  ;; The API's "fix disallowed ancestors" of $node.
+  (func $editFixDisallowedAncestors (param $node i32)
+    (local $ancestor i32) (local $allowed i32) (local $list i32) (local $values i32) (local $children i32) (local $index i32)
+    (local $child i32)
+    (if (i32.eqz (call $editIsEditable (local.get $node))) (then (return)))
+    (local.set $ancestor (call $editParent (local.get $node)))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $ancestor)))
+      (if (i32.and (call $editSameHost (local.get $node) (local.get $ancestor))
+          (call $editAllowedChild (local.get $node) (i32.const 0) (i32.const 0) (local.get $ancestor) (i32.const 0) (i32.const 0)))
+        (then (local.set $allowed (i32.const 1)) (br $done)))
+      (local.set $ancestor (call $editParent (local.get $ancestor)))
+      (br $up)))
+    (if (i32.eqz (local.get $allowed))
+      (then
+        (if (call $editIsNamedIn (local.get $node) (i32.const 0x036bf6b8))
+          (then (drop (call $editWrap (call $editListOf (local.get $node)) (global.get $EDIT_WRAP_DL))) (return)))
+        (if (i32.eqz (call $editAllowedChild (i32.const 0) (i32.const 0x036be310) (i32.const 1)
+            (call $editHostOfNode (local.get $node)) (i32.const 0) (i32.const 0)))
+          (then (return)))
+        (if (i32.eqz (call $editIsProhibitedParagraphChild (local.get $node))) (then (return)))
+        (local.set $node (call $editSetTagName (local.get $node) (call $editSeparatorName (local.get $node))))
+        (call $editFixDisallowedAncestors (local.get $node))
+        (local.set $children (call $editChildren (local.get $node)))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $children))))
+          (local.set $child (call $editListGet (local.get $children) (local.get $index)))
+          (if (call $editIsProhibitedParagraphChild (local.get $child))
+            (then
+              (local.set $list (call $editListOf (local.get $child)))
+              (local.set $values (call $editRecordValues (local.get $list)))
+              (call $editSplitParent (local.get $list))
+              (call $editRestoreValues (local.get $values))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $each)))
+        (return)))
+    (local.set $list (call $editListOf (local.get $node)))
+    (local.set $values (call $editRecordValues (local.get $list)))
+    (block $done (loop $split
+      (br_if $done (call $editAllowedChild (local.get $node) (i32.const 0) (i32.const 0) (call $editParent (local.get $node)) (i32.const 0) (i32.const 0)))
+      (br_if $done (i32.eqz (call $editIsEditable (call $editParent (local.get $node)))))
+      (call $editSplitParent (local.get $list))
+      (br $split)))
+    (call $editRestoreValues (local.get $values)))
+  ;; Whether element $index has an ol or ul child.
+  (func $editHasListChild (param $index i32) (result i32)
+    (local $child i32)
+    (local.set $child (call $editFirstChild (local.get $index)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $editIsList (local.get $child)) (then (return (i32.const 1))))
+      (local.set $child (call $editNextSibling (local.get $child)))
+      (br $children)))
+    (i32.const 0))
+  ;; The API's "normalize sublists" of $item.
+  (func $editNormalizeSublists (param $item i32)
+    (local $newItem i32) (local $child i32) (local $parent i32)
+    (if (i32.eqz (call $editIsLi (local.get $item))) (then (return)))
+    (if (i32.eqz (call $editIsEditable (local.get $item))) (then (return)))
+    (if (i32.eqz (call $editIsEditable (call $editParent (local.get $item)))) (then (return)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (call $editHasListChild (local.get $item))))
+      (local.set $child (call $editLastChild (local.get $item)))
+      (local.set $parent (call $editParent (local.get $item)))
+      (if (i32.or (call $editIsList (local.get $child))
+          (i32.and (i32.eqz (local.get $newItem))
+            (i32.and (i32.eq (call $editNodeType (local.get $child)) (i32.const 3)) (call $editDataSpaces (local.get $child) (i32.const 1)))))
+        (then
+          (local.set $newItem (i32.const 0))
+          (call $editMove (local.get $child) (local.get $parent) (i32.add (call $selectionChildIndex (local.get $item)) (i32.const 1))))
+        (else
+          (if (i32.eqz (local.get $newItem))
+            (then
+              (local.set $newItem (call $editNewElement (local.get $item) (i32.const 0x036be318) (i32.const 2)))
+              (call $editInsert (local.get $parent) (local.get $newItem) (call $editNextSibling (local.get $item)))))
+          (call $editMove (local.get $child) (local.get $newItem) (i32.const 0))))
+      (br $children))))
+
+  ;; A live Range record from ($sn, $so) to ($en, $eo) in the document of
+  ;; node $of (not a Document); $editRangeFree frees it. Its boundaries
+  ;; are at +40, as $editRange reads them.
+  (func $editRangeNew (param $of i32) (param $sn i32) (param $so i32) (param $en i32) (param $eo i32) (result i32)
+    (local $document i64) (local $entry i32)
+    (local.set $document (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $of)))))
+    (local.set $entry (call $continuationRequire
+      (call $continuationCreate (global.get $SELECTION_KIND_RANGE) (local.get $document) (i32.const 56)) (global.get $SELECTION_KIND_RANGE)))
+    (drop (call $selectionStore (local.get $entry) (local.get $document) (f64.const 0) (local.get $document) (f64.const 0)))
+    (call $liveLink (local.get $entry))
+    (call $liveBoundarySet (local.get $entry) (i32.const 40) (local.get $sn) (f64.convert_i32_u (local.get $so)))
+    (call $liveBoundarySet (local.get $entry) (i32.const 56) (local.get $en) (f64.convert_i32_u (local.get $eo)))
+    (local.get $entry))
+  (func $editRangeFree (param $entry i32)
+    (call $liveUnlink (local.get $entry))
+    (call $selectionDiscard (local.get $entry)))
+  ;; The nearest inclusive ancestor li of $node, or 0.
+  (func $editNearestLi (param $node i32) (result i32)
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (call $editIsLi (local.get $node)) (then (return (local.get $node))))
+      (local.set $node (call $editParent (local.get $node)))
+      (br $up)))
+    (i32.const 0))
+  ;; The API's "block-extend" of the active range: a new live range.
+  (func $editBlockExtend (result i32)
+    (local $of i32) (local $sn i32) (local $so i32) (local $en i32) (local $eo i32) (local $li i32)
+    (local.set $sn (call $editStartNode)) (local.set $so (call $editStartOffset))
+    (local.set $en (call $editEndNode)) (local.set $eo (call $editEndOffset))
+    (local.set $of (local.get $sn))
+    (local.set $li (call $editNearestLi (local.get $sn)))
+    (if (local.get $li)
+      (then (local.set $so (call $selectionChildIndex (local.get $li))) (local.set $sn (call $editParent (local.get $li)))))
+    (if (i32.eqz (call $editIsBlockStartPoint (local.get $sn) (local.get $so)))
+      (then (loop $back
+        (if (i32.eqz (local.get $so))
+          (then (local.set $so (call $selectionChildIndex (local.get $sn))) (local.set $sn (call $editParent (local.get $sn))))
+          (else (local.set $so (i32.sub (local.get $so) (i32.const 1)))))
+        (br_if $back (i32.eqz (call $editIsBlockBoundaryPoint (local.get $sn) (local.get $so)))))))
+    (block $done (loop $up
+      (br_if $done (i32.or (i32.ne (local.get $so) (i32.const 0)) (i32.eqz (call $editParent (local.get $sn)))))
+      (local.set $so (call $selectionChildIndex (local.get $sn)))
+      (local.set $sn (call $editParent (local.get $sn)))
+      (br $up)))
+    (local.set $li (call $editNearestLi (local.get $en)))
+    (if (local.get $li)
+      (then (local.set $eo (i32.add (call $selectionChildIndex (local.get $li)) (i32.const 1))) (local.set $en (call $editParent (local.get $li)))))
+    (if (i32.eqz (call $editIsBlockEndPoint (local.get $en) (local.get $eo)))
+      (then (loop $forward
+        (if (i32.eq (local.get $eo) (call $editLength (local.get $en)))
+          (then (local.set $eo (i32.add (call $selectionChildIndex (local.get $en)) (i32.const 1))) (local.set $en (call $editParent (local.get $en))))
+          (else (local.set $eo (i32.add (local.get $eo) (i32.const 1)))))
+        (br_if $forward (i32.eqz (call $editIsBlockBoundaryPoint (local.get $en) (local.get $eo)))))))
+    (block $done (loop $up
+      (br_if $done (i32.or (i32.ne (local.get $eo) (call $editLength (local.get $en))) (i32.eqz (call $editParent (local.get $en)))))
+      (local.set $eo (i32.add (call $selectionChildIndex (local.get $en)) (i32.const 1)))
+      (local.set $en (call $editParent (local.get $en)))
+      (br $up)))
+    (call $editRangeNew (local.get $of) (local.get $sn) (local.get $so) (local.get $en) (local.get $eo)))
+  ;; The nodes contained in the range of live record $entry (DOM
+  ;; "contained") that meet $condition ($editCondition), in tree order: with
+  ;; $all every one, else none inside another of the list.
+  (func $editContainedIn (param $entry i32) (param $condition i32) (param $all i32) (result i32)
+    (local $saved i32) (local $list i32) (local $node i32) (local $stop i32) (local $child i32)
+    (local.set $saved (global.get $editRange))
+    (global.set $editRange (i32.add (local.get $entry) (i32.const 40)))
+    (local.set $list (call $editListNew))
+    (local.set $node (call $editStartNode))
+    (local.set $child (i32.const 0))
+    (if (i32.eqz (call $rangeCharacterData (local.get $node)))
+      (then (local.set $child (call $rangeChildAt (local.get $node) (call $editStartOffset)))))
+    (if (local.get $child)
+      (then (local.set $node (local.get $child)))
+      (else (if (i32.eq (call $editStartOffset) (call $editLength (local.get $node)))
+        (then (local.set $node (call $editNextNodeDescendants (local.get $node))))
+        (else (local.set $node (call $editNextNode (local.get $node)))))))
+    (local.set $stop (call $editEndNode))
+    (local.set $child (i32.const 0))
+    (if (i32.eqz (call $rangeCharacterData (local.get $stop)))
+      (then (local.set $child (call $rangeChildAt (local.get $stop) (call $editEndOffset)))))
+    (local.set $stop (select (local.get $child) (call $editNextNodeDescendants (local.get $stop)) (local.get $child)))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $node)))
+      (br_if $done (i32.and (i32.ne (local.get $stop) (i32.const 0)) (i32.eqz (call $editIsBefore (local.get $node) (local.get $stop)))))
+      (if (i32.and (call $editIsContained (local.get $node)) (call $editCondition (local.get $node) (local.get $condition)))
+        (then
+          (call $editListPush (local.get $list) (local.get $node))
+          (if (i32.eqz (local.get $all))
+            (then (local.set $node (call $editNextNodeDescendants (local.get $node))) (br $nodes)))))
+      (local.set $node (call $editNextNode (local.get $node)))
+      (br $nodes)))
+    (global.set $editRange (local.get $saved))
+    (local.get $list))
+  ;; The nodes of the block-extended active range that meet $condition.
+  (func $editBlockNodes (param $condition i32) (param $all i32) (result i32)
+    (local $entry i32) (local $list i32)
+    (local.set $entry (call $editBlockExtend))
+    (local.set $list (call $editContainedIn (local.get $entry) (local.get $condition) (local.get $all)))
+    (call $editRangeFree (local.get $entry))
+    (local.get $list))
+
+  ;; The conditions of the block commands' node lists ($editCondition).
+  (global $EDIT_LISTABLE i32 (i32.const 6))
+  (global $EDIT_ALIGNED i32 (i32.const 7))
+  (global $EDIT_MISALIGNED i32 (i32.const 8))
+  (global $EDIT_FORMAT_BLOCK i32 (i32.const 9))
+  (global $EDIT_LEAF i32 (i32.const 10))
+  (global $EDIT_INDENTABLE i32 (i32.const 11))
+  (global $EDIT_OUTDENTABLE i32 (i32.const 12))
+  (global $EDIT_NAMED i32 (i32.const 13))
+  (func $editBlockCondition (param $node i32) (param $condition i32) (result i32)
+    (local $parent i32)
+    (if (i32.eqz (call $editIsEditable (local.get $node))) (then (return (i32.const 0))))
+    (local.set $parent (call $editParent (local.get $node)))
+    (if (i32.eq (local.get $condition) (global.get $EDIT_LISTABLE))
+      (then (return (i32.and (i32.eqz (call $editIsIndentation (local.get $node)))
+        (i32.or (i32.or (call $editIsList (local.get $node)) (call $editIsList (local.get $parent)))
+          (call $editAllowedChild (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0x036be318) (i32.const 2)))))))
+    (if (i32.eq (local.get $condition) (global.get $EDIT_ALIGNED))
+      (then
+        (if (i32.ne (call $editNodeType (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+        (return (i32.or (i32.or (call $editHasAttribute (local.get $node) (i32.const 0x036c0188) (i32.const 5))
+            (call $editIsNamed (local.get $node) (i32.const 0x036c0194) (i32.const 6)))
+          (call $editValueFilled (call $editInlineStyle (local.get $node) (i32.const 0x036c019c) (i32.const 9)))))))
+    (if (i32.eq (local.get $condition) (global.get $EDIT_MISALIGNED))
+      (then (return (i32.and (call $editAllowedChild (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0x036be308) (i32.const 3))
+        (i32.ne (call $editAlignmentValue (local.get $node)) (global.get $editAlignment))))))
+    (if (i32.eq (local.get $condition) (global.get $EDIT_FORMAT_BLOCK))
+      (then (return (i32.and
+        (i32.or (i32.or (call $editIsNonListSingleLine (local.get $node)) (call $editIsNamedIn (local.get $node) (i32.const 0x036bf6b8)))
+          (call $editAllowedChild (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0x036be310) (i32.const 1)))
+        (i32.eqz (call $editHasProhibitedDescendant (local.get $node)))))))
+    (if (i32.eq (local.get $condition) (global.get $EDIT_LEAF))
+      (then (return (i32.and (i32.eqz (call $editFirstChild (local.get $node))) (call $editIsVisible (local.get $node))))))
+    (if (i32.eq (local.get $condition) (global.get $EDIT_INDENTABLE))
+      (then (return (i32.or (call $editAllowedChild (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0x036be308) (i32.const 3))
+        (call $editAllowedChild (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0x036bf464) (i32.const 2))))))
+    (if (i32.eq (local.get $condition) (global.get $EDIT_OUTDENTABLE))
+      (then (return (i32.or (i32.or (call $editIsList (local.get $node)) (i32.and (call $editIsLi (local.get $node)) (call $editIsList (local.get $parent))))
+        (i32.eqz (call $editHasDescendant (local.get $node) (i32.const 2) (i32.const 0) (i32.const 0)))))))
+    (call $editIsNamed (local.get $node) (global.get $editWrapTag) (global.get $editWrapTagLength)))
+
+  ;; The API's "selection's list state": 0 none, 1 ol, 2 ul, 3 mixed, 4
+  ;; mixed ol, 5 mixed ul.
+  (func $editListState (result i32)
+    (local $list i32) (local $index i32) (local $node i32) (local $parent i32) (local $inOl i32) (local $inUl i32)
+    (local $olBelow i32) (local $ulBelow i32) (local $allOl i32) (local $allUl i32) (local $anyOl i32) (local $anyUl i32)
+    (local $hasOl i32) (local $hasUl i32)
+    (if (i32.eqz (global.get $editRange)) (then (return (i32.const 0))))
+    (local.set $list (call $editBlockNodes (global.get $EDIT_LISTABLE) (i32.const 0)))
+    (if (i32.eqz (call $editListCount (local.get $list))) (then (return (i32.const 0))))
+    (local.set $allOl (i32.const 1))
+    (local.set $allUl (i32.const 1))
+    (block $done (loop $nodes
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $list))))
+      (local.set $node (call $editListGet (local.get $list) (local.get $index)))
+      (local.set $parent (call $editParent (local.get $node)))
+      (local.set $inOl (i32.or (i32.or (call $editIsNamed (local.get $node) (i32.const 0x036bf464) (i32.const 2))
+          (call $editIsNamed (local.get $parent) (i32.const 0x036bf464) (i32.const 2)))
+        (i32.and (call $editIsLi (local.get $parent))
+          (call $editIsNamed (call $editParent (local.get $parent)) (i32.const 0x036bf464) (i32.const 2)))))
+      (local.set $inUl (i32.or (i32.or (call $editIsNamed (local.get $node) (i32.const 0x036bf468) (i32.const 2))
+          (call $editIsNamed (local.get $parent) (i32.const 0x036bf468) (i32.const 2)))
+        (i32.and (call $editIsLi (local.get $parent))
+          (call $editIsNamed (call $editParent (local.get $parent)) (i32.const 0x036bf468) (i32.const 2)))))
+      (local.set $olBelow (call $editHasDescendant (local.get $node) (i32.const 1) (i32.const 0x036bf464) (i32.const 2)))
+      (local.set $ulBelow (call $editHasDescendant (local.get $node) (i32.const 1) (i32.const 0x036bf468) (i32.const 2)))
+      (if (i32.eqz (local.get $inOl)) (then (local.set $allOl (i32.const 0))))
+      (if (i32.eqz (local.get $inUl)) (then (local.set $allUl (i32.const 0))))
+      (if (i32.or (call $editIsNamed (local.get $node) (i32.const 0x036bf464) (i32.const 2)) (local.get $olBelow)) (then (local.set $anyOl (i32.const 1))))
+      (if (i32.or (call $editIsNamed (local.get $node) (i32.const 0x036bf468) (i32.const 2)) (local.get $ulBelow)) (then (local.set $anyUl (i32.const 1))))
+      (if (i32.or (local.get $inOl) (local.get $olBelow)) (then (local.set $hasOl (i32.const 1))))
+      (if (i32.or (local.get $inUl) (local.get $ulBelow)) (then (local.set $hasUl (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $nodes)))
+    (if (i32.and (local.get $allOl) (i32.eqz (local.get $anyUl))) (then (return (i32.const 1))))
+    (if (i32.and (local.get $allUl) (i32.eqz (local.get $anyOl))) (then (return (i32.const 2))))
+    (if (i32.and (local.get $hasOl) (local.get $hasUl)) (then (return (i32.const 3))))
+    (if (local.get $hasOl) (then (return (i32.const 4))))
+    (if (local.get $hasUl) (then (return (i32.const 5))))
+    (i32.const 0))
+
+  ;; The API's "alignment value" of $node, as a code (0x036c0200).
+  (global $editAlignment (mut i32) (i32.const 0))
+  (func $editAlignmentValue (param $node i32) (result i32)
+    (local $display i32) (local $value i32) (local $length i32) (local $rtl i32) (local $code i32)
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (i32.eq (call $editNodeType (local.get $node)) (i32.const 1))
+        (then
+          (local.set $display (call $sceneDisplay (call $slotNode (local.get $node))))
+          (br_if $done (i32.and (i32.ne (local.get $display) (i32.const 2)) (i32.ne (local.get $display) (i32.const 0))))))
+      (local.set $node (call $editParent (local.get $node)))
+      (br $up)))
+    (if (i32.ne (call $editNodeType (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (call $editComputed (local.get $node) (i32.const 0x036c019c) (i32.const 9))
+    (local.set $length) (local.set $value)
+    (if (i32.lt_s (local.get $length) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $editFind (local.get $value) (local.get $length) (i32.const 0x036c01f0) (i32.const 8)))
+      (then (local.set $value (i32.add (local.get $value) (i32.const 8))) (local.set $length (i32.sub (local.get $length) (i32.const 8)))))
+    (if (i32.eqz (call $editFind (local.get $value) (local.get $length) (i32.const 0x036c01f8) (i32.const 5)))
+      (then (local.set $value (i32.add (local.get $value) (i32.const 5))) (local.set $length (i32.sub (local.get $length) (i32.const 5)))))
+    (call $editComputed (local.get $node) (i32.const 0x036c01d8) (i32.const 9))
+    (local.set $code) (local.set $rtl)
+    (local.set $rtl (call $editSame (local.get $rtl) (local.get $code) (i32.const 0x036c01d4) (i32.const 3)))
+    (if (i32.or (call $stringsEqual (local.get $value) (local.get $length) (i32.const 0x036c01c8) (i32.const 5))
+        (call $stringsEqual (local.get $value) (local.get $length) (i32.const 0x036c01e4) (i32.const 4)))
+      (then (return (select (i32.const 2) (i32.const 0) (local.get $rtl)))))
+    (if (call $stringsEqual (local.get $value) (local.get $length) (i32.const 0x036c01e8) (i32.const 3))
+      (then (return (select (i32.const 0) (i32.const 2) (local.get $rtl)))))
+    (local.set $code (call $editNameIndex (local.get $value) (local.get $length) (i32.const 0x036c0200)))
+    (select (local.get $code) (i32.const 0) (i32.ge_s (local.get $code) (i32.const 0))))
+
+  ;; The wrap modes of the block commands ($editWrap; 1 is the inline
+  ;; one): 2 an element named $editWrapTag joins, else a new one; 3 a
+  ;; simple indentation element joins, else a new blockquote; 4 a dl
+  ;; without attributes joins, else a new dl; 5 an element named
+  ;; $editWrapTag joins, else none; 6 a new li; 7 an element named
+  ;; $editWrapTag joins, else toggleLists' new list; 8 a div that aligns
+  ;; as $editAlignment joins, else a new div that sets text-align; 9
+  ;; formatBlock's: an element named $editWrapTag without attributes joins
+  ;; (none for div and p), else a new one.
+  (global $EDIT_WRAP_TAG_NEW i32 (i32.const 2))
+  (global $EDIT_WRAP_INDENT i32 (i32.const 3))
+  (global $EDIT_WRAP_DL i32 (i32.const 4))
+  (global $EDIT_WRAP_TAG i32 (i32.const 5))
+  (global $EDIT_WRAP_LI i32 (i32.const 6))
+  (global $EDIT_WRAP_LIST i32 (i32.const 7))
+  (global $EDIT_WRAP_JUSTIFY i32 (i32.const 8))
+  (global $EDIT_WRAP_FORMAT i32 (i32.const 9))
+  (global $editWrapTag (mut i32) (i32.const 0))
+  (global $editWrapTagLength (mut i32) (i32.const 0))
+  ;; toggleLists' first member of the sublist it wraps (mode 7).
+  (global $editWrapFirst (mut i32) (i32.const 0))
+  (func $editSetWrapTag (param $pointer i32) (param $length i32)
+    (global.set $editWrapTag (local.get $pointer))
+    (global.set $editWrapTagLength (local.get $length)))
+  (func $editBlockWrapSibling (param $mode i32) (param $node i32) (result i32)
+    (if (i32.or (i32.or (i32.eq (local.get $mode) (global.get $EDIT_WRAP_TAG_NEW)) (i32.eq (local.get $mode) (global.get $EDIT_WRAP_TAG)))
+        (i32.eq (local.get $mode) (global.get $EDIT_WRAP_LIST)))
+      (then (return (call $editIsNamed (local.get $node) (global.get $editWrapTag) (global.get $editWrapTagLength)))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_INDENT)) (then (return (call $editIsSimpleIndentation (local.get $node)))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_DL))
+      (then
+        (if (i32.eqz (call $editIsNamed (local.get $node) (i32.const 0x036bf458) (i32.const 2))) (then (return (i32.const 0))))
+        (return (i32.eqz (call $editAttributeCount (local.get $node))))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_JUSTIFY)) (then (return (call $editIsJustifyDiv (local.get $node)))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_FORMAT))
+      (then
+        (if (i32.or (call $stringsEqual (global.get $editWrapTag) (global.get $editWrapTagLength) (i32.const 0x036be308) (i32.const 3))
+            (call $stringsEqual (global.get $editWrapTag) (global.get $editWrapTagLength) (i32.const 0x036be310) (i32.const 1)))
+          (then (return (i32.const 0))))
+        (if (i32.eqz (call $editIsNamed (local.get $node) (global.get $editWrapTag) (global.get $editWrapTagLength))) (then (return (i32.const 0))))
+        (return (i32.eqz (call $editAttributeCount (local.get $node))))))
+    (i32.const 0))
+  ;; justify's sibling: a div whose attributes are an align attribute whose
+  ;; value is the alignment (ASCII case-insensitively) and a style attribute
+  ;; that sets text-align to it and nothing else.
+  (func $editIsJustifyDiv (param $node i32) (result i32)
+    (local $attribute i32) (local $name i32) (local $nameLength i32)
+    (if (i32.eqz (call $editIsNamed (local.get $node) (i32.const 0x036be308) (i32.const 3))) (then (return (i32.const 0))))
+    (call $editNameAt (i32.const 0x036c0200) (global.get $editAlignment))
+    (local.set $nameLength) (local.set $name)
+    (local.set $attribute (i32.load offset=84 (call $slotNode (local.get $node))))
+    (block $done (loop $attributes
+      (br_if $done (i32.eqz (local.get $attribute)))
+      (if (call $stringsEqual (i32.load offset=4 (local.get $attribute)) (i32.load offset=8 (local.get $attribute)) (i32.const 0x036c0188) (i32.const 5))
+        (then (if (i32.eqz (call $htmlEqualInsensitive (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+              (local.get $name) (local.get $nameLength)))
+          (then (return (i32.const 0)))))
+        (else
+          (if (i32.eqz (call $stringsEqual (i32.load offset=4 (local.get $attribute)) (i32.load offset=8 (local.get $attribute)) (i32.const 0x036bf438) (i32.const 5)))
+            (then (return (i32.const 0))))
+          (if (i32.ne (call $editStyleCount (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+          (if (i32.eqz (call $stringsEqual (call $editInlineStyle (local.get $node) (i32.const 0x036c019c) (i32.const 9)) (local.get $name) (local.get $nameLength)))
+            (then (return (i32.const 0))))))
+      (local.set $attribute (i32.load (local.get $attribute)))
+      (br $attributes)))
+    (i32.const 1))
+  (func $editBlockWrapNewParent (param $mode i32) (param $of i32) (result i32)
+    (local $element i32) (local $parent i32) (local $list i32) (local $name i32) (local $nameLength i32)
+    (if (i32.or (i32.eq (local.get $mode) (global.get $EDIT_WRAP_TAG_NEW)) (i32.eq (local.get $mode) (global.get $EDIT_WRAP_FORMAT)))
+      (then (return (call $editNewElement (local.get $of) (global.get $editWrapTag) (global.get $editWrapTagLength)))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_INDENT)) (then (return (call $editNewElement (local.get $of) (i32.const 0x036c0170) (i32.const 10)))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_DL)) (then (return (call $editNewElement (local.get $of) (i32.const 0x036bf458) (i32.const 2)))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_LI)) (then (return (call $editNewElement (local.get $of) (i32.const 0x036be318) (i32.const 2)))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_JUSTIFY))
+      (then
+        (local.set $element (call $editNewElement (local.get $of) (i32.const 0x036be308) (i32.const 3)))
+        (call $editNameAt (i32.const 0x036c0200) (global.get $editAlignment))
+        (local.set $nameLength) (local.set $name)
+        (call $editConcat (i32.const 0x036c0220) (i32.const 12) (local.get $name) (local.get $nameLength))
+        (local.set $nameLength) (local.set $name)
+        (call $editSetAttribute (local.get $element) (i32.const 0x036bf438) (i32.const 5) (local.get $name) (local.get $nameLength))
+        (return (local.get $element))))
+    (if (i32.eq (local.get $mode) (global.get $EDIT_WRAP_LIST))
+      (then
+        (local.set $parent (call $editParent (global.get $editWrapFirst)))
+        (local.set $list (call $editPreviousSibling (local.get $parent)))
+        (if (i32.eqz (i32.and (i32.and (call $editIsEditable (local.get $parent)) (call $editIsSimpleIndentation (local.get $parent)))
+            (i32.and (call $editIsEditable (local.get $list)) (call $editIsNamed (local.get $list) (global.get $editWrapTag) (global.get $editWrapTagLength)))))
+          (then (return (call $editNewElement (local.get $of) (global.get $editWrapTag) (global.get $editWrapTagLength)))))
+        (call $editNormalizeSublists (call $editLastChild (local.get $list)))
+        (if (i32.eqz (i32.and (call $editIsEditable (call $editLastChild (local.get $list)))
+            (call $editIsNamed (call $editLastChild (local.get $list)) (global.get $editWrapTag) (global.get $editWrapTagLength))))
+          (then (call $editInsert (local.get $list) (call $editNewElement (local.get $of) (global.get $editWrapTag) (global.get $editWrapTagLength)) (i32.const 0))))
+        (return (call $editLastChild (local.get $list)))))
+    (i32.const 0))
+
+  ;; The API's "indent" of node list $list.
+  (func $editIndentNodes (param $list i32)
+    (local $parent i32)
+    (if (i32.eqz (call $editListCount (local.get $list))) (then (return)))
+    (local.set $parent (call $editParent (call $editListGet (local.get $list) (i32.const 0))))
+    (if (call $editIsList (local.get $parent))
+      (then
+        (call $editSetWrapTag (call $editCopy (call $editNamePointer (local.get $parent)) (call $editNameLength (local.get $parent))))
+        (drop (call $editWrap (local.get $list) (global.get $EDIT_WRAP_TAG_NEW)))
+        (return)))
+    (call $editFixDisallowedAncestors (call $editWrap (local.get $list) (global.get $EDIT_WRAP_INDENT))))
+  ;; Unsets property $name (an IDL name, a shorthand too) of the style
+  ;; attribute of element $index, when it has one.
+  (func $editUnsetStyle (param $index i32) (param $name i32) (param $length i32)
+    (if (call $editHasAttribute (local.get $index) (i32.const 0x036bf438) (i32.const 5))
+      (then (call $editSetStyle (local.get $index) (local.get $name) (local.get $length) (i32.const 0) (i32.const 0) (i32.const 1)))))
+  ;; The children of $parent before ($after 0) or after ($after 1) its
+  ;; child $child.
+  (func $editSiblingsOf (param $parent i32) (param $child i32) (param $after i32) (result i32)
+    (local $list i32) (local $node i32)
+    (local.set $list (call $editListNew))
+    (if (local.get $after)
+      (then (local.set $node (call $editNextSibling (local.get $child))))
+      (else (local.set $node (call $editFirstChild (local.get $parent)))))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $node)))
+      (br_if $done (i32.eq (local.get $node) (local.get $child)))
+      (call $editListPush (local.get $list) (local.get $node))
+      (local.set $node (call $editNextSibling (local.get $node)))
+      (br $nodes)))
+    (local.get $list))
+  ;; The API's "outdent" of $node.
+  (func $editOutdentNode (param $node i32)
+    (local $current i32) (local $ancestors i32) (local $children i32) (local $values i32) (local $index i32) (local $original i32)
+    (local $target i32)
+    (if (i32.eqz (call $editIsEditable (local.get $node))) (then (return)))
+    (if (call $editIsSimpleIndentation (local.get $node)) (then (call $editRemovePreservingDescendants (local.get $node)) (return)))
+    (if (call $editIsIndentation (local.get $node))
+      (then
+        (call $editRemoveAttribute (local.get $node) (i32.const 0x036c0190) (i32.const 3))
+        (call $editUnsetStyle (local.get $node) (i32.const 0x036c01a8) (i32.const 6))
+        (call $editUnsetStyle (local.get $node) (i32.const 0x036c01b0) (i32.const 7))
+        (call $editUnsetStyle (local.get $node) (i32.const 0x036c01b8) (i32.const 6))
+        (drop (call $editSetTagName (local.get $node) (i32.const 0x036be308) (i32.const 3)))
+        (return)))
+    (local.set $ancestors (call $editListNew))
+    (local.set $current (call $editParent (local.get $node)))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (call $editIsEditable (local.get $current))))
+      (br_if $done (i32.ne (call $editNodeType (local.get $current)) (i32.const 1)))
+      (br_if $done (i32.or (call $editIsSimpleIndentation (local.get $current)) (call $editIsList (local.get $current))))
+      (call $editListPush (local.get $ancestors) (local.get $current))
+      (local.set $current (call $editParent (local.get $current)))
+      (br $up)))
+    (if (i32.eqz (i32.and (call $editIsEditable (local.get $current)) (call $editIsSimpleIndentation (local.get $current))))
+      (then
+        (local.set $ancestors (call $editListNew))
+        (local.set $current (call $editParent (local.get $node)))
+        (block $done (loop $up
+          (br_if $done (i32.eqz (call $editIsEditable (local.get $current))))
+          (br_if $done (i32.ne (call $editNodeType (local.get $current)) (i32.const 1)))
+          (br_if $done (i32.or (call $editIsIndentation (local.get $current)) (call $editIsList (local.get $current))))
+          (call $editListPush (local.get $ancestors) (local.get $current))
+          (local.set $current (call $editParent (local.get $current)))
+          (br $up)))))
+    (if (i32.and (call $editIsList (local.get $node))
+        (i32.eqz (i32.and (call $editIsEditable (local.get $current)) (call $editIsIndentation (local.get $current)))))
+      (then
+        (call $editRemoveAttribute (local.get $node) (i32.const 0x036c01c0) (i32.const 8))
+        (call $editRemoveAttribute (local.get $node) (i32.const 0x036c01c8) (i32.const 5))
+        (call $editRemoveAttribute (local.get $node) (i32.const 0x036c01d0) (i32.const 4))
+        (local.set $children (call $editChildren (local.get $node)))
+        (if (i32.and (i32.ne (call $editAttributeCount (local.get $node)) (i32.const 0))
+            (i32.eqz (call $editIsList (call $editParent (local.get $node)))))
+          (then (drop (call $editSetTagName (local.get $node) (i32.const 0x036be308) (i32.const 3))))
+          (else
+            (local.set $values (call $editRecordValues (call $editChildren (local.get $node))))
+            (call $editRemovePreservingDescendants (local.get $node))
+            (call $editRestoreValues (local.get $values))))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $children))))
+          (call $editFixDisallowedAncestors (call $editListGet (local.get $children) (local.get $index)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $each)))
+        (return)))
+    (if (i32.eqz (i32.and (call $editIsEditable (local.get $current)) (call $editIsIndentation (local.get $current)))) (then (return)))
+    (call $editListPush (local.get $ancestors) (local.get $current))
+    (local.set $original (local.get $current))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (call $editListCount (local.get $ancestors))))
+      (local.set $current (call $editListPop (local.get $ancestors)))
+      (local.set $target (local.get $node))
+      (if (i32.and (i32.ne (call $editParent (local.get $node)) (local.get $current)) (i32.ne (call $editListCount (local.get $ancestors)) (i32.const 0)))
+        (then (local.set $target (call $editListLast (local.get $ancestors)))))
+      (if (i32.and (i32.and (call $editIsInlineNode (local.get $target)) (i32.eqz (call $editIsBrElement (local.get $target))))
+          (call $editIsBrElement (call $editNextSibling (local.get $target))))
+        (then (call $editRemoveNode (call $editNextSibling (local.get $target)))))
+      (local.set $children (call $editSiblingsOf (local.get $current) (local.get $target) (i32.const 1)))
+      (call $editIndentNodes (call $editSiblingsOf (local.get $current) (local.get $target) (i32.const 0)))
+      (call $editIndentNodes (local.get $children))
+      (br $each)))
+    (call $editOutdentNode (local.get $original)))
+
+  ;; The li elements that are inclusive ancestors of the active range's
+  ;; end node below the range's common ancestor, of its start node (up to
+  ;; the root with $root, else below the common ancestor), and with $common
+  ;; of the common ancestor, in tree order.
+  (func $editRangeItems (param $root i32) (param $common i32) (result i32)
+    (local $items i32) (local $node i32) (local $ancestor i32)
+    (local.set $items (call $editListNew))
+    (local.set $ancestor (call $editCommonAncestor (call $editStartNode) (call $editEndNode)))
+    (local.set $node (call $editEndNode))
+    (block $done (loop $up
+      (br_if $done (i32.or (i32.eqz (local.get $node)) (i32.eq (local.get $node) (local.get $ancestor))))
+      (if (call $editIsLi (local.get $node)) (then (call $editListUnshift (local.get $items) (local.get $node))))
+      (local.set $node (call $editParent (local.get $node)))
+      (br $up)))
+    (local.set $node (call $editStartNode))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $node)))
+      (br_if $done (i32.and (i32.eqz (local.get $root)) (i32.eq (local.get $node) (local.get $ancestor))))
+      (if (call $editIsLi (local.get $node)) (then (call $editListUnshift (local.get $items) (local.get $node))))
+      (local.set $node (call $editParent (local.get $node)))
+      (br $up)))
+    (if (local.get $common)
+      (then
+        (local.set $node (local.get $ancestor))
+        (block $done (loop $up
+          (br_if $done (i32.eqz (local.get $node)))
+          (if (call $editIsLi (local.get $node)) (then (call $editListUnshift (local.get $items) (local.get $node))))
+          (local.set $node (call $editParent (local.get $node)))
+          (br $up)))))
+    (local.get $items))
+  (func $editNormalizeEach (param $items i32)
+    (local $index i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $items))))
+      (call $editNormalizeSublists (call $editListGet (local.get $items) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+  (func $editFixEach (param $list i32)
+    (local $index i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $list))))
+      (call $editFixDisallowedAncestors (call $editListGet (local.get $list) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+  ;; Takes from $nodes, from position $at on, the run of members that
+  ;; follow each other as siblings after the last member of $sublist,
+  ;; except one that $stop rejects (1 a list, 2 a single-line container or
+  ;; after a br, 3 an element named $editWrapTag); returns the next
+  ;; position.
+  (func $editTakeRun (param $nodes i32) (param $at i32) (param $sublist i32) (param $stop i32) (result i32)
+    (local $node i32) (local $last i32)
+    (block $done (loop $run
+      (br_if $done (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+      (local.set $node (call $editListGet (local.get $nodes) (local.get $at)))
+      (local.set $last (call $editListLast (local.get $sublist)))
+      (br_if $done (i32.ne (local.get $node) (call $editNextSibling (local.get $last))))
+      (br_if $done (i32.and (i32.eq (local.get $stop) (i32.const 1)) (call $editIsList (local.get $node))))
+      (br_if $done (i32.and (i32.eq (local.get $stop) (i32.const 2))
+        (i32.or (call $editIsSingleLine (local.get $node)) (call $editIsBrElement (local.get $last)))))
+      (br_if $done (i32.and (i32.eq (local.get $stop) (i32.const 3))
+        (call $editIsNamed (local.get $node) (global.get $editWrapTag) (global.get $editWrapTagLength))))
+      (call $editListPush (local.get $sublist) (local.get $node))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $run)))
+    (local.get $at))
+
+  ;; The API's "toggle lists" with tag name ol ($ul 0) or ul ($ul 1).
+  (func $editToggleLists (param $ul i32)
+    (local $tag i32) (local $other i32) (local $enable i32) (local $entry i32) (local $lists i32) (local $list i32)
+    (local $children i32) (local $values i32) (local $nodes i32) (local $kept i32) (local $sublist i32) (local $wrapList i32)
+    (local $node i32) (local $first i32) (local $index i32) (local $at i32) (local $every i32) (local $wrapped i32)
+    (local.set $tag (select (i32.const 0x036bf468) (i32.const 0x036bf464) (local.get $ul)))
+    (local.set $other (select (i32.const 0x036bf464) (i32.const 0x036bf468) (local.get $ul)))
+    (local.set $enable (i32.ne (call $editListState) (select (i32.const 2) (i32.const 1) (local.get $ul))))
+    (call $editNormalizeEach (call $editRangeItems (i32.const 1) (i32.const 0)))
+    (local.set $entry (call $editBlockExtend))
+    (if (local.get $enable)
+      (then
+        (call $editSetWrapTag (local.get $other) (i32.const 2))
+        (local.set $lists (call $editContainedIn (local.get $entry) (global.get $EDIT_NAMED) (i32.const 1)))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $lists))))
+          (local.set $list (call $editListGet (local.get $lists) (local.get $index)))
+          (if (i32.or
+                (i32.and (call $editIsEditable (call $editPreviousSibling (local.get $list)))
+                  (call $editIsNamed (call $editPreviousSibling (local.get $list)) (local.get $tag) (i32.const 2)))
+                (i32.and (call $editIsEditable (call $editNextSibling (local.get $list)))
+                  (call $editIsNamed (call $editNextSibling (local.get $list)) (local.get $tag) (i32.const 2))))
+            (then
+              (local.set $children (call $editChildren (local.get $list)))
+              (local.set $values (call $editRecordValues (local.get $children)))
+              (if (call $editListCount (local.get $children))
+                (then
+                  (call $editSplitParent (local.get $children))
+                  (call $editSetWrapTag (local.get $tag) (i32.const 2))
+                  (drop (call $editWrap (local.get $children) (global.get $EDIT_WRAP_TAG)))))
+              (call $editRestoreValues (local.get $values)))
+            (else (drop (call $editSetTagName (local.get $list) (local.get $tag) (i32.const 2)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $each)))))
+    (local.set $nodes (call $editContainedIn (local.get $entry) (global.get $EDIT_LISTABLE) (i32.const 0)))
+    (call $editRangeFree (local.get $entry))
+    (if (local.get $enable)
+      (then
+        (local.set $kept (call $editListNew))
+        (local.set $index (i32.const 0))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $nodes))))
+          (local.set $node (call $editListGet (local.get $nodes) (local.get $index)))
+          (if (i32.or (i32.eqz (call $editIsList (local.get $node))) (call $editIsList (call $editParent (local.get $node))))
+            (then (call $editListPush (local.get $kept) (local.get $node))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $each)))
+        (local.set $nodes (local.get $kept))))
+    (call $editSetWrapTag (local.get $tag) (i32.const 2))
+    (if (i32.eqz (local.get $enable))
+      (then
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+          (local.set $sublist (call $editListOf (call $editListGet (local.get $nodes) (local.get $at))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (if (call $editIsNamed (call $editListGet (local.get $sublist) (i32.const 0)) (local.get $tag) (i32.const 2))
+            (then (call $editOutdentNode (call $editListGet (local.get $sublist) (i32.const 0))) (br $each)))
+          (call $editSetWrapTag (local.get $tag) (i32.const 2))
+          (local.set $at (call $editTakeRun (local.get $nodes) (local.get $at) (local.get $sublist) (i32.const 3)))
+          (local.set $values (call $editRecordValues (local.get $sublist)))
+          (call $editSplitParent (local.get $sublist))
+          (call $editFixEach (local.get $sublist))
+          (call $editRestoreValues (local.get $values))
+          (br $each)))
+        (return)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+      (local.set $sublist (call $editListNew))
+      (block $built (loop $members
+        (br_if $built (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+        (local.set $node (call $editListGet (local.get $nodes) (local.get $at)))
+        (if (call $editListCount (local.get $sublist))
+          (then (br_if $built (i32.ne (local.get $node) (call $editNextSibling (call $editListLast (local.get $sublist)))))))
+        (if (i32.or (call $editIsNamed (local.get $node) (i32.const 0x036be310) (i32.const 1)) (call $editIsNamed (local.get $node) (i32.const 0x036be308) (i32.const 3)))
+          (then
+            (call $editListPush (local.get $sublist) (call $editSetTagName (local.get $node) (i32.const 0x036be318) (i32.const 2)))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $members)))
+        (if (i32.or (call $editIsLi (local.get $node)) (call $editIsList (local.get $node)))
+          (then
+            (call $editListPush (local.get $sublist) (local.get $node))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br $members)))
+        (local.set $wrapList (call $editListOf (local.get $node)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (block $wrapDone (loop $wraps
+          (br_if $wrapDone (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+          (local.set $node (call $editListGet (local.get $nodes) (local.get $at)))
+          (br_if $wrapDone (i32.ne (local.get $node) (call $editNextSibling (call $editListLast (local.get $wrapList)))))
+          (br_if $wrapDone (i32.eqz (call $editIsInlineNode (local.get $node))))
+          (br_if $wrapDone (i32.eqz (call $editIsInlineNode (call $editListLast (local.get $wrapList)))))
+          (br_if $wrapDone (call $editIsBrElement (call $editListLast (local.get $wrapList))))
+          (call $editListPush (local.get $wrapList) (local.get $node))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br $wraps)))
+        (local.set $wrapped (call $editWrap (local.get $wrapList) (global.get $EDIT_WRAP_LI)))
+        (if (local.get $wrapped) (then (call $editListPush (local.get $sublist) (local.get $wrapped))))
+        (br $members)))
+      (br_if $each (i32.eqz (call $editListCount (local.get $sublist))))
+      (local.set $first (call $editListGet (local.get $sublist) (i32.const 0)))
+      (local.set $every (i32.const 1))
+      (local.set $index (i32.const 0))
+      (block $checked (loop $members
+        (br_if $checked (i32.ge_u (local.get $index) (call $editListCount (local.get $sublist))))
+        (if (i32.eqz (call $editIsList (call $editListGet (local.get $sublist) (local.get $index)))) (then (local.set $every (i32.const 0))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $members)))
+      (br_if $each (i32.or (call $editIsNamed (call $editParent (local.get $first)) (local.get $tag) (i32.const 2)) (local.get $every)))
+      (call $editSetWrapTag (local.get $tag) (i32.const 2))
+      (if (call $editIsNamed (call $editParent (local.get $first)) (local.get $other) (i32.const 2))
+        (then
+          (local.set $values (call $editRecordValues (local.get $sublist)))
+          (call $editSplitParent (local.get $sublist))
+          (drop (call $editWrap (local.get $sublist) (global.get $EDIT_WRAP_TAG_NEW)))
+          (call $editRestoreValues (local.get $values))
+          (br $each)))
+      (global.set $editWrapFirst (local.get $first))
+      (call $editFixDisallowedAncestors (call $editWrap (local.get $sublist) (global.get $EDIT_WRAP_LIST)))
+      (br $each))))
+
+  ;; The API's "justify the selection" with alignment code $alignment.
+  (func $editJustify (param $alignment i32)
+    (local $list i32) (local $index i32) (local $element i32) (local $sublist i32) (local $at i32)
+    (local.set $list (call $editBlockNodes (global.get $EDIT_ALIGNED) (i32.const 1)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $list))))
+      (local.set $element (call $editListGet (local.get $list) (local.get $index)))
+      (call $editRemoveAttribute (local.get $element) (i32.const 0x036c0188) (i32.const 5))
+      (if (call $editValueFilled (call $editInlineStyle (local.get $element) (i32.const 0x036c019c) (i32.const 9)))
+        (then (call $editSetStyle (local.get $element) (i32.const 0x036c019c) (i32.const 9) (i32.const 0) (i32.const 0) (i32.const 1))))
+      (if (i32.and (call $editIsNamedIn (local.get $element) (i32.const 0x036c0158)) (i32.eqz (call $editAttributeCount (local.get $element))))
+        (then (call $editRemovePreservingDescendants (local.get $element))))
+      (if (i32.and (call $editIsNamed (local.get $element) (i32.const 0x036c0194) (i32.const 6)) (i32.ne (call $editAttributeCount (local.get $element)) (i32.const 0)))
+        (then (drop (call $editSetTagName (local.get $element) (i32.const 0x036be308) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (global.set $editAlignment (local.get $alignment))
+    (local.set $list (call $editBlockNodes (global.get $EDIT_MISALIGNED) (i32.const 0)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $at) (call $editListCount (local.get $list))))
+      (local.set $sublist (call $editListOf (call $editListGet (local.get $list) (local.get $at))))
+      (local.set $at (call $editTakeRun (local.get $list) (i32.add (local.get $at) (i32.const 1)) (local.get $sublist) (i32.const 0)))
+      (global.set $editAlignment (local.get $alignment))
+      (drop (call $editWrap (local.get $sublist) (global.get $EDIT_WRAP_JUSTIFY)))
+      (br $each))))
+
+  ;; The formatBlock name of a value: the value without a first < and a
+  ;; last >, matched ASCII case-insensitively; its entry in the name list,
+  ;; or null.
+  (func $editFormatBlockName (param $pointer i32) (param $length i32) (result i32 i32)
+    (local $list i32)
+    (if (i32.ge_u (local.get $length) (i32.const 2))
+      (then (if (i32.and (i32.eq (i32.load8_u (local.get $pointer)) (i32.const 60))
+            (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $length) (i32.const 1)))) (i32.const 62)))
+        (then
+          (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+          (local.set $length (i32.sub (local.get $length) (i32.const 2)))))))
+    (local.set $list (i32.const 0x036c0000))
+    (block $done (loop $names
+      (br_if $done (i32.eqz (i32.load8_u (local.get $list))))
+      (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list)))
+        (then (return (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list)))))
+      (local.set $list (i32.add (i32.add (local.get $list) (i32.const 1)) (i32.load8_u (local.get $list))))
+      (br $names)))
+    (i32.const 0) (i32.const -1))
+  ;; Whether an editable HTML element in the same editing host as $node,
+  ;; whose name is a formatBlock name and that is not an ancestor of a
+  ;; prohibited paragraph child, is an ancestor of $node.
+  (func $editInFormatBlock (param $node i32) (result i32)
+    (local $ancestor i32)
+    (local.set $ancestor (call $editParent (local.get $node)))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $ancestor)))
+      (if (i32.and (i32.and (call $editIsEditable (local.get $ancestor)) (call $editSameHost (local.get $ancestor) (local.get $node)))
+          (i32.and (call $editIsNamedIn (local.get $ancestor) (i32.const 0x036c0000)) (i32.eqz (call $editHasProhibitedDescendant (local.get $ancestor)))))
+        (then (return (i32.const 1))))
+      (local.set $ancestor (call $editParent (local.get $ancestor)))
+      (br $up)))
+    (i32.const 0))
+  ;; formatBlock's action with name $name (an entry of the name list).
+  (func $editFormatBlock (param $name i32) (param $length i32)
+    (local $nodes i32) (local $values i32) (local $index i32) (local $node i32) (local $list i32) (local $sublist i32) (local $at i32)
+    (local $first i32)
+    (local.set $nodes (call $editBlockNodes (global.get $EDIT_FORMAT_BLOCK) (i32.const 0)))
+    (local.set $values (call $editRecordValues (local.get $nodes)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $nodes))))
+      (local.set $node (call $editListGet (local.get $nodes) (local.get $index)))
+      (local.set $list (call $editListOf (local.get $node)))
+      (block $split (loop $up
+        (br_if $split (i32.eqz (call $editInFormatBlock (local.get $node))))
+        (br_if $split (i32.eqz (call $editIsEditable (call $editParent (local.get $node)))))
+        (call $editSplitParent (local.get $list))
+        (br $up)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (call $editRestoreValues (local.get $values))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+      (local.set $first (call $editListGet (local.get $nodes) (local.get $at)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (if (call $editIsSingleLine (local.get $first))
+        (then
+          (local.set $sublist (call $editChildren (local.get $first)))
+          (local.set $values (call $editRecordValues (local.get $sublist)))
+          (call $editRemovePreservingDescendants (local.get $first))
+          (call $editRestoreValues (local.get $values)))
+        (else
+          (local.set $sublist (call $editListOf (local.get $first)))
+          (local.set $at (call $editTakeRun (local.get $nodes) (local.get $at) (local.get $sublist) (i32.const 2)))))
+      (call $editSetWrapTag (local.get $name) (local.get $length))
+      (call $editFixDisallowedAncestors (call $editWrap (local.get $sublist) (global.get $EDIT_WRAP_FORMAT)))
+      (br $each))))
+  ;; formatBlock's indeterminacy (the API's).
+  (func $editFormatBlockIndeterm (result i32)
+    (local $list i32) (local $index i32) (local $node i32) (local $type i32) (local $typeLength i32) (local $current i32)
+    (local $currentLength i32)
+    (local.set $list (call $editBlockNodes (global.get $EDIT_LEAF) (i32.const 1)))
+    (local.set $typeLength (i32.const -1))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $list))))
+      (local.set $node (call $editListGet (local.get $list) (local.get $index)))
+      (block $found (loop $up
+        (br_if $found (i32.eqz (call $editIsEditable (call $editParent (local.get $node)))))
+        (br_if $found (i32.eqz (call $editSameHost (local.get $node) (call $editParent (local.get $node)))))
+        (br_if $found (call $editIsNamedIn (local.get $node) (i32.const 0x036c0080)))
+        (local.set $node (call $editParent (local.get $node)))
+        (br $up)))
+      (local.set $current (i32.const 0)) (local.set $currentLength (i32.const 0))
+      (if (i32.and (i32.and (call $editIsEditable (local.get $node)) (call $editIsNamedIn (local.get $node) (i32.const 0x036c0080)))
+          (i32.eqz (call $editHasProhibitedDescendant (local.get $node))))
+        (then (local.set $current (call $editNamePointer (local.get $node))) (local.set $currentLength (call $editNameLength (local.get $node)))))
+      (if (i32.lt_s (local.get $typeLength) (i32.const 0))
+        (then (local.set $type (local.get $current)) (local.set $typeLength (local.get $currentLength)))
+        (else (if (i32.eqz (call $stringsEqual (local.get $type) (local.get $typeLength) (local.get $current) (local.get $currentLength)))
+          (then (return (i32.const 1))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (i32.const 0))
+  ;; formatBlock's value: the API's (the block of the first visible
+  ;; editable leaf of the block-extended active range), and the empty
+  ;; string where the leaves' blocks differ, as the WPT data records
+  ;; Chrome.
+  (func $editFormatBlockValue (result i32 i32)
+    (local $list i32) (local $node i32)
+    (if (call $editFormatBlockIndeterm) (then (return (i32.const 0) (i32.const 0))))
+    (local.set $list (call $editBlockNodes (global.get $EDIT_LEAF) (i32.const 1)))
+    (if (i32.eqz (call $editListCount (local.get $list))) (then (return (i32.const 0) (i32.const 0))))
+    (local.set $node (call $editListGet (local.get $list) (i32.const 0)))
+    (block $found (loop $up
+      (br_if $found (i32.eqz (call $editIsEditable (call $editParent (local.get $node)))))
+      (br_if $found (i32.eqz (call $editSameHost (local.get $node) (call $editParent (local.get $node)))))
+      (br_if $found (call $editIsNamedIn (local.get $node) (i32.const 0x036c0080)))
+      (local.set $node (call $editParent (local.get $node)))
+      (br $up)))
+    (if (i32.and (i32.and (call $editIsEditable (local.get $node)) (call $editIsNamedIn (local.get $node) (i32.const 0x036c0080)))
+        (i32.eqz (call $editHasProhibitedDescendant (local.get $node))))
+      (then (return (call $editCopy (call $editNamePointer (local.get $node)) (call $editNameLength (local.get $node))))))
+    (i32.const 0) (i32.const 0))
+  ;; The justify commands' state ($query 0), indeterminacy (1) and value
+  ;; (2, an alignment code) for alignment $alignment, from the visible
+  ;; editable leaves of the block-extended active range.
+  (func $editJustifyQuery (param $alignment i32) (param $query i32) (result i32)
+    (local $list i32) (local $index i32) (local $same i32) (local $other i32) (local $value i32)
+    (local.set $list (call $editBlockNodes (global.get $EDIT_LEAF) (i32.const 1)))
+    (if (i32.eq (local.get $query) (i32.const 2))
+      (then
+        (if (i32.eqz (call $editListCount (local.get $list))) (then (return (i32.const 0))))
+        (return (call $editAlignmentValue (call $editListGet (local.get $list) (i32.const 0))))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $list))))
+      (local.set $value (call $editAlignmentValue (call $editListGet (local.get $list) (local.get $index))))
+      (if (i32.eq (local.get $value) (local.get $alignment))
+        (then (local.set $same (i32.const 1)))
+        (else (local.set $other (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (result i32) (local.get $query)
+      (then (i32.and (local.get $same) (local.get $other)))
+      (else (i32.and (local.get $same) (i32.eqz (local.get $other))))))
+
+  ;; indent's action.
+  (func $editIndent
+    (local $items i32) (local $nodes i32) (local $index i32) (local $first i32) (local $sibling i32) (local $sublist i32) (local $at i32)
+    (call $editNormalizeEach (call $editRangeItems (i32.const 0) (i32.const 1)))
+    (local.set $nodes (call $editBlockNodes (global.get $EDIT_INDENTABLE) (i32.const 0)))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $nodes))))
+      (if (call $editIsVisible (call $editListGet (local.get $nodes) (local.get $index)))
+        (then (local.set $first (call $editListGet (local.get $nodes) (local.get $index))) (br $done)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (if (i32.and (call $editIsLi (local.get $first)) (call $editIsList (call $editParent (local.get $first))))
+      (then
+        (local.set $sibling (call $editPreviousSibling (local.get $first)))
+        (block $done (loop $back
+          (br_if $done (i32.eqz (call $editIsInvisible (local.get $sibling))))
+          (local.set $sibling (call $editPreviousSibling (local.get $sibling)))
+          (br $back)))
+        (if (call $editIsLi (local.get $sibling)) (then (call $editNormalizeSublists (local.get $sibling))))))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+      (local.set $sublist (call $editListOf (call $editListGet (local.get $nodes) (local.get $at))))
+      (local.set $at (call $editTakeRun (local.get $nodes) (i32.add (local.get $at) (i32.const 1)) (local.get $sublist) (i32.const 0)))
+      (call $editIndentNodes (local.get $sublist))
+      (br $each))))
+  ;; outdent's action.
+  (func $editOutdent
+    (local $nodes i32) (local $at i32) (local $node i32) (local $sublist i32) (local $values i32)
+    (call $editNormalizeEach (call $editRangeItems (i32.const 1) (i32.const 0)))
+    (local.set $nodes (call $editBlockNodes (global.get $EDIT_OUTDENTABLE) (i32.const 0)))
+    (block $done (loop $each
+      (block $outdented (loop $plain
+        (br_if $outdented (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+        (local.set $node (call $editListGet (local.get $nodes) (local.get $at)))
+        (br_if $outdented (i32.and (i32.eqz (call $editIsList (local.get $node))) (call $editIsList (call $editParent (local.get $node)))))
+        (call $editOutdentNode (local.get $node))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $plain)))
+      (br_if $done (i32.ge_u (local.get $at) (call $editListCount (local.get $nodes))))
+      (local.set $sublist (call $editListOf (call $editListGet (local.get $nodes) (local.get $at))))
+      (local.set $at (call $editTakeRun (local.get $nodes) (i32.add (local.get $at) (i32.const 1)) (local.get $sublist) (i32.const 1)))
+      (local.set $values (call $editRecordValues (local.get $sublist)))
+      (call $editSplitParent (local.get $sublist))
+      (call $editFixEach (local.get $sublist))
+      (call $editRestoreValues (local.get $values))
+      (br $each))))
+
+  ;; Collapses the active range at ($node, $offset).
+  (func $editCollapseAt (param $node i32) (param $offset i32)
+    (call $editSetBoundary (i32.const 0) (local.get $node) (local.get $offset))
+    (call $editSetBoundary (i32.const 1) (local.get $node) (local.get $offset)))
+  ;; "Delete the selection", as Sandom's delete command deletes a range in
+  ;; an editing host ($editDeleteRange); the active range collapses at the
+  ;; caret.
+  (func $editDeleteSelection
+    (local $host i32) (local $c i32) (local $o i32)
+    (if (call $editCollapsed) (then (return)))
+    (local.set $host (call $editHostOf (call $editStartNode)))
+    (if (i32.eqz (local.get $host)) (then (return)))
+    (call $editDeleteRange (local.get $host) (call $editStartNode) (call $editStartOffset) (call $editEndNode) (call $editEndOffset))
+    (local.set $o) (local.set $c)
+    (call $editAfterDelete (local.get $host) (local.get $c) (local.get $o) (i32.const 0))
+    (local.set $o) (local.set $c)
+    (call $editCollapseAt (local.get $c) (local.get $o)))
+  ;; Range insertNode of $node (a new node or a DocumentFragment) at the
+  ;; active range's start: a Text start node splits there.
+  (func $editInsertNode (param $node i32)
+    (local $start i32) (local $parent i32) (local $reference i32)
+    (local.set $start (call $editStartNode))
+    (if (call $editIsText (local.get $start))
+      (then
+        (local.set $parent (call $editParent (local.get $start)))
+        (local.set $reference (call $editSplitText (local.get $start) (call $editStartOffset))))
+      (else
+        (local.set $parent (local.get $start))
+        (local.set $reference (call $rangeChildAt (local.get $start) (call $editStartOffset)))))
+    (call $editInsert (local.get $parent) (local.get $node) (local.get $reference)))
+  ;; Whether the active range's start node is editable or an editing host.
+  (func $editStartEditable (result i32)
+    (i32.or (call $editIsEditable (call $editStartNode)) (call $editIsEditingHost (call $editStartNode))))
+  ;; insertHorizontalRule's action. The boundaries leave the nodes that they
+  ;; start or end up to the editing host (the API's steps go up to the
+  ;; root; Sandom's deletion edits one editing host).
+  (func $editInsertHorizontalRule
+    (local $host i32) (local $sn i32) (local $so i32) (local $en i32) (local $eo i32) (local $hr i32)
+    (local.set $sn (call $editStartNode)) (local.set $so (call $editStartOffset))
+    (local.set $en (call $editEndNode)) (local.set $eo (call $editEndOffset))
+    (local.set $host (call $editHostOf (local.get $sn)))
+    (block $done (loop $up
+      (br_if $done (i32.or (i32.ne (local.get $so) (i32.const 0)) (i32.eq (local.get $sn) (local.get $host))))
+      (br_if $done (i32.eqz (call $editParent (local.get $sn))))
+      (local.set $so (call $selectionChildIndex (local.get $sn)))
+      (local.set $sn (call $editParent (local.get $sn)))
+      (br $up)))
+    (block $done (loop $up
+      (br_if $done (i32.or (i32.ne (local.get $eo) (call $editLength (local.get $en))) (i32.eq (local.get $en) (local.get $host))))
+      (br_if $done (i32.eqz (call $editParent (local.get $en))))
+      (local.set $eo (i32.add (call $selectionChildIndex (local.get $en)) (i32.const 1)))
+      (local.set $en (call $editParent (local.get $en)))
+      (br $up)))
+    (call $editSetBoundary (i32.const 0) (local.get $sn) (local.get $so))
+    (call $editSetBoundary (i32.const 1) (local.get $en) (local.get $eo))
+    (call $editDeleteSelection)
+    (if (i32.eqz (call $editStartEditable)) (then (return)))
+    (call $editLeaveText)
+    (local.set $hr (call $editNewElement (call $editStartNode) (i32.const 0x036c0180) (i32.const 2)))
+    (call $editInsertNode (local.get $hr))
+    (call $editFixDisallowedAncestors (local.get $hr))
+    (call $editCollapseAt (call $editParent (local.get $hr)) (i32.add (call $selectionChildIndex (local.get $hr)) (i32.const 1))))
+  ;; A caret at the start or the end of a Text node moves before or after
+  ;; it.
+  (func $editLeaveText
+    (local $start i32)
+    (local.set $start (call $editStartNode))
+    (if (i32.eqz (call $editIsText (local.get $start))) (then (return)))
+    (if (i32.eqz (call $editStartOffset))
+      (then (call $editCollapseAt (call $editParent (local.get $start)) (call $selectionChildIndex (local.get $start))) (return)))
+    (if (i32.eq (call $editStartOffset) (call $editLength (local.get $start)))
+      (then (call $editCollapseAt (call $editParent (local.get $start)) (i32.add (call $selectionChildIndex (local.get $start)) (i32.const 1))))))
+  ;; insertImage's action with source $value.
+  (func $editInsertImage (param $value i32) (param $length i32)
+    (local $start i32) (local $image i32)
+    (call $editDeleteSelection)
+    (if (i32.eqz (call $editStartEditable)) (then (return)))
+    (local.set $start (call $editStartNode))
+    (if (i32.and (i32.and (call $editIsBlockNode (local.get $start)) (i32.eq (call $editLength (local.get $start)) (i32.const 1)))
+        (i32.and (call $editIsBrElement (call $editFirstChild (local.get $start))) (i32.eqz (call $editStartOffset))))
+      (then (call $editRemoveNode (call $editFirstChild (local.get $start)))))
+    (local.set $image (call $editNewElement (local.get $start) (i32.const 0x036bf408) (i32.const 3)))
+    (call $editSetAttribute (local.get $image) (i32.const 0x036c0184) (i32.const 3) (local.get $value) (local.get $length))
+    (call $editInsertNode (local.get $image))
+    (call $editCollapseAt (call $editParent (local.get $image)) (i32.add (call $selectionChildIndex (local.get $image)) (i32.const 1))))
+  ;; insertHTML's action: the markup parses as a fragment in the context of
+  ;; the element of the active range's start (before the deletion, so that
+  ;; the parse's records come first in this operation).
+  (func $editInsertHtml (param $value i32) (param $length i32)
+    (local $context i32) (local $handle i64) (local $fragment i32) (local $last i32) (local $descendants i32) (local $node i32)
+    (local $stop i32) (local $start i32) (local $removed i32) (local $index i32) (local $child i32) (local $visible i32)
+    (local.set $context (call $editElementOf (call $editStartNode)))
+    (local.set $handle (call $createFragmentNode (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $context))))))
+    (local.set $fragment (i32.wrap_i64 (local.get $handle)))
+    (call $htmlParseComplete
+      (call $htmlParserCreate (call $handleForIndex (i32.load offset=12 (call $slotNode (local.get $context)))) (local.get $handle)
+        (call $handleForIndex (local.get $context))
+        (i32.load offset=60 (call $slotNode (local.get $context))) (i32.load offset=64 (call $slotNode (local.get $context)))
+        (i32.const 0) (i32.const 0) (i32.const 0))
+      (local.get $value) (local.get $length))
+    (call $editDeleteSelection)
+    (if (call $editStartEditable)
+      (then
+        (local.set $last (call $editLastChild (local.get $fragment)))
+        (if (local.get $last)
+          (then
+            (local.set $descendants (call $editListNew))
+            (local.set $stop (call $editNextNodeDescendants (local.get $fragment)))
+            (local.set $node (call $editNextNode (local.get $fragment)))
+            (block $done (loop $nodes
+              (br_if $done (i32.or (i32.eqz (local.get $node)) (i32.eq (local.get $node) (local.get $stop))))
+              (call $editListPush (local.get $descendants) (local.get $node))
+              (local.set $node (call $editNextNode (local.get $node)))
+              (br $nodes)))
+            (local.set $start (call $editStartNode))
+            (if (call $editIsBlockNode (local.get $start))
+              (then
+                (local.set $removed (call $editListNew))
+                (local.set $child (call $rangeChildAt (local.get $start) (call $editStartOffset)))
+                (block $done (loop $children
+                  (br_if $done (i32.eqz (local.get $child)))
+                  (if (i32.and (call $editIsEditable (local.get $child)) (call $editIsCollapsedBlockProp (local.get $child)))
+                    (then (call $editListPush (local.get $removed) (local.get $child))))
+                  (local.set $child (call $editNextSibling (local.get $child)))
+                  (br $children)))
+                (block $done (loop $each
+                  (br_if $done (i32.ge_u (local.get $index) (call $editListCount (local.get $removed))))
+                  (call $editRemoveNode (call $editListGet (local.get $removed) (local.get $index)))
+                  (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                  (br $each)))))
+            (call $editInsertNode (local.get $fragment))
+            (local.set $start (call $editStartNode))
+            (if (call $editIsBlockNode (local.get $start))
+              (then
+                (local.set $child (call $editFirstChild (local.get $start)))
+                (block $done (loop $children
+                  (br_if $done (i32.eqz (local.get $child)))
+                  (if (call $editIsVisible (local.get $child)) (then (local.set $visible (i32.const 1)) (br $done)))
+                  (local.set $child (call $editNextSibling (local.get $child)))
+                  (br $children)))
+                (if (i32.eqz (local.get $visible))
+                  (then (call $editInsert (local.get $start) (call $editCreateBreak (local.get $start)) (i32.const 0))))))
+            (call $editCollapseAt (call $editParent (local.get $last)) (i32.add (call $selectionChildIndex (local.get $last)) (i32.const 1)))
+            (call $editFixEach (local.get $descendants))))))
+    (call $eventReleaseNode (local.get $handle)))
+  ;; The text of markup: its text outside tags and comments, with its
+  ;; character references decoded (insertHTML in a text control, as Chrome
+  ;; inserts the text of the parsed markup). Writes it over the markup,
+  ;; which it never outgrows; returns its length.
+  (func $editMarkupText (param $pointer i32) (param $length i32) (result i32)
+    (local $read i32) (local $write i32) (local $byte i32) (local $next i32) (local $decoded i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $read) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $read))))
+      (if (i32.and (i32.eq (local.get $byte) (i32.const 60)) (i32.lt_u (i32.add (local.get $read) (i32.const 1)) (local.get $length)))
+        (then
+          (local.set $next (i32.or (i32.load8_u (i32.add (i32.add (local.get $pointer) (local.get $read)) (i32.const 1))) (i32.const 32)))
+          (if (i32.or (i32.le_u (i32.sub (local.get $next) (i32.const 97)) (i32.const 25))
+              (i32.or (i32.eq (local.get $next) (i32.const 47)) (i32.or (i32.eq (local.get $next) (i32.const 33)) (i32.eq (local.get $next) (i32.const 63)))))
+            (then
+              (if (i32.ge_s (call $editFind (i32.add (local.get $pointer) (local.get $read)) (i32.sub (local.get $length) (local.get $read))
+                  (i32.const 0x036c0240) (i32.const 4)) (i32.const 0))
+                (then (if (i32.eqz (call $editFind (i32.add (local.get $pointer) (local.get $read)) (i32.const 4) (i32.const 0x036c0240) (i32.const 4)))
+                  (then
+                    (local.set $next (call $editFind (i32.add (local.get $pointer) (local.get $read)) (i32.sub (local.get $length) (local.get $read))
+                      (i32.const 0x036c0244) (i32.const 3)))
+                    (local.set $read (select (local.get $length) (i32.add (i32.add (local.get $read) (local.get $next)) (i32.const 3))
+                      (i32.lt_s (local.get $next) (i32.const 0))))
+                    (br $bytes)))))
+              (local.set $next (call $editFind (i32.add (local.get $pointer) (local.get $read)) (i32.sub (local.get $length) (local.get $read))
+                (i32.const 0x036c0248) (i32.const 1)))
+              (local.set $read (select (local.get $length) (i32.add (i32.add (local.get $read) (local.get $next)) (i32.const 1))
+                (i32.lt_s (local.get $next) (i32.const 0))))
+              (br $bytes)))))
+      (i32.store8 (i32.add (local.get $pointer) (local.get $write)) (local.get $byte))
+      (local.set $write (i32.add (local.get $write) (i32.const 1)))
+      (local.set $read (i32.add (local.get $read) (i32.const 1)))
+      (br $bytes)))
+    (local.set $decoded (call $htmlDecodeEntities (local.get $pointer) (local.get $write) (i32.const 0)))
+    (if (i32.gt_u (global.get $htmlDecodedLength) (local.get $write)) (then (return (local.get $write))))
+    (memory.copy (local.get $pointer) (local.get $decoded) (global.get $htmlDecodedLength))
+    (global.get $htmlDecodedLength))
+  (data (i32.const 0x036c0240) "<!--")
+  (data (i32.const 0x036c0244) "-->")
+  (data (i32.const 0x036c0248) ">")
+
+  ;; The action of a block command, with execCommand's value argument. The
+  ;; block commands preserve overrides (the API): the state and value
+  ;; overrides before the action are restored after it.
+  (func $editBlockAction (param $command i32) (param $value i32) (param $length i32)
+    (local $overrides i32)
+    (local.set $overrides (call $editRecordOverrides))
+    (call $editBlockSteps (local.get $command) (local.get $value) (local.get $length))
+    (if (call $editListCount (local.get $overrides)) (then (call $editRestoreOverrides (local.get $overrides)))))
+  (func $editBlockSteps (param $command i32) (param $value i32) (param $length i32)
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTHTML)) (then (call $editInsertHtml (local.get $value) (local.get $length)) (return)))
+    (if (i32.eq (local.get $command) (global.get $CMD_FORMATBLOCK))
+      (then (call $editFormatBlock (call $editFormatBlockName (local.get $value) (local.get $length))) (return)))
+    (if (i32.eq (local.get $command) (global.get $CMD_INDENT)) (then (call $editIndent) (return)))
+    (if (i32.eq (local.get $command) (global.get $CMD_OUTDENT)) (then (call $editOutdent) (return)))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTORDEREDLIST)) (then (call $editToggleLists (i32.const 0)) (return)))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTUNORDEREDLIST)) (then (call $editToggleLists (i32.const 1)) (return)))
+    (if (call $editIsJustify (local.get $command))
+      (then (call $editJustify (i32.sub (local.get $command) (global.get $CMD_JUSTIFYLEFT))) (return)))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTHORIZONTALRULE)) (then (call $editInsertHorizontalRule) (return)))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTIMAGE)) (then (call $editInsertImage (local.get $value) (local.get $length)))))
+  ;; Whether formatBlock runs on the range of Selection $entry: as the WPT
+  ;; data records Chrome, not in an editing host that is inside content
+  ;; that is not editable of another editing host.
+  (func $editFormatBlockEnabled (param $entry i32) (result i32)
+    (local $node i32)
+    (if (i32.eqz (call $editUseSelection (local.get $entry) (i32.const 0))) (then (return (i32.const 0))))
+    (local.set $node (call $editHostOfNode (call $editStartNode)))
+    (global.set $editRange (i32.const 0))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (block $done (loop $up
+      (local.set $node (call $editParent (local.get $node)))
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (call $editIsEditingHost (local.get $node)) (then (return (i32.const 0))))
+      (br $up)))
+    (i32.const 1))
+  (func $editIsJustify (param $command i32) (result i32)
+    (i32.and (i32.ge_u (local.get $command) (global.get $CMD_JUSTIFYLEFT)) (i32.le_u (local.get $command) (global.get $CMD_JUSTIFYFULL))))
+  ;; Whether execCommand's value $pointer is one that block command
+  ;; $command takes: a formatBlock name, an image source that is not
+  ;; empty, p or div for defaultParagraphSeparator (ASCII
+  ;; case-insensitively).
+  (func $editBlockValueAccepted (param $command i32) (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eq (local.get $command) (global.get $CMD_FORMATBLOCK))
+      (then (return (i32.eqz (call $editValueNull (call $editFormatBlockName (local.get $pointer) (local.get $length)))))))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTIMAGE)) (then (return (i32.ne (local.get $length) (i32.const 0)))))
+    (if (i32.eq (local.get $command) (global.get $CMD_DEFAULTPARAGRAPHSEPARATOR))
+      (then (return (i32.or (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036be310) (i32.const 1))
+        (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036be308) (i32.const 3))))))
+    (i32.const 1))
+  ;; defaultParagraphSeparator's action: the document's default single-line
+  ;; container name (document offset 276 bit 1: p).
+  (func $editSetSeparator (param $document i32) (param $pointer i32) (param $length i32)
+    (local $node i32)
+    (local.set $node (call $slotNode (local.get $document)))
+    (i32.store offset=276 (local.get $node)
+      (i32.or (i32.and (i32.load offset=276 (local.get $node)) (i32.const -2))
+        (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036be310) (i32.const 1)))))
+  ;; queryCommandState of a block command.
+  (func $editBlockState (param $command i32) (result i32)
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTORDEREDLIST)) (then (return (i32.eq (call $editListState) (i32.const 1)))))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTUNORDEREDLIST)) (then (return (i32.eq (call $editListState) (i32.const 2)))))
+    (if (call $editIsJustify (local.get $command))
+      (then (return (call $editJustifyQuery (i32.sub (local.get $command) (global.get $CMD_JUSTIFYLEFT)) (i32.const 0)))))
+    (i32.const 0))
+  ;; queryCommandIndeterm of a block command.
+  (func $editBlockIndeterm (param $command i32) (result i32)
+    (local $state i32)
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTORDEREDLIST))
+      (then
+        (local.set $state (call $editListState))
+        (return (i32.or (i32.eq (local.get $state) (i32.const 3)) (i32.eq (local.get $state) (i32.const 4))))))
+    (if (i32.eq (local.get $command) (global.get $CMD_INSERTUNORDEREDLIST))
+      (then
+        (local.set $state (call $editListState))
+        (return (i32.or (i32.eq (local.get $state) (i32.const 3)) (i32.eq (local.get $state) (i32.const 5))))))
+    (if (call $editIsJustify (local.get $command))
+      (then (return (call $editJustifyQuery (i32.sub (local.get $command) (global.get $CMD_JUSTIFYLEFT)) (i32.const 1)))))
+    (if (i32.eq (local.get $command) (global.get $CMD_FORMATBLOCK))
+      (then (return (call $editFormatBlockIndeterm))))
+    (i32.const 0))
+  ;; queryCommandValue of a block command.
+  (func $editBlockValue (param $command i32) (result i32 i32)
+    (if (i32.eq (local.get $command) (global.get $CMD_FORMATBLOCK)) (then (return (call $editFormatBlockValue))))
+    (if (call $editIsJustify (local.get $command))
+      (then (return (call $editNameAt (i32.const 0x036c0200) (call $editJustifyQuery (i32.const 0) (i32.const 2))))))
+    (i32.const 0) (i32.const 0))

@@ -393,7 +393,7 @@ defaults, and cross-document navigation are not implemented.
   `GlyphResourceManager`, `DEFAULT_GLYPH_RESOURCE_LIMITS`,
   `releaseRenderContexts`, `createDocumentSession`, `DocumentSession`,
   `SandomDocument`, `evaluateComponentModule`, `renderComponent`,
-  `renderInput`, `renderInBrowserWorker`, `planAutomaticViewport`,
+  `renderInput`, `renderInBrowserWorker`,
   `recommendMotionCapture`, `RenderPlanningError`, `loadFont`,
   `createCanvasPresenter`, `createTexturePresenter`, `bindProjectedInput`,
   `projectOntoRectangle`, `createGpuCompositor`, `encodeImage`,

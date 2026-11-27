@@ -1,0 +1,1700 @@
+  ;; Range (48) and Selection (49): common retained header, followed by
+  ;; nodeA:i64@40 offsetA:f64@48 nodeB:i64@56 offsetB:f64@64, the next
+  ;; record of its bucket@72, its bucket plus one@76 ($liveBuckets) and the
+  ;; previous record of its bucket (@80 of a Range, @128 of a Selection). A
+  ;; Selection also holds, after a core
+  ;; change that the host has not reported (the live range steps of a
+  ;; removal moved it, a control setter moved it), the node it changed
+  ;; at@80 until
+  ;; selection_change_take reads it. Its explicit replacement version is
+  ;; u64@96; tree-driven boundary updates leave that version unchanged.
+  ;; While the focus of a text field put it at the control
+  ;; ($selectionPlace), it holds the control@104 (i64, retained) and the
+  ;; control's selection start@112 and end@120 (f64) of its last focused
+  ;; change; an explicit replacement clears them.
+  ;; Offsets count UTF-16 code units, never UTF-8 bytes. Boundary nodes have
+  ;; independent retains so removal and wrapper collection cannot invalidate them.
+  (data (i32.const 0x036e5000) "Range boundary belongs to another document")
+  (data (i32.const 0x036e5040) "Range boundary offset is outside the node")
+  (data (i32.const 0x036e5080) "Range boundaries have different roots")
+  (data (i32.const 0x036e50c0) "Node has no parent")
+  (data (i32.const 0x036e5100) "Selection boundaries have different roots")
+
+  ;; The node of index $index. A freed slot holds the free list, an index
+  ;; below $heapBase, never a node: reading one is a caller's error (a
+  ;; dead handle walked without a liveness check), and it traps here rather
+  ;; than at an arbitrary address further on. Index 0 is no node either;
+  ;; its slot reads as constant memory, and callers that test an index
+  ;; and read it in one i32.and discard that read.
+  (func $selectionNode (param $index i32) (result i32)
+    (local $node i32)
+    (local.set $node (i32.load (call $slotPointer (local.get $index))))
+    (if (i32.and (i32.ne (local.get $index) (i32.const 0)) (i32.lt_u (local.get $node) (global.get $heapBase))) (then (unreachable)))
+    (local.get $node))
+  (func $selectionRoot (param $index i32) (result i32)
+    (local $parent i32)
+    (loop $up
+      (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $index))))
+      (if (local.get $parent) (then (local.set $index (local.get $parent)) (br $up))))
+    (local.get $index))
+  ;; The position of node index $index among its siblings and the length
+  ;; of a node walk the sibling links; $siblingSteps counts the links
+  ;; (node_sibling_steps, nodes.watpart).
+  (func $selectionChildIndex (param $index i32) (result i32)
+    (local $count i32)
+    (loop $previous
+      (local.set $index (i32.load offset=28 (call $selectionNode (local.get $index))))
+      (global.set $siblingSteps (i32.add (global.get $siblingSteps) (i32.const 1)))
+      (if (local.get $index) (then
+        (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $previous))))
+    (local.get $count))
+  ;; The host of tree root index $root when it is a shadow root, else 0.
+  (func $selectionShadowHost (param $root i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $selectionNode (local.get $root)))
+    (if (i32.eqz (i32.and (i32.load offset=4 (local.get $node)) (global.get $NODE_FLAG_SHADOW_ROOT)))
+      (then (return (i32.const 0))))
+    (i32.load offset=40 (local.get $node)))
+  ;; Whether tree root $inner is $outer or a shadow tree whose hosts lead
+  ;; into the tree of $outer.
+  (func $selectionTreeWithin (param $inner i32) (param $outer i32) (result i32)
+    (local $host i32)
+    (loop $up
+      (if (i32.eq (local.get $inner) (local.get $outer)) (then (return (i32.const 1))))
+      (local.set $host (call $selectionShadowHost (local.get $inner)))
+      (if (i32.eqz (local.get $host)) (then (return (i32.const 0))))
+      (local.set $inner (call $selectionRoot (local.get $host)))
+      (br $up))
+    (i32.const 0))
+  ;; A boundary in node $node of a shadow tree, lifted to its host: the
+  ;; position before the host when the other boundary ($other, $otherOffset)
+  ;; follows the host, else the position after it (the other boundary is
+  ;; before the host, inside it, or in another tree). A host without a
+  ;; parent gives (host, its length).
+  (func $selectionLift (param $node i32) (param $other i32) (param $otherOffset f64) (result i64 f64)
+    (local $host i32) (local $parent i32) (local $index i32) (local $after i32)
+    (local.set $host (call $selectionShadowHost (call $selectionRoot (local.get $node))))
+    (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $host))))
+    (local.set $after (i32.const 1))
+    (if (i32.eqz (local.get $parent))
+      (then (return (call $handleForIndex (local.get $host))
+        (f64.convert_i32_u (call $selectionLength (call $selectionNode (local.get $host)))))))
+    (local.set $index (call $selectionChildIndex (local.get $host)))
+    (if (i32.eq (call $selectionRoot (local.get $other)) (call $selectionRoot (local.get $parent)))
+      (then (if (i32.ge_s (call $selectionCompare (local.get $other) (local.get $otherOffset)
+          (local.get $parent) (f64.convert_i32_u (i32.add (local.get $index) (i32.const 1)))) (i32.const 0))
+        (then (local.set $after (i32.const 0))))))
+    (call $handleForIndex (local.get $parent)) (f64.convert_i32_u (i32.add (local.get $index) (local.get $after))))
+  ;; A pointer selection from anchor ($a, $ao) to focus ($b, $bo) in two
+  ;; trees: a Range holds boundaries of one tree, so the boundary in the
+  ;; nested shadow tree lifts to its host until both share a tree, as a
+  ;; browser keeps a selection dragged across a shadow boundary in the
+  ;; light tree. Trees that no host chain joins stay as they are.
+  (func $selectionRescope (param $a i64) (param $ao f64) (param $b i64) (param $bo f64) (result i64 f64 i64 f64)
+    (local $ra i32) (local $rb i32)
+    (loop $lift
+      (local.set $ra (call $selectionRoot (i32.wrap_i64 (local.get $a))))
+      (local.set $rb (call $selectionRoot (i32.wrap_i64 (local.get $b))))
+      (if (i32.ne (local.get $ra) (local.get $rb))
+        (then
+          (if (i32.and (i32.ne (call $selectionShadowHost (local.get $rb)) (i32.const 0))
+                (i32.or (call $selectionTreeWithin (local.get $rb) (local.get $ra))
+                  (i32.eqz (call $selectionTreeWithin (local.get $ra) (local.get $rb)))))
+            (then
+              (call $selectionLift (i32.wrap_i64 (local.get $b)) (i32.wrap_i64 (local.get $a)) (local.get $ao))
+              (local.set $bo) (local.set $b)
+              (br $lift)))
+          (if (call $selectionShadowHost (local.get $ra))
+            (then
+              (call $selectionLift (i32.wrap_i64 (local.get $a)) (i32.wrap_i64 (local.get $b)) (local.get $bo))
+              (local.set $ao) (local.set $a)
+              (br $lift))))))
+    (local.get $a) (local.get $ao) (local.get $b) (local.get $bo))
+  (func $selectionLength (param $node i32) (result i32)
+    (local $type i32) (local $index i32) (local $end i32) (local $count i32) (local $byte i32)
+    (local.set $type (i32.load (local.get $node)))
+    (if (i32.or (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 4)))
+        (i32.or (i32.eq (local.get $type) (i32.const 7)) (i32.eq (local.get $type) (i32.const 8))))
+      (then
+        (local.set $index (i32.load offset=76 (local.get $node)))
+        (local.set $end (i32.add (local.get $index) (i32.load offset=80 (local.get $node))))
+        (block $done (loop $bytes
+          (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+          (local.set $byte (i32.load8_u (local.get $index)))
+          (if (i32.ne (i32.and (local.get $byte) (i32.const 192)) (i32.const 128))
+            (then (local.set $count (i32.add (local.get $count)
+              (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 240)))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $bytes)))
+        (return (local.get $count))))
+    (local.set $index (i32.load offset=20 (local.get $node)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (global.set $siblingSteps (i32.add (global.get $siblingSteps) (i32.const 1)))
+      (local.set $index (i32.load offset=32 (call $selectionNode (local.get $index)))) (br $children)))
+    (local.get $count))
+  ;; A boundary point (node, offset) of the "set the start or end" steps
+  ;; (DOM): the offset is an integer from 0 to the node's length. A Range
+  ;; takes a node of any document ($document 0). A Selection passes its
+  ;; document, and its node must belong to it.
+  (func $selectionValidate (param $document i64) (param $handle i64) (param $offset f64) (result i32)
+    (local $node i32)
+    (if (i64.ne (local.get $document) (i64.const 0))
+      (then (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))))
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.and (i64.ne (local.get $document) (i64.const 0))
+        (i32.ne (i32.load offset=12 (local.get $node)) (i32.wrap_i64 (local.get $document))))
+      (then (call $setError (i32.const 16) (i32.const 0x036e5000) (i32.const 42) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (if (i32.eqz (i32.and (f64.ge (local.get $offset) (f64.const 0))
+        (i32.and (f64.eq (local.get $offset) (f64.trunc (local.get $offset)))
+          (f64.le (local.get $offset) (f64.convert_i32_u (call $selectionLength (local.get $node)))))))
+      (then (call $setError (i32.const 8) (i32.const 0x036e5040) (i32.const 41) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (i32.const 1))
+  (func (export "selection_boundary_validate") (param $document i64) (param $node i64) (param $offset f64) (result i32)
+    (call $beginOperation) (call $selectionValidate (local.get $document) (local.get $node) (local.get $offset)))
+  (func (export "selection_boundary_length") (param $handle i64) (result i32)
+    (local $node i32) (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (call $selectionLength (local.get $node)))
+
+  (func $selectionCompare (param $a i32) (param $ao f64) (param $b i32) (param $bo f64) (result i32)
+    (local $current i32) (local $child i32) (local $parent i32) (local $other i32)
+    (if (i32.eq (local.get $a) (local.get $b))
+      (then (return (i32.sub (f64.gt (local.get $ao) (local.get $bo)) (f64.lt (local.get $ao) (local.get $bo))))))
+    (local.set $current (local.get $b))
+    (loop $bUp
+      (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $current))))
+      (if (i32.eq (local.get $parent) (local.get $a))
+        (then (return (select (i32.const -1) (i32.const 1)
+          (f64.le (local.get $ao) (f64.convert_i32_u (call $selectionChildIndex (local.get $current))))))))
+      (if (local.get $parent) (then (local.set $current (local.get $parent)) (br $bUp))))
+    (local.set $current (local.get $a))
+    (loop $aUp
+      (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $current))))
+      (if (i32.eq (local.get $parent) (local.get $b))
+        (then (return (select (i32.const -1) (i32.const 1)
+          (f64.lt (f64.convert_i32_u (call $selectionChildIndex (local.get $current))) (local.get $bo))))))
+      (local.set $other (local.get $b))
+      (block $none (loop $otherUp
+        (local.set $child (i32.load offset=16 (call $selectionNode (local.get $other))))
+        (br_if $none (i32.eqz (local.get $child)))
+        (if (i32.eq (local.get $child) (local.get $parent))
+          (then (return (select (i32.const -1) (i32.const 1)
+            (i32.lt_u (call $selectionChildIndex (local.get $current)) (call $selectionChildIndex (local.get $other)))))))
+        (local.set $other (local.get $child)) (br $otherUp)))
+      (if (local.get $parent) (then (local.set $current (local.get $parent)) (br $aUp))))
+    (i32.const 0))
+  (func (export "selection_compare") (param $a i64) (param $ao f64) (param $b i64) (param $bo f64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $a))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $b))) (then (return (i32.const 0))))
+    (if (i32.ne (call $selectionRoot (i32.wrap_i64 (local.get $a))) (call $selectionRoot (i32.wrap_i64 (local.get $b))))
+      (then (call $setError (i32.const 16) (i32.const 0x036e5080) (i32.const 37) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (call $selectionCompare (i32.wrap_i64 (local.get $a)) (local.get $ao) (i32.wrap_i64 (local.get $b)) (local.get $bo)))
+
+  (func $selectionRequire (param $handle i64) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $continuationFind (local.get $handle) (i32.const 48)))
+    (if (i32.eqz (local.get $entry)) (then (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireDocument (i64.load offset=16 (local.get $entry)))) (then (return (i32.const 0))))
+    (local.get $entry))
+  (func $selectionRetainNode (param $handle i64) (param $delta i32)
+    (local $index i32) (local $slot i32) (local $node i32)
+    (if (i64.eqz (local.get $handle)) (then (return)))
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.ge_u (local.get $index) (global.get $nextNodeIndex)) (then (return)))
+    (local.set $slot (call $slotPointer (local.get $index)))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.wrap_i64 (i64.shr_u (local.get $handle) (i64.const 32)))) (then (return)))
+    (local.set $node (i32.load (local.get $slot)))
+    (if (i32.lt_u (local.get $node) (global.get $heapBase)) (then (return)))
+    (i32.store offset=8 (local.get $node) (i32.add (i32.load offset=8 (local.get $node)) (local.get $delta)))
+    (if (i32.lt_s (local.get $delta) (i32.const 0)) (then (call $nodeReleased (local.get $node)))))
+  ;; A Range holds its boundary nodes, and a node holds its node document
+  ;; (DOM), so a document stays alive while a boundary of a Range or
+  ;; Selection of another document is in it. Such a boundary arises from
+  ;; the adoption of a parentless node (DOM, "adopt" runs the live range
+  ;; steps only for the removal) and from addRange of such a range.
+  ;; document_dispose defers the free of a document's nodes while a
+  ;; boundary is in it ($selectionDocumentReferenced). The host keeps the
+  ;; wrapper of each such document reachable from the Range's or
+  ;; Selection's wrapper (selection_foreign_changes). The epoch changes when
+  ;; a record may have gained or lost such a boundary, and the record joins
+  ;; $selectionChanged.
+  (global $selectionDocumentEpoch (export "selection_document_epoch_value") (mut i32) (i32.const 0))
+  ;; 1 when node handle $handle (0 for none) is in another document than
+  ;; Range or Selection $entry.
+  (func $selectionBoundaryForeign (param $entry i32) (param $handle i64) (result i32)
+    (if (i64.eqz (local.get $handle)) (then (return (i32.const 0))))
+    (i32.ne (i32.load offset=12 (call $selectionNode (i32.wrap_i64 (local.get $handle))))
+      (i32.wrap_i64 (i64.load offset=16 (local.get $entry)))))
+  ;; A node that changed documents (adoption): a boundary node holds a
+  ;; retain, so only a retained node can carry a boundary to its new
+  ;; document.
+  (func $selectionNodeAdopted (param $node i32) (param $oldDocument i32)
+    (if (i32.load offset=8 (local.get $node))
+      (then
+        (global.set $selectionDocumentEpoch (i32.add (global.get $selectionDocumentEpoch) (i32.const 1)))
+        (call $liveBucketAdopted (local.get $oldDocument)))))
+  ;; The handles of the records whose foreign boundaries may have changed
+  ;; since the host last read them (selection_foreign_changes), each once:
+  ;; a listed record keeps 1 in the word after its foreign links
+  ;; ($livePrevious + 12: @92 of a Range, @140 of a Selection).
+  (global $selectionChanged (mut i32) (i32.const 0))
+  (global $selectionChangedCount (mut i32) (i32.const 0))
+  (global $selectionChangedCapacity (mut i32) (i32.const 0))
+  (func $selectionMarkChanged (param $entry i32)
+    (local $flag i32) (local $grown i32)
+    (local.set $flag (i32.add (call $livePrevious (local.get $entry)) (i32.const 12)))
+    (if (i32.load (local.get $flag)) (then (return)))
+    (i32.store (local.get $flag) (i32.const 1))
+    (if (i32.ge_u (global.get $selectionChangedCount) (global.get $selectionChangedCapacity))
+      (then
+        (global.set $selectionChangedCapacity
+          (select (i32.shl (global.get $selectionChangedCapacity) (i32.const 1)) (i32.const 64) (global.get $selectionChangedCapacity)))
+        (local.set $grown (call $allocate (i32.shl (global.get $selectionChangedCapacity) (i32.const 3))))
+        (if (global.get $selectionChanged)
+          (then
+            (memory.copy (local.get $grown) (global.get $selectionChanged) (i32.shl (global.get $selectionChangedCount) (i32.const 3)))
+            (call $free (global.get $selectionChanged))))
+        (global.set $selectionChanged (local.get $grown))))
+    (i64.store (i32.add (global.get $selectionChanged) (i32.shl (global.get $selectionChangedCount) (i32.const 3)))
+      (i64.load offset=8 (local.get $entry)))
+    (global.set $selectionChangedCount (i32.add (global.get $selectionChangedCount) (i32.const 1))))
+  (func $selectionMarkList (param $entry i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (call $selectionMarkChanged (local.get $entry))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $entries))))
+  ;; 1 when a boundary of a Range or Selection of another document is in
+  ;; document index $document.
+  (func $selectionDocumentReferenced (param $document i32) (result i32)
+    (i32.or
+      (i32.or (call $selectionListReferences (call $rangesInDocument (local.get $document)) (local.get $document))
+        (call $selectionListReferences (call $rangesInDocument (i32.const 0)) (local.get $document)))
+      (i32.or (call $selectionListReferences (call $selectionsInDocument (local.get $document)) (local.get $document))
+        (call $selectionListReferences (call $selectionsInDocument (i32.const 0)) (local.get $document)))))
+  (func $selectionListReferences (param $entry i32) (param $document i32) (result i32)
+    (local $field i32) (local $handle i64)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $field (i32.const 40))
+      (loop $fields
+        (local.set $handle (i64.load (i32.add (local.get $entry) (local.get $field))))
+        (if (i32.and (call $selectionBoundaryForeign (local.get $entry) (local.get $handle))
+              (i32.eq (i32.load offset=12 (call $selectionNode (i32.wrap_i64 (local.get $handle)))) (local.get $document)))
+          (then (return (i32.const 1))))
+        (local.set $field (i32.add (local.get $field) (i32.const 16)))
+        (br_if $fields (i32.le_u (local.get $field) (i32.const 56))))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $entries)))
+    (i32.const 0))
+  (func $selectionStore (param $entry i32) (param $a i64) (param $ao f64) (param $b i64) (param $bo f64) (result i32)
+    (if (i32.and (i32.and (i64.eq (local.get $a) (i64.load offset=40 (local.get $entry))) (f64.eq (local.get $ao) (f64.load offset=48 (local.get $entry))))
+      (i32.and (i64.eq (local.get $b) (i64.load offset=56 (local.get $entry))) (f64.eq (local.get $bo) (f64.load offset=64 (local.get $entry)))))
+      (then (return (i32.const 0))))
+    (if (i32.or
+          (i32.or (call $selectionBoundaryForeign (local.get $entry) (local.get $a)) (call $selectionBoundaryForeign (local.get $entry) (local.get $b)))
+          (i32.or (call $selectionBoundaryForeign (local.get $entry) (i64.load offset=40 (local.get $entry)))
+            (call $selectionBoundaryForeign (local.get $entry) (i64.load offset=56 (local.get $entry)))))
+      (then
+        (global.set $selectionDocumentEpoch (i32.add (global.get $selectionDocumentEpoch) (i32.const 1)))
+        (call $selectionMarkChanged (local.get $entry))))
+    (call $selectionRetainNode (local.get $a) (i32.const 1))
+    (call $selectionRetainNode (local.get $b) (i32.const 1))
+    (call $selectionRetainNode (i64.load offset=40 (local.get $entry)) (i32.const -1))
+    (call $selectionRetainNode (i64.load offset=56 (local.get $entry)) (i32.const -1))
+    (i64.store offset=40 (local.get $entry) (local.get $a)) (f64.store offset=48 (local.get $entry) (local.get $ao))
+    (i64.store offset=56 (local.get $entry) (local.get $b)) (f64.store offset=64 (local.get $entry) (local.get $bo))
+    (if (i32.load offset=76 (local.get $entry)) (then (call $liveRebucket (local.get $entry))))
+    (i32.const 1))
+  ;; The control of Selection $entry to $control (0 for none) with the
+  ;; control selection [$start, $end]; 1 when that changed.
+  (func $selectionControlSet (param $entry i32) (param $control i64) (param $start f64) (param $end f64) (result i32)
+    (if (i32.and (i64.eq (local.get $control) (i64.load offset=104 (local.get $entry)))
+        (i32.and (f64.eq (local.get $start) (f64.load offset=112 (local.get $entry))) (f64.eq (local.get $end) (f64.load offset=120 (local.get $entry)))))
+      (then (return (i32.const 0))))
+    (call $selectionRetainNode (local.get $control) (i32.const 1))
+    (call $selectionRetainNode (i64.load offset=104 (local.get $entry)) (i32.const -1))
+    (i64.store offset=104 (local.get $entry) (local.get $control))
+    (f64.store offset=112 (local.get $entry) (local.get $start))
+    (f64.store offset=120 (local.get $entry) (local.get $end))
+    (i32.const 1))
+  ;; Explicit Selection changes replace its associated range and clear its
+  ;; control. Tree-driven boundary updates do not. An active deletion must
+  ;; not collapse a range that a listener selected in its place. 1 when the
+  ;; boundaries or the control changed.
+  (func $selectionReplace (param $entry i32) (param $a i64) (param $ao f64) (param $b i64) (param $bo f64) (result i32)
+    (local $changed i32)
+    (if (i32.eq (i32.load offset=4 (local.get $entry)) (i32.const 49))
+      (then
+        (i64.store offset=96 (local.get $entry) (i64.add (i64.load offset=96 (local.get $entry)) (i64.const 1)))
+        (local.set $changed (call $selectionControlSet (local.get $entry) (i64.const 0) (f64.const 0) (f64.const 0)))))
+    (i32.or (call $selectionStore (local.get $entry) (local.get $a) (local.get $ao) (local.get $b) (local.get $bo)) (local.get $changed)))
+  ;; Every Range (kind 48) and Selection (kind 49), by the document of its
+  ;; boundaries, so the live range steps of a change walk only the records
+  ;; that can have a boundary in the changed tree (DOM, live ranges).
+  ;; $liveBuckets holds two list heads for each document node index, the
+  ;; Ranges' and the Selections', linked through @72; bucket 0 holds the
+  ;; records whose two boundaries are in different documents. A record
+  ;; keeps its bucket plus one at @76 (0 before it is linked); a Selection
+  ;; without a range is in its own document's bucket. Invariant: both
+  ;; boundaries of a record in bucket D are in document D. An explicit
+  ;; boundary change rebuckets ($selectionStore); the live range steps keep
+  ;; each boundary in its document; an adoption that carries a boundary
+  ;; rebuckets the old document's records before the next walk. A
+  ;; Selection also keeps @88: 1 when addRange set it, which leaves it
+  ;; directionless (Selection API).
+  (global $liveBuckets (mut i32) (i32.const 0))
+  (global $liveBucketCapacity (mut i32) (i32.const 0))
+  (global $liveAdoptedFrom (mut i32) (i32.const 0))
+  ;; 0 for a Range's list, 1 for a Selection's.
+  (func $liveSlot (param $entry i32) (result i32)
+    (i32.eq (i32.load offset=4 (local.get $entry)) (i32.const 49)))
+  (func $liveBucketOf (param $entry i32) (result i32)
+    (local $start i32) (local $end i32)
+    (if (i64.eqz (i64.load offset=40 (local.get $entry)))
+      (then (return (i32.wrap_i64 (i64.load offset=16 (local.get $entry))))))
+    (local.set $start (i32.load offset=12 (call $selectionNode (i32.wrap_i64 (i64.load offset=40 (local.get $entry))))))
+    (local.set $end (i32.load offset=12 (call $selectionNode (i32.wrap_i64 (i64.load offset=56 (local.get $entry))))))
+    (select (local.get $start) (i32.const 0) (i32.eq (local.get $start) (local.get $end))))
+  ;; The address of the list head of $slot in bucket $bucket, growing the
+  ;; heads.
+  (func $liveBucketHead (param $bucket i32) (param $slot i32) (result i32)
+    (local $capacity i32) (local $grown i32)
+    (if (i32.ge_u (local.get $bucket) (global.get $liveBucketCapacity))
+      (then
+        (local.set $capacity (select (i32.shl (global.get $liveBucketCapacity) (i32.const 1)) (i32.const 64)
+          (global.get $liveBucketCapacity)))
+        (if (i32.le_u (local.get $capacity) (local.get $bucket))
+          (then (local.set $capacity (i32.add (local.get $bucket) (i32.const 1)))))
+        (local.set $grown (call $allocate (i32.shl (local.get $capacity) (i32.const 3))))
+        (memory.fill (local.get $grown) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 3)))
+        (if (global.get $liveBucketCapacity)
+          (then
+            (memory.copy (local.get $grown) (global.get $liveBuckets) (i32.shl (global.get $liveBucketCapacity) (i32.const 3)))
+            (call $free (global.get $liveBuckets))))
+        (global.set $liveBuckets (local.get $grown))
+        (global.set $liveBucketCapacity (local.get $capacity))))
+    (i32.add (global.get $liveBuckets)
+      (i32.add (i32.shl (local.get $bucket) (i32.const 3)) (i32.shl (local.get $slot) (i32.const 2)))))
+  ;; The address of the previous record of $entry's bucket: @80 of a Range,
+  ;; @128 of a Selection (whose @80 is its changed node). The next and
+  ;; previous records of $liveForeign follow at +4 and +8.
+  (func $livePrevious (param $entry i32) (result i32)
+    (i32.add (local.get $entry) (select (i32.const 128) (i32.const 80) (call $liveSlot (local.get $entry)))))
+  ;; The records with a boundary in another document than their own: the
+  ;; records whose bucket is not their document's. Linked both ways, so a
+  ;; document's disposal and the owner lookup of a Selection walk only them.
+  (global $liveForeign (mut i32) (i32.const 0))
+  (func $liveIsForeign (param $entry i32) (result i32)
+    (i32.ne (i32.sub (i32.load offset=76 (local.get $entry)) (i32.const 1))
+      (i32.wrap_i64 (i64.load offset=16 (local.get $entry)))))
+  (func $liveLink (param $entry i32)
+    (local $bucket i32) (local $head i32) (local $first i32) (local $fields i32)
+    (local.set $bucket (call $liveBucketOf (local.get $entry)))
+    (local.set $head (call $liveBucketHead (local.get $bucket) (call $liveSlot (local.get $entry))))
+    (local.set $first (i32.load (local.get $head)))
+    (i32.store offset=76 (local.get $entry) (i32.add (local.get $bucket) (i32.const 1)))
+    (i32.store offset=72 (local.get $entry) (local.get $first))
+    (i32.store (call $livePrevious (local.get $entry)) (i32.const 0))
+    (if (local.get $first) (then (i32.store (call $livePrevious (local.get $first)) (local.get $entry))))
+    (i32.store (local.get $head) (local.get $entry))
+    (if (call $liveIsForeign (local.get $entry))
+      (then
+        (local.set $fields (call $livePrevious (local.get $entry)))
+        (i32.store offset=4 (local.get $fields) (global.get $liveForeign))
+        (i32.store offset=8 (local.get $fields) (i32.const 0))
+        (if (global.get $liveForeign)
+          (then (i32.store offset=8 (call $livePrevious (global.get $liveForeign)) (local.get $entry))))
+        (global.set $liveForeign (local.get $entry)))))
+  ;; Constant time: the lists are linked both ways.
+  (func $liveUnlink (param $entry i32)
+    (local $previous i32) (local $next i32) (local $fields i32)
+    (local.set $fields (call $livePrevious (local.get $entry)))
+    (if (call $liveIsForeign (local.get $entry))
+      (then
+        (local.set $previous (i32.load offset=8 (local.get $fields)))
+        (local.set $next (i32.load offset=4 (local.get $fields)))
+        (if (local.get $previous)
+          (then (i32.store offset=4 (call $livePrevious (local.get $previous)) (local.get $next)))
+          (else (global.set $liveForeign (local.get $next))))
+        (if (local.get $next) (then (i32.store offset=8 (call $livePrevious (local.get $next)) (local.get $previous))))
+        (i32.store offset=4 (local.get $fields) (i32.const 0))
+        (i32.store offset=8 (local.get $fields) (i32.const 0))))
+    (local.set $previous (i32.load (local.get $fields)))
+    (local.set $next (i32.load offset=72 (local.get $entry)))
+    (if (local.get $previous)
+      (then (i32.store offset=72 (local.get $previous) (local.get $next)))
+      (else (i32.store (call $liveBucketHead (i32.sub (i32.load offset=76 (local.get $entry)) (i32.const 1))
+        (call $liveSlot (local.get $entry))) (local.get $next))))
+    (if (local.get $next) (then (i32.store (call $livePrevious (local.get $next)) (local.get $previous))))
+    (i32.store offset=72 (local.get $entry) (i32.const 0))
+    (i32.store (local.get $fields) (i32.const 0))
+    (i32.store offset=76 (local.get $entry) (i32.const 0)))
+  (func $liveRebucket (param $entry i32)
+    (if (i32.ne (call $liveBucketOf (local.get $entry)) (i32.sub (i32.load offset=76 (local.get $entry)) (i32.const 1)))
+      (then (call $liveUnlink (local.get $entry)) (call $liveLink (local.get $entry)))))
+  ;; An adoption moved a retained node, which can carry a boundary, out of
+  ;; document index $document. Adoption moves one subtree from one
+  ;; document, so one pending document suffices; another one rebuckets the
+  ;; pending one first, whose adoption has ended.
+  (func $liveBucketAdopted (param $document i32)
+    (if (i32.and (i32.ne (global.get $liveAdoptedFrom) (i32.const 0))
+          (i32.ne (global.get $liveAdoptedFrom) (local.get $document)))
+      (then (call $liveBucketsSettle)))
+    (global.set $liveAdoptedFrom (local.get $document)))
+  ;; Rebuckets the records of the pending adopted-from document. Its records
+  ;; and the mixed records (bucket 0) are the ones that can have had a
+  ;; boundary in the adopted nodes: their foreign boundaries may change.
+  (func $liveBucketsSettle
+    (local $document i32) (local $slot i32) (local $entry i32) (local $next i32)
+    (local.set $document (global.get $liveAdoptedFrom))
+    (if (i32.eqz (local.get $document)) (then (return)))
+    (global.set $liveAdoptedFrom (i32.const 0))
+    (if (global.get $liveBucketCapacity)
+      (then
+        (call $selectionMarkList (i32.load (call $liveBucketHead (i32.const 0) (i32.const 0))))
+        (call $selectionMarkList (i32.load (call $liveBucketHead (i32.const 0) (i32.const 1))))))
+    (if (i32.ge_u (local.get $document) (global.get $liveBucketCapacity)) (then (return)))
+    (call $selectionMarkList (i32.load (call $liveBucketHead (local.get $document) (i32.const 0))))
+    (call $selectionMarkList (i32.load (call $liveBucketHead (local.get $document) (i32.const 1))))
+    (loop $slots
+      (local.set $entry (i32.load (call $liveBucketHead (local.get $document) (local.get $slot))))
+      (block $done (loop $entries
+        (br_if $done (i32.eqz (local.get $entry)))
+        (local.set $next (i32.load offset=72 (local.get $entry)))
+        (call $liveRebucket (local.get $entry))
+        (local.set $entry (local.get $next))
+        (br $entries)))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br_if $slots (i32.lt_u (local.get $slot) (i32.const 2)))))
+  ;; The first record of $slot (0 Ranges, 1 Selections) in bucket $document
+  ;; (0 for mixed documents).
+  (func $liveInDocument (param $document i32) (param $slot i32) (result i32)
+    (call $liveBucketsSettle)
+    (if (result i32) (i32.lt_u (local.get $document) (global.get $liveBucketCapacity))
+      (then (i32.load (call $liveBucketHead (local.get $document) (local.get $slot))))
+      (else (i32.const 0))))
+  (func $rangesInDocument (param $document i32) (result i32)
+    (call $liveInDocument (local.get $document) (i32.const 0)))
+  (func $selectionsInDocument (param $document i32) (result i32)
+    (call $liveInDocument (local.get $document) (i32.const 1)))
+  ;; The bucket of the records that a change of node index $node can reach.
+  (func $rangeDocumentOf (param $node i32) (result i32)
+    (i32.load offset=12 (call $selectionNode (local.get $node))))
+  ;; The record kinds of a Range and of a Selection.
+  (global $SELECTION_KIND_RANGE i32 (i32.const 48))
+  (global $SELECTION_KIND_SELECTION i32 (i32.const 49))
+  (func $selectionCreate (export "selection_create") (param $document i64) (param $kind i32) (result i64)
+    (local $handle i64) (local $entry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i64.const 0))))
+    (if (i32.and (i32.ne (local.get $kind) (global.get $SELECTION_KIND_RANGE)) (i32.ne (local.get $kind) (global.get $SELECTION_KIND_SELECTION)))
+      (then (call $continuationError) (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (local.get $kind) (local.get $document)
+      (select (i32.const 104) (i32.const 56) (i32.eq (local.get $kind) (i32.const 49)))))
+    (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
+    (local.set $entry (call $continuationRequire (local.get $handle) (local.get $kind)))
+    (if (i32.eq (local.get $kind) (i32.const 48))
+      (then (drop (call $selectionStore (local.get $entry) (local.get $document) (f64.const 0) (local.get $document) (f64.const 0)))))
+    (call $liveLink (local.get $entry))
+    (local.get $handle))
+  ;; Drops the node retains of Range or Selection $entry and frees it. The
+  ;; caller has unlinked it from its list.
+  (func $selectionDiscard (param $entry i32)
+    (call $selectionRetainNode (i64.load offset=40 (local.get $entry)) (i32.const -1))
+    (call $selectionRetainNode (i64.load offset=56 (local.get $entry)) (i32.const -1))
+    (if (i32.eq (i32.load offset=4 (local.get $entry)) (global.get $SELECTION_KIND_SELECTION))
+      (then (call $selectionRetainNode (i64.load offset=104 (local.get $entry)) (i32.const -1))))
+    (call $continuationRelease (local.get $entry)))
+  ;; Like node_release, a release defers the collection and the waiting
+  ;; disposals ($beginOperation): the host's finalizers release Ranges in
+  ;; batches of thousands, and the collection walks every node.
+  (func $selectionRelease (export "selection_release") (param $handle i64) (result i32)
+    (local $entry i32) (call $beginOperationDeferringCollection)
+    (local.set $entry (call $continuationFind (local.get $handle) (i32.const 48)))
+    (if (i32.eqz (local.get $entry))
+      (then (local.set $entry (call $continuationFind (local.get $handle) (i32.const 49)))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (call $liveUnlink (local.get $entry))
+    (call $selectionDiscard (local.get $entry))
+    (global.set $collectDeferred (i32.const 1))
+    (i32.const 1))
+  ;; The boundaries in another document than their own of the Ranges and
+  ;; Selections that joined $selectionChanged since the last call: for each
+  ;; live such record, one pair (record handle, document handle) per such
+  ;; document, or one pair with document 0 when it has none any more. The
+  ;; pairs are the standard output; the result is the pair count.
+  (global $SELECTION_FOREIGN_PAIR_SIZE i32 (i32.const 16))
+  (global $SELECTION_FOREIGN_PAIR_RECORD i32 (i32.const 0))
+  (global $SELECTION_FOREIGN_PAIR_DOCUMENT i32 (i32.const 8))
+  (func (export "selection_foreign_changes") (result i32)
+    (local $index i32) (local $handle i64) (local $entry i32) (local $out i32) (local $count i32)
+    (local $start i32) (local $end i32)
+    (call $beginOperation)
+    (call $liveBucketsSettle)
+    (if (i32.eqz (global.get $selectionChangedCount)) (then (return (i32.const 0))))
+    (local.set $out (call $allocateTransient
+      (i32.mul (i32.shl (global.get $selectionChangedCount) (i32.const 1)) (global.get $SELECTION_FOREIGN_PAIR_SIZE))))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (global.get $selectionChangedCount)))
+      (local.set $handle (i64.load (i32.add (global.get $selectionChanged) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $entry (call $continuationFind (local.get $handle) (global.get $SELECTION_KIND_RANGE)))
+      (if (i32.eqz (local.get $entry))
+        (then (local.set $entry (call $continuationFind (local.get $handle) (global.get $SELECTION_KIND_SELECTION)))))
+      (br_if $records (i32.eqz (local.get $entry)))
+      (i32.store (i32.add (call $livePrevious (local.get $entry)) (i32.const 12)) (i32.const 0))
+      (local.set $start (i32.const 0)) (local.set $end (i32.const 0))
+      (if (call $selectionBoundaryForeign (local.get $entry) (i64.load offset=40 (local.get $entry)))
+        (then (local.set $start (i32.load offset=12 (call $selectionNode (i32.wrap_i64 (i64.load offset=40 (local.get $entry))))))))
+      (if (call $selectionBoundaryForeign (local.get $entry) (i64.load offset=56 (local.get $entry)))
+        (then (local.set $end (i32.load offset=12 (call $selectionNode (i32.wrap_i64 (i64.load offset=56 (local.get $entry))))))))
+      (if (i32.eq (local.get $end) (local.get $start)) (then (local.set $end (i32.const 0))))
+      (if (i32.eqz (local.get $start)) (then (local.set $start (local.get $end)) (local.set $end (i32.const 0))))
+      (local.set $count (call $selectionForeignPair (local.get $out) (local.get $count) (local.get $handle) (local.get $start)))
+      (if (local.get $end)
+        (then (local.set $count (call $selectionForeignPair (local.get $out) (local.get $count) (local.get $handle) (local.get $end)))))
+      (br $records)))
+    (global.set $selectionChangedCount (i32.const 0))
+    (call $setStringOutput (local.get $out) (i32.mul (local.get $count) (global.get $SELECTION_FOREIGN_PAIR_SIZE)))
+    (local.get $count))
+  ;; Writes pair $count (record $record, document index $document, 0 for
+  ;; none) at $out; the next pair count.
+  (func $selectionForeignPair (param $out i32) (param $count i32) (param $record i64) (param $document i32) (result i32)
+    (local $pair i32)
+    (local.set $pair (i32.add (local.get $out) (i32.mul (local.get $count) (global.get $SELECTION_FOREIGN_PAIR_SIZE))))
+    (i64.store offset=$SELECTION_FOREIGN_PAIR_RECORD (local.get $pair) (local.get $record))
+    (i64.store offset=$SELECTION_FOREIGN_PAIR_DOCUMENT (local.get $pair) (call $handleForIndex (local.get $document)))
+    (i32.add (local.get $count) (i32.const 1)))
+  ;; Releases every Range and Selection of document $document before
+  ;; document_dispose frees the document's nodes. An entry left in a bucket
+  ;; would name freed node slots, and the live range steps of a later
+  ;; change would read them. The host's later selection_release of such a
+  ;; handle finds nothing. A record of the document is in the document's
+  ;; bucket, or in $liveForeign through a boundary in another document.
+  (func $selectionDisposeDocument (param $document i64)
+    (local $entry i32) (local $next i32)
+    (call $liveBucketsSettle)
+    (call $selectionListDisposeDocument (call $rangesInDocument (i32.wrap_i64 (local.get $document))) (local.get $document))
+    (call $selectionListDisposeDocument (call $selectionsInDocument (i32.wrap_i64 (local.get $document))) (local.get $document))
+    (local.set $entry (global.get $liveForeign))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $next (i32.load offset=4 (call $livePrevious (local.get $entry))))
+      (if (i64.eq (i64.load offset=16 (local.get $entry)) (local.get $document))
+        (then
+          (call $liveUnlink (local.get $entry))
+          (call $selectionDiscard (local.get $entry))))
+      (local.set $entry (local.get $next))
+      (br $entries))))
+  ;; Unlinks and discards the records of $document in the bucket list whose
+  ;; first record is $entry.
+  (func $selectionListDisposeDocument (param $entry i32) (param $document i64)
+    (local $next i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $next (i32.load offset=72 (local.get $entry)))
+      (if (i64.eq (i64.load offset=16 (local.get $entry)) (local.get $document))
+        (then
+          (call $liveUnlink (local.get $entry))
+          (call $selectionDiscard (local.get $entry))))
+      (local.set $entry (local.get $next))
+      (br $entries))))
+
+  ;; One boundary (@40 or @56) of a live range or Selection to node index
+  ;; $node at $offset, moving the boundary node's retain.
+  (func $liveBoundarySet (param $entry i32) (param $field i32) (param $node i32) (param $offset f64)
+    (local $handle i64)
+    (local.set $handle (call $handleForIndex (local.get $node)))
+    (if (i64.ne (local.get $handle) (i64.load (i32.add (local.get $entry) (local.get $field))))
+      (then
+        (call $selectionRetainNode (local.get $handle) (i32.const 1))
+        (call $selectionRetainNode (i64.load (i32.add (local.get $entry) (local.get $field))) (i32.const -1))
+        (i64.store (i32.add (local.get $entry) (local.get $field)) (local.get $handle))))
+    (f64.store offset=8 (i32.add (local.get $entry) (local.get $field)) (local.get $offset)))
+  (func $liveBoundaryNode (param $entry i32) (param $field i32) (result i32)
+    (i32.wrap_i64 (i64.load (i32.add (local.get $entry) (local.get $field)))))
+  (func $liveBoundaryOffset (param $entry i32) (param $field i32) (result f64)
+    (f64.load offset=8 (i32.add (local.get $entry) (local.get $field))))
+
+  ;; The index of child node index $child for the live range steps: $known
+  ;; when it is not negative, else the number of its previous siblings
+  ;; ($siblingOrdinal kind 0, nodes.watpart).
+  (func $liveChildIndex (param $known i32) (param $child i32) (result i32)
+    (if (result i32) (i32.ge_s (local.get $known) (i32.const 0))
+      (then (local.get $known))
+      (else (call $siblingOrdinal (local.get $child) (i32.const 0) (i32.const 0)))))
+
+  ;; The live range steps of an insertion (DOM, "insert" step 5) of $count
+  ;; nodes into $parent before child $reference, or at the end when it is
+  ;; 0: in every Range and Selection, a boundary in $parent after the
+  ;; insertion index moves by $count. A boundary offset never exceeds the
+  ;; length of its node, so an insertion at the end moves none. The index
+  ;; is computed at the first boundary in $parent, and not at all when no
+  ;; boundary is in $parent.
+  (func $liveRangesInserted (param $parent i32) (param $reference i32) (param $count i32)
+    (local $index i32)
+    (if (i32.eqz (local.get $reference)) (then (return)))
+    (local.set $index
+      (call $liveRangeListInserted (call $rangesInDocument (call $rangeDocumentOf (local.get $parent)))
+        (local.get $parent) (local.get $reference) (i32.const -1) (local.get $count)))
+    (local.set $index
+      (call $liveRangeListInserted (call $rangesInDocument (i32.const 0))
+        (local.get $parent) (local.get $reference) (local.get $index) (local.get $count)))
+    (local.set $index
+      (call $liveRangeListInserted (call $selectionsInDocument (call $rangeDocumentOf (local.get $parent)))
+        (local.get $parent) (local.get $reference) (local.get $index) (local.get $count)))
+    (drop (call $liveRangeListInserted (call $selectionsInDocument (i32.const 0)) (local.get $parent) (local.get $reference)
+      (local.get $index) (local.get $count))))
+  ;; $index is the insertion index, or -1 until a boundary needs it; the
+  ;; result is the index as known after the list.
+  (func $liveRangeListInserted
+    (param $entry i32) (param $parent i32) (param $reference i32) (param $index i32) (param $count i32)
+    (result i32)
+    (local $field i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $field (i32.const 40))
+      (loop $fields
+        (if (i32.eq (call $liveBoundaryNode (local.get $entry) (local.get $field)) (local.get $parent))
+          (then
+            (local.set $index (call $liveChildIndex (local.get $index) (local.get $reference)))
+            (if (f64.gt (call $liveBoundaryOffset (local.get $entry) (local.get $field)) (f64.convert_i32_u (local.get $index)))
+              (then (f64.store offset=8 (i32.add (local.get $entry) (local.get $field))
+                (f64.add (call $liveBoundaryOffset (local.get $entry) (local.get $field)) (f64.convert_i32_u (local.get $count))))))))
+        (local.set $field (i32.add (local.get $field) (i32.const 16)))
+        (br_if $fields (i32.le_u (local.get $field) (i32.const 56))))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $entries)))
+    (local.get $index))
+
+  ;; Whether node index $ancestor is an inclusive ancestor of node index $node.
+  (func $liveInclusiveAncestor (param $ancestor i32) (param $node i32) (result i32)
+    (block $done (loop $up
+      (br_if $done (i32.eqz (local.get $node)))
+      (if (i32.eq (local.get $node) (local.get $ancestor)) (then (return (i32.const 1))))
+      (local.set $node (i32.load offset=16 (call $selectionNode (local.get $node))))
+      (br $up)))
+    (i32.const 0))
+
+  ;; The live range steps of a removal (DOM, "remove" steps 4 to 7) of node
+  ;; $node, a child of $parent, in every Range and Selection: a boundary in
+  ;; its subtree moves to ($parent, the node's index); one in $parent after
+  ;; the node's index moves back by one. The index is computed at the first
+  ;; boundary that needs it, and not at all when no boundary is in $parent
+  ;; or in the subtree. A Selection whose boundaries these steps change
+  ;; keeps its new focus node for selection_change_take: the Selection API
+  ;; schedules selectionchange when a boundary point of the range is
+  ;; mutated (Chrome fires none here; the specification decides).
+  (func $liveRangesRemoved (param $node i32) (param $parent i32)
+    (local $index i32)
+    (local.set $index
+      (call $liveRangeListRemoved (call $rangesInDocument (call $rangeDocumentOf (local.get $parent)))
+        (local.get $node) (local.get $parent) (i32.const -1)))
+    (local.set $index
+      (call $liveRangeListRemoved (call $rangesInDocument (i32.const 0)) (local.get $node) (local.get $parent) (local.get $index)))
+    (local.set $index
+      (call $liveRangeListRemoved (call $selectionsInDocument (call $rangeDocumentOf (local.get $parent)))
+        (local.get $node) (local.get $parent) (local.get $index)))
+    (drop (call $liveRangeListRemoved (call $selectionsInDocument (i32.const 0)) (local.get $node) (local.get $parent) (local.get $index))))
+  ;; $index is the node's index, or -1 until a boundary needs it; the
+  ;; result is the index as known after the list.
+  (func $liveRangeListRemoved (param $entry i32) (param $node i32) (param $parent i32) (param $index i32) (result i32)
+    (local $field i32) (local $boundary i32) (local $changed i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $field (i32.const 40))
+      (local.set $changed (i32.const 0))
+      (loop $fields
+        (local.set $boundary (call $liveBoundaryNode (local.get $entry) (local.get $field)))
+        (if (call $liveInclusiveAncestor (local.get $node) (local.get $boundary))
+          (then
+            (local.set $index (call $liveChildIndex (local.get $index) (local.get $node)))
+            (call $liveBoundarySet (local.get $entry) (local.get $field) (local.get $parent) (f64.convert_i32_u (local.get $index)))
+            (local.set $changed (i32.const 1)))
+          (else
+            (if (i32.eq (local.get $boundary) (local.get $parent))
+              (then
+                (local.set $index (call $liveChildIndex (local.get $index) (local.get $node)))
+                (if (f64.gt (call $liveBoundaryOffset (local.get $entry) (local.get $field)) (f64.convert_i32_u (local.get $index)))
+                  (then
+                    (f64.store offset=8 (i32.add (local.get $entry) (local.get $field))
+                      (f64.sub (call $liveBoundaryOffset (local.get $entry) (local.get $field)) (f64.const 1)))
+                    (local.set $changed (i32.const 1))))))))
+        (local.set $field (i32.add (local.get $field) (i32.const 16)))
+        (br_if $fields (i32.le_u (local.get $field) (i32.const 56))))
+      (if (i32.and (local.get $changed) (i32.eq (i32.load offset=4 (local.get $entry)) (global.get $SELECTION_KIND_SELECTION)))
+        (then (call $selectionChangePending (local.get $entry) (i64.load offset=56 (local.get $entry)))))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $entries)))
+    (local.get $index))
+
+  ;; The live range steps of "replace data" (DOM, steps 8 to 11) of node
+  ;; $node at $offset, $count code units replaced by $added.
+  (func $liveRangesReplacedData (param $node i32) (param $offset f64) (param $count f64) (param $added f64)
+    (call $liveRangeListReplacedData (call $rangesInDocument (call $rangeDocumentOf (local.get $node)))
+      (local.get $node) (local.get $offset) (local.get $count) (local.get $added))
+    (call $liveRangeListReplacedData (call $rangesInDocument (i32.const 0))
+      (local.get $node) (local.get $offset) (local.get $count) (local.get $added))
+    (call $liveRangeListReplacedData (call $selectionsInDocument (call $rangeDocumentOf (local.get $node)))
+      (local.get $node) (local.get $offset) (local.get $count) (local.get $added))
+    (call $liveRangeListReplacedData (call $selectionsInDocument (i32.const 0))
+      (local.get $node) (local.get $offset) (local.get $count) (local.get $added)))
+  (func $liveRangeListReplacedData (param $entry i32) (param $node i32) (param $offset f64) (param $count f64) (param $added f64)
+    (local $field i32) (local $value f64)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $field (i32.const 40))
+      (loop $fields
+        (if (i32.eq (call $liveBoundaryNode (local.get $entry) (local.get $field)) (local.get $node))
+          (then
+            (local.set $value (call $liveBoundaryOffset (local.get $entry) (local.get $field)))
+            (if (f64.gt (local.get $value) (f64.add (local.get $offset) (local.get $count)))
+              (then (local.set $value (f64.sub (f64.add (local.get $value) (local.get $added)) (local.get $count))))
+              (else (if (f64.gt (local.get $value) (local.get $offset)) (then (local.set $value (local.get $offset))))))
+            (f64.store offset=8 (i32.add (local.get $entry) (local.get $field)) (local.get $value))))
+        (local.set $field (i32.add (local.get $field) (i32.const 16)))
+        (br_if $fields (i32.le_u (local.get $field) (i32.const 56))))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $entries))))
+
+  ;; Moves every boundary of every Range and Selection that is in node
+  ;; $from at an offset above $minimum (or, when $exact, at $minimum) to
+  ;; node $to at offset + $delta (split a Text node, normalize). $to is in
+  ;; the document of $from.
+  (func $liveRangesMove (param $from i32) (param $minimum f64) (param $exact i32) (param $to i32) (param $delta f64)
+    (call $liveRangeListMove (call $rangesInDocument (call $rangeDocumentOf (local.get $from)))
+      (local.get $from) (local.get $minimum) (local.get $exact) (local.get $to) (local.get $delta))
+    (call $liveRangeListMove (call $rangesInDocument (i32.const 0))
+      (local.get $from) (local.get $minimum) (local.get $exact) (local.get $to) (local.get $delta))
+    (call $liveRangeListMove (call $selectionsInDocument (call $rangeDocumentOf (local.get $from)))
+      (local.get $from) (local.get $minimum) (local.get $exact) (local.get $to) (local.get $delta))
+    (call $liveRangeListMove (call $selectionsInDocument (i32.const 0))
+      (local.get $from) (local.get $minimum) (local.get $exact) (local.get $to) (local.get $delta)))
+  (func $liveRangeListMove (param $entry i32) (param $from i32) (param $minimum f64) (param $exact i32) (param $to i32) (param $delta f64)
+    (local $field i32) (local $value f64)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $field (i32.const 40))
+      (loop $fields
+        (if (i32.eq (call $liveBoundaryNode (local.get $entry) (local.get $field)) (local.get $from))
+          (then
+            (local.set $value (call $liveBoundaryOffset (local.get $entry) (local.get $field)))
+            (if (if (result i32) (local.get $exact)
+                  (then (f64.eq (local.get $value) (local.get $minimum)))
+                  (else (f64.gt (local.get $value) (local.get $minimum))))
+              (then (call $liveBoundarySet (local.get $entry) (local.get $field) (local.get $to)
+                (f64.add (local.get $value) (local.get $delta)))))))
+        (local.set $field (i32.add (local.get $field) (i32.const 16)))
+        (br_if $fields (i32.le_u (local.get $field) (i32.const 56))))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $entries))))
+  ;; The boundaries that selection_export and selection_ordered_export
+  ;; output (SELECTION_BOUNDARIES_*): the first node handle and its f64
+  ;; offset, then the second. A selection entry holds its anchor and focus in
+  ;; this form at SELECTION_ENTRY_BOUNDARIES.
+  (global $SELECTION_BOUNDARIES_SIZE i32 (i32.const 32))
+  (global $SELECTION_BOUNDARIES_FIRST_NODE i32 (i32.const 0))
+  (global $SELECTION_BOUNDARIES_FIRST_OFFSET i32 (i32.const 8))
+  (global $SELECTION_BOUNDARIES_SECOND_NODE i32 (i32.const 16))
+  (global $SELECTION_BOUNDARIES_SECOND_OFFSET i32 (i32.const 24))
+  (global $SELECTION_ENTRY_BOUNDARIES i32 (i32.const 40))
+  (func (export "selection_export") (param $handle i64) (result i32)
+    (local $entry i32) (call $beginOperation)
+    (local.set $entry (call $selectionRequire (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (global.set $outputPointer (i32.add (local.get $entry) (global.get $SELECTION_ENTRY_BOUNDARIES)))
+    (global.set $outputLength (global.get $SELECTION_BOUNDARIES_SIZE)) (i32.const 1))
+
+  ;; The operations of selection_set: set both boundaries, setStart(),
+  ;; setEnd(), collapse to the start, collapse to the end,
+  ;; selectNodeContents(), remove the boundaries, setStartBefore(),
+  ;; setStartAfter(), setEndBefore() and setEndAfter().
+  (global $SELECTION_SET_BOTH i32 (i32.const 0))
+  (global $SELECTION_SET_START i32 (i32.const 1))
+  (global $SELECTION_SET_END i32 (i32.const 2))
+  (global $SELECTION_COLLAPSE_START i32 (i32.const 3))
+  (global $SELECTION_COLLAPSE_END i32 (i32.const 4))
+  (global $SELECTION_SELECT_NODE_CONTENTS i32 (i32.const 5))
+  (global $SELECTION_REMOVE i32 (i32.const 6))
+  (global $SELECTION_SET_START_BEFORE i32 (i32.const 7))
+  (global $SELECTION_SET_START_AFTER i32 (i32.const 8))
+  (global $SELECTION_SET_END_BEFORE i32 (i32.const 9))
+  (global $SELECTION_SET_END_AFTER i32 (i32.const 10))
+  (func $selectionSetExport (export "selection_set") (param $handle i64) (param $operation i32)
+    (param $a i64) (param $ao f64) (param $b i64) (param $bo f64) (result i32)
+    (local $entry i32) (local $node i32) (local $parent i32) (local $document i64) (local $crossed i32)
+    (call $beginOperation)
+    (local.set $entry (call $selectionRequire (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    ;; A Range's boundaries can be in any document (DOM); a Selection's
+    ;; must be in its document.
+    (if (i32.eq (i32.load offset=4 (local.get $entry)) (global.get $SELECTION_KIND_SELECTION))
+      (then (local.set $document (i64.load offset=16 (local.get $entry)))))
+    ;; A Selection set by any of these operations has a direction again.
+    (if (i32.eq (i32.load offset=4 (local.get $entry)) (i32.const 49))
+      (then (i32.store offset=88 (local.get $entry) (i32.const 0))))
+    (if (i32.eq (local.get $operation) (global.get $SELECTION_REMOVE))
+      (then (return (call $selectionReplace (local.get $entry) (i64.const 0) (f64.const 0) (i64.const 0) (f64.const 0)))))
+    (if (i32.or (i32.eq (local.get $operation) (global.get $SELECTION_COLLAPSE_START)) (i32.eq (local.get $operation) (global.get $SELECTION_COLLAPSE_END)))
+      (then
+        (local.set $node (select (i32.const 40) (i32.const 56) (i32.eq (local.get $operation) (global.get $SELECTION_COLLAPSE_START))))
+        (local.set $a (i64.load (i32.add (local.get $entry) (local.get $node))))
+        (local.set $ao (f64.load offset=8 (i32.add (local.get $entry) (local.get $node))))
+        (return (call $selectionReplace (local.get $entry) (local.get $a) (local.get $ao) (local.get $a) (local.get $ao)))))
+    (if (i32.ge_u (local.get $operation) (global.get $SELECTION_SET_START_BEFORE))
+      (then
+        (if (i32.gt_u (local.get $operation) (global.get $SELECTION_SET_END_AFTER)) (then (call $continuationError) (return (i32.const 0))))
+        (local.set $node (call $requireNode (local.get $a)))
+        (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+        (local.set $parent (i32.load offset=16 (local.get $node)))
+        (if (i32.eqz (local.get $parent))
+          (then (call $setError (i32.const 17) (i32.const 0x036e50c0) (i32.const 18) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+        (local.set $ao (f64.convert_i32_u (i32.add (call $selectionChildIndex (i32.wrap_i64 (local.get $a)))
+          (i32.or (i32.eq (local.get $operation) (global.get $SELECTION_SET_START_AFTER))
+            (i32.eq (local.get $operation) (global.get $SELECTION_SET_END_AFTER))))))
+        (local.set $a (call $handleForIndex (local.get $parent)))
+        (local.set $operation (select (global.get $SELECTION_SET_START) (global.get $SELECTION_SET_END)
+          (i32.or (i32.eq (local.get $operation) (global.get $SELECTION_SET_START_BEFORE))
+            (i32.eq (local.get $operation) (global.get $SELECTION_SET_START_AFTER)))))))
+    (if (i32.eq (local.get $operation) (global.get $SELECTION_SELECT_NODE_CONTENTS))
+      (then
+        (local.set $node (call $requireNode (local.get $a)))
+        (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+        (local.set $ao (f64.const 0)) (local.set $b (local.get $a))
+        (local.set $bo (f64.convert_i32_u (call $selectionLength (local.get $node))))))
+    (if (i32.eqz (call $selectionValidate (local.get $document) (local.get $a) (local.get $ao))) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $operation) (global.get $SELECTION_SET_START))
+      (then
+        (local.set $b (i64.load offset=56 (local.get $entry))) (local.set $bo (f64.load offset=64 (local.get $entry)))
+        (local.set $crossed (i32.ne (call $selectionRoot (i32.wrap_i64 (local.get $a))) (call $selectionRoot (i32.wrap_i64 (local.get $b)))))
+        (if (i32.eqz (local.get $crossed)) (then (local.set $crossed
+          (i32.gt_s (call $selectionCompare (i32.wrap_i64 (local.get $a)) (local.get $ao) (i32.wrap_i64 (local.get $b)) (local.get $bo)) (i32.const 0)))))
+        (if (local.get $crossed) (then (local.set $b (local.get $a)) (local.set $bo (local.get $ao))))))
+    (if (i32.eq (local.get $operation) (global.get $SELECTION_SET_END))
+      (then
+        (local.set $b (local.get $a)) (local.set $bo (local.get $ao))
+        (local.set $a (i64.load offset=40 (local.get $entry))) (local.set $ao (f64.load offset=48 (local.get $entry)))
+        (local.set $crossed (i32.ne (call $selectionRoot (i32.wrap_i64 (local.get $a))) (call $selectionRoot (i32.wrap_i64 (local.get $b)))))
+        (if (i32.eqz (local.get $crossed)) (then (local.set $crossed
+          (i32.gt_s (call $selectionCompare (i32.wrap_i64 (local.get $a)) (local.get $ao) (i32.wrap_i64 (local.get $b)) (local.get $bo)) (i32.const 0)))))
+        (if (local.get $crossed) (then (local.set $a (local.get $b)) (local.set $ao (local.get $bo))))))
+    (if (i32.or (i32.eq (local.get $operation) (global.get $SELECTION_SET_BOTH)) (i32.eq (local.get $operation) (global.get $SELECTION_SELECT_NODE_CONTENTS)))
+      (then (if (i32.eqz (call $selectionValidate (local.get $document) (local.get $b) (local.get $bo))) (then (return (i32.const 0))))))
+    (if (i32.ne (call $selectionRoot (i32.wrap_i64 (local.get $a))) (call $selectionRoot (i32.wrap_i64 (local.get $b))))
+      (then (call $setError (i32.const 16) (i32.const 0x036e5100) (i32.const 41) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (call $selectionReplace (local.get $entry) (local.get $a) (local.get $ao) (local.get $b) (local.get $bo)))
+
+  (func (export "selection_common_ancestor") (param $handle i64) (result i64)
+    (local $entry i32) (local $a i32) (local $b i32) (local $cursor i32)
+    (call $beginOperation) (local.set $entry (call $selectionRequire (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (local.set $a (i32.wrap_i64 (i64.load offset=40 (local.get $entry))))
+    (local.set $b (i32.wrap_i64 (i64.load offset=56 (local.get $entry))))
+    (block $done (loop $aUp
+      (br_if $done (i32.eqz (local.get $a))) (local.set $cursor (local.get $b))
+      (block $next (loop $bUp
+        (br_if $next (i32.eqz (local.get $cursor)))
+        (if (i32.eq (local.get $a) (local.get $cursor)) (then (return (call $handleForIndex (local.get $a)))))
+        (local.set $cursor (i32.load offset=16 (call $selectionNode (local.get $cursor)))) (br $bUp)))
+      (local.set $a (i32.load offset=16 (call $selectionNode (local.get $a)))) (br $aUp)))
+    (i64.const 0))
+
+  ;; Ordered boundary copy for reads. Never mutate a backwards Selection.
+  (func $selectionOrdered (param $entry i32) (result i32)
+    (local $copy i32) (local $a i32) (local $b i32)
+    (local.set $a (i32.wrap_i64 (i64.load offset=40 (local.get $entry))))
+    (local.set $b (i32.wrap_i64 (i64.load offset=56 (local.get $entry))))
+    (if (i32.eqz (local.get $a)) (then (return (i32.const 0))))
+    (if (i32.ne (call $selectionRoot (local.get $a)) (call $selectionRoot (local.get $b)))
+      (then (return (i32.const 0))))
+    (local.set $copy (call $allocateTransient (i32.const 32)))
+    (if (i32.le_s (call $selectionCompare (local.get $a) (f64.load offset=48 (local.get $entry))
+        (local.get $b) (f64.load offset=64 (local.get $entry))) (i32.const 0))
+      (then (memory.copy (local.get $copy) (i32.add (local.get $entry) (i32.const 40)) (i32.const 32)))
+      (else
+        (memory.copy (local.get $copy) (i32.add (local.get $entry) (i32.const 56)) (i32.const 16))
+        (memory.copy (i32.add (local.get $copy) (i32.const 16)) (i32.add (local.get $entry) (i32.const 40)) (i32.const 16))))
+    (local.get $copy))
+  (func (export "selection_ordered_export") (param $handle i64) (result i32)
+    (local $entry i32) (local $copy i32) (call $beginOperation)
+    (local.set $entry (call $selectionRequire (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $copy (call $selectionOrdered (local.get $entry)))
+    (if (i32.eqz (local.get $copy)) (then (return (i32.const 0))))
+    (global.set $outputPointer (local.get $copy)) (global.set $outputLength (global.get $SELECTION_BOUNDARIES_SIZE)) (i32.const 1))
+  (func (export "selection_contains") (param $handle i64) (param $target i64) (param $partial i32) (result i32)
+    (local $entry i32) (local $range i32) (local $node i32) (local $parent i32)
+    (local $index f64) (local $a i32) (local $b i32) (local $ao f64) (local $bo f64)
+    (call $beginOperation)
+    (local.set $entry (call $selectionRequire (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $range (call $selectionOrdered (local.get $entry)))
+    (if (i32.eqz (local.get $range)) (then (return (i32.const 0))))
+    (local.set $node (call $requireNode (local.get $target)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $a (i32.wrap_i64 (i64.load (local.get $range))))
+    (local.set $b (i32.wrap_i64 (i64.load offset=16 (local.get $range))))
+    (local.set $ao (f64.load offset=8 (local.get $range))) (local.set $bo (f64.load offset=24 (local.get $range)))
+    (if (i32.ne (call $selectionRoot (i32.wrap_i64 (local.get $target))) (call $selectionRoot (local.get $a)))
+      (then (return (i32.const 0))))
+    (local.set $parent (i32.load offset=16 (local.get $node)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (local.set $index (f64.convert_i32_u (call $selectionChildIndex (i32.wrap_i64 (local.get $target)))))
+    (if (local.get $partial)
+      (then (return (i32.and
+        (i32.lt_s (call $selectionCompare (local.get $parent) (local.get $index) (local.get $b) (local.get $bo)) (i32.const 0))
+        (i32.gt_s (call $selectionCompare (local.get $parent) (f64.add (local.get $index) (f64.const 1)) (local.get $a) (local.get $ao)) (i32.const 0))))))
+    (i32.and
+      (i32.le_s (call $selectionCompare (local.get $a) (local.get $ao) (local.get $parent) (local.get $index)) (i32.const 0))
+      (i32.le_s (call $selectionCompare (local.get $parent) (f64.add (local.get $index) (f64.const 1)) (local.get $b) (local.get $bo)) (i32.const 0))))
+  (func $selectionNextNode (param $index i32) (param $root i32) (result i32)
+    (local $next i32)
+    (local.set $next (i32.load offset=20 (call $selectionNode (local.get $index))))
+    (if (local.get $next) (then (return (local.get $next))))
+    (block $done (loop $up
+      (br_if $done (i32.eq (local.get $index) (local.get $root)))
+      (local.set $next (i32.load offset=32 (call $selectionNode (local.get $index))))
+      (if (local.get $next) (then (return (local.get $next))))
+      (local.set $index (i32.load offset=16 (call $selectionNode (local.get $index))))
+      (br_if $done (i32.eqz (local.get $index))) (br $up)))
+    (i32.const 0))
+  (func $selectionWriteSpans (param $range i32) (param $target i64) (param $output i32) (result i32)
+    (local $root i32) (local $index i32) (local $node i32) (local $length i32)
+    (local $count i32) (local $start i32) (local $end i32) (local $span i32)
+    (local $a i32) (local $b i32) (local $ao f64) (local $bo f64)
+    (local.set $a (i32.wrap_i64 (i64.load (local.get $range))))
+    (local.set $b (i32.wrap_i64 (i64.load offset=16 (local.get $range))))
+    (local.set $ao (f64.load offset=8 (local.get $range))) (local.set $bo (f64.load offset=24 (local.get $range)))
+    (if (i32.and (i32.eq (local.get $a) (local.get $b)) (f64.eq (local.get $ao) (local.get $bo)))
+      (then (return (i32.const 0))))
+    (local.set $root (call $selectionRoot (local.get $a)))
+    (local.set $index (select (i32.wrap_i64 (local.get $target)) (local.get $root) (i64.ne (local.get $target) (i64.const 0))))
+    (if (i32.ne (call $selectionRoot (local.get $index)) (local.get $root)) (then (return (i32.const 0))))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $node (call $selectionNode (local.get $index)))
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 3))
+        (then
+          (local.set $length (call $selectionLength (local.get $node)))
+          (if (i32.and
+              (i32.gt_s (call $selectionCompare (local.get $index) (f64.convert_i32_u (local.get $length)) (local.get $a) (local.get $ao)) (i32.const 0))
+              (i32.lt_s (call $selectionCompare (local.get $index) (f64.const 0) (local.get $b) (local.get $bo)) (i32.const 0)))
+            (then
+              (local.set $start (select (i32.trunc_f64_u (local.get $ao)) (i32.const 0) (i32.eq (local.get $index) (local.get $a))))
+              (local.set $end (select (i32.trunc_f64_u (local.get $bo)) (local.get $length) (i32.eq (local.get $index) (local.get $b))))
+              (if (i32.lt_u (local.get $start) (local.get $end))
+                (then
+                  (if (local.get $output) (then
+                    (local.set $span (i32.add (local.get $output) (i32.mul (local.get $count) (global.get $SELECTION_SPAN_SIZE))))
+                    (i64.store offset=$SELECTION_SPAN_NODE (local.get $span) (call $handleForIndex (local.get $index)))
+                    (i32.store offset=$SELECTION_SPAN_START (local.get $span) (local.get $start))
+                    (i32.store offset=$SELECTION_SPAN_END (local.get $span) (local.get $end))))
+                  (local.set $count (i32.add (local.get $count) (i32.const 1)))))))))
+      (br_if $done (i64.ne (local.get $target) (i64.const 0)))
+      (local.set $index (call $selectionNextNode (local.get $index) (local.get $root))) (br $nodes)))
+    (local.get $count))
+  ;; A text span of selection_text_spans: the text node, the start and end
+  ;; offsets.
+  (global $SELECTION_SPAN_SIZE i32 (i32.const 16))
+  (global $SELECTION_SPAN_NODE i32 (i32.const 0))
+  (global $SELECTION_SPAN_START i32 (i32.const 8))
+  (global $SELECTION_SPAN_END i32 (i32.const 12))
+  (func $selectionTextSpansExport (export "selection_text_spans") (param $handle i64) (param $target i64) (result i32)
+    (local $entry i32) (local $range i32) (local $count i32) (local $output i32)
+    (call $beginOperation) (local.set $entry (call $selectionRequire (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $target) (i64.const 0))
+      (then (if (i32.eqz (call $requireNode (local.get $target))) (then (return (i32.const 0))))))
+    (local.set $range (call $selectionOrdered (local.get $entry)))
+    (if (i32.eqz (local.get $range)) (then (return (i32.const 0))))
+    (local.set $count (call $selectionWriteSpans (local.get $range) (local.get $target) (i32.const 0)))
+    (if (local.get $count) (then
+      (local.set $output (call $allocateTransient (i32.mul (local.get $count) (global.get $SELECTION_SPAN_SIZE))))
+      (drop (call $selectionWriteSpans (local.get $range) (local.get $target) (local.get $output)))))
+    (global.set $outputPointer (local.get $output))
+    (global.set $outputLength (i32.mul (local.get $count) (global.get $SELECTION_SPAN_SIZE))) (local.get $count))
+
+  ;; The node that a core change of Selection $entry is reported at, kept
+  ;; for selection_change_take; an earlier node that is not taken yet stays.
+  (func $selectionChangePending (param $entry i32) (param $node i64)
+    (if (i64.eqz (i64.load offset=80 (local.get $entry)))
+      (then (i64.store offset=80 (local.get $entry) (local.get $node)))))
+
+  ;; The removal of node $index from its parent, also by a move: each
+  ;; Selection whose control is in its subtree (also in a shadow tree)
+  ;; loses the control and keeps a caret at its boundary. The range does
+  ;; not change, so this reports no selection change. A Selection keeps its
+  ;; control in the document of its boundaries ($selectionPlace).
+  (func $selectionControlDetached (param $index i32)
+    (call $selectionListControlDetached (call $selectionsInDocument (call $rangeDocumentOf (local.get $index))) (local.get $index))
+    (call $selectionListControlDetached (call $selectionsInDocument (i32.const 0)) (local.get $index)))
+  (func $selectionListControlDetached (param $entry i32) (param $index i32)
+    (block $done (loop $selections
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i64.ne (i64.load offset=104 (local.get $entry)) (i64.const 0))
+        (then (if (call $inputFocusContains (local.get $index) (i32.wrap_i64 (i64.load offset=104 (local.get $entry))))
+          (then (drop (call $selectionControlSet (local.get $entry) (i64.const 0) (f64.const 0) (f64.const 0)))))))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $selections))))
+
+  ;; The node a core change of Selection $handle (the live range steps of a
+  ;; removal, a control setter) was last reported at, once: 1 with the node
+  ;; in standard output (u64 handle, 0 when the node no longer lives), 0
+  ;; when no such change happened since the last take.
+  (func (export "selection_change_take") (param $handle i64) (result i32)
+    (local $entry i32) (local $node i64) (local $output i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $node (i64.load offset=80 (local.get $entry)))
+    (if (i64.eqz (local.get $node)) (then (return (i32.const 0))))
+    (i64.store offset=80 (local.get $entry) (i64.const 0))
+    (local.set $output (call $allocateTransient (i32.const 8)))
+    (i64.store (local.get $output) (select (local.get $node) (i64.const 0) (call $inputFocusLive (local.get $node))))
+    (call $setStringOutput (local.get $output) (i32.const 8))
+    (i32.const 1))
+
+  ;; The Selection of document $document; 0 for none. It is in the
+  ;; document's bucket unless a boundary is in another document.
+  (func $selectionOfDocument (param $document i64) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $selectionListOwnedBy (call $selectionsInDocument (i32.wrap_i64 (local.get $document))) (local.get $document)))
+    (if (local.get $entry) (then (return (local.get $entry))))
+    (local.set $entry (global.get $liveForeign))
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.and (call $liveSlot (local.get $entry)) (i64.eq (i64.load offset=16 (local.get $entry)) (local.get $document)))
+        (then (return (local.get $entry))))
+      (local.set $entry (i32.load offset=4 (call $livePrevious (local.get $entry))))
+      (br $entries)))
+    (i32.const 0))
+  (func $selectionListOwnedBy (param $entry i32) (param $document i64) (result i32)
+    (block $done (loop $entries
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i64.eq (i64.load offset=16 (local.get $entry)) (local.get $document)) (then (return (local.get $entry))))
+      (local.set $entry (i32.load offset=72 (local.get $entry)))
+      (br $entries)))
+    (i32.const 0))
+
+  ;; Puts the Selection of the document of control $control at the control,
+  ;; as Chrome does when a text field gets focus or its focused selection or
+  ;; value changes: a collapsed range at the position of the control in its
+  ;; parent (for a control in a shadow tree, of its outermost shadow host),
+  ;; with the control and its current selection. Returns the Selection's
+  ;; entry when that changed it, else 0.
+  (func $selectionPlace (param $control i64) (result i32)
+    (local $entry i32) (local $index i32) (local $root i32) (local $parent i32) (local $node i64) (local $offset f64)
+    (local $changed i32)
+    (local.set $index (i32.wrap_i64 (local.get $control)))
+    (local.set $entry (call $selectionOfDocument (call $inputActivationDocument (local.get $index))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (loop $hosts
+      (local.set $root (call $selectionRoot (local.get $index)))
+      (if (i32.eq (i32.load (call $selectionNode (local.get $root))) (i32.const 11))
+        (then (if (i32.load offset=40 (call $selectionNode (local.get $root)))
+          (then (local.set $index (i32.load offset=40 (call $selectionNode (local.get $root)))) (br $hosts))))))
+    (local.set $parent (i32.load offset=16 (call $selectionNode (local.get $index))))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (local.set $node (call $handleForIndex (local.get $parent)))
+    (local.set $offset (f64.convert_i32_u (call $selectionChildIndex (local.get $index))))
+    (i32.store offset=88 (local.get $entry) (i32.const 0))
+    (local.set $changed (call $selectionReplace (local.get $entry) (local.get $node) (local.get $offset) (local.get $node) (local.get $offset)))
+    (local.set $index (i32.wrap_i64 (local.get $control)))
+    (if (call $selectionControlSet (local.get $entry) (local.get $control)
+        (call $inputControlSelectionGet (local.get $index) (global.get $SELECTION_FIELD_START))
+        (call $inputControlSelectionGet (local.get $index) (global.get $SELECTION_FIELD_END)))
+      (then (local.set $changed (i32.const 1))))
+    (select (local.get $entry) (i32.const 0) (local.get $changed)))
+
+  ;; Moves the Selection of the document of focused element $element as
+  ;; its focus does (activation row 18): to a text field
+  ;; ($selectionPlace), else into an editing host ($selectionPlaceCaret).
+  ;; Returns the Selection's entry when that changed it, else 0.
+  (func $selectionFocusPlace (param $element i64) (result i32)
+    (if (call $inputControlFocusSelection (i32.wrap_i64 (local.get $element)))
+      (then (return (call $selectionPlace (local.get $element)))))
+    (call $selectionPlaceCaret (local.get $element)))
+
+  ;; Chrome's focus of editing host $host (Blink's
+  ;; Element::UpdateSelectionOnFocus): a Selection whose anchor is not in
+  ;; the host collapses at the first caret position of the host
+  ;; ($selectionFirstCaret). Returns the Selection's entry when that
+  ;; changed it, else 0.
+  (func $selectionPlaceCaret (param $host i64) (result i32)
+    (local $entry i32) (local $anchor i64) (local $node i32) (local $offset i32) (local $handle i64)
+    (local.set $entry (call $selectionOfDocument (call $inputActivationDocument (i32.wrap_i64 (local.get $host)))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $anchor (i64.load offset=40 (local.get $entry)))
+    (if (i64.ne (local.get $anchor) (i64.const 0))
+      (then (if (call $liveInclusiveAncestor (i32.wrap_i64 (local.get $host)) (i32.wrap_i64 (local.get $anchor)))
+        (then (return (i32.const 0))))))
+    (call $selectionFirstCaret (i32.wrap_i64 (local.get $host)))
+    (local.set $offset) (local.set $node)
+    (local.set $handle (call $handleForIndex (local.get $node)))
+    (i32.store offset=88 (local.get $entry) (i32.const 0))
+    (select (local.get $entry) (i32.const 0)
+      (call $selectionReplace (local.get $entry) (local.get $handle) (f64.convert_i32_u (local.get $offset))
+        (local.get $handle) (f64.convert_i32_u (local.get $offset)))))
+
+  ;; The elements that a caret stands before instead of entering, as
+  ;; Chrome's caret positions treat them: form controls that hold no
+  ;; caret (input, textarea, select, meter, progress), embedded content
+  ;; (img, iframe, object), hr, br, and content that is not editable.
+  (data (i32.const 0x036e5bca) "imgmeterprogresshrbr")
+  (func $selectionCaretAtom (param $index i32) (result i32)
+    (i32.or
+      (i32.or
+        (i32.or (call $inputActivationTag (local.get $index) (i32.const 6) (i32.const 5))
+          (i32.or (call $inputActivationTag (local.get $index) (i32.const 11) (i32.const 6))
+            (call $inputActivationTag (local.get $index) (i32.const 17) (i32.const 8))))
+        (i32.or
+          (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5bca) (i32.const 3))
+            (call $inputControlTag (local.get $index) (i32.const 0x036e5bcd) (i32.const 5)))
+          (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5bd2) (i32.const 8))
+            (call $inputControlTag (local.get $index) (i32.const 0x036e5bda) (i32.const 2)))))
+      (i32.or
+        (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5bdc) (i32.const 2))
+          (call $inputControlTag (local.get $index) (i32.const 0x036e5bb5) (i32.const 6)))
+        (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036e5948) (i32.const 6))
+          (i32.eq (call $contentEditableState (local.get $index)) (i32.const 2))))))
+
+  ;; The node after the subtree of $index in tree order, inside $root.
+  (func $selectionNextSkipping (param $index i32) (param $root i32) (result i32)
+    (local $next i32)
+    (block $done (loop $up
+      (br_if $done (i32.eq (local.get $index) (local.get $root)))
+      (local.set $next (i32.load offset=32 (call $selectionNode (local.get $index))))
+      (if (local.get $next) (then (return (local.get $next))))
+      (local.set $index (i32.load offset=16 (call $selectionNode (local.get $index))))
+      (br_if $done (i32.eqz (local.get $index))) (br $up)))
+    (i32.const 0))
+
+  ;; The first caret position in element $host, as Chrome canonicalizes
+  ;; the start of the host: the node and the offset of the first rendered
+  ;; character of a Text node, after the white space that collapses at the
+  ;; start of a line; else the position before the first element that a
+  ;; caret does not enter ($selectionCaretAtom); else ($host, 0). Elements
+  ;; without a box and the text of invisible elements hold no position.
+  (func $selectionFirstCaret (param $host i32) (result i32 i32)
+    (local $index i32) (local $node i32) (local $parent i32) (local $state i32) (local $whiteSpace i32)
+    (local $data i32) (local $length i32) (local $offset i32) (local $byte i32)
+    (local.set $index (i32.load offset=20 (call $selectionNode (local.get $host))))
+    (block $none (loop $nodes
+      (br_if $none (i32.eqz (local.get $index)))
+      (local.set $node (call $selectionNode (local.get $index)))
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then
+        (local.set $state (call $elementRenderedState (local.get $index)))
+        (if (i32.and (local.get $state) (i32.or (global.get $RENDERED_STATE_NO_BOX) (global.get $RENDERED_STATE_ANCESTOR_SKIPS)))
+          (then (local.set $index (call $selectionNextSkipping (local.get $index) (local.get $host))) (br $nodes)))
+        (if (i32.and (i32.eqz (i32.and (local.get $state) (global.get $RENDERED_STATE_INVISIBLE)))
+            (call $selectionCaretAtom (local.get $index)))
+          (then (return (i32.load offset=16 (local.get $node)) (call $selectionChildIndex (local.get $index)))))))
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 3)) (then
+        (local.set $parent (i32.load offset=16 (local.get $node)))
+        (if (i32.eqz (i32.and (call $elementRenderedState (local.get $parent))
+            (i32.or (i32.or (global.get $RENDERED_STATE_NO_BOX) (global.get $RENDERED_STATE_ANCESTOR_SKIPS))
+              (i32.or (global.get $RENDERED_STATE_INVISIBLE) (global.get $RENDERED_STATE_SKIPS_CONTENTS)))))
+          (then
+            (call $renderedTextStyle (call $selectionNode (local.get $parent)))
+            (drop) (local.set $whiteSpace)
+            (local.set $data (i32.load offset=76 (local.get $node)))
+            (local.set $length (i32.load offset=80 (local.get $node)))
+            (local.set $offset (i32.const 0))
+            ;; normal and nowrap collapse every white space character;
+            ;; pre-line keeps line feeds.
+            (block $skipped (loop $bytes
+              (br_if $skipped (i32.ge_u (local.get $offset) (local.get $length)))
+              (local.set $byte (i32.load8_u (i32.add (local.get $data) (local.get $offset))))
+              (br_if $skipped (i32.eqz (if (result i32) (i32.le_s (local.get $whiteSpace) (i32.const 1))
+                (then (call $renderedSpace (local.get $byte)))
+                (else (i32.and (i32.eq (local.get $whiteSpace) (i32.const 4))
+                  (i32.and (call $renderedSpace (local.get $byte)) (i32.ne (local.get $byte) (i32.const 10))))))))
+              (local.set $offset (i32.add (local.get $offset) (i32.const 1)))
+              (br $bytes)))
+            (if (i32.lt_u (local.get $offset) (local.get $length))
+              (then (return (local.get $index) (local.get $offset))))))))
+      (local.set $index (call $selectionNextNode (local.get $index) (local.get $host)))
+      (br $nodes)))
+    (local.get $host) (i32.const 0))
+
+  ;; A setter changed the selection ($value 0) or the value ($value 1) of
+  ;; text field $control. While the control is its document's focused
+  ;; element, the document's Selection moves to it ($selectionPlace). A
+  ;; value change of a control that does not have focus collapses the
+  ;; control selection that the Selection keeps of it. A change is kept for
+  ;; selection_change_take.
+  (func $selectionControlChanged (param $control i64) (param $value i32)
+    (local $document i64) (local $entry i32)
+    (local.set $document (call $inputActivationDocument (i32.wrap_i64 (local.get $control))))
+    (if (i64.eqz (local.get $document)) (then (return)))
+    (if (i64.eq (call $inputFocusGet (local.get $document) (i32.const 1)) (local.get $control))
+      (then
+        (local.set $entry (call $selectionPlace (local.get $control)))
+        (if (local.get $entry) (then (call $selectionChangePending (local.get $entry) (i64.load offset=56 (local.get $entry)))))
+        (return)))
+    (if (i32.eqz (local.get $value)) (then (return)))
+    (local.set $entry (call $selectionOfDocument (local.get $document)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (if (i64.ne (i64.load offset=104 (local.get $entry)) (local.get $control)) (then (return)))
+    (if (f64.ne (f64.load offset=112 (local.get $entry)) (f64.load offset=120 (local.get $entry)))
+      (then
+        (f64.store offset=112 (local.get $entry) (f64.load offset=120 (local.get $entry)))
+        (call $selectionChangePending (local.get $entry) (i64.load offset=56 (local.get $entry))))))
+
+  ;; Blur of $control: a Selection that has it as its control keeps the
+  ;; control's current selection.
+  (func $selectionControlBlurred (param $control i64)
+    (local $entry i32)
+    (local.set $entry (call $selectionOfDocument (call $inputActivationDocument (i32.wrap_i64 (local.get $control)))))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (if (i64.ne (i64.load offset=104 (local.get $entry)) (local.get $control)) (then (return)))
+    (drop (call $selectionControlSet (local.get $entry) (local.get $control)
+      (call $inputControlSelectionGet (i32.wrap_i64 (local.get $control)) (global.get $SELECTION_FIELD_START))
+      (call $inputControlSelectionGet (i32.wrap_i64 (local.get $control)) (global.get $SELECTION_FIELD_END)))))
+
+  ;; The start ($SELECTION_FIELD_START) or end ($SELECTION_FIELD_END) of the
+  ;; control selection of Selection $entry: the control's own selection while
+  ;; it is its document's focused element, else the one the Selection kept
+  ;; at its last focused change.
+  (func $selectionControlOffset (param $entry i32) (param $field i32) (result f64)
+    (local $control i64)
+    (local.set $control (i64.load offset=104 (local.get $entry)))
+    (if (i64.eq (call $inputFocusGet (i64.load offset=16 (local.get $entry)) (i32.const 1)) (local.get $control))
+      (then (return (call $inputControlSelectionGet (i32.wrap_i64 (local.get $control)) (local.get $field)))))
+    (f64.load (i32.add (local.get $entry) (i32.add (i32.const 112) (i32.shl (local.get $field) (i32.const 3))))))
+
+  ;; Selection.type: SELECTION_TYPE_NONE without a range;
+  ;; SELECTION_TYPE_RANGE when the range is not collapsed, or when the
+  ;; Selection is in a control whose selection is not collapsed
+  ;; (isCollapsed stays true); else SELECTION_TYPE_CARET.
+  (global $SELECTION_TYPE_NONE i32 (i32.const 0))
+  (global $SELECTION_TYPE_CARET i32 (i32.const 1))
+  (global $SELECTION_TYPE_RANGE i32 (i32.const 2))
+  (func (export "selection_type") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i64.eqz (i64.load offset=40 (local.get $entry))) (then (return (global.get $SELECTION_TYPE_NONE))))
+    (if (i32.eqz (i32.and (i64.eq (i64.load offset=40 (local.get $entry)) (i64.load offset=56 (local.get $entry)))
+        (f64.eq (f64.load offset=48 (local.get $entry)) (f64.load offset=64 (local.get $entry)))))
+      (then (return (global.get $SELECTION_TYPE_RANGE))))
+    (if (i64.eqz (i64.load offset=104 (local.get $entry))) (then (return (global.get $SELECTION_TYPE_CARET))))
+    (select (global.get $SELECTION_TYPE_CARET) (global.get $SELECTION_TYPE_RANGE)
+      (f64.eq (call $selectionControlOffset (local.get $entry) (global.get $SELECTION_FIELD_START))
+        (call $selectionControlOffset (local.get $entry) (global.get $SELECTION_FIELD_END)))))
+
+  ;; Selection.toString: 1 with the UTF-8 text in standard output. In a
+  ;; text control it is the text of the control selection, one U+2022 for
+  ;; each character of a password; else the rendered text of the range
+  ;; ($selectionRenderedText).
+  (func (export "selection_text") (param $handle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i64.eqz (i64.load offset=104 (local.get $entry)))
+      (then (call $selectionRenderedText (local.get $entry)) (return (i32.const 1))))
+    (call $selectionControlText (local.get $entry)))
+  (func $selectionControlText (param $entry i32) (result i32)
+    (local $control i32) (local $pointer i32) (local $length i32) (local $start i32) (local $end i32)
+    (local $count i32) (local $output i32) (local $index i32)
+    (local.set $control (i32.wrap_i64 (i64.load offset=104 (local.get $entry))))
+    (drop (call $inputControlValue (local.get $control)))
+    (local.set $pointer (global.get $outputPointer)) (local.set $length (global.get $outputLength))
+    (local.set $start (call $selectionControlByte (local.get $pointer) (local.get $length)
+      (call $selectionControlOffset (local.get $entry) (global.get $SELECTION_FIELD_START)) (i32.const 0)))
+    (local.set $end (call $selectionControlByte (local.get $pointer) (local.get $length)
+      (call $selectionControlOffset (local.get $entry) (global.get $SELECTION_FIELD_END)) (i32.const 1)))
+    (if (i32.lt_u (local.get $end) (local.get $start)) (then (local.set $end (local.get $start))))
+    (if (i32.ne (call $inputControlType (local.get $control)) (i32.const 6))
+      (then (call $setStringOutput (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+        (return (i32.const 1))))
+    (local.set $index (local.get $start))
+    (block $counted (loop $characters
+      (br_if $counted (i32.ge_u (local.get $index) (local.get $end)))
+      (drop (call $domStringRead (i32.add (local.get $pointer) (local.get $index)) (i32.add (local.get $pointer) (local.get $end))))
+      (local.set $index (i32.add (local.get $index) (global.get $cssUnicodeWidth)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br $characters)))
+    (local.set $output (call $allocateTransient (i32.mul (local.get $count) (i32.const 3))))
+    (local.set $index (i32.const 0))
+    (block $filled (loop $bullets
+      (br_if $filled (i32.ge_u (local.get $index) (local.get $count)))
+      (i32.store8 (i32.add (local.get $output) (i32.mul (local.get $index) (i32.const 3))) (i32.const 0xe2))
+      (i32.store8 offset=1 (i32.add (local.get $output) (i32.mul (local.get $index) (i32.const 3))) (i32.const 0x80))
+      (i32.store8 offset=2 (i32.add (local.get $output) (i32.mul (local.get $index) (i32.const 3))) (i32.const 0xa2))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bullets)))
+    (call $setStringOutput (local.get $output) (i32.mul (local.get $count) (i32.const 3)))
+    (i32.const 1))
+  ;; The byte offset in the UTF-8 text $pointer/$length of UTF-16 offset
+  ;; $units, clamped to the text; an offset inside a surrogate pair moves
+  ;; before it ($after 0) or after it (1).
+  (func $selectionControlByte (param $pointer i32) (param $length i32) (param $units f64) (param $after i32) (result i32)
+    (local $offset i32) (local $bytes i32)
+    (local.set $offset (i32.trunc_sat_f64_u (local.get $units)))
+    (local.set $bytes (call $inputUtf16ByteOffset (local.get $pointer) (local.get $length) (local.get $offset)))
+    (if (i32.lt_s (local.get $bytes) (i32.const 0))
+      (then (local.set $bytes (call $inputUtf16ByteOffset (local.get $pointer) (local.get $length)
+        (select (i32.add (local.get $offset) (i32.const 1)) (i32.sub (local.get $offset) (i32.const 1)) (local.get $after))))))
+    (local.get $bytes))
+
+  ;; Range operations (DOM, "Interface Range") and Selection operations
+  ;; (Selection API). Content operations change the tree through the node
+  ;; operations, so their records and live range steps are those of the
+  ;; changes; a clone they make records kind 21 (target the clone, relatedA
+  ;; its source, previous 1 for a deep clone) for the host's clone state.
+  (data (i32.const 0x036e0f80) "Unknown comparison method")
+  (data (i32.const 0x036e0dc0) "The Range contains a doctype")
+  (data (i32.const 0x036e0e00) "Node is a document type")
+  (data (i32.const 0x036e0e40) "Range partially selects a non-Text node")
+  (data (i32.const 0x036e0e80) "No selection range")
+  (data (i32.const 0x036e0ec0) "Range is not the selection's range")
+  (data (i32.const 0x036e0f00) "Node cannot surround a range")
+  (data (i32.const 0x036e0f40) "Start container cannot take the node")
+
+  (func $rangeParent (param $index i32) (result i32)
+    (i32.load offset=16 (call $selectionNode (local.get $index))))
+  (func $rangeLength (param $index i32) (result f64)
+    (if (result f64) (i32.eq (i32.load (call $selectionNode (local.get $index))) (i32.const 10))
+      (then (f64.const 0))
+      (else (f64.convert_i32_u (call $selectionLength (call $selectionNode (local.get $index)))))))
+  ;; Whether node $node is contained in the range (sc, so)-(ec, eo).
+  (func $rangeContains (param $node i32) (param $sc i32) (param $so f64) (param $ec i32) (param $eo f64) (result i32)
+    (if (i32.le_s (call $selectionCompare (local.get $node) (f64.const 0) (local.get $sc) (local.get $so)) (i32.const 0))
+      (then (return (i32.const 0))))
+    (i32.lt_s (call $selectionCompare (local.get $node) (call $rangeLength (local.get $node)) (local.get $ec) (local.get $eo)) (i32.const 0)))
+  (func $rangePartial (param $node i32) (param $sc i32) (param $ec i32) (result i32)
+    (i32.ne (call $liveInclusiveAncestor (local.get $node) (local.get $sc)) (call $liveInclusiveAncestor (local.get $node) (local.get $ec))))
+  (func $rangeAppend (param $parent i32) (param $child i32) (result i32)
+    (call $insertBeforeNode (call $handleForIndex (local.get $parent)) (call $handleForIndex (local.get $child)) (i64.const 0)))
+  ;; A new fragment with its creation reference, which the caller hands on.
+  (func $rangeFragment (param $document i32) (result i32)
+    (i32.wrap_i64 (call $createFragmentNode (call $handleForIndex (local.get $document)))))
+  ;; A clone of node $source (deep when $deep) in its document, recorded.
+  ;; The clone has no host reference: the fragment it joins keeps it.
+  (func $rangeClone (param $source i32) (param $deep i32) (result i32)
+    (local $clone i32)
+    (local.set $clone (call $cloneNodeRecursive (local.get $source)
+      (i32.load offset=12 (call $selectionNode (local.get $source))) (local.get $deep) (i32.const 0)))
+    (if (local.get $clone)
+      (then (call $appendCallbackRecord (global.get $CALLBACK_RECORD_CLONE) (call $handleForIndex (local.get $clone)) (call $handleForIndex (local.get $source))
+        (i64.const 0) (i64.extend_i32_u (local.get $deep)) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))
+    (local.get $clone))
+  ;; Gives the clone $clone the code units $from to $to of $source's data;
+  ;; an offset inside a surrogate pair splits the pair.
+  (func $rangeCloneData (param $clone i32) (param $source i32) (param $from f64) (param $to f64) (result i32)
+    (local $node i32) (local $copy i32)
+    (local.set $node (call $selectionNode (local.get $source)))
+    (local.set $copy (call $allocateTransient (i32.add (i32.load offset=80 (local.get $node)) (i32.const 1))))
+    (call $storeCharacterData (call $handleForIndex (local.get $clone)) (local.get $copy)
+      (call $wtf8Units (i32.load offset=76 (local.get $node)) (i32.load offset=80 (local.get $node))
+        (i32.trunc_f64_u (local.get $from)) (i32.trunc_f64_u (local.get $to)) (local.get $copy))))
+  ;; The common ancestor of $sc and $ec.
+  (func $rangeCommon (param $sc i32) (param $ec i32) (result i32)
+    (local $common i32)
+    (local.set $common (local.get $sc))
+    (block $done (loop $up
+      (br_if $done (call $liveInclusiveAncestor (local.get $common) (local.get $ec)))
+      (local.set $common (call $rangeParent (local.get $common)))
+      (br $up)))
+    (local.get $common))
+  ;; The first ($last 0) or last ($last 1) child of $common partially
+  ;; contained in the range; 0 for none.
+  (func $rangePartialChild (param $common i32) (param $sc i32) (param $ec i32) (param $last i32) (result i32)
+    (local $child i32) (local $found i32)
+    (local.set $child (i32.load offset=20 (call $selectionNode (local.get $common))))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $rangePartial (local.get $child) (local.get $sc) (local.get $ec))
+        (then
+          (local.set $found (local.get $child))
+          (br_if $done (i32.eqz (local.get $last)))))
+      (local.set $child (i32.load offset=32 (call $selectionNode (local.get $child))))
+      (br $children)))
+    (local.get $found))
+  ;; HierarchyRequestError (kind 5) when a contained child of $common is a
+  ;; doctype.
+  (func $rangeCheckDoctype (param $common i32) (param $sc i32) (param $so f64) (param $ec i32) (param $eo f64) (result i32)
+    (local $child i32)
+    (local.set $child (i32.load offset=20 (call $selectionNode (local.get $common))))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (i32.eq (i32.load (call $selectionNode (local.get $child))) (i32.const 10))
+        (then (if (call $rangeContains (local.get $child) (local.get $sc) (local.get $so) (local.get $ec) (local.get $eo))
+          (then (call $setError (i32.const 5) (i32.const 0x036e0dc0) (i32.const 28) (i32.const 0) (i32.const 0)) (return (i32.const 0))))))
+      (local.set $child (i32.load offset=32 (call $selectionNode (local.get $child))))
+      (br $children)))
+    (i32.const 1))
+
+  ;; "Clone the contents" (DOM), appended to node $fragment: a new fragment,
+  ;; or for a partially contained node its clone (the clone takes what the
+  ;; specification's sub-fragment would hold). $fragment, 0 on error.
+  (func $rangeCloneContents (param $fragment i32) (param $sc i32) (param $so f64) (param $ec i32) (param $eo f64) (result i32)
+    (local $clone i32) (local $common i32) (local $first i32) (local $last i32)
+    (local $child i32) (local $sub i32)
+    (if (i32.and (i32.eq (local.get $sc) (local.get $ec)) (f64.eq (local.get $so) (local.get $eo))) (then (return (local.get $fragment))))
+    (if (i32.and (i32.eq (local.get $sc) (local.get $ec)) (call $rangeCharacterData (local.get $sc)))
+      (then
+        (local.set $clone (call $rangeClone (local.get $sc) (i32.const 0)))
+        (if (i32.eqz (call $rangeCloneData (local.get $clone) (local.get $sc) (local.get $so) (local.get $eo))) (then (return (i32.const 0))))
+        (if (i32.eqz (call $rangeAppend (local.get $fragment) (local.get $clone))) (then (return (i32.const 0))))
+        (return (local.get $fragment))))
+    (local.set $common (call $rangeCommon (local.get $sc) (local.get $ec)))
+    (if (i32.eqz (call $liveInclusiveAncestor (local.get $sc) (local.get $ec)))
+      (then (local.set $first (call $rangePartialChild (local.get $common) (local.get $sc) (local.get $ec) (i32.const 0)))))
+    (if (i32.eqz (call $liveInclusiveAncestor (local.get $ec) (local.get $sc)))
+      (then (local.set $last (call $rangePartialChild (local.get $common) (local.get $sc) (local.get $ec) (i32.const 1)))))
+    (if (i32.eqz (call $rangeCheckDoctype (local.get $common) (local.get $sc) (local.get $so) (local.get $ec) (local.get $eo)))
+      (then (return (i32.const 0))))
+    (if (local.get $first)
+      (then
+        (local.set $clone (call $rangeClone (local.get $first) (i32.const 0)))
+        (if (call $rangeCharacterData (local.get $first))
+          (then
+            (if (i32.eqz (call $rangeCloneData (local.get $clone) (local.get $sc) (local.get $so) (call $rangeLength (local.get $sc))))
+              (then (return (i32.const 0))))
+            (if (i32.eqz (call $rangeAppend (local.get $fragment) (local.get $clone))) (then (return (i32.const 0)))))
+          (else
+            (if (i32.eqz (call $rangeAppend (local.get $fragment) (local.get $clone))) (then (return (i32.const 0))))
+            (if (i32.eqz (call $rangeCloneContents (local.get $clone) (local.get $sc) (local.get $so)
+                  (local.get $first) (call $rangeLength (local.get $first))))
+              (then (return (i32.const 0))))))))
+    (local.set $child (i32.load offset=20 (call $selectionNode (local.get $common))))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $rangeContains (local.get $child) (local.get $sc) (local.get $so) (local.get $ec) (local.get $eo))
+        (then
+          (local.set $clone (call $rangeClone (local.get $child) (i32.const 1)))
+          (if (i32.eqz (call $rangeAppend (local.get $fragment) (local.get $clone))) (then (return (i32.const 0))))))
+      (local.set $child (i32.load offset=32 (call $selectionNode (local.get $child))))
+      (br $children)))
+    (if (local.get $last)
+      (then
+        (local.set $clone (call $rangeClone (local.get $last) (i32.const 0)))
+        (if (call $rangeCharacterData (local.get $last))
+          (then
+            (if (i32.eqz (call $rangeCloneData (local.get $clone) (local.get $ec) (f64.const 0) (local.get $eo)))
+              (then (return (i32.const 0))))
+            (if (i32.eqz (call $rangeAppend (local.get $fragment) (local.get $clone))) (then (return (i32.const 0)))))
+          (else
+            (if (i32.eqz (call $rangeAppend (local.get $fragment) (local.get $clone))) (then (return (i32.const 0))))
+            (if (i32.eqz (call $rangeCloneContents (local.get $clone) (local.get $last) (f64.const 0) (local.get $ec) (local.get $eo)))
+              (then (return (i32.const 0))))))))
+    (local.get $fragment))
+
+  ;; The boundaries of a range entry in locals: sc, so, ec, eo.
+  (func $rangeEntry (param $handle i64) (result i32)
+    (call $continuationRequire (local.get $handle) (i32.const 48)))
+
+  (func (export "range_compare_boundary_points") (param $handle i64) (param $how i32) (param $source i64) (result i32)
+    (local $entry i32) (local $other i32) (local $field i32) (local $otherField i32)
+    (call $beginOperation)
+    (local.set $entry (call $rangeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $other (call $rangeEntry (local.get $source)))
+    (if (i32.eqz (local.get $other)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $how) (i32.const 3))
+      (then (call $setError (i32.const 13) (i32.const 0x036e0f80) (i32.const 25) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (if (i32.ne (call $selectionRoot (call $liveBoundaryNode (local.get $entry) (i32.const 40)))
+          (call $selectionRoot (call $liveBoundaryNode (local.get $other) (i32.const 40))))
+      (then (call $setError (i32.const 16) (i32.const 0x036e5080) (i32.const 37) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $field (select (i32.const 56) (i32.const 40) (i32.or (i32.eq (local.get $how) (i32.const 1)) (i32.eq (local.get $how) (i32.const 2)))))
+    (local.set $otherField (select (i32.const 40) (i32.const 56) (i32.le_u (local.get $how) (i32.const 1))))
+    (call $selectionCompare
+      (call $liveBoundaryNode (local.get $entry) (local.get $field)) (call $liveBoundaryOffset (local.get $entry) (local.get $field))
+      (call $liveBoundaryNode (local.get $other) (local.get $otherField)) (call $liveBoundaryOffset (local.get $other) (local.get $otherField))))
+
+  ;; comparePoint ($mode 0: -1, 0 or 1; WrongDocumentError across roots) and
+  ;; isPointInRange ($mode 1: 0 or 1; 0 across roots).
+  (func (export "range_compare_point") (param $handle i64) (param $nodeHandle i64) (param $offset f64) (param $mode i32) (result i32)
+    (local $entry i32) (local $node i32)
+    (call $beginOperation)
+    (local.set $entry (call $rangeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $nodeHandle))) (then (return (i32.const 0))))
+    (local.set $node (i32.wrap_i64 (local.get $nodeHandle)))
+    (if (i32.ne (call $selectionRoot (local.get $node)) (call $selectionRoot (call $liveBoundaryNode (local.get $entry) (i32.const 40))))
+      (then
+        (if (local.get $mode) (then (return (i32.const 0))))
+        (call $setError (i32.const 16) (i32.const 0x036e5080) (i32.const 37) (i32.const 0) (i32.const 0))
+        (return (i32.const 0))))
+    (if (i32.eq (i32.load (call $selectionNode (local.get $node))) (i32.const 10))
+      (then (call $setError (i32.const 17) (i32.const 0x036e0e00) (i32.const 23) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (if (f64.gt (local.get $offset) (call $rangeLength (local.get $node)))
+      (then (call $setError (i32.const 8) (i32.const 0x036e5040) (i32.const 41) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (if (i32.lt_s (call $selectionCompare (local.get $node) (local.get $offset)
+          (call $liveBoundaryNode (local.get $entry) (i32.const 40)) (call $liveBoundaryOffset (local.get $entry) (i32.const 40))) (i32.const 0))
+      (then (return (select (i32.const 0) (i32.const -1) (local.get $mode)))))
+    (if (i32.gt_s (call $selectionCompare (local.get $node) (local.get $offset)
+          (call $liveBoundaryNode (local.get $entry) (i32.const 56)) (call $liveBoundaryOffset (local.get $entry) (i32.const 56))) (i32.const 0))
+      (then (return (select (i32.const 0) (i32.const 1) (local.get $mode)))))
+    (local.get $mode))
+
+  (func (export "range_intersects_node") (param $handle i64) (param $nodeHandle i64) (result i32)
+    (local $entry i32) (local $node i32) (local $parent i32) (local $index f64)
+    (call $beginOperation)
+    (local.set $entry (call $rangeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $nodeHandle))) (then (return (i32.const 0))))
+    (local.set $node (i32.wrap_i64 (local.get $nodeHandle)))
+    (if (i32.ne (call $selectionRoot (local.get $node)) (call $selectionRoot (call $liveBoundaryNode (local.get $entry) (i32.const 40))))
+      (then (return (i32.const 0))))
+    (local.set $parent (call $rangeParent (local.get $node)))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 1))))
+    (local.set $index (f64.convert_i32_u (call $selectionChildIndex (local.get $node))))
+    (if (i32.ge_s (call $selectionCompare (local.get $parent) (local.get $index)
+          (call $liveBoundaryNode (local.get $entry) (i32.const 56)) (call $liveBoundaryOffset (local.get $entry) (i32.const 56))) (i32.const 0))
+      (then (return (i32.const 0))))
+    (i32.gt_s (call $selectionCompare (local.get $parent) (f64.add (local.get $index) (f64.const 1))
+      (call $liveBoundaryNode (local.get $entry) (i32.const 40)) (call $liveBoundaryOffset (local.get $entry) (i32.const 40))) (i32.const 0)))
+
+  ;; selectNode (DOM, "select" a node): InvalidNodeTypeError without a parent.
+  (func $rangeSelectNode (param $entry i32) (param $node i32) (result i32)
+    (local $parent i64) (local $index f64)
+    (if (i32.eqz (call $rangeParent (local.get $node)))
+      (then (call $setError (i32.const 17) (i32.const 0x036e50c0) (i32.const 18) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $parent (call $handleForIndex (call $rangeParent (local.get $node))))
+    (local.set $index (f64.convert_i32_u (call $selectionChildIndex (local.get $node))))
+    (drop (call $selectionStore (local.get $entry) (local.get $parent) (local.get $index) (local.get $parent) (f64.add (local.get $index) (f64.const 1))))
+    (i32.const 1))
+  (func (export "range_select_node") (param $handle i64) (param $nodeHandle i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $rangeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $nodeHandle))) (then (return (i32.const 0))))
+    (call $rangeSelectNode (local.get $entry) (i32.wrap_i64 (local.get $nodeHandle))))
+
+  ;; cloneContents creates detached nodes and needs no removal continuation.
+  (func (export "range_clone_contents") (param $handle i64) (result i64)
+    (local $entry i32) (local $fragment i32)
+    (call $beginOperation)
+    (call $startRecords)
+    (local.set $entry (call $rangeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (local.set $fragment (call $rangeFragment (i32.wrap_i64 (i64.load offset=16 (local.get $entry)))))
+    (if (i32.eqz (local.get $fragment)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $rangeCloneContents (local.get $fragment)
+          (call $liveBoundaryNode (local.get $entry) (i32.const 40)) (call $liveBoundaryOffset (local.get $entry) (i32.const 40))
+          (call $liveBoundaryNode (local.get $entry) (i32.const 56)) (call $liveBoundaryOffset (local.get $entry) (i32.const 56))))
+      (then (return (i64.const 0))))
+    (call $handleForIndex (local.get $fragment)))
+
+  ;; The context element of createContextualFragment (DOM Parsing): the
+  ;; start node if an element, else its parent element for Text and
+  ;; Comment; a new body element for none or for the html element of an
+  ;; HTML document.
+  (func (export "range_contextual_element") (param $handle i64) (result i64)
+    (local $entry i32) (local $node i32) (local $type i32) (local $element i32) (local $document i32)
+    (call $beginOperation)
+    (call $startRecords)
+    (local.set $entry (call $rangeEntry (local.get $handle)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (local.set $node (call $liveBoundaryNode (local.get $entry) (i32.const 40)))
+    (local.set $type (i32.load (call $selectionNode (local.get $node))))
+    (if (i32.eq (local.get $type) (i32.const 1)) (then (local.set $element (local.get $node))))
+    (if (i32.or (i32.eq (local.get $type) (i32.const 3)) (i32.eq (local.get $type) (i32.const 8)))
+      (then
+        (local.set $element (call $rangeParent (local.get $node)))
+        (if (local.get $element)
+          (then (if (i32.ne (i32.load (call $selectionNode (local.get $element))) (i32.const 1)) (then (local.set $element (i32.const 0))))))))
+    (local.set $document (i32.wrap_i64 (i64.load offset=16 (local.get $entry))))
+    (if (local.get $element)
+      (then
+        (if (i32.eqz (i32.and (i32.and (i32.load offset=4 (call $selectionNode (local.get $document))) (i32.const 1))
+              (i32.const 1)))
+          (then
+            (if (i32.and
+                  (call $stringsEqual (i32.load offset=52 (call $selectionNode (local.get $element))) (i32.load offset=56 (call $selectionNode (local.get $element)))
+                    (i32.const 0x03600708) (i32.const 4))
+                  (call $stringsEqual (i32.load offset=60 (call $selectionNode (local.get $element))) (i32.load offset=64 (call $selectionNode (local.get $element)))
+                    (i32.const 0x036e7754) (i32.const 28)))
+              (then (local.set $element (i32.const 0))))))))
+    ;; The result carries a host reference, as a new body does.
+    (if (local.get $element)
+      (then
+        (i32.store offset=8 (call $selectionNode (local.get $element))
+          (i32.add (i32.load offset=8 (call $selectionNode (local.get $element))) (i32.const 1)))
+        (return (call $handleForIndex (local.get $element)))))
+    (call $createElementNode (call $handleForIndex (local.get $document)) (i32.const 0x036e7754) (i32.const 28) (i32.const 0x03600718) (i32.const 4)))
+
+  ;; collapseToStart ($end 0) and collapseToEnd (1): InvalidStateError
+  ;; without a range. 1 when the selection changed.
+  (func (export "selection_collapse_to") (param $handle i64) (param $end i32) (result i32)
+    (local $entry i32) (local $copy i32) (local $node i64) (local $offset f64)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $copy (call $selectionOrdered (local.get $entry)))
+    (if (i32.eqz (local.get $copy))
+      (then (call $setError (i32.const 9) (i32.const 0x036e0e80) (i32.const 18) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $node (i64.load (i32.add (local.get $copy) (select (i32.const 16) (i32.const 0) (local.get $end)))))
+    (local.set $offset (f64.load offset=8 (i32.add (local.get $copy) (select (i32.const 16) (i32.const 0) (local.get $end)))))
+    (i32.store offset=88 (local.get $entry) (i32.const 0))
+    (call $selectionReplace (local.get $entry) (local.get $node) (local.get $offset) (local.get $node) (local.get $offset)))
+
+  ;; The direction of a Selection as its keyword in standard output: none
+  ;; (no range, collapsed or set by addRange), forward or backward.
+  (func (export "selection_direction") (param $handle i64) (result i32)
+    (local $entry i32) (local $order i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.or (i64.eqz (i64.load offset=40 (local.get $entry))) (i32.load offset=88 (local.get $entry)))
+      (then (call $setStringOutput (i32.const 0x036e080f) (i32.const 4)) (return (i32.const 1))))
+    (local.set $order (call $selectionCompare
+      (call $liveBoundaryNode (local.get $entry) (i32.const 40)) (call $liveBoundaryOffset (local.get $entry) (i32.const 40))
+      (call $liveBoundaryNode (local.get $entry) (i32.const 56)) (call $liveBoundaryOffset (local.get $entry) (i32.const 56))))
+    (if (i32.eqz (local.get $order))
+      (then (call $setStringOutput (i32.const 0x036e080f) (i32.const 4)))
+      (else (if (i32.lt_s (local.get $order) (i32.const 0))
+        (then (call $setStringOutput (i32.const 0x036e0800) (i32.const 7)))
+        (else (call $setStringOutput (i32.const 0x036e0807) (i32.const 8))))))
+    (i32.const 1))
+
+  ;; addRange (Selection API): a range whose root is not the selection's
+  ;; document leaves the selection unchanged; otherwise the selection takes
+  ;; the range's boundaries and is directionless. 1 when it changed.
+  (func (export "selection_add_range") (param $handle i64) (param $range i64) (result i32)
+    (local $entry i32) (local $other i32) (local $changed i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $other (call $rangeEntry (local.get $range)))
+    (if (i32.eqz (local.get $other)) (then (return (i32.const 0))))
+    (if (i32.ne (call $selectionRoot (i32.wrap_i64 (i64.load offset=40 (local.get $other))))
+          (i32.wrap_i64 (i64.load offset=16 (local.get $entry))))
+      (then (return (i32.const 0))))
+    (local.set $changed (call $selectionReplace (local.get $entry)
+      (i64.load offset=40 (local.get $other)) (f64.load offset=48 (local.get $other))
+      (i64.load offset=56 (local.get $other)) (f64.load offset=64 (local.get $other))))
+    (i32.store offset=88 (local.get $entry) (i32.const 1))
+    (local.get $changed))
+
+  ;; removeRange (Selection API): NotFoundError unless the range has the
+  ;; selection's boundaries; else the selection loses its range.
+  (func (export "selection_remove_range") (param $handle i64) (param $range i64) (result i32)
+    (local $entry i32) (local $other i32) (local $copy i32)
+    (call $beginOperation)
+    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 49)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $other (call $rangeEntry (local.get $range)))
+    (if (i32.eqz (local.get $other)) (then (return (i32.const 0))))
+    (local.set $copy (call $selectionOrdered (local.get $entry)))
+    (if (if (result i32) (local.get $copy)
+          (then (i32.eqz (i32.and
+            (i32.and (i64.eq (i64.load (local.get $copy)) (i64.load offset=40 (local.get $other)))
+              (f64.eq (f64.load offset=8 (local.get $copy)) (f64.load offset=48 (local.get $other))))
+            (i32.and (i64.eq (i64.load offset=16 (local.get $copy)) (i64.load offset=56 (local.get $other)))
+              (f64.eq (f64.load offset=24 (local.get $copy)) (f64.load offset=64 (local.get $other)))))))
+          (else (i32.const 1)))
+      (then (call $setError (i32.const 6) (i32.const 0x036e0ec0) (i32.const 34) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (call $selectionReplace (local.get $entry) (i64.const 0) (f64.const 0) (i64.const 0) (f64.const 0)))

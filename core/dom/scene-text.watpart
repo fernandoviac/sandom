@@ -1,0 +1,281 @@
+  ;; Scene text is renderer-ready UTF8, including full Unicode transforms.
+  ;; Uppercase/category tables are build-time data; lowercase reuses the CSS
+  ;; Unicode implementation (including context-sensitive final sigma).
+  (func $sceneUpperMapping (param $scalar i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32) (local $entry i32) (local $value i32)
+    (local.set $high (global.get $sceneUpperCount))
+    (block $missing (loop $search
+      (br_if $missing (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (local.set $entry (i32.add (global.get $sceneUnicodeBase) (i32.mul (local.get $middle) (i32.const 20))))
+      (local.set $value (i32.load (local.get $entry)))
+      (if (i32.eq (local.get $value) (local.get $scalar)) (then (return (local.get $entry))))
+      (if (i32.lt_u (local.get $value) (local.get $scalar))
+        (then (local.set $low (i32.add (local.get $middle) (i32.const 1))))
+        (else (local.set $high (local.get $middle)))) (br $search))) (i32.const 0))
+  ;; The offset map of the last $sceneTransformText while
+  ;; $sceneTextMapWanted is set: one u32 for each UTF-16 code unit of the
+  ;; transformed text and one for its end. Each holds the UTF-16 offset in
+  ;; the source text of the scalar whose transform gave the unit, and the
+  ;; end holds the source's length, as Blink's OffsetMapping maps
+  ;; transformed text to the node's data. 0 when each source scalar gives
+  ;; as many UTF-16 units as it has, so that the offsets agree. The map is
+  ;; transient and has $sceneTextMapEntries entries.
+  (global $sceneTextMapWanted (mut i32) (i32.const 0))
+  (global $sceneTextMap (mut i32) (i32.const 0))
+  (global $sceneTextMapEntries (mut i32) (i32.const 0))
+  (global $sceneTextMapSource (mut i32) (i32.const 0))
+  (global $sceneTextMapDiffers (mut i32) (i32.const 0))
+  ;; Starts the map of a transformed text of at most $bytes bytes.
+  (func $sceneTextMapStart (param $bytes i32)
+    (global.set $sceneTextMapEntries (i32.const 0))
+    (global.set $sceneTextMapSource (i32.const 0))
+    (global.set $sceneTextMapDiffers (i32.const 0))
+    (global.set $sceneTextMap (i32.const 0))
+    (if (global.get $sceneTextMapWanted)
+      (then (global.set $sceneTextMap
+        (call $allocateTransient (i32.shl (i32.add (local.get $bytes) (i32.const 1)) (i32.const 2)))))))
+  ;; Maps the $units UTF-16 units that the next source scalar, of
+  ;; $sourceUnits units, became.
+  (func $sceneTextMapScalar (param $sourceUnits i32) (param $units i32)
+    (if (i32.eqz (global.get $sceneTextMap)) (then (return)))
+    (if (i32.ne (local.get $sourceUnits) (local.get $units)) (then (global.set $sceneTextMapDiffers (i32.const 1))))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $units)))
+      (i32.store (i32.add (global.get $sceneTextMap) (i32.shl (global.get $sceneTextMapEntries) (i32.const 2)))
+        (global.get $sceneTextMapSource))
+      (global.set $sceneTextMapEntries (i32.add (global.get $sceneTextMapEntries) (i32.const 1)))
+      (local.set $units (i32.sub (local.get $units) (i32.const 1)))
+      (br $each)))
+    (global.set $sceneTextMapSource (i32.add (global.get $sceneTextMapSource) (local.get $sourceUnits))))
+  ;; Ends the map with its end entry; no map when the offsets agree.
+  (func $sceneTextMapEnd
+    (if (i32.eqz (global.get $sceneTextMap)) (then (return)))
+    (if (i32.eqz (global.get $sceneTextMapDiffers)) (then (global.set $sceneTextMap (i32.const 0)) (return)))
+    (call $sceneTextMapScalar (i32.const 0) (i32.const 1)))
+  ;; The UTF-16 units of scalar $scalar.
+  (func $sceneScalarUnits (param $scalar i32) (result i32)
+    (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $scalar) (i32.const 0x10000))))
+
+  (func $sceneTransformText (param $pointer i32) (param $length i32) (param $transform i32) (result i32)
+    (local $output i32) (local $cursor i32) (local $end i32) (local $scalar i32) (local $width i32)
+    (local $mapping i32) (local $boundary i32) (local $index i32) (local $count i32) (local $units i32)
+    (global.set $sceneTextLength (local.get $length))
+    (global.set $sceneTextMap (i32.const 0))
+    (if (i32.or (i32.eqz (local.get $transform)) (i32.eqz (local.get $length))) (then (return (local.get $pointer))))
+    (if (i32.eq (local.get $transform) (i32.const 4))
+      (then (return (call $sceneMathAutoText (local.get $pointer) (local.get $length)))))
+    (if (i32.eq (local.get $transform) (i32.const 2))
+      (then
+        (local.set $output (call $releaseTransient (call $cssUnicodeLower (local.get $pointer) (local.get $length))))
+        (global.set $sceneTextLength (global.get $cssUnicodeLength))
+        (call $sceneLowerMap (local.get $pointer) (local.get $length))
+        (return (local.get $output))))
+    (call $sceneUnicodeEnsure)
+    (local.set $output (call $allocateTransient (i32.mul (local.get $length) (i32.const 3))))
+    (call $sceneTextMapStart (i32.mul (local.get $length) (i32.const 3)))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (local.set $boundary (i32.const 1))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $scalar (call $cssUnicodeRead (local.get $pointer) (local.get $end)))
+      (local.set $width (global.get $cssUnicodeWidth))
+      (local.set $mapping (i32.const 0))
+      (if (i32.or (i32.eq (local.get $transform) (i32.const 1))
+        (i32.and (local.get $boundary) (call $cssUnicodeRange (local.get $scalar)
+          (i32.add (global.get $sceneUnicodeBase) (global.get $sceneLetterOffset)) (global.get $sceneLetterCount))))
+        (then (local.set $mapping (call $sceneUpperMapping (local.get $scalar)))))
+      (if (local.get $mapping)
+        (then
+          (local.set $count (i32.load offset=4 (local.get $mapping)))
+          (local.set $index (i32.const 0))
+          (local.set $units (i32.const 0))
+          (loop $mapped
+            (local.set $units (i32.add (local.get $units) (call $sceneScalarUnits
+              (i32.load (i32.add (local.get $mapping) (i32.add (i32.const 8) (i32.mul (local.get $index) (i32.const 4))))))))
+            (local.set $cursor (i32.add (local.get $cursor)
+              (call $htmlWriteCodePoint (i32.add (local.get $output) (local.get $cursor))
+                (i32.load (i32.add (local.get $mapping) (i32.add (i32.const 8) (i32.mul (local.get $index) (i32.const 4))))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br_if $mapped (i32.lt_u (local.get $index) (local.get $count))))
+          (call $sceneTextMapScalar (call $sceneScalarUnits (local.get $scalar)) (local.get $units)))
+        (else
+          (memory.copy (i32.add (local.get $output) (local.get $cursor)) (local.get $pointer) (local.get $width))
+          (local.set $cursor (i32.add (local.get $cursor) (local.get $width)))
+          (call $sceneTextMapScalar (call $sceneScalarUnits (local.get $scalar)) (call $sceneScalarUnits (local.get $scalar)))))
+      (local.set $boundary (i32.or (call $cssUnicodeSpace (local.get $scalar))
+        (call $cssUnicodeRange (local.get $scalar) (i32.add (global.get $sceneUnicodeBase) (global.get $scenePunctuationOffset)) (global.get $scenePunctuationCount))))
+      (local.set $pointer (i32.add (local.get $pointer) (local.get $width))) (br $scalars)))
+    (call $sceneTextMapEnd)
+    (global.set $sceneTextLength (local.get $cursor)) (local.get $output))
+
+  ;; The offset map of the lowercase transform of the $length bytes at
+  ;; $pointer ($cssUnicodeLower): each scalar becomes its lowercase mapping,
+  ;; a NUL byte for a mapping to 0, and a second scalar where the mapping
+  ;; has one. The final sigma rule does not change a unit count.
+  (func $sceneLowerMap (param $pointer i32) (param $length i32)
+    (local $end i32) (local $value i32) (local $mapping i32) (local $lower i32) (local $units i32)
+    (call $sceneTextMapStart (i32.mul (local.get $length) (i32.const 3)))
+    (if (i32.eqz (global.get $sceneTextMap)) (then (return)))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $value (call $cssUnicodeRead (local.get $pointer) (local.get $end)))
+      (local.set $pointer (i32.add (local.get $pointer) (global.get $cssUnicodeWidth)))
+      (local.set $lower (local.get $value))
+      (local.set $mapping (call $cssUnicodeMapping (local.get $value)))
+      (if (local.get $mapping) (then (local.set $lower (i32.load offset=4 (local.get $mapping)))))
+      (local.set $units (call $sceneScalarUnits (local.get $lower)))
+      (if (local.get $mapping)
+        (then (if (i32.load offset=8 (local.get $mapping))
+          (then (local.set $units (i32.add (local.get $units) (call $sceneScalarUnits (i32.load offset=8 (local.get $mapping)))))))))
+      (call $sceneTextMapScalar (call $sceneScalarUnits (local.get $value)) (local.get $units))
+      (br $scalars)))
+    (call $sceneTextMapEnd))
+
+  ;; text-transform: math-auto (MathML Core): text whose content, past
+  ;; ASCII white space, is one code point with an italic mapping takes the
+  ;; mapped code point; any other text is unchanged.
+  (func $sceneMathAutoText (param $pointer i32) (param $length i32) (result i32)
+    (local $start i32) (local $end i32) (local $scalar i32) (local $mapped i32) (local $output i32) (local $cursor i32)
+    (local.set $start (local.get $pointer))
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $leading
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (br_if $done (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $start)))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1))) (br $leading)))
+    (block $done (loop $trailing
+      (br_if $done (i32.le_u (local.get $end) (local.get $start)))
+      (br_if $done (i32.eqz (call $htmlWhitespace (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+      (local.set $end (i32.sub (local.get $end) (i32.const 1))) (br $trailing)))
+    (if (i32.ge_u (local.get $start) (local.get $end)) (then (return (local.get $pointer))))
+    (local.set $scalar (call $cssUnicodeRead (local.get $start) (local.get $end)))
+    (if (i32.ne (i32.add (local.get $start) (global.get $cssUnicodeWidth)) (local.get $end)) (then (return (local.get $pointer))))
+    (local.set $mapped (call $sceneMathItalic (local.get $scalar)))
+    (if (i32.eqz (local.get $mapped)) (then (return (local.get $pointer))))
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 4))))
+    (local.set $cursor (i32.sub (local.get $start) (local.get $pointer)))
+    (memory.copy (local.get $output) (local.get $pointer) (local.get $cursor))
+    (local.set $cursor (i32.add (local.get $cursor)
+      (call $htmlWriteCodePoint (i32.add (local.get $output) (local.get $cursor)) (local.get $mapped))))
+    (memory.copy (i32.add (local.get $output) (local.get $cursor)) (local.get $end)
+      (i32.sub (i32.add (local.get $pointer) (local.get $length)) (local.get $end)))
+    (global.set $sceneTextLength
+      (i32.add (local.get $cursor) (i32.sub (i32.add (local.get $pointer) (local.get $length)) (local.get $end))))
+    ;; The white space around the scalar is ASCII: one unit per byte.
+    (call $sceneTextMapStart (global.get $sceneTextLength))
+    (call $sceneTextMapAscii (i32.sub (local.get $start) (local.get $pointer)))
+    (call $sceneTextMapScalar (call $sceneScalarUnits (local.get $scalar)) (call $sceneScalarUnits (local.get $mapped)))
+    (call $sceneTextMapAscii (i32.sub (i32.add (local.get $pointer) (local.get $length)) (local.get $end)))
+    (call $sceneTextMapEnd)
+    (local.get $output))
+  ;; Maps $count unchanged ASCII scalars.
+  (func $sceneTextMapAscii (param $count i32)
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $count)))
+      (call $sceneTextMapScalar (i32.const 1) (i32.const 1))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $each))))
+
+  ;; The MathML Core italic mapping of a code point, or 0: Latin letters
+  ;; (h is U+210E), dotless i and j, Greek capitals with theta symbol and
+  ;; nabla, Greek small letters with the partial differential and the
+  ;; symbol variants.
+  (func $sceneMathItalic (param $scalar i32) (result i32)
+    (if (i32.le_u (i32.sub (local.get $scalar) (i32.const 0x41)) (i32.const 25))
+      (then (return (i32.add (i32.const 0x1D434) (i32.sub (local.get $scalar) (i32.const 0x41))))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x68)) (then (return (i32.const 0x210E))))
+    (if (i32.le_u (i32.sub (local.get $scalar) (i32.const 0x61)) (i32.const 25))
+      (then (return (i32.add (i32.const 0x1D44E) (i32.sub (local.get $scalar) (i32.const 0x61))))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x131)) (then (return (i32.const 0x1D6A4))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x237)) (then (return (i32.const 0x1D6A5))))
+    (if (i32.and (i32.le_u (i32.sub (local.get $scalar) (i32.const 0x391)) (i32.const 24))
+          (i32.ne (local.get $scalar) (i32.const 0x3A2)))
+      (then (return (i32.add (i32.const 0x1D6E2) (i32.sub (local.get $scalar) (i32.const 0x391))))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x3F4)) (then (return (i32.const 0x1D6F3))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x2207)) (then (return (i32.const 0x1D6FB))))
+    (if (i32.le_u (i32.sub (local.get $scalar) (i32.const 0x3B1)) (i32.const 24))
+      (then (return (i32.add (i32.const 0x1D6FC) (i32.sub (local.get $scalar) (i32.const 0x3B1))))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x2202)) (then (return (i32.const 0x1D715))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x3F5)) (then (return (i32.const 0x1D716))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x3D1)) (then (return (i32.const 0x1D717))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x3F0)) (then (return (i32.const 0x1D718))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x3D5)) (then (return (i32.const 0x1D719))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x3F1)) (then (return (i32.const 0x1D71A))))
+    (if (i32.eq (local.get $scalar) (i32.const 0x3D6)) (then (return (i32.const 0x1D71B))))
+    (i32.const 0))
+
+  ;; The text of box $box with its text-transform applied. A text node's
+  ;; box also leaves the offset map of its transform in $sceneTextMap (0
+  ;; for none): its glyphs name the node's data. A text node's box whose
+  ;; first letter moved into a ::first-letter box (scene-build.watpart
+  ;; $sceneFirstLetter) starts at the byte offset its record holds at 48;
+  ;; its map names the node's data past the letter. A first line's text
+  ;; variant (24) takes its original's text (its owner, offset 12) in its
+  ;; own text-transform.
+  (func $scenePrepareText (param $box i32)
+    (local $kind i32) (local $node i32) (local $pointer i32) (local $length i32)
+    (local $start i32) (local $skipped i32) (local $sourceKind i32)
+    (global.set $sceneTextMap (i32.const 0))
+    (local.set $kind (i32.load (local.get $box)))
+    (local.set $sourceKind (local.get $kind))
+    (if (i32.eq (local.get $kind) (i32.const 24))
+      (then (local.set $sourceKind (i32.load (call $sceneBox (i32.load offset=12 (local.get $box)))))))
+    (if (i32.eq (local.get $sourceKind) (i32.const 2))
+      (then
+        (local.set $node (call $requireNode (i64.load offset=16 (local.get $box))))
+        (local.set $start (i32.load offset=48 (local.get $box)))
+        (local.set $skipped (call $sceneUtf16Units (i32.load offset=76 (local.get $node)) (local.get $start)))
+        (local.set $pointer (i32.add (i32.load offset=76 (local.get $node)) (local.get $start)))
+        (local.set $length (i32.sub (i32.load offset=80 (local.get $node)) (local.get $start))))
+      (else
+        (local.set $pointer (i32.load offset=44 (local.get $box)))
+        (local.set $length (i32.load offset=48 (local.get $box)))))
+    ;; Element SVG text/path payloads are already fully lowered by sceneFill;
+    ;; baseline text-transform applies to text/generated boxes, not SVG text.
+    (if (call $sceneTextKind (local.get $kind))
+      (then
+        (global.set $sceneTextMapWanted (i32.eq (local.get $sourceKind) (i32.const 2)))
+        (local.set $pointer (call $sceneTransformText (local.get $pointer) (local.get $length) (i32.load8_u offset=73 (local.get $box))))
+        (global.set $sceneTextMapWanted (i32.const 0))
+        (local.set $length (global.get $sceneTextLength))))
+    (if (local.get $skipped) (then (call $sceneTextMapSkip (local.get $pointer) (local.get $length) (local.get $skipped))))
+    (i32.store offset=44 (local.get $box) (local.get $pointer))
+    (i32.store offset=48 (local.get $box) (local.get $length)))
+
+  ;; The UTF-16 units of the UTF-8 text [$pointer, $pointer + $length).
+  (func $sceneUtf16Units (param $pointer i32) (param $length i32) (result i32)
+    (local $end i32) (local $units i32) (local $byte i32)
+    (local.set $end (i32.add (local.get $pointer) (local.get $length)))
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $pointer) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $pointer)))
+      (if (i32.ne (i32.and (local.get $byte) (i32.const 0xc0)) (i32.const 0x80))
+        (then (local.set $units (i32.add (local.get $units)
+          (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 0xf0)))))))
+      (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+      (br $bytes)))
+    (local.get $units))
+
+  ;; Moves the offset map of the text [$pointer, $pointer + $length) past
+  ;; the $skipped UTF-16 units of the node's data before it: an identity
+  ;; map becomes one that names each unit $skipped units on.
+  (func $sceneTextMapSkip (param $pointer i32) (param $length i32) (param $skipped i32)
+    (local $units i32) (local $index i32)
+    (if (i32.eqz (global.get $sceneTextMap))
+      (then
+        (local.set $units (call $sceneUtf16Units (local.get $pointer) (local.get $length)))
+        (global.set $sceneTextMap (call $allocateTransient (i32.shl (i32.add (local.get $units) (i32.const 1)) (i32.const 2))))
+        (global.set $sceneTextMapEntries (i32.add (local.get $units) (i32.const 1)))
+        (block $filled (loop $entries
+          (br_if $filled (i32.gt_u (local.get $index) (local.get $units)))
+          (i32.store (i32.add (global.get $sceneTextMap) (i32.shl (local.get $index) (i32.const 2))) (local.get $index))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $entries)))
+        (local.set $index (i32.const 0))))
+    (block $done (loop $shift
+      (br_if $done (i32.ge_u (local.get $index) (global.get $sceneTextMapEntries)))
+      (i32.store (i32.add (global.get $sceneTextMap) (i32.shl (local.get $index) (i32.const 2)))
+        (i32.add (i32.load (i32.add (global.get $sceneTextMap) (i32.shl (local.get $index) (i32.const 2)))) (local.get $skipped)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $shift))))

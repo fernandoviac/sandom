@@ -1,0 +1,289 @@
+  ;; The content language of a node (HTML, "The lang and xml:lang
+  ;; attributes"): the lang attribute of the nearest inclusive ancestor
+  ;; element that has one, its host's across a shadow root. An empty value
+  ;; (after HTML whitespace trim) means that the language is unknown. The
+  ;; core does not read xml:lang and has no pragma-set default language
+  ;; (<meta http-equiv="content-language">), so a node with no lang
+  ;; ancestor has no language.
+  ;;
+  ;; The engine reads a shaping context, a content language and a font
+  ;; feature set, as an index into LANGUAGE_TABLE and
+  ;; LANGUAGE_TABLE_FEATURES (src/wasm/layout.js). The core interns each
+  ;; distinct tag once per engine instance, in first-use order, and never
+  ;; removes it: the entry holds the tag length and the tag in ASCII
+  ;; lowercase, and no features. Index 0 is "no language". A record whose
+  ;; style has font features (font-features.watpart) takes the entry of
+  ;; its language with those features ($contentLanguageWithFeatures).
+  ;;
+  ;; Style resolution keeps the element's language key in its computed
+  ;; record (computed.watpart, record offset 100): the index, or a negative
+  ;; value for a tag the table cannot take. A record whose key changed is a
+  ;; changed record, so its resolution serial moves and every row it lowers
+  ;; is lowered again. A lang attribute change restyles the element's
+  ;; subtree, as every attribute change does (records.watpart
+  ;; $appendAttributeInvalidation). The record writer (engine-record.watpart)
+  ;; stores the key in NODE_LANGUAGE of every box, text included, and
+  ;; reports a negative key as an error.
+  (data (i32.const 0x036e7960) "lang")
+  (data (i32.const 0x036e7970) "Too many distinct content languages (lang values) for the engine language table; use fewer distinct lang values in one renderer")
+  (data (i32.const 0x036e7a00) "Content language tag (lang value) is longer than a language table entry; use a shorter BCP 47 tag")
+
+  ;; The next free LANGUAGE_TABLE index; entry 0 stays unused.
+  (global $contentLanguageCount (mut i32) (i32.const 1))
+  ;; Keys of the tags the table cannot take.
+  (global $CONTENT_LANGUAGE_TOO_LONG i32 (i32.const -1))
+  (global $CONTENT_LANGUAGE_TABLE_FULL i32 (i32.const -2))
+  (global $CONTENT_LANGUAGE_FEATURES_FULL i32 (i32.const -3))
+
+  ;; The LANGUAGE_TABLE_FEATURES entry of index $index.
+  (func $contentLanguageFeatures (param $index i32) (result i32)
+    (i32.add (global.get $ENGINE_LANGUAGE_TABLE_FEATURES_BASE)
+      (i32.mul (local.get $index) (global.get $ENGINE_LANGUAGE_TABLE_FEATURES_ENTRY_SIZE))))
+
+  ;; The shaping context combines the content language, feature pairs,
+  ;; variant count, optional HarfBuzz OpenType-language handle, size
+  ;; adjustment, style synthesis control and variation control
+  ;; ($fontVariationControl). Contexts own their feature pairs and
+  ;; variation controls. Each control table is allocated only when a
+  ;; context uses it.
+  ;; $CONTENT_LANGUAGE_FEATURES_FULL when every entry is taken.
+  (func $contentLanguageWithFeatures (param $language i32) (param $pairs i32) (param $count i32) (param $variants i32) (param $override i32) (param $adjustment i64) (param $noStyleSynthesis i32) (param $variations i32) (result i32)
+    (local $tag i32) (local $index i32) (local $entry i32) (local $features i32) (local $block i32)
+    (if (i32.and (i32.eqz (i32.or (i32.or (i32.or (local.get $count) (local.get $override)) (local.get $noStyleSynthesis)) (local.get $variations)))
+          (i64.eqz (local.get $adjustment)))
+      (then (return (local.get $language))))
+    (local.set $tag (i32.add (global.get $ENGINE_LANGUAGE_TABLE_BASE)
+      (i32.mul (local.get $language) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))))
+    (local.set $index (i32.const 1))
+    (block $missing (loop $entries
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $contentLanguageCount)))
+      (local.set $entry (i32.add (global.get $ENGINE_LANGUAGE_TABLE_BASE)
+        (i32.mul (local.get $index) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))))
+      (local.set $features (call $contentLanguageFeatures (local.get $index)))
+      (if (i32.and
+            (i32.and
+              (i32.eq (i32.load16_u (i32.add (local.get $features) (global.get $ENGINE_LANGUAGE_TABLE_FEATURES_OFFSET_COUNT))) (local.get $count))
+              (i32.and
+                (i32.eq (i32.load16_u (i32.add (local.get $features) (global.get $ENGINE_LANGUAGE_TABLE_FEATURES_OFFSET_VARIANT_COUNT))) (local.get $variants))
+                (i32.and
+                  (i32.eq (call $renderer_engine_shapeLanguageOverride (local.get $index)) (local.get $override))
+                  (i32.and
+                    (i64.eq (call $renderer_engine_shapeSizeAdjustment (local.get $index)) (local.get $adjustment))
+                    (i32.and
+                      (i32.eq (call $renderer_engine_shapeStyleSynthesisDisabled (local.get $index)) (local.get $noStyleSynthesis))
+                      (call $contentLanguageVariationsEqual (call $renderer_engine_shapeVariationControl (local.get $index)) (local.get $variations)))))))
+            (i32.and
+              (call $stringsEqual (local.get $entry) (i32.add (i32.load8_u (local.get $entry)) (i32.const 1))
+                (local.get $tag) (i32.add (select (i32.load8_u (local.get $tag)) (i32.const 0) (local.get $language)) (i32.const 1)))
+              (call $stringsEqual (i32.load (local.get $features)) (i32.shl (local.get $count) (i32.const 3))
+                (local.get $pairs) (i32.shl (local.get $count) (i32.const 3)))))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.ge_u (local.get $index) (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES))
+      (then (return (global.get $CONTENT_LANGUAGE_FEATURES_FULL))))
+    (local.set $entry (i32.add (global.get $ENGINE_LANGUAGE_TABLE_BASE)
+      (i32.mul (local.get $index) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))
+    (if (local.get $language)
+      (then (memory.copy (local.get $entry) (local.get $tag) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))))
+    (local.set $block (call $allocate (i32.shl (local.get $count) (i32.const 3))))
+    (memory.copy (local.get $block) (local.get $pairs) (i32.shl (local.get $count) (i32.const 3)))
+    (local.set $features (call $contentLanguageFeatures (local.get $index)))
+    (i32.store (local.get $features) (local.get $block))
+    (i32.store16 (i32.add (local.get $features) (global.get $ENGINE_LANGUAGE_TABLE_FEATURES_OFFSET_COUNT)) (local.get $count))
+    (i32.store16 (i32.add (local.get $features) (global.get $ENGINE_LANGUAGE_TABLE_FEATURES_OFFSET_VARIANT_COUNT)) (local.get $variants))
+    (if (local.get $override)
+      (then
+        (if (i32.eqz (global.get $renderer_engine_shapeLanguageOverrides))
+          (then
+            (global.set $renderer_engine_shapeLanguageOverrides
+              (call $allocate (i32.shl (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 2))))
+            (memory.fill (global.get $renderer_engine_shapeLanguageOverrides) (i32.const 0)
+              (i32.shl (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 2)))))
+        (i32.store (i32.add (global.get $renderer_engine_shapeLanguageOverrides) (i32.shl (local.get $index) (i32.const 2)))
+          (local.get $override))))
+    (if (i64.ne (local.get $adjustment) (i64.const 0))
+      (then
+        (if (i32.eqz (global.get $renderer_engine_shapeSizeAdjustments))
+          (then
+            (global.set $renderer_engine_shapeSizeAdjustments
+              (call $allocate (i32.shl (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 3))))
+            (memory.fill (global.get $renderer_engine_shapeSizeAdjustments) (i32.const 0)
+              (i32.shl (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 3)))))
+        (i64.store (i32.add (global.get $renderer_engine_shapeSizeAdjustments) (i32.shl (local.get $index) (i32.const 3)))
+          (local.get $adjustment))))
+    (if (local.get $noStyleSynthesis)
+      (then
+        (if (i32.eqz (global.get $renderer_engine_shapeStyleSynthesisControls))
+          (then
+            (global.set $renderer_engine_shapeStyleSynthesisControls
+              (call $allocate (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES)))
+            (memory.fill (global.get $renderer_engine_shapeStyleSynthesisControls) (i32.const 0)
+              (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES))))
+        (i32.store8 (i32.add (global.get $renderer_engine_shapeStyleSynthesisControls) (local.get $index))
+          (local.get $noStyleSynthesis))))
+    (if (local.get $variations)
+      (then
+        (if (i32.eqz (global.get $renderer_engine_shapeVariationControls))
+          (then
+            (global.set $renderer_engine_shapeVariationControls
+              (call $allocate (i32.shl (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 2))))
+            (memory.fill (global.get $renderer_engine_shapeVariationControls) (i32.const 0)
+              (i32.shl (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 2)))))
+        (local.set $block (call $allocate (call $contentLanguageVariationsSize (local.get $variations))))
+        (memory.copy (local.get $block) (local.get $variations) (call $contentLanguageVariationsSize (local.get $variations)))
+        (i32.store (i32.add (global.get $renderer_engine_shapeVariationControls) (i32.shl (local.get $index) (i32.const 2)))
+          (local.get $block))))
+    (global.set $contentLanguageCount (i32.add (local.get $index) (i32.const 1)))
+    (local.get $index))
+
+  ;; A variation control (VARIATION_CONTROL_*): the pair count, whether
+  ;; font-optical-sizing is none, then the pairs (VARIATION_PAIR_*): the
+  ;; tag and its f32 value.
+  (global $VARIATION_CONTROL_COUNT i32 (i32.const 0))
+  (global $VARIATION_CONTROL_OPTICAL_SIZING_NONE i32 (i32.const 4))
+  (global $VARIATION_CONTROL_PAIRS i32 (i32.const 8))
+  (global $VARIATION_PAIR_SIZE i32 (i32.const 8))
+  (global $VARIATION_PAIR_TAG i32 (i32.const 0))
+  (global $VARIATION_PAIR_VALUE i32 (i32.const 4))
+  ;; The byte size of the variation control at $variations.
+  (func $contentLanguageVariationsSize (param $variations i32) (result i32)
+    (i32.add (i32.mul (i32.load offset=$VARIATION_CONTROL_COUNT (local.get $variations)) (global.get $VARIATION_PAIR_SIZE))
+      (global.get $VARIATION_CONTROL_PAIRS)))
+
+  ;; Whether two variation controls (0 for none) are equal.
+  (func $contentLanguageVariationsEqual (param $first i32) (param $second i32) (result i32)
+    (if (i32.or (i32.eqz (local.get $first)) (i32.eqz (local.get $second)))
+      (then (return (i32.eq (local.get $first) (local.get $second)))))
+    (call $stringsEqual (local.get $first) (call $contentLanguageVariationsSize (local.get $first))
+      (local.get $second) (call $contentLanguageVariationsSize (local.get $second))))
+
+  ;; The lang attribute that decides the language of $node, or 0: its own,
+  ;; else its parent's (a shadow root's host, an element), through the node
+  ;; memo (node-memo.watpart).
+  (func $contentLanguageAttribute (param $node i32) (result i32)
+    (local $attribute i32) (local $parentIndex i32) (local $parent i32) (local $base i32) (local $index i32)
+    (local.set $base (global.get $nodeMemoChainTop))
+    (block $found (loop $ancestors
+      (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+      (if (call $nodeMemoFind (global.get $NODE_MEMO_LANGUAGE) (local.get $index))
+        (then (local.set $attribute (global.get $nodeMemoValue)) (br $found)))
+      (call $nodeMemoChainPush (local.get $index))
+      (local.set $parentIndex (i32.load offset=16 (local.get $node)))
+      (br_if $found (i32.eqz (local.get $parentIndex)))
+      (local.set $parent (call $scopeNode (local.get $parentIndex)))
+      (if (i32.and (i32.eq (i32.load (local.get $parent)) (i32.const 11)) (i32.ne (i32.load offset=40 (local.get $parent)) (i32.const 0)))
+        (then (local.set $parent (call $scopeNode (i32.load offset=40 (local.get $parent))))))
+      (br_if $found (i32.ne (i32.load (local.get $parent)) (i32.const 1)))
+      (local.set $node (local.get $parent))
+      (br $ancestors)))
+    (block $resolved (loop $down
+      (br_if $resolved (i32.eq (global.get $nodeMemoChainTop) (local.get $base)))
+      (local.set $index (call $nodeMemoChainPop))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+        (then
+          (local.set $parent (call $findAttributeLowercase (local.get $node) (i32.const 0x036e7960) (i32.const 4)))
+          (if (local.get $parent) (then (local.set $attribute (local.get $parent))))))
+      (call $nodeMemoStore (global.get $NODE_MEMO_LANGUAGE) (local.get $index) (local.get $attribute))
+      (br $down)))
+    (local.get $attribute))
+
+  ;; The language tag of $node: the deciding lang value without its
+  ;; leading and trailing HTML whitespace, as a pointer and a length (0 for
+  ;; no language).
+  (func $contentLanguageTag (param $node i32) (result i32 i32)
+    (local $attribute i32) (local $start i32) (local $end i32)
+    (local.set $attribute (call $contentLanguageAttribute (local.get $node)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0) (i32.const 0))))
+    (local.set $start (i32.load offset=36 (local.get $attribute)))
+    (local.set $end (i32.add (local.get $start) (i32.load offset=40 (local.get $attribute))))
+    (block $leading (loop $trimStart
+      (br_if $leading (i32.ge_u (local.get $start) (local.get $end)))
+      (br_if $leading (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $start)))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br $trimStart)))
+    (block $trailing (loop $trimEnd
+      (br_if $trailing (i32.ge_u (local.get $start) (local.get $end)))
+      (br_if $trailing (i32.eqz (call $htmlWhitespace (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+      (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+      (br $trimEnd)))
+    (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+
+  ;; The language key of $node (0 for no node): its LANGUAGE_TABLE index,
+  ;; interning its tag on first use, 0 for no language,
+  ;; $CONTENT_LANGUAGE_TOO_LONG for a tag longer than an entry holds and
+  ;; $CONTENT_LANGUAGE_TABLE_FULL for a new tag when every entry is taken.
+  ;; Sets no error.
+  (func $contentLanguageKey (param $node i32) (result i32)
+    (local $start i32) (local $length i32)
+    (local $index i32) (local $entry i32) (local $cursor i32) (local $byte i32)
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (call $contentLanguageTag (local.get $node))
+    (local.set $length)
+    (local.set $start)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $length) (global.get $ENGINE_LANGUAGE_TABLE_TAG_MAX_LENGTH))
+      (then (return (global.get $CONTENT_LANGUAGE_TOO_LONG))))
+    (local.set $index (i32.const 1))
+    (block $missing (loop $entries
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $contentLanguageCount)))
+      (local.set $entry (i32.add (global.get $ENGINE_LANGUAGE_TABLE_BASE)
+        (i32.mul (local.get $index) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))))
+      (if (i32.and
+            (i32.and
+              (i32.and
+                (i32.eqz (call $renderer_engine_shapeLanguageOverride (local.get $index)))
+                (i32.and
+                  (i64.eqz (call $renderer_engine_shapeSizeAdjustment (local.get $index)))
+                  (i32.and
+                    (i32.eqz (call $renderer_engine_shapeStyleSynthesisDisabled (local.get $index)))
+                    (i32.eqz (call $renderer_engine_shapeVariationControl (local.get $index))))))
+              (i32.eqz (i32.load16_u (i32.add (call $contentLanguageFeatures (local.get $index))
+                (global.get $ENGINE_LANGUAGE_TABLE_FEATURES_OFFSET_COUNT)))))
+            (call $htmlEqualInsensitive (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry))
+              (local.get $start) (local.get $length)))
+        (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (if (i32.ge_u (local.get $index) (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES))
+      (then (return (global.get $CONTENT_LANGUAGE_TABLE_FULL))))
+    (local.set $entry (i32.add (global.get $ENGINE_LANGUAGE_TABLE_BASE)
+      (i32.mul (local.get $index) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $ENGINE_LANGUAGE_TABLE_ENTRY_SIZE))
+    (i32.store8 (local.get $entry) (local.get $length))
+    (block $copied (loop $bytes
+      (br_if $copied (i32.ge_u (local.get $cursor) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $start) (local.get $cursor))))
+      (if (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 90)))
+        (then (local.set $byte (i32.add (local.get $byte) (i32.const 32)))))
+      (i32.store8 (i32.add (i32.add (local.get $entry) (i32.const 1)) (local.get $cursor)) (local.get $byte))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+      (br $bytes)))
+    (global.set $contentLanguageCount (i32.add (local.get $index) (i32.const 1)))
+    (local.get $index))
+
+  ;; Sets the error for the negative language key $key of $node: the tag
+  ;; length and the entry's limit, or the distinct tag count the new tag
+  ;; would make and the table's limit (index 0 is no language, so the
+  ;; table holds one tag less than it has entries).
+  (func $contentLanguageError (param $node i32) (param $key i32)
+    (if (i32.eq (local.get $key) (global.get $CONTENT_LANGUAGE_TOO_LONG))
+      (then
+        (call $setError (i32.const 11) (i32.const 0x036e7a00) (i32.const 97)
+          (call $contentLanguageTagLength (local.get $node)) (global.get $ENGINE_LANGUAGE_TABLE_TAG_MAX_LENGTH))
+        (return)))
+    (if (i32.eq (local.get $key) (global.get $CONTENT_LANGUAGE_FEATURES_FULL))
+      (then
+        (call $setError (i32.const 11) (i32.const 0x036efa20) (i32.const 193)
+          (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.sub (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 1)))
+        (return)))
+    (call $setError (i32.const 11) (i32.const 0x036e7970) (i32.const 127)
+      (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.sub (global.get $ENGINE_LANGUAGE_TABLE_MAX_ENTRIES) (i32.const 1))))
+  (func $contentLanguageTagLength (param $node i32) (result i32)
+    (local $length i32)
+    (call $contentLanguageTag (local.get $node))
+    (local.set $length)
+    (drop)
+    (local.get $length))

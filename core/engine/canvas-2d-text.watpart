@@ -1,0 +1,303 @@
+;; Canvas 2D text state (plans/dom/PLAN-canvas-2d.md, slice 5;
+;; docs/specifications/canvas-2d.md, "Text").
+;;
+;; The text attributes of the drawing state: font, textAlign, textBaseline,
+;; direction, letterSpacing, wordSpacing, fontKerning, fontStretch,
+;; fontVariantCaps, textRendering and lang. The DOM core parses the authored
+;; values as Chrome parses them (canvas-font.watpart) and the facade forwards the
+;; parsed fields; this component keeps them, applies Chrome's rules between
+;; them (a font sets fontVariantCaps and fontStretch; an unchanged authored
+;; font string or spacing string changes nothing) and saves and restores
+;; them with the rest of the drawing state.
+;;
+;; The text state is not part of the core's STATE block. It lives in the
+;; growable array TEXT_STATES (header 0x1BC0): element 0 is the current
+;; text state, element 1 + n the state that save number n stored. The core
+;; calls $textSave, $textRestore and $textReset from save, restore and
+;; context_reset, so the array holds one more element than the save depth.
+;; A context reset clears the array header with the other headers; the
+;; first access then creates the initial state.
+;;
+;; Text state (TEXT_STATE_SIZE 2496 bytes):
+;;   0 font serialization length (i32)   4 offset of the family list in it
+;;   8 font size in px (f64)   16 font weight (f64)   24 font slope (f64,
+;;   degrees: 0 normal, 14 italic and plain oblique)   32 font style
+;;   (i32: 0 normal, 1 italic, 2 oblique)   36 authored font length (i32)
+;;   40 textAlign (0 start, 1 end, 2 left, 3 right, 4 center)
+;;   44 textBaseline (0 top, 1 hanging, 2 middle, 3 alphabetic,
+;;      4 ideographic, 5 bottom)
+;;   48 direction (0 ltr, 1 rtl, 2 inherit)
+;;   52 fontKerning (0 auto, 1 normal, 2 none)
+;;   56 fontStretch (0 ultra-condensed to 8 ultra-expanded, 4 normal)
+;;   60 fontVariantCaps (0 normal, 1 small-caps, 2 all-small-caps,
+;;      3 petite-caps, 4 all-petite-caps, 5 unicase, 6 titling-caps)
+;;   64 textRendering (0 auto, 1 optimizeSpeed, 2 optimizeLegibility,
+;;      3 geometricPrecision)
+;;   68 flags (i32: 1 letterSpacing set, 2 wordSpacing set)
+;;   72 letterSpacing number (f64)   80 letterSpacing in px (f64)
+;;   88 wordSpacing number (f64)     96 wordSpacing in px (f64)
+;;   104 letterSpacing unit, 108 wordSpacing unit (i32, the facade's unit
+;;      table)
+;;   112 letterSpacing text length, 116 wordSpacing text length,
+;;   120 lang length (i32)
+;;   128 letterSpacing text (32 bytes)   160 wordSpacing text (32 bytes)
+;;   192 lang (256 bytes)   448 font serialization (1024 bytes)
+;;   1472 authored font (1024 bytes)
+;;
+;; Results: 1 changed, 0 unchanged, -1 memory growth refused, -2 a text
+;; beyond its fixed capacity.
+
+  (global $TEXT_STATES i32 (i32.const 0x1BC0))
+  (global $TEXT_STATE_SIZE i32 (i32.const 2496))
+  (global $SPACING_TEXT_CAPACITY i32 (i32.const 32))
+  (global $LANG_CAPACITY i32 (i32.const 256))
+  (global $FONT_TEXT_CAPACITY i32 (i32.const 1024))
+  ;; The fields above by name (TEXT_STATE_*), for the host reader.
+  (global $TEXT_STATE_FONT_LENGTH i32 (i32.const 0))
+  (global $TEXT_STATE_FAMILY_OFFSET i32 (i32.const 4))
+  (global $TEXT_STATE_FONT_SIZE i32 (i32.const 8))
+  (global $TEXT_STATE_FONT_WEIGHT i32 (i32.const 16))
+  (global $TEXT_STATE_FONT_SLOPE i32 (i32.const 24))
+  (global $TEXT_STATE_FONT_STYLE i32 (i32.const 32))
+  (global $TEXT_STATE_AUTHORED_LENGTH i32 (i32.const 36))
+  (global $TEXT_STATE_TEXT_ALIGN i32 (i32.const 40))
+  (global $TEXT_STATE_TEXT_BASELINE i32 (i32.const 44))
+  (global $TEXT_STATE_DIRECTION i32 (i32.const 48))
+  ;; The direction that takes the canvas element's.
+  (global $TEXT_DIRECTION_INHERIT i32 (i32.const 2))
+  (global $TEXT_STATE_FONT_KERNING i32 (i32.const 52))
+  (global $TEXT_STATE_FONT_STRETCH i32 (i32.const 56))
+  (global $TEXT_STATE_FONT_VARIANT_CAPS i32 (i32.const 60))
+  (global $TEXT_STATE_TEXT_RENDERING i32 (i32.const 64))
+  (global $TEXT_STATE_LETTER_NUMBER i32 (i32.const 72))
+  (global $TEXT_STATE_LETTER_PX i32 (i32.const 80))
+  (global $TEXT_STATE_WORD_NUMBER i32 (i32.const 88))
+  (global $TEXT_STATE_WORD_PX i32 (i32.const 96))
+  (global $TEXT_STATE_LETTER_UNIT i32 (i32.const 104))
+  (global $TEXT_STATE_WORD_UNIT i32 (i32.const 108))
+  (global $TEXT_STATE_LETTER_TEXT_LENGTH i32 (i32.const 112))
+  (global $TEXT_STATE_WORD_TEXT_LENGTH i32 (i32.const 116))
+  (global $TEXT_STATE_LANG_LENGTH i32 (i32.const 120))
+  (global $TEXT_STATE_LETTER_TEXT i32 (i32.const 128))
+  (global $TEXT_STATE_WORD_TEXT i32 (i32.const 160))
+  (global $TEXT_STATE_LANG i32 (i32.const 192))
+  (global $TEXT_STATE_FONT i32 (i32.const 448))
+  (global $TEXT_STATE_AUTHORED i32 (i32.const 1472))
+
+  ;; The initial text state: "10px sans-serif", lang "inherit".
+  (data (i32.const 0x03A0) "10px sans-serifinherit")
+
+  (func $textStateInitialize (param $state i32)
+    (memory.fill (local.get $state) (i32.const 0) (global.get $TEXT_STATE_SIZE))
+    (memory.copy (i32.add (local.get $state) (i32.const 448)) (i32.const 0x03A0) (i32.const 15))
+    (i32.store offset=0 (local.get $state) (i32.const 15))
+    (i32.store offset=4 (local.get $state) (i32.const 5))
+    (f64.store offset=8 (local.get $state) (f64.const 10))
+    (f64.store offset=16 (local.get $state) (f64.const 400))
+    (memory.copy (i32.add (local.get $state) (i32.const 1472)) (i32.const 0x03A0) (i32.const 15))
+    (i32.store offset=36 (local.get $state) (i32.const 15))
+    (i32.store offset=44 (local.get $state) (i32.const 3))
+    (i32.store offset=48 (local.get $state) (i32.const 2))
+    (i32.store offset=56 (local.get $state) (i32.const 4))
+    (memory.copy (i32.add (local.get $state) (i32.const 192)) (i32.const 0x03AF) (i32.const 7))
+    (i32.store offset=120 (local.get $state) (i32.const 7))
+    ;; "0px" for both spacings.
+    (i32.store offset=128 (local.get $state) (i32.const 0x00787030))
+    (i32.store offset=112 (local.get $state) (i32.const 3))
+    (i32.store offset=160 (local.get $state) (i32.const 0x00787030))
+    (i32.store offset=116 (local.get $state) (i32.const 3)))
+
+  ;; The current text state, created on first use after a reset. Returns 0
+  ;; when memory cannot grow.
+  (func $textState (result i32)
+    (local $state i32)
+    (if (i32.eqz (call $arrayCount (global.get $TEXT_STATES)))
+      (then
+        (local.set $state (call $reserve (global.get $TEXT_STATES) (global.get $TEXT_STATE_SIZE) (i32.const 1)))
+        (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+        (call $textStateInitialize (local.get $state))))
+    (call $arrayBase (global.get $TEXT_STATES)))
+
+  ;; save: stores the current text state. Returns 1, or -1.
+  (func $textSave (result i32)
+    (local $saved i32)
+    (if (i32.eqz (call $textState)) (then (return (i32.const -1))))
+    (local.set $saved (call $reserve (global.get $TEXT_STATES) (global.get $TEXT_STATE_SIZE) (i32.const 1)))
+    (if (i32.eqz (local.get $saved)) (then (return (i32.const -1))))
+    (memory.copy (local.get $saved) (call $arrayBase (global.get $TEXT_STATES)) (global.get $TEXT_STATE_SIZE))
+    (i32.const 1))
+
+  ;; restore: the last saved text state becomes current.
+  (func $textRestore
+    (local $count i32)
+    (local.set $count (call $arrayCount (global.get $TEXT_STATES)))
+    (if (i32.lt_u (local.get $count) (i32.const 2)) (then (return)))
+    (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+    (memory.copy (call $arrayBase (global.get $TEXT_STATES))
+      (i32.add (call $arrayBase (global.get $TEXT_STATES)) (i32.mul (local.get $count) (global.get $TEXT_STATE_SIZE)))
+      (global.get $TEXT_STATE_SIZE))
+    (call $arraySetCount (global.get $TEXT_STATES) (local.get $count)))
+
+  ;; The address of the current text state for the facade's reads, or 0
+  ;; when memory cannot grow.
+  (func (export "text_state_pointer") (result i32) (call $textState))
+
+  ;; Blink's font getter: the stored serialization (canvas_font_parse)
+  ;; with "small-caps " before the size when fontVariantCaps is small-caps.
+  ;; The size ends the prefix before the family list: "[italic ][weight
+  ;; ]<size>px ". Writes the text to the import buffer (font_text_pointer)
+  ;; and returns its length, or RESULT_FULL.
+  (global $SMALL_CAPS i32 (i32.const 0x1F80))   ;; KEYWORDS (canvas-2d-core.watpart)
+  (data (i32.const 0x1F80) "small-caps ")
+  (func (export "font_text") (result i32)
+    (local $state i32) (local $length i32) (local $sizeStart i32) (local $out i32)
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (global.get $RESULT_FULL))))
+    (local.set $length (i32.load offset=0 (local.get $state)))
+    (call $arraySetCount (global.get $IMPORT) (i32.const 0))
+    (local.set $out (call $reserve (global.get $IMPORT) (i32.const 1) (i32.add (local.get $length) (i32.const 11))))
+    (if (i32.eqz (local.get $out)) (then (return (global.get $RESULT_FULL))))
+    (local.set $state (call $textState))
+    (if (i32.ne (i32.load offset=60 (local.get $state)) (i32.const 1))
+      (then
+        (memory.copy (local.get $out) (i32.add (local.get $state) (i32.const 448)) (local.get $length))
+        (return (local.get $length))))
+    ;; The start of the size: after the last space before the space that
+    ;; ends the prefix.
+    (local.set $sizeStart (i32.sub (i32.load offset=4 (local.get $state)) (i32.const 1)))
+    (block $found (loop $back
+      (br_if $found (i32.le_s (local.get $sizeStart) (i32.const 0)))
+      (br_if $found (i32.eq (i32.load8_u (i32.add (i32.add (local.get $state) (i32.const 447)) (local.get $sizeStart)))
+        (i32.const 32)))
+      (local.set $sizeStart (i32.sub (local.get $sizeStart) (i32.const 1)))
+      (br $back)))
+    (memory.copy (local.get $out) (i32.add (local.get $state) (i32.const 448)) (local.get $sizeStart))
+    (memory.copy (i32.add (local.get $out) (local.get $sizeStart)) (global.get $SMALL_CAPS) (i32.const 11))
+    (memory.copy (i32.add (i32.add (local.get $out) (local.get $sizeStart)) (i32.const 11))
+      (i32.add (i32.add (local.get $state) (i32.const 448)) (local.get $sizeStart))
+      (i32.sub (local.get $length) (local.get $sizeStart)))
+    (i32.add (local.get $length) (i32.const 11)))
+  (func (export "font_text_pointer") (result i32) (call $arrayBase (global.get $IMPORT)))
+
+  ;; Whether INPUT[0, $length) equals the $length bytes at $text.
+  (func $inputEquals (param $text i32) (param $length i32) (result i32)
+    (local $index i32)
+    (block $different (loop $bytes
+      (if (i32.ge_u (local.get $index) (local.get $length)) (then (return (i32.const 1))))
+      (br_if $different (i32.ne (i32.load8_u (i32.add (global.get $INPUT) (local.get $index)))
+        (i32.load8_u (i32.add (local.get $text) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 0))
+
+  ;; Whether the authored font in INPUT ($length bytes) equals the authored
+  ;; font of the current state: Chrome's font setter then does nothing.
+  (func (export "font_unchanged") (param $length i32) (result i32)
+    (local $state i32)
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=36 (local.get $state)) (local.get $length)) (then (return (i32.const 0))))
+    (call $inputEquals (i32.add (local.get $state) (i32.const 1472)) (local.get $length)))
+
+  ;; font: INPUT holds the serialization ($serializedLength bytes, the
+  ;; family list from $familyOffset) followed by the authored text
+  ;; ($authoredLength bytes). The font sets fontVariantCaps ($caps 0 or 1)
+  ;; and fontStretch ($stretch); the spacings keep their authored values
+  ;; and take the px values the facade resolved against the new size.
+  (func (export "set_font")
+    (param $serializedLength i32) (param $familyOffset i32) (param $authoredLength i32)
+    (param $size f64) (param $weight f64) (param $slope f64) (param $style i32)
+    (param $caps i32) (param $stretch i32) (param $letterSpacingPx f64) (param $wordSpacingPx f64)
+    (result i32)
+    (local $state i32)
+    (if (i32.or (i32.gt_u (local.get $serializedLength) (global.get $FONT_TEXT_CAPACITY))
+          (i32.gt_u (local.get $authoredLength) (global.get $FONT_TEXT_CAPACITY)))
+      (then (return (i32.const -2))))
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const -1))))
+    (memory.copy (i32.add (local.get $state) (i32.const 448)) (global.get $INPUT) (local.get $serializedLength))
+    (memory.copy (i32.add (local.get $state) (i32.const 1472))
+      (i32.add (global.get $INPUT) (local.get $serializedLength)) (local.get $authoredLength))
+    (i32.store offset=0 (local.get $state) (local.get $serializedLength))
+    (i32.store offset=4 (local.get $state) (local.get $familyOffset))
+    (i32.store offset=36 (local.get $state) (local.get $authoredLength))
+    (f64.store offset=8 (local.get $state) (local.get $size))
+    (f64.store offset=16 (local.get $state) (local.get $weight))
+    (f64.store offset=24 (local.get $state) (local.get $slope))
+    (i32.store offset=32 (local.get $state) (local.get $style))
+    (i32.store offset=60 (local.get $state) (local.get $caps))
+    (i32.store offset=56 (local.get $state) (local.get $stretch))
+    (f64.store offset=80 (local.get $state) (local.get $letterSpacingPx))
+    (f64.store offset=96 (local.get $state) (local.get $wordSpacingPx))
+    (i32.const 1))
+
+  ;; letterSpacing ($which SPACING_LETTER) and wordSpacing ($which
+  ;; SPACING_WORD): INPUT holds the
+  ;; serialization ($textLength bytes) of $number in $unit, which resolves
+  ;; to $px. Chrome changes nothing when the number and the unit are those
+  ;; of the current value.
+  (global $SPACING_LETTER i32 (i32.const 0))
+  (global $SPACING_WORD i32 (i32.const 1))
+  (func (export "set_spacing") (param $which i32) (param $number f64) (param $unit i32) (param $px f64)
+    (param $textLength i32) (result i32)
+    (local $state i32) (local $field i32)
+    (if (i32.gt_u (local.get $textLength) (global.get $SPACING_TEXT_CAPACITY)) (then (return (i32.const -2))))
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const -1))))
+    (i32.store offset=68 (local.get $state)
+      (i32.or (i32.load offset=68 (local.get $state)) (i32.shl (i32.const 1) (local.get $which))))
+    ;; $field: the number's offset, 72 or 88.
+    (local.set $field (i32.add (local.get $state) (i32.shl (local.get $which) (i32.const 4))))
+    (if (i32.and
+          (f64.eq (f64.load offset=72 (local.get $field)) (local.get $number))
+          (i32.eq (i32.load offset=104 (i32.add (local.get $state) (i32.shl (local.get $which) (i32.const 2))))
+            (local.get $unit)))
+      (then (return (i32.const 0))))
+    (f64.store offset=72 (local.get $field) (local.get $number))
+    (f64.store offset=80 (local.get $field) (local.get $px))
+    (i32.store offset=104 (i32.add (local.get $state) (i32.shl (local.get $which) (i32.const 2))) (local.get $unit))
+    (i32.store offset=112 (i32.add (local.get $state) (i32.shl (local.get $which) (i32.const 2))) (local.get $textLength))
+    (memory.copy (i32.add (i32.add (local.get $state) (i32.const 128)) (i32.shl (local.get $which) (i32.const 5)))
+      (global.get $INPUT) (local.get $textLength))
+    (i32.const 1))
+
+  ;; lang: INPUT holds the value ($length bytes).
+  (func (export "set_lang") (param $length i32) (result i32)
+    (local $state i32)
+    (if (i32.gt_u (local.get $length) (global.get $LANG_CAPACITY)) (then (return (i32.const -2))))
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const -1))))
+    (memory.copy (i32.add (local.get $state) (i32.const 192)) (global.get $INPUT) (local.get $length))
+    (i32.store offset=120 (local.get $state) (local.get $length))
+    (i32.const 1))
+
+  ;; The enumerated attributes, by their offset in the text state: 40
+  ;; textAlign, 44 textBaseline, 48 direction, 52 fontKerning, 56
+  ;; fontStretch, 60 fontVariantCaps, 64 textRendering. The facade passes
+  ;; an index of the attribute's enumeration.
+  (func (export "set_text_enum") (param $offset i32) (param $value i32) (result i32)
+    (local $state i32)
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const -1))))
+    (i32.store (i32.add (local.get $state) (local.get $offset)) (local.get $value))
+    (i32.const 1))
+
+  ;; Whether the direction and the lang of the current state take the
+  ;; canvas element's ("inherit"): the host then reads the element's.
+  (func (export "text_direction_inherits") (result i32)
+    (local $state i32)
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (i32.eq (i32.load offset=48 (local.get $state)) (global.get $TEXT_DIRECTION_INHERIT)))
+  (func (export "text_lang_inherits") (result i32)
+    (local $state i32) (local $index i32)
+    (local.set $state (call $textState))
+    (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=120 (local.get $state)) (i32.const 7)) (then (return (i32.const 0))))
+    (block $different (loop $bytes
+      (if (i32.eq (local.get $index) (i32.const 7)) (then (return (i32.const 1))))
+      (br_if $different (i32.ne (i32.load8_u (i32.add (i32.add (local.get $state) (i32.const 192)) (local.get $index)))
+        (i32.load8_u (i32.add (i32.const 0x03AF) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (i32.const 0))
